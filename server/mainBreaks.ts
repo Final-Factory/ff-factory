@@ -481,12 +481,14 @@ export async function deriveMainBreaks(
   /** One of the break's tests, not a flaky one, failed again alone in a red run of it. */
   const failedAlone = (b: Break) => b.episodes.some((e) => !flakyEpisodes.has(e) && e.reds.some((r) => r.reruns?.failed.includes(e.key)));
   /**
-   * The merge that repaired main: a fix that blames the culprit. Without one, main was still broken when its last red batch began;
+   * The merge that repaired main: a fix that blames the culprit, merged by the green batch. Without one, main was still broken when
+   * the test's last red batch began;
    * the green batch starts too late to tell, an hour or more after the merge.
    */
-  const repairOf = (b: Break): { pr: number | null; at: string } => {
-    const fix = fixes.find((f) => b.pr !== null && f.blames.prs.includes(b.pr) && f.mergedAt > firstOf(b).createdAt);
-    return { pr: fix?.pr ?? null, at: fix?.mergedAt ?? redRunsOf(b).reduce((m, r) => (r.createdAt > m ? r.createdAt : m), firstOf(b).createdAt) };
+  const repairOf = (b: Break, test: string): { pr: number | null; at: string } => {
+    const fix = fixes.find((f) => b.pr !== null && f.blames.prs.includes(b.pr) && f.mergedAt > firstOf(b).createdAt && f.mergedAt <= (fixedOf(b)?.createdAt ?? untilIso));
+    const reds = b.episodes.filter((e) => e.key === test).flatMap((e) => e.reds);
+    return { pr: fix?.pr ?? null, at: fix?.mergedAt ?? reds.reduce((m, r) => (r.createdAt > m ? r.createdAt : m), firstOf(b).createdAt) };
   };
   const breaks: MainBreakSummary[] = [];
   const spans: { startMs: number; endMs: number }[] = [];
@@ -498,7 +500,7 @@ export async function deriveMainBreaks(
       const failedTests = otherReason ? [] : failedTestsOf(b);
       const test = failedTests[0]?.name ?? null;
       // The merge at the head of the batch is nobody's culprit, so its gate says nothing about the break (w11155).
-      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso, repair: repairOf(b) });
+      const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso, repair: repairOf(b, test) });
       return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate };
     }),
   );
@@ -613,13 +615,15 @@ async function gateOf(
           WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
             AND (coalesce(f.label, '') <> 'fp' OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
               SELECT 1 FROM results x JOIN runs p ON p.id = x.run_id
-               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ? AND p.pr IS NOT ?)))`,
+               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ?
+                 AND p.branch IS NOT (SELECT branch FROM ci_prs WHERE repo = ? AND pr = ?))))`,
         test.name,
         repo,
         repo,
         typeof mergedAt === 'string' ? mergedAt : beforeIso,
         test.until,
         test.repair.at,
+        repo,
         test.repair.pr,
       );
       ranTest = since.some((f) => ranOn.has(osOf(f.mode)));

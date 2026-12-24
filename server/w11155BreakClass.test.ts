@@ -30,6 +30,10 @@ async function classOf(o: {
   alone?: string[];
   verdict?: string;
   verdictPr?: number;
+  /** A pull request that blames the culprit merges only after main went green. */
+  lateBlame?: boolean;
+  /** The later gates' runs do not say whose they are: GitHub can leave it out. */
+  laterNoPr?: boolean;
   fixNamesCulprit?: boolean;
   /** Pull request gates after the merge, on their own branches. */
   later?: Leg[];
@@ -40,6 +44,8 @@ async function classOf(o: {
   laterPass?: { created: string; done: string };
   /** Run the automatic labeller; label every failure `fp`, by hand; or label those of one leg. */
   label?: 'auto' | 'by hand' | { mode: string };
+  /** A test whose failures a person labelled `fp`. */
+  handFp?: string;
   /** A second red main run, before the fix, and the tests it saw fail again alone. */
   second?: { red: Leg[]; alone?: string[] };
 }) {
@@ -58,7 +64,7 @@ async function classOf(o: {
       h.addRun(
         {
           source: reason === 'pr-gate' ? 'pr-gate' : 'master-batch', key: `leg${++key}`, repo: FFU_REPO, ciRun: runId, attempt: 1, sha: shaOf(pr), mode: leg.mode,
-          started: created, finished: done, branch: reason === 'pr-gate' ? `b${pr}` : 'main', ...(reason === 'pr-gate' ? { pr } : {}),
+          started: created, finished: done, branch: reason === 'pr-gate' ? `b${pr}` : 'main', ...(reason === 'pr-gate' && !(o.laterNoPr && (runId === 5 || runId === 8)) ? { pr } : {}),
         },
         [
           ...(leg.failed ?? []).map((name) => ({ name, outcome: 'fail' as const, ms: 1 })),
@@ -91,6 +97,7 @@ async function classOf(o: {
     if (o.second) ciRun(7, 'main-batch', 3450, at('18:30'), at('19:10'), 'failure', o.second.red);
     if (o.second?.alone) h.noteReruns(FFU_REPO, 7, 1, JSON.stringify({ passed: {}, failed: o.second.alone }));
     if (o.laterPass) ciRun(8, 'pr-gate', o.laterPr ?? 3447, o.laterPass.created, o.laterPass.done, 'success', on('gate-Linux'));
+    if (o.handFp) for (const f of h.all('SELECT f.id FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ?', o.handFp)) h.label(Number(f.id), 'fp', 'a flake', 'worker:x');
     if (o.label === 'auto') assert.ok((await labelFailures(h, async () => [])) > 0);
     else if (o.label) {
       const mode = o.label === 'by hand' ? '%' : o.label.mode;
@@ -98,6 +105,7 @@ async function classOf(o: {
       assert.ok(ids.length > 0);
       for (const f of ids) assert.ok(h.label(Number(f.id), 'fp', 'a flake', 'worker:x'));
     }
+    if (o.lateBlame) merged(3490, at('22:30'), { prs: [CULPRIT], tests: [], compile: false });
     if (o.fixNamesCulprit) merged(3480, at('19:30'), { prs: [CULPRIT], tests: ['limited_checks'], compile: false });
     ciRun(6, 'main-batch', 3480, at('20:00'), at('21:00'), 'success', [{ mode: 'test-Windows', passed: [LIMITED] }]);
     const { breaks } = await deriveMainBreaks(h, FFU_REPO, at('00:00'), at('23:00'), async (sql, ...args) => {
@@ -191,6 +199,14 @@ test('a later gate red on the gate\'s OS only until main was fixed is no flake, 
   const byVerdict = { ...named, fixNamesCulprit: false, verdict: 'named', verdictPr: CULPRIT };
   assert.equal((await classOf({ ...byVerdict, laterPass: { created: at('17:45'), done: at('18:10') }, second: { red: redOnWindows } })).cause, 'gate-missed');
   assert.equal((await classOf({ ...byVerdict, laterPass: { created: at('19:32'), done: at('19:52') }, second: { red: redOnWindows } })).cause, 'merge-clash');
+  // A pull request that blames the culprit after main went green did not repair it.
+  assert.equal((await classOf({ ...byVerdict, lateBlame: true, laterPass: { created: at('21:30'), done: at('22:00') } })).cause, 'merge-clash');
+  // The fix's own branch is known by its name when the run names no pull request.
+  assert.equal((await classOf({ ...named, laterPr: 3480, laterNoPr: true, laterPass: { created: at('19:05'), done: at('19:20') } })).cause, 'merge-clash');
+  // Another test of the break that stays red longer does not keep this one broken.
+  const other = 'ffu-sim/other::stays_red';
+  const redBoth = [{ mode: 'test-Windows', failed: [LIMITED, other] }];
+  assert.equal((await classOf({ ...byVerdict, red: redBoth, second: { red: [{ mode: 'test-Windows', failed: [other], passed: [LIMITED] }] }, handFp: other, laterPass: { created: at('17:50'), done: at('18:10') } })).cause, 'merge-clash');
   // A failure there after main was fixed is another matter.
   assert.equal((await classOf({ ...named, label: undefined, laterAt: at('20:30') })).cause, 'gate-missed');
 });
