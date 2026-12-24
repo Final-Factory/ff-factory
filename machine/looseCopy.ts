@@ -22,6 +22,8 @@ export interface LooseCopy {
   /** The folder the temp folders are in. */
   root: string;
   files: string[];
+  /** What each file was: only that is removed again, never a file a program put at its name. */
+  was: Map<string, { size: number; mtimeMs: number }>;
 }
 
 /** Whether `p` is itself, no link to elsewhere. By its real path: on Windows lstat calls a junction a plain folder. */
@@ -60,13 +62,15 @@ export async function copyLoose(dir: string, state: LooseState, temp: string, na
   const to = path.join(temp, name);
   const real = fs.realpathSync.native(dir);
   const at = new Map<string, PinnedCopy[]>();
+  const was: LooseCopy['was'] = new Map();
   for (const f of state.files) {
     const st = fs.lstatSync(path.join(dir, f));
     const ops = at.get(path.dirname(f)) ?? [];
     ops.push({ op: 'copy', name: path.basename(f), from: path.join(real, f), size: st.size, mtimeMs: st.mtimeMs });
     at.set(path.dirname(f), ops);
+    was.set(f, { size: st.size, mtimeMs: st.mtimeMs });
   }
-  const copy = { dir: to, root: path.dirname(temp), files: state.files };
+  const copy = { dir: to, root: path.dirname(temp), files: state.files, was };
   try {
     for (const [d, ops] of at) await pinnedOps(copy.root, path.join(to, d), { make: true, timeoutMs: 120_000 }, ops);
     return copy;
@@ -81,7 +85,7 @@ export async function dropCopy(copy: LooseCopy): Promise<void> {
   const folders = new Map<string, PinnedOp[]>();
   const opsOf = (d: string) => folders.get(d) ?? folders.set(d, []).get(d)!;
   for (const f of copy.files) {
-    opsOf(path.dirname(f)).push({ op: 'remove', name: path.basename(f) });
+    opsOf(path.dirname(f)).push({ op: 'remove', name: path.basename(f), only: copy.was.get(f) });
     for (let d = path.dirname(f); d !== '.'; d = path.dirname(d)) opsOf(path.dirname(d));
   }
   const depth = (d: string) => (d === '.' ? 0 : d.split(path.sep).length);

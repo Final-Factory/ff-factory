@@ -2417,7 +2417,9 @@ takes such work".
     `lightFolderCap.loose` takes the same values as `early`; unset is `"warn"`: the folder stays, and the refusal in the
     journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
     link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
-    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. Its
+    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
+    cargo `config.toml` and data files at the top of a tagged cache folder count as loose files too; what the tools fetch
+    again (`registry`, `toolchains`) does not, and a `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's
     temp folder stays while its request is open. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not

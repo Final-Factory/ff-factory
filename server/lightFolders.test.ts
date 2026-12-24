@@ -1165,6 +1165,55 @@ test('w10897: a waiting worker\'s loose files are copied to its temp folder befo
   assert.ok(!fs.existsSync(c.dir));
 });
 
+test('w10897: what a tool folder holds of the worker is copied or keeps the folder, and the last look before the move counts', async (t) => {
+  const c = plainFolder(t);
+  const to = path.join(c.root, 'ffa-a');
+  let step = 0;
+  let late = () => {};
+  let lent: { why: string } | undefined;
+  const lf = new LightFolders({
+    root: () => c.root,
+    git: async () => assert.fail('no repository'),
+    places: async () => (step++ ? late() : undefined, []),
+    borrowers: { of: async () => (step > 1 ? lent : undefined) } as never,
+  });
+  const retire = () => ((step = 0), lf.remove('agent1', { retire: true, loose: { to, warn: false } }));
+  for (const f of ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/registry/src/lib.rs', 'out/CACHEDIR.TAG', 'out/bench.csv', 'out/a.rlib']) c.write(f);
+  const listed = ['proj/main.rs', 'proj/.cargo/config.toml', 'out/bench.csv'].map((f) => path.normalize(f)).sort();
+  assert.deepEqual((await looseFiles(c.dir, [], 50, undefined, true)).loose.sort(), listed);
+  assert.deepEqual((await looseFiles(c.dir, [], 50)).loose, [path.normalize('proj/main.rs')], 'a delete that copies nothing judges as before');
+  c.write('repo/.git/HEAD');
+  c.write('repo/.cargo/config.toml');
+  assert.deepEqual((await looseFiles(c.dir, [path.join(c.dir, 'repo')], 50, undefined, true)).loose.sort(), listed, 'a repository has its own check');
+  fs.rmSync(path.join(c.dir, 'repo'), { recursive: true });
+  c.write('a/b/c/d/e/.cargo/mine/.git/HEAD');
+  await assert.rejects(retire(), /repositories inside others or in build output: .*mine/);
+  fs.rmSync(path.join(c.dir, 'a'), { recursive: true });
+
+  late = () => c.write('late.md');
+  await assert.rejects(retire(), /changed while they were copied/, 'written after the second look');
+  fs.rmSync(path.join(c.dir, 'late.md'));
+  late = () => {};
+  lent = { why: 'a clone elsewhere borrows from it' };
+  await assert.rejects(retire(), /borrows from it/);
+  assert.deepEqual(fs.readdirSync(to), []);
+  lent = undefined;
+  assert.match(await retire(), /It held: 3 file/);
+  assert.ok(listed.every((f) => fs.existsSync(path.join(to, 'from-agent1', f))));
+});
+
+test('w10897: removing a copy leaves a file that is not the copied one', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pinned-copy-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const n of ['mine.md', 'copied.md']) fs.writeFileSync(path.join(root, n), 'abc');
+  const st = fs.statSync(path.join(root, 'copied.md'));
+  await pinnedOps(root, root, {}, [
+    { op: 'remove', name: 'mine.md', only: { size: 9, mtimeMs: st.mtimeMs } },
+    { op: 'remove', name: 'copied.md', only: { size: 3, mtimeMs: st.mtimeMs } },
+  ]);
+  assert.deepEqual(fs.readdirSync(root), ['mine.md']);
+});
+
 test('w10897: a pinned copy takes only the file that was looked at, never over another or into a link', async (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pinned-copy-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

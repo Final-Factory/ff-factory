@@ -256,7 +256,7 @@ export type OwnFolder = { real: string; dev: bigint; ino: bigint };
  * does not narrow it: fchmod on macOS and Linux; Windows has no modes), `keepMode` takes it from a regular file already at the
  * name instead (looked at in the pinned folder, so never a link's target), and `exec` makes it executable wherever readable.
  */
-export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string } | PinnedCopy | { op: 'rmdir'; name: string };
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string; only?: { size: number; mtimeMs: number } } | PinnedCopy | { op: 'rmdir'; name: string };
 
 /** Copies the plain file `from` (`size` bytes, not changed since `mtimeMs`) to a new file `name`, flushed to disk; `from` is refused when it is anything else (w10897). `rmdir` removes an empty folder, or a link itself. */
 export type PinnedCopy = { op: 'copy'; name: string; from: string; size: number; mtimeMs: number };
@@ -310,7 +310,12 @@ if (win) {
 const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
 for (const o of a.ops) {
   if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
-  if (o.op === 'remove') { unlink(o.name); continue; }
+  if (o.op === 'remove') {
+    // futimes keeps some file systems' times to a coarser step
+    const st = o.only && fs.lstatSync(o.name, { throwIfNoEntry: false });
+    if (!o.only || (st && st.isFile() && st.size === o.only.size && Math.abs(st.mtimeMs - o.only.mtimeMs) < 2000)) unlink(o.name);
+    continue;
+  }
   if (o.op === 'rmdir') { try { fs.rmdirSync(o.name); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'ENOTDIR'].includes(e.code)) throw e; } continue; }
   if (o.op === 'copy') {
     // O_NONBLOCK: a FIFO put at the name is opened at once and refused below
