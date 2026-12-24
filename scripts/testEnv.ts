@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { secretEnvNames } from '../shared/secretShapes.ts';
+import { testOwner } from '../shared/testOwner.ts';
 
 for (const name of secretEnvNames(process.env)) delete process.env[name];
 // w6759: the tests' temp folder is its real, long path on Windows. A GitHub Windows runner's TEMP is the 8.3 short name
@@ -101,6 +102,8 @@ export const KEPT_FF_ENV = new Set([
   'FF_LEFTOVERS_CALLERS',
   'FF_GAME_REPO',
   'FF_TEST_ENV_CLEAN',
+  // w11174: whose test run this is, set below; the leftovers sweep reads it, no code under test does
+  'FF_TEST_OWNER',
 ]);
 /** What the guard sets for git in every test (w6273, below): no credential helper of the machine's, no prompt. */
 export const TEST_GIT_ENV: Record<string, string> = {
@@ -118,6 +121,10 @@ export function sessionEnvNames(env: Record<string, string | undefined>): string
 // process.execArgv (this file again). Such a program gets the FF_ settings its test hands it on purpose (FF_CLEANUP_FACTS
 // to the real ff-leftovers CLI in w5300RemoveMany), so it must not lose them here (w5915: they were scrubbed there too).
 if (!process.env.FF_TEST_ENV_CLEAN) {
+  // w11174: with FF_SESSION_ID gone, a program a killed run left behind named no worker, so the daemon could never end it
+  // (biscuit, 2026-12-21: two for days). One variable the code under test does not read says whose run it is.
+  const owner = testOwner(process.env);
+  if (owner) process.env.FF_TEST_OWNER = owner;
   for (const name of sessionEnvNames(process.env)) delete process.env[name];
   // w6273: no git a test starts asks this machine for a credential or waits on a prompt. With the session's helper gone,
   // a test's git that reaches github.com (git-lfs's pre-push hook runs `ls-remote` on the fetch URL, remoteGuard.test.ts)

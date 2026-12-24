@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { LeftoverReaper, localReaders, readEnvs, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
-import { above, macCiMarks, nodeOrphanMode, readCiMarks, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
+import { LeftoverReaper, envFrom, localReaders, macEnvLine, personEnv, readEnvs, winEnvScript, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
+import { above, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
+import { scopeUnit } from '../machine/linuxScope.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
+import { testOwner } from '../shared/testOwner.ts';
 import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 
 const MIN = 60_000;
@@ -462,4 +464,60 @@ test('w11174: a finished worker\'s bulk is kept whole while a program runs anywh
 test('w11174: the filter a check\'s output goes to is skipped; another program beside it is not', () => {
   const procs = [{ pid: 10, ppid: 1, cmd: 'bash' }, { pid: 11, ppid: 10, cmd: 'node leftovers.ts check /x/a' }, { pid: 12, ppid: 10, cmd: 'grep /x/a' }, { pid: 13, ppid: 10, cmd: 'tee /x/a/out' }, { pid: 14, ppid: 10, cmd: 'node --test /x/a/t.ts' }, { pid: 15, ppid: 14, cmd: 'tail -f /x/a/log' }];
   assert.deepEqual(slotProcList(procs, 11).map((p) => p.pid), [13, 14, 15]);
+});
+
+test('w11174: a test run says whose it is, on every OS, and the sweep itself does not read it', async () => {
+  const worker = { FF_SESSION_ID: 'gone1', FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: '/Users/a b/ffw', FF_DAEMON_SCOPE: 'hub', FF_TIMED_RUN: 'tr_1', FF_SANDBOX_ID: 'agent6' };
+  const owner = testOwner(worker)!;
+  assert.doesNotMatch(owner, /\s/);
+  assert.equal(testOwner({ FF_TEST_OWNER: owner }), owner, 'a run inside a run keeps it');
+  assert.equal(testOwner({}), undefined);
+  const want = { session: 'gone1', machine: 'biscuit', root: '/Users/a b/ffw', scope: 'hub', run: 'tr_1', sandbox: 'agent6' };
+  assert.deepEqual(withOwner(envFrom([`FF_TEST_OWNER=${owner}`])), { ...want, by: 'test' });
+  assert.deepEqual(withOwner(macEnvLine(` 12 node --test HOME=/x FF_TEST_OWNER=${owner} PATH=/y`)!.env), { ...want, by: 'test' });
+  assert.match(winEnvScript([1234]), /owner = \$m\['FF_TEST_OWNER'\]/);
+  assert.equal(envFrom([`FF_TEST_OWNER=${owner}`]).session, undefined, 'without withOwner it names no session');
+  assert.equal(withOwner({ session: 'own', owner }).session, 'own');
+  assert.equal(withOwner({ person: 'p', owner }).session, undefined);
+  assert.equal(withOwner({ owner: '%zz' }).session, undefined);
+  assert.equal(personEnv({ FF_TEST_OWNER: owner, PATH: '/x' }, 'p', 'linux').FF_TEST_OWNER, undefined);
+  if (process.platform === 'win32') return;
+  const kid = spawn(process.execPath, ['-e', "console.log(1); setTimeout(() => 0, 60000)"], { env: { HOME: '/x', PATH: process.env.PATH, FF_TEST_OWNER: owner }, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    await new Promise((r) => kid.stdout.once('data', r));
+    const pf = process.platform as UnityPlatform;
+    assert.equal((await readEnvs(pf, [kid.pid!])).size, 0);
+    assert.equal((await readEnvs(pf, [kid.pid!], { owner: true })).get(kid.pid!)?.session, 'gone1');
+  } finally {
+    kid.kill('SIGKILL');
+  }
+});
+
+test('w11174: on Linux the agent scope names the worker of a process that names none; one this daemon does not know is kept', async () => {
+  const cg = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`;
+  assert.equal(scopeSession(cg('ffw-agent-8d8cbd98-mxxz8eg4c.scope')), '8d8cbd98');
+  assert.equal(scopeSession(cg('ffw-agent-8d8cbd98-mxxz8eg4c.scope/sub')), '8d8cbd98');
+  for (const u of ['ffw-unity-8d8cbd98-mx1.scope', 'ffw-agent-h-1.scope', 'ff-factory-daemon.service', 'x-ffw-agent-8d8cbd98-mx1.scope', 'ffw-agent-8d8cbd98-mx1.scopes']) assert.equal(scopeSession(cg(u)), undefined, u);
+  assert.equal(scopeSession(cg(scopeUnit('agent', '8d8cbd98'))), '8d8cbd98');
+  assert.deepEqual(withOwner({}, () => cg('ffw-agent-8d8cbd98-mx1.scope')), { session: '8d8cbd98', by: 'scope' });
+  assert.equal(withOwner({ person: 'p' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')).session, undefined);
+  assert.equal(withOwner({ session: 'own' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')).session, 'own');
+
+  const byScope: ProcEnv = { session: 'gone1', by: 'scope' };
+  const o = { mode: 'end' as const, scope: 'hub', root: '/home/u/ffw' };
+  const both = (): P[] => orphans(LINUX, 'gone1').map((p) => ({ ...p, env: byScope }));
+  const known = machine(LINUX, both(), o);
+  await known.looks(9);
+  assert.deepEqual(known.st.signals, ['SIGTERM 3745231', 'SIGTERM 3745131']);
+  const logged = machine(LINUX, both(), { ...o, mode: 'log' });
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, []);
+  assert.ok(logged.st.logs.some((x) => x.includes('would end pid 3745131 ') && x.includes('left by worker gone1, named by its agent scope')), logged.st.logs.join('\n'));
+  const unknown = machine(LINUX, both(), o);
+  (unknown.reaper as unknown as { d: LeftoverDeps }).d.sessionKnown = () => false;
+  await unknown.looks(30);
+  assert.deepEqual(unknown.st.signals, []);
+  const live = machine(LINUX, both(), { ...o, live: ['gone1'] });
+  await live.looks(30);
+  assert.deepEqual(live.st.signals, []);
 });

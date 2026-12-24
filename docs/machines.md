@@ -779,7 +779,9 @@ it running, mid-turn or idle. The next daemon takes it back.
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
     or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
-    environment read judges nothing. Just before ending, a fresh listing must show the same tree, or it waits for the
+    environment read judges nothing. Whose a process is: its `FF_SESSION_ID`; in a test run, which
+    drops that one, `FF_TEST_OWNER` (`scripts/testEnv.ts`); with neither, on Linux, the agent scope it runs in, if this
+    daemon knows that worker. Only this pass reads the last two. Just before ending, a fresh listing must show the same tree, or it waits for the
     next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
     on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
     `end`, or `off`. The mode is logged when the daemon starts.
