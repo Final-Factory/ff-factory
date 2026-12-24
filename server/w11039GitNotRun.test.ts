@@ -5,8 +5,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { failGitForTests, GIT_NOT_RUN, localWorkWhy, planCleanup, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
+import { failGitForTests, GIT_NOT_RUN, GIT_REFUSED, localWorkWhy, planCleanup, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
+import { sweepClosedClones } from '../machine/closedCloneRescue.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const id = { GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com' };
@@ -174,4 +175,50 @@ test('w11039: one repository whose check throws stays and does not stop the pass
   });
   assert.deepEqual(await plan().finally(() => failGitForTests()), ['b-good', 'c-plain']);
   assert.deepEqual(await plan(), ['a-bad', 'a-bare.git', 'b-good', 'c-plain']);
+});
+
+test('w11039: a repository with commits that git refuses one question about stays, and is not remembered as judged', async (t) => {
+  const root = place(t);
+  const make = (n: string) => {
+    const d = clone(path.join(root, 'up', n), path.join(root, n));
+    commit(d, 'work');
+    return d;
+  };
+  const ways: [string, (d: string) => void][] = [
+    ['an empty tracking ref', (d) => fs.writeFileSync(path.join(d, '.git', 'refs', 'remotes', 'origin', 'main'), '')],
+    ['a branch that names a missing object', (d) => fs.writeFileSync(path.join(d, '.git', 'refs', 'heads', 'gone'), `${'1'.repeat(40)}\n`)],
+    ['a broken config line', (d) => fs.appendFileSync(path.join(d, '.git', 'config'), '[core\n')],
+  ];
+  for (const [name, set] of ways) {
+    const d = make(name.replace(/ /g, '-'));
+    set(d);
+    assert.ok(await unpushedWorkWhy(d), name);
+  }
+  const d = make('lasting');
+  failGitForTests((a) => (a.includes('rev-list') || a.includes('for-each-ref') ? Object.assign(new Error('x'), { code: 128, stderr: "fatal: detected dubious ownership in repository" }) : undefined));
+  assert.equal(await unpushedWorkWhy(d).finally(() => failGitForTests()), GIT_REFUSED);
+  // Ended from outside on Windows: exit code 1 and not a word.
+  failGitForTests(() => Object.assign(new Error('x'), { code: 1, stderr: '', noAnswer: true }));
+  assert.ok((await unpushedWorkWhy(d).finally(() => failGitForTests()))?.includes(GIT_NOT_RUN));
+  // An empty repository has nothing to lose, though git cannot count from its HEAD.
+  const empty = path.join(root, 'empty');
+  fs.mkdirSync(empty);
+  git(empty, 'init', '-q');
+  assert.equal(await unpushedWorkWhy(empty), undefined);
+});
+
+test('w11039: the rescue of closed workers\' clones leaves one git could not be run for alone', async (t) => {
+  const root = place(t);
+  const tmp = path.join(root, 'tmp');
+  const s = path.join(tmp, 'ffa-0a1b2c3d');
+  const c = clone(path.join(root, 'up'), path.join(s, 'clone'));
+  commit(c, 'work');
+  const said: string[] = [];
+  failGitForTests(FAULTS[0]![1]);
+  const done = await sweepClosedClones({
+    root, tempRoots: [tmp], closed: [s], act: true, low: false, still: () => true, user: async () => undefined, isPrivate: async () => true, rescue: async () => assert.fail('rescued'), guard: () => undefined, size: async () => 1, log: (l: string) => said.push(l), now: () => Date.now() + 96 * 3_600_000,
+  }).finally(() => failGitForTests());
+  assert.deepEqual(done, []);
+  assert.ok(fs.existsSync(c));
+  assert.ok(said.some((l) => l.includes('stays for this pass')), said.join('; '));
 });

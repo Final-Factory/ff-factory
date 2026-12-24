@@ -8,6 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { localWorkWhy, planCleanup, setGithubCommitExists, setGithubContains, setGithubMergedPr, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
+import { planSessionSweep } from './sessionSweep.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
@@ -197,4 +198,40 @@ test('w11022: the portal\'s own clean-up keeps an old folder with such a pair', 
   const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(root, 'home') };
   const items = await planCleanup({ rules: [{ id: 'temp-old', dir: old, olderThanHours: 1, what: 'old', repos: 'pushed' }], guard, now: Date.now() + 48 * 3_600_000 });
   assert.deepEqual(items.map((i) => path.basename(i.path)), ['plain']);
+});
+
+test('w11022: a remote that is this computer by its own name, in the folder or gone, is no proof either', async (t) => {
+  const { s, out } = place(t);
+  const [a, b] = pair(s);
+  const why = () => unpushedWorkWhy(a, undefined, 0, s);
+  const slashed = b.replace(/\\/g, '/').replace(/^(?!\/)/, '/');
+  for (const url of [`file://localhost${slashed}`, `ssh://me@localhost:22${slashed}`, slashed.replace(/^\/(?=[a-z]:)/i, '').replace(/\.git$/, '')]) {
+    git(a, 'remote', 'set-url', 'origin', url);
+    assert.match((await why()) ?? '', /2 commits on no remote/, url);
+  }
+  // A bare % in a file URL is taken as written: it threw, and the finished clone was never judged.
+  const odd = path.join(out, '100%', 'o.git');
+  git(out, 'init', '-q', '--bare', odd);
+  git(a, 'push', '-q', odd, 'main');
+  git(a, 'remote', 'set-url', 'origin', `file://${odd.replace(/\\/g, '/').replace(/^(?!\/)/, '/')}`);
+  assert.equal(await why(), undefined);
+  // The folder it was pushed to is removed: what it is known to have had is nowhere now.
+  fs.rmSync(odd, { recursive: true, force: true });
+  assert.match((await why()) ?? '', /2 commits on no remote/);
+});
+
+test('w11022: the sweep of a session\'s own folder sees clones at any depth, bare ones, and such pairs', async (t) => {
+  const { root, s, out } = place(t);
+  pair(path.join(s, 'x', 'y'));
+  git(s, 'clone', '-q', '--bare', path.join(s, 'x', 'y', 'a'), 'only.git');
+  pair(s);
+  fs.mkdirSync(path.join(s, 'build'));
+  git(out, 'init', '-q', '--bare', 'd.git');
+  const d = repo(path.join(s, 'deep', 'done'));
+  git(d, 'remote', 'add', 'origin', path.join(out, 'd.git'));
+  git(d, 'push', '-q', '-u', 'origin', 'main');
+  const plan = await planSessionSweep({ dir: s, step: 2, root, guard: { home: path.join(root, 'home'), inUse: [], keep: [] }, settings: { graceMin: 10, cloneKeepHours: 6, quietMin: 0 } });
+  const of = (l: { path: string }[]) => l.map((i) => path.basename(i.path)).sort();
+  assert.deepEqual(of(plan.items), ['build', 'deep']);
+  assert.deepEqual(of(plan.listed), ['a', 'b.git', 'only.git', 'x']);
 });
