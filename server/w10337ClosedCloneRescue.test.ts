@@ -225,12 +225,12 @@ test('w10337: a delete cut short is finished by a later pass', async (t) => {
   assert.equal(w.s.rescues, 0);
 });
 
-test('w10337: the clones that need another one', (t) => {
+test('w10337: the clones that need another one', async (t) => {
   const w = world(t);
   const all = ['shared', 'plain'].map((n) => path.join(w.root, n));
   git(w.root, 'clone', '-q', '--shared', w.clone, all[0]!);
   git(w.root, 'clone', '-q', w.remote, all[1]!);
-  assert.deepEqual(dependents(w.clone, [w.clone, ...all]), [all[0]]);
+  assert.deepEqual(await dependents(w.clone, [w.clone, ...all]), [all[0]]);
 });
 
 test('w10337: only a rescue that names no gap counts as saved', () => {

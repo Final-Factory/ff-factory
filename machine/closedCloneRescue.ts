@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { Borrowers, gitWalk, lenders } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -64,48 +65,16 @@ const real = (p: string) => {
 const isBare = (dir: string) => !fs.existsSync(path.join(dir, '.git')) && ['HEAD', 'objects', 'refs'].every((n) => fs.existsSync(path.join(dir, n)));
 
 /** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
-export function dependents(dir: string, all: readonly string[]): string[] {
-  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && (norm(x) === norm(d) || within(x, d))));
-  return all.filter((o) => {
-    if (norm(o) === norm(dir)) return false;
-    const dot = isBare(o) ? o : path.join(o, '.git');
-    const objects = path.join(dot, 'objects');
-    const file = fs.statSync(dot, { throwIfNoEntry: false })?.isFile() ? /^gitdir:\s*(.+)$/m.exec(read(dot))?.[1] : undefined;
-    const paths = [
-      ...(file ? [path.resolve(o, file.trim())] : []),
-      ...read(path.join(objects, 'info', 'alternates')).split(/\r?\n/).filter(Boolean).map((l) => path.resolve(objects, l.trim())),
-      ...[...read(path.join(dot, 'config')).matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim())),
-    ];
-    return paths.some(inDir);
-  });
+export async function dependents(dir: string, all: readonly string[]): Promise<string[]> {
+  const inDir = (p: string) => [p, real(p)].some((x) => x && [dir, real(dir)].some((d) => d && within(x, d)));
+  const out: string[] = [];
+  for (const o of all) {
+    if (norm(o) === norm(dir)) continue;
+    const urls = [...read(path.join(isBare(o) ? o : path.join(o, '.git'), 'config')).matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim()));
+    if ([...(await lenders(o)), ...urls].some(inDir)) out.push(o);
+  }
+  return out;
 }
-
-/**
- * Every folder under `top` that holds a .git or is a bare repository, in build folders and in other clones too, down to `depth`.
- * `cut`: some folder was never looked at (the walk ran out of `entries`, or could not read one), so a clone may be missing from
- * the list. With `skip`, the look around the workers' temp folders (sandboxes, build slots, light folders): not into the folders
- * it names, into a clone it found, or below `depth`, none of which makes it cut.
- */
-export async function gitFolders(top: string, depth = 12, entries = 1_000_000, skip?: (dir: string) => boolean): Promise<{ dirs: string[]; cut: boolean }> {
-  const dirs: string[] = [];
-  let cut = false;
-  const walk = async (dir: string, left: number): Promise<void> => {
-    if (skip && left < 0) return;
-    const names = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => undefined);
-    if (!names || (entries -= names.length) < 0 || left < 0) return void (cut = true);
-    if (names.some((n) => n.name === '.git') || ['HEAD', 'objects', 'refs'].every((x) => names.some((n) => n.name === x))) {
-      dirs.push(dir);
-      if (skip) return;
-    }
-    for (const n of names) if (n.isDirectory() && n.name !== '.git' && !skip?.(path.join(dir, n.name))) await walk(path.join(dir, n.name), left - 1);
-  };
-  await walk(top, depth);
-  return { dirs, cut };
-}
-
-/** Folders outside the workers' temp folders that hold no clone and hundreds of thousands of files. */
-const HEAVY = /^(?:library|node_modules|target|temp|obj)$/i;
-const AROUND_DEPTH = 6;
 
 /**
  * What the clone holds, in a form that changes with any edit: refs, stashes, index, and each changed or untracked file's size and
@@ -189,6 +158,8 @@ export interface ClosedClonesDeps {
   log: (line: string) => void;
   /** Save and remove; false only says what would go. */
   act: boolean;
+  /** The look for clones that borrow from another, shared with the delete rules (w11049). */
+  borrowers?: Borrowers;
   seen?: CloneMemo;
   now?: () => number;
   /** No clone is begun past this time: the next pass goes on. */
@@ -206,7 +177,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     if (line && seen.get(dir)?.said !== line) d.log(line);
     seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
   };
-  let every: { dirs: string[]; cut: boolean } | undefined;
+  const borrowers = d.borrowers ?? new Borrowers({ roots: () => [d.root, ...d.tempRoots] });
   for (const session of workerFolders(d.closed, d.tempRoots, d.root)) {
     if (late()) break;
     if (!d.still(session)) continue;
@@ -237,26 +208,15 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         const what = `a closed worker's clone ${dir} (${(bytes / 1e9).toFixed(2)} GB, ${work})`;
         const stays = (why: string) => say(dir, `${what} stays: ${why}`);
         // Any clone in the install folder may borrow from this one, so all of them are looked for, once a pass.
-        if (!every) {
-          every = { dirs: [], cut: false };
-          for (const t of d.tempRoots) {
-            const g = await gitFolders(t);
-            every.dirs.push(...g.dirs);
-            every.cut ||= g.cut;
-          }
-          const temps = new Set(d.tempRoots.map(norm));
-          const g = await gitFolders(d.root, AROUND_DEPTH, 1_000_000, (p) => temps.has(norm(p)) || HEAVY.test(path.basename(p)));
-          every.dirs.push(...g.dirs);
-          every.cut ||= g.cut;
-        }
-        const inner = await gitFolders(dir);
+        const every = await borrowers.repos();
+        const inner = await gitWalk([dir]);
         // The stopped-worker rule took its files out (pausedClones.ts): they come back first, so all below sees the whole clone.
         const emptied = fs.existsSync(path.join(dir, CLONE_NOTE));
-        const user0 = dependents(dir, every.dirs)[0];
+        const user0 = (await dependents(dir, every.dirs))[0];
         const odd =
           d.guard(dir) ??
           structureWhy(dir) ??
-          (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : inner.cut || every.cut ? 'not every folder could be looked at for clones that need it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
+          (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : inner.cut || every.cut ? `not every folder could be looked at for clones that need it: ${inner.cut ?? every.cut}` : user0 ? `another clone lives off it (${user0})` : undefined) ??
           (emptied ? undefined : await lookWhy(dir)) ??
           (await wouldMiss(dir, d.lfs ?? hasLfs));
         if (odd) {
