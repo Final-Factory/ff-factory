@@ -652,6 +652,8 @@ export type FromDaemon =
       lightRetire?: boolean;
       /** w8913 S3: it starts and supervises child daemons for the projects this machine is assigned to (`project_assign`). An older portal ignores it. */
       childDaemons?: boolean;
+      /** w10802: this daemon is a child daemon started and rolled by its parent daemon on the hub (skipped by cell MachineRollout). */
+      childManaged?: boolean;
       /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */
       fullProfileChild?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */

@@ -309,29 +309,89 @@ export function findUv(env: NodeJS.ProcessEnv = process.env, home = os.homedir()
  * bucket of uv 0.11 and 0.12 and theirs those of 0.13.10 (the bucket names differ): the uvx agents run, the warm-up that fills
  * their cache and the prune of it must be one uv.
  */
+/**
+ * w10802: Memoize a pinned tool lookup so a hit is kept for the process lifetime, while a miss is re-checked after
+ * `recheckMs` (default 60 s), matching agentPythonLookup and pinnedNodeDecision. Eliminates permanent `null` memoization
+ * when a tool is placed after daemon startup (e.g. via `worker.ts tools` or a background sync) without needing a daemon restart.
+ */
+export function pinnedToolLookup<T>(
+  find: (why: (w: string) => void) => T | undefined,
+  d: {
+    now?: () => number;
+    recheckMs?: number;
+    onHit?: (found: T, wasMiss: boolean) => void;
+    onFirstMiss?: (why: string) => void;
+  } = {},
+): () => T | undefined {
+  const now = d.now ?? (() => performance.now());
+  const recheckMs = d.recheckMs ?? 60_000;
+  let memo: T | null | undefined;
+  let missAt = 0;
+  return () => {
+    if (memo === undefined || (memo === null && now() - missAt >= recheckMs)) {
+      let why = 'not found';
+      const found = find((w) => (why = w));
+      const before = memo;
+      memo = found ?? null;
+      missAt = now();
+      if (found !== undefined) d.onHit?.(found, before === null);
+      else if (before === undefined) d.onFirstMiss?.(why);
+    }
+    return memo ?? undefined;
+  };
+}
+
+/** Optional parent tool locations for light child daemons (w10802): resolves the machine's single shared pinned tool cache. */
+export type PinnedToolParents = {
+  /** Parent daemon's worker root (Windows `<parentRoot>\tools\<name>`). */
+  parentRoot?: string;
+  /** Parent daemon's appDir / read-only codeAppDir (macOS/Linux `<parentAppDir>/<tool>-<version>`). */
+  parentAppDir?: string;
+};
+
+type PinnedBinDeps = PinnedToolParents & {
+  ready?: (root: string) => { ok: boolean; why: string };
+  isFile?: (p: string) => boolean;
+  why?: (why: string) => void;
+};
+
 export function pinnedUv(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): { uv: string; uvx: string } | undefined {
   const no = (why: string) => {
     d.why?.(why);
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedUvReady(x)))(root);
-    if (!r.ok) return no(r.why);
-    const dir = agentUvDir(root);
-    return { uv: path.win32.join(dir, 'uv.exe'), uvx: path.win32.join(dir, 'uvx.exe') };
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedUvReady(x));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) {
+        const dir = agentUvDir(rRoot);
+        return { uv: path.win32.join(dir, 'uv.exe'), uvx: path.win32.join(dir, 'uvx.exe') };
+      }
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned uv ${PINNED_UV.version} for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true);
-  const uv = path.join(appDir, DAEMON_UV_FOLDER, 'uv');
-  const uvx = path.join(appDir, DAEMON_UV_FOLDER, 'uvx');
-  const missing = [uv, uvx].filter((p) => !isFile(p));
-  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { uv, uvx };
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastMissing: string[] = [];
+  for (const dir of dirs) {
+    const uv = path.join(dir, DAEMON_UV_FOLDER, 'uv');
+    const uvx = path.join(dir, DAEMON_UV_FOLDER, 'uvx');
+    const missing = [uv, uvx].filter((p) => !isFile(p));
+    if (!missing.length) return { uv, uvx };
+    lastMissing = missing;
+  }
+  return no(`no file at ${lastMissing.join(' or ')}`);
 }
 
 /**
@@ -343,27 +403,9 @@ export function pinnedGh(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): string | undefined {
-  const no = (why: string) => {
-    d.why?.(why);
-    return undefined;
-  };
-  if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedGhReady(x)))(root);
-    return r.ok ? path.win32.join(agentGhDir(root), 'bin', 'gh.exe') : no(r.why);
-  }
-  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned gh ${PINNED_GH.version} for ${platform}`);
-  const isFile = d.isFile ?? ((p: string) => {
-    try {
-      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
-    } catch {
-      return false;
-    }
-  });
-  const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
-  return isFile(gh) ? gh : no(`no file at ${gh}`);
+  return pinnedBin({ name: 'gh', version: PINNED_GH.version, winDir: agentGhDir, ready: pinnedGhReady, folder: DAEMON_GH_FOLDER }, root, appDir, platform, d);
 }
 
 /**
@@ -376,30 +418,10 @@ export function pinnedAgy(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): string | undefined {
-  const no = (why: string) => {
-    d.why?.(why);
-    return undefined;
-  };
-  if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedAgyReady(x)))(root);
-    return r.ok ? path.win32.join(agentAgyDir(root), 'bin', 'agy.exe') : no(r.why);
-  }
-  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned agy ${PINNED_AGY.version} for ${platform}`);
-  const isFile = d.isFile ?? ((p: string) => {
-    try {
-      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
-    } catch {
-      return false;
-    }
-  });
-  const agy = path.join(appDir, DAEMON_AGY_FOLDER, 'bin', 'agy');
-  return isFile(agy) ? agy : no(`no file at ${agy}`);
+  return pinnedBin({ name: 'agy', version: PINNED_AGY.version, winDir: agentAgyDir, ready: pinnedAgyReady, folder: DAEMON_AGY_FOLDER }, root, appDir, platform, d);
 }
-
-type PinnedBinDeps = { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void };
 
 /** What pinnedAgy does, for a tool whose one program is `<folder>/bin/<name>` (`.exe` on Windows, in `<root>\tools\<name>`). */
 function pinnedBin(
@@ -414,9 +436,16 @@ function pinnedBin(
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? t.ready)(root);
-    return r.ok ? path.win32.join(t.winDir(root), 'bin', `${t.name}.exe`) : no(r.why);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? t.ready;
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) return path.win32.join(t.winDir(rRoot), 'bin', `${t.name}.exe`);
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned ${t.name} ${t.version} for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => {
@@ -426,8 +455,14 @@ function pinnedBin(
       return false;
     }
   });
-  const exe = path.join(appDir, t.folder, 'bin', t.name);
-  return isFile(exe) ? exe : no(`no file at ${exe}`);
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastExe = '';
+  for (const dir of dirs) {
+    const exe = path.join(dir, t.folder, 'bin', t.name);
+    if (isFile(exe)) return exe;
+    lastExe = exe;
+  }
+  return no(`no file at ${lastExe}`);
 }
 
 /**

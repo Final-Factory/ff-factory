@@ -841,6 +841,7 @@ const cellCensus = cfg.cellMode ? new CellCensusStore(cfg.cellMode.project, mach
 const cellMachineUpdates = cfg.cellMode
   ? new CellMachineUpdates({
       project: cfg.cellMode.project,
+      dataDir: cfg.dataDir,
       machine: (id) => store.machines.get(id),
       canLink: (id) => machines.canLink(id),
       linkProblem: (id) => machines.sshProblem(id),
@@ -1791,8 +1792,8 @@ if (!hubOnlySkips('host health') && cfg.hostGuard.pollSeconds > 0) {
 }
 if (!auth.hasUsers()) console.warn(cfg.cellMode ? 'No people yet: the hub sends them (PUT /internal/people).' : 'No users yet. Create one on this machine: node server/user.ts <username>');
 const cutOff = agents.boot();
-// agents.boot() starts neither in a cell (server/agents.ts).
-if (cfg.cellMode) offInCell.push('ops worker', 'machine rollout', 'AutoDeploy');
+// agents.boot() starts no ops worker in a cell; MachineRollout runs link-only for standalone cell machines (w10802).
+if (cfg.cellMode) offInCell.push('ops worker', 'AutoDeploy');
 // Once, on the first start with w643: requests queued with a note naming what they wait on become Blocked on it, and the
 // dispatcher gets the before and after of every open and stalled request (data/w643-migration.md).
 runWaitsMigration({
@@ -3764,7 +3765,14 @@ route('POST', '/api/machines/join', async (req) => {
 });
 route('POST', '/api/machines/([\\w-]+)/redeploy', async (req, [id]) => {
   const b = await readJson<{ force?: boolean }>(req);
-  return machines.deployMachine({ id, force: !!b.force });
+  const prev = store.machines.get(id.trim().toLowerCase());
+  if (prev?.root) {
+    throw new HttpError(
+      400,
+      `${prev.id} is a worker root install (${prev.root}): it cannot be redeployed over ssh via /redeploy. Update it over its daemon's link (ops_worker machine_update or automatic rollout after a portal deploy), or run the worker installer's update on the machine itself.`,
+    );
+  }
+  return machines.redeployMachine(id, !!b.force);
 });
 
 route('POST', '/api/machines/([\\w-]+)/daemon', async (req, [id]) => {

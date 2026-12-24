@@ -336,9 +336,10 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   // stdout (once on the Windows runner, run 48520748743, w8971): wait for the whole line before reading it.
   for (const end = Date.now() + 10_000; !/cell mode \(gizmo\): off: .*\n/.test(cell.log()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
   const off = /cell mode \(gizmo\): off: (.*?)\r?\n/.exec(cell.log())?.[1] ?? '';
-  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
+  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
     assert.ok(off.split('; ').includes(name), `§4.8: ${name} is off in a cell (${off})`);
   }
+  assert.ok(!off.split('; ').includes('machine rollout'), `w10802: machine rollout is enabled in a cell (link-only) (${off})`);
   for (const line of ['Max: ', 'intake: started', 'ops worker started', 'trustProxy is false and machineLinkTailnet is enforce']) assert.ok(!cell.log().includes(line), `no "${line}" in a cell's log`);
   const c = `http://127.0.0.1:${cell.port}`;
   const toCell = (method: string, p: string, user: string, body?: unknown, over: Record<string, string> = {}) =>

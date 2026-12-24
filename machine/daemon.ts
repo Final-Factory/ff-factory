@@ -235,7 +235,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
@@ -818,6 +818,10 @@ export interface DaemonConfig {
   rpcKeyFile?: string;
   /** w8946: true when a full-profile child daemon shares its parent's <root> (game sandboxes/Unity in place). */
   sharedRoot?: boolean;
+  /** w10802: parent daemon's worker root for light child daemons to resolve the machine's shared Windows pinned tool cache (<parentRoot>\tools\*). */
+  parentRoot?: string;
+  /** w10802: parent daemon's appDir (read-only codeAppDir) for light child daemons to resolve the machine's shared macOS/Linux pinned tools. */
+  parentAppDir?: string;
 }
 
 /** How long a relocated daemon dials only its new URL (tests shorten it). */
@@ -4984,6 +4988,8 @@ export class Daemon {
       lightRetire: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
       ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
+      // w10802: this daemon is a child daemon managed and rolled by its parent daemon on the hub.
+      ...(this.cfg.parentAdmission ? { childManaged: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
       ...(this.children ? { cellSecrets: true } : {}),
       ...(this.cfg.root ? { steamUpload: true, steamInstall: true } : {}),
@@ -6696,15 +6702,17 @@ export class Daemon {
     });
   }
   private pinnedUvMemo?: { uv: string; uvx: string } | null;
-  private pinnedGhMemo?: string | null;
-  private pinnedAgyMemo?: string | null;
-  private pinnedShellcheckMemo?: string | null;
-  private pinnedGitleaksMemo?: string | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
   private pinnedNodeMemo?: string | null;
   private pinnedNodeMissAt = 0;
+  /** w10802: parent tool locations for light child daemons so pinned tools resolve the machine's single shared cache. */
+  private pinnedToolParents(): { parentRoot?: string; parentAppDir?: string } {
+    const parentRoot = this.cfg.parentRoot;
+    const parentAppDir = this.cfg.parentAppDir ?? (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined);
+    return { ...(parentRoot ? { parentRoot } : {}), ...(parentAppDir ? { parentAppDir } : {}) };
+  }
   /**
    * w7004: on Mac and Linux, the installer's pinned node (agentNode.ts pinnedPosixNode: scripts/worker/tools.sh puts it at
    * <root>/daemon/node-<version>), which goes first on the agents' PATH and which the drift check reads; undefined (Windows,
@@ -6776,52 +6784,51 @@ export class Daemon {
     return this.pinnedClaudeDirMemo ?? undefined;
   }
   /**
-   * w7004 step 4: the gh this daemon process and its agents run, decided once (sharedCaches.ts pinnedGh) and logged: the
+   * w7004 step 4 / w10802: the gh this daemon process and its agents run (sharedCaches.ts pinnedGh) and logged: the
    * pinned gh once it is placed, else the computer's, as before. It also becomes trustedGh's answer here (useDaemonGh).
+   * A miss is re-checked every 60 s (like pinnedNodeDecision and agentPythonDir) so placing gh after startup is picked up without restart.
    */
-  private pinnedGhDecision(): string | undefined {
-    if (this.pinnedGhMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedGh(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedGhMemo = found ?? null;
-      useDaemonGh(found);
-      log(found ? `gh: the pinned gh ${PINNED_GH.version} at ${found} (w7004)` : `gh: the pinned gh is not placed here yet (${why}); keeping the gh on PATH`);
-    }
-    return this.pinnedGhMemo ?? undefined;
-  }
+  private readonly pinnedGhDecision = pinnedToolLookup<string>(
+    (why) => pinnedGh(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      onHit: (found) => {
+        useDaemonGh(found);
+        log(`gh: the pinned gh ${PINNED_GH.version} at ${found} (w7004)`);
+      },
+      onFirstMiss: (why) => {
+        useDaemonGh(undefined);
+        log(`gh: the pinned gh is not placed here yet (${why}); keeping the gh on PATH, looking again each minute it is asked for`);
+      },
+    },
+  );
   /**
-   * w8014: Google's pinned Antigravity CLI (agy), decided once (sharedCaches.ts pinnedAgy) and logged: its folder goes on
-   * agents' PATH once it is placed; else none, and a plain `agy` finds whatever PATH holds, as before. The daemon never runs it.
+   * w8014 / w10802: Google's pinned Antigravity CLI (agy) (sharedCaches.ts pinnedAgy): its folder goes on agents' PATH once
+   * it is placed; else none, and a plain `agy` finds whatever PATH holds. A miss is re-checked every 60 s so placing agy
+   * after daemon startup is picked up without a daemon restart.
    */
-  private pinnedAgyDecision(): string | undefined {
-    if (this.pinnedAgyMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedAgy(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedAgyMemo = found ?? null;
-      log(found ? `agy: the pinned Antigravity CLI ${PINNED_AGY.version} at ${found} (w8014)` : `agy: the pinned Antigravity CLI is not placed here yet (${why})`);
-    }
-    return this.pinnedAgyMemo ?? undefined;
-  }
-  /** w8987: the pinned ShellCheck, decided once (sharedCaches.ts pinnedShellcheck) and logged, as pinnedAgyDecision: its folder goes on agents' PATH once it is placed. */
-  private pinnedShellcheckDecision(): string | undefined {
-    if (this.pinnedShellcheckMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedShellcheck(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedShellcheckMemo = found ?? null;
-      log(found ? `shellcheck: the pinned ShellCheck ${PINNED_SHELLCHECK.version} at ${found} (w8987)` : `shellcheck: the pinned ShellCheck is not placed here yet (${why})`);
-    }
-    return this.pinnedShellcheckMemo ?? undefined;
-  }
-  /** w8987: the pinned gitleaks, the same way (sharedCaches.ts pinnedGitleaks). */
-  private pinnedGitleaksDecision(): string | undefined {
-    if (this.pinnedGitleaksMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedGitleaks(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
-      this.pinnedGitleaksMemo = found ?? null;
-      log(found ? `gitleaks: the pinned gitleaks ${PINNED_GITLEAKS.version} at ${found} (w8987)` : `gitleaks: the pinned gitleaks is not placed here yet (${why})`);
-    }
-    return this.pinnedGitleaksMemo ?? undefined;
-  }
+  private readonly pinnedAgyDecision = pinnedToolLookup<string>(
+    (why) => pinnedAgy(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      onHit: (found) => log(`agy: the pinned Antigravity CLI ${PINNED_AGY.version} at ${found} (w8014)`),
+      onFirstMiss: (why) => log(`agy: the pinned Antigravity CLI is not placed here yet (${why}); looking again each minute it is asked for`),
+    },
+  );
+  /** w8987 / w10802: the pinned ShellCheck (sharedCaches.ts pinnedShellcheck), re-checking misses every 60 s. */
+  private readonly pinnedShellcheckDecision = pinnedToolLookup<string>(
+    (why) => pinnedShellcheck(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      onHit: (found) => log(`shellcheck: the pinned ShellCheck ${PINNED_SHELLCHECK.version} at ${found} (w8987)`),
+      onFirstMiss: (why) => log(`shellcheck: the pinned ShellCheck is not placed here yet (${why}); looking again each minute it is asked for`),
+    },
+  );
+  /** w8987 / w10802: the pinned gitleaks (sharedCaches.ts pinnedGitleaks), re-checking misses every 60 s. */
+  private readonly pinnedGitleaksDecision = pinnedToolLookup<string>(
+    (why) => pinnedGitleaks(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      onHit: (found) => log(`gitleaks: the pinned gitleaks ${PINNED_GITLEAKS.version} at ${found} (w8987)`),
+      onFirstMiss: (why) => log(`gitleaks: the pinned gitleaks is not placed here yet (${why}); looking again each minute it is asked for`),
+    },
+  );
   /**
    * w7004: the rustc and cargo the baseline probe runs (sharedCaches.ts pinnedRust), decided once and logged: the pinned
    * toolchain once it is placed, else undefined and the probe asks the PATH. Warn-only: nothing else runs them. The Windows
@@ -6852,7 +6859,7 @@ export class Daemon {
   private pinnedUvDecision(): { uv: string; uvx: string } | undefined {
     if (this.pinnedUvMemo === undefined) {
       let why = 'not found';
-      const found = pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      const found = pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why: (w) => (why = w) });
       this.pinnedUvMemo = found ?? null;
       log(found ? `uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)` : `uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`);
     }

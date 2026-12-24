@@ -1048,6 +1048,37 @@ async function syncSource(l: Layout, from: string) {
   await must('checking out the installer revision', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', head]);
 }
 
+/**
+ * w10802: Lightweight pinned-binary sync for Windows installs and updates (matching macOS/Linux `placePinnedTools`),
+ * ensuring `uv`, `gh`, and `agy` stay in sync across `PINNED_*` bumps without waiting for a separate `tools` run.
+ * Failures log a WARNING and never block the daemon update.
+ */
+export async function syncWindowsPinnedTools(
+  root: string,
+  d: {
+    exec?: typeof exec;
+    say?: (s: string) => void;
+    owner?: string;
+    giveTo?: (owner: string, paths: string[]) => Promise<void>;
+    platform?: NodeJS.Platform;
+  } = {},
+): Promise<void> {
+  const runExec = d.exec ?? exec;
+  const logSay = d.say ?? say;
+  const platform = d.platform ?? process.platform;
+  const give = d.giveTo ?? giveTo;
+  for (const fn of [ensureAgentUv, ensureAgentGh, ensureAgentAgy]) {
+    try {
+      const placed = await fn(root, { exec: runExec, say: logSay, platform });
+      if (placed?.status === 'installed' && d.owner) {
+        await give(d.owner, [placed.dir]).catch((e) => logSay(`WARNING: could not give ${placed.dir} to ${d.owner}: ${(e as Error).message}`));
+      }
+    } catch (e) {
+      logSay(`WARNING: pinned tool sync failed (${(e as Error).message}); continuing daemon update`);
+    }
+  }
+}
+
 async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe: { node?: string; claude?: string; sid?: string; home: string }) {
   // w6603: the daemon runs on the agents' pinned node, its own copy in the daemon's folder; when that cannot be placed, on
   // the node it had (never no node), and the line says so.
@@ -1059,6 +1090,9 @@ async function installDaemonWin(o: InstallOptions, l: Layout, id: string, probe:
   // w6899: the daemon's own pinned Python, which it runs bench_queue.py and pr_evidence.py with (evidenceGate.ts
   // trustedPython). When it cannot be placed the line says so and the daemon finds a python on its PATH as before.
   await ensureDaemonPython(l.daemon, { exec, say, platform: process.platform });
+  // w10802: lightweight pinned-binary sync (uv, gh, agy) matching macOS/Linux placePinnedTools so a Windows update past a
+  // PINNED_AGY/GH/UV bump never strands the daemon with a mismatched stamp.
+  await syncWindowsPinnedTools(l.root, { owner: o.owner });
   const config = JSON.stringify(daemonJson(o, l, id, probe.claude), null, 2);
   const service = { task: o.service, only: true };
   const tgz = path.join(os.tmpdir(), `ff-worker-${process.pid}.tgz`);

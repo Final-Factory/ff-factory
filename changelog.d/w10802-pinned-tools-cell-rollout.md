@@ -1,0 +1,6 @@
+- **Self-healing pinned tools & cell auto-rollout (`w10802`, Track A PR 3 from `w10796`)**:
+  - Re-check pinned tool misses (`agy`, `gh`, `shellcheck`, `gitleaks`) every 60 s in `machine/daemon.ts`, eliminating permanent `null` memoization and mandatory post-tools daemon restarts.
+  - Sync lightweight pinned binaries (`uv`, `gh`, `agy`) during Windows `worker.ts` install/update (matching macOS/Linux `placePinnedTools`).
+  - Pass `parentRoot` / `parentAppDir` to light child daemons so pinned tools resolve the machine's single shared pinned tool cache on Windows, macOS, and Linux.
+  - Re-enable `MachineRollout` (daemon link-only, `noSsh`-safe) in `cellMode` for standalone cell machines while skipping child-managed daemons rolled by their parent daemon.
+  - Return HTTP 400 with an actionable error on `POST /api/machines/:id/redeploy` for worker-root installs; persist `CellMachineUpdates` jobs across cell restarts and raise `DEFAULT_MAX_WAIT_MS` to match `ROLLOUT_LIMITS.toolsLinkMs`.
