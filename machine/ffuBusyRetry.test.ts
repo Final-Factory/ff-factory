@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { FfuBusyRetry, busySlotsOf, type FfuBusyRetryMode } from './ffuBusyRetry.ts';
+import { KEPT_SAID_MS, FfuBusyRetry, busySlotsOf, type FfuBusyRetryMode } from './ffuBusyRetry.ts';
 import type { CleanupItem, CleanupRun } from '../server/cleanup.ts';
 import { STALE_OUTPUT_DEFAULTS, type StalePlan } from '../server/staleOutput.ts';
 
@@ -26,7 +26,7 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
   assert.deepEqual(busySlotsOf(undefined, ROOT), []);
 });
 
-function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean }) {
+function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean; keeps?: string[] }) {
   let now = 1_000_000_000_000;
   const planned: string[][] = [];
   const removed: CleanupItem[][] = [];
@@ -42,6 +42,7 @@ function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off';
     },
     remove: async (items): Promise<CleanupRun> => {
       removed.push(items);
+      if (o.keeps) return { removed: [], failed: items.map((i) => ({ path: i.path, why: o.keeps!.length > 1 ? o.keeps!.shift()! : o.keeps![0]! })), bytes: 0 };
       return { removed: items.map((i) => ({ path: i.path, bytes: 1e9, rule: i.rule, why: i.why })), failed: [], bytes: items.length * 1e9 };
     },
     size: async (items) => items.map((i) => ({ path: i.path, bytes: 2e9, rule: i.rule, why: i.why })),
@@ -152,4 +153,25 @@ test('w6290: maybeTick re-checks at most every retryMinutes', async () => {
   x.advance(5);
   await x.r.maybeTick();
   assert.equal(x.planned.length, 2);
+});
+
+test('w10337: tryNow re-checks a slot no pass has noted, at once, and off and warn do nothing', async () => {
+  const x = rig({ mode: 'on', plans: [{ items: [inc('slot1')], listed: [] }] });
+  await x.r.tryNow(['slot1']);
+  assert.deepEqual([x.planned, x.removed.length], [[['slot1']], 1]);
+  for (const mode of ['off', 'warn'] as const) {
+    const y = rig({ mode, plans: [] });
+    assert.equal(await y.r.tryNow(['slot1']), undefined);
+    assert.deepEqual([y.planned, y.r.watched()], [[], []]);
+  }
+});
+
+test('w10337: entries kept again for the same reason are said once in 15 min, a new reason at once, and the slot stays watched', async () => {
+  const x = rig({ mode: 'on', keeps: ['kept: pid 7 runs in it', 'kept: pid 812 runs in it', 'kept: EACCES'], plans: [1, 2, 3, 4, 5].map(() => ({ items: [inc('slot1')], listed: [] })) });
+  const said: number[] = [];
+  for (let i = 0; i < 4; i++) await x.r.tryNow(['slot1']), said.push(x.lines.length);
+  assert.deepEqual([said, x.records.length, x.r.watched()], [[1, 1, 2, 2], 2, ['slot1']]);
+  x.advance(KEPT_SAID_MS / 60_000);
+  await x.r.tryNow(['slot1']);
+  assert.equal(x.lines.length, 3);
 });

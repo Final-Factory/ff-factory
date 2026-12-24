@@ -99,6 +99,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   writeCleanupFacts: 'skip-when-paused-quiet',
   'ffuRetry.tick': 'skip-when-paused-quiet',
   'ffuFloorRetry.tick': 'skip-when-paused-quiet',
+  'slotGrowthStop.tick': 'skip-when-paused-quiet',
   // A ci_runners change (setPlan) and the gate's changes look at the runners by themselves while this is skipped.
   'ciRunnerScale.tick': 'skip-when-paused-quiet',
 };

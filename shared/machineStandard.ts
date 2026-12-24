@@ -84,6 +84,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuSlotLowMode: '"trim"',
   // w10337: unset reads on (server/installLeftovers.ts runnerFirstSettings).
   ffuFloorMode: '"on"',
+  // w10337: unset reads warn (machine/slotGrowthStop.ts).
+  slotGrowthStopMode: '"warn"',
   deadSlotCacheMode: '"on"',
   // w10379: unset reads warn (machine/slotCaches.ts idleSlotCacheFloorMode).
   idleSlotCacheFloorMode: '"warn"',

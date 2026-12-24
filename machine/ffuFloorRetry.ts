@@ -33,6 +33,11 @@ export class FfuFloorRetry {
     this.d = d;
   }
 
+  /** Runs now, or is due at its next minute: another sweep of the slots leaves it the turn (machine/slotGrowthStop.ts). */
+  get turn(): boolean {
+    return this.ticking || (this.d.now?.() ?? Date.now()) - this.lastTick >= FFU_FLOOR_RETRY_MINUTES * 60_000;
+  }
+
   /** Called every minute (the daemon's timers). Answers what it removed, undefined when it did not run. */
   async maybeTick(): Promise<CleanupRun | undefined> {
     const now = this.d.now?.() ?? Date.now();
