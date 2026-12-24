@@ -401,19 +401,21 @@ export function sessionsPart(kept: SessionInfo[], revs: SessionRevs, since: numb
 }
 
 /**
- * Where a state's bytes go, for the log (w5861): its biggest top-level fields, and the biggest fields of its sessions,
- * in KB of JSON. One stringify of each part: call it rarely (pageStateSizes in index.ts, at most once an hour).
+ * Where a state's bytes go, for the log (w5861): its biggest top-level fields, and the biggest fields of its sessions and
+ * (w10772) of its requests, in KB of JSON. One stringify of each part: call it rarely (pageStateSizes in index.ts, at most once an hour).
  */
 export function stateSizes(state: object, top = 6): string {
   const kb = (n: number) => `${Math.round(n / 1024)}KB`;
   const parts = Object.entries(state).map(([k, v]) => [k, JSON.stringify(v ?? null).length] as const);
   parts.sort((a, b) => b[1] - a[1]);
-  const sessions = (state as { sessions?: unknown }).sessions;
-  const byField = new Map<string, number>();
-  if (Array.isArray(sessions)) {
-    for (const s of sessions) for (const [k, v] of Object.entries(s as object)) byField.set(k, (byField.get(k) ?? 0) + k.length + 4 + JSON.stringify(v ?? null).length);
-  }
-  const fields = [...byField].sort((a, b) => b[1] - a[1]).slice(0, top);
-  const n = Array.isArray(sessions) ? sessions.length : 0;
-  return `${parts.slice(0, top).map(([k, b]) => `${k} ${kb(b)}`).join(', ')}; ${n} sessions, by field: ${fields.map(([k, b]) => `${k} ${kb(b)}`).join(', ')}`;
+  const list = (fields: (readonly [string, number])[], n: number) => fields.slice(0, n).map(([k, b]) => `${k} ${kb(b)}`).join(', ');
+  const byField = (rows: unknown[], n: number) => {
+    const sizes = new Map<string, number>();
+    for (const r of rows) for (const [k, v] of Object.entries(r as object)) sizes.set(k, (sizes.get(k) ?? 0) + k.length + 4 + JSON.stringify(v ?? null).length);
+    return list([...sizes].sort((a, b) => b[1] - a[1]), n);
+  };
+  const { sessions, work } = state as { sessions?: unknown; work?: unknown };
+  const ofSessions = Array.isArray(sessions) ? sessions : [];
+  const ofWork = Array.isArray(work) && work.length ? `; ${work.length} requests, by field: ${byField(work, 2 * top)}` : '';
+  return `${list(parts, top)}; ${ofSessions.length} sessions, by field: ${byField(ofSessions, top)}${ofWork}`;
 }

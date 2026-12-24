@@ -289,7 +289,7 @@ message:
   and cleared at sign-out. The first socket of such a load sends the copy's `have` and `parts` (with `u=<login>`, so the
   server takes them only for that person), and its `page socket open ... why=first` line shows `changed` with a small
   size. Before w6763 lothsahn's fresh loads took 1.4-10.3 s to ready (median 3.2 s, 4.3-4.6 MB first state, 2026-11-27/28).
-- `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>` (w5861): where the first
+- `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>; <n> requests, by field: <request fields with KB>` (w5861, w10772): where the first
   state's bytes go, at most once an hour (server/pageState.ts, `stateSizes`). The page's sessions leave out the fields no
   page code reads and, for a session no shown request names and idle 3 days, its last report (`pageSession`); since
   w5907 the finished sessions older than 3 days that nothing shown names are left out (`keepsOnPage`).
@@ -326,7 +326,7 @@ those seconds went, measured, not guessed:
   (Funnel or tailscaled, before the portal saw the request); a big `at the page` is the way out after the kernel.
 - In parentheses, on the slow sent line (1 s or more) or else on the ready line: `deflate queued <ms>, ran <ms> in <n>
   chunks <in>KB to <out>KB` (ws's permessage-deflate of the first state: its zlib limiter, then zlib on libuv's thread
-  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB (`PAGE_DEFLATE`, server/connectTiming.ts) after the first readings showed 77 chunks of a 22 s handoff; `not deflated` under the 16 KB threshold), `kernel <ms>` (from
+  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB after the first readings showed 77 chunks of a 22 s handoff, and 4 MB since w10772, so a first state is 1 or 2 chunks (`PAGE_DEFLATE`, server/connectTiming.ts); `not deflated` under the 16 KB threshold), `kernel <ms>` (from
   the deflate's end to the write callback: a full socket buffer, tailscaled reading slowly), `pool lag <ms>, loop turn <ms>`
   (a no-op fs.stat and a setImmediate at the open: the first minus the second is the wait for a free pool thread), and
   `cpu{vm <n>% of <c> cores, steal <n>%, node <n>%, tailscaled <n>%}` over that connect's own seconds (/proc; a process's

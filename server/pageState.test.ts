@@ -77,6 +77,11 @@ test('w5861: stateSizes names the biggest parts and session fields', () => {
   assert.match(line, /^sessions 5KB, me 0KB; 1 sessions, by field: lastResult 5KB, id 0KB$/);
 });
 
+test('w10772: the size line says which fields of the requests the bytes are in', () => {
+  const line = stateSizes({ sessions: [], work: [{ id: 'w1', brief: 'x'.repeat(3000), log: ['y'.repeat(9000)] }, { id: 'w2', log: ['z'.repeat(9000)] }] });
+  assert.match(line, /; 2 requests, by field: log 18KB, brief 3KB, id 0KB$/);
+});
+
 test('w5907: the page gets on open the sessions it shows, and leaves the old finished ones on the server', () => {
   const old = PAGE_SESSION_KEEP_MS + 60_000;
   const named = new Set(['named']);
