@@ -1287,10 +1287,12 @@ export class Agents {
         return h ? this.keepIdle(h, true, !!h.info.machineId && machines.canSaveWork(h.info.machineId)) : 'gone';
       },
       queued: (id) => sessions.hasQueued(id),
-      stopLive: (id, why) => {
+      agentsFull: (m, coming) => machines.capFull(m, true, coming),
+      queuedSince: (id) => Date.parse(sessions.queued().find((q) => q.id === id)?.at ?? '') || undefined,
+      stopLive: (id, why, folder) => {
         const h = sessions.sessions.get(id);
         if (!h) return;
-        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so its sandbox can take other work meanwhile (w640). Its history is kept: its check-in, or a message, resumes it.` });
+        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so ${folder ? 'its folder can go if everything in it is saved elsewhere (w10897)' : 'its sandbox can take other work meanwhile (w640)'}. Its history is kept: its check-in, or a message, resumes it${folder ? ', in a new folder if this one went' : ''}.` });
         h.stop(true);
       },
       stopEditor: (m, sb) => machines.unity(m, 'stop', false, sb),
@@ -1822,6 +1824,8 @@ export class Agents {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
+    // w10897: until its daemon reports the turn it still reads idle, and a stop on purpose drops the message for good.
+    if (this.machines.turnComing(s)) return 'a message to it was just sent';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
     return undefined;
