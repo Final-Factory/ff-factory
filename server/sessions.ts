@@ -473,6 +473,8 @@ export interface SessionHandle {
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
+  /** w11146: when the portal last stopped it on purpose (epoch ms; 0: never since the portal started); agents on machines only. */
+  readonly stoppedAt?: number;
   decide(requestId: string, allow: boolean, message?: string): boolean;
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;

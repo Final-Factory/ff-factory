@@ -62,7 +62,7 @@ import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../serve
 import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
-import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
+import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
@@ -148,6 +148,10 @@ export interface ProcEnv {
    * carries (a runner started from a worker's shell inherits its FF_SESSION_ID). Read only when asked (`readEnvs` ci).
    */
   ci?: boolean;
+  /** w11174: FF_TEST_OWNER as it stands: whose test run it is part of (machine/nodeOrphans.ts testOwner). */
+  owner?: string;
+  /** w11174: how `session` was found when its own FF_SESSION_ID did not say it; only in a read with `owner`. */
+  by?: 'test' | 'scope';
 }
 
 /** w4047: a program a worker started for a person (`ff-leftovers launch`): the marker, and no session of its own. */
@@ -983,10 +987,13 @@ export class LeftoverReaper {
       if (!e.session) return 'no worker session';
       if (e.session === d.ownSession?.()) return `the daemon's own session ${e.session}`;
       if (d.sparedSessions?.().has(e.session)) return `session ${e.session}, which is spared`;
+      // Its scope names the worker alone, not the root or the daemon: the portal must count that worker as this daemon's.
+      if (e.by === 'scope') return d.sessionKnown(e.session) ? undefined : `session ${e.session}, which this daemon does not know`;
       const ours = (!d.root || !!e.root) && sameRoot(e.root, d.root, d.platform) && (!d.scope || e.scope === d.scope) && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
       return ours ? undefined : `session ${e.session} of another daemon`;
     };
     const stopped: Candidate[] = [];
+    const found = new Map<number, string>();
     const sessions = new Set<string>();
     for (const pid of judged) {
       const p = byPid.get(pid)!;
@@ -1005,6 +1012,7 @@ export class LeftoverReaper {
       const kind = kindOf(p, d.platform, topBatch);
       if (kind === 'server' || kind === 'editor' || kind === 'unity-worker') continue;
       stopped.push({ p, kind, session: e.session, sandbox: e.sandbox, via: 'env' });
+      if (e.by) found.set(pid, e.by === 'test' ? ', named by its test run' : ', named by its agent scope');
     }
     this.nodeForeign = foreignNow;
     for (const s of sessions) {
@@ -1089,7 +1097,7 @@ export class LeftoverReaper {
         if (!passes) break;
       }
       if (kept) say(p, kept[0], `${by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above' : 'below'} it)`} ${kept[1]}`);
-      else if (mode !== 'end') say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}: ${x.why}`);
+      else if (mode !== 'end') say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}${found.get(p.pid) ?? ''}: ${x.why}`);
       else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
     }
     const out: Ended[] = [];
@@ -1192,7 +1200,7 @@ export class LeftoverReaper {
 
 // ---------------------------------------------------------------- the real machine
 
-const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT)=(.*)$/;
+const WANT = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT|FF_TEST_OWNER)=(.*)$/;
 
 /**
  * w3714: whether a process's FF_WORKER_ROOT is this daemon's root. Either unknown (a process of a worker from before
@@ -1220,6 +1228,8 @@ export function envFrom(entries: Iterable<string>): ProcEnv {
       if (m[2]) o.person = m[2];
     } else if (m[1] === 'FF_TIMED_RUN') {
       if (m[2]) o.run = m[2];
+    } else if (m[1] === 'FF_TEST_OWNER') {
+      if (m[2]) o.owner = m[2];
     } else if (m[1] === 'FF_UNITY_MCP') {
       if (m[2]) o.mcp = m[2];
     } else if (m[1] === 'FF_DAEMON_GIT') {
@@ -1240,7 +1250,7 @@ export function macEnvLine(line: string): { pid: number; env: ProcEnv } | undefi
   const m = /^\s*(\d+)\s+(.*)$/.exec(line);
   if (!m) return undefined;
   const env: ProcEnv = {};
-  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
+  for (const x of m[2].matchAll(/(?:^|\s)(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT|FF_TEST_OWNER)=(\S+)/g)) Object.assign(env, envFrom([`${x[1]}=${x[2]}`]));
   return { pid: Number(m[1]), env };
 }
 
@@ -1296,7 +1306,7 @@ export function winEnvScript(pids: number[], ci = false, unread = false, git = f
   const unreadArm = unread ? " elseif (-not $b -and (Get-Process -Id $id -ErrorAction SilentlyContinue)) { [pscustomobject]@{ pid = [int]$id; unread = $true } }" : '';
   return [
     `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
-    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=')${ciTest}${gitTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; scope = $m['FF_DAEMON_SCOPE']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']${ciField}${gitField} } }${unreadArm} }`,
+    `$out = foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b -and ($b.Contains('FF_SESSION_ID=') -or $b.Contains('FF_FOR_PERSON=') -or $b.Contains('FF_TEST_OWNER=')${ciTest}${gitTest})) { $m = @{}; foreach ($kv in $b.Split([char]0)) { if ($kv -match '^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_FOR_PERSON|FF_TIMED_RUN|FF_UNITY_MCP|FF_DAEMON_GIT|FF_TEST_OWNER)=(.*)$') { $m[$matches[1]] = $matches[2] } }; [pscustomobject]@{ pid = [int]$id; session = $m['FF_SESSION_ID']; sandbox = $m['FF_SANDBOX_ID']; machine = $m['FF_MACHINE_ID']; root = $m['FF_WORKER_ROOT']; scope = $m['FF_DAEMON_SCOPE']; person = $m['FF_FOR_PERSON']; run = $m['FF_TIMED_RUN']; mcp = $m['FF_UNITY_MCP']; owner = $m['FF_TEST_OWNER']${ciField}${gitField} } }${unreadArm} }`,
     `@($out) | ConvertTo-Json -Compress`,
   ].join('\n');
 }
@@ -1306,15 +1316,21 @@ export function winEnvScript(pids: number[], ci = false, unread = false, git = f
  * whose environment holds GITHUB_ACTIONS or RUNNER_TRACKING_ID, marked `ci`, with or without FF variables.
  * `unread` (w5768): filled with each pid that still runs but whose environment could not be read (Linux: an error other
  * than the process being gone, such as EACCES; a Mac: a `ps -E` line with no environment; Windows: a live process whose
- * block was refused), and with it a failed `ps -E` throws. A caller that ends processes spares those (machine/workerCaps.ts).
+ * block was refused), and with it a failed `ps -E` throws. `owner` (w11174): a process that names no session but whose test
+ * run or agent scope does is given that one, marked `by`; only the pass over the daemon's node asks for it. A caller that ends processes spares those (machine/workerCaps.ts).
  */
-export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { ci?: boolean; unread?: Set<number>; git?: boolean } = {}): Promise<Map<number, ProcEnv>> {
+export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { ci?: boolean; unread?: Set<number>; owner?: boolean; git?: boolean } = {}): Promise<Map<number, ProcEnv>> {
+  const whose = (e: ProcEnv, pid: number): ProcEnv => {
+    if (opts.owner) return withOwner(e, platform === 'linux' ? () => cgroupOf(pid) : undefined);
+    delete e.owner;
+    return e;
+  };
   const out = new Map<number, ProcEnv>();
   if (!pids.length) return out;
   if (platform === 'linux') {
     for (const pid of pids) {
       try {
-        const e = envFrom(fs.readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0'));
+        const e = whose(envFrom(fs.readFileSync(`/proc/${pid}/environ`, 'latin1').split('\0')), pid);
         if (e.session || e.person || (opts.git && e.git)) out.set(pid, e);
       } catch (err) {
         // gone, or another user's: only a process that is gone (ENOENT, ESRCH) was read as having nothing
@@ -1330,6 +1346,7 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
     if (opts.unread && r.code !== 0) throw new Error(`ps -E failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
     for (const line of r.stdout.split('\n')) {
       const x = macEnvLine(line);
+      if (x) x.env = whose(x.env, x.pid);
       if (x && want.has(x.pid) && (x.env.session || x.env.person || (opts.git && x.env.git))) out.set(x.pid, x.env);
       // ps shows no environment for a process it may not read: every tool of a worker carries HOME or PATH
       else if (x && want.has(x.pid) && !/\s(HOME|PATH)=/.test(line)) opts.unread?.add(x.pid);
@@ -1338,10 +1355,14 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
   }
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winEnvScript(pids, !!opts.ci, !!opts.unread, !!opts.git)], { timeoutMs: 120_000 });
   if (r.code !== 0) throw new Error(`reading process environments failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; scope?: string; person?: string; run?: string; mcp?: string; git?: string; ci?: boolean; unread?: boolean }>(r.stdout, 'the Windows process environments')) {
+  for (const x of parsePsJson<{ pid: number; session?: string; sandbox?: string; machine?: string; root?: string; scope?: string; person?: string; run?: string; mcp?: string; git?: string; owner?: string; ci?: boolean; unread?: boolean }>(r.stdout, 'the Windows process environments')) {
     if (x.unread) opts.unread?.add(Number(x.pid));
     else if (opts.ci && x.ci) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.root ? { root: x.root } : {}), ci: true });
     else if (x.session || x.person || (opts.git && x.git)) out.set(Number(x.pid), { ...(x.session ? { session: x.session } : {}), ...(x.sandbox ? { sandbox: x.sandbox } : {}), ...(x.machine ? { machine: x.machine } : {}), ...(x.root ? { root: x.root } : {}), ...(x.scope ? { scope: x.scope } : {}), ...(x.person ? { person: x.person } : {}), ...(x.run ? { run: x.run } : {}), ...(x.mcp ? { mcp: x.mcp } : {}), ...(x.git ? { git: x.git } : {}) });
+    else if (opts.owner && x.owner) {
+      const e = whose({ owner: x.owner }, Number(x.pid));
+      if (e.session) out.set(Number(x.pid), e);
+    }
   }
   return out;
 }
@@ -2319,7 +2340,7 @@ export function unmountText(r: { cleared: string[]; left: Mount[] }, out: (s: st
 }
 
 /** A worker's variables that say it owns a process, or hold its credentials: never handed to a person's program (w4047). */
-const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
+const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
 
 /**
  * w4047: the environment of a program a worker starts for a person. On Ben's m5 (w4046) the Epic Games Launcher a worker
