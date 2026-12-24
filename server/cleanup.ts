@@ -1368,7 +1368,7 @@ export class FailedLeftoverCache {
 /** A remote URL as a local folder, or undefined for a network URL (https, ssh, git@host:path). */
 export function localRemotePath(url: string, base: string): string | undefined {
   // This computer by its own name is a folder too (w11022), but a server may also listen there, for which the path means another
-  // place: only a path that is there counts. `file://server/share` is a folder only on Windows.
+  // place: only a path that is there counts, or was (its parent folder stands). `file://server/share` is a folder only on Windows.
   const own = /^(?:(file|ssh|git\+ssh):\/\/(?:[^@/]*@)?(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)|(?:[^@/:]*@)?(?:localhost|127\.0\.0\.1|\[::1\]):(?=\/|[a-z]:))/i.exec(url);
   if (/^file:\/\//i.test(url) || own) {
     let p = own ? url.slice(own[0].length) : url.replace(/^file:\/\//i, '');
@@ -1380,7 +1380,7 @@ export function localRemotePath(url: string, base: string): string | undefined {
     if (/^\/?[a-z]:[\\/]/i.test(p)) p = p.replace(/^\//, '');
     else if (!p.startsWith('/')) p = process.platform === 'win32' ? `\\\\${p.replace(/\//g, '\\')}` : `/${p}`;
     p = asGitFinds(p);
-    return !own || own[1]?.toLowerCase() === 'file' || fs.existsSync(p) ? p : undefined;
+    return !own || own[1]?.toLowerCase() === 'file' || fs.existsSync(p) || (path.dirname(path.dirname(p)) !== path.dirname(p) && fs.existsSync(path.dirname(p))) ? p : undefined;
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return undefined;
   if (!/^[a-z]:[\\/]/i.test(url) && /^[^/\\]+:/.test(url)) return undefined; // scp-like git@host:path
@@ -1406,10 +1406,10 @@ function holdsObjects(p: string): boolean {
   if (!isRepoAt(p)) return false;
   try {
     const git = isBareRepo(p) ? p : path.join(p, '.git');
-    if (isFile(git)) return true; // a worktree: its repository is asked through it
+    if (isFile(git)) return !linkedToNothing(p); // a worktree: its repository is asked through it
     if (!fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim()) return false;
     const objects = path.join(git, 'objects');
-    return fs.existsSync(path.join(objects, 'info', 'alternates')) || fs.readdirSync(objects).some((n) => n !== 'info' && fs.readdirSync(path.join(objects, n)).length > 0);
+    return fs.existsSync(path.join(objects, 'info', 'alternates')) || fs.readdirSync(objects, { withFileTypes: true }).some((e) => e.isDirectory() && e.name !== 'info' && fs.readdirSync(path.join(objects, e.name)).length > 0);
   } catch {
     return false;
   }
@@ -1462,11 +1462,16 @@ async function remoteRows(base: string, git: (...a: string[]) => Promise<string>
     return best ? best.to + url.slice(best.from.length) : url;
   };
   const whole = (url: string): string => localRemotePath(url, base) ?? url;
+  // A path a rule rewrites is judged too while there is a repository at it.
+  const asWritten = (u: string): string[] => {
+    const p = localRemotePath(u, base);
+    return p && isRepoAt(p) ? [u] : [];
+  };
   const names = [...by.keys()];
   return [...by].map(([name, r]) => ({
     name,
     configured: r.url,
-    all: [...new Set([...r.url, ...r.pushurl].flatMap((u) => (rewrite(u, true) === u ? [rewrite(u, false)] : [rewrite(u, false), rewrite(u, true)])).map(whole))],
+    all: [...new Set([...r.url, ...r.pushurl].flatMap((u) => [...asWritten(u), rewrite(u, false), ...(rewrite(u, true) === u ? [] : [rewrite(u, true)])]).map(whole))],
     plain:
       !/[*?[\\]/.test(name) &&
       !names.some((n) => n !== name && n.startsWith(`${name}/`)) &&

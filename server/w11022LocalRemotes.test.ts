@@ -219,6 +219,13 @@ test('w11022: a remote that is this computer by its own name, in the folder or g
   git(a, 'remote', 'add', 'gh', '/nowhere/r.git');
   git(a, 'config', 'url.https://github.com/Final-Factory/.insteadOf', '/nowhere/');
   assert.equal(await why(), undefined);
+  git(a, 'remote', 'remove', 'gh');
+  fs.writeFileSync(path.join(odd, 'objects', '.DS_Store'), 'x');
+  assert.equal(await why(), undefined, 'a stray file among its objects');
+  // Gone from under its parent folder: no server is meant.
+  git(a, 'remote', 'set-url', 'origin', `ssh://localhost${out.replace(/\\/g, '/').replace(/^(?!\/)/, '/')}/was.git`);
+  assert.match((await why()) ?? '', /2 commits on no remote/);
+  git(a, 'remote', 'set-url', 'origin', `file://${odd.replace(/\\/g, '/').replace(/^(?!\/)/, '/')}`);
   // The folder it was pushed to is emptied, then removed: what it is known to have had is nowhere now.
   for (const left of ['objects', '.']) {
     fs.rmSync(path.join(odd, left), { recursive: true, force: true });
