@@ -9831,7 +9831,7 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
             }));

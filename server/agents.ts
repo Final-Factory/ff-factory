@@ -1267,7 +1267,7 @@ export class Agents {
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),
-      retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
+      retireLight: (id, sb, loose) => machines.deleteLightFolder(id, sb, false, true, undefined, loose),
       soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),
       pass: (run) => {
         this.workByWorker = workByWorker(this.store.work.values());
@@ -14497,5 +14497,5 @@ export function quietChatRule(n: string): string {
 /** w10659: what the next worker of a request is told of a light folder retired while its worker waited. */
 export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): string {
   if (r.retired === 'asked') return `its light agent folder ${r.sandbox} was being checked for a clean-up while it waited: it is deleted only when all its work is on its remotes, else it is still there`;
-  return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, all of it on its remotes: ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
+  return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, each on its remote or where this says: ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
 }
