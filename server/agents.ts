@@ -1223,7 +1223,7 @@ export class Agents {
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
       retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
-      soon: () => void setTimeout(() => !this.closed && this.placeAgain.tick(), 5000).unref?.(),
+      soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),
       pass: (run) => {
         this.workByWorker = workByWorker(this.store.work.values());
         this.waitLivePass = {};
@@ -1260,6 +1260,7 @@ export class Agents {
       saveWork: (m, sb, branch, message, sessionId) => machines.saveWork(m, sb, branch, message, sessionId ? this.githubTokenFor(m, sessionId, `saving ${sessionId}'s work`) : undefined, this.pushHold(m, branch)),
       // w3507: game sandboxes go out by priority (server/priorityReclaim.ts).
       pressure: () => this.reclaimPressure(),
+      workQueued: (id) => this.store.work.get(id)?.status === 'queued',
       failedStarts: () => this.failedStartPressure(),
       pairWants: () => this.pairWants(),
       priorityOf: (info) => topPriority(this.openWorkOf(info).map((w) => w.priority)),
@@ -1326,7 +1327,7 @@ export class Agents {
     }, 60_000);
     ffuMoveTick.unref?.();
     this.ticks.push(ffuMoveTick);
-    this.placeAgainTick = setInterval(() => this.placeAgain.tick(), 60_000);
+    this.placeAgainTick = setInterval(() => this.releasePass(), 60_000);
     this.placeAgainTick.unref?.();
     this.ticks.push(this.placeAgainTick);
     this.timers = new Timers(
@@ -3385,6 +3386,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     while (this.inFlight.size) await Promise.all([...this.inFlight]);
   }
 
+  /** One release pass (PlaceAgain.tickSliced), the event loop free between its stretches (w10866). */
+  private releasePass(): void {
+    void this.placeAgain.tickSliced().catch((e: Error) => console.warn(`place again: the release pass failed: ${e.message}`));
+  }
+
   /**
    * Stop every timer this started (w3746): its ticks, the orchestrators' timers, the pending wakes (their file kept), the ops
    * worker's and the rollout's. A test calls it before it removes the data folder: a release pass that fired after the
@@ -3393,6 +3399,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   close() {
     this.closed = true;
+    this.placeAgain.close();
     for (const t of this.ticks) clearInterval(t);
     this.timers.stop();
     this.waker.close();

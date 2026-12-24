@@ -34,6 +34,7 @@ import type { SaveResult } from './saveWork.ts';
 import { unityInstanceName } from '../shared/unityInstance.ts';
 import type { WorkPriority } from '../shared/types.ts';
 import { PREEMPT_STANDS_MS, RECLAIM_STANDS_MS, outrankedOn, pickReclaim, preemptNotice, preemptResume, protectedUntil, rankOf, topPriority, type Pressure, type SandboxHolders } from './priorityReclaim.ts';
+import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 
 /**
@@ -566,6 +567,8 @@ export interface PlaceAgainDeps {
    * Read once a pass: claims() and answer() read the pass's copy, since computing it reads free(), which reads claims().
    */
   pressure?: () => readonly Pressure[];
+  /** w10866: whether request `id` is still Queued, asked again when the pass let the event loop go after it picked a sandbox for it. */
+  workQueued?: (id: string) => boolean;
   /** w6432: requests whose start failed a moment ago (Agents.failedStartPressure), as pressure on the computer they were started on. */
   failedStarts?: () => readonly Pressure[];
   /**
@@ -668,6 +671,11 @@ export class PlaceAgain {
   private pressureNow: readonly Pressure[] = [];
   /** w3588: the pass's Queued pair runs that one free sandbox would start (PlaceAgainDeps.pairWants). */
   private pairsNow: readonly PairWant[] = [];
+  /** w10866: a sliced pass is under way; another was asked for meanwhile; its stretches so far; the portal closed. */
+  private passing = false;
+  private passAgain = false;
+  private stretch = 0;
+  private closed = false;
   /** w3507: sandboxes being taken for queued work, by request id. */
   private readonly reclaims = new Map<string, Reclaim>();
   /** w3507: "<machine>/<sandbox>" to when a reclaim of it lapsed without freeing it: another is tried (RECLAIM_STANDS_MS). */
@@ -898,7 +906,60 @@ export class PlaceAgain {
    * when its check-in nears and that is still free. Returns what it did, for the log and tests.
    */
   tick(): string[] {
-    return this.withClaimsMemo(() => (this.d.pass ? this.d.pass(() => this.releasePass()) : this.releasePass()));
+    if (this.passing) {
+      this.passAgain = true;
+      return [];
+    }
+    return this.passFacts(() => runWhole(this.releaseSteps()));
+  }
+
+  /**
+   * w10866: tick() in stretches with the event loop free between them, as the portal runs it: whole, it held the loop 0.8 to
+   * 1.1 s several times an hour on 2026-12-24. Each stretch reads the claims and the ledger's index again, and each session
+   * is read again before it is acted on. Passes never overlap: one asked for during another runs after it.
+   */
+  async tickSliced(ms = PLACES_SLICE.ms): Promise<string[]> {
+    if (this.passing) {
+      this.passAgain = true;
+      return [];
+    }
+    this.passing = true;
+    try {
+      return await runSliced(this.releaseSteps(), ms, (fn) => {
+        this.stretch++;
+        return this.passFacts(fn);
+      });
+    } finally {
+      this.passing = false;
+      if (this.passAgain && !this.closed) {
+        this.passAgain = false;
+        setImmediate(() => void this.tickSliced(ms).catch((e: Error) => console.warn(`place again: the release pass failed: ${e.message}`)));
+      }
+    }
+  }
+
+  /** The portal closes: a release pass under way does no more. */
+  close(): void {
+    this.closed = true;
+  }
+
+  /** Runs `fn` with the facts a release pass reads worked out once: each machine's claims and the ledger by worker. */
+  private passFacts<T>(fn: () => T): T {
+    return this.withClaimsMemo(() => (this.d.pass ? this.d.pass(fn) : fn()));
+  }
+
+  /**
+   * w10866: whether a sandbox picked to be freed in an earlier stretch of this pass is still to be: the work it is for still
+   * waits, and what its holder does is still less urgent and still lets it go.
+   */
+  private reclaimStands(r: Reclaim, s: SessionInfo, sb: MachineSandbox, byId: ReadonlyMap<string, SessionInfo>): boolean {
+    if (r.resume) {
+      const resuming = byId.get(r.resume);
+      if (!resuming || !this.resumeWant(resuming)) return false;
+    } else if (this.d.workQueued && !this.d.workQueued(r.work)) return false;
+    const mine = this.d.priorityOf?.(s);
+    if (mine && rankOf(mine) >= rankOf(r.priority)) return false;
+    return r.preempt || !this.d.reclaimHold?.(s, sb);
   }
 
   /**
@@ -938,14 +999,27 @@ export class PlaceAgain {
     }
   }
 
-  private releasePass(): string[] {
+  /** The release pass's steps: it lets go before each session that may be acted on and between its sweeps (w10866). */
+  private *releaseSteps(): Generator<void, string[]> {
     const did: string[] = [];
     const freed = new Set<string>();
     let stoppedDue = false;
     const byMachine = new Map<string, PlaceFacts>();
     const targets = this.reclaimPass(did);
-    for (const s of [...this.d.sessions()]) {
-      if (s.kind !== 'worker' || !s.machineId || !s.machineSandbox) continue;
+    const placed = (s: SessionInfo) => s.kind === 'worker' && !!s.machineId && !!s.machineSandbox;
+    const picked = this.stretch;
+    let stretch = this.stretch;
+    let byId = new Map([...this.d.sessions()].map((s) => [s.id, s]));
+    for (const id of [...byId.values()].filter(placed).map((s) => s.id)) {
+      yield;
+      if (this.closed) return did;
+      if (stretch !== this.stretch) {
+        stretch = this.stretch;
+        byMachine.clear();
+        byId = new Map([...this.d.sessions()].map((s) => [s.id, s]));
+      }
+      const s = byId.get(id);
+      if (!s?.machineId || !s.machineSandbox) continue;
       const m = this.d.machine(s.machineId);
       const sb = m?.sandboxes?.find((x) => x.id === s.machineSandbox);
       if (!m || !sb) continue;
@@ -960,6 +1034,8 @@ export class PlaceAgain {
       if (s.placeReleased && staysReleased(s, live, f.now)) continue;
       // w5924: a light agent folder is its worker's own and holds no game sandbox: nothing to release for other work.
       if (isLight(sb) && !s.placeReleased) continue;
+      const target = targets.get(s.id);
+      if (target && stretch !== picked && !this.reclaimStands(target, s, sb, byId)) targets.delete(s.id);
       const step = releaseStep(s, sb, { ...f, workOver: this.d.workOver(s), ciWait: this.d.ciWait?.(s), waitOn: this.d.waitOn?.(s), keepLive: live ? this.d.keepLive(s.id) : undefined, liveHold: this.d.liveHold?.(s), pairHold: this.d.pairHold?.(s), claimedBy: s.placeReleased ? this.claimedBy(m.id, sb.id) : undefined, reclaim: targets.get(s.id)?.why, keep: s.placeReleased ? undefined : this.keepFor(s) });
       if (!step) continue;
       // Its sessions stay grouped (sessionsMemo): no step moves a worker to another machine or sandbox in the pass.
@@ -1001,9 +1077,11 @@ export class PlaceAgain {
         did.push(`${s.id} holds ${m.id}/${sb.id} again: its check-in is near`);
       }
     }
-    this.orphanSave(did);
-    this.settleRetired(did);
-    this.lightSweep(did);
+    for (const sweep of [() => this.orphanSave(did), () => this.settleRetired(did), () => this.lightSweep(did)]) {
+      yield;
+      if (this.closed) return did;
+      sweep();
+    }
     for (const line of did) console.log(`place again: ${line}`);
     // A worker stopped to release its sandbox is released by the next pass: do not leave that a minute away (w890).
     if (stoppedDue) this.d.soon?.();
@@ -1114,7 +1192,7 @@ export class PlaceAgain {
       const p = queued.get(s.preempted.for);
       const mid = BUSY.has(s.status) || s.pendingPermissions.length > 0;
       if (p && !mid && s.machineId && s.machineSandbox) {
-        const back: Reclaim = { work: p.work, priority: p.priority, machine: s.machineId, sandbox: s.machineSandbox, sessions: [s.id], at: now, preempt: true, why: `paused for urgent ${p.work}, which takes its sandbox (w3507)` };
+        const back: Reclaim = { work: p.work, priority: p.priority, machine: s.machineId, sandbox: s.machineSandbox, sessions: [s.id], at: now, preempt: true, why: `paused for urgent ${p.work}, which takes its sandbox (w3507)`, ...(p.resume ? { resume: p.resume } : {}) };
         out.set(s.id, back);
         continue;
       }
