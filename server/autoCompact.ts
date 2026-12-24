@@ -18,6 +18,12 @@
 // per-session timer, and its clock is the session's saved lastResultAt, so a portal restart loses nothing: the next turn's
 // end (a stopped orchestrator is never started just to compact) arms it again.
 //
+// LESS OFTEN (w10887, lothsahn: "Why are you compacting so often?"). Measured 2026-12-24, a busy orchestrator compacted
+// about 3 times an hour and the dispatcher 5: each summary carried the last one forward (up to 35,000 tokens), and the
+// next was due after 40,000 tokens of growth. A coordinator's summary now has a size to stay under (SUMMARY_MAX_CHARS) and
+// holds only what lives nowhere else, and under the hard limit the context grows by the whole threshold first
+// (growthNeeded).
+//
 // Workers too (w1469, lothsahn: "Build 1, 2 and 4: compact at ~200k, compact before long waits, trim the base"): a worker
 // compacts between turns once its context passes worker.compactAtTokens (200,000), and right after a turn that ends in a
 // long wait (a person, another request, a merge, a deploy, a check-in an hour away) once it passes
@@ -80,16 +86,27 @@ export const COMPACT_HOLD = 'its conversation is being compacted';
 export const SETTLE_MS = 2_000;
 
 /**
- * What a coordinator's summary leaves out (w2051): its brief, CLAUDE.md and the MEMORY.md index are loaded again after every
- * compaction, and list_work id shows a waiting card whole, so a summary that repeats them pays for them twice. Lothsahn's
- * orchestrator's summaries were 6-7k tokens and the dispatcher's 10-12k (portal coordinator_context, 2026-10-24, estimated).
+ * The size a coordinator's summary is asked to stay under (w10887), in characters: about 8,000 and 10,000 tokens (÷ 2.3,
+ * contextGrowth.ts). Measured 2026-12-24: with no size asked for, each summary carried the one before it forward and grew.
+ * A person's orchestrator had 58,772-81,377 characters (47% of the latest a list of messages long handled), the
+ * dispatcher's went from 19,850 to 60,604 in five hours, so each compaction left 55,000-73,000 tokens of the 150,000.
+ */
+export const SUMMARY_MAX_CHARS = { personal: 18_000, dispatcher: 23_000 } as const;
+
+/** How a coordinator's summary starts (w10887): written new, to a size, with only what lives nowhere else. */
+const freshSummary = (chars: number) =>
+  `Automatic compaction by FF Factory. Write the summary new, at most ${chars.toLocaleString('en-US')} characters in all, whatever sections you use: only what is still open or in force AND would be lost otherwise. An earlier summary here is raw material: drop what has closed since.`;
+
+/**
+ * What a coordinator's summary leaves out (w2051, w10887): its brief, CLAUDE.md and the MEMORY.md index are loaded again after
+ * every compaction, and list_work id shows a request and its waiting card whole, so a summary that repeats them pays twice.
  */
 export const LEAN_SUMMARY =
-  'Leave out what your brief, CLAUDE.md and memory already say (standing rules, how the tools work) and the full text of waiting cards and questions (mcp__sandboxes__list_work id has them): one line per open request, its question in a few words.';
+  'Under "All user messages" list only those not fully handled. Leave out: finished or answered things, results already reported, files and attachments of requests others work on, how tools work, and what your brief, CLAUDE.md, memory or mcp__sandboxes__list_work id already says. Say each thing once, each id with what it is.';
 
 /** What a person's orchestrator keeps across an automatic compaction: Claude Code's /compact focus. */
 export const PERSONAL_FOCUS =
-  `Automatic compaction by FF Factory. Keep, exactly: every request still open (its wNNN id, title, state, the worker session id, its sandbox or machine, PR numbers, and what it waits on); every question you asked your person that they have not answered, and every question of theirs you have not answered yet; decisions, approvals and holds, each with the person who gave it; timers, heartbeat and wake_me check-ins you set, and why; anything you promised to report or check. Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and mcp__sandboxes__list_work has the ledger. ${LEAN_SUMMARY}`;
+  `${freshSummary(SUMMARY_MAX_CHARS.personal)} Keep, exactly: every question you asked your person that they have not answered, and theirs you have not; decisions, approvals, holds and standing instructions still in force, in the person's own words, with who and when; what you promised to report, check or undo, and when; findings not told yet; timers, heartbeat and wake_me check-ins, and why; what you were in the middle of. One short line per open request you still act on: its id, what it is, what it waits on. ${LEAN_SUMMARY}`;
 
 /** What a worker keeps across an automatic compaction (w1469). */
 export const WORKER_FOCUS =
@@ -217,7 +234,7 @@ export function workerCompactionDue(info: Pick<SessionInfo, 'contextTokens' | 'l
 
 /** What the dispatcher keeps across an automatic compaction. */
 export const DISPATCHER_FOCUS =
-  `Automatic compaction by FF Factory. Keep, exactly: every open or queued request (its wNNN id, title, who asked, its state, the worker session id and sandbox or machine, PR numbers, and what it waits on: a slot, a check, a person); decisions, approvals, holds and priorities, each with the person who gave it; deploy and release checks in flight; timers you set and why; capacity facts you still rely on (which machine or slot is out, and since when). Keep every id with what it is. Finished work: one line each at most. Your memory folder is unchanged, and mcp__sandboxes__list_work has the ledger. ${LEAN_SUMMARY}`;
+  `${freshSummary(SUMMARY_MAX_CHARS.dispatcher)} Keep, exactly: decisions, approvals, holds and priorities still in force, in the person's own words, with who and when; every hold or limit on a machine; for a request not started, the brief you prepared, only what its ledger text lacks (who gets it, its order, override_duplicate, limits); work placed or moved whose start you have not seen; deploy and release checks in flight; what you promised to check, timers and why; capacity facts you still rely on, and since when. Other open requests: ids only, by state. ${LEAN_SUMMARY}`;
 
 export interface AutoCompactSettings {
   atTokens: number;
@@ -293,19 +310,31 @@ export function firedReason(due: AutoCompaction, ctx: number | undefined, s: Aut
 }
 
 /**
+ * How far the context grows past what the last compaction left before the next one is due (w10887). Half the threshold,
+ * so a conversation a compaction cannot bring under it is not compacted every few turns. While the quiet wait is in force
+ * (w1538) and the hard limit is not reached, the whole threshold: with half, a busy chat left at 65,000 tokens was due
+ * again at 105,000, four turns on, and any two quiet minutes compacted it. At the hard limit (atHardLimit) half again.
+ */
+export function growthNeeded(info: Pick<SessionInfo, 'contextTokens'>, s: AutoCompactSettings): number {
+  const quiet = (s.idleSeconds ?? 0) > 0 && (s.hardAtTokens ?? 0) > s.atTokens;
+  return quiet && !atHardLimit(info, s) ? s.atTokens : s.atTokens / 2;
+}
+
+/**
  * Whether this orchestrator's conversation is due for an automatic compaction now, by its measured context and its last
- * turn's cost: why (the chat line says it), or undefined. Not within MIN_TURNS_BETWEEN turns of the last compaction, and
- * the token trigger also waits until the context has grown by half the threshold past what the last one left, so a
- * conversation a compaction cannot bring under it is not compacted every few turns.
+ * turn's cost: why (the chat line says it), or undefined. The token trigger waits until the context has grown by
+ * growthNeeded past what the last compaction left. Neither trigger fires within MIN_TURNS_BETWEEN turns of the last one,
+ * except the token trigger at the hard limit (w10887): one long turn can fill the context again.
  */
 export function compactionDue(info: Pick<SessionInfo, 'contextTokens' | 'lastTurnCostUsd' | 'lastCompaction' | 'turns'>, s: AutoCompactSettings): AutoCompaction | undefined {
   const ctx = info.contextTokens;
   if (!ctx) return undefined;
   const last = info.lastCompaction;
-  if (last && info.turns - last.turns < MIN_TURNS_BETWEEN) return undefined;
-  if (s.atTokens > 0 && ctx >= s.atTokens && ctx >= (last?.after ?? 0) + s.atTokens / 2) return { trigger: 'tokens', reason: `the context passed ${num(s.atTokens)} tokens` };
+  const recent = !!last && info.turns - last.turns < MIN_TURNS_BETWEEN;
+  if (recent && !atHardLimit(info, s)) return undefined;
+  if (s.atTokens > 0 && ctx >= s.atTokens && ctx >= (last?.after ?? 0) + growthNeeded(info, s)) return { trigger: 'tokens', reason: `the context passed ${num(s.atTokens)} tokens` };
   const spent = info.lastTurnCostUsd ?? 0;
-  if (s.atTurnUsd > 0 && spent >= s.atTurnUsd && ctx >= COST_TRIGGER_MIN_TOKENS) return { trigger: 'cost', reason: `its last turn cost $${spent.toFixed(2)}, $${s.atTurnUsd.toFixed(2)} or more, with the context at ${num(ctx)} tokens` };
+  if (!recent && s.atTurnUsd > 0 && spent >= s.atTurnUsd && ctx >= COST_TRIGGER_MIN_TOKENS) return { trigger: 'cost', reason: `its last turn cost $${spent.toFixed(2)}, $${s.atTurnUsd.toFixed(2)} or more, with the context at ${num(ctx)} tokens` };
   return undefined;
 }
 
