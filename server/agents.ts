@@ -1245,7 +1245,7 @@ export class Agents {
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
-      lightSaving: (id, sb) => this.folderSaves.standing(id, sb),
+      lightSaving: () => this.folderSaves.standings(),
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),

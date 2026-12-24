@@ -521,6 +521,33 @@ const cleanText = (s: string, max: number) =>
     .trim()
     .slice(0, max);
 
+/** How long a refused connection counts against its address, and how many addresses the record holds (w8916). */
+const FAILURE_WINDOW_MS = 15 * 60_000;
+const MAX_FAILURE_ADDRESSES = 2000;
+/** The failures one address keeps: the lockout reads only whether there are more than 10. */
+const MAX_FAILURES_KEPT = 12;
+
+/**
+ * w8916 (security audit): one more refused connection from `ip`, and how many it has in the window. The record stays
+ * small whoever knocks: an address keeps its newest few failures, an address with none in the window is dropped, and
+ * past `maxAddresses` the addresses that failed longest ago go first.
+ */
+export function noteProviderFailure(failures: Map<string, number[]>, ip: string, now: number, maxAddresses = MAX_FAILURE_ADDRESSES): number {
+  const recent = (failures.get(ip) ?? []).filter((t) => now - t < FAILURE_WINDOW_MS);
+  recent.push(now);
+  // Re-inserted, so the map's order is oldest failure first.
+  failures.delete(ip);
+  failures.set(ip, recent.slice(-MAX_FAILURES_KEPT));
+  if (failures.size > maxAddresses) {
+    for (const [k, v] of failures) if (now - (v.at(-1) ?? 0) >= FAILURE_WINDOW_MS) failures.delete(k);
+    for (const k of failures.keys()) {
+      if (failures.size <= maxAddresses) break;
+      failures.delete(k);
+    }
+  }
+  return recent.length;
+}
+
 export class ProviderManager {
   readonly id = 'ffbox';
   readonly name = 'FFBox';
@@ -764,7 +791,6 @@ export class ProviderManager {
   /** Take over an HTTP upgrade to /provider. False when refused (the socket is already answered). */
   upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer, ip: string): boolean {
     const now = this.now();
-    const recent = (this.failures.get(ip) ?? []).filter((t) => now - t < 15 * 60_000);
     // end(), not destroy(): a reset right after the write can reach the connector before the status does, and
     // the status is what its backoff reads (401/403/429, docs/ffbox-connector-contract.md).
     const refuse = (status: string) => {
@@ -777,9 +803,7 @@ export class ProviderManager {
     // The token first (w5528, w5452 finding 20): a valid token gets in whatever the address's lockout, or anyone sending
     // bad requests from FFBox's address would keep the real connector out. The lockout only blocks bad tokens.
     if (!this.authenticate(req.headers.authorization)) {
-      recent.push(now);
-      this.failures.set(ip, recent);
-      if (recent.length > 10) return refuse('429 Too Many Requests');
+      if (noteProviderFailure(this.failures, ip, now) > 10) return refuse('429 Too Many Requests');
       console.warn(`provider ${this.id}: refused a connection from ${ip} (bad or missing token)`);
       return refuse('401 Unauthorized');
     }

@@ -127,6 +127,9 @@ function etagMatches(header: string | undefined, etag: string): boolean {
   return !!header && header.split(',').some((t) => t.trim().replace(/^W\//, '') === etag);
 }
 
+/** Whether `file` is `dir` or inside it: a folder beside `dir` whose name starts with `dir`'s is outside (w8916). */
+export const insideDir = (dir: string, file: string): boolean => file === dir || file.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+
 /** Serves a file of the built web UI; any other path is the app (index.html), except a missing bundle. */
 export async function serveStatic(webDir: string, req: http.IncomingMessage, url: URL, res: http.ServerResponse, brand?: WebBrand) {
   let file: string;
@@ -136,7 +139,7 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     res.writeHead(400, { 'content-type': 'text/plain' });
     return res.end('bad request');
   }
-  if (!file.startsWith(webDir)) {
+  if (!insideDir(path.normalize(webDir), file)) {
     res.writeHead(403, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ error: 'forbidden' }));
   }
