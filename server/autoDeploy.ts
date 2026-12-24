@@ -38,6 +38,8 @@ export const AUTO_DEPLOY_LIMITS = {
   tickMs: 60_000,
   /** No new commit on main for this long: the batch is closed. */
   quietMinutes: 15,
+  /** w10807: shortened quiet window when a merged PR in the batch belongs to a high/urgent/frantic ledger request. */
+  urgentQuietMinutes: 2,
   /** The oldest commit the portal does not run has waited this long: deploy what main has now, even if merges go on. */
   maxWaitMinutes: 60,
   /** How long the deploy's drain waits for busy turns (fff-update hands it to the server's restart). */
@@ -93,7 +95,7 @@ export interface AutoDeployDeps {
   dataDir: string;
   /** Config autoDeploy.enabled (default on), on the portal VM only, never in a dry run. */
   enabled: () => boolean;
-  settings?: () => { quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number };
+  settings?: () => { quietMinutes?: number; urgentQuietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number };
   /** The commit this portal runs (version.ts appVersion: short). */
   running: () => string | undefined;
   github: AutoDeployGithub;
@@ -103,6 +105,8 @@ export interface AutoDeployDeps {
   request: (o: { ref: string; reason: string; drainMinutes: number }) => void;
   /** The people of the ledger requests a pull request of this app belongs to. */
   peopleOf: (pr: number) => Requester[];
+  /** w10807: whether any ledger request linked to this pull request is high/urgent/frantic priority (fast-lane quiet window). */
+  urgentOf?: (pr: number) => boolean;
   /** One line to a person's own orchestrator. */
   tell: (person: Requester, text: string) => void;
   /** w2140: the deploy is held on failed CI of the head (every pass while it holds; the receiver says it once). */
@@ -172,6 +176,8 @@ export class AutoDeploy {
   state: AutoDeployState = { failed: [], history: [] };
   private running = false;
   private timer?: NodeJS.Timeout;
+  /** Cached prsBetween(from, to) for the current undeployed (running, head) pair so urgent fast-lane checks don't re-hit GitHub every minute. */
+  private batchPrs?: { from: string; to: string; prs: BatchPr[] };
 
   constructor(d: AutoDeployDeps) {
     this.d = d;
@@ -221,7 +227,23 @@ export class AutoDeploy {
   private settings() {
     const s = this.d.settings?.() ?? {};
     const num = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
-    return { quiet: num(s.quietMinutes, this.lim.quietMinutes), maxWait: num(s.maxWaitMinutes, this.lim.maxWaitMinutes), drain: Math.min(60, num(s.drainMinutes, this.lim.drainMinutes)) };
+    return {
+      quiet: num(s.quietMinutes, this.lim.quietMinutes),
+      urgentQuiet: num(s.urgentQuietMinutes, this.lim.urgentQuietMinutes),
+      maxWait: num(s.maxWaitMinutes, this.lim.maxWaitMinutes),
+      drain: Math.min(60, num(s.drainMinutes, this.lim.drainMinutes)),
+    };
+  }
+
+  private async readBatchPrs(from: string, to: string): Promise<BatchPr[] | undefined> {
+    if (this.batchPrs && this.batchPrs.from === from && this.batchPrs.to === to) return this.batchPrs.prs;
+    try {
+      const prs = await this.d.github.prsBetween(from, to);
+      this.batchPrs = { from, to, prs };
+      return prs;
+    } catch {
+      return undefined;
+    }
   }
 
   /** One pass. Exported through the class for tests; the timer calls it every minute. */
@@ -264,12 +286,24 @@ export class AutoDeploy {
       this.save();
     }
     if (this.state.failed.some((f) => sameCommit(f, head))) return this.wait(`the deploy of ${short(head)} failed; the next commit on main is deployed`);
-    const { quiet, maxWait, drain } = this.settings();
+    const { quiet, urgentQuiet, maxWait, drain } = this.settings();
     const quietFor = now - Date.parse(this.state.head.seenAt);
     const waited = now - Date.parse(this.state.waitingSince ?? this.state.head.seenAt);
-    const batchClosed = quietFor >= quiet * 60_000;
+    let cachedPrs: BatchPr[] | undefined;
+    let urgentPrs: BatchPr[] = [];
+    if (this.d.urgentOf) {
+      cachedPrs = await this.readBatchPrs(running, head);
+      urgentPrs = (cachedPrs ?? []).filter((p) => this.d.urgentOf?.(p.number));
+    }
+    const effectiveQuiet = urgentPrs.length ? Math.min(quiet, urgentQuiet) : quiet;
+    const batchClosed = quietFor >= effectiveQuiet * 60_000;
     const longest = waited >= maxWait * 60_000;
     if (!batchClosed && !longest) {
+      if (urgentPrs.length) {
+        return this.wait(
+          `batching (urgent fast-lane for ${urgentPrs.map((p) => `#${p.number}`).join(', ')}): main moved to ${short(head)} ${Math.floor(quietFor / 60_000)} min ago; it goes out after ${effectiveQuiet} min with no new merge`,
+        );
+      }
       return this.wait(`batching: main moved to ${short(head)} ${Math.floor(quietFor / 60_000)} min ago; it goes out after ${quiet} min with no new merge, or ${maxWait} min after the first commit the portal does not run`);
     }
     const ci = await this.d.github.ci(head);
@@ -277,8 +311,13 @@ export class AutoDeploy {
     if (ci.state !== 'green') return this.wait(`CI of ${short(head)}: ${ci.text}`);
     const busy = await this.d.busy();
     if (busy.length) return this.wait(`not now, it would cut off: ${busy.join('; ')}`);
-    const prs = await this.d.github.prsBetween(running, head).catch(() => [] as BatchPr[]);
-    const why = batchClosed ? `no new merge for ${Math.floor(quietFor / 60_000)} min` : `the first commit waited ${Math.floor(waited / 60_000)} min`;
+    const prs = cachedPrs ?? (await this.d.github.prsBetween(running, head).catch(() => [] as BatchPr[]));
+    const fastLane = urgentPrs.length > 0 && batchClosed && quietFor < quiet * 60_000;
+    const why = fastLane
+      ? `urgent fast-lane (${urgentPrs.map((p) => `#${p.number}`).join(', ')}): no new merge for ${Math.floor(quietFor / 60_000)} min`
+      : batchClosed
+        ? `no new merge for ${Math.floor(quietFor / 60_000)} min`
+        : `the first commit waited ${Math.floor(waited / 60_000)} min`;
     const reason = `auto-deploy${prs.length ? `: ${prs.map((p) => `#${p.number}`).join(', ')}` : ''}`;
     this.d.request({ ref: head, reason, drainMinutes: drain });
     this.state.requested = { sha: head, from: running, requestedAt: new Date(now).toISOString(), prs, why };

@@ -16,7 +16,7 @@ const A = 'aaaaaaa1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const B = 'bbbbbbb2cccccccccccccccccccccccccccccccc';
 const MIN = 60_000;
 
-function world(t: TestContext, over: { enabled?: boolean; busy?: string[]; ci?: CiVerdict; people?: Record<number, Requester[]> } = {}) {
+function world(t: TestContext, over: { enabled?: boolean; busy?: string[]; ci?: CiVerdict; people?: Record<number, Requester[]>; urgentOf?: (pr: number) => boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-autodeploy-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const w = {
@@ -43,6 +43,7 @@ function world(t: TestContext, over: { enabled?: boolean; busy?: string[]; ci?: 
       busy: () => w.busy,
       request: (o) => void w.requests.push(o),
       peopleOf: (n) => w.people[n] ?? [],
+      ...(over.urgentOf ? { urgentOf: over.urgentOf } : {}),
       tell: (p, text) => void w.told.push([p.userId, text]),
       held: (h) => void w.holds.push(h),
       now: () => w.now,
@@ -256,4 +257,46 @@ test('w2140: a head whose own CI failed holds the deploy, says so every pass whi
   await ad.tick();
   assert.equal(w.requests.length, 1, 'green: deployed');
   assert.match(w.lines.join('\n'), /no longer held on the failed CI of aaaaaaa1b/);
+});
+
+test('w10807: urgent/high PR bypasses the 15-min quiet window (deploys after 2 min) while still requiring green CI and idle coordinators', async (t) => {
+  const { w, ad } = world(t, { urgentOf: (n) => n === 485 });
+  await ad.tick();
+  assert.equal(w.requests.length, 0);
+  assert.match(ad.state.waiting ?? '', /batching \(urgent fast-lane for #485\).*after 2 min/);
+
+  w.now += 1 * MIN;
+  await ad.tick();
+  assert.equal(w.requests.length, 0, '1 min: still inside 2-min urgent quiet window');
+
+  // At 2 min: CI still running -> must NOT deploy.
+  w.now += 1 * MIN;
+  w.ci = { state: 'running', text: '1 of 2 workflow runs still running' };
+  await ad.tick();
+  assert.equal(w.requests.length, 0, 'urgent fast-lane still requires green CI');
+
+  // CI green, but a coordinator is mid-turn -> must NOT deploy.
+  w.ci = { state: 'green', text: 'all green' };
+  w.busy = ['Ben (orchestrator) is mid-turn'];
+  await ad.tick();
+  assert.equal(w.requests.length, 0, 'urgent fast-lane still requires idle coordinators');
+
+  // Coordinators idle + CI green -> deploys at 2 min without waiting 15 min.
+  w.busy = [];
+  await ad.tick();
+  assert.equal(w.requests.length, 1, 'deployed after 2 min on urgent fast-lane');
+  assert.equal(w.requests[0]!.ref, A);
+  assert.match(ad.state.requested?.why ?? '', /urgent fast-lane \(#485\)/);
+});
+
+test('w10807: non-urgent PR still waits the full 15-min quiet window when urgentOf is wired', async (t) => {
+  const { w, ad } = world(t, { urgentOf: () => false });
+  await ad.tick();
+  w.now += 2 * MIN;
+  await ad.tick();
+  assert.equal(w.requests.length, 0, 'non-urgent PR does not take the 2-min fast lane');
+  assert.match(ad.state.waiting ?? '', /after 15 min/);
+  w.now += 13 * MIN;
+  await ad.tick();
+  assert.equal(w.requests.length, 1, 'deploys normally after 15 min');
 });

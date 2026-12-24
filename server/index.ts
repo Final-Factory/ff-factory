@@ -169,12 +169,12 @@ import { NoticeLog } from './cellNotices.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
-import { checkRouteBody, routeLine, routeReplyTo } from '../shared/projectRoute.ts';
-import { checkMasterReplyBody, masterReplyTo } from '../shared/masterMessage.ts';
+import { checkRouteBody, routeFollowUpTo, routeLine, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
 import { ProjectRoutes } from './projectRoute.ts';
-import { MasterInbox, MasterOutbox } from './masterMessage.ts';
+import { MasterInbox, MasterOutbox, signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
 import { MAX_DICTATION_SECONDS, MAX_TTS_CHARS, buildVoicePrompt, wavSeconds, type LiveStats, type SpeakRequest, type TranscribeRequest, type VocabularySource } from '../shared/voice.ts';
@@ -1269,12 +1269,29 @@ notifier.mayHear = (u) => !!auth.userInfo(u);
  */
 const noticeLog = cfg.cellMode ? new NoticeLog() : undefined;
 if (noticeLog) notifier.fired = (n, users) => noticeLog.add(n, users);
+/** w10807: read this cell's 64-hex-digit shared secret for signing/verifying personWords proofs. */
+function readCellModeSecret(secretFile: string | undefined): string | undefined {
+  if (!secretFile) return undefined;
+  try {
+    const k = fs.readFileSync(secretFile, 'utf8').trim();
+    return /^[0-9a-f]{64}$/.test(k) ? k : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * w10694 (shared/masterMessage.ts): cell-side outbox for project-orchestrator -> master-orchestrator direct messaging.
- * Polled by the hub every 5 s via POST /internal/master-outbox; replies return via POST /internal/master-reply.
+ * w10694, w10807 (shared/masterMessage.ts): cell-side outbox for project-orchestrator -> master-orchestrator direct messaging.
+ * Persists pending messages to disk across cell restarts, signs verified human-turn personWords, is polled by the hub
+ * every 5 s via POST /internal/master-outbox, and receives initial + async follow-up replies via POST /internal/master-reply.
  */
 const masterOutbox = cfg.cellMode
   ? new MasterOutbox({
+      dataDir: cfg.dataDir,
+      signPersonWords: (a) => {
+        const secret = readCellModeSecret(cfg.cellMode?.secretFile);
+        return secret && cfg.cellMode ? signPersonWordsProof(secret, { project: cfg.cellMode.project, ...a }) : undefined;
+      },
       send: (session, text) => {
         try {
           sessions.send(session, text, 'system');
@@ -4000,8 +4017,28 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           if (typeof b === 'string') return { status: 400, body: { error: b } };
           const me = auth.userInfo(b.person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
+          const secret = readCellModeSecret(cfg.cellMode?.secretFile);
+          const personWordsVerified = !!(
+            secret &&
+            cfg.cellMode &&
+            b.personWords?.trim() &&
+            b.personWordsProof &&
+            verifyPersonWordsProof(secret, {
+              project: cfg.cellMode.project,
+              id: b.id,
+              person: b.person,
+              personWords: b.personWords,
+              proof: b.personWordsProof,
+            })
+          );
           const mine = agents.orchestrators.personalFor(me, false);
-          sessions.send(mine.info.id, routeLine({ id: b.id, displayName: me.displayName, message: b.message, personWords: b.personWords }), 'system', undefined, { requestedBy: me });
+          sessions.send(
+            mine.info.id,
+            routeLine({ id: b.id, displayName: me.displayName, message: b.message, personWords: b.personWords, personWordsVerified }),
+            'system',
+            undefined,
+            { requestedBy: me },
+          );
           console.log(`w9008: routed ${b.id} from ${me.userId}'s master orchestrator at the hub, to their orchestrator ${mine.info.id}`);
           return { status: 200, body: { ok: true } };
         },
@@ -4011,7 +4048,13 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           const mine = me && agents.orchestrators.personalOf(me.userId, false);
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
-          return { status: 200, body: routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), b.id) };
+          const events = store.readTranscript(mine.info.id, CHAT_TAIL);
+          if (b.afterSeq !== undefined) {
+            return { status: 200, body: routeFollowUpTo(events, b.id, b.afterSeq) };
+          }
+          const reply = routeReplyTo(events, b.id);
+          const seq = reply.done ? routeReplySeq(events, b.id) : undefined;
+          return { status: 200, body: seq !== undefined ? { ...reply, seq } : reply };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
         personAsks: (body) => {
@@ -5108,16 +5151,30 @@ if (cellProxy) {
   // w9008: route_to_project, at the hub only: route one or more parts of a person's message from their master
   // ("All projects") orchestrator to the same person's own orchestrator in target project(s).
   const routes = new ProjectRoutes({
+    dataDir: cfg.dataDir,
     tabs: (u) => projects.tabsFor(auth, u),
     call: async (project, p, body) => {
       const cell = projects.cellOf(project);
       return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
     },
+    signPersonWords: (project, a) => {
+      try {
+        return signPersonWordsProof(cellSecret(secretsDirOf(configPath()), project), { project, ...a });
+      } catch {
+        return undefined;
+      }
+    },
     localRoute: (a) => {
       const me = auth.userInfo(a.person);
       if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
       const mine = agents.orchestrators.personalFor(me, false);
-      sessions.send(mine.info.id, routeLine({ id: a.id, displayName: me.displayName, message: a.message, personWords: a.personWords }), 'system', undefined, { requestedBy: me });
+      sessions.send(
+        mine.info.id,
+        routeLine({ id: a.id, displayName: me.displayName, message: a.message, personWords: a.personWords, personWordsVerified: a.personWordsVerified }),
+        'system',
+        undefined,
+        { requestedBy: me },
+      );
       return { status: 200, body: { ok: true } };
     },
     localReply: (a) => {
@@ -5125,6 +5182,18 @@ if (cellProxy) {
       const mine = me && agents.orchestrators.personalOf(me.userId, false);
       if (!mine) return { done: false, text: '', missing: true };
       return routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+    },
+    localReplySeq: (a) => {
+      const me = auth.userInfo(a.person);
+      const mine = me && agents.orchestrators.personalOf(me.userId, false);
+      if (!mine) return undefined;
+      return routeReplySeq(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+    },
+    localFollowUp: (a) => {
+      const me = auth.userInfo(a.person);
+      const mine = me && agents.orchestrators.personalOf(me.userId, false);
+      if (!mine) return { done: false, text: '' };
+      return routeFollowUpTo(store.readTranscript(mine.info.id, CHAT_TAIL), a.id, a.afterSeq);
     },
     send: (session, text) => {
       try {
@@ -5161,6 +5230,7 @@ if (cellProxy) {
   };
   // w10694: project-orchestrator -> master-orchestrator direct messaging (hub side: cell poll + local built-in hub).
   const masterInbox = new MasterInbox({
+    dataDir: cfg.dataDir,
     tabs: (u) => projects.tabsFor(auth, u),
     holdsPortal: (u) => agents.orchestrators.holdsPortal(u),
     displayName: (u) => auth.userInfo(u)?.displayName,
@@ -5172,6 +5242,15 @@ if (cellProxy) {
       return master.info.id;
     },
     readMasterReply: (masterSession, id) => masterReplyTo(store.readTranscript(masterSession, CHAT_TAIL), id),
+    readMasterReplySeq: (masterSession, id) => masterReplySeq(store.readTranscript(masterSession, CHAT_TAIL), id),
+    readMasterFollowUp: (masterSession, id, afterSeq) => masterFollowUpTo(store.readTranscript(masterSession, CHAT_TAIL), id, afterSeq),
+    verifyPersonWords: (projectId, a) => {
+      try {
+        return verifyPersonWordsProof(cellSecret(secretsDirOf(configPath()), projectId), { project: projectId, ...a });
+      } catch {
+        return false;
+      }
+    },
     callCell: async (project, p, body) => {
       const cell = projects.cellOf(project);
       return cell ? proxy.call(cell, 'POST', p, body, true) : { status: 0, body: 'no cell' };
@@ -5195,6 +5274,7 @@ if (cellProxy) {
       senderSession: a.senderSession,
       message: a.message,
       personWords: a.personWords,
+      verifiedPersonWords: a.verifiedPersonWords,
       humanTurn: a.humanTurn,
     });
   agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
@@ -5760,6 +5840,15 @@ const autoDeploy = new AutoDeploy({
       for (const r of w.requesters) if (!out.some((x) => x.userId.toLowerCase() === r.userId.toLowerCase())) out.push(r);
     }
     return out;
+  },
+  // w10807: fast-lane quiet window (default 2 min instead of 15 min) when a merged PR belongs to a high/urgent/frantic request.
+  urgentOf: (n) => {
+    const repo = (appSlug ?? '').toLowerCase();
+    for (const w of store.work.values()) {
+      if (!(w.prs ?? []).some((p) => p.number === n && (repo ? p.repo.toLowerCase() === repo : /\/ff-factory$/i.test(p.repo)))) continue;
+      if (w.priority === 'urgent' || w.priority === 'high' || w.priority === 'frantic') return true;
+    }
+    return false;
   },
   tell: (person, text) => void sessions.send(agents.orchestrators.personalFor(person, auth.ownsPortal(person.userId)).info.id, text, 'system', undefined, { requestedBy: person }),
   // w2140: a hold on failed CI reaches the requests blocked on a deploy, and the worker of the merge that broke it.

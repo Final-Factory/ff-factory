@@ -4753,6 +4753,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return r.own ? undefined : r.hint.replace(/^; /, '');
   }
 
+  /**
+   * w10807: Strictly verify that `quoted` appears verbatim in a `from: 'human'` message of this chat's current turn
+   * (so cross-orchestrator hops can carry a harness-signed proof that the person actually wrote those words).
+   */
+  verifyHumanWords(chatId: string, quoted: string): boolean {
+    const chat = this.sessions.sessions.get(chatId);
+    if (!chat) return false;
+    if ((chat.turnFrom ?? chat.lastFrom) !== 'human') return false;
+    const q = quoted.trim();
+    if (!q) return false;
+    return inPersonWords(q, this.turnPersonMessages(chat));
+  }
+
   /** The person's own messages in the current turn (w5507): from the one that opened it on, `from` 'human' only. */
   private turnPersonMessages(chat: SessionHandle): string[] {
     const events = this.store.readTranscript(chat.info.id, 400);

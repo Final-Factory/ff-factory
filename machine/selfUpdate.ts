@@ -948,6 +948,11 @@ export class SelfUpdater {
     return this.ticking;
   }
 
+  /** Wait for any in-flight tick (e.g. off-loop markReportedAsync) to finish without starting a new one. */
+  async settled(): Promise<void> {
+    await this.ticking?.catch(() => undefined);
+  }
+
   private async tickOnce(): Promise<void> {
     // The spare copy of root.json kept fresh, and root.json put back once a reset drive is there again (w1918).
     // w9796: every file step of the tick is off the event loop (16.6 s on BEAST's F:). A command that arrives meanwhile
