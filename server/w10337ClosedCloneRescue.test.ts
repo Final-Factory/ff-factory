@@ -5,7 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, REFUSED_MARK, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { removeFiles } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 import { unpushedWorkWhy } from '../server/cleanup.ts';
@@ -47,7 +47,7 @@ function world(t: { after: (fn: () => void) => void }) {
   put(path.join(clone, 'a.txt'), 'edited\n');
   put(path.join(clone, 'new.txt'), 'new\n');
   const log: string[] = [];
-  const s = { closed: true, user: undefined as string | undefined, later: 2 * CLOSED_CLONE_MS, priv: true as boolean | undefined, rescues: 0, during: () => {}, fails: (_args: string[]) => false };
+  const s = { closed: true, user: undefined as string | undefined, later: 2 * CLOSED_CLONE_MS, priv: true as boolean | undefined, rescues: 0, during: () => {}, fails: (_args: string[]) => false, err: '' };
   const d: ClosedClonesDeps = {
     root,
     tempRoots: [path.join(root, 'tmp')],
@@ -72,7 +72,7 @@ function world(t: { after: (fn: () => void) => void }) {
           localOrigin: true,
           rescueBranches: true,
           publish: async () => Promise.reject(new Error('none')),
-          git: (args, cwd, e) => s.fails(args) ? Promise.resolve({ code: 1, out: '', err: '' }) : new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
+          git: (args, cwd, e) => s.fails(args) ? Promise.resolve({ code: 1, out: '', err: s.err }) : new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
         },
         { dir, label: 'clone' },
       );
@@ -187,6 +187,34 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
       assert.ok(fs.existsSync(path.join(w.clone, 'new.txt')));
       assert.match(w.log.join('\n'), said);
     });
+});
+
+test('w11177: a clone GitHub refuses for good is said once and not pushed again, over a restart too, until its content changes', async (t) => {
+  const w = world(t);
+  const pushes = (x: string[]) => x.includes('push');
+  w.s.fails = pushes;
+  w.s.err = 'fatal: unable to access: Could not resolve host: github.com';
+  await sweepClosedClones(w.d);
+  await sweepClosedClones(w.d);
+  assert.equal(w.s.rescues, 2, 'the network down: tried again');
+  assert.ok(!fs.existsSync(path.join(w.clone, '.git', REFUSED_MARK)));
+  w.s.err = "remote: error: GH001: Large files detected.\nremote: error: File big.bin is 323.84 MB; this exceeds GitHub's file size limit of 100.00 MB";
+  await sweepClosedClones(w.d);
+  assert.equal(w.s.rescues, 3);
+  const said = () => w.log.filter((l) => /refuses it for good/.test(l)).length;
+  assert.equal(said(), 1);
+  await sweepClosedClones(w.d);
+  await sweepClosedClones(w.d);
+  assert.equal(w.s.rescues, 3, 'not pushed again');
+  assert.equal(said(), 1);
+  await sweepClosedClones({ ...w.d, settle: false });
+  assert.equal(w.s.rescues, 4, 'the setting off: pushed again as before');
+  assert.ok(fs.existsSync(path.join(w.clone, 'new.txt')));
+  put(path.join(w.clone, 'later.txt'), 'later\n');
+  w.s.fails = () => false;
+  const gone = await sweepClosedClones(w.d);
+  assert.ok(gone.some((g) => g.dir === w.clone), 'its content changed: pushed, and it goes');
+  assert.ok(w.branches().length > 0);
 });
 
 test('w10337: a clone whose files the stopped-worker rule took out goes whole, its work saved', async (t) => {
