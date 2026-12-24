@@ -5,7 +5,7 @@ import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
 import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
-import { fenceToRoot, hasLocalWork, neverDelete, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
+import { fenceToRoot, hasLocalWork, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
  * Stale, rebuildable output in the places agents work (w459, docs/self-recovery.md "Stale build output"): player builds
@@ -175,14 +175,6 @@ async function children(dir: string): Promise<fs.Dirent[]> {
   return fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
 }
 
-/** Whether `p` is or holds (one level down) a git repo or worktree. */
-async function holdsRepo(p: string): Promise<string[]> {
-  const out: string[] = [];
-  if (fs.existsSync(path.join(p, '.git'))) out.push(p);
-  for (const e of await children(p)) if (e.isDirectory() && fs.existsSync(path.join(p, e.name, '.git'))) out.push(path.join(p, e.name));
-  return out;
-}
-
 /**
  * The plan: reads only. `guard` is the clean-up's; each item carries its place as `base`, so the keep that covers a
  * whole sandbox or clone does not cover these entries (as the clean-up's insideKept rules), while everything else in
@@ -210,10 +202,12 @@ export async function planStaleOutput(opts: {
     const no = neverDelete(p, relaxed(base));
     if (no) return { why: no, list: false };
     if (await touchedSince(p, now - untouchedMs)) return { why: 'changed recently', list: false };
-    const repos = await holdsRepo(p);
+    const { repos, unread } = await reposUnder(p);
+    if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true };
     if (repos.length) {
-      for (const r of repos) if (await hasLocalWork(r)) return { why: `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
-      return { why: 'holds a git repo', list: true };
+      for (const { repo: r } of repos) if (await hasLocalWork(r)) return { why: `holds a git repo with uncommitted or unpushed work (${r})`, list: true };
+      // A clone put there on purpose is a person's to judge; one deeper in, all of it pushed, is part of the output (w11008).
+      if (repos.some((r) => !r.bare && (r.repo === p || path.dirname(r.repo) === p))) return { why: 'holds a git repo', list: true };
     }
     return undefined;
   };

@@ -6,13 +6,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { clonesInside, hasRealCommits, localWorkWhy, ownUnpushedWork, unpushedWorkWhy } from '../server/cleanup.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 const TEST = 'test <test@example.com>';
 const git = (cwd: string, who: string, ...a: string[]) => {
   const [, name, email] = /^(.*) <(.*)>$/.exec(who)!;
   const id = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
-  return execFileSync('git', a, { cwd, env: { ...process.env, ...id, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return execFileSync('git', a, { cwd, env: { ...process.env, ...id, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 };
 const put = (p: string, s = 'x\n') => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));
 

@@ -8,8 +8,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, type PausedClonesDeps, filterWhy, judgeClone, otherBackWhy, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
 
-const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const put = (p: string, s = 'x') => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));
 const has = (...p: string[]) => fs.existsSync(path.join(...p));
@@ -22,6 +23,8 @@ function world(t: { after: (fn: () => void) => void }) {
   const clone = path.join(session, "ffu-read it's");
   fs.mkdirSync(clone, { recursive: true });
   git(clone, 'init', '-q', '-b', 'main');
+  // Git for Windows sets autocrlf in its system config, which the code under test reads and `env` above does not.
+  git(clone, 'config', 'core.autocrlf', 'false');
   put(path.join(clone, 'a.txt'), 'one\n');
   put(path.join(clone, 'src', 'deep', 'b.txt'), 'two\n');
   put(path.join(clone, '.gitignore'), 'target\n*.key\n');

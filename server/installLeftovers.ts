@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { dropNested, hasLocalWork, hasRealCommits, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { dropNested, hasLocalWork, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -862,13 +862,6 @@ const SPLIT_DEPTH = 3;
  * Windows and Linux players to the clean-up and kept both Mac ones, which nothing saw).
  */
 const BUILD_DEPTH = 6;
-/**
- * How far below an item its git repos are looked for (w1575): a worker's legs nest clones deeper than one level
- * (`demo-222946/portal/base`), and an entry taken alone must not take a repo with work inside it.
- */
-const REPO_DEPTH = 4;
-/** Not looked into for repos: a repo's own insides, dependencies, Unity's caches. */
-const NO_REPO_LOOK = /^(\.git|node_modules|library)$/i;
 /** How deep an idle session's folder is searched for rebuildable caches (w1719): as deep as for player builds. */
 const CACHE_DEPTH = BUILD_DEPTH;
 /** A Unity project's folders the editor rebuilds on open (beside its ProjectSettings/ProjectVersion.txt); Logs since w1813. */
@@ -1305,6 +1298,16 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
 }
 
 /**
+ * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
+ * tool's download (cargo's git/db), so only what no remote has keeps it.
+ */
+async function repoInCache(p: string, unpushedWork: (dir: string) => Promise<unknown>): Promise<string | undefined> {
+  const { repos, unread } = await reposUnder(p);
+  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo))) return `holds a git repo (${repo})`;
+  return unread && `not every folder in it could be searched for git repos (${unread})`;
+}
+
+/**
  * The rebuildable bulk of a finished worker's temp folder (w2223): every request it was on is closed, and only the reopen
  * hold (server/resumable.ts, w1575) keeps the folder. Beyond the caches idleCachesIn finds (its whole Library included):
  * a git clone, checkout or worktree with nothing on no remote (cloned again on demand) unless git ignores evidence in it
@@ -1325,7 +1328,14 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const cacheAt = new Set(caches.map((c) => norm(c.path)));
   const unpublished = (f: string) => EVIDENCE.test(f) && !isPublished(published, f);
   let evidence = 0;
-  const isRepo = (d: string) => fs.existsSync(path.join(d, '.git'));
+  const isRepo = isRepoAt;
+  const cacheRepos = new Map<string, Promise<string | undefined>>();
+  /** repoInCache, asked once for each cache. */
+  const inCache = (p: string) => {
+    const key = norm(p);
+    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d) => unpushedWorkWhy(d, 60_000)));
+    return cacheRepos.get(key)!;
+  };
   /** Why `dir` cannot go whole, or undefined: a repo, a Unity project or unpublished evidence in it, or too many entries. */
   const holds = async (dir: string): Promise<string | undefined> => {
     const stack = [dir];
@@ -1337,7 +1347,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       for (const e of await children(d)) {
         if (++seen > BULK_SCAN_BUDGET) return 'too-big';
         const p = path.join(d, e.name);
-        if (cacheAt.has(norm(p)) || e.isSymbolicLink()) continue;
+        if (e.isSymbolicLink()) continue;
+        if (cacheAt.has(norm(p))) {
+          if (await inCache(p)) return 'repo'; // it would go with the folder around the cache (review of w11008)
+          continue;
+        }
         if (e.isFile() && unpublished(p)) return 'evidence';
         if (e.isDirectory() && !(await frameFolder(p))) stack.push(p);
       }
@@ -1364,7 +1378,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
           repos.push({ repo: p, taken: false });
           continue;
         }
-        const ignored = await ignoredEvidence(p);
+        const ignored = fs.existsSync(path.join(p, '.git')) ? await ignoredEvidence(p) : []; // a bare one ignores no files
         const un = ignored?.filter(unpublished) ?? [];
         if (!ignored || un.length) {
           keep.push({ path: p, why: ignored ? `git ignores ${un.length} review file(s) in it that were published nowhere else (${path.relative(p, un[0]!)})` : 'git could not list the files it ignores, so its evidence cannot be judged' });
@@ -1376,6 +1390,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         continue;
       }
       if ((await children(p)).filter((c) => LIBRARY_MARK.test(c.name)).length >= 2) {
+        const inside = await inCache(p);
+        if (inside) {
+          keep.push({ path: p, why: `a copy of a Unity project's Library caches kept: ${inside}` });
+          continue;
+        }
         take.push({ path: p, what: "a copy of a Unity project's Library caches" });
         continue;
       }
@@ -1398,6 +1417,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
     if (around?.taken) continue;
     if (around && !(await gitIgnores(around.repo, c.path))) continue;
     if (repos.some((r) => within(r.repo, c.path))) continue;
+    const inside = await inCache(c.path);
+    if (inside) {
+      keep.push({ path: c.path, why: `${c.what} kept: ${inside}` });
+      continue;
+    }
     take.push(c);
   }
   if (evidence) keep.push({ path: session, why: `${evidence} review file(s) or folder(s) of them published nowhere else (images, clips, notes, saves): kept until the folder's hold ends` });
@@ -1793,17 +1817,12 @@ export async function planInstallLeftovers(o: {
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
-    const repos: string[] = [];
-    const down = async (d: string, depth: number) => {
-      if (fs.existsSync(path.join(d, '.git'))) return void repos.push(d); // its nested repos are submodules: its status covers them
-      if (depth >= REPO_DEPTH) return;
-      for (const e of await children(d)) if (e.isDirectory() && !NO_REPO_LOOK.test(e.name)) await down(path.join(d, e.name), depth + 1);
-    };
-    await down(p, 0);
-    for (const r of repos) {
+    const { repos, unread } = await reposUnder(p);
+    for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
       if (await isFixture(r, base)) continue;
       if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
+    if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true, split: true };
     return undefined;
   };
   const take = async (p: string, base: string, rule: string, why: string, untouchedMs: number | undefined, anyRepo = false) => {
@@ -1821,7 +1840,7 @@ export async function planInstallLeftovers(o: {
     const b = await blocked(p, base, untouchedMs, false, closedWork);
     if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base });
     const st = await fs.promises.lstat(p).catch(() => undefined);
-    if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || fs.existsSync(path.join(p, '.git'))) {
+    if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || isRepoAt(p)) {
       if (b.list) listed.set(p, b.why);
       return;
     }
@@ -1869,22 +1888,14 @@ export async function planInstallLeftovers(o: {
       if (neverDelete(b, sessionRelaxed(session, relaxed(t)))) continue;
       if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
+      if (await repoInCache(b, unpushedWork)) continue;
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
   };
   /** Why git holds `p`, or undefined: a repo inside it, or the repo around it (below the session's folder) does not ignore it. */
   const gitHolds = async (p: string, session: string): Promise<string | undefined> => {
-    const down = async (d: string, depth: number): Promise<string | undefined> => {
-      if (fs.existsSync(path.join(d, '.git'))) return d;
-      if (depth >= REPO_DEPTH) return undefined;
-      for (const e of await children(d)) if (e.isDirectory() && !NO_REPO_LOOK.test(e.name)) {
-        const r = await down(path.join(d, e.name), depth + 1);
-        if (r) return r;
-      }
-      return undefined;
-    };
-    const inside = await down(p, 0);
-    if (inside) return `holds a git repo (${inside})`;
+    const inside = await repoInCache(p, unpushedWork);
+    if (inside) return inside;
     for (let d = path.dirname(p); within(d, session); d = path.dirname(d)) {
       if (fs.existsSync(path.join(d, '.git'))) return (await gitIgnores(d, p)) ? undefined : `in the work tree of ${d}, which does not ignore it`;
       if (norm(d) === norm(session)) break;
