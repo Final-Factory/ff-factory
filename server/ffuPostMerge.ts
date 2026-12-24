@@ -84,6 +84,11 @@ export const RUNS_PER_PAGE = 100;
 /** A finished run older than this is not acted on (the portal was off, or the switch was). */
 const MAX_AGE_MS = 48 * 3_600_000;
 const READ_FAIL_LOG_MS = 30 * 60_000;
+/**
+ * w10867: a log GitHub does not have (HTTP 404 or 410) this long after its run ended is asked for once in this time, not at
+ * every look: 8 such runs cost about 80 gh calls each 15 minutes (measured 2026-12-24), all answered 404.
+ */
+const MISSING_LOG_MS = 60 * 60_000;
 const KEEP_SEEN = 300;
 const MAX_LINE = 1_000_000;
 
@@ -222,6 +227,8 @@ export class FfuPostMergeWatch {
   private readonly d: FfuPostMergeDeps;
   private readonly gh: MasterBatchGh;
   private readonly failing = new Map<string, { since: number; logged: number }>();
+  /** w10867: when GitHub last had no culprit log for a run that ended long ago (MISSING_LOG_MS). */
+  private logMissingAt = new Map<number, number>();
   /** w8162 review: the updatedAt of each ci.yml run attempt whose jobs were last read; read again only when it moves. */
   private readonly jobsReadAt = new Map<string, string>();
   /** w8162 review: culprit.yml's last list held a run still going or finished and not yet routed. Starts true: one read after a start. */
@@ -349,12 +356,18 @@ export class FfuPostMergeWatch {
         this.markSeen(run);
         continue;
       }
+      if (now - (this.logMissingAt.get(run.id) ?? -Infinity) < MISSING_LOG_MS) continue;
       let log: string | typeof JOB_SKIPPED | undefined;
       try {
         log = await this.gh.jobLog(s.repo, run.id);
         this.readOk(`log ${run.id}`);
+        this.logMissingAt.delete(run.id);
       } catch (e) {
-        // Read again at the next look.
+        // Read again at the next look, or in an hour when the run is long over and GitHub has no such log.
+        if (now - Date.parse(run.updatedAt) > MISSING_LOG_MS && /\bHTTP (?:404|410)\b/.test((e as Error).message)) {
+          this.logMissingAt.set(run.id, now);
+          if (this.logMissingAt.size > KEEP_SEEN) this.logMissingAt.delete(this.logMissingAt.keys().next().value as number);
+        }
         this.readFailed(`log ${run.id}`, `the ${CULPRIT_JOB} job log of run ${run.id}`, e);
         continue;
       }
