@@ -264,7 +264,7 @@ test("routing: a worker's update goes to its requesters' own chats, never the di
   assert.equal(heard(dispatcher().info.id, '[worker update]').length, 0);
   // A second worker for the same request needs a reason: the first is still on it.
   const again = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'again', title: 'Again', work_id: 'w1' });
-  assert.match(again.text, new RegExp(`^ERROR: w1 already has worker ${id} "w1: Tutorial skip" in pc/alpha: send it there`));
+  assert.match(again.text, new RegExp(`^ERROR: w1 already has worker ${id} "w1: Tutorial skip" in pc/alpha \\((starting|running|idle|stopped)\\): send it there`));
 });
 
 test('w2010: the dispatcher starts a worker on Sonnet only with a reason, which the request log and the reply keep', async (t) => {
