@@ -766,6 +766,23 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
+  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+    `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
+    worker's orphaned `node --test` was spared for its binary. That sweep
+    still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
+    what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
+    ancestry. A stopped worker's leftover is one whose own environment names that worker's session, this install root,
+    machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
+    a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
+    person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
+    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    environment read judges nothing. Just before ending, a fresh listing must show the same tree, or it waits for the
+    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    `end`, or `off`. The mode is logged when the daemon starts.
+  - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
+    program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
+    working folder).
   - **Ending a host** ends its whole process tree (`taskkill /T /F`; on a Mac or Linux its process group and every
     descendant), waits until it is gone, and only then removes its folder, retrying `EPERM`/`EBUSY` with back-off (node's own
     `rmSync` retries miss Windows' access-denied before Node 24.21). A host that closed by itself gets 10 s to exit first. A
