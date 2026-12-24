@@ -1085,7 +1085,7 @@ export class Agents {
       if (p.paused) this.pauses.onPause(id);
       else {
         this.pauses.onUnpause(id);
-        void sessions.drain();
+        sessions.drainSliced();
         // w2277: the timed pass looks at once, so work waiting on a big computer moves to the unpaused small one.
         this.blockerWatch?.kick();
         this.orchestrators?.capacityMayHaveFreed(`${id} unpaused from its tray app`);
@@ -1134,7 +1134,7 @@ export class Agents {
         }
       },
       notify: (text) => this.orchestrators?.toDispatcher(text),
-      kick: () => void sessions.drain(),
+      kick: () => sessions.drainSliced(),
       markBuild: (w, sessionId, machineId) => {
         if (w.build || needsOf(w) === 'agent') return;
         this.orchestrators?.ledgerEdit(w.id, `its worker ${sessionId} declared a build on ${machineId}: it builds a player, so it is placed on ${buildOf(this.placement()).join(' > ')} first (w1606)`, (x) => {
@@ -1255,7 +1255,7 @@ export class Agents {
       save: (info) => store.putSession(info),
       saveMachine: (m) => store.putMachine(m),
       note: (id, text) => void store.append(id, { kind: 'system', text }),
-      drain: () => void sessions.drain(),
+      drain: () => sessions.drainSliced(),
       report: (text) => machines.report?.(text),
       freed: (what) => this.orchestrators.capacityMayHaveFreed(what),
       canSave: (m) => machines.canSaveWork(m),
