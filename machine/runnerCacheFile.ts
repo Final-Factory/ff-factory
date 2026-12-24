@@ -75,7 +75,7 @@ export interface RunnerCacheFilesDeps {
   /** The runners' folders this daemon manages (its own, by the ownership rule). */
   runners: () => Promise<{ root: string }[]> | { root: string }[];
   /** The compile cache's pairs for this runner now: compileCacheEnv's four and the runner's port. Empty: the cache is not ready. */
-  env: (root: string) => [string, string][];
+  env: (root: string) => [string, string][] | Promise<[string, string][]>;
   read?: (file: string) => string | undefined | Promise<string | undefined>;
   /** Writes through a temp file in the same folder and a rename. */
   write?: (file: string, text: string) => void;
@@ -135,7 +135,7 @@ export class RunnerCacheFiles {
         if (!dir) continue;
         const file = (this.d.platform === 'win32' ? path.win32 : path.posix).join(dir, RUNNER_CACHE_FILE);
         try {
-          const want = runnerCacheText(this.d.env(r.root));
+          const want = runnerCacheText(await this.d.env(r.root));
           // w8106 (review 13): a job can write _work, so the work folder must be a real folder of its own under the worker root,
           // no link or junction on the way, before the daemon (outside every fence) reads, writes or removes anything in it
           // a look by path first (a read through a swapped folder only sees another file by that name, O_NOFOLLOW and never a

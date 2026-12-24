@@ -6,6 +6,7 @@ import { parentPort } from 'node:worker_threads';
 import { readHookEnv, readRunnerEnv } from '../machine/hookRestart.ts';
 import { ensureOwnDir } from '../machine/ownDir.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.ts';
+import { removeDaemonState, writeDaemonState } from '../machine/daemonState.ts';
 import { slotPortsText } from '../machine/compileCache.ts';
 import { writeInPlace } from '../machine/readFence.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
@@ -18,6 +19,9 @@ const CHECKS = {
   readRunnerEnv: (file: string) => readRunnerEnv(file),
   readHookEnv: (root: string) => readHookEnv(root),
   writeInPlace: (file: string, data: string) => writeInPlace(file, data),
+  writeDaemonState: (root: string, name: string, text: string) => writeDaemonState(root, name, text),
+  removeDaemonState: (root: string, name: string) => removeDaemonState(root, name),
+  registryPort: (file: string, key: string) => portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS }).port(key),
   ensureOwnDir: (dir: string) => ensureOwnDir(dir),
   makeSessionGit: (root: string, git: string, session: string) => makeSessionGit(root, git, session),
   slotPorts: (file: string, root: string, ids: number[]) => slotPortsText(root, ids, portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS })),

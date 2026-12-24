@@ -77,6 +77,7 @@ function rig(o: RigOpts = {}) {
   let fail = false;
   let factsFail = false;
   let held = false;
+  let onWrite: (() => void) | undefined;
   let writeFail = false;
   let setFail = false;
   let envFail = false;
@@ -128,6 +129,7 @@ function rig(o: RigOpts = {}) {
           write: (l) => {
             if (writeFail && Object.keys(l).length) throw new Error('EPERM: operation not permitted, rename'); // as writeLowered: an empty one is a delete
             record = { ...l };
+            onWrite?.();
           },
         },
     now: () => now,
@@ -145,6 +147,7 @@ function rig(o: RigOpts = {}) {
     set,
     record: () => record,
     setHeld: (h: boolean) => void (held = h),
+    onWrite: (f: () => void) => void (onWrite = f),
     prio,
     started,
     lines,
@@ -477,6 +480,14 @@ test("enforce: a tool's pid that another process took after the listing (it star
   const res = await r.cf.tick();
   assert.equal(res?.lowered, 0);
   assert.deepEqual(r.set, []);
+});
+
+test('w10397: a turn that begins while the record is written is honoured: nothing is lowered, and the record says so', async () => {
+  const r = rig({ procs: BASE, mode: 'enforce' });
+  r.onWrite(() => r.setHeld(true));
+  await r.cf.tick();
+  assert.deepEqual(r.set, []);
+  assert.deepEqual(r.record(), {});
 });
 
 test("enforce: a host's pid a job's process got (it started after the host's own record) is the job's: its children are not lowered", async () => {
