@@ -6,13 +6,19 @@ import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { EventEmitter } from 'node:events';
+import { daemonSccacheLayout } from '../server/agentSccache.ts';
+import { checkoutPinFile } from '../server/checkoutPin.ts';
+import { unpushedWorkWhy } from '../server/cleanup.ts';
 import { startSlotHomes, sweepSlotStagesAsync } from '../server/claudeHome.ts';
 import { pinnedOps } from '../server/fsLink.ts';
 import { copyTree } from '../server/proc.ts';
 import { useSpawnThread } from '../server/spawnThread.ts';
-import { LineTail } from './agentHost.ts';
+import { HOST_PROTOCOL, HostedSession, hostFiles, LineTail } from './agentHost.ts';
 import { probeBaseline } from './baseline.ts';
 import { sweepClosedClones } from './closedCloneRescue.ts';
+import { daemonOwnSccache } from './compileCacheBreaker.ts';
+import { Daemon } from './daemon.ts';
 import { useDaemonGh } from './evidenceGate.ts';
 import { listRealFolder, renameInRealFolder, unlinkLfsObjects } from './lfsUnlink.ts';
 import { labelLow, LowCopies, type ExecSync } from './lowIntegrity.ts';
@@ -342,4 +348,111 @@ test('w11127: the programs of a daemon start are started off the event loop', as
   assert.ok(fs.existsSync(path.join(root, 'made')));
   assert.deepEqual(await sweepSlotStagesAsync(workers, ['slot1']), []);
   assert.deepEqual(spies.map((s, i) => `${names[i]} ${s.mock.callCount()}`), names.map((n) => `${n} 0`));
+});
+
+/** The files under `root` this thread reads, looks at or renames while `fn` runs. */
+async function filesOnLoop<T>(t: TestContext, touches: (file: string) => boolean, fn: () => Promise<T>): Promise<{ value: T; asked: string[] }> {
+  const names = ['statSync', 'lstatSync', 'readFileSync', 'readdirSync', 'existsSync', 'openSync', 'writeFileSync', 'renameSync'] as const;
+  const spies = names.map((name) => ({ name, spy: t.mock.method(fs, name) }));
+  try {
+    const value = await fn();
+    const asked = spies.flatMap(({ name, spy }) => spy.mock.calls.flatMap((c) => c.arguments.slice(0, name === 'renameSync' ? 2 : 1).map(String)).filter(touches).map((f) => `${name} ${f}`));
+    return { value, asked };
+  } finally {
+    for (const { spy } of spies) spy.mock.restore();
+  }
+}
+
+async function until(what: string, done: () => boolean): Promise<void> {
+  const end = Date.now() + 20_000;
+  while (!done()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test('w11127: an agent host is looked at without a file call on the event loop, late or fresh', async (t) => {
+  const root = tmp(t);
+  const logs: string[] = [];
+  const s = new HostedSession({ id: 'sess', title: 't', kind: 'worker', status: 'idle', pendingPermissions: [], turns: 0 } as never, 0, {
+    root, out: () => {}, events: new EventEmitter(), handlers: () => ({}), editorUp: () => undefined, changed: () => {}, log: (l: string) => void logs.push(l),
+    spec: () => ({ cwd: root }), launch: () => process.pid, scopeEndCause: async () => undefined,
+    procs: { alive: () => true, startedAt: async () => undefined, killTree: async () => {}, sleep: async () => {} },
+  } as never);
+  t.after(async () => {
+    s.detach();
+    await s.settled();
+  });
+  const f = hostFiles(path.join(root, 'sess'));
+  s.send('first');
+  const record = (pid: number) => JSON.stringify({ hostProtocol: HOST_PROTOCOL, sessionId: 'sess', pid, startedAt: new Date().toISOString() });
+  fs.writeFileSync(f.beat, '0');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(f.beat, old, old);
+  const stale = await filesOnLoop(t, (file) => file === f.beat, async () => {
+    fs.writeFileSync(f.host, record(process.pid));
+    await until('the late heartbeat', () => logs.some((l) => /no heartbeat for 30 s/.test(l)));
+    fs.utimesSync(f.beat, new Date(), new Date());
+    await until('the fresh heartbeat', () => logs.some((l) => /its heartbeat is back/.test(l)));
+  });
+  assert.deepEqual(stale.asked, []);
+  assert.equal(s.hostRunning, true);
+});
+
+test('w11127: the daemon\'s own sccache is checked without a file call on the event loop', async (t) => {
+  const appDir = tmp(t);
+  const lines: string[] = [];
+  const { dir, exe } = daemonSccacheLayout(appDir);
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  fs.writeFileSync(exe, 'not the pinned one');
+  const { value, asked } = await filesOnLoop(t, (f) => f.startsWith(dir), async () => daemonOwnSccache(appDir, (l) => void lines.push(l))());
+  assert.equal(value, undefined, 'a copy without its stamp is not used');
+  assert.equal(lines.length, 1);
+  assert.deepEqual(asked, []);
+});
+
+test('w11127: the daemon writes the checkout pin and the bench priorities without a file call on the event loop, the last ones sent', async (t) => {
+  const root = tmp(t);
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-box', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => d.shutdown());
+  const dd = d as unknown as { onMessage(m: unknown): void };
+  const pin = checkoutPinFile(root);
+  const priorities = path.join(root, 'daemon', 'bench.queue', 'priorities.json');
+  const text = (f: string) => fs.promises.readFile(f, 'utf8').catch(() => '');
+  const { asked } = await filesOnLoop(t, (f) => f.startsWith(pin) || f.startsWith(path.dirname(priorities)), async () => {
+    for (const checkoutPin of ['enforce', 'warn']) dd.onMessage({ type: 'cleanup_config', config: { checkoutPin } });
+    for (const singleWorker of [false, true]) dd.onMessage({ type: 'bench_priorities', sessions: {}, singleWorker });
+    let got: string[] = [];
+    for (let i = 0; i < 500; i++) {
+      got = [await text(pin), await text(priorities)];
+      if (/warn/.test(got[0]!) && /"single_worker": ?true/.test(got[1]!)) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.match(got[0]!, /"warn"/);
+    assert.match(got[1]!, /"single_worker": ?true/);
+  });
+  assert.deepEqual(asked, []);
+});
+
+test('w11127: the clean-up looks at a clone\'s submodules and their git folders without a file call on the event loop, and still finds their work', async (t) => {
+  const root = tmp(t);
+  const repo = path.join(root, 'repo');
+  const sub = path.join(repo, 'sub');
+  const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd, encoding: 'utf8' }).trim();
+  for (const dir of [repo, sub]) {
+    fs.mkdirSync(dir, { recursive: true });
+    git(dir, 'init', '-q');
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'c');
+  }
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${git(sub, 'rev-parse', 'HEAD')},sub`);
+  const left = path.join(repo, '.git', 'modules', 'left');
+  fs.mkdirSync(path.dirname(left), { recursive: true });
+  git(root, 'clone', '-q', '--bare', sub, left);
+  git(left, 'remote', 'remove', 'origin');
+  const looked = new Set([path.join(sub, '.git'), path.dirname(left), path.join(left, 'HEAD'), path.join(left, 'objects')]);
+  const { value, asked } = await filesOnLoop(t, (f) => looked.has(f), () => unpushedWorkWhy(repo));
+  assert.match(value ?? '', /submodule sub: /);
+  assert.match(value ?? '', /submodule git folder \.git\/modules\/left/);
+  // isBareRepo's own existsSync stays: it is asked for every clone, submodule or not.
+  assert.deepEqual(asked.filter((a) => a !== `existsSync ${path.join(sub, '.git')}`), []);
 });

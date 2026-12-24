@@ -30,6 +30,9 @@ export const BENCH_LOCK_STALE_MS = 40 * 60_000;
 /** Whether a process lives: machine/pids.ts (w7132: one copy, beside the before-boot rule every lock reader needs). */
 export { pidAlive };
 
+/** Every live ticket in the queue under `root`, for the file-check thread. */
+export const benchTickets = (root: string): QueueTicket[] => queueTickets(benchLockDir(root), pidAlive);
+
 /** The bench lock under the worker root while a run holds it, or undefined (free, stale, or no worker root). */
 export function readBenchLock(root: string | undefined, now: number = Date.now(), alive: (pid: number) => boolean = pidAlive, tickets?: QueueTicket[]): BenchLock | undefined {
   if (!root) return undefined;

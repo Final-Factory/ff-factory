@@ -3,7 +3,8 @@ import net from 'node:net';
 import { pinnedOps } from '../server/fsLink.ts';
 import { addrPairs, COMPILE_CACHE_KEY_PREFIX, LOCAL_ONLY_CONF, REMOTE_TRIPPED_FILE, SLOT_CONF_FILE, type SlotServerAddr } from './compileCache.ts';
 import { fencedPlayer, type PlayerFence } from './playerFence.ts';
-import { daemonSccacheLayout, daemonSccacheReady } from '../server/agentSccache.ts';
+import { daemonSccacheLayout } from '../server/agentSccache.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
@@ -53,7 +54,7 @@ export interface BreakerSlot {
 
 export interface BreakerDeps {
   /** The cache server's address now (daemon.json compileCache.url); none: nothing to watch. */
-  url: () => string | undefined;
+  url: () => string | undefined | Promise<string | undefined>;
   slots: () => BreakerSlot[];
   /** What runs on the slot's port: undefined when nothing, or nothing of this slot's; `remote` when it has the remote level. */
   inspect: (s: BreakerSlot) => Promise<{ remote: boolean } | undefined>;
@@ -94,7 +95,7 @@ export class CacheBreaker {
 
   private async look(): Promise<void> {
     const now = (this.d.now ?? Date.now)();
-    const url = this.d.url();
+    const url = await this.d.url();
     if (!url) {
       this.fails = 0;
       return;
@@ -236,12 +237,12 @@ export function runDaemonSccache(fence: PlayerFence, exe: string, args: string[]
 export function daemonOwnSccache(
   appDir: string | undefined,
   log: (line: string) => void,
-  ready: (dir: string) => boolean = (dir) => daemonSccacheReady(dir),
+  ready: (dir: string) => boolean | Promise<boolean> = (dir) => startCheck('tools', 'daemonSccacheReady', dir).catch(() => false),
   line: (exe: string) => string = (exe) => `compile cache breaker: off until an update places the daemon's own sccache at ${exe} (worker.ts tools); it never runs the one under the worker root's tools (w8105)`,
-): () => string | undefined {
+): () => Promise<string | undefined> {
   let said = false;
-  return () => {
-    if (appDir && ready(appDir)) {
+  return async () => {
+    if (appDir && (await ready(appDir))) {
       said = false;
       return daemonSccacheLayout(appDir).exe;
     }
@@ -265,7 +266,7 @@ export function realBreakerDeps(i: {
   /** The worker root: each slot's temp folder must be a real folder under it (pinnedOps). */
   root: string;
   /** The daemon's private sccache (daemonOwnSccache), undefined while it is not placed or the cache is off here: nothing is watched. */
-  sccache: () => string | undefined;
+  sccache: () => string | undefined | Promise<string | undefined>;
   /** The player fence the program runs in (playerFenceFor, probed once by the caller); `none` on Windows. */
   fence: () => PlayerFence;
   /** Where PATH, home and temp are read from (process.env). */
@@ -287,8 +288,8 @@ export function realBreakerDeps(i: {
   let fenceSaid = false;
   const run = (exe: string, args: string[], at: SlotServerAddr, ms?: number) => runDaemonSccache(i.fence(), exe, args, at, { platform, ...(i.env ? { env: i.env } : {}), ...(ms ? { ms } : {}) });
   return {
-    url: () => {
-      if (!i.dir() || !i.sccache()) return undefined;
+    url: async () => {
+      if (!i.dir() || !(await i.sccache())) return undefined;
       const f = i.fence();
       if (f.kind === 'unavailable') {
         if (!fenceSaid) {
@@ -301,7 +302,7 @@ export function realBreakerDeps(i: {
     },
     slots: i.slots,
     inspect: async (s) => {
-      const exe = i.sccache();
+      const exe = await i.sccache();
       if (!exe || !(await listening(s.at))) return undefined;
       const out = await run(exe, ['--show-stats', '--stats-format=json'], s.at);
       if (!out) return undefined;
@@ -316,7 +317,7 @@ export function realBreakerDeps(i: {
     },
     health: healthAnswers,
     dropRemote: async (s) => {
-      const exe = i.sccache();
+      const exe = await i.sccache();
       if (!exe) return false;
       try {
         // w8106 (review 13): the daemon runs outside every fence and a worker can write <slot>/sccache-tmp (its take writes the

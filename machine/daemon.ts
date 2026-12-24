@@ -185,7 +185,7 @@ import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
-import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
+import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
@@ -255,7 +255,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
-import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
@@ -1453,11 +1453,7 @@ export class Daemon {
   /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
   private keepCheckoutPin(): void {
     if (!this.cfg.root) return;
-    try {
-      writeCheckoutPinFile(this.cfg.root, this.checkoutPinMode());
-    } catch (e) {
-      log(`checkout pin: could not write its mode file: ${(e as Error).message}`);
-    }
+    startCheck('notes', 'writeCheckoutPinFile', this.cfg.root, this.checkoutPinMode()).catch((e: Error) => log(`checkout pin: could not write its mode file: ${e.message}`));
   }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;
@@ -2221,7 +2217,7 @@ export class Daemon {
         jobs: async () => runnerCensus(await pd.procs()).workers.map((w) => w.root),
         listening: (at) => listening(at),
         stop: async (at) => {
-          const exe = pauseOwn();
+          const exe = await pauseOwn();
           return !!exe && (await runDaemonSccache((breakerFence ??= playerFenceFor()), exe, ['--stop-server'], at, { ms: 3000 })) !== undefined;
         },
         procs: async () => sccacheProcs(await pd.procs(), [daemonSccacheLayout(appDirOfConfig(cfg)).exe, sccacheLayout(root).exe], process.platform),
@@ -2436,7 +2432,7 @@ export class Daemon {
         // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
         env: async (root) => {
           if (!this.runnerCacheSafe()) return [];
-          const pairs = withRunnerFence(runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
+          const pairs = withRunnerFence(await runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
           // w10397: the registry is read off the loop (its realpath held LothDesktop's daemon 23.5 s, 2026-12-24 08:29Z). A read
           // that gives no port now leaves the runner the one it was given before.
           const key = runnerPortKey(root, process.platform);
@@ -5776,18 +5772,32 @@ export class Daemon {
    * urgent: every ticket waits at its own priority. Written when it changes; nothing before the portal's first.
    */
   private benchPriorities(): void {
+    this.benchDue = true;
+    if (this.benchBusy) return;
+    this.benchBusy = true;
+    void (async () => {
+      while (this.benchDue) {
+        this.benchDue = false;
+        await this.writePriorities();
+      }
+    })().finally(() => (this.benchBusy = false));
+  }
+  private benchBusy = false;
+  private benchDue = false;
+
+  private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
     if (!root || !this.benchSent) return;
     try {
-      const tickets = queueTickets(benchLockDir(root), pidAlive);
+      const tickets = await startCheck('notes', 'benchTickets', root);
       const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
       const base = { ...editorSessions(placed, this.benchMarks), ...this.benchMarks };
       const where = Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!]));
-      this.benchPassed = passedShared(tickets, this.benchPassed ?? readPassedMarks(root), new Date(), base, where);
+      this.benchPassed = passedShared(tickets, this.benchPassed ?? (await startCheck('notes', 'readPassedMarks', root)), new Date(), base, where);
       const { sessions, raised } = raisedSessions(base, tickets, this.benchPassed);
       const key = JSON.stringify([sessions, this.benchPassed, this.benchSent, where]);
       if (key === this.benchWritten) return;
-      if (writeBenchPriorities(root, sessions, new Date(), this.benchSent.singleWorker, this.benchSent.noTimedRuns, this.benchSent.timedAsk, this.benchPassed, where, this.benchSent.workBars)) this.benchWritten = key;
+      if (await startCheck('notes', 'writeBenchPriorities', root, sessions, new Date(), this.benchSent.singleWorker, this.benchSent.noTimedRuns, this.benchSent.timedAsk, this.benchPassed, where, this.benchSent.workBars)) this.benchWritten = key;
       const now = raised.join(',');
       if (now !== this.benchRaised) {
         this.benchRaised = now;

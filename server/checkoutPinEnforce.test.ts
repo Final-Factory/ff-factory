@@ -270,7 +270,7 @@ test('w7100 (w7321 M2): under enforce a take skips a free slot whose checkout th
   assert.match(b.said.join(''), /ffu-slot: skipped slot1: refused \(w7100 checkoutPin enforce\)/);
 });
 
-test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: the daemon writes the mode file, and ffu-slot reads it over the agent\'s old FF_CHECKOUT_PIN', (t) => {
+test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: the daemon writes the mode file, and ffu-slot reads it over the agent\'s old FF_CHECKOUT_PIN', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'w7100-daemon-'));
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w7100-box', token: 't', repoPath: tmp, appDir: tmp, root: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
   t.after(() => {
@@ -284,6 +284,8 @@ test('w7100 (w7321 M1): a flip back to warn reaches an agent already running: th
   assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'enforce');
   // The portal flips the machine back (set_app_config checkoutPin, pushed as cleanup_config): the same agent's next ffu-slot warns.
   dd.onMessage({ type: 'cleanup_config', config: { checkoutPin: 'warn' } });
+  // Written on the file-check thread (w11127).
+  for (let i = 0; i < 500 && realFfuSlotDeps(agentEnv).pinMode !== 'warn'; i++) await new Promise((r) => setTimeout(r, 20));
   assert.equal(realFfuSlotDeps(agentEnv).pinMode, 'warn');
   assert.equal(liveCheckoutPinMode(tmp, agentEnv), 'warn');
   // A daemon from before this wrote no file: the environment's mode stands.
