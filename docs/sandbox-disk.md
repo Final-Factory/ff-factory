@@ -424,5 +424,5 @@ likely came back out of `BuildCache`, which holds an identical copy (inferred). 
 a removed archive again; only 3 of the 13 had a same-size file in `BuildCache`, and any other would be packed again.
 Not measured: a build after both the archives and `BuildCache` were gone (the source says it packs them again, as a cold build does).
 
-**The rule** is `sandbox-lib-scene-archives` (`docs/self-recovery.md`, "Backstop"), warn-first. Clearing the folder whole gains one
+**The rule** is `sandbox-lib-scene-archives` (`docs/self-recovery.md`, "Backstop"): listed only at first (w10378), removing by default since w10337. Clearing the folder whole gains one
 archive more than the rule and stays withdrawn (w2752, above).

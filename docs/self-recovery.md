@@ -1966,7 +1966,11 @@ player build does not name in its own `archive_dependencies.txt`. They go last i
 each is checked again right before it goes: free space still short, no editor or build, still not named, no link on the way. No
 record, one cut short, or one that names an archive that is not there: nothing goes. Each is unlinked where it is, so an
 interrupted pass leaves it whole or gone. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
-`warn` (the default) measures them and logs them as planned (`portal_logs` cleanup), `on` removes them, `off` does not look.
+`on` (the default since w10337) removes them, `warn` (the way back) measures them and logs them as planned (`portal_logs` cleanup),
+`off` does not look. With the stale-output `mode` not `on`, or a value that is none of the three, they are only logged. The setting is
+read again before each removal, so `warn` or `off` also stops a pass that is already removing. It holds for all connected computers at
+once. Setting `machines.cleanup.staleOutput` replaces the whole block: name `sceneArchives` again when you change another key in
+it, or the default (`on`) is back.
 Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Scene archives".
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's
 `disk_critical_gb`, `CleanupSettings.criticalFreeGB`, or a `critical` trigger; an asked or low-space pass is not enough), the two

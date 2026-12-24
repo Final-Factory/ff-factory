@@ -60,8 +60,8 @@ export interface StaleOutputSettings {
   ffuSlotSweep: 'off' | 'warn' | 'on';
   /**
    * w10378: packed scene archives of earlier player builds (Library/EntitySceneBundles/ContentArchives) that a sandbox's last
-   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the default, warn-first): measured and
-   * logged, none removed; on: removed, oldest first, until free space is no longer short; off: not looked at.
+   * build does not name, in a low pass (cleanup.ts `sandbox-lib-scene-archives`). warn (the way back): measured and
+   * logged, none removed; on (the default since w10337): removed, oldest first, until free space is no longer short; off: not looked at.
    */
   sceneArchives: 'off' | 'warn' | 'on';
   /** w9594: unattributed entries in `<sandbox>/Builds/` or `.nightly-builds/` untouched this many days (and holding no git repo) go. */
@@ -80,7 +80,7 @@ export const STALE_OUTPUT_DEFAULTS: StaleOutputSettings = {
   ffuBusyRetry: 'on',
   ffuBusyRetryMinutes: 5,
   ffuSlotSweep: 'on',
-  sceneArchives: 'warn',
+  sceneArchives: 'on',
   unattributedBuildDays: 14,
 };
 
@@ -100,11 +100,17 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
     ffuBusyRetry: r.ffuBusyRetry === 'off' || r.ffuBusyRetry === 'warn' || r.ffuBusyRetry === 'on' ? r.ffuBusyRetry : STALE_OUTPUT_DEFAULTS.ffuBusyRetry,
     ffuBusyRetryMinutes: n('ffuBusyRetryMinutes', 1, 60),
     ffuSlotSweep: r.ffuSlotSweep === 'off' || r.ffuSlotSweep === 'warn' || r.ffuSlotSweep === 'on' ? r.ffuSlotSweep : STALE_OUTPUT_DEFAULTS.ffuSlotSweep,
-    sceneArchives: r.sceneArchives === 'off' || r.sceneArchives === 'warn' || r.sceneArchives === 'on' ? r.sceneArchives : STALE_OUTPUT_DEFAULTS.sceneArchives,
+    sceneArchives: r.sceneArchives === 'off' || r.sceneArchives === 'warn' || r.sceneArchives === 'on' ? r.sceneArchives : r.sceneArchives === undefined ? STALE_OUTPUT_DEFAULTS.sceneArchives : 'warn', // w10337: a value that is not one of these never removes
     unattributedBuildDays: n('unattributedBuildDays', 1, 365),
     ...(Array.isArray(r.nightlyRoots) ? { nightlyRoots: r.nightlyRoots.filter((x): x is string => typeof x === 'string' && x.trim() !== '') } : {}),
   };
 }
+
+/** What a worker's low pass does with superseded scene archives: with the block's `mode` not `on` they are only listed (w10378). */
+export const workerSceneArchives = (s: Pick<StaleOutputSettings, 'mode' | 'sceneArchives'>): StaleOutputSettings['sceneArchives'] => (s.sceneArchives === 'on' && s.mode !== 'on' ? 'warn' : s.sceneArchives);
+
+/** On the portal host's own pass: listed at most, never removed, since the sandboxes are their own daemon's (w10378). */
+export const hostSceneArchives = (s: Pick<StaleOutputSettings, 'sceneArchives'>): 'off' | 'warn' => (s.sceneArchives === 'off' ? 'off' : 'warn');
 
 /**
  * The nightly lab's default roots: FF_NIGHTLY_ROOT, else the worker root's nightly/ (scripts/nightly/nightly_root.sh in

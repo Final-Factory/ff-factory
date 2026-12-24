@@ -138,7 +138,7 @@ import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostClea
 import { appendThrottleLog } from './throttleLog.ts';
 import { appendUsageSample } from './usageHistoryStore.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
-import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, type StalePlace } from './staleOutput.ts';
+import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
 import { UsageTracker, accountLines, agyPlanLines, buildAccounts, sessionSource } from './usage.ts';
@@ -1649,7 +1649,7 @@ const hostHealth = new HostHealthMonitor({
       const settings = staleOutputSettings(cfg.hostGuard.cleanup.staleOutput);
       // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
       // Scene archives (w10378) are only listed here, never removed: the sandboxes are their own daemon's.
-      const env = { ...cleanupEnv, ...(settings.mode === 'off' ? {} : { sandboxRoots: [] }), sceneArchives: settings.sceneArchives === 'off' ? ('off' as const) : ('warn' as const) };
+      const env = { ...cleanupEnv, ...(settings.mode === 'off' ? {} : { sandboxRoots: [] }), sceneArchives: hostSceneArchives(settings) };
       const r = await cleanupPass({
         opts,
         guard,
