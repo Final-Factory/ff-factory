@@ -14,6 +14,7 @@ import { budgetOf, EtagCache, GH_LOW_REMAINING, ghGet } from './ghBudget.ts';
 import { ghRunner } from './githubTokens.ts';
 import { GROUP_RECHECK_BRANCH_PREFIX } from './groupedRecheck.ts';
 import { requestsForPr } from './masterBatch.ts';
+import { fullRunArgs, FULL_RUNS_WHERE, readMainCommits, type MainCommit } from './mergeCoverage.ts';
 import { testHistorySettings } from './testHistoryCi.ts';
 import {
   FFU_REPO,
@@ -61,6 +62,9 @@ const HARD_LOW_REMAINING = 150;
 const COMPILE_READS_PER_LOOK = 6;
 const COMPILE_READ_DAYS = 14;
 const COMPILE_READ_TRIES = 3;
+/** w10994: the scoreboard looks 8 days back. */
+const MAIN_LINE_DAYS = 10;
+const MAIN_LINE_TRIES = 3;
 /** ffu's jobs that run tests through its rerunning runner: `test (Windows)`, `check (Linux)`, `check-oracle`. */
 const FFU_TEST_JOB_RE = /^(?:test|check)(?: \(|-oracle)/;
 
@@ -318,11 +322,25 @@ export interface CiMetricsGh {
   prs(repo: string, page: number): Promise<CiPrRecord[]>;
   /** Fetch a single pull request by number (for on-demand merge-time refresh). */
   pr?(repo: string, pr: number): Promise<CiPrRecord | undefined>;
+  /** Commits reachable from `head`, newest first, 100 a page. */
+  commits?(repo: string, head: string, page: number): Promise<MainCommit[]>;
   /** One job's log text; undefined when GitHub no longer has it. */
   jobLog?(repo: string, jobId: number): Promise<string | undefined>;
 }
 
 const said = (r: RunResult) => (r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n')[0]!.slice(0, 200);
+
+export function parseGhCommits(body: unknown): MainCommit[] {
+  const out: MainCommit[] = [];
+  for (const item of Array.isArray(body) ? body : []) {
+    const c = obj(item);
+    const at = obj(obj(c?.commit)?.committer)?.date;
+    if (typeof c?.sha !== 'string' || typeof at !== 'string') continue;
+    const parents = (Array.isArray(c.parents) ? c.parents : []).map((p) => obj(p)?.sha).filter((s): s is string => typeof s === 'string');
+    out.push({ sha: c.sha, parents, at });
+  }
+  return out;
+}
 
 export function parseGhRuns(body: unknown): RawGhRun[] {
   const j = obj(body);
@@ -458,6 +476,10 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
       const q = `repos/${repo}/pulls/${pr}`;
       return parseGhPrs(repo, [await get(`PR #${pr} of ${repo}`, q)])[0];
     },
+    commits: async (repo, head, page) => {
+      const q = `repos/${repo}/commits?sha=${head}&per_page=100&page=${page}`;
+      return parseGhCommits(await get(`commits of ${repo}`, q, undefined, new EtagCache()));
+    },
     jobLog: async (repo, jobId) => {
       const run = runnerFor(`the log of job ${jobId} of ${repo}`);
       const logs = `repos/${repo}/actions/jobs/${jobId}/logs`;
@@ -500,6 +522,8 @@ export class CiMetricsCollector {
   private lastError = '';
   /** Failed reads of a red main run's logs, by repo#run#attempt. */
   private readonly logTries = new Map<string, number>();
+  /** Failed reads of main's commits, by repo#head. */
+  private readonly lineTries = new Map<string, number>();
   private readonly d: CiMetricsCollectorDeps;
   private readonly gh: CiMetricsGh;
 
@@ -758,6 +782,7 @@ export class CiMetricsCollector {
       await h.idle();
       for (const [k, v] of marks) h.setMeta(k, v);
     }
+    await this.readMainLine(repo, now, who);
     await this.readCompileErrors(repo, now, who);
     return { ...written, prs: prsRecorded };
   }
@@ -812,6 +837,38 @@ export class CiMetricsCollector {
     } catch (e) {
       this.d.log?.(`ci metrics: could not read attempt ${attempt} of run ${runId}: ${(e as Error).message}`);
       return undefined;
+    }
+  }
+
+  /**
+   * w10994: main's commits up to the head of each finished full run, so the scoreboard can tell which merges it held. GitHub
+   * is asked only when such a run is new (about 12 a day in ffu, a page or two each); the first look reads the last days once.
+   */
+  private async readMainLine(repo: string, now: number, who: string | undefined) {
+    const commits = this.gh.commits?.bind(this.gh);
+    if (!commits) return;
+    const h = this.d.history;
+    const kept = (sha: string) => h.all('SELECT 1 FROM ci_main_commits WHERE repo = ? AND sha = ?', repo, sha).length > 0;
+    const since = new Date(now - MAIN_LINE_DAYS * DAY_MS).toISOString();
+    // The newest first: its line holds the older heads.
+    const heads = h.all(`SELECT DISTINCT r.sha FROM ci_runs r WHERE ${FULL_RUNS_WHERE} ORDER BY r.created_at DESC`, ...fullRunArgs(repo, since));
+    for (const { sha } of heads) {
+      const head = String(sha);
+      const key = `${repo}#${head}`;
+      if (kept(head) || (this.lineTries.get(key) ?? 0) >= MAIN_LINE_TRIES) continue;
+      const b = budgetOf(who, (this.d.now ?? Date.now)());
+      if (this.closed || (b && b.remaining < GH_LOW_REMAINING)) return;
+      try {
+        const got = await readMainCommits(head, since, (page) => commits(repo, head, page), kept);
+        await h.addMainCommitsApart(repo, got.commits);
+        if (!got.complete) this.d.log?.(`ci metrics: the commits of ${repo} before ${got.commits.at(-1)?.at} were not read: too many`);
+        // An answer without the head itself would be asked for again at every look.
+        if (!got.commits.some((c) => c.sha === head)) this.lineTries.set(key, MAIN_LINE_TRIES);
+      } catch (e) {
+        this.lineTries.set(key, (this.lineTries.get(key) ?? 0) + 1);
+        this.d.log?.(`ci metrics: could not read the commits of ${repo} up to ${head.slice(0, 9)}: ${(e as Error).message}`);
+        return;
+      }
     }
   }
 
