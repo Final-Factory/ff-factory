@@ -40,9 +40,10 @@ function player(root: string, c: string, ageH: number): string {
 test('w5300: one remove call with several DELETE paths removes each, and a KEEP path in it stays with its reason', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w5300-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  // The two newest ready builds stay (PLAYER_CACHE_KEEP_NEWEST); c, d and e are old and nothing uses them.
+  // The three used last stay (playerCacheRule.ts keepLastUsed); c, d and e are old and nothing uses them.
   const newest = player(root, 'a', 2);
   player(root, 'b', 3);
+  player(root, 'f', 4);
   const old = [player(root, 'c', 30), player(root, 'd', 40), player(root, 'e', 50)];
   put(root, 'player-cache/cache.log', 1, '');
   const facts: CleanupFacts = {
@@ -57,6 +58,7 @@ test('w5300: one remove call with several DELETE paths removes each, and a KEEP 
     open: [],
     closed: [],
     contextAt: new Date().toISOString(),
+    playerCacheMode: 'on',
   };
   fs.mkdirSync(path.join(root, 'daemon'));
   const file = path.join(root, 'daemon', 'cleanup-facts.json');
@@ -72,6 +74,6 @@ test('w5300: one remove call with several DELETE paths removes each, and a KEEP 
     assert.match(out, new RegExp(`^REMOVED .*${path.basename(p)}\\n`, 'm'));
   }
   assert.ok(fs.existsSync(newest), out);
-  assert.match(out, new RegExp(`^KEEP    .*${path.basename(newest)}\\n\\s+not removed: .*one of the 2 newest ready builds`, 'm'));
+  assert.match(out, new RegExp(`^KEEP    .*${path.basename(newest)}\\n\\s+not removed: .*one of the 3 players used last`, 'm'));
   assert.equal(out.match(/^REMOVED /gm)?.length, 3, out);
 });

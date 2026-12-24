@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
+import os from 'node:os';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
 import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
@@ -16,6 +17,8 @@ import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from './playerCacheRule.ts';
+import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
@@ -259,6 +262,12 @@ export interface InstallLeftoverSettings {
   playerCacheKeep: number;
   /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
   playerCacheUntouchedHours: number;
+  /**
+   * w11176: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on': it alone decides, in
+   * place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the default for callers that say nothing): those two decide
+   * and the pass lists what the shared rule would take. 'off': those two alone (daemon.json `playerCacheMode`).
+   */
+  playerCacheMode: 'off' | 'warn' | 'on';
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -303,13 +312,14 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   cargoHomeKeepDays: 14,
   playerCacheKeep: 8,
   playerCacheUntouchedHours: 24,
+  playerCacheMode: 'warn',
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -324,6 +334,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
     runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
+    // w11176: warns until the warn passes were read and reviewed; a mistyped value warns too.
+    playerCacheMode: ['off', 'on'].includes(cfg.playerCacheMode as string) ? cfg.playerCacheMode : 'warn',
   });
 }
 
@@ -333,6 +345,17 @@ export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: 
   const mode = runnerFirstSettings(cfg, platform).runnerTempMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTempMode)' : ` (daemon.json runnerTempMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `FFU runners' old _work/_temp entries predating the current job: ${mode}${said} (w10361)`;
+}
+
+/** What `ff-leftovers` is told of playerCacheMode: 'on' only while the stale step, which runs the rule, is on itself (as workerSceneArchives). */
+export const playerCacheModeSaid = (mode: InstallLeftoverSettings['playerCacheMode'], stale: 'off' | 'dry-run' | 'on'): InstallLeftoverSettings['playerCacheMode'] => (mode === 'on' && stale !== 'on' ? 'warn' : mode);
+
+/** The daemon's start line for playerCacheMode (w11176), so a person sees a daemon.json switch took. */
+export function playerCacheModeLine(cfg: { playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.playerCacheMode;
+  const mode = runnerFirstSettings(cfg, platform).playerCacheMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
 }
 
 /** The daemon's start line for oldToolsMode (w10361), so a person sees a daemon.json switch took. */
@@ -403,7 +426,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -446,6 +469,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     cargoHomeKeepDays: n('cargoHomeKeepDays', 1, 365),
     playerCacheKeep: n('playerCacheKeep', 0, 100),
     playerCacheUntouchedHours: n('playerCacheUntouchedHours', 1, 24 * 30),
+    playerCacheMode: r.playerCacheMode === 'off' || r.playerCacheMode === 'warn' || r.playerCacheMode === 'on' ? r.playerCacheMode : d.playerCacheMode,
   };
 }
 
@@ -991,7 +1015,7 @@ const expandedLines = (procs: (ProcLite & { expanded?: string })[]): Promise<str
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): Promise<string | undefined> {
+export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: readonly ProcPlace[] | undefined): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
   const [realTarget, realCwdRoot] = await Promise.all([realAsync(target), realAsync(cwdRoot)]);
   const lines = await expandedLines(procs);
@@ -1632,8 +1656,15 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
  * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item (and since w8623 an ffu-slot-target one) again right before its removal, by linkOnPath: the
  * whole target walked, or each member (a folder member walked). A link or junction made since the plan keeps the item whole.
  */
-export function runnerTargetLinksNow(root: string | undefined): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
+export function runnerTargetLinksNow(root: string | undefined, o: { playerCache?: boolean; platform?: NodeJS.Platform } = {}): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
   return async (it) => {
+    // w11176: a cached player under playerCacheMode on. On Windows whatever is under it too; elsewhere only the way to it: a Mac
+    // player may ship links of its own, and rm removes a link without following it.
+    if (o.playerCache && it.rule === PLAYER_CACHE_RULE_NAME) {
+      if (!root) return 'no install folder to check the cached player against';
+      const why = await linkOnPath(root, it.path, (o.platform ?? process.platform) === 'win32');
+      return why && `a link or junction is on the cached player's path (w11176): ${why}`;
+    }
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
@@ -1738,6 +1769,8 @@ export async function planInstallLeftovers(o: {
   alive?: (pid: number) => boolean;
   /** A runner's listener log tail (tests; default benchRunners.ts readListenerLog). */
   runnerLog?: (runner: string) => string | undefined;
+  /** w11176: the sessions that run or have a request not closed, undefined when the portal has not said (then no cached player goes by the shared rule). */
+  sessions?: () => readonly string[] | undefined;
   /** Each ffu slot's target size this pass measured (w5912): the daemon caches it for its status, so a report never runs a du. */
   ffuSized?: (slot: string, bytes: number) => void;
   /**
@@ -2917,8 +2950,26 @@ export async function planInstallLeftovers(o: {
   await ffuSlotTargets();
 
   // ---- w9594: <root>/player-cache/ retention (keeps newest playerCacheKeep entries, matching player_cache.py default 8;
-  // skips hidden/staging entries like .fetch-* and .building-*).
-  if (s.playerCacheKeep > 0) {
+  // skips hidden/staging entries like .fetch-* and .building-*). w11176: under playerCacheMode 'on' the shared rule decides alone.
+  const sharedWould = new Map<string, string>();
+  if (s.playerCacheMode !== 'off') {
+    const playerCache = path.join(root, 'player-cache');
+    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
+    for (const v of ask ? await judgePlayerCache(ask) : []) {
+      if (v.verdict !== 'delete') continue;
+      const why = `cached player ${v.key}: ${v.why} (w11176)`;
+      if (s.playerCacheMode === 'warn') sharedWould.set(v.path, `warn-only (playerCacheMode warn, w11176): would take ${why}`);
+      else await take(v.path, playerCache, PLAYER_CACHE_RULE_NAME, why, undefined);
+    }
+    // A removal cut short leaves the player renamed; the older rule below, off under 'on', took such a name by its age.
+    if (ask && s.playerCacheMode === 'on') {
+      for (const e of await children(playerCache)) {
+        const key = e.name.replace(/\.ffclean-\d+$/, '');
+        if (key !== e.name && e.isDirectory() && PLAYER_CACHE_ENTRY.test(key)) await take(path.join(playerCache, e.name), playerCache, 'leftover', `cached player ${key}, left over from an interrupted removal (w11176)`, settleMs);
+      }
+    }
+  }
+  if (s.playerCacheMode !== 'on' && s.playerCacheKeep > 0) {
     const playerCache = path.join(root, 'player-cache');
     const entries = (await newestFirst(playerCache)).filter((e) => !e.name.startsWith('.'));
     const pcAge = o.low ? settleMs : s.playerCacheUntouchedHours * HOUR;
@@ -2927,6 +2978,8 @@ export async function planInstallLeftovers(o: {
       await take(p, playerCache, 'player-cache-old', `a cached player build beyond the newest ${s.playerCacheKeep}, untouched for ${o.low ? `${pcAge / 60_000} min (the disk is low)` : `${s.playerCacheUntouchedHours} h`} (w9594)`, pcAge);
     }
   }
+  // What the older rule takes in this pass is no warn line: it goes.
+  for (const [p, why] of sharedWould) if (!items.has(p)) listed.set(p, why);
 
   // ---- w9594: bound CARGO_HOME (registry/cache, registry/src, git/checkouts) across shared caches, ffu slots and runners.
   // Never touches .package-cache, bin/, config.toml, registry/index or git/db; skips busy slots/runners and links.
