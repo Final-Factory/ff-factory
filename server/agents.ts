@@ -4962,6 +4962,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now (w1717)`;
   }
 
+  /** w10805: called on the hub whenever a user's pool or model list preference changes so cells receive PUT /internal/user-prefs immediately. */
+  onPrefsChanged?: () => void;
+
   /** Whose Claude pool `person`'s work runs on (w1717, AppSettings.pool): their own unless their setting names another's. */
   poolOf(person: string): string {
     return poolOwnerOf(this.store.settings.pool, person);
@@ -4994,6 +4997,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // start there) or follow the setting to the new pool's limit.
       this.orchestrators.poolChanged(person);
     }
+    this.onPrefsChanged?.();
     return after;
   }
 
@@ -5400,6 +5404,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.store.putSettings({ dispatcherModels: keep });
       console.log(`model lists (w9100): the dispatcher's list is now ${keep ? line(keep) : 'Auto'}, set by ${by}`);
       this.afterModelChange(undefined);
+      this.onPrefsChanged?.();
       return keep ? line(keep) : 'auto';
     }
     const people = this.identity.list().map((u) => u.userId);
@@ -5411,6 +5416,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (line(before.tiers) !== line(after.tiers) || before.auto !== after.auto) {
       console.log(`model lists (w9100): ${who}'s ${kind} list is now ${after.auto ? `Auto (${line(after.tiers)})` : line(after.tiers)}, set by ${by}`);
       this.afterModelChange(who);
+      this.onPrefsChanged?.();
     }
     return after.auto ? 'auto' : line(after.tiers);
   }

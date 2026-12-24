@@ -68,6 +68,8 @@ export interface AgyDeps {
   checkEveryMs?: () => number;
   /** w9226: called whenever `agy usage` returns a Gemini quota reading, so QuotaCalibration can record the time series. */
   onQuota?: (sample: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => void;
+  /** w10805: on a cell with an active hub broker lease, returns true for `fromHub` sign-ins so the cell skips `agy usage` & Google OAuth refresh. */
+  skipCheck?: (entry: VaultEntryMeta) => boolean;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -616,6 +618,7 @@ export class AgyAccounts {
       if (!live.has(n)) this.health.delete(n);
     this.notify();
     for (const { entry, token } of all) {
+      if (this.d.skipCheck?.(entry)) continue;
       const h = this.health.get(entry.name);
       const fresh = this.seen.get(entry.name) === undefined;
       if (
@@ -634,6 +637,43 @@ export class AgyAccounts {
           `antigravity: ${entry.name} ${got.ok ? `signed in${got.model ? ` (${got.model} answered)` : ""}` : `failed: ${got.error}`}`,
         );
     }
+  }
+
+  /**
+   * w10805: apply hub-authoritative Antigravity sign-in health & quota on a cell for `hubNames` (fromHub sign-ins only),
+   * without running `agy usage` or Google OAuth refresh on the cell. Returns true if anything changed.
+   */
+  applyHubState(
+    items: readonly { name: string; fingerprint: string; owner?: string; email?: string; checkedAt: number; ok: boolean; error?: string; model?: string; quota?: AgyQuotaGroup[]; usage?: string[] }[],
+    hubNames: ReadonlySet<string>,
+  ): boolean {
+    let dirty = false;
+    for (const item of items) {
+      if (!hubNames.has(item.name)) continue;
+      const next: AgyAccountHealth = {
+        name: item.name,
+        fingerprint: item.fingerprint,
+        checkedAt: item.checkedAt,
+        ok: item.ok,
+        ...(item.owner ? { owner: item.owner } : {}),
+        ...(item.email ? { email: item.email } : {}),
+        ...(item.error ? { error: item.error } : {}),
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.quota ? { quota: item.quota } : {}),
+        ...(item.usage ? { usage: item.usage } : {}),
+      };
+      const prev = this.health.get(item.name);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(next)) {
+        this.health.set(item.name, next);
+        this.seen.set(item.name, item.fingerprint);
+        const seenPrints = this.prints.get(item.name) ?? new Set<string>();
+        seenPrints.add(item.fingerprint);
+        this.prints.set(item.name, seenPrints);
+        dirty = true;
+      }
+    }
+    if (dirty) this.notify();
+    return dirty;
   }
 
   /** One check in a fresh private HOME: `agy usage`, and the one-word prompt when asked; the vault takes refreshed files. */

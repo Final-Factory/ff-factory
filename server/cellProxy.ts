@@ -20,6 +20,7 @@ import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
 import type { LentClaude } from './vault.ts';
 import type { UserRole } from '../shared/types.ts';
+import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
@@ -204,6 +205,12 @@ export interface CellProxyDeps {
    * /internal/claude with the people and settings; an empty list takes back what was lent. Absent: nothing is sent.
    */
   claude?: (cell: CellTarget) => LentClaude[] | undefined;
+  /** w10805: hub-authoritative account state (usage, marks, refusals, agy health/cap, other-cell live counts; zero secrets). */
+  accountState?: (cell: CellTarget) => HubAccountStatePayload | undefined;
+  /** w10805: per-user model lists & pool preferences for this cell's people (PUT /internal/user-prefs). */
+  userPrefs?: (cell: CellTarget, people: string[]) => HubUserPrefsPayload | undefined;
+  /** w10805: handle account events (markOut, markRefused, rateLimit) and live occupancy polled from a cell. */
+  onAccountEvents?: (cellId: string, answer: CellAccountEventsAnswer) => void;
 }
 
 interface Piped {
@@ -230,6 +237,9 @@ export class CellProxy {
   private readonly sent = new Map<string, { at: number; body: string }>();
   /** The cells that answered PUT /internal/claude with a 404 (a cell older than w8926), logged once each. */
   private readonly noClaudeRoute = new Set<string>();
+  /** w10805: cells that answered PUT /internal/account-state or PUT /internal/user-prefs with 404 (older than w10805), logged once each. */
+  private readonly noAccountStateRoute = new Set<string>();
+  private readonly noUserPrefsRoute = new Set<string>();
   /**
    * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
@@ -777,11 +787,12 @@ export class CellProxy {
 
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
-    const bodies: [string, object][] = [
-      ['/internal/people', { people: this.peopleOf(cell.id) }],
+    const people = this.peopleOf(cell.id);
+    const bodies: [string, object, { hashBody?: object; resendMs?: number }?][] = [
+      ['/internal/people', { people }],
       ['/internal/project', this.settingsOf(cell.id)],
     ];
-    // w8926: the lent Claude entries carry their tokens; only their hash is kept, and the body is never logged.
+    // w8926, w10805: the lent Claude/Antigravity entries carry their secrets; only their hash is kept, and the body is never logged.
     if (this.d.claude) {
       const entries = this.d.claude(cell);
       if (entries) {
@@ -792,12 +803,24 @@ export class CellProxy {
         this.log(`cell ${cell.id}: lent Claude entries held back: the hub's vault cannot open them now (its key); the cell keeps what it has`);
       }
     }
-    for (const [p, initialBody] of bodies) {
+    // w10805: hub-authoritative account state (usage, marks, refusals, agy health/cap, occupancy; zero secrets).
+    // Hash excludes asOf/leaseExpiresAt so unchanged state only re-sends every ACCOUNT_LEASE_REFRESH_MS (2 min) to keep the 10-min lease fresh.
+    if (this.d.accountState) {
+      const st = this.d.accountState(cell);
+      if (st) bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+    }
+    // w10805: per-user model lists & pool preferences for this cell's people.
+    if (this.d.userPrefs) {
+      const prefs = this.d.userPrefs(cell, people.map((p) => p.userId));
+      if (prefs) bodies.push(['/internal/user-prefs', prefs]);
+    }
+    for (const [p, initialBody, opts] of bodies) {
       let body = initialBody;
       const key = `${cell.id} ${p}`;
-      let text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+      const resendMs = opts?.resendMs ?? RESEND_MS;
+      let text = createHash('sha256').update(JSON.stringify(opts?.hashBody ?? body)).digest('hex');
       const last = this.sent.get(key);
-      if (!force && last && last.body === text && now - last.at < RESEND_MS) continue;
+      if (!force && last && last.body === text && now - last.at < resendMs) continue;
       if (p === '/internal/claude' && !this.claudeReady.has(cell.id)) {
         const back = this.claudeProbeBackoff.get(cell.id);
         if (!force && back && now < back.retryAt) continue;
@@ -848,6 +871,8 @@ export class CellProxy {
       const r = await this.call(cell, 'PUT', p, body);
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
+        if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
+        if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
@@ -861,6 +886,14 @@ export class CellProxy {
           const n = (a: unknown) => (Array.isArray(a) ? a.length : 0);
           if (n(s.added) + n(s.adopted) + n(s.rotated) + n(s.updated) + n(s.removed) + n(s.problems))
             this.log(`cell ${cell.id}: lent Claude entries: ${n(s.added)} added, ${n(s.adopted)} taken over, ${n(s.rotated)} rotated, ${n(s.updated)} regranted, ${n(s.removed)} taken back, ${n(s.problems)} refused`);
+        }
+      } else if (r.status === 404 && (p === '/internal/account-state' || p === '/internal/user-prefs')) {
+        // w10805: older cell does not support this additive broker route yet; log once and suppress until RESEND_MS or upgrade.
+        this.sent.set(key, { at: now, body: text });
+        const set = p === '/internal/account-state' ? this.noAccountStateRoute : this.noUserPrefsRoute;
+        if (!set.has(cell.id)) {
+          set.add(cell.id);
+          this.log(`cell ${cell.id}: PUT ${p} answered 404 (cell runs code older than w10805; falling back gracefully)`);
         }
       } else {
         this.sent.delete(key);
@@ -877,6 +910,8 @@ export class CellProxy {
   private readonly noticeAt = new Map<string, { boot: string; seq: number }>();
   /** w10694: per cell, where the hub stands in its master-message outbox. */
   private readonly masterOutboxAt = new Map<string, { boot: string; seq: number }>();
+  /** w10805: per cell, where the hub stands in its account-events outbox. */
+  private readonly accountEventsAt = new Map<string, { boot: string; seq: number }>();
   /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
   onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
@@ -900,7 +935,7 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census' | 'master', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
       this.d.projects.cells().map(async (cell) => {
         const key = `${cell.id} ${kind}`;
@@ -960,6 +995,25 @@ export class CellProxy {
           this.log(`w10694: master-outbox relay from ${cell.id} (${m.id}) failed: ${(e as Error).message}`);
         }
       }
+      return undefined;
+    });
+  }
+
+  /**
+   * w10805: Poll every cell for account events (markOut, markRefused, rateLimit) and live account occupancy
+   * (POST /internal/account-events). Older cells returning 404 are skipped quietly.
+   */
+  pollAccountEvents(): Promise<void> {
+    if (!this.d.onAccountEvents) return Promise.resolve();
+    return this.poll('accounts', async (cell) => {
+      const at = this.accountEventsAt.get(cell.id);
+      const r = await this.call(cell, 'POST', '/internal/account-events', at ? { boot: at.boot, after: at.seq } : {}, true);
+      if (r.status === 404) return undefined;
+      if (r.status !== 200) return `POST /internal/account-events failed (${r.status || 'unreachable'})`;
+      const a = checkCellAccountEventsAnswer(parsed(r.body));
+      if (typeof a === 'string') return `POST /internal/account-events: a bad answer: ${a}`;
+      this.accountEventsAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      this.d.onAccountEvents?.(cell.id, a);
       return undefined;
     });
   }
