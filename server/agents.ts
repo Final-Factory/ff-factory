@@ -50,6 +50,9 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
+import { cancelOf } from './ciQueue.ts';
+import { isTrunkMergeOf, repoCi, type RepoCi } from './repoCi.ts';
+import { lastArmedWait } from './ciRequeue.ts';
 import { lostLine, lostStands, type LostCheckIn } from '../shared/lostCheckIn.ts';
 import { BLOCKER_KIND_HELP, conflictText, FULL_SHA, gateSetter, gatesName, gatesOf, isWith, othersGates, latestWorker, newestFirst, offSince, onRequest, prLabel, prRefOf, type PrHealth } from '../shared/blockers.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorGeminiModel, geminiModelIdOf, withModelPref } from './modelPrefs.ts';
@@ -89,10 +92,11 @@ import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
+import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
-const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit'] as const;
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
 import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -1266,6 +1270,7 @@ export class Agents {
       workQueued: (id) => this.store.work.get(id)?.status === 'queued',
       failedStarts: () => this.failedStartPressure(),
       pairWants: () => this.pairWants(),
+      placesOnce: (read) => this.withPlacesOnce(read),
       priorityOf: (info) => topPriority(this.openWorkOf(info).map((w) => w.priority)),
       reclaimHold: (info, sb) => this.reclaimHold(info, sb),
       requestsOf: (info) => this.openWorkOf(info).map((w) => w.id),
@@ -1330,7 +1335,8 @@ export class Agents {
     }, 60_000);
     ffuMoveTick.unref?.();
     this.ticks.push(ffuMoveTick);
-    this.placeAgainTick = setInterval(() => this.releasePass(), 60_000);
+    // w10866: in a turn of the loop of its own: the ffu move timer above is due in the same one, and the two added up.
+    this.placeAgainTick = setInterval(() => void setImmediate(() => !this.closed && this.releasePass()), 60_000);
     this.placeAgainTick.unref?.();
     this.ticks.push(this.placeAgainTick);
     this.timers = new Timers(
@@ -2107,9 +2113,10 @@ export class Agents {
     for (const s of [...this.sessions.sessions.values()]) {
       const why = this.reapWhy(s, now);
       if (!why || this.keepIdle(s)) continue;
+      const workedAt = s.info.lastActivityAt;
       this.store.append(s.info.id, { kind: 'system', text: `Stopped by FF Factory while idle: ${why}. Its history is kept: a message resumes it.` });
       // Its sandbox stays its until the release pass releases it, its worktree clean, and places it again (w656).
-      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}` };
+      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
       s.stop(true);
       out.push(s.info.id);
       console.log(`agents: stopped idle worker ${s.info.id} (${why})`);
@@ -2900,6 +2907,77 @@ export class Agents {
       `check it with pr_evidence.py --repo ${ref.split('#')[0]} --pr ${n}. Then call blocked_on again with merge_on_green. Nothing was recorded.`
     );
   }
+
+  /**
+   * w10890: why this worker cannot run now, for a wait that needs it only if something goes wrong: its computer is offline,
+   * paused or on hold. Undefined: it can, or it is unknown.
+   */
+  workerAway(sessionId: string): string | undefined {
+    const s = this.sessions.sessions.get(sessionId);
+    const m = s?.info.machineId?.toLowerCase();
+    if (!s || !m) return undefined;
+    if (this.store.machines.has(m) && !this.machines.isOnline(m)) return `${m} is offline`;
+    return this.machineHold(s);
+  }
+
+  /**
+   * w10890, ci_hold's requeue: set again the merge-on-green CI wait each request's worker last left (server/ciRequeue.ts), so
+   * its pull request goes back to its old place in the CI queue. Nothing resumes the worker. A request is left out, with why,
+   * when it is not open and free of waits, the queue did not cancel its run, its worker went on since, or blocked_on refuses.
+   */
+  async requeueCiWaits(chat: SessionHandle, ids: readonly string[]): Promise<string> {
+    refuseInDryRun('ci_hold requeue');
+    const owner = this.orchestrators.ownerOf(chat.info);
+    if (!this.orchestrators.isDispatcher(chat.info) && !(owner && this.orchestrators.isOwnerRole(owner.userId))) throw new Error("requeue: only the dispatcher or an owner's own orchestrator puts CI waits back");
+    const by = owner?.displayName;
+    const out: string[] = [];
+    for (const id of [...new Set(ids.map((x) => x.trim().toLowerCase()).filter(Boolean))]) {
+      try {
+        out.push(`- ${id}: ${await this.requeueCiWait(id, by ? `${by}'s orchestrator` : 'the dispatcher')}`);
+      } catch (e) {
+        out.push(`- ${id}: left out: ${(e as Error).message}`);
+      }
+    }
+    return `${out.join('\n')}\nThe queue takes them at its next look (within 2 min), each at its old waiting time; ci_hold with no arguments lists their places.`;
+  }
+
+  private async requeueCiWait(id: string, by: string): Promise<string> {
+    const w = this.store.work.get(id);
+    if (!w) throw new Error('not in the ledger');
+    if (w.status === 'blocked') throw new Error(`it is Blocked on ${gatesName(gatesOf(w), Date.now())} already`);
+    if (w.status !== 'active') throw new Error(`it is ${w.status}, not active`);
+    // The newest worker on it is the one whose wait counts: an older one's was replaced with it.
+    const sid = latestWorker(w);
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s) throw new Error('no worker is on it');
+    if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
+    const wait = lastArmedWait(this.store.readTranscript(sid), id);
+    if ('why' in wait) throw new Error(wait.why);
+    const head = await this.requeueHead(wait.ref, wait.head);
+    const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
+    // Its place is by when its worker set it; the 6 h a run gets start now.
+    const now = this.store.work.get(id) ?? w;
+    if (now.blocked?.kind === 'ci') now.blocked = { ...now.blocked, at: wait.at, heldUntil: new Date().toISOString() };
+    this.orchestrators.noteWork(now, `${by} put its worker ${sid}'s CI wait on ${wait.ref} back, as the worker set it at ${wait.at.slice(0, 16)}Z (w10890): its place in the CI queue is kept, and its worker is not resumed`);
+    const at = `${wait.ref} at ${head.slice(0, 12)}`;
+    return /merge on green \(w2045\)/.test(said) ? `${at} is back in the CI queue, merge on green` : `${at} is back in the CI queue, but NOT merge on green: ${clip(said, 300)}`;
+  }
+
+  /**
+   * The head a requeued wait goes back to: the worker's own while the queue holds its cancelled run, or GitHub's merge of the
+   * trunk on it that the queue made when it admitted it (ffu#3138: cleared five minutes after its admission, green since).
+   */
+  private async requeueHead(ref: string, head: string): Promise<string> {
+    const [repo, n] = ref.split('#');
+    if (cancelOf(this.orchestrators.getCiQueue(repo), ref, head)) return head;
+    const c = repoCi(repo);
+    const now = (await this.readPrHealth(ref))?.head?.toLowerCase();
+    if (c && now && !now.startsWith(head) && (await this.isTrunkMerge(c, now, head, Number(n)))) return now;
+    throw new Error(`the CI queue holds no cancelled run of ${ref} at ${head.slice(0, 12)}, and its head is not the queue's merge of the trunk on it: it was pushed to, its run started since, or its cancel is over 7 days old`);
+  }
+
+  /** Whether `now` is GitHub's own merge of the trunk on `head` (a field, so a test needs no GitHub). */
+  isTrunkMerge: (c: RepoCi, now: string, head: string, pr: number) => Promise<boolean> = (c, now, head, pr) => isTrunkMergeOf(ghRunner(undefined, `the head of ${c.repo}#${pr}`), c, now, head);
 
   /** Why a ci: wait on `ref` should not be set: its pull request conflicts, or its head is not the pushed `head`; or a warning. */
   private async ciWaitProblem(ref: string, head: string, arming = false): Promise<{ refuse?: string; warn?: string; head?: string; pr?: PrHealth } | undefined> {
@@ -5655,14 +5733,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * default holds again. It steers only new work, from the next placement on: no running worker is ended or moved by it.
    * Throws on a refusal. Answers the live read-back.
    */
-  machineSettings(a: { machine: string; setting?: MachineSettingKey; value?: string | number; why?: string }, by: string): string {
+  machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
-    const m = mm.require(placeId(a.machine));
-    if (a.setting === undefined && a.value === undefined) return `${this.agentLimitLine(m.id)}\n${this.workSettingsLine(m.id)}`;
-    if (!a.setting || a.value === undefined || a.value === '') throw new Error('machine_settings: a change takes setting and value (on, off or default; a whole number or default for agentLimit); with neither it reads them back');
-    if (!a.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
-    if (a.setting === 'agentLimit') return this.setAgentLimit(m.id, a.value, a.why.trim(), by);
-    if (a.value !== 'on' && a.value !== 'off' && a.value !== 'default') throw new Error(`machine_settings: ${a.setting} takes on, off or default, not ${a.value}`);
+    const m = mm.require(placeId(arg.machine));
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
+    if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
+    if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
+    const value = String(arg.value).trim().toLowerCase();
+    if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
+    const a = { setting: arg.setting, value, why: arg.why };
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
     delete rest[a.setting];
@@ -5675,6 +5756,36 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     console.log(`[machines] ${m.id} ${a.setting} ${a.value === 'default' ? 'back to its default' : a.value} by ${by}${a.why?.trim() ? `: ${a.why.trim()}` : ''} (was ${was ? 'on' : 'off'}, now ${now ? 'on' : 'off'}; w8509)`);
     if (was && !now) this.orchestrators?.capacityMayHaveFreed(`${m.id}'s ${a.setting} turned off`);
     return `${m.id}: ${a.setting} is ${now ? 'ON' : 'off'} now (was ${was ? 'on' : 'off'}). It steers new work from the next placement on; workers already there go on.\n${this.workSettingsLine(m.id)}`;
+  }
+
+
+  /**
+   * w10899: set or clear how many ffu build slots machine `id` may have (machine_settings, setting ffuBuildSlots). Kept on
+   * the machine record with who, why and when; the daemon gets it now, or at its next connect. Placement goes by it at once.
+   * Lowering ends nobody's hold: a slot above the count is removed by the daemon once it is released, its work saved first.
+   */
+  private setFfuSlotCount(id: string, count: number | 'default', why: string, by: string): string {
+    const mm = this.machines;
+    const was = ffuSlotCountOf(mm.require(id));
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    mm.update(id, { ffuSlotCount: count === 'default' ? undefined : { count, why, by, at } });
+    const now = ffuSlotCountOf(mm.require(id));
+    mm.ffuSlotCountChanged(id);
+    console.log(`[machines] ${id} ${FFU_SLOT_SETTING} ${count === 'default' ? 'back to its default' : count} by ${by}: ${why} (was ${was}, now ${now}; w10899)`);
+    const next = !mm.isOnline(id)
+      ? 'Its daemon is offline: it is applied when it links again.'
+      : now < was
+        ? 'No new claim goes above it from now on; a held slot above it finishes, then its daemon saves what is unsaved and removes it.'
+        : now > was
+          ? 'The slots come back by themselves as builds ask for them.'
+          : 'Nothing changes there.';
+    return `${id}: ${FFU_SLOT_SETTING} is ${now} now (was ${was}). ${next}\n${this.ffuSlotCountLine(id)}`;
+  }
+
+  /** w10899: machine `id`'s ffu build slot count read back live: the count set, the count it really uses, and why they differ. */
+  ffuSlotCountLine(id: string): string {
+    const m = this.machines.require(placeId(id));
+    return ffuSlotCountLine({ online: this.machines.isOnline(m.id), ffuSlotCount: m.ffuSlotCount }, this.machines.statsOf(m.id)?.ffuSlots);
   }
 
   /**
@@ -7832,7 +7943,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   ffuMovePass(now: number): string[] {
     return ffuMovePass(
       {
-        places: this.placesNow(),
+        // w10866: places(), not placesNow: alone, that worked each machine's claims out again for every sandbox (0.8-1.1 s each minute).
+        places: this.places(),
         statsOf: (id) => this.machines.statsOf(id),
         session: (id) => this.sessions.sessions.get(id)?.info,
         openWork: (info) => this.openWorkOf(info),
@@ -9595,7 +9707,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   }
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
-    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}`, this.agentsPart(sb.sessionIds, true)].join('\n');
+    const kept = this.placeAgain.lightKept(m.id, sb);
+    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
 
   /**
@@ -11289,6 +11402,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w8509: its work settings (noBuildWork, noLoadTests, noGpuWork), on or off, set or default.
       `  ${this.agentLimitLine(m.id)}`,
       `  ${this.workSettingsLine(m.id)}`,
+      // w10899: its ffu build slot count, set and in use.
+      `  ${this.ffuSlotCountLine(m.id)}`,
       // w9551: its CI runner counts by kind, and each runner's live state.
       `  ${this.ciRunnersLine(m.id).replace(/\n/g, '\n  ')}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
@@ -11611,11 +11726,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        "Read or change a computer's work settings (w8509; lothsahn: \"you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change\"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. agentLimit (w10894): how many agents may run on the computer at once, any whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, survives restarts and updates, and stops nobody: a computer over its limit starts nothing until it is under it. The answer reads back the value set and the one placement uses. With only machine it reads them all back.",
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.string(), z.number()]).optional().describe('on or off sets a work setting (an off entry turns a default off); a whole number sets agentLimit; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).'),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
@@ -12220,10 +12335,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           words: z.string().optional().describe("A personal orchestrator outside its person's own turn: their words that asked for it, verbatim from their message."),
           lift: z.string().optional().describe('The id of a hold to lift, e.g. "w7942.h1".'),
           mode: z.enum(['mass-merge']).optional().describe('w9701: "mass-merge" starts an operator\'s mass merge of repo, kept on request (the batch request): only on lothsahn\'s or ben\'s own words that call for it (docs/orchestrators.md "Mass merge mode"). prs may be left out.'),
+          requeue: z.array(z.string()).max(20).optional().describe("w10890: request ids whose merge-on-green CI wait FF Factory cleared while their worker could not run: set each again as its worker left it, at its old place in the CI queue, waking nobody. Answers each one put back, or why it was left out. First check each has no hold a person stated."),
           merged: z.string().optional().describe('w9701: the id of a mass merge whose batch has all merged: its trunk check runs once, and it clears when the trunk is green.'),
         },
         wrap(async (a) => {
-          const said = o.ciHold(chat(), a);
+          const said = a.requeue?.length ? await this.requeueCiWaits(chat(), a.requeue) : o.ciHold(chat(), a);
           this.blockerWatch?.kick();
           return said;
         }),

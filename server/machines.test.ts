@@ -673,6 +673,65 @@ test('machine: a lockout does not feed itself, and a good token gets through it'
   assert.equal(answers.at(-1), '401');
 });
 
+test('w8913: a second daemon that keeps dialling with a replaced credential is named, and told once a day while the machine is connected', async (t) => {
+  const { mm, token, tmp, cleanup } = await setup();
+  const links = (mm as unknown as { links: Map<string, unknown> }).links;
+  t.after(() => {
+    links.delete('mx'); // the cleanup waits for it, on the clock mocked below
+    return cleanup();
+  });
+  const never = issueMachineToken(tmp, 'other'); // no record of it here
+  const current = issueMachineToken(tmp, 'mx');
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (l: string) => lines.push(l));
+  const told: string[] = [];
+  mm.replacedDialAlert = (id, title, text) => told.push(`${id} | ${title} | ${text}`);
+  const dial = (tok: string) => {
+    const out: string[] = [];
+    const socket = { write: (s: string) => out.push(s), destroy: () => undefined } as unknown as import('node:stream').Duplex;
+    assert.equal(mm.upgrade({ headers: { authorization: `Bearer ${tok}` } } as unknown as http.IncomingMessage, socket, Buffer.alloc(0), '198.51.100.7'), false);
+    return out[0]?.split(' ')[1];
+  };
+  const dialFor = (minutes: number, tok = token) => {
+    for (let i = 0; i < minutes * 2; i++) {
+      clock += 30_000;
+      dial(tok);
+    }
+  };
+
+  assert.equal(dial(token), '401', 'the replaced credential opens nothing');
+  assert.match(lines.at(-1)!, /refused a connection from 198\.51\.100\.7: it presents mx's replaced credential$/);
+  assert.ok(!lines.join().includes(token), 'never the token');
+
+  dialFor(20);
+  assert.equal(told.length, 0, 'the machine is not connected: its offline alert speaks');
+  clock += 11 * 60_000; // a pause starts the count over
+  links.set('mx', {});
+  dialFor(14);
+  assert.equal(told.length, 0, 'a credential just replaced: its daemon may still be getting the new one');
+  dialFor(2);
+  assert.equal(told.length, 1);
+  assert.match(told[0], /^mx \| mx: a second daemon keeps dialling \| .*from 198\.51\.100\.7 for 15 min/);
+  assert.ok(lines.some((l) => l.endsWith("(too many failures): it presents mx's replaced credential")), 'named while locked out too');
+  dialFor(120);
+  assert.equal(told.length, 1, 'once a day');
+  clock += 22 * 60 * 60_000;
+  dialFor(16);
+  assert.equal(told.length, 2, 'and again the next day while it goes on');
+
+  // Another bad token, or one of a machine with no record here, names nobody.
+  clock += 48 * 60 * 60_000;
+  dialFor(20, current.slice(0, -4) + 'AAAA');
+  dialFor(20, never);
+  assert.equal(told.length, 2);
+  assert.match(lines.at(-1)!, /refused a connection from 198\.51\.100\.7(?: \(too many failures\))?$/);
+
+  assert.equal(revokeMachineToken(tmp, 'mx'), true);
+  assert.ok(!fs.readFileSync(path.join(tmp, 'machine-tokens.json'), 'utf8').includes('was:mx'), 'a revoke forgets it');
+});
+
 test('machine: the hello reports the platform (a Windows PC), and a mixed-case id is stored lower-case and shown as typed', async (t) => {
   const { store, mm, daemon, cleanup } = await setup();
   t.after(cleanup);

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { COMPACT_FOCUS_CHARS, SessionManager, setAgyQueryForTesting, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, MID_TURN_QUOTE_CHARS, midTurnNote, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
+import { SUMMARY_MAX_CHARS, growthNeeded, AUTO_COMPACT_DEFAULTS, AutoCompactor, MID_TURN_QUOTE_CHARS, midTurnNote, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
@@ -86,6 +86,43 @@ test('compactionDue: never within a few turns of the last compaction, nor again 
   const big = { ...last, after: 180_000 };
   assert.equal(compactionDue(info({ contextTokens: 250_000, turns: 20, lastCompaction: big }), S), undefined);
   assert.equal(compactionDue(info({ contextTokens: 280_000, turns: 20, lastCompaction: big }), S)?.trigger, 'tokens');
+});
+
+test('w10887: under the quiet rule the context grows by the whole threshold before the next compaction; the hard limit always compacts', () => {
+  const live = { atTokens: 80_000, atTurnUsd: 0, idleSeconds: 120, hardAtTokens: 150_000 };
+  const last = { at: '2026-12-24T06:15:00Z', trigger: 'tokens' as const, before: 150_000, after: 45_000, turns: 10 };
+  const due = (contextTokens: number, turns = 20, after = last.after, s = live) => compactionDue(info({ contextTokens, turns, lastCompaction: { ...last, after } }), s)?.trigger;
+  assert.equal(due(86_000), undefined, 'half the threshold of growth was enough before');
+  assert.equal(due(124_999), undefined);
+  assert.equal(due(125_000), 'tokens');
+  assert.equal(compactionDue(info({ contextTokens: 80_000 }), live)?.trigger, 'tokens', 'never compacted: due at the threshold');
+  // The hard limit, whatever the idle rule says: before the whole growth, and within the turns after a compaction.
+  assert.equal(due(149_999, 20, 75_000), undefined);
+  assert.equal(due(150_000, 20, 75_000), 'tokens');
+  assert.equal(due(150_000, 11), 'tokens', 'one long turn filled it again');
+  assert.equal(due(149_999, 11), undefined);
+  // A compaction that could not bring it under the hard limit is not repeated every turn.
+  assert.equal(due(160_000, 11, 140_000), undefined);
+  assert.equal(due(180_000, 11, 140_000), 'tokens');
+  // A costly turn still waits its turns, at the hard limit too.
+  assert.equal(compactionDue(info({ contextTokens: 160_000, turns: 11, lastTurnCostUsd: 5, lastCompaction: { ...last, after: 140_000 } }), { ...live, atTurnUsd: 1 }), undefined);
+  // No quiet wait in force (the code's defaults, 0 seconds, or a worker's settings): half the threshold, as before.
+  for (const s of [{ ...live, idleSeconds: 0 }, { ...live, hardAtTokens: 0 }, { ...live, hardAtTokens: 80_000 }, { atTokens: 80_000, atTurnUsd: 0 }]) assert.equal(growthNeeded({ contextTokens: 90_000 }, s), 40_000);
+});
+
+test('w10887: a coordinator\'s summary is asked for new, to a size, without what is handled or in the ledger', () => {
+  for (const [f, chars] of [[PERSONAL_FOCUS, SUMMARY_MAX_CHARS.personal], [DISPATCHER_FOCUS, SUMMARY_MAX_CHARS.dispatcher]] as const) {
+    assert.ok(f.includes(`at most ${chars.toLocaleString('en-US')} characters in all`), 'a size');
+    assert.match(f, /An earlier summary here is raw material: drop what has closed since/);
+    assert.match(f, /Under "All user messages" list only those not fully handled/);
+    // What no ledger holds stays, in the person's own words.
+    assert.match(f, /decisions, approvals, holds and .* still in force, in the person's own words, with who and when/);
+    assert.match(f, /what you promised to/);
+    assert.match(f, /timers/);
+  }
+  assert.match(PERSONAL_FOCUS, /every question you asked your person that they have not answered/);
+  assert.match(DISPATCHER_FOCUS, /every hold or limit on a machine/);
+  assert.match(DISPATCHER_FOCUS, /a request not started, the brief you prepared/);
 });
 
 test('autoCompactSettings: defaults 200,000 tokens, $1, 120 s quiet and 100,000 hard, as config sets them; 0 is off', () => {

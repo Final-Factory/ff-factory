@@ -360,6 +360,13 @@ daemon.json `"env"`.
   `linkRefused`), saying it is locked out, not offline. The token only names the machine; the request stays refused.
   Without this a refused machine would look like any offline one, whose alert says to ask nobody.
 
+  **A second daemon with a replaced credential is named** (w8913): a machine's new credential (a re-issue, a deploy, the
+  hub assigning it to a project) replaces its old one, whose hash stays in `machine-tokens.json` as `was:<id>`. It opens
+  nothing. A refused dial that presents it is logged as `... it presents <id>'s replaced credential`, and when such dials go
+  on for 15 minutes while the machine is connected, the orchestrator and the host's devices are told, once a day
+  (`replacedDialAlert`, `server/machines.ts` `replacedDial`): an older install nobody stopped. Only the last replaced
+  credential is known, and a revoke forgets it.
+
   **Recovery, with no person anywhere** (both owners away), first route first; each brings every refused daemon back on
   its next redial (a daemon redials forever after a refusal, at most about 37.5 s apart: 30 s with up to 25% jitter,
   `reconnectDelayMs`, `machine/daemon.ts`), and the portal VM runs the orchestrators, so none needs a daemon:
@@ -2330,9 +2337,13 @@ takes such work".
   41 on 2026-12-23, most for workers waiting on CI, a build slot or a person. The limit (`server/lightCap.ts`) is the
   computer's agent limit (`agentCap`; at least 4), so every agent that can be mid-turn at once
   has a folder. It never refuses a start. Above it each release pass, after the sweep, retires folders
-  (`PlaceAgain.lightRetire`), two at a time per computer: first those of workers with no check-in, the longest stopped first,
-  then the one whose check-in is farthest off (the next one due would only need a new folder at once):
-  - Only when everyone in the folder is stopped for 30 min (`RELEASE_AFTER_MS`) with no check-in due within 30 min, no
+  (`PlaceAgain.lightRetire`), two at a time per computer, the highest number first (w10895):
+  - Within the limit too, a folder numbered above it goes, so the numbers end up at 1 to the limit: a new folder takes the
+    lowest number no folder has (one still being deleted has it until it is gone), and none is made only to fill a gap. A
+    worker that lost its folder less than 4 h ago keeps the next one within the limit, and goes last over it.
+  - A number used again starts clean on the portal: a worker still recorded under it is marked as having left, and a refusal
+    counts only for the folder it was about.
+  - Only when everyone in the folder last worked 30 min ago or more and is stopped (`RELEASE_AFTER_MS`; being stopped while idle does not start it again) with no check-in due within 30 min, no
     permission, queued message, background job, pair run, Live view or old agent host still closing there.
   - The daemon (hello `lightRetire`, delete with `retire`) refuses what the plain delete refuses, and all a new clone would
     lack (`onlyHere`): files outside every repository (attachment copies in `Inbox` aside: they are fetched again), ignored
@@ -2355,6 +2366,9 @@ takes such work".
     caches of a gone id go by the dead slot cache rule ([bounded-build-output.md](bounded-build-output.md)). On lothdesktop's
     ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists
     (measured, w10653), so the limit is worth the folders' clones and a stop to growth, not the caches' listed sizes.
+  - Why a folder over the limit, or numbered above it, stays is in `list_machines` ("not deleted: ...", `PlaceAgain.lightKept`,
+    `unsaved` when it holds what is nowhere else) and in the journal when it changes ("these stay for now"). A refused one is
+    asked again after 6 h, once its worker worked again, or at once after `PlaceAgain.retryLight`.
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
     back, nobody at the machine. A value the portal does not know reads as `"warn"`.
@@ -2455,6 +2469,8 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
+`Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the

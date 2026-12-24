@@ -496,6 +496,8 @@ export interface SessionInfo {
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
   movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string };
+  /** w10895: when it last lost its light folder while it waited (placeAgain.ts lightRetire), so the next one is left to it for a while. */
+  lightRetiredAt?: string;
   /**
    * Its Live view ended because its sandbox was released while it waited (w1582, server/placeAgain.ts liveLostNote): its
    * next message asks it to stage the view again with these settings, then this goes.
@@ -826,6 +828,8 @@ export interface FfuSlotView {
   contended?: boolean;
   /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
   recheck?: boolean;
+  /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */
+  over?: boolean;
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
@@ -836,8 +840,10 @@ export interface FfuSlotView {
 export interface FfuSlotsReport {
   /** When the daemon judged them (ISO). */
   at: string;
-  /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
+  /** The slots a machine may have: its count (w10899, shared/ffuSlotCount.ts), as the portal reads it the lower of the count set and the daemon's. */
   max: number;
+  /** w10899: the daemon's own count, on the portal only, when it is not `max`. */
+  reportedMax?: number;
   slots: FfuSlotView[];
   /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
   pendingGB?: number;
@@ -1485,6 +1491,8 @@ export interface Machine {
    * GPU work, BEAST no load tests); an entry with on: false turns a default off.
    */
   workSettings?: import('./workSettings.ts').WorkSettingsRecord;
+  /** w10899: how many ffu build slots it may have, as machine_settings ffuBuildSlots set it, with who, why and when. No entry: the default, 4. */
+  ffuSlotCount?: import('./ffuSlotCount.ts').FfuSlotCountEntry;
   /**
    * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
    * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.
@@ -3526,6 +3534,12 @@ export interface WorkBlocker {
    * its nested-VM workflow still ran, and the people saw only the worker's own words, so it looked stale).
    */
   read?: { at: string; text: string };
+  /**
+   * ci (w10890): until when FF Factory's own CI queue held this wait's run back, by the watch's reads. The 6 h limit
+   * (BLOCKER_STUCK_MS.ci) counts from here, not from `at`: time in our queue says nothing about the run. `at` stays the
+   * time it was set, which is its place in the queue.
+   */
+  heldUntil?: string;
   /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model

@@ -91,6 +91,8 @@ export function issueMachineToken(dataDir: string, id: string, owner?: string): 
   const file = machineTokensFile(dataDir);
   withFileLock(file, () => {
     const t = readMachineTokens(file);
+    const old = t[id] ?? t[stagedKey(id)]; // the staged one is all a machine has until its first connect
+    if (old) t[replacedKey(id)] = old;
     t[id] = tokenSha(token);
     delete t[stagedKey(id)];
     writeJsonOwned(file, t, owner);
@@ -102,6 +104,12 @@ const newMachineToken = (id: string) => `ffm_${id}_${randomBytes(32).toString('b
 
 /** Where a deploy's new credential for machine `id` waits (w568): a key no machine id can be (MACHINE_ID has no ':'). */
 export const stagedKey = (id: string) => `next:${id}`;
+
+/**
+ * Where the hash of the credential machine `id` had before its current one is kept (w8913). It opens nothing: it only lets
+ * the portal name a refused daemon that still presents it (MachineManager.admit), a second install nobody stopped.
+ */
+export const replacedKey = (id: string) => `was:${id}`;
 
 /**
  * A deploy's new credential for machine `id` (w568), returned once, kept BESIDE the current one rather than replacing
@@ -128,6 +136,7 @@ export function promoteStagedToken(dataDir: string, id: string, owner?: string):
     const t = readMachineTokens(file);
     const next = t[stagedKey(id)];
     if (!next) return false;
+    if (t[id]) t[replacedKey(id)] = t[id];
     t[id] = next;
     delete t[stagedKey(id)];
     writeJsonOwned(file, t, owner);
@@ -155,6 +164,7 @@ export function revokeMachineToken(dataDir: string, id: string, owner?: string):
     if (!(id in t) && !(stagedKey(id) in t)) return false;
     delete t[id];
     delete t[stagedKey(id)];
+    delete t[replacedKey(id)];
     writeJsonOwned(file, t, owner);
     return true;
   });
