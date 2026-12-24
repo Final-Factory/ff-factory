@@ -38,6 +38,7 @@ import { describeAutoIntake } from './ffboxAutoIntake.ts';
 import { agentState, agentStateText, holdsItsPlace, holdsSandbox, sortAgents, sortPlaces } from '../shared/agentState.ts';
 import { idleClosedPart } from './liveIdle.ts';
 import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressure } from './priorityReclaim.ts';
+import { FolderSaves } from './folderSaves.ts';
 import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
 import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
@@ -997,6 +998,7 @@ export class Agents {
   readonly ops: OpsWorker;
   /** Sandboxes not held for workers that resume much later, and placing them again when they do (w640). */
   readonly placeAgain: PlaceAgain;
+  private readonly folderSaves: FolderSaves;
   /** placeAgain's minute tick; a test that removes the data folder clears it first, or a tick writes into a folder gone (w1576). */
   readonly placeAgainTick: ReturnType<typeof setInterval>;
   /** Every interval this starts (placeAgainTick among them), cleared by close() (w3746). */
@@ -1184,6 +1186,17 @@ export class Agents {
     reap.unref?.();
     this.ticks.push(reap);
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
+    this.folderSaves = new FolderSaves({
+      work: () => store.work.values(),
+      sessions: () => store.sessions.values(),
+      mode: () => this.cfg.folderSaves,
+      now: () => Date.now(),
+      held: (id) => (machines.isOnline(id) ? holdReason(id, this.placement(false)) : `${id} is offline`),
+      person: (w) => personForWork(this.cfg, w),
+      file: (r) => this.orchestrators.fileFolderSave(r),
+      tell: (w, sid, text) => this.orchestrators.tellFolderWorker(w, sid, text),
+      save: (w) => store.putWork(w),
+    });
     this.placeAgain = new PlaceAgain({
       sessions: () => store.sessions.values(),
       relevantSessions: () => this.relevantPlaceSessions(),
@@ -1227,7 +1240,9 @@ export class Agents {
       },
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
-      dropLight: (id, sb) => machines.deleteLightFolder(id, sb),
+      dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
+      lightSaving: (id, sb) => this.folderSaves.standing(id, sb),
+      lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, machines.totalAgentCapOf(m)) : undefined),
       retireLight: (id, sb) => machines.deleteLightFolder(id, sb, false, true),
@@ -1726,7 +1741,14 @@ export class Agents {
     // w3843: each session's first queued message, in one pass (a find over the queue for every session before: O(sessions x queue)).
     const queued = new Map<string, QueuedSend>();
     for (const x of this.sessions.queued()) if (!queued.has(x.id)) queued.set(x.id, x);
-    for (const s of this.store.sessions.values()) {
+    // w10866: a session outside activeSessions carries none of these fields (isDormantSession), so only the active ones and
+    // those that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
+    const look = new Set(this.store.activeSessions.values());
+    for (const id of [...queued.keys(), ...this.waker.all().map((x) => x.sessionId)]) {
+      const s = this.store.sessions.get(id);
+      if (s) look.add(s);
+    }
+    for (const s of look) {
       const wake = this.waker.pending(s.id);
       const wakeAt = wake?.at;
       // Its note's start (w509): what the agent said it will check then.
@@ -2954,6 +2976,8 @@ export class Agents {
     if (isMidTurn(s)) throw new Error(`its worker ${sid} is running now`);
     const wait = lastArmedWait(this.store.readTranscript(sid), id);
     if ('why' in wait) throw new Error(wait.why);
+    // The transcript has no undelivered message: one from a person or an orchestrator may be a hold.
+    if ([...this.sessions.queued(), ...this.sessions.parked(sid)].some((q) => q.id === sid && q.from !== 'system')) throw new Error(`a message to its worker ${sid} waits to be delivered: read it first, the wait may not be what it wants now`);
     const head = await this.requeueHead(wait.ref, wait.head);
     const said = await this.declareBlocked(sid, { request: id, prs: [`ci:${wait.ref}`], head, merge_on_green: wait.report, what: wait.what });
     // Its place is by when its worker set it; the 6 h a run gets start now.
@@ -3911,15 +3935,27 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  /** w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. */
+  /**
+   * w5197: ffu row `w` started beside `clashes`: a line in its log, and each other open request's worker told once. w10866:
+   * each is told in a loop turn of its own, after the start: a message to a worker reads the ledger and every session, and
+   * all of them inside start_agent held the loop 1.0 to 1.4 s on 2026-12-24. tellPrConflict reads the request again.
+   */
   private tellFfuShared(w: WorkItem, clashes: readonly FfuClash[]) {
     const lines = clashes.map(clashLine);
     this.orchestrators.noteOnRequest(w.id, `ffu files shared with work in flight (w5197), started anyway: ${lines.join('; ')}`);
     console.log(`ffu overlap check: ${w.id} shares files: ${lines.join('; ')}`);
-    for (const c of clashes) {
-      const peer = c.id && c.id !== w.id ? this.store.work.get(c.id) : undefined;
-      if (peer) this.orchestrators.tellPrConflict(peer.id, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
-    }
+    const peers = clashes.filter((c) => c.id && c.id !== w.id);
+    const next = () => {
+      const c = peers.shift();
+      if (!c || this.closed) return;
+      try {
+        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
+      } catch (e) {
+        console.warn(`ffu overlap check: ${c.id} not told of ${w.id}: ${(e as Error).message}`);
+      }
+      if (peers.length) setImmediate(next);
+    };
+    setImmediate(next);
   }
 
   startWorker(req: { sandbox?: string; machine?: string; prompt: string; title?: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string; small?: boolean; effort?: EffortLevel; permissionMode?: PermissionMode; from: 'human' | 'orchestrator'; requestedBy?: Requester; attachments?: AttachmentRef[]; workId?: string }) {

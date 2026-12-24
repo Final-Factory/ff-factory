@@ -955,15 +955,14 @@ export class BlockerWatch {
     if (n >= maxRechecks) return false;
     // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
     const gr = this.d.groupedRecheck;
-    if (gr && !this.d.freshCheck && gr.enabled()) {
+    if (gr && gr.enabled()) {
       const st = gr.status(g.ref!, g.mergeOnGreen.head);
       if (st === 'pending' || st === 'running') return true;
       if (st === 'ready') {
         const post = await gr.verifyReadyToMerge(g.ref!, g.mergeOnGreen.head);
         if (post.action === 'merge') return false;
-        // Another overlapping commit landed while the batch ran: count the batch as 1 recheck and fall back to solo if under cap.
-        this.freshRechecks.set(key, n + 1);
-        if (n + 1 >= maxRechecks) return false;
+        // The batch's run does not cover this merge, so it is no recheck of this PR: counted as one, it took a PR at 1/2 to
+        // its cap and merged it on a tree no run had tested (ffu#3251, 2026-12-24 08:08Z). The solo check below decides.
       } else if (st === 'none') {
         const assessed = await assessPreMergeFreshness(
           ghRunner(this.d.githubPerson?.(w), `freshness assess of ${g.ref}`),

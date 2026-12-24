@@ -1,11 +1,12 @@
 /** w10337: a stopped worker's clone loses its unchanged checked-out files and nothing else, and one git command brings them back. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, judgeClone, pausedClonesMode, removeFiles, sweepPausedClones, type PausedClonesDeps } from '../machine/pausedClones.ts';
+import { CLONE_NOTE, PAUSED_CLONE_LOW_MS, PAUSED_CLONE_MS, judgeClone, pausedClonesMode, removeFiles, restoreClones, sweepPausedClones, type PausedClonesDeps } from '../machine/pausedClones.ts';
+import { rescueCheckout } from '../machine/moveRescue.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -60,7 +61,7 @@ test('w10337: the files go, everything git holds stays, and the command in the n
   assert.deepEqual(gone, [{ dir: w.clone, bytes: 2e9 }], w.log.join('\n'));
   assert.ok(!has(w.clone, 'a.txt') && !has(w.clone, 'src'));
   assert.ok(has(w.clone, 'my.key') && has(w.clone, 'target', 'inner', 'notes.md') && has(w.session, 'notes.md'));
-  assert.equal(git(w.clone, 'status', '--porcelain'), `?? ${CLONE_NOTE}`);
+  assert.equal(git(w.clone, 'status', '--porcelain'), '', 'the note is not work');
   git(w.clone, 'cat-file', '-e', lost);
   assert.deepEqual(await sweepPausedClones(w.d), [], 'once');
 
@@ -81,6 +82,60 @@ test('w10337: git takes no file that changed after the judging, and the way back
   git(w.clone, 'sparse-checkout', 'disable');
   const of = (...p: string[]) => fs.readFileSync(path.join(w.clone, ...p), 'utf8');
   assert.deepEqual([of('a.txt'), of('src', 'new.txt'), of('src', 'deep', 'b.txt')], ['late edit\n', 'new\n', 'written meanwhile\n']);
+});
+
+test('w10337: the files are back before the worker starts, also after a removal cut short', async (t) => {
+  const w = world(t);
+  const said: string[] = [];
+  const back = (user?: string) => restoreClones(w.session, async () => user, (l) => said.push(l));
+  const whole = () => {
+    assert.equal(fs.readFileSync(path.join(w.clone, 'src', 'deep', 'b.txt'), 'utf8'), 'two\n');
+    assert.deepEqual([git(w.clone, 'status', '--porcelain'), has(w.clone, CLONE_NOTE), git(w.clone, 'ls-files', '-d')], ['', false, '']);
+    assert.ok(!fs.readFileSync(path.join(w.clone, '.git', 'info', 'exclude'), 'utf8').includes(CLONE_NOTE));
+  };
+  assert.equal(await back(), 0);
+  await removeFiles(w.clone);
+  assert.equal(await back(), 1);
+  whole();
+  // A worker started while git still takes the files out.
+  const out = removeFiles(w.clone);
+  assert.equal(await back(), 1);
+  await out;
+  whole();
+  // Cut short: git's lock is left and files its index counts as there are gone.
+  await removeFiles(w.clone);
+  git(w.clone, 'sparse-checkout', 'disable');
+  fs.rmSync(path.join(w.clone, 'src'), { recursive: true });
+  put(path.join(w.clone, 'a.txt'), 'edited since\n');
+  put(path.join(w.clone, '.git', 'index.lock'), '');
+  assert.equal(await back('git'), 0);
+  assert.match(said.at(-1)!, /could not be put back \(git may still run/);
+  assert.equal(await back(), 1, said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(w.clone, 'a.txt'), 'utf8'), 'edited since\n');
+  git(w.clone, 'checkout', '-q', '--', 'a.txt');
+  whole();
+});
+
+test('w10337: a moved worker\'s new files in an emptied clone are still rescued, and nothing counts as deleted', async (t) => {
+  const w = world(t);
+  const remote = path.join(w.root, 'remote.git');
+  git(w.root, 'init', '-q', '--bare', '-b', 'main', remote);
+  git(w.clone, 'remote', 'add', 'origin', remote);
+  git(w.clone, 'push', '-q', 'origin', 'main');
+  await removeFiles(w.clone);
+  put(path.join(w.clone, 'src', 'new.txt'), 'new\n');
+  const scratch = path.join(w.root, 'scratch');
+  fs.mkdirSync(scratch);
+  const r = await rescueCheckout(
+    {
+      session: '0a1b2c3d', request: 'w1', save: true, targets: [], scratch, localOrigin: true,
+      publish: async () => Promise.reject(new Error('none')),
+      git: (args, cwd, e) => new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
+    },
+    { dir: w.clone, label: 'clone' },
+  );
+  assert.ok(r.rescue?.pushed, JSON.stringify(r));
+  assert.deepEqual(git(remote, 'ls-tree', '-r', '--name-only', r.rescue!.ref).split('\n'), ['.gitignore', 'a.txt', 'src/deep/b.txt', 'src/new.txt']);
 });
 
 test('w10337: a clone in the middle of something is left alone', async (t) => {

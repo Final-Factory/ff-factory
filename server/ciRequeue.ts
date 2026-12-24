@@ -21,7 +21,8 @@ const strings = (x: unknown): string[] => (Array.isArray(x) ? x.map(String) : []
 
 /**
  * The merge-on-green CI wait worker `sid`'s transcript ends on for request `id`, or why there is none: its last blocked_on for
- * that request must have been taken and must arm one pull request's CI, with nothing sent to it since that turn.
+ * that request must have been taken and must arm one pull request's CI, with nothing sent to it since but notices of FF
+ * Factory's own that it answered with the same wait.
  */
 export function lastArmedWait(events: readonly TranscriptEvent[], id: string): ArmedWait | { why: string } {
   const i = events.findLastIndex((e) => {
@@ -42,6 +43,10 @@ export function lastArmedWait(events: readonly TranscriptEvent[], id: string): A
   const after = events.slice(i + 1);
   const answer = after.find((e) => e.kind === 'tool_result' && e.toolUseId === call.toolUseId);
   if (answer?.kind !== 'tool_result' || answer.isError) return { why: `its worker's last blocked_on for ${ref} was refused or never answered` };
-  if (after.some((e) => e.kind === 'user')) return { why: `its worker was sent a message after it set the wait on ${ref} (${call.t}), so the wait may not be what it wants now` };
+  // FF Factory's own notice ("ffu files shared with work in flight", w5197) that the worker answered by naming this same wait
+  // changed nothing: six of the ten waits lost on 2026-12-23 had one. A person's or an orchestrator's message always counts.
+  const stands = `${id}: still open: blocked on CI on ${ref}`.toLowerCase();
+  const kept = after.findLastIndex((e) => e.kind === 'result' && e.text.toLowerCase().split(/\r?\n/).some((l) => l.trim() === stands));
+  if (after.some((e, n) => e.kind === 'user' && (e.from !== 'system' || n > kept))) return { why: `its worker was sent a message after it set the wait on ${ref} (${call.t}), so the wait may not be what it wants now` };
   return { ref, head, report, what: typeof a.what === 'string' && a.what.trim() ? a.what.trim() : `CI on ${ref}`, at: call.t };
 }

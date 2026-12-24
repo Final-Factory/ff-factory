@@ -2127,7 +2127,8 @@ async function reinstallPrepare(o: InstallOptions, l: Layout): Promise<Reinstall
   // LothDesktop's first run, 2026-10-12: find.exe and head.exe left by an agent's pipeline held tmp after the old drive was
   // gone) stops the reinstall with everything put back.
   setAside(l.root, keep, REINSTALL_KEEPS);
-  if (keepSeed) {
+  // Looked at again now that the daemon is stopped: its clean-up may have removed an unused seed since it was measured (w10337).
+  if (keepSeed && fs.existsSync(seedLib)) {
     say(`Copying the Library seed ${seedLib} -> ${path.join(keep, 'seed', 'Library')}...`);
     await robocopy(seedLib, path.join(keep, 'seed', 'Library'), false, SEED_REBUILT);
   }

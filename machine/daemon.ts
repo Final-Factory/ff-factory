@@ -83,7 +83,8 @@ import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { queueWaitingSessions, totalAgentCap } from '../shared/agentBudget.ts';
-import { pausedClonesMode, pausedClonesModeLine, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
+import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
+import { pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, hasLibrary, librarySource, realPoolDeps, totalAgentsRefusal, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
@@ -159,7 +160,7 @@ import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -177,6 +178,7 @@ import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHold
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CI_MEMORY, CiMemory } from './ciMemory.ts';
+import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
@@ -670,9 +672,15 @@ export interface DaemonConfig {
    */
   pausedClonesMode?: 'off' | 'warn' | 'on';
   /**
+   * w10337: daemon.json `closedCloneRescueMode`, every OS: what a clean-up pass does with a git clone of a worker whose requests all
+   * closed, kept because work in it is on no remote (machine/closedCloneRescue.ts). warn (the default): log it with its size; on:
+   * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
+   */
+  closedCloneRescueMode?: 'off' | 'warn' | 'on';
+  /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
-   * seed there and has not for a day (machine/unusedSeed.ts). warn (the default): log it with its size; on: remove it; off:
-   * neither. Takes effect at the daemon's next start.
+   * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
+   * default): remove it; off: neither. Takes effect at the daemon's next start.
    */
   unusedSeedMode?: 'off' | 'warn' | 'on';
   /**
@@ -1923,6 +1931,7 @@ export class Daemon {
     log(takeSweepModeLine(cfg));
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     log(pausedClonesModeLine(cfg.pausedClonesMode));
+    log(closedCloneModeLine(cfg.closedCloneRescueMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -1992,7 +2001,7 @@ export class Daemon {
     });
     // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
     // go; daemon.json benchQuiet "warn" switches back to the log only)
-    // w10817: with no timed run, a CI job short of memory holds the workers' compiles back the same way (ciMemory.ts)
+    // w10817, w10898: with no timed run, the builds that have no memory beside a CI job wait the same way (ciMemory.ts)
     const ciMemory = new CiMemory({
       settings: machineReal ? CI_MEMORY[cfg.id.toLowerCase()] : undefined,
       ciJobs: () => this.runningCiJobs(),
@@ -2005,6 +2014,7 @@ export class Daemon {
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
+      memOf: (pids) => memOfPids(platform, pids),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
@@ -2795,10 +2805,12 @@ export class Daemon {
           passOpts.step?.('stray temp', {});
           await this.sweepStrayTemp(opts.dryRun);
           passOpts.step?.('library seed', {});
-          await this.sweepUnusedSeed(opts.dryRun);
+          await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
           passOpts.step?.('stopped workers\' clones', {});
           await this.sweepPausedClones(low, opts.dryRun);
+          passOpts.step?.('closed workers\' unpushed clones', {});
+          await this.sweepClosedClones(low, opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3350,17 +3362,7 @@ export class Daemon {
       ...(msg.githubToken ? { pushEnv: githubNetEnv(msg.githubToken) } : {}),
       ...(msg.maxBytes ? { maxBytes: msg.maxBytes } : {}),
       // The fifth review of PR #1673, L-D: only a repository GitHub says is private is pushed to (moveRescue.ts privateOnly).
-      originPrivate: async (url, timeoutMs) => {
-        const r = githubRepoOf(url);
-        if (!r) return undefined;
-        const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(msg.githubToken ? { Authorization: `Bearer ${msg.githubToken}` } : {}) },
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (!res.ok) return undefined;
-        const p = ((await res.json()) as { private?: unknown }).private;
-        return typeof p === 'boolean' ? p : undefined;
-      },
+      originPrivate: originPrivateAs(msg.githubToken),
     }).finally(() => {
       // The eighth review, M-3: a remove that fails is logged, never the report's end (sweepScratch takes the folder later).
       const left = removeScratch(scratch);
@@ -3555,7 +3557,76 @@ export class Daemon {
     return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
   }
 
-  /** Verdicts on stopped workers' clones, so a pass every few minutes neither asks GitHub nor logs again (machine/pausedClones.ts). */
+  private readonly closedCloneSeen: CloneMemo = new Map();
+
+  /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
+  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
+    const token = async () => (await this.machineGhRead()).GH_TOKEN;
+    const until = Date.now() + 5 * 60_000;
+    await sweepClosedClones({
+      root,
+      tempRoots: this.agentTempRoots(),
+      closed: this.closedSessionDirs(),
+      low,
+      still: (dir) => this.sessionClosed(idOf(dir)),
+      user: (dir) => this.folderUser(dir),
+      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      size: async (dir) => (await freeableBytes([dir])).together.freed,
+      isPrivate: async (dir) => {
+        const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
+        return originPrivateAs(await token())(url, 15_000).catch(() => undefined);
+      },
+      rescue: async (dir, session) => {
+        const id = idOf(session);
+        const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`);
+        const bad = scratchProblem(scratch);
+        if (bad) return { label: dir, dirty: 0, unpushed: 0, error: bad };
+        const gh = await token();
+        const deadline = Date.now() + RESCUE_BUDGET_MS;
+        const time = rescueTimeouts(deadline);
+        const pushEnv = githubNetEnv(gh);
+        try {
+          return await rescueCheckout(
+            {
+              session: id,
+              request: 'closed',
+              save: true,
+              targets: [],
+              scratch,
+              deadline,
+              stillOurs: () => (this.sessionClosed(id) ? undefined : 'its worker was resumed'),
+              git: (args, cwd, env) =>
+                new Promise((resolve) =>
+                  gitExecFile(args, { cwd, env: { ...process.env, ...env }, timeout: time.git(env?.GIT_OPTIONAL_LOCKS === '0'), maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out, e) =>
+                    resolve({ code: err ? (typeof (err as unknown as { code?: unknown }).code === 'number' ? (err as unknown as { code: number }).code : 1) : 0, out: String(out), err: String(e) || (err ? err.message : '') }),
+                  ),
+                ),
+              // Only a push counts here: no portal call is open to publish a bundle for.
+              publish: async () => Promise.reject(new Error('a clean-up pass publishes nothing')),
+              ...(pushEnv ? { pushEnv } : {}),
+              originPrivate: originPrivateAs(gh),
+              objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
+              rescueBranches: true,
+            },
+            { dir, label: `closed worker's clone ${path.basename(dir)}` },
+          );
+        } finally {
+          const left = removeScratch(scratch);
+          if (left) log(`clean-up: ${scratch} was not removed (${left}); a later rescue sweeps it (w10337)`);
+        }
+      },
+      log: (line) => log(`clean-up: ${line} (w10337)`),
+      act: mode === 'on' && !dryRun,
+      seen: this.closedCloneSeen,
+      until,
+    }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
+  }
+
+  /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
@@ -3566,7 +3637,7 @@ export class Daemon {
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
       const id = ids.get(dir);
-      // One due back within the half hour would only fetch it again.
+      // One due back within the half hour would only get them back again.
       return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
     };
     await sweepPausedClones({
@@ -3607,7 +3678,7 @@ export class Daemon {
   private unusedSeedSaid = '';
 
   /** w10337: `<root>/seed/Library` goes when nothing seeds from it (machine/unusedSeed.ts has the rule). Never throws. */
-  private async sweepUnusedSeed(dryRun?: boolean): Promise<void> {
+  private async sweepUnusedSeed(low: boolean, dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = unusedSeedMode(this.cfg.unusedSeedMode);
     if (!root) return;
@@ -3628,6 +3699,7 @@ export class Daemon {
       const source = () => librarySource(this.cfg.repoPath, this.pool.list().map((r) => ({ path: r.path, status: r.status, editorUp: this.pool.editorUp(r.id) })), hasLibrary, this.poolSettings?.librarySeed);
       const d: UnusedSeedDeps = {
         root,
+        low,
         appDir,
         pool: () => this.poolSettings,
         source,
@@ -6387,6 +6459,11 @@ export class Daemon {
    */
   private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
     this.preparedRuns.delete(id);
+    // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
+    for (const t of this.sessionTemps(id)) {
+      const back = restoreClones(t, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`)).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
+      await Promise.race([back, new Promise<void>((r) => setTimeout(r, RESTORE_WAIT_MS).unref())]);
+    }
     if (!spec.sandbox) return;
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
     this.startingIn.set(spec.sandbox.toLowerCase(), Date.now() + STARTING_MS);
@@ -9507,7 +9584,7 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               this.dropLightCache(msg.sandbox);
               return text;
             }));
@@ -9746,6 +9823,9 @@ export async function probeTerminalWindows(): Promise<number | undefined> {
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
 /** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
 const BASELINE_RESEND_MS = 60 * 60_000;
+/** How long a worker's start waits for its clones' files (w10337); a slower one goes on beside the worker. */
+const RESTORE_WAIT_MS = 120_000;
+
 /** How long the first hello waits for the lab fixtures' folder look (w6486). */
 const LAB_FIXTURES_HELLO_WAIT_MS = 15_000;
 
@@ -9755,6 +9835,21 @@ function readVersion() {
   } catch {
     return `protocol ${PROTOCOL_VERSION}`;
   }
+}
+
+/** Whether an https GitHub URL is a private repository, asked with `token`; undefined when GitHub does not say (moveRescue.ts privateOnly). */
+export function originPrivateAs(token: string | undefined) {
+  return async (url: string, timeoutMs: number): Promise<boolean | undefined> => {
+    const r = githubRepoOf(url);
+    if (!r) return undefined;
+    const res = await fetch(`https://api.github.com/repos/${r.owner}/${r.repo}`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ff-factory-move-rescue', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return undefined;
+    const p = ((await res.json()) as { private?: unknown }).private;
+    return typeof p === 'boolean' ? p : undefined;
+  };
 }
 
 /**

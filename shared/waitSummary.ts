@@ -176,6 +176,8 @@ export function intakeWhat(w: Pick<WorkItem, 'title' | 'source'>): string | unde
       return `A red test batch on ${s.masterBatch?.branch ?? 'master'}${s.masterBatch?.pr ? `, blamed on pull request #${s.masterBatch.pr}` : ''}.`;
     case 'harness-route':
       return 'A route for workers that FF Factory filed itself: a worker said no other route does a shell command it needed (w5914).';
+    case 'folder-save':
+      return 'Work a finished worker left in its agent folder, saved nowhere else, to save or drop (w10896).';
   }
   return undefined;
 }
