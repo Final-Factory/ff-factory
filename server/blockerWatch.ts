@@ -206,6 +206,8 @@ export class BlockerWatch {
   private readonly ciSeen = new Map<string, { at: number; state?: CiState; quiet?: number }>();
   /** w1094: since when this portal has read each pull request's checks as finished. */
   private readonly ciDoneAt = new Map<string, number>();
+  /** w10758: the finished checks (ciKey) the last look found held for a grouped recheck. */
+  private readonly pairHeld = new Set<string>();
   /**
    * w7945 (reviews 8, 9): when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head and the
    * cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel set
@@ -762,6 +764,7 @@ export class BlockerWatch {
       // more, so its new wait at 98b6c01 was swept at once at 04:24Z and 04:26Z ("finished 16 min ago (1 of 1 workflow runs
       // ... still running)").
       for (const key of this.ciDoneAt.keys()) if (!ci.has(key)) this.ciDoneAt.delete(key);
+      for (const key of this.pairHeld) if (!ci.get(key)?.done) this.pairHeld.delete(key);
       for (const [key, state] of ci) {
         if (!state?.done) this.ciDoneAt.delete(key);
         else if (!this.ciDoneAt.has(key)) this.ciDoneAt.set(key, now);
@@ -769,12 +772,19 @@ export class BlockerWatch {
       // w10758: a green PR held for a grouped recheck waits on that pair's run (about 20 min), not on a clear that threw: the
       // sweep's clock starts when the pair lets go (GroupedRecheck ends every pair itself: 3 min unpaired, 90 min running).
       // On 2026-12-24 04:21Z the sweep woke w10421 from the first live pair, whose worker then merged ffu#3191 by hand.
+      // The look that finds the pair over restarts the clock once more: looks are 3 to 9 min apart and the tick above ends a
+      // pair after this look's judging, so the sweep took the clear before the merge step had seen it. On 2026-12-24 21:09Z
+      // and 21:28Z it woke four workers so, and three merged with no freshness check (ffu#3208, #3362, #3465).
       for (const w of this.d.store.work.values()) {
         if (w.status !== 'blocked' || !this.d.groupedRecheck) continue;
         for (const g of gatesOf(w)) {
           if (g.kind !== 'ci' || !g.ref || !g.mergeOnGreen || !this.ciDoneAt.has(ciKey(g.ref, g.head))) continue;
           const st = this.d.groupedRecheck.status(g.ref, g.mergeOnGreen.head);
-          if (st === 'pending' || st === 'running') this.ciDoneAt.set(ciKey(g.ref, g.head), now);
+          const key = ciKey(g.ref, g.head);
+          const held = st === 'pending' || st === 'running';
+          if (held || this.pairHeld.has(key)) this.ciDoneAt.set(key, now);
+          if (held) this.pairHeld.add(key);
+          else this.pairHeld.delete(key);
         }
       }
       for (const { id, status } of this.d.store.work.values()) {
