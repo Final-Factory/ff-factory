@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isLink } from '../server/fsLink.ts';
 import { removeTree } from '../server/proc.ts';
 import { lightNumber } from '../server/lightCap.ts';
+import { startCheck, type StartLane } from '../server/startChecks.ts';
 import { workerHomeDir } from '../server/workerIsolation.ts';
 import { editorHomeDir } from './editorHome.ts';
 import { sandboxGameDataDir, workerGameDataDir } from './gameData.ts';
@@ -93,13 +94,72 @@ const wordsIn = (dir: string, at: string[]): string | undefined => {
 const claudeWords = (dir: string): string | undefined =>
   isPlainDir(dir) ? wordsIn(dir, fs.readdirSync(dir).filter((n) => CLAUDE_WORDS.test(n))) : undefined;
 
+function homeHeld(dir: string): string | undefined {
+  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n));
+  if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
+  return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
+}
+
+/** Why a folder may not go, by what kind of place it is in. */
+const KEEP = {
+  home: homeHeld,
+  claude: claudeWords,
+  tests: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined),
+  gameData: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined),
+};
+type Keep = keyof typeof KEEP | 'mailbox';
+
 interface Place {
   /** The folder that has one entry per number. */
   parent: string;
   /** Its entries go at every number, not only above the limit. */
   anyNumber?: boolean;
-  /** Why `dir` may not go now. */
-  keep?: (dir: string) => string | undefined;
+  /** What may hold an entry of it; unset: nothing. */
+  keep?: Keep;
+}
+
+/** Only inside the worker install folder, by its real place: a parent that is a link elsewhere is left alone. */
+function inside(root: string, dir: string): boolean {
+  try {
+    const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(dir));
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+// The looks below run on startChecks.ts's thread (w11127): on BEAST one realpath of them held the daemon for up to 43 s.
+
+/** The entries of `parent`, or why they cannot be read; undefined when it is missing or not inside `root`. */
+export function leavingNames(root: string, parent: string): { names: string[] } | { error: string } | undefined {
+  if (!inside(root, parent)) return undefined;
+  try {
+    return { names: fs.readdirSync(parent) };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
+export interface LeavingLook {
+  /** A folder of its own, inside the root. */
+  plain: boolean;
+  /** Why it may not go. */
+  why?: string;
+  /** A mailbox's files, for the daemon to judge: the session each names, and when it was written. */
+  mail?: { short?: string; mtimeMs: number }[];
+}
+
+export function leavingLook(root: string, parent: string, id: string, keep?: Keep): LeavingLook {
+  const dir = path.join(parent, id);
+  if (!isPlainDir(dir) || !inside(root, parent)) return { plain: false };
+  if (keep === 'mailbox') return { plain: true, mail: [...filesIn(dir)].map((f) => ({ short: /^[0-9a-f]{8}/.exec(path.basename(f))?.[0], mtimeMs: fs.lstatSync(f).mtimeMs })) };
+  return { plain: true, why: keep && KEEP[keep](dir) };
+}
+
+/** A folder renamed aside: gone, a folder of its own inside the root, or neither (a link put in its way), which is never removed. */
+export function asideStands(root: string, dir: string): 'gone' | 'ours' | 'not ours' {
+  if (!lstat(dir)) return 'gone';
+  return isPlainDir(dir) && inside(root, path.dirname(dir)) ? 'ours' : 'not ours';
 }
 
 export class SlotLeavings {
@@ -119,37 +179,25 @@ export class SlotLeavings {
     const any = 'agent1';
     const homes = workerHomeDir(root, any);
     const editors = editorHomeDir(root, any);
-    const mailbox = (dir: string) => this.mailboxHeld(dir);
     return [
       this.cache,
-      ...(homes ? [{ parent: path.dirname(homes), keep: homeHeld }] : []),
+      ...(homes ? [{ parent: path.dirname(homes), keep: 'home' as const }] : []),
       ...(editors ? [{ parent: path.dirname(editors) }] : []),
-      { parent: path.join(root, 'claude', 'ff-slots'), keep: claudeWords },
-      { parent: path.join(root, 'test-history'), keep: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined) },
-      { parent: path.dirname(sandboxGameDataDir(workerGameDataDir(root), any)), keep: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined) },
-      { parent: path.join(root, 'ffu-sandboxes', 'build-gate', 'claims'), keep: mailbox },
-      { parent: path.join(slotsDir, 'procs'), keep: mailbox },
-      { parent: path.join(slotsDir, 'shell-groups'), keep: mailbox },
+      { parent: path.join(root, 'claude', 'ff-slots'), keep: 'claude' },
+      { parent: path.join(root, 'test-history'), keep: 'tests' },
+      { parent: path.dirname(sandboxGameDataDir(workerGameDataDir(root), any)), keep: 'gameData' },
+      { parent: path.join(root, 'ffu-sandboxes', 'build-gate', 'claims'), keep: 'mailbox' },
+      { parent: path.join(slotsDir, 'procs'), keep: 'mailbox' },
+      { parent: path.join(slotsDir, 'shell-groups'), keep: 'mailbox' },
       { parent: path.join(appDir, 'unity-mcp') },
-    ].filter((p) => this.inside(p.parent));
+    ];
   }
 
-  /** Only inside the worker install folder, by its real place: a parent that is a link elsewhere is left alone. */
-  private inside(dir: string): boolean {
-    try {
-      const rel = path.relative(fs.realpathSync.native(this.o.root), fs.realpathSync.native(dir));
-      return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-    } catch {
-      return false;
-    }
-  }
-
-  private mailboxHeld(dir: string): string | undefined {
+  private mailboxHeld(mail: NonNullable<LeavingLook['mail']>): string | undefined {
     const now = (this.o.now ?? Date.now)();
-    for (const f of filesIn(dir)) {
-      const short = /^[0-9a-f]{8}/.exec(path.basename(f))?.[0];
+    for (const { short, mtimeMs } of mail) {
       if (short && this.o.sessionKept(short)) return `session ${short} may still have programs running from there`;
-      if (now - fs.lstatSync(f).mtimeMs < MAILBOX_QUIET_MS) return 'it was written in the last 2 hours';
+      if (now - mtimeMs < MAILBOX_QUIET_MS) return 'it was written in the last 2 hours';
     }
     return undefined;
   }
@@ -159,10 +207,19 @@ export class SlotLeavings {
     return this.o.folderThere(id) === false && !this.o.inUse(id);
   }
 
-  /** The tool caches of a number whose folder is gone, before it is used again. */
-  async dropCache(id: string): Promise<LeavingsPass> {
+  /**
+   * The tool caches of a number whose folder is gone, before it is used again. `moved` is called once they are out of the way
+   * (or stay), before they are removed: the number may be used again from then on.
+   */
+  async dropCache(id: string, moved: () => void = () => {}): Promise<LeavingsPass> {
     const pass: LeavingsPass = { removed: [], kept: [] };
-    if (isLightId(id) && this.left(id) && this.inside(this.cache.parent)) await this.drop(this.cache, id, pass);
+    let aside: string | undefined;
+    try {
+      if (isLightId(id) && this.left(id)) aside = await this.moveAside(this.cache, id, pass, 'soon');
+    } finally {
+      moved();
+    }
+    if (aside) await this.removeAside(aside, pass, 'soon');
     return pass;
   }
 
@@ -180,36 +237,47 @@ export class SlotLeavings {
     const blocked = limit === undefined ? undefined : this.o.blocked?.();
     if (blocked) pass.kept.push({ path: this.o.root, why: blocked });
     for (const place of this.places()) {
-      let names: string[];
-      try {
-        names = fs.readdirSync(place.parent);
-      } catch (e) {
-        pass.kept.push({ path: place.parent, why: `it could not be read (${(e as Error).message})` });
+      const found = await startCheck('sweep', 'leavingNames', this.o.root, place.parent);
+      if (!found) continue;
+      if ('error' in found) {
+        pass.kept.push({ path: place.parent, why: `it could not be read (${found.error})` });
         continue;
       }
-      for (const n of names.filter((x) => LEFT.test(x))) await this.removeAside(path.join(place.parent, n), pass);
+      const { names } = found;
+      for (const n of names.filter((x) => LEFT.test(x))) await this.removeAside(path.join(place.parent, n), pass, 'sweep');
       if (limit === undefined || blocked) continue;
       const from = place.anyNumber ? 0 : limit;
-      for (const id of names.filter((x) => isLightId(x) && lightNumber(x) > from)) if (this.left(id)) await this.drop(place, id, pass);
+      for (const id of names.filter((x) => isLightId(x) && lightNumber(x) > from)) {
+        const aside = this.left(id) ? await this.moveAside(place, id, pass, 'sweep') : undefined;
+        if (aside) await this.removeAside(aside, pass, 'sweep');
+      }
     }
     return pass;
   }
 
-  private async drop(place: Place, id: string, pass: LeavingsPass): Promise<void> {
+  /** Renames `id`'s entry aside and answers its new path; undefined when it stays. */
+  private async moveAside(place: Place, id: string, pass: LeavingsPass, lane: StartLane): Promise<string | undefined> {
     const dir = path.join(place.parent, id);
     const aside = path.join(place.parent, `.ff-left-${id}-${(this.o.now ?? Date.now)()}`);
     try {
-      if (!isPlainDir(dir) || !this.inside(place.parent)) return;
-      const why = place.keep?.(dir);
+      const look = await startCheck(lane, 'leavingLook', this.o.root, place.parent, id, place.keep);
+      // The look may take a minute, and the number may be used again meanwhile.
+      if (!look.plain || !this.left(id)) return undefined;
+      const why = look.why ?? (look.mail && this.mailboxHeld(look.mail));
       if (why) return void pass.kept.push({ path: dir, why });
       fs.renameSync(dir, aside);
+      return aside;
     } catch (e) {
+      // Another look at the same number moved it first.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       return void pass.kept.push({ path: dir, why: `it could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); a program may have it open` });
     }
-    await this.removeAside(aside, pass);
   }
 
-  private async removeAside(dir: string, pass: LeavingsPass): Promise<void> {
+  private async removeAside(dir: string, pass: LeavingsPass, lane: StartLane): Promise<void> {
+    const stands = await startCheck(lane, 'asideStands', this.o.root, dir).catch((e: Error) => e.message);
+    if (stands === 'gone') return void pass.removed.push(dir);
+    if (stands !== 'ours') return void pass.kept.push({ path: dir, why: stands === 'not ours' ? 'it is a link or not a folder of its own' : `it could not be looked at (${stands})` });
     const err = await Promise.resolve((this.o.remove ?? removeTree)(dir)).then(() => undefined, (e: Error) => e.message);
     let still = true;
     try {
@@ -220,10 +288,4 @@ export class SlotLeavings {
     if (still) pass.kept.push({ path: dir, why: `it could not be removed${err ? ` (${err})` : ''}; tried again at the next pass` });
     else pass.removed.push(dir);
   }
-}
-
-function homeHeld(dir: string): string | undefined {
-  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n));
-  if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
-  return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
 }

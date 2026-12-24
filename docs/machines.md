@@ -80,6 +80,14 @@ A sandbox agent's start does the same for its slots' ports, its own Git and its 
 before): `HostedSession` keeps the message, and any stop or interrupt, until they are done, and `runSpec` uses each answer
 once, within a minute. What could not be prepared is done by `runSpec` itself.
 
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
+the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
+few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
+step runs whole on the thread, in one of two lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background. A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
+is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
+calls `realpath` goes through one of them.
+
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
 watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and
