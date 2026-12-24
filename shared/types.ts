@@ -2595,6 +2595,12 @@ export interface AppSettings {
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
   /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
   dispatcherModels?: ModelTiers;
+  /**
+   * On a project cell: the preferences the hub last sent (PUT /internal/user-prefs), so the next push can tell a change
+   * made on the hub from one made here (server/accountBroker.ts mergeHubPrefs). Kept with the settings it was merged
+   * into, so a crash never saves one without the other.
+   */
+  hubPrefs?: { pool: Record<string, string>; modelLists: NonNullable<AppSettings['modelLists']>; dispatcherModels: ModelTiers | null };
 }
 
 /** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */

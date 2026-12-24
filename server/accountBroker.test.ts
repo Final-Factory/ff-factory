@@ -17,6 +17,7 @@ import {
   checkCellAccountEventsAnswer,
   checkHubAccountState,
   checkUserPrefsBody,
+  mergeHubPrefs,
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
@@ -26,6 +27,7 @@ import { CellIdentity, cellInternal } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
 import { ClaudeLending, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
 import { Projects, type ProjectPoolPolicy } from './projects.ts';
+import { Store } from './store.ts';
 import { UsageTracker, tokenKey } from './usage.ts';
 import { Vault, eligible, newKeyText } from './vault.ts';
 import type { Config } from './config.ts';
@@ -508,4 +510,99 @@ test('validators reject malformed payloads and Projects.update supports admin po
   assert.deepEqual(allowlisted.pool, { mode: 'allowlist', allow: ['vault-ben-1'] });
   const restored = projects.update('secret-proj', { pool: null });
   assert.equal(restored.pool, undefined);
+});
+
+test("a cell's own preferences survive the hub's pushes, resends and restarts; the hub's changes and clears reach it", async (t) => {
+  const dir = makeTmp(t, 'prefs-hub-');
+  const secretsDir = path.join(dir, 'secrets');
+  fs.mkdirSync(path.join(secretsDir, 'cells'), { recursive: true });
+  const secret = randomBytes(32).toString('hex');
+  fs.writeFileSync(path.join(secretsDir, 'cells', 'lens'), secret, { mode: 0o600 });
+
+  const cellDir = makeTmp(t, 'prefs-cell-');
+  let store = new Store(cellDir);
+  let pushes = 0;
+  const srv = await startCellServer(t, 'lens', secret, {
+    project: 'lens',
+    writePeople: () => ({ removed: [], changed: false }),
+    closeUser: () => undefined,
+    applySettings: () => undefined,
+    readJson: readJsonReq,
+    send: sendJson,
+    userPrefs: (body) => {
+      const p = checkUserPrefsBody(body);
+      if (typeof p === 'string') return { status: 400, body: { error: p } };
+      pushes++;
+      const { patch } = mergeHubPrefs(store.settings, p);
+      if (Object.keys(patch).length) store.putSettings(patch);
+      return { status: 200, body: { ok: true } };
+    },
+  });
+  const tiers = (m: string) => ({ primary: [m], fallback: [] });
+  let hub: HubUserPrefsPayload = { version: 1, pool: {}, modelLists: {}, dispatcherModels: null };
+  const cell = { id: 'lens', protocol: 'http:' as const, host: '127.0.0.1', port: srv.port, remote: false };
+  const startHub = () =>
+    new CellProxy({
+      auth: { accounts: () => [{ userId: 'cassidy', displayName: 'Cassidy' }], roleIn: () => 'member' } as unknown as Auth,
+      projects: { list: () => [{ id: 'lens', name: 'Lens', cell: { port: srv.port } }], cells: () => [cell], cellOf: () => cell } as unknown as Projects,
+      secretsDir,
+      machineLinkMode: () => 'off',
+      publicUrl: () => 'https://hub.example',
+      send: sendJson,
+      log: () => undefined,
+      userPrefs: () => hub,
+    });
+  let proxy = startHub();
+  const push = async () => {
+    const before = pushes;
+    await proxy.pushAll(true);
+    assert.equal(pushes, before + 1, 'the push reached the cell');
+  };
+
+  store.putSettings({ pool: { cassidy: 'ben' }, modelLists: { cassidy: { worker: tiers('opus') } }, dispatcherModels: tiers('sonnet') });
+  const cellOnly = () => {
+    assert.deepEqual(store.settings.pool, { cassidy: 'ben' });
+    assert.deepEqual(store.settings.modelLists, { cassidy: { worker: tiers('opus') } });
+    assert.deepEqual(store.settings.dispatcherModels, tiers('sonnet'));
+  };
+  await push();
+  cellOnly();
+  await push();
+  cellOnly();
+  proxy = startHub();
+  await push();
+  cellOnly();
+  store.flush();
+  store = new Store(cellDir);
+  await push();
+  cellOnly();
+
+  hub = { version: 1, pool: { cassidy: 'scott' }, modelLists: { cassidy: { chat: tiers('fable') } }, dispatcherModels: tiers('opus') };
+  await push();
+  assert.deepEqual(store.settings.pool, { cassidy: 'scott' });
+  assert.deepEqual(store.settings.modelLists, { cassidy: { chat: tiers('fable'), worker: tiers('opus') } }, 'only the kind the hub set moves');
+  assert.deepEqual(store.settings.dispatcherModels, tiers('opus'));
+
+  store.putSettings({ pool: { cassidy: 'ben' } });
+  store.flush();
+  store = new Store(cellDir);
+  await push();
+  assert.deepEqual(store.settings.pool, { cassidy: 'ben' }, "a set made on the cell holds while the hub's value stands still");
+
+  hub = { version: 1, pool: {}, modelLists: {}, dispatcherModels: null };
+  await push();
+  assert.deepEqual(store.settings.pool, {}, 'a clear on the hub reaches the cell');
+  assert.deepEqual(store.settings.modelLists, { cassidy: { worker: tiers('opus') } });
+  assert.equal(store.settings.dispatcherModels, undefined);
+});
+
+test("mergeHubPrefs: the hub's value wins on the first push, logins match in any case, and each change names the old value", () => {
+  const hub = (pool: Record<string, string>): HubUserPrefsPayload => ({ version: 1, pool, modelLists: {}, dispatcherModels: null });
+  const first = mergeHubPrefs({ pool: { Cassidy: 'ben', kyled: 'ben' } }, hub({ cassidy: 'scott' }));
+  assert.deepEqual(first.patch.pool, { kyled: 'ben', cassidy: 'scott' });
+  assert.deepEqual(first.changes, ["cassidy's pool: ben -> scott"]);
+  assert.equal(first.poolChanged, true);
+
+  const again = mergeHubPrefs({ pool: { kyled: 'ben', cassidy: 'scott' }, hubPrefs: first.patch.hubPrefs }, hub({ cassidy: 'scott' }));
+  assert.deepEqual(again, { patch: {}, changes: [], poolChanged: false });
 });

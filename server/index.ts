@@ -173,6 +173,7 @@ import {
   HubOccupancyTracker,
   checkHubAccountState,
   checkUserPrefsBody,
+  mergeHubPrefs,
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
@@ -4252,28 +4253,20 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         userPrefs: (body) => {
           const prefs = checkUserPrefsBody(body);
           if (typeof prefs === 'string') return { status: 400, body: { error: prefs } };
-          const nextPool = { ...prefs.pool };
-          const nextModelLists = { ...prefs.modelLists };
-          const poolChanged = JSON.stringify(store.settings.pool ?? {}) !== JSON.stringify(nextPool);
-          const listsChanged = JSON.stringify(store.settings.modelLists ?? {}) !== JSON.stringify(nextModelLists);
-          const dispChanged = prefs.dispatcherModels !== undefined && JSON.stringify(store.settings.dispatcherModels ?? null) !== JSON.stringify(prefs.dispatcherModels ?? null);
-          const changed = poolChanged || listsChanged || dispChanged;
-          if (changed) {
-            store.putSettings({
-              pool: nextPool,
-              modelLists: nextModelLists,
-              ...(prefs.dispatcherModels !== undefined ? { dispatcherModels: prefs.dispatcherModels ?? undefined } : {}),
-            });
+          const { patch, changes, poolChanged } = mergeHubPrefs(store.settings, prefs);
+          if (Object.keys(patch).length) store.putSettings(patch);
+          if (changes.length) {
+            console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
             broadcast({ type: 'settings', settings: store.settings });
-            if (poolChanged) {
-              try {
-                agents.orchestrators.poolChanged(undefined, { quiet: true });
-              } catch {
-                // best effort
-              }
+          }
+          if (poolChanged) {
+            try {
+              agents.orchestrators.poolChanged(undefined, { quiet: true });
+            } catch {
+              // best effort
             }
           }
-          return { status: 200, body: { ok: true, changed } };
+          return { status: 200, body: { ok: true, changed: changes.length > 0 } };
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
         // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own
