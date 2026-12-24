@@ -288,7 +288,7 @@ test("w8912: an owner's Antigravity CLI sign-in is lent like a Claude token, and
   assert.equal(e?.kind, 'antigravity');
   assert.deepEqual(e?.fromHub, { id: theirs[1].id });
   assert.equal(cell.agyFor('ben')?.token, bundle, "Ben's agy sessions on the cell run on the lent sign-in");
-  assert.equal(cell.agyFor('scott'), undefined, 'an owner-only sign-in serves no one else');
+  assert.equal(cell.agyFor('scott')?.token, bundle, 'lent here, it serves every member of the project (w10805)');
   // The same push writes nothing; renaming on the hub (w9697: agy-ben -> vault-ben-4) propagates to the cell.
   assert.deepEqual(cell.syncFromHub(body as LentClaude[], (p) => p === 'ben').added, []);
   hub.rename('agy-ben', 'vault-ben-4');
