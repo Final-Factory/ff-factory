@@ -2,14 +2,14 @@
 // by OnYouProvider in the shell. The orchestrator page's right panel and its "Waiting on you" page show it, the Dispatcher's
 // Waiting on input tab shows it as its "Waiting on you" section, the sidebar's Needs you block lists its first rows, and the
 // phone's bell, the header's "N waiting on you" button and the browser title count it.
-import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { AppState, SessionInfo } from '../../shared/types';
 import { onYou, type OnYou, type OnYouItem, type WaitingItem } from '../../shared/waiting';
 import { splitMedia } from '../../shared/ask';
 import { cardQuestions } from '../../shared/questionCard';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
 import { isPortalHash } from '../../shared/ledgerScope';
-import { openWait, PageBaseContext, setTabWaiting } from './store';
+import { openWait, PageBaseContext, sessionIndex, setTabWaiting } from './store';
 import { BASE } from './base';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
@@ -85,7 +85,7 @@ function waitLine(i: WaitingItem): string {
 
 /** Each item of the list with the words its row says (the sidebar's Needs you, the bell's tooltip). */
 export function attentionRows(app: AppState, list: OnYou): AttentionItem[] {
-  const byId = new Map(app.sessions.map((s) => [s.id, s]));
+  const byId = sessionIndex(app.sessions);
   return list.items.map((it) => {
     const open = () => openOnYou(it.key);
     switch (it.kind) {
@@ -125,13 +125,40 @@ export function OnYouProvider({ app, children }: { app: AppState | null; childre
   return <Computed app={app}>{children}</Computed>;
 }
 
+function sameOnYou(a: OnYouState, b: OnYouState): boolean {
+  if (a.rows.length !== b.rows.length || a.list.items.length !== b.list.items.length || a.list.queue.length !== b.list.queue.length || a.list.others.length !== b.list.others.length) return false;
+  for (let i = 0; i < a.rows.length; i++) {
+    const x = a.rows[i];
+    const y = b.rows[i];
+    if (x.key !== y.key || x.title !== y.title || x.detail !== y.detail || x.at !== y.at) return false;
+  }
+  for (let i = 0; i < a.list.items.length; i++) {
+    const x = a.list.items[i];
+    const y = b.list.items[i];
+    if (x.key !== y.key || x.holds !== y.holds || x.at !== y.at) return false;
+    if (x.kind === 'wait' && y.kind === 'wait' && (x.item.w !== y.item.w || x.item.live.state !== y.item.live.state || x.item.live.why !== y.item.live.why)) return false;
+  }
+  for (let i = 0; i < a.list.queue.length; i++) {
+    const x = a.list.queue[i];
+    const y = b.list.queue[i];
+    if (x.w !== y.w || x.since !== y.since || x.live.state !== y.live.state) return false;
+  }
+  for (let i = 0; i < a.list.others.length; i++) {
+    const x = a.list.others[i];
+    const y = b.list.others[i];
+    if (x.w !== y.w || x.since !== y.since || x.live.state !== y.live.state) return false;
+  }
+  return true;
+}
+
 function Computed({ app, children }: { app: AppState; children: ReactNode }) {
   const now = useNow(15_000);
   const work = app.work;
   const open = useMemo(() => (work ?? []).filter(isOpenWork), [work]);
   const live = useWorkLive(app, open, now);
+  const prev = useRef<OnYouState>(EMPTY);
   const value = useMemo<OnYouState>(() => {
-    if (!app.me) return EMPTY;
+    if (!app.me) return (prev.current = EMPTY);
     const me = app.me;
     const reviewer = !!app.intake?.reviewerIds.some((id) => id.toLowerCase() === me.userId.toLowerCase());
     const list = onYou({
@@ -143,8 +170,11 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
       me: { userId: me.userId, displayName: me.displayName, reviewer, role: me.role },
       orchestratorId: app.orchestratorId,
     });
-    return { list, rows: attentionRows(app, list) };
-  }, [app, open, work, live]);
+    const next: OnYouState = { list, rows: attentionRows(app, list) };
+    if (sameOnYou(prev.current, next)) return prev.current;
+    prev.current = next;
+    return next;
+  }, [app.sessions, app.delegations, app.me, app.intake, app.orchestratorId, open, work, live]);
   // w9032: the tab bar's badge for this page's project follows this list as the live state moves (a hidden page's effects
   // are ended, so only the shown page sets it).
   const base = useContext(PageBaseContext);

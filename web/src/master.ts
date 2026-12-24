@@ -182,7 +182,7 @@ function readOne(id: string, fresh = false): Promise<void> {
 }
 
 export const readAll = () => Promise.all(state.projects.map((p) => readOne(p.id)));
-export const readProject = (id: string) => readOne(id);
+
 
 // ---- the pace of the reads while the view is open.
 //

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
@@ -106,23 +106,26 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </section>
     );
   }
-  const empty = (
-    <div className="orch-empty">
-      <div className="orch-mark" aria-hidden>
-        <span />
-        <span />
-        <span />
+  const empty = useMemo(
+    () => (
+      <div className="orch-empty">
+        <div className="orch-mark" aria-hidden>
+          <span />
+          <span />
+          <span />
+        </div>
+        <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
+        <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
+        <div className="chips">
+          {homeSuggestions(pageProject(project)).map((s) => (
+            <button key={s} className="suggest" onClick={() => setPrefill(s)}>
+              {s}
+            </button>
+          ))}
+        </div>
       </div>
-      <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
-      <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
-      <div className="chips">
-        {homeSuggestions(pageProject(project)).map((s) => (
-          <button key={s} className="suggest" onClick={() => setPrefill(s)}>
-            {s}
-          </button>
-        ))}
-      </div>
-    </div>
+    ),
+    [project],
   );
 
   return (

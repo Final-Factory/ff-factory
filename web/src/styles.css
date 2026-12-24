@@ -1124,10 +1124,6 @@ select.input {
   font-family: var(--mono);
 }
 
-.limits .at-limit b {
-  color: var(--amber);
-}
-
 .plan-asof {
   font-size: var(--fs-xs);
   color: var(--text-3);
@@ -4206,10 +4202,6 @@ button.react-chip:hover {
   overflow: auto;
 }
 
-.unity-dismissed {
-  margin-top: 6px;
-}
-
 .session-title {
   display: flex;
   align-items: center;
@@ -4289,26 +4281,6 @@ button.react-chip:hover {
 .session-view > .banner-error {
   border-radius: 0;
   border-width: 0 0 1px;
-}
-
-.banner-action {
-  display: flex;
-  align-items: center;
-  gap: var(--s-3);
-  overflow-wrap: anywhere;
-}
-
-.banner-action > span {
-  flex: 1;
-  min-width: 0;
-}
-
-.banner-action b {
-  color: var(--text);
-}
-
-.banner-action .btn {
-  flex: none;
 }
 
 /* Global notices (App.tsx Bar): opaque one-line bars above the page, in the layout flow. */
@@ -4460,13 +4432,6 @@ button.react-chip:hover {
 
 .panel-empty p {
   margin: 0;
-}
-
-.panel-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: var(--s-2);
 }
 
 /* ---------- standing agents ---------- */
@@ -6557,9 +6522,6 @@ body {
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
-.mx-failed {
-  box-shadow: inset 3px 0 0 var(--red);
-}
 /* w8984: the time, what happened and where, always on the row's first line; a long thread name ends in an ellipsis. */
 .mx-row > .pv-line {
   flex-wrap: nowrap;
@@ -6700,28 +6662,6 @@ body {
 .pv-budget-title {
   font-weight: 560;
   color: var(--text);
-}
-.pv-meter {
-  position: relative;
-  height: 6px;
-  margin: 8px 0 6px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-}
-.pv-meter i {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--blue);
-}
-.pv-budget-cells {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 14px;
-  color: var(--text-3);
-}
-.pv-budget-cells b {
-  color: var(--text-2);
 }
 .pv-budget p {
   margin: 6px 0 0;
@@ -7072,26 +7012,6 @@ body {
   flex: none;
   font-size: var(--fs-xs);
   font-weight: 600;
-}
-
-.fl-stopped {
-  padding: 1px var(--s-2) 2px 19px;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-}
-
-/* "+N older" (w1430): the folded chats open in place. */
-.fl-older {
-  align-self: flex-start;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  text-align: left;
-}
-
-.fl-older:hover {
-  background: var(--hover);
-  color: var(--text-2);
 }
 
 /* A slot whose worker waits on the viewer (w1430): "Live view: go" or "Needs you" under its row, on the row's text edge
@@ -8748,16 +8668,6 @@ a.wc-pr:hover {
   width: 128px;
   height: 80px;
   object-fit: cover;
-}
-
-.qc-play {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-size: 20px;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
 }
 
 .qc-options {
@@ -10985,59 +10895,4 @@ a.wc-pr:hover {
   gap: 2px;
 }
 
-/* w8997: the All projects view's Chat, Dispatcher and Workers (AllProjectsViews), the same row at the top of each. */
-.all-views {
-  display: flex;
-  gap: var(--s-1, 4px);
-  padding: 0 var(--s-3, 12px);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  flex: none;
-}
 
-.all-view {
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  padding: 10px 12px 8px;
-  min-height: 40px;
-  color: var(--text-3);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.all-view:hover {
-  color: var(--text);
-}
-
-.all-view.on {
-  color: var(--text);
-  border-bottom-color: var(--accent);
-  cursor: default;
-}
-
-.master.with-views {
-  grid-template-rows: auto minmax(0, 1fr);
-}
-
-.master.with-views > .all-views {
-  grid-column: 1 / -1;
-}
-
-@media (max-width: 899px) {
-  .master.with-views {
-    grid-template-rows: auto auto minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 860px) {
-  .all-views {
-    padding: 0 var(--s-2, 8px);
-  }
-
-  .all-view {
-    flex: 1;
-    min-height: 44px;
-  }
-}
