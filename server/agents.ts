@@ -94,10 +94,11 @@ import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts'
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
 import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
+import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
-const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING] as const;
+const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
 import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
@@ -117,7 +118,7 @@ import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -1189,12 +1190,17 @@ export class Agents {
     reap.unref?.();
     this.ticks.push(reap);
     // w640: a sandbox is not held for a worker whose check-in is far off; it is placed again when it resumes.
+    const held = (id: string) => {
+      if (!machines.isOnline(id)) return `${id} is offline`;
+      const drain = drainOf(store.machines.get(id));
+      return holdReason(id, this.placement(false)) ?? (drain && `${id} is ${drainHold(drain)}`);
+    };
     this.folderSaves = new FolderSaves({
       work: () => store.work.values(),
       sessions: () => store.sessions.values(),
       mode: () => this.cfg.folderSaves,
       now: () => Date.now(),
-      held: (id) => (machines.isOnline(id) ? holdReason(id, this.placement(false)) : `${id} is offline`),
+      held,
       person: (w) => personForWork(this.cfg, w),
       file: (r) => this.orchestrators.fileFolderSave(r),
       tell: (w, sid, text) => this.orchestrators.tellFolderWorker(w, sid, text),
@@ -1242,6 +1248,7 @@ export class Agents {
         return (m && poolSettingsOf(m)?.maxAgentsPerSandbox) || 2;
       },
       light: (id) => machines.offersLight(id),
+      held,
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
       lightSaving: () => this.folderSaves.standings(),
@@ -5786,11 +5793,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string }, by: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
-    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.workSettingsLine(m.id)].join('\n');
-    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default); with neither it reads them back`);
+    if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.ffuSlotCountLine(m.id), this.ciMemoryLine(m.id), this.workSettingsLine(m.id)].join('\n');
+    if (!arg.setting || arg.value === undefined || arg.value === '') throw new Error(`machine_settings: a change takes setting and value (on, off or default; agentLimit: a whole number from 1 to 64 or default; ${FFU_SLOT_SETTING}: 1 to ${FFU_SLOTS_MOST} or default; ${CI_MEMORY_SETTING}: such as 8/12, off or default); with neither it reads them back`);
     if (!arg.why?.trim()) throw new Error('machine_settings: a change needs why: the reason, and whose words asked for it if a person did');
     if (arg.setting === 'agentLimit') return this.setAgentLimit(m.id, arg.value, arg.why.trim(), by);
     if (arg.setting === FFU_SLOT_SETTING) return this.setFfuSlotCount(m.id, ffuSlotCountArg(arg.value), arg.why.trim(), by);
+    if (arg.setting === CI_MEMORY_SETTING) return this.setCiMemory(m.id, ciMemoryArg(arg.value), arg.why.trim(), by);
     const value = String(arg.value).trim().toLowerCase();
     if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
@@ -5830,6 +5838,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           ? 'The slots come back by themselves as builds ask for them.'
           : 'Nothing changes there.';
     return `${id}: ${FFU_SLOT_SETTING} is ${now} now (was ${was}). ${next}\n${this.ffuSlotCountLine(id)}`;
+  }
+
+  /** w10898: set or clear the memory marks for builds beside a CI job on machine `id` (machine_settings, setting ciMemoryGB); its daemon uses them from its next look. */
+  private setCiMemory(id: string, marks: string, why: string, by: string): string {
+    const mm = this.machines;
+    const was = ciMemoryOf(mm.require(id));
+    const at = (this.orchestrators?.now() ?? new Date()).toISOString();
+    mm.update(id, { ciMemory: marks === 'default' ? undefined : { marks, why, by, at } });
+    const now = ciMemoryOf(mm.require(id));
+    mm.ciMemoryChanged(id);
+    console.log(`[machines] ${id} ${CI_MEMORY_SETTING} ${marks === 'default' ? 'back to its default' : marks} by ${by}: ${why} (was ${was}, now ${now}; w10898)`);
+    return `${id}: ${CI_MEMORY_SETTING} is ${now} now (was ${was}). ${mm.isOnline(id) ? 'Its daemon uses it from its next look; the read-back shows it with its next stats.' : 'Its daemon is offline: it is applied when it links again.'}\n${this.ciMemoryLine(id)}`;
+  }
+
+  /** w10898: machine `id`'s memory marks read back live: the ones set, and the ones its daemon uses. */
+  ciMemoryLine(id: string): string {
+    const m = this.machines.require(placeId(id));
+    const online = this.machines.isOnline(m.id);
+    return ciMemoryLine({ id: m.id, online, ciMemory: m.ciMemory }, online ? this.machines.statsOf(m.id)?.ciMemory : undefined);
   }
 
   /** w10899: machine `id`'s ffu build slot count read back live: the count set, the count it really uses, and why they differ. */
@@ -8730,7 +8757,7 @@ ${clone ? mainCloneGrantBrief(clone) : `- Protected: the machine's main clone \`
 - Tools: ${deferredToolsLine('worker', 'Your FF Factory tools (mcp__machine__*) are')} Rules few tasks need are in \`mcp__machine__read_rules\` (\`read_rules <topic>\`), named below where they apply: read the topic before you act in that case; it binds like this prompt. The ff-agents skills' scripts (ui_look.py, ui_layout.py, pr_evidence.py, record_clip.py, ...) are in \`$FF_SKILLS/<skill>/\` (\`${m.platform === 'win32' ? 'python' : 'python3'} "$FF_SKILLS/unity-ui/ui_look.py"\`; a bare \`python\` runs python3 on a machine that has only that; PowerShell \`$env:FF_SKILLS\`): never search a disk for them. A tool a message names that your list lacks: your process starts again on your machine's FF Factory code between turns by itself, so nobody restarts your agent host or process and you never ask anyone to; if the tool is still missing, blocked_on with deploys [your machine's id] or ["portal"].
 
 ${project.unity && !light ? `## Unity
-Your sandbox has its own Unity editor, managed by the FF Factory daemon on this ${mac}. Use \`mcp__machine__unity\` to check its state, start, stop or restart it (force: true for a frozen one); restart it whenever it is hung, crashed or misbehaving, without asking. Use the tool, never taskkill or kill: other sandboxes' editors share this ${mac}, so the harness refuses killing Unity by hand. Every Unity process on this ${mac} counts toward its limit of ${poolSettingsOf(m)?.maxUnity ?? 2} editors, whoever started it, and a start is refused while it is full or while launches wait ahead of yours (the refusal says who holds them; wake_me and try again). Run every other Unity launch (a -batchmode build or test run, a second editor for a peer run) under \`unity-slot run [--count N] [--label "<what>"] -- <command>\`, and \`read_rules unity\` before your first one, when a start is refused for a batch build, or at a fresh sandbox's first boot. Your own player build (a fix, a clip, a playtest) needs no plan: build where you are under \`unity-slot run\`. Start any build or \`unity-slot run\` in the background (\`run_in_background\`) with \`timeout\` 7200000: the time it waits in the slot queue counts toward Claude Code's default 30-minute background limit, which kills a queued build just after its slot is granted, and toward the 2 h most a task may run. Where the queue may be long (\`unity-slot status\`), start it as \`unity-slot run --detach ...\` instead: it waits and runs apart from the task and prints a job id; then \`unity-slot wait <id>\` in the background follows it to its exit code, run again if cut off. A release is FFBox's and builds nothing here; only an urgent release's build (a quick or urgent release) goes through \`build_plan\`, as soon as you know (its description says how). Your editor's MCP instance is \`${unityInstanceName(sb.path)}\`: before ANY Unity MCP call, \`set_active_instance\` with it, in one call (no \`mcpforunity://instances\` read needed; read it only if the pin is refused, and pin the \`${sb.id}@\` whose path is your worktree). The harness refuses Unity MCP calls until you pin, and refuses any other instance.${m.platform === 'win32' ? ' This is Windows: the Bash tool is Git Bash; paths are like D:\\... (forward slashes work in Bash and in git).' : ''}
+Your sandbox has its own Unity editor, managed by the FF Factory daemon on this ${mac}. Use \`mcp__machine__unity\` to check its state, start, stop or restart it (force: true for a frozen one); restart it whenever it is hung, crashed or misbehaving, without asking. Use the tool, never taskkill or kill: other sandboxes' editors share this ${mac}, so the harness refuses killing Unity by hand. Every Unity process on this ${mac} counts toward its limit of ${poolSettingsOf(m)?.maxUnity ?? 2} editors, whoever started it, and a start is refused while it is full or launches wait ahead of yours (it says who; wake_me and try again). One answered "Queued" (no memory for it yet) starts by itself. Run every other Unity launch (a -batchmode build or test run, a second editor for a peer run) under \`unity-slot run [--count N] [--label "<what>"] -- <command>\`, and \`read_rules unity\` before your first one, when a start is refused for a batch build, or at a fresh sandbox's first boot. Your own player build (a fix, a clip, a playtest) needs no plan: build where you are under \`unity-slot run\`. Start any build or \`unity-slot run\` in the background (\`run_in_background\`) with \`timeout\` 7200000: the time it waits in the slot queue counts toward Claude Code's default 30-minute background limit, which kills a queued build just after its slot is granted, and toward the 2 h most a task may run. Where the queue may be long (\`unity-slot status\`), start it as \`unity-slot run --detach ...\` instead: it waits and runs apart from the task and prints a job id; then \`unity-slot wait <id>\` in the background follows it to its exit code, run again if cut off. A release is FFBox's and builds nothing here; only an urgent release's build (a quick or urgent release) goes through \`build_plan\`, as soon as you know (its description says how). Your editor's MCP instance is \`${unityInstanceName(sb.path)}\`: before ANY Unity MCP call, \`set_active_instance\` with it, in one call (no \`mcpforunity://instances\` read needed; read it only if the pin is refused, and pin the \`${sb.id}@\` whose path is your worktree). The harness refuses Unity MCP calls until you pin, and refuses any other instance.${m.platform === 'win32' ? ' This is Windows: the Bash tool is Git Bash; paths are like D:\\... (forward slashes work in Bash and in git).' : ''}
 ` : ''}
 ## Waiting on a person
 When only a person can move you on (reboot/login, decision, approval, secret), call \`mcp__machine__waiting_on_person\` (who, what, about in one plain line, questions: one short plain sentence per decision, 2-4 short answers in the person's voice with your pick marked recommended and consequence per option, publish_review stills/clips as previews, no file names, code identifiers, jargon or bare ids), then end your turn with a report naming them and the action plus \`wNNN: still open: waiting on <Name> to <do what>\`. Never poll for a person with \`wake_me\` (it shows Working; an optional fallback check-in keeps Waiting on input). Your next message ends the declaration. Never ask a person for a computer (offline/asleep/paused/busy is Queued; timed_run, timed_place and request_pair queue by themselves; waiting_on_person refuses computer or unlock-screen asks — run headless work on locked screens and hand window-drawing steps to an unlocked computer).
@@ -10017,6 +10044,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (midTurnIn.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
         ...(used !== undefined && total ? { memUsedBytes: used, memTotalBytes: total } : {}),
         // Every Unity process there, as its daemon counts them (w469); a daemon before that reports its sandbox editors only.
+        // w10901: and the memory they and the builds there claimed and do not hold yet
+        ...(st?.unity?.ciClaimGB ? { ciClaimGB: st.unity.ciClaimGB } : {}),
+        ...(st?.unity?.claimedGB ? { claimedGB: st.unity.claimedGB } : {}),
         editors: st?.unity?.used ?? sbs.filter((s) => s.unity.state === 'running' || s.unity.state === 'starting').length,
         maxEditors: pool.maxUnity,
         // w2055: editors open in sandboxes no worker holds run nothing: the timing order's "idle" does not count them.
@@ -10483,7 +10513,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'unity',
-          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart whenever an editor is hung, crashed or misbehaving, without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. Each machine's own watch answers an editor's safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
+          "Start, stop, restart or inspect the Unity editor of a machine's sandbox (\"<machine>/<name>\", or machine plus sandbox; a machine's main clone takes no agents, w536). action: start | stop | restart | status | log. Restart a hung, crashed or misbehaving editor without asking: stop asks it to quit and kills it (and what it started) after a grace period; force: true kills at once, for a frozen editor. A start short of memory queues. Each machine's watch answers safe dialogs; restart clears the rest. clear_batch (any sandbox of the machine) ends its orphaned or hung -batchmode builds holding Unity slots (owner gone, or no progress for 30 min after an hour) and removes their stale Temp/UnityLockfile.",
           {
             sandbox: z.string().optional().describe(SANDBOX_ID),
             machine: z.string().optional().describe('A machine id (list_machines): the machine of a bare sandbox name.'),
@@ -11485,6 +11515,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  ${this.workSettingsLine(m.id)}`,
       // w10899: its ffu build slot count, set and in use.
       `  ${this.ffuSlotCountLine(m.id)}`,
+      // w10898: its memory marks for builds beside a CI job, set and in use.
+      `  ${this.ciMemoryLine(m.id)}`,
       // w9551: its CI runner counts by kind, and each runner's live state.
       `  ${this.ciRunnersLine(m.id).replace(/\n/g, '\n  ')}`,
       // w5895: its hold, read back live, and a hold its person asked for that nobody set yet.
@@ -11807,11 +11839,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. With only machine it reads all of them back, the agent limit and the slot count each beside the number really used.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there). list_machines shows all three for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. A fourth setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),
-          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
+          value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64, ${CI_MEMORY_SETTING} "<pause below>/<go on at>" in GB, or off; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
         },
         wrap(async ({ machine, setting, value, why }) => this.machineSettings({ machine, setting, value, why }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`)),
