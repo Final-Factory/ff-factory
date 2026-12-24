@@ -478,6 +478,12 @@ export interface SnapshotOptions extends DurableOptions {
 /** How long one slice of stringifyObjectSliced may hold the event loop. */
 export const STRINGIFY_SLICE_MS = 25;
 
+/**
+ * w10825: each background save writes this share (1 in N) of its cached records afresh, by turns, so a record changed in
+ * place without putWork/putSession is right on disk again within N saves, not only at the next clean stop.
+ */
+export const REFRESH_EVERY = 16;
+
 /** An array index key ("0" .. "4294967294"): JSON.stringify puts these first, ascending, then the rest as inserted. */
 const indexKey = (k: string) => /^(0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
 

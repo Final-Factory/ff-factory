@@ -1,6 +1,6 @@
 import { redactInPlace, redactValue } from './secrets.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
-import { SnapshotFile, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -264,6 +264,8 @@ export class Store {
   private readonly mergedByTarget = new Map<string, Set<string>>();
   /** w10825: cached UTF-8 pretty JSON per closed work item for work.json background writes. */
   private readonly workBufCache = new Map<string, Buffer>();
+  private workSaves = 0;
+  private stateSaves = 0;
   /** The work ledger (docs/orchestrators.md), kept in its own file, data/work.json. */
   readonly work: Map<string, WorkItem>;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
@@ -1215,6 +1217,7 @@ export class Store {
    */
   async workPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
     const items = [...this.work.values()];
+    const turn = this.workSaves++ % REFRESH_EVERY;
     const out: (string | Buffer)[] = [`{\n  "seq": ${JSON.stringify(this.workSeq)},\n  "items": `];
     if (!items.length) {
       out.push(BUF_EMPTY_ARR, '\n}');
@@ -1229,10 +1232,12 @@ export class Store {
       const w = items[i]!;
       out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
       if (WORK_CLOSED_CACHEABLE.has(w.status)) {
-        let buf = this.workBufCache.get(w.id);
+        // The loop yields: a record replaced or removed meanwhile is written as it was, and never cached under its id.
+        const live = this.work.get(w.id) === w;
+        let buf = live && i % REFRESH_EVERY !== turn ? this.workBufCache.get(w.id) : undefined;
         if (!buf) {
           buf = Buffer.from(prettyLeaf(w, '    ') ?? 'null', 'utf8');
-          this.workBufCache.set(w.id, buf);
+          if (live) this.workBufCache.set(w.id, buf);
         }
         out.push(buf);
       } else {
@@ -1249,6 +1254,7 @@ export class Store {
    */
   async statePieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
     const snap = this.persisted();
+    const turn = this.stateSaves++ % REFRESH_EVERY;
     const out: (string | Buffer)[] = [];
     let start = performance.now();
     let n = 0;
@@ -1270,10 +1276,11 @@ export class Store {
             const s = list[i]!;
             out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
             if (s.status === 'stopped' || s.status === 'error') {
-              let buf = this.sessionBufCache.get(s.id);
+              const live = this.sessions.get(s.id) === s;
+              let buf = live && i % REFRESH_EVERY !== turn ? this.sessionBufCache.get(s.id) : undefined;
               if (!buf) {
                 buf = Buffer.from(prettyLeaf(s, '    ') ?? 'null', 'utf8');
-                this.sessionBufCache.set(s.id, buf);
+                if (live) this.sessionBufCache.set(s.id, buf);
               }
               out.push(buf);
             } else {

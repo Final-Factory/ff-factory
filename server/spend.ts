@@ -17,7 +17,7 @@
 //   server/dataGuard.ts, prunes them): everything the page and the report show comes from spend.json.
 import fs from 'node:fs';
 import path from 'node:path';
-import { SnapshotFile, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
@@ -459,6 +459,7 @@ export class SpendStore {
   /** w10825: per-entry serialized UTF-8 Buffer caches for spend.json background writes (invalidated per-id on live turns, cleared on bulk changes). */
   private readonly reqBufCache = new Map<string, Buffer>();
   private readonly sessBufCache = new Map<string, Buffer>();
+  private saves = 0;
 
   constructor(dataDir: string, ctx: SpendContext) {
     this.ctx = ctx;
@@ -508,18 +509,22 @@ export class SpendStore {
     const BUF_COMMA = Buffer.from(',', 'utf8');
     const out: (string | Buffer)[] = ['{"version":1,"requests":{'];
     let start = performance.now();
+    const turn = this.saves++ % REFRESH_EVERY;
     const emitMap = async <T>(map: Map<string, T>, cache: Map<string, Buffer>, persist: (v: T) => unknown) => {
       const entries = [...map];
       const idx = entries.filter(([k]) => indexKey(k));
       const ordered = idx.length ? [...idx.sort((a, b) => Number(a[0]) - Number(b[0])), ...entries.filter(([k]) => !indexKey(k))] : entries;
       let first = true;
+      let i = 0;
       for (const [k, v] of ordered) {
-        let buf = cache.get(k);
+        // As Store.workPieces: only the live record's text is cached, and a share of them is written afresh each save.
+        const live = map.get(k) === v;
+        let buf = live && i++ % REFRESH_EVERY !== turn ? cache.get(k) : undefined;
         if (!buf) {
           const j = JSON.stringify(persist(v));
           if (j === undefined) continue;
           buf = Buffer.from(`${JSON.stringify(k)}:${j}`, 'utf8');
-          cache.set(k, buf);
+          if (live) cache.set(k, buf);
         }
         if (!first) out.push(BUF_COMMA);
         first = false;

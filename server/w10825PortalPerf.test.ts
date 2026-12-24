@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, isDormantSession } from './store.ts';
+import { REFRESH_EVERY } from './durable.ts';
 import { SpendStore } from './spend.ts';
 import { SessionRevs } from './pageState.ts';
 import { dropKeptParts, hashOf, partsHave } from '../shared/pageParts.ts';
@@ -250,6 +251,55 @@ test('w10825: async readPortalLogs usage_history preserves symlink refusal and f
         ),
       /link: refused/,
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w10825: a record changed in place without putWork/putSession is right on disk again within REFRESH_EVERY saves', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10825-heal-'));
+  try {
+    const store = new Store(dir);
+    for (let i = 0; i < 40; i++) {
+      store.putWork(mkWork(`w${i}`, 'done'));
+      store.putSession(mkSession(`s${i}`, 'stopped'));
+    }
+    await store.workPieces();
+    await store.statePieces();
+    for (const w of store.work.values()) w.title = 'changed in place';
+    for (const s of store.sessions.values()) s.title = 'changed in place';
+    let work = '';
+    let state = '';
+    for (let i = 0; i < REFRESH_EVERY; i++) {
+      work = piecesToString(await store.workPieces());
+      state = piecesToString(await store.statePieces());
+    }
+    assert.equal(work, JSON.stringify({ seq: store.workSeq, items: [...store.work.values()] }, null, 2));
+    assert.deepEqual(JSON.parse(state).sessions, JSON.parse(JSON.stringify([...store.sessions.values()])));
+    await store.saved();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w10825: a record replaced while a save yields is never cached as it was', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10825-race-'));
+  try {
+    const store = new Store(dir);
+    for (let i = 0; i < 5; i++) {
+      store.putWork(mkWork(`w${i}`, 'done'));
+      store.putSession(mkSession(`s${i}`, 'stopped'));
+    }
+    // sliceMs 0: the loop yields before every record, so the replacement lands between the list and the last record.
+    const saves = [store.workPieces(0), store.statePieces(0)];
+    store.putWork(mkWork('w4', 'done', { title: 'new' }));
+    store.putSession(mkSession('s4', 'stopped', { title: 'new' }));
+    await Promise.all(saves);
+    const work = JSON.parse(piecesToString(await store.workPieces()));
+    const state = JSON.parse(piecesToString(await store.statePieces()));
+    assert.equal(work.items[4].title, 'new');
+    assert.equal(state.sessions[4].title, 'new');
+    await store.saved();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
