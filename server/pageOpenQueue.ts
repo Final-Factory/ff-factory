@@ -6,14 +6,14 @@
 // for a turn of its own (setImmediate: after the poll phase, so the sockets, timers and machine-link upgrades that came in
 // meanwhile are served first), and an open whose socket closed while it waited (the page gave up on it and tried again) is
 // never built at all.
-// w10983: a build may have a first part of its own (`prepare`), done one turn before the rest, so the loop is free between them.
+// w10983: a build may have first parts of its own (`prepare`), done one per turn before the rest, so the loop is free between them.
 
 /** One queued open: `alive` says whether its socket still wants a state; `run` builds and sends it. */
 interface Pending {
   alive: () => boolean;
   run: (waitedMs: number) => void;
   skip?: (waitedMs: number) => void;
-  prepare?: () => void;
+  prepare: (() => void)[];
   at: number;
 }
 
@@ -32,9 +32,9 @@ export class PageOpenQueue {
     this.now = now;
   }
 
-  /** Queue an open; its state is built on a later turn of the loop, in arrival order, one per turn. `skip`: told when its socket closed first. `prepare`: a first part, on the turn before `run`'s. */
-  add(alive: () => boolean, run: (waitedMs: number) => void, skip?: (waitedMs: number) => void, prepare?: () => void): void {
-    this.pending.push({ alive, run, skip, prepare, at: this.now() });
+  /** Queue an open; its state is built on a later turn of the loop, in arrival order, one per turn. `skip`: told when its socket closed first. `prepare`: first parts, each on a turn of its own before `run`'s. */
+  add(alive: () => boolean, run: (waitedMs: number) => void, skip?: (waitedMs: number) => void, prepare: readonly (() => void)[] = []): void {
+    this.pending.push({ alive, run, skip, prepare: [...prepare], at: this.now() });
     this.schedule();
   }
 
@@ -53,11 +53,10 @@ export class PageOpenQueue {
     this.scheduled = false;
     while (this.pending.length) {
       const next = this.pending[0];
-      if (next.prepare && next.alive()) {
-        const prepare = next.prepare;
-        next.prepare = undefined;
+      if (next.prepare.length && next.alive()) {
+        const prepare = next.prepare.shift();
         try {
-          prepare();
+          prepare?.();
         } catch (e) {
           // `run` then builds that part itself, and closes the page when it cannot.
           console.warn('page socket first state, first part:', e instanceof Error ? e.message : e);
