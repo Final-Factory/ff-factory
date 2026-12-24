@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, unpushedWorkWhy } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, norm, provingRefs, unpushedWorkWhy } from '../server/cleanup.ts';
 import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
@@ -114,10 +114,12 @@ function writeMark(dir: string, name: string): string {
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
 /** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
-async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
-  const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', '--remotes', 'HEAD']));
+async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
+  // The tracking refs of a remote that is a folder, or is no longer in the config, may be the last that hold a commit (w11050).
+  const saved = await provingRefs(dir, 60_000, session);
+  const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', ...saved, 'HEAD']));
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
-  const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', '--remotes', 'HEAD']));
+  const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', ...saved, 'HEAD']));
   if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
   const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
   if (kept) return kept;
@@ -212,7 +214,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           structureWhy(dir) ??
           (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : inner.cut || every.cut ? `not every folder could be looked at for clones that need it: ${inner.cut ?? every.cut}` : user0 ? `another clone lives off it (${user0})` : undefined) ??
           (emptied ? undefined : await lookWhy(dir)) ??
-          (await wouldMiss(dir, d.lfs ?? hasLfs));
+          (await wouldMiss(dir, session, d.lfs ?? hasLfs));
         if (odd) {
           stays(odd);
           continue;
