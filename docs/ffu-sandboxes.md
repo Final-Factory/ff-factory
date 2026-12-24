@@ -67,7 +67,7 @@ folders (w5924)".
 ```sh
 eval "$(ffu-slot take --branch my-branch)"   # sets FFU_SLOT, FFU_DIR, CARGO_TARGET_DIR, CARGO_INCREMENTAL=0, CARGO_HOME and cds into the checkout
 cargo test --workspace --all-features --no-run
-ffu-slot release                             # once the work is pushed (a stopped worker's pushed slot frees itself)
+ffu-slot release                             # once the work is pushed, as its own command, before any clean-up (w10898, below)
 ffu-slot list                                # every slot, its branch, and why it is or is not free
 ffu-slot take --wait 9 --branch my-branch    # no slot free: wait up to 9 min for one (w5885)
 ffu-slot sweep                               # free every slot a worker may take now, saving its holder's work first
@@ -77,6 +77,22 @@ ffu-slot release --branch other-branch       # give one back; plain `release` gi
 ffu-slot release --slot slot2                # give back slot2 only
 ffu-slot release --help                      # the usage; changes nothing (any subcommand, --help or -h)
 ```
+
+**Release on its own, and a slot whose worker waits on CI frees itself** (w10898, lothsahn). On 2026-12-24 two m3 workers put
+`ffu-slot release` in one command with an `rm` of their temp files. The delete needed approval, so the whole command was
+refused, and both went to wait on CI with m3's two slots held. So:
+
+- Workers are told to run `ffu-slot release` as a command of its own, before any clean-up, and a refused command that held one
+  says in its answer that the slot is still held (`server/bashNudge.ts` nudgeMessage).
+- The portal marks a session whose turn is over and whose every open request waits on CI (`SessionOwner.ciWait`,
+  `server/resumable.ts` ciWaitGates). The daemon's next slot report (every 2 min) frees that session's slot, whether or not another worker asks,
+  when all of it is pushed, nothing uses it, and it was unused for `FFU_SLOT_CI_WAIT_IDLE_MS` (2 min). The target stays warm,
+  and the worker's next take gets the same slot back unless another took it.
+- It stays held, under the older rules below, with uncommitted or unpushed work, with a process that names the slot, with a
+  build the daemon holds paused (`quiet.json`), or when the process list cannot be read whole.
+- Mixed versions: an older portal sends no mark and an older daemon ignores it, so the older rules hold.
+
+Test: `server/w10898CiWaitRelease.test.ts`.
 
 **Help and unknown flags change nothing** (w6977). `--help` or `-h` with any subcommand prints the usage on stderr and exits
 0 before any state is read. A flag a subcommand does not take, a word where none is taken (`release slot2`), a value flag

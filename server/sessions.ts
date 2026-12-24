@@ -1775,7 +1775,7 @@ export class AgentSession implements SessionHandle {
         this.nudged.add(key);
         this.lastSaid = '';
         this.store.append(this.info.id, { kind: 'system', text: `Asked the agent for a route that needs no approval before asking a person (w5914): ${toolName} ${commandOf(input).slice(0, 200)}` });
-        return Promise.resolve({ behavior: 'deny', message: nudgeMessage(toolName) });
+        return Promise.resolve({ behavior: 'deny', message: nudgeMessage(toolName, commandOf(input)) });
       }
       const why = noRouteReason(input, agentId ? undefined : this.lastSaid);
       noRoute = { ...(why ? { reason: why } : {}), key: routeKey(toolName, commandOf(input)) };

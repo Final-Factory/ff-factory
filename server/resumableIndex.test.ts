@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { ownersOf, resumableIndex, resumableSessions, type SessionOwner } from './resumable.ts';
+import { ciWaitGates, ownersOf, resumableIndex, resumableSessions, type SessionOwner } from './resumable.ts';
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { WORK_OPEN, type Machine, type SessionInfo, type WorkItem, type WorkPriority } from '../shared/types.ts';
 import type { Config } from './config.ts';
@@ -39,7 +39,7 @@ function refOwnGates(w: WorkItem): string[] {
   return gatesOf(w).flatMap((g) => gateSetter(g) ?? []);
 }
 
-function refOwnersOf(sessions: Iterable<{ id: string; machineSandbox?: string }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
+function refOwnersOf(sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionInfo['status'] }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
   const bySession = new Map<string, WorkItem[]>();
   const gated = new Map<WorkItem, Set<string>>();
   for (const w of work) {
@@ -58,6 +58,8 @@ function refOwnersOf(sessions: Iterable<{ id: string; machineSandbox?: string }>
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
       requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
+      // Not before w8938: w10898's mark, for a session whose turn is over (its own rules: server/w10898CiWaitRelease.test.ts).
+      ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
     };
   }
   return out;
@@ -76,7 +78,7 @@ function refResumableOf(store: Store, m: Machine): string[] {
 function refOwnersOfMachine(store: Store, m: Machine): Record<string, SessionOwner> {
   const sessions = m.sessionIds.flatMap((sid) => {
     const info = store.sessions.get(sid);
-    return info ? [{ id: sid, machineSandbox: info.machineSandbox }] : [];
+    return info ? [{ id: sid, machineSandbox: info.machineSandbox, status: info.status }] : [];
   });
   return refOwnersOf(sessions, store.work.values());
 }
