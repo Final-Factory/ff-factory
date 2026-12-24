@@ -451,6 +451,14 @@ export function fetchPlayerNote(commit: string | undefined, player: PairPlayer |
 export const CARGO_MIN_FREE_GB = 30;
 /** What a cold ffu build writes, in GB: machine/ffuSlotAdmission.ts FFU_COLD_BUILD_GB, where it was measured. */
 export const FFU_COLD_BUILD_GB = 14;
+/** The most a computer's measured builds may make it reserve for one (w10337): machine/ffuSlotAdmission.ts FFU_LONG_SESSION_GB. */
+export const FFU_BUILD_MAX_GB = 24;
+/**
+ * w10337: the disk one more FFU build is given on a computer, in whole GB: a cold build, or what its own slots' builds measured
+ * when that is more (FfuSlotsReport.buildGB). The clean-up's floor goes by it, and so do placement and `ffu-slot take` while another
+ * build there still writes; with none, both let a build in by the 14 GB rule (judgeAdmission).
+ */
+export const ffuBuildGB = (measured?: number): number => (measured && measured > FFU_COLD_BUILD_GB ? Math.min(FFU_BUILD_MAX_GB, Math.ceil(measured)) : FFU_COLD_BUILD_GB);
 
 /** Whether a request's repo is FFU (Final-Factory/ffu), whose workers build Rust with cargo (w3396). */
 export function isCargoRepo(repo: string | undefined): boolean {
@@ -501,8 +509,8 @@ export function saysNoFfuBuild(...texts: (string | undefined)[]): boolean {
   return texts.some((t) => !!t && (no.test(t) || not.test(t)));
 }
 
-/** The free space (GB) a drive needs before a new FFU worker is placed there: a cold build on top of the pool's warn line (w3396, w10073). */
-export const cargoFloorGB = (warnGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + FFU_COLD_BUILD_GB) : CARGO_MIN_FREE_GB);
+/** The free space (GB) a drive needs before a new FFU worker is placed there: one build (ffuBuildGB) on top of the pool's warn line (w3396, w10073). */
+export const cargoFloorGB = (warnGB?: number, buildGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + ffuBuildGB(buildGB)) : CARGO_MIN_FREE_GB);
 
 /** Whether a computer was ruled out by cargoShortOf, that is for disk space alone (w10337): unfitWhy puts the computer's id before it. */
 export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive has [\d.]+ GB free, under the \d+ GB a new FFU \(cargo\) worker needs\b/.test(why);
@@ -510,7 +518,7 @@ export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive ha
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
 export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
-  // w10073: count FFU cold-build disk admission (warnGB + 14 GB cold build) so machines whose ffu-slot take would refuse on disk admission stay Queued.
+  // w10073: count FFU disk admission (warnGB + 14 GB) so machines whose ffu-slot take would refuse on disk admission stay Queued.
   const minGB = cargoFloorGB(warnGB);
   if (freeBytes >= minGB * 1024 ** 3) return undefined;
   return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396; work that builds no FFU checkout: decide_work ffu_build false)`;
@@ -538,17 +546,17 @@ const diskWaiterAsking = (r: FfuSlotsReport): boolean => !!r.waiters?.some((w) =
 
 /**
  * w10337: why the FFU builds already started on a computer leave no room for one more, or undefined: its free space less what
- * the holders' builds still have to write (FfuSlotsReport.pendingGB) and a cold build for each of the `placed` workers that hold
+ * the holders' builds still have to write (FfuSlotsReport.pendingGB) and a build (ffuBuildGB) for each of the `placed` workers that hold
  * no slot yet is under the floor (cargoFloorGB). Free space alone is cargoShortOf's. On m3, 2026-12-24 03:20Z, three workers were
  * placed within 6 seconds on the same 39 GB, and their builds took it to 8 GB.
  */
 function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: number, warnGB?: number): string | undefined {
   const pending = r.pendingGB ?? 0;
-  const reserved = pending + placed * FFU_COLD_BUILD_GB;
+  const reserved = pending + placed * ffuBuildGB(r.buildGB);
   if (freeBytes === undefined || !reserved) return undefined;
   const free = freeBytes / 1024 ** 3;
-  if (free - reserved >= cargoFloorGB(warnGB)) return undefined;
-  return `its ${free.toFixed(1)} GB free less ${reserved.toFixed(1)} GB for the FFU builds already started there (${pending.toFixed(1)} GB still to write in held slots, ${placed} worker${placed === 1 ? '' : 's'} with no slot yet) is under the ${cargoFloorGB(warnGB)} GB a new FFU worker needs, so it waits for them (w10337)`;
+  if (free - reserved >= cargoFloorGB(warnGB, r.buildGB)) return undefined;
+  return `its ${free.toFixed(1)} GB free less ${reserved.toFixed(1)} GB for the FFU builds already started there (${pending.toFixed(1)} GB still to write in held slots, ${placed} worker${placed === 1 ? '' : 's'} with no slot yet) is under the ${cargoFloorGB(warnGB, r.buildGB)} GB a new FFU worker needs, so it waits for them (w10337)`;
 }
 
 /** Whether a computer was ruled out by startedBuildsShortOf, that is for disk kept for builds already started (w10337). */

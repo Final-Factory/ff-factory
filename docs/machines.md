@@ -92,6 +92,12 @@ thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the t
 is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
 calls `realpath` goes through one of them.
 
+**Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
+`server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program
+on the receiving side. git's own defaults are up to half the cores
+and no limit in practice: three helpers with those held 19 to 25 GB on BEAST on 2026-12-24, and a CI run there ran out of time. A
+git a worker runs itself is not limited, nor are the daemon's fetches of its own small source (`machine/selfUpdate.ts`).
+
 **A daemon stuck mid-exit (w6784).** A Windows process ended by TerminateProcess can stay in the kernel half-exited, with no
 user code running and its handle never signalled: on 2026-11-28 BEAST's daemon was frozen 181 s at 07:41:20Z, the freeze
 watch ended it at 07:41:25Z, and pid 16100 was still there hours later (two threads), with `run-daemon.ps1` waiting on it and
@@ -2398,6 +2404,19 @@ takes such work".
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
     back, nobody at the machine. A value the portal does not know reads as `"warn"`.
+  - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
+    above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
+    to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
+    (`"off"|"warn"|"on"`, the same on every computer; unset is `"warn"`, which only journals "would stop ...") frees them:
+    a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
+    pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
+    highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
+    daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
+    `"early": "off"`.
+  - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
+    w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
+    switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
+    a stop then lost the message.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
   folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a
@@ -2450,7 +2469,10 @@ takes such work".
     from the first author date to the last commit date), and only workers that could have been in the folder then count, so one that left before does not make it "several people".
     A file, a stash or a commit older than its clone does not say who made it: then every worker of the folder counts.
     The request says how many workers it left out and counts as untrusted, since one may have committed what an earlier one left.
-  - *Held computers.* On one that is held, paused, drained or offline the sweep neither deletes nor retires a light folder.
+  - *Held computers.* A hold, a pause or a drain stops work from being placed on a computer, not its daemon's updates and clean-up (lothsahn,
+    2026-12-24, w10897: "You can do daemon updates and cleanup on m5. You should just not schedule work"), so the sweep deletes and retires light
+    folders there as elsewhere. Unsaved work stays, and the worker that would see to it is sent once the hold is lifted. An offline one is not swept,
+    and on a paused one the daemon's own hourly pass still deletes only when the disk is low.
   - *A person decides* where no worker is known, the workers in it worked for several people or one not known, the folder is one a folder request's own worker
     left, or its request closed without clearing it. The folder stays and the dispatcher hears it
     once, also over restarts (`foldersAsked`), with the first three unsaved files or commits.

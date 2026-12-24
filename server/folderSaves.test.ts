@@ -296,7 +296,7 @@ test('w10896: a folder that cannot be checked for a day after its work ended is 
 });
 
 function sweep(sessions: SessionInfo[], work: WorkItem[], drop: (cleared?: string) => Promise<unknown>, o: { file?: () => never; hold?: () => string | undefined } = {}) {
-  const k = saves(work, sessions, o);
+  const k = saves(work, sessions, { ...o, held: () => o.hold?.() });
   const reports: string[] = [];
   const machine = { id: 'pc', online: true, sandboxes: [folder()] } as unknown as Machine;
   const drops: (string | undefined)[] = [];
@@ -376,16 +376,20 @@ test('w10896: a person hears of a folder first kept for something else, and once
   assert.match(k.reports[1]!, /a person decides$/);
 });
 
-test('w10896: on a held computer the sweep asks for no delete until the hold is lifted', async () => {
+test('w10897: a held computer is swept as any other; what is unsaved stays, and its worker is sent once the hold is lifted', async () => {
   let hold: string | undefined = 'pc is on hold (low battery)';
-  const k = sweep([session('s1')], [item('w5')], async () => undefined, { hold: () => hold });
+  const clean = sweep([session('s1')], [item('w5')], async () => undefined, { hold: () => hold });
+  await clean.tick();
+  assert.deepEqual([clean.drops.length, clean.filed.length], [1, 0]);
+
+  const k = sweep([session('s1')], [item('w5')], async () => { throw new Error(refusal()); }, { hold: () => hold });
   await k.tick();
-  await k.tick(LIGHT_RETRY_MS + 1);
-  assert.deepEqual([k.drops.length, k.filed.length, k.reports.length], [0, 0, 0]);
-  k.work.length = 0;
+  assert.deepEqual([k.drops.length, k.filed.length, k.told.length], [1, 0, 0], 'asked, refused, and no work starts there');
+  await k.tick(LIGHT_SOON_MS + 1);
+  assert.deepEqual([k.drops.length, k.filed.length], [2, 0]);
   hold = undefined;
-  await k.tick(1000);
-  assert.equal(k.drops.length, 1, 'also when its closed request left the ledger during the hold');
+  await k.tick(LIGHT_SOON_MS + 1);
+  assert.deepEqual([k.drops.length, k.filed.length], [3, 1]);
 });
 
 test('w10896: a request that cannot be filed leaves the folder, reported, and is not tried each minute', async () => {
@@ -604,7 +608,7 @@ test('w10896: with real git: everything found is named or counted: loose files p
   const items = (await c.refused()).state!.items;
   const all = items.join('\n');
   assert.match(items[0]!, /stash/);
-  assert.match(all, /z\/deep\/inner: .*25 commit/);
+  assert.match(all, /z[\\/]deep[\\/]inner: .*25 commit/);
   assert.match(all, /^40 more files, not listed here$/m);
   assert.match(all, /^5 more commits, not listed here$/m);
 });
@@ -684,7 +688,7 @@ test('w10896: with real git: a file beside tracked ones in node_modules counts, 
   c.write('r/sub/node_modules/x/y.js');
   c.write('r/node_modules/own/new.js', 'mine');
   const items = (await c.refused()).state!.items.join('\n');
-  assert.match(items, /own\/new\.js/);
+  assert.match(items, /own[\\/]new\.js/);
   assert.doesNotMatch(items, /y\.js/);
   fs.rmSync(path.join(c.repo, 'node_modules/own/new.js'));
   c.sh(c.repo, 'config', 'merge.ours.driver', 'true');

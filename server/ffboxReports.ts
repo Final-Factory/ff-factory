@@ -238,6 +238,41 @@ export async function storeText(store: AttachmentStore, name: string, text: stri
   return rec;
 }
 
+/** How long one fetch waits out a busy FFBox (w11158): inside the 300 s a machine's daemon gives fetch_ffbox_report, with
+ * room for the transfer; less for an orchestrator's ffbox_activity, whose turn stands still meanwhile. */
+export const BUSY_WAIT_MS = 200_000;
+export const BUSY_WAIT_ORCHESTRATOR_MS = 45_000;
+/** The pauses between asks; the last one repeats, so a waiting fetch takes few of the 30 queries a minute. */
+const BUSY_PAUSES_MS = [3_000, 5_000, 10_000, 15_000, 20_000];
+
+export interface BusyWait {
+  /** How long to wait in all, for this call's every file. Spent as it is used. */
+  leftMs: number;
+  sleep?: (ms: number) => Promise<unknown>;
+}
+
+/**
+ * queryTransfer that waits out `busy` and `rate_limited` (w11158). FFBox sends one file at a time and holds at most eight
+ * copies and 256 MB; one before w11158 kept each copy five minutes, so the ninth fetch in five minutes was busy. Nothing
+ * was begun on such an answer, so asking again is safe. When the wait runs out, the answer's reason says so.
+ */
+export async function transferWhenFree(providers: ProviderManager, what: 'report' | 'thread_file' | 'diagnosis_file', args: Record<string, number | string>, sink: TransferSink, wait: BusyWait) {
+  const sleep = wait.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  let waited = 0;
+  for (let n = 0; ; n++) {
+    const r = await providers.queryTransfer(what, args, sink);
+    if (r.answer.live || !['busy', 'rate_limited'].includes(r.answer.error ?? '')) return r;
+    const ms = Math.min(BUSY_PAUSES_MS[Math.min(n, BUSY_PAUSES_MS.length - 1)], wait.leftMs);
+    if (ms <= 0) {
+      const why = r.answer.reason ?? 'FFBox sends one file at a time and holds at most eight copies, each for up to five minutes';
+      return { ...r, answer: { ...r.answer, reason: `${why}; waited ${Math.round(waited / 1000)} s here, ask again in about five minutes` } };
+    }
+    wait.leftMs -= ms;
+    waited += ms;
+    await sleep(ms);
+  }
+}
+
 export interface FetchedReport {
   /** The zip (or the one file asked for), then the manifest. Empty when FFBox refused the file. */
   records: AttachmentRecord[];
@@ -248,9 +283,10 @@ export interface FetchedReport {
 /**
  * Fetch one report from FFBox into the attachment store: its zip, or with `file` the one file inside it, plus
  * `<id>.manifest.json` (FFBox's view of the report and ffintake's manifest, redacted there). Throws an Error with a plain
- * sentence when it cannot: a bad id, FFBox offline or refusing, a transfer cut off or whose SHA-256 differs.
+ * sentence when it cannot: a bad id, FFBox offline or refusing, still busy after `wait`, a transfer cut off or whose
+ * SHA-256 differs.
  */
-export async function fetchFfboxReport(providers: ProviderManager, store: AttachmentStore, input: { id: string; file?: string; game?: string }, uploadedBy?: string): Promise<FetchedReport> {
+export async function fetchFfboxReport(providers: ProviderManager, store: AttachmentStore, input: { id: string; file?: string; game?: string }, uploadedBy?: string, wait: BusyWait = { leftMs: BUSY_WAIT_MS }): Promise<FetchedReport> {
   const id = String(input.id ?? '').trim();
   if (!REPORT_ID.test(id)) throw new Error(`id: an FFBox report id, e.g. 20261003T101500Z-crash-3a9f01c2d4 (ffbox_activity show "reports" lists them; got ${JSON.stringify(clean(id, 70))})`);
   const file = input.file ?? '';
@@ -258,7 +294,7 @@ export async function fetchFfboxReport(providers: ProviderManager, store: Attach
   const g = gameArg(input.game);
   if ('error' in g) throw new Error(g.error);
   const sink = new StoreSink(store, uploadedBy);
-  const r = await providers.queryTransfer('report', { id, ...(file ? { file } : {}), ...g }, sink);
+  const r = await transferWhenFree(providers, 'report', { id, ...(file ? { file } : {}), ...g }, sink, wait);
   if (!r.answer.live || !r.answer.data) {
     const words = [r.answer.reason, r.answer.hint, r.answer.detail].filter(Boolean).join('; ');
     throw new Error(`FFBox could not hand over ${id}: ${r.answer.error ?? 'no answer'}${words ? ` (${clean(words, 300)})` : ''}`);

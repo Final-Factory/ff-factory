@@ -24,7 +24,7 @@ import { Readable } from 'node:stream';
 import type { FromDaemon, LinkUpdateFlags, LinkUpdateReport, ToDaemon } from '../server/machineProtocol.ts';
 import { portalFetch } from './portalPin.ts';
 import { launchJob, removeJob } from './osJob.ts';
-import { jobSection } from '../server/updateLog.ts';
+import { jobSection, trimLog } from '../server/updateLog.ts';
 
 /** The largest bundle a daemon takes (ff-factory's whole history was 19 MB in October 2026). */
 export const MAX_BUNDLE_BYTES = 512 * 1024 * 1024;
@@ -917,7 +917,7 @@ export class SelfUpdater {
     }
     let log = '';
     try {
-      log = scrub(jobSection((await fs.promises.readFile(f.log, 'utf8')).slice(-512 * 1024), job.id)).slice(-12_000);
+      log = trimLog(scrub(jobSection((await fs.promises.readFile(f.log, 'utf8')).slice(-512 * 1024), job.id)));
     } catch {
       // no log
     }

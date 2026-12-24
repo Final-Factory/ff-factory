@@ -676,7 +676,7 @@ Players' reports FFBox hands over undiagnosed, on the same endpoint, key and 32 
 | `game` | yes | `ff` (Final Factory) or `ffu` (Final Factory Universe), as FFBox's receiver decided it. A report of no known game is never sent |
 | `test` | no | `true` for a planted report: matched and answered, nothing filed or joined |
 | `link` | no | `https://…` on FFBox's page (300) |
-| `report` | yes | strict: `kind` (`crash`, `hang`, `desync`), `lead` and `reportIds` (1-20 of that kind, the lead first), `count` (every report of this cause on FFBox), `gameVersion`, `platform` (`^[A-Za-z0-9._+-]{1,60}$`), `receivedAt` (ISO); optional `commit` (7-40 hex) and `commitAt`. A crash or hang may add `fault` (300, one line of code names); a desync `group`, `session` (12-64 hex, a **hash** of the session), `divergedSurfaces`, `heartbeat`, `role`, `paired` |
+| `report` | yes | strict: `kind` (`crash`, `hang`, `desync`), `lead` and `reportIds` (1-20 of that kind, the lead first), `count` (every report of this cause on FFBox), `gameVersion`, `platform` (`^[A-Za-z0-9._+-]{1,60}$`), `receivedAt` (ISO); optional `commit` (7-40 hex) and `commitAt`; an FFU crash or hang whose text says its commit is unknown may give `crashedAt` (ISO, the player's clock, w11159) instead. A crash or hang may add `fault` (300, one line of code names); a desync `group`, `session` (12-64 hex, a **hash** of the session), `divergedSurfaces`, `heartbeat`, `role`, `paired` |
 
 Never in it: a player's words, the sender or its hash, a machine id, log lines.
 

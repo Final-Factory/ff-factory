@@ -606,7 +606,7 @@ test('w8726 (fourth review): the need a take was judged is kept for its own hold
   const b = deps(root, 'bbbb2222', r, { live });
   const c = deps(root, 'cccc3333', r, { live });
   assert.equal(takeSlot(a, { branch: 'feat', remote }), 'slot1');
-  assert.equal(readSlotState(root).slots[0].admitted, undefined, 'a new slot is a cold build: no cap');
+  assert.deepEqual(readSlotState(root).slots[0].admitted, { gb: 14, at: new Date(r.now).toISOString(), holder: 'aaaa1111', targetGB: 0, whole: true }, 'a new slot is a whole cold build (w10337: kept, so its release can say what it grew by)');
   releaseSlot(a, {});
   r.sizes = { slot1: 10 };
   r.now += 3 * 60_000;

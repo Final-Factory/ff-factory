@@ -78,6 +78,21 @@ test('a login with one project sees no tab bar', async ({ page }) => {
 // Until the hub proxies a cell (S2, the cell stage), every project but Final Factory answers "not running" (server/index.ts).
 test("a project's tab opens its own page, which says when the project is not running", async ({ page }) => {
   await signIn(page, ADMIN, ADMIN_PASSWORD);
+  // A hidden page's socket is closed: one socket at a time. Counted in the page as each socket is made: close() marks a socket
+  // closing at once, while Playwright's own 'close' event waits for the server's answer, so on a loaded runner a tab
+  // switched back within it read as two (w11144, CI run 51649002071).
+  await page.addInitScript(() => {
+    const w = window as unknown as { mostSockets: number };
+    const made: WebSocket[] = [];
+    w.mostSockets = 0;
+    window.WebSocket = class extends WebSocket {
+      constructor(...args: ConstructorParameters<typeof WebSocket>) {
+        super(...args);
+        made.push(this);
+        w.mostSockets = Math.max(w.mostSockets, made.filter((s) => s.readyState <= WebSocket.OPEN).length);
+      }
+    };
+  });
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.locator('.transcript')).toBeAttached();
@@ -88,15 +103,6 @@ test("a project's tab opens its own page, which says when the project is not run
   page.on('load', () => loads.push(page.url()));
   // w8989: Final Factory's page stays mounted, hidden, while another tab is up: the very same sidebar comes back.
   await page.evaluate(() => ((document.querySelector('.sidebar') as unknown as { kept: number }).kept = 1));
-  // And a hidden page's socket is closed: one socket open at a time.
-  const sockets = new Set<string>();
-  let most = 0;
-  page.on('websocket', (ws) => {
-    sockets.add(ws.url() + Math.random());
-    const key = [...sockets].at(-1)!;
-    most = Math.max(most, sockets.size);
-    ws.on('close', () => sockets.delete(key));
-  });
   await page.getByTestId('project-tab-wingman').click();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.locator('.project-page[data-project="final-factory"] .sidebar'), "Final Factory's page kept, hidden").toBeHidden();
@@ -168,7 +174,10 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.locator('.sidebar')).toBeAttached();
   expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
   expect(loads, 'no page load on a tab switch').toEqual([]);
-  expect(most, "one socket open at a time: a hidden project's is closed").toBeLessThanOrEqual(1);
+  expect(
+    await page.evaluate(() => (window as unknown as { mostSockets: number }).mostSockets),
+    "one socket open at a time: a hidden project's is closed",
+  ).toBe(1);
 });
 
 // w8989: the pages kept mounted are this login's: signing out leaves only the login card, none of them hidden behind it.

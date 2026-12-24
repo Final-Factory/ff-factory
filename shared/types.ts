@@ -876,6 +876,8 @@ export interface FfuSlotsReport {
   slots: FfuSlotView[];
   /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
   pendingGB?: number;
+  /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
+  buildGB?: number;
   /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
   released?: string[];
   /**

@@ -25,7 +25,7 @@ import { describeBugThreads } from './ffboxThreadList.ts';
 import { describeOpenThreads } from './ffboxOpenThreads.ts';
 import { describeArchivedThreads } from './ffboxArchivedThreads.ts';
 import { closeThreads, scanOpenThreads, CLOSE_MAX } from './ffboxClose.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
+import { BUSY_WAIT_ORCHESTRATOR_MS, describeReports, fetchFfboxReport, ffboxReportsArgs, REPORT_ID, REPORT_VIEW_GAMES, reportsView, type FetchedReport } from './ffboxReports.ts';
 import { describeThreadFiles, fetchThreadFiles, parseDiscordThread, type FetchedThreadFiles } from './ffboxThreadFiles.ts';
 import { describeHistory, ffboxHistoryArgs, fetchFfboxHistory, type FetchedHistory } from './ffboxHistory.ts';
 import { describeDiagnosisFiles, describeSymbols, fetchFfboxDiagnosis, fetchFfboxSymbols, ffboxSymbolsArgs, type FetchedFiles } from './ffboxSymbols.ts';
@@ -1260,7 +1260,6 @@ export class Agents {
         return (m && poolSettingsOf(m)?.maxAgentsPerSandbox) || 2;
       },
       light: (id) => machines.offersLight(id),
-      held,
       makeLight: (id, why) => machines.createLightFolder(id, why),
       dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
       lightSaving: () => this.folderSaves.standings(),
@@ -1287,10 +1286,12 @@ export class Agents {
         return h ? this.keepIdle(h, true, !!h.info.machineId && machines.canSaveWork(h.info.machineId)) : 'gone';
       },
       queued: (id) => sessions.hasQueued(id),
-      stopLive: (id, why) => {
+      agentsFull: (m, coming) => machines.capFull(m, true, coming),
+      queuedSince: (id) => Date.parse(sessions.queued().find((q) => q.id === id)?.at ?? '') || undefined,
+      stopLive: (id, why, folder) => {
         const h = sessions.sessions.get(id);
         if (!h) return;
-        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so its sandbox can take other work meanwhile (w640). Its history is kept: its check-in, or a message, resumes it.` });
+        store.append(id, { kind: 'system', text: `Stopped by FF Factory while waiting: ${why}, so ${folder ? 'its folder can go if everything in it is saved elsewhere (w10897)' : 'its sandbox can take other work meanwhile (w640)'}. Its history is kept: its check-in, or a message, resumes it${folder ? ', in a new folder if this one went' : ''}.` });
         h.stop(true);
       },
       stopEditor: (m, sb) => machines.unity(m, 'stop', false, sb),
@@ -1566,6 +1567,8 @@ export class Agents {
           return base(rec.root) === tag || base(rec.appDir ? path.dirname(rec.appDir) : undefined) === tag;
         },
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
+        portalCommit: () => machines.bundles.head(),
+        linkRollback: (id, commit) => machines.linkUpdate(id, { commit, rollback: true }),
         tell: (person, text) => {
           const to = person ? this.orchestrators.personalFor(person, this.orchestrators.holdsPortal(person.userId)).info.id : store.orchestratorId;
           if (to) void sessions.send(to, text, 'system', undefined, person ? { requestedBy: person } : undefined);
@@ -1589,6 +1592,8 @@ export class Agents {
         },
       },
     });
+    // w11146: the only earlier commit a machine may be sent is the one the rollout recorded for it.
+    machines.previousVerified = (id) => this.rollout.verifiedOf(id);
     this.standing = new StandingAgents({
       cfg,
       store,
@@ -1822,6 +1827,8 @@ export class Agents {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
+    // w10897: until its daemon reports the turn it still reads idle, and a stop on purpose drops the message for good.
+    if (this.machines.turnComing(s)) return 'a message to it was just sent';
     const git = i.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox)?.git : undefined;
     if (git && git.dirty > 0 && !ignoreDirty) return `its sandbox has ${git.dirty} uncommitted change(s)`;
     return undefined;
@@ -9934,6 +9941,28 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     }
   }
 
+  /**
+   * w11141: one reading of the computers for the read-only steps of a call that also writes and waits, which withPlacesOnce
+   * cannot span. `once` runs a step in the reading the steps before it used; `again` drops it: after each write that can
+   * change placement and each await, so no step acts on what was read before others ran.
+   */
+  private placesReading(): { once: <T>(fn: () => T) => T; again: () => void } {
+    let pass: NonNullable<Agents['placesPass']> = {};
+    return {
+      once: (fn) => {
+        if (this.placesPass) return fn();
+        this.placesPass = pass;
+        try {
+          return fn();
+        } finally {
+          pass = this.placesPass; // another one when placesChanged ran inside
+          this.placesPass = undefined;
+        }
+      },
+      again: () => void (pass = {}),
+    };
+  }
+
   /** w10825: the last holdsIndex and the ledger rev it was built at, kept across placement passes (like byWorkerKept). */
   private holdsKept?: { rev: number } & ReturnType<typeof holdsIndex>;
 
@@ -11750,7 +11779,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           if (show === 'report') {
             if (!report) return 'show: "report" needs report (an FFBox report id; show: "reports" lists them).';
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) });
+            const f = await fetchFfboxReport(p, this.attachments, { id: report, ...(file ? { file } : {}), ...(game && game !== 'any' ? { game } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           if (show === 'thread_files' || show === 'thread_file') {
@@ -11759,7 +11788,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if ('error' in parsed) return parsed.error;
             if (show === 'thread_files') return describeThreadFiles(await p.query('thread_files', { thread: parsed.thread }));
             if (!this.attachments) return 'attachments are not wired into this server.';
-            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) });
+            const f = await fetchThreadFiles(p, this.attachments, { thread, ...(file ? { file } : {}), ...(sha256 ? { sha256 } : {}) }, undefined, { leftMs: BUSY_WAIT_ORCHESTRATOR_MS });
             return [f.text, ...(f.records.length ? ['Stored as attachments (pass the ids to a worker with start_agent or a message; it gets copies in its Inbox/):', ...f.records.map((r) => attachmentLine(this.attachments!.stored(r)))] : [])].join('\n');
           }
           const conv = (n: number) => p.conversations(n).map((c) => `- ${c.id} [${c.source}, ${c.opener}, ${c.agentClass}] ${c.state}${c.verdict ? ` ${c.verdict}` : ''}${c.pr ? ` PR #${c.pr.number} ${c.pr.state}` : ''}${c.key ? ` key ${c.key}` : ''}${c.threadId ? ` thread ${c.threadId}` : ''}: "${c.title}" (updated ${c.updatedAt})`);
@@ -13910,8 +13939,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     if (a.pair_sandboxes?.length) throw new Error('pair_sandboxes is for a request (work_id): its legs are recorded on it, and the host leg reports for it');
     // Where it goes after what the request itself is (a repeat, a gate): w1607.
     // w10866: these checks only read, so they share one reading of the computers (each read them afresh, up to five times).
+    // w11141: and with the checks below, down to the placement note (0.9 to 1.1 s portal blocks); each write and wait drops it.
+    const computers = this.placesReading();
     if (role === 'dispatcher') {
-      this.withPlacesOnce(() => {
+      computers.once(() => {
         if (!lightOn) this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
         // w1945: a computer's last free sandbox is not taken from an older pair run that waits for it.
         if (needs === 'game' && !a.extra_agent) {
@@ -13937,14 +13968,16 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     if (a.pin_words?.trim()) {
       if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');
       this.orchestrators.pinByPerson(w, pinOn, a.pin_words);
+      computers.again();
     }
     // w3328: the dispatcher marks a clean-up request for this machine, so its low-disk gate lets the worker start.
     if (a.disk_cleanup) {
       if (!w || !pinOn) throw new Error('disk_cleanup goes with a work_id and a sandbox on the machine it cleans up');
       this.orchestrators.markDiskCleanup(w, pinOn, 'the dispatcher');
+      computers.again();
     }
     // w2544: no new work on a computer away (offline or paused) past the grace, unless the request names it.
-    const awayNo = pinOn ? this.awayProblem(pinOn, w) : undefined;
+    const awayNo = pinOn ? computers.once(() => this.awayProblem(pinOn, w)) : undefined;
     if (awayNo) throw new Error(awayNo);
     // w4868: work that draws a window never starts on a computer whose screen is locked (unfitWhy says the same).
     const lockedNo = pinOn && w && needsWindow(w, a.prompt) ? windowLacks(pinOn, this.store.machines.get(pinOn)?.desktop) : undefined;
@@ -13967,7 +14000,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     };
     noSeat();
     if (cargoOn && !w!.pair) {
-      const ffuPlace = this.places().find((p) => placeId(p.id) === placeId(cargoOn));
+      const ffuPlace = computers.once(() => this.places()).find((p) => placeId(p.id) === placeId(cargoOn));
       if (ffuPlace?.ffuSlotsFull) {
         throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${ffuPlace.ffuSlotsFull}. Leave it Queued: it starts once an ffu build slot frees (w10073).`);
       }
@@ -13982,19 +14015,20 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
         w.ffuFiles = [...new Set([...(w.ffuFiles ?? []), ...named])].slice(0, 40);
         this.store.putWork(w);
       }
+      computers.again();
     }
     // A computer reserved for higher work (w1643, placement.minPriority) takes no new work below its level.
-    const reserved = this.reservedProblem(this.machineOf(a.sandbox, a.machine), w);
+    const reserved = computers.once(() => this.reservedProblem(this.machineOf(a.sandbox, a.machine), w));
     if (reserved) throw new Error(reserved);
     // Timed or exclusive-lock work pinned to a computer that takes none goes back to the caller (w1861, w1872).
-    const timedPin = this.timedPinProblem(this.machineOf(a.sandbox, a.machine), timedKind(needsTimed(w, a.prompt)));
+    const timedPin = computers.once(() => this.timedPinProblem(this.machineOf(a.sandbox, a.machine), timedKind(needsTimed(w, a.prompt))));
     if (timedPin) throw new Error(this.keepTimedBrief(w, a.prompt, timedPin));
     // w2521: work that must run on one computer (its constraints: "must run on LothLaptop") starts there or nowhere.
     const pinTarget = this.machineOf(a.sandbox, a.machine);
     const pinNo = w && pinTarget ? pinRefusal(w.id, this.pinOf(w), pinTarget) : undefined;
     if (pinNo) throw new Error(pinNo);
     // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
-    const timedOrder = a.extra_agent ? undefined : this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt);
+    const timedOrder = a.extra_agent ? undefined : computers.once(() => this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt));
     if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
@@ -14018,6 +14052,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       const made = await this.machines.createLightFolder(lightOn, w?.id ?? nextId);
       a.sandbox = `${lightOn}/${made.id}`;
       a.machine = undefined;
+      computers.again();
     }
     const newOn = lightOn ?? this.newWorkOn(a.sandbox, a.machine);
     // Work that changes .github/workflows goes where its push is allowed (w1463): said in the note, by request, brief or prompt.
@@ -14029,7 +14064,7 @@ ${w.repo ?? ''}
     // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
     // w10866: both only read, from one reading of the computers.
     const first = needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt));
-    const { hint, placedLog } = this.withPlacesOnce(() => ({
+    const { hint, placedLog } = computers.once(() => ({
       hint: this.placeNote(newOn, needs, workflows, first, w?.priority, w?.id, ffuCargo && !w?.pair),
       placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, w?.priority, ffuCargo && !w?.pair) : undefined,
     }));

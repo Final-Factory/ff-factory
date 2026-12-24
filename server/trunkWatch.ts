@@ -12,13 +12,16 @@
 // ciHoldsPass), as for an owner's hold (w7945).
 import type { Runner } from './githubTokens.ts';
 import type { CiHold, TrunkBreak } from '../shared/types.ts';
-import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
+import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
+import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
 import { addToBreak, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, isFix, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
 /** Logs read in one look of one repo, at most (a log is a few hundred kB): the rest wait for the next look. */
 const LOGS_A_LOOK = 8;
+/** w11144: looks a failure waits for CI's own verdict on it (its log not written or not readable yet) before it counts without one. */
+const VERDICT_TRIES = 5;
 
 /** What the trunk watch needs of the ledger (Orchestrators). */
 export interface TrunkHoldsLedger {
@@ -71,6 +74,8 @@ export class TrunkWatch {
   private named = new Map<string, boolean>();
   /** w10270: what was last said of a test no hold was set for (said once, not every look). */
   private said = new Map<string, string>();
+  /** w11144: `<run> <test>` → whether that failure is its pull request's own (ownFailure), or how many looks could not tell yet. */
+  private own = new Map<string, boolean | number>();
   private busy = false;
 
   private d: TrunkWatchDeps;
@@ -393,12 +398,23 @@ export class TrunkWatch {
         return undefined;
       }
       // Passed between its failures on the same OS: it fails now and then. Only passed after them all: it was fixed.
-      const between = passes.some((p) => {
+      const passedBetween = (fs: readonly TestFailure[]) => passes.some((p) => {
         const at = Date.parse(this.runCreated.get(p.run) ?? '') || 0;
-        const times = current.filter((f) => f.os === p.os).map(ms);
+        const times = fs.filter((f) => f.os === p.os).map(ms);
         return !ofFix(p) && at > Math.min(...times) && at < Math.max(...times);
       });
-      const req = between ? this.d.ledger.ensureFlakyFix?.(c, brk) : undefined;
+      const between = passedBetween(current);
+      let flaky = brk;
+      if (between) {
+        const { counted, own, unknown } = await this.notOwnFailures(gh, c, current, (fs) => !!detect(fs) && passedBetween(fs));
+        const left = detect(counted);
+        if (!left || !passedBetween(counted)) {
+          this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ignoring ${test}: it passes on ${c.trunk}, and by CI's own reruns ${own} of its ${current.length} failures are their pull requests' to fix${unknown ? `; CI's verdict on ${unknown} more is not read yet` : ''}`);
+          return undefined;
+        }
+        flaky = left;
+      }
+      const req = between ? this.d.ledger.ensureFlakyFix?.(c, flaky) : undefined;
       this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ignoring ${test}: already passes on ${c.trunk} (${good!.branches ? `${good!.branches} PR gates` : `${good!.source} run ${good!.run}`})${between ? `; it fails now and then${req ? `, fix request ${req.id} (${req.action})` : ''}` : ''}`);
       return undefined;
     }
@@ -409,6 +425,60 @@ export class TrunkWatch {
     }
     if (after.bases.length === 0 && tip) after.bases = [tip];
     return after;
+  }
+
+  /**
+   * w11144: `fails` (of one test) without those CI's own reruns lay on their pull request (ownFailure), read until `enough`
+   * says the rest make a filing: a test that really fails now and then costs a few logs. A failure whose verdict cannot be
+   * read yet is left out for this look, and counts after VERDICT_TRIES of them.
+   */
+  private async notOwnFailures(gh: Runner, c: RepoCi, fails: readonly TestFailure[], enough: (counted: readonly TestFailure[]) => boolean): Promise<{ counted: TestFailure[]; own: number; unknown: number }> {
+    const counted: TestFailure[] = [];
+    let own = 0;
+    let unknown = 0;
+    let reads = 0;
+    for (const f of fails) {
+      const key = `${f.run} ${f.test}`;
+      let known = this.own.get(key);
+      if (typeof known !== 'boolean' && reads < LOGS_A_LOOK) {
+        reads++;
+        const tries = (known ?? 0) + 1;
+        known = (await this.ownFailure(gh, c, f).catch(() => undefined)) ?? (tries >= VERDICT_TRIES ? false : tries);
+        this.own.set(key, known);
+        if (this.own.size > 2000) this.own = new Map([...this.own].slice(-1000));
+      }
+      if (known === true) own++;
+      else if (known !== false) unknown++;
+      else {
+        counted.push(f);
+        if (enough(counted)) break;
+      }
+    }
+    return { counted, own, unknown };
+  }
+
+  /**
+   * w11144: whether CI showed that a gate's failure is the pull request's own, or its stacked base's: it failed again when it
+   * ran alone, and either passes at the base or fails at a base that is not the trunk. CI calls every base "main's tip"
+   * (ffu #3439 on #3230), so the pull request and the commit say which it is. Read from the gate jobs' logs, green ones too
+   * (a run that only inherits its failures is green): the recorded message holds the panic, never the verdict. False
+   * without a verdict, or when a leg passed it alone; undefined while a gate job still runs.
+   */
+  private async ownFailure(gh: Runner, c: RepoCi, f: TestFailure): Promise<boolean | undefined> {
+    // Only ffu's runner reruns a failed test alone and says so.
+    if (c.lang !== 'rust') return false;
+    // ffu's gate is one job or one an OS ("gate-linux").
+    const jobs = (await runJobs(gh, c, f.run)).filter((j) => /^gate\b/.test(j.name ?? '') && j.conclusion !== 'skipped');
+    if (jobs.some((j) => j.status !== 'completed')) return undefined;
+    const logs: string[] = [];
+    for (const j of jobs) logs.push(await jobLog(gh, c, j.id));
+    const reruns = joinReruns(logs.map(rerunVerdictsIn));
+    if (reruns.passed[f.test] || !reruns.failed.includes(f.test)) return false;
+    const tips = logs.flatMap(tipVerdictsIn).filter((v) => v.test === f.test);
+    const red = tips.find((v) => !v.passes);
+    if (!red) return tips.length > 0;
+    if (f.pr && (await prBaseBranch(gh, c, f.pr)) !== c.trunk) return true;
+    return !(await commitContains(gh, c, red.base, c.trunk));
   }
 
   /**

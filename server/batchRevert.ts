@@ -30,6 +30,7 @@ import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner, type Runner } from './githubTokens.ts';
 import { ghChecks, type CiState } from './blockerWatch.ts';
+import { repoCi } from './repoCi.ts';
 
 const EVERY_MS = 2 * 60_000;
 /** A revert still waiting on its checks this long is told to the ops people (once). The game repo's PR gate: 3 to 30 minutes. */
@@ -353,7 +354,9 @@ export class BatchReverts {
       return `${ref}: merge refused, ops told`;
     }
     this.drop(p);
-    console.log(`batch reverts: merged ${ref} at ${v.head.slice(0, 10)}, the revert of PR #${p.culprit}`);
+    // w11156: worded as BlockerWatch's line, so one search of the journal finds the reason of every portal merge.
+    const fresh = repoCi(p.repo)?.freshBeforeMerge ? ' without a further freshness recheck: an automatic revert is never rechecked; rechecks used 0 (none apply)' : '';
+    console.log(`batch reverts: merged ${ref} at ${v.head.slice(0, 10)}, the revert of PR #${p.culprit}${fresh}`);
     try {
       this.d.merged?.(p, v.head);
     } catch (e) {

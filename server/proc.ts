@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
 import { startProgram } from './pipedChild.ts';
+import { limitDownload } from './gitLimits.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
 
@@ -40,7 +41,7 @@ export async function run(cmd: string, args: string[], opts: RunOptions = {}): P
     // (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
       cmd,
-      f.args,
+      isGit(cmd) ? limitDownload(f.args) : f.args,
       { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.
