@@ -63,7 +63,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
@@ -840,6 +840,8 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
   return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
 }
 
+/** What a process runs on once its vault entry is gone (w10805, `tokenGone`). */
+const GONE_ACCOUNT = 'an account that was removed, disabled or is no longer lent to this project';
 
 /** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
 const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
@@ -920,7 +922,7 @@ export class Agents {
    * An orchestrator's token that is out (w1745: used up, refused by Claude, or retired) while `pool` (whose pool its work runs
    * on) has a token that is not: its label and why, else undefined. Wired by index.ts.
    */
-  orchestratorTokenOut?: (account: string, pool: string) => string | undefined;
+  orchestratorTokenOut?: (account: string, pool: string, person?: string) => string | undefined;
   /**
    * w5921: why the dispatcher's process on `account` must restart on another token before its next turn, else undefined: its
    * config (claudeAccounts.dispatcher, a pinned token, a pool, or the payer's pool and their pool setting) names another
@@ -940,6 +942,13 @@ export class Agents {
   accountMoving?: (info: SessionInfo, why: string) => void;
   /** Who owns the vault token `account` (a session's credential key, "token:<fingerprint>"), for the pool setting's move (w1717); wired by index.ts. */
   tokenOwner?: (account: string) => string | undefined;
+  /** w10805: whether a vault token may serve a person under their pool setting (Vault.claudeServes): a shared account serves every member. */
+  tokenServes?: (account: string, person: string) => boolean;
+  /**
+   * w10805: whether `account` ("token:" or "agy:" and a fingerprint) is an entry this vault no longer hands out: removed,
+   * disabled, or taken back by the hub when its owner stopped lending it here. Wired by index.ts (Vault.gone).
+   */
+  tokenGone?: (account: string) => boolean;
   /** Whether a person has a Claude pool (Vault.hasClaudeFor), checked before the pool setting names them (w1717); wired by index.ts. */
   hasPool?: (userId: string) => boolean;
   /**
@@ -4988,6 +4997,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
     // w10804: live idle agy worker whose current Google sign-in is now capped/unhealthy rotates to another free Google sign-in.
     if (i.account?.startsWith('agy:') && !isMidTurn(i)) {
+      if (this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one its person may use before this turn (w10805)`;
       const ctx = vaultContext();
       const fp = i.account.slice(4);
       const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
@@ -5021,7 +5031,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1717: the person's pool setting changed since the process started (to another person's pool, or back to self).
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
-    if (!owner || isSamePerson(owner, pool)) return undefined;
+    if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${isSamePerson(pool, want) ? 'their own' : `${pool}'s`} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
@@ -5052,13 +5062,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const person = owner?.userId ?? (dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId);
     if (!person) return undefined;
+    // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
+    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one it may use before this message (w10805)`;
     const pool = this.poolOf(person);
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
-    const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool);
+    const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool, person);
     if (out) return `its process runs on ${out}, so it restarts on a token with room in ${isSamePerson(pool, person) ? 'its person' : pool}'s pool before this message (w1745)`;
     const on = this.tokenOwner?.(i.account);
-    if (!on || isSamePerson(on, pool)) return undefined;
+    if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now, so it restarts there before this message (w1717)`;
   }
 
@@ -5133,9 +5145,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private personPoolMove(s: SessionHandle): string | undefined {
     const person = this.orchestrators.ownerOf(s.info)?.userId;
     if (!person || !s.info.account) return undefined;
+    if (this.tokenGone?.(s.info.account)) return `its process runs on ${GONE_ACCOUNT} (w10805)`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
-    if (!on || isSamePerson(on, pool)) return undefined;
+    if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now (w1717)`;
   }
 
@@ -5162,7 +5175,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const before = this.poolOf(person);
     const ctx = vaultContext();
     const hasEntry = (name: string) =>
-      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && (e.share === 'anyone' || isSamePerson(e.owner, person)));
+      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && servesPerson(e, person));
     const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined);
     this.store.putSettings({ pool: pools });
     const after = this.poolOf(person);
@@ -9362,6 +9375,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         throw new Error(`${leg}: ${(e as Error).message} Nothing was started.`);
       }
       if (!this.newWorkOn(l.ref, undefined)) throw new Error(`${leg}: ${l.label} is not FREE${this.claimLine(l.machine, l.sandbox)}. Nothing was started.`);
+      const noSeat = this.noSeatOn(l.machine);
+      if (noSeat) throw new Error(`${leg}: ${noSeat}. Leave ${w.id} Queued until an agent slot frees there (w11131). Nothing was started.`);
       const reserved = this.reservedProblem(l.machine, w);
       if (reserved) throw new Error(`${leg}: ${reserved} Nothing was started.`);
       const timedPin = this.timedPinProblem(l.machine, w.pair?.timed ? 'timed' : timedKind(needsTimed(w, a.prompt)));
@@ -9996,6 +10011,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     );
   }
 
+  /** w11131: why machine `id` takes no further worker by its agent limit, or undefined. */
+  private noSeatOn(id: string): string | undefined {
+    const m = this.store.machines.get(id);
+    if (!m || !poolSettingsOf(m)) return undefined;
+    const { total, held } = this.machines.seatsOn(id);
+    const cap = agentCap(m);
+    return total >= cap ? `${id} is at its agent limit (${total} of ${cap} agents${held ? `, ${held} of them waiting to start` : ''})` : undefined;
+  }
+
   private placesNow(): Computer[] {
     // w10894: the agents mid-turn on every computer in one walk of the sessions, not one walk per computer (runningOn).
     return timedCost(this.placeCost.places, () => this.machines.withLiveCounts(() => this.placesWork()));
@@ -10052,12 +10076,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const waiting = this.machines.queueWaiting(m.id);
       const activeMine = mine.filter((s) => isMidTurn(s.info));
       const waitingCount = activeMine.filter((s) => waiting.has(s.info.id)).length;
-      const others = this.machines.othersCounted(m.id);
-      // w5985, config placementAgentCount "on": counted as its agent cap counts (turns sent, not yet reported, and standing
-      // agents too), and the larger of that and its daemon's fresh census, which refuses a start past it.
-      const counted = this.machines.placementCount(m.id, sbs.map((x) => x.id));
-      const midTurnIn = new Map<string, number>(counted?.inSandbox);
-      if (!counted) for (const x of activeMine) midTurnIn.set(x.info.machineSandbox!, (midTurnIn.get(x.info.machineSandbox!) ?? 0) + 1);
+      // w11131: the count the send check holds a message by: turns sent and not yet reported, standing agents, agents only its
+      // daemon counts, other projects' agents, and new workers whose first message is held.
+      const seats = this.machines.seatsOn(m.id);
       // Its daemon reports its load; this host's own daemon's is this host's.
       const st = this.machines.statsOf(m.id);
       const used = st ? (st.memUsedBytes ?? st.memTotalBytes - st.memFreeBytes) : m.local ? mem.total - mem.free : undefined;
@@ -10090,7 +10111,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         live: mine.filter((s) => s.live).length,
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w10894: those waiting in a local queue (ffu-slot, bench, Unity slot) count too; queueWaiting says how many.
-        midTurn: (counted?.midTurn ?? activeMine.length) + others,
+        midTurn: seats.total,
         running: this.machines.runningOn(m.id),
         maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
@@ -10102,7 +10123,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // Seats for an agent that needs no editor (w1098): each sandbox's max_agents_per_sandbox less the agents mid-turn in it, and a whole sandbox's worth for each it may still make.
         ...(offersLight
           ? { light: { folders: lights.length, inUse: lights.filter((x) => this.lightBusy(x)).length } }
-          : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (midTurnIn.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
+          : { agentSeats: sbs.reduce((n, s) => n + Math.max(0, pool.maxAgentsPerSandbox - (seats.inSandbox.get(s.id) ?? 0)), 0) + Math.max(0, pool.maxSandboxes - sbs.length) * pool.maxAgentsPerSandbox }),
         ...(used !== undefined && total ? { memUsedBytes: used, memTotalBytes: total } : {}),
         // Every Unity process there, as its daemon counts them (w469); a daemon before that reports its sandbox editors only.
         // w10901: and the memory they and the builds there claimed and do not hold yet
@@ -13938,6 +13959,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
     if (cargoNo) this.machines.diskRefused(w!.id, cargoOn!, cargoNo);
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
+    // w11131: seats are counted at once, so of several starts in a row the one past the agent limit is refused here, not held.
+    const limitOn = role === 'dispatcher' && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
+    const noSeat = () => {
+      const why = limitOn && this.noSeatOn(limitOn);
+      if (why) throw new AtAgentLimit(`${w?.id ?? 'this work'}: ${why}. Leave it Queued: it starts there, or on another computer, once an agent slot frees (w11131).`);
+    };
+    noSeat();
     if (cargoOn && !w!.pair) {
       const ffuPlace = this.places().find((p) => placeId(p.id) === placeId(cargoOn));
       if (ffuPlace?.ffuSlotsFull) {
@@ -14024,6 +14052,7 @@ ${w.repo ?? ''}
         const pinErr = pinNow ? pinRefusal(curW.id, pinNow, newOn!) : undefined;
         if (pinErr) throw new Error(pinErr);
       }
+      noSeat(); // again: other starts may have taken the seat while this one waited for its folder or sandbox
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
@@ -14221,11 +14250,11 @@ ${w.repo ?? ''}
     if (plan.decision === 'defer_to_model') return 'wake_model';
     if (plan.decision === 'noop_stay_queued') return 'handled';
 
-    return () => this.runAutoDispatchPlan(fresh, plan, prompt);
+    return () => this.runAutoDispatchPlan(fresh, plan, prompt, trigger);
   }
 
   /** Carries out what assessAutoDispatch planned: the start or the queueing. */
-  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string): Promise<'handled' | 'wake_model'> {
+  private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
     if (plan.decision === 'start') {
       try {
         const res = await this.runStartAgent(
@@ -14240,6 +14269,11 @@ ${w.repo ?? ''}
         this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
         return 'handled';
       } catch (e) {
+        // w11131: the starts planned with it took the seats: a request already Queued stays so until the next slot frees.
+        if (e instanceof AtAgentLimit && trigger === 'capacity_freed') {
+          this.autoDispatch.recordLiveOutcome(fresh.id, 'queued', e.message);
+          return 'handled';
+        }
         this.autoDispatch.recordLiveOutcome(fresh.id, 'fallback', (e as Error).message);
         return 'wake_model';
       }
@@ -14262,6 +14296,9 @@ ${w.repo ?? ''}
     }
   }
 }
+
+/** w11131: start_agent's refusal on a computer at its agent limit. */
+class AtAgentLimit extends Error {}
 
 /** w10922: a start's hold on its request; `later`: the start goes on after its answer and releases it itself. */
 interface StartClaim {

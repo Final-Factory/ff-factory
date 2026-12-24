@@ -633,10 +633,21 @@ export function sharingChanges(e: VaultEntryMeta, patch: UpdateInput): string[] 
 }
 
 /**
+ * Whether a Claude or Antigravity entry serves `person`'s work with no pool setting naming its owner: their own, one shared
+ * with anyone, or (w10805) one the hub lent to this project, whatever its `share`: its owner chose the project (the lending
+ * switch), so it serves the project's members, and leaves with the lending. No entry on the hub carries `fromHub`, so there
+ * an `owner` entry still serves its owner alone.
+ */
+export function servesPerson(e: Pick<VaultEntryMeta, 'share' | 'owner' | 'fromHub'>, person: string | undefined): boolean {
+  return e.share === 'anyone' || same(e.owner, person) || (!!e.fromHub && !!person);
+}
+
+/**
  * Whether `e` may serve `run` at all (enabled and granted to the run's role and machine).
  * w10804: both `claude` and other entries with `share: 'anyone'` are eligible for any authenticated user in the unified
  * portal pool (zero per-user `settings.pool` setup). `share: 'owner'` entries stay restricted to their owner (or someone
- * explicitly billed to that owner's pool via `run.claudeOwner`). `run.ownPoolOnly` enforces a strict owner silo (w5891).
+ * explicitly billed to that owner's pool via `run.claudeOwner`), except one the hub lent to this project (`servesPerson`).
+ * `run.ownPoolOnly` enforces a strict owner silo (w5891).
  */
 export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
   if (e.disabled) return false;
@@ -651,12 +662,12 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
     const co = run.claudeOwner?.trim();
     if (co && co.toLowerCase().startsWith('vault:')) {
       const pin = co.slice(6).trim();
-      return same(e.name, pin) && (e.share === 'anyone' || same(e.owner, run.userId));
+      return same(e.name, pin) && servesPerson(e, run.userId);
     }
     if (co && co.toLowerCase() !== 'pool' && co.toLowerCase() !== 'own-first' && !same(co, run.userId)) {
       return same(e.owner, co);
     }
-    return e.share === 'anyone' || same(e.owner, run.userId);
+    return servesPerson(e, run.userId);
   }
   if (e.kind === 'github') return e.share === 'anyone' || same(e.owner, run.githubOwner ?? run.userId);
   return e.share === 'anyone' || same(e.owner, run.userId);
@@ -1333,9 +1344,9 @@ export class Vault {
   /**
    * w10804: every enabled, openable Antigravity CLI sign-in eligible for `person` given their pool preference:
    * - `ownPoolOnly`: only `person`'s own sign-ins.
-   * - `poolPref = "vault:<name>"`: that pinned sign-in (if owned by `person` or `share === 'anyone'`).
+   * - `poolPref = "vault:<name>"`: that pinned sign-in, if it serves `person` (`servesPerson`).
    * - `poolPref = "<otherLogin>"`: that owner's sign-ins.
-   * - default (`'pool'` or `'own-first'`): `person`'s own sign-ins + any `share === 'anyone'` portal pool sign-ins.
+   * - default (`'pool'` or `'own-first'`): every sign-in that serves `person` (`servesPerson`): own, shared with anyone, lent by the hub.
    */
   agyCandidatesFor(
     person: string | undefined,
@@ -1346,12 +1357,12 @@ export class Vault {
     const pref = opts?.poolPref?.trim();
     if (pref && pref.toLowerCase().startsWith('vault:')) {
       const pin = pref.slice(6).trim();
-      return all.filter((x) => same(x.entry.name, pin) && (x.entry.share === 'anyone' || same(x.entry.owner, person)));
+      return all.filter((x) => same(x.entry.name, pin) && servesPerson(x.entry, person));
     }
     if (pref && pref.toLowerCase() !== 'pool' && pref.toLowerCase() !== 'own-first' && !same(pref, person)) {
       return all.filter((x) => same(x.entry.owner, pref));
     }
-    return all.filter((x) => x.entry.share === 'anyone' || same(x.entry.owner, person));
+    return all.filter((x) => servesPerson(x.entry, person));
   }
 
   /**
@@ -1413,12 +1424,12 @@ export class Vault {
 
   /**
    * The Antigravity CLI sign-in a person's agy session runs on (w8912, config agentProvider): their own (owner), else one
-   * shared with anyone, oldest first. Undefined when there is none or none opens.
+   * that serves them (`servesPerson`), oldest first. Undefined when there is none or none opens.
    * For ranked multi-account rotation with cap/quota/health filtering, use `pickAgy()`.
    */
   agyFor(person: string | undefined): { entry: VaultEntryMeta; token: string } | undefined {
     const all = this.agySignIns();
-    return all.find((x) => same(x.entry.owner, person)) ?? all.find((x) => x.entry.share === 'anyone');
+    return all.find((x) => same(x.entry.owner, person)) ?? all.find((x) => servesPerson(x.entry, person));
   }
 
   /** w8996: the enabled Antigravity sign-in of that entry name (config orchestrator.agySignIn), with its value, or undefined. */
@@ -1607,6 +1618,24 @@ export class Vault {
       const e = byId.get(t.id)!.e;
       return { entry: this.meta(e), view: pick.views.get(t.id)!, live: t.others, priority: t.id === first };
     });
+  }
+
+  /** w10805: whether a session's account key names no enabled entry here any more: `token:<fingerprint>` (Claude) or `agy:<fingerprint>` (Google). */
+  gone(account: string): boolean {
+    const [, scheme, fp] = /^(token|agy):([0-9a-f]{12})$/.exec(account) ?? [];
+    if (!fp) return false;
+    const kind = scheme === 'agy' ? 'antigravity' : 'claude';
+    return !this.list().some((e) => e.kind === kind && !e.disabled && e.fingerprint === fp);
+  }
+
+  /**
+   * w10805: whether `account` ("token:<fingerprint>") may serve `person` under their pool setting, by the rule that picks a
+   * run's token (`eligible`): a member on an account shared with anyone is where they belong, whoever owns it.
+   */
+  claudeServes(account: string, person: string, poolPref?: string): boolean {
+    this.reload();
+    const run: VaultRun = { machineId: '*', role: 'orchestrator', userId: person, ...(poolPref ? { claudeOwner: poolPref } : {}) };
+    return this.data.entries.some((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account && eligible(e, run));
   }
 
   /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */

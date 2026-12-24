@@ -3,6 +3,7 @@ import path from 'node:path';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
 import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, tree, type AgentUvGhDeps } from './agentUvGh.ts';
 import { execFileOffThread } from './spawnThread.ts';
+import type { KeptLookup } from '../machine/sharedCaches.ts';
 
 /**
  * The agents' python (w7004 step 6, docs/worker-install.md "The agent tools"): CPython DAEMON_PYTHON.version, the daemon's
@@ -113,31 +114,37 @@ export function pinnedAgentPython(
 export function agentPythonLookup(
   find: (why: (w: string) => void) => string | undefined,
   d: { now?: () => number; log?: (line: string) => void; lateHit?: (dir: string) => void; recheckMs?: number } = {},
-): () => string | undefined {
+): KeptLookup<string> {
   const now = d.now ?? (() => performance.now());
   const recheckMs = d.recheckMs ?? 60_000;
   let memo: string | null | undefined;
   let missAt = 0;
-  return () => {
-    if (memo === undefined || (memo === null && now() - missAt >= recheckMs)) {
+  const due = () => memo === undefined || (memo === null && now() - missAt >= recheckMs);
+  const keep = (found: string | undefined, why: string) => {
+    if (!due()) return;
+    const before = memo;
+    memo = found ?? null;
+    missAt = now();
+    if (found) {
+      d.log?.(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
+      if (before === null) {
+        try {
+          d.lateHit?.(found);
+        } catch (e) {
+          d.log?.(`python: rewriting the python shim for the pinned python failed (${(e as Error).message}); the next start writes it`);
+        }
+      }
+    } else if (before === undefined) d.log?.(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
+  };
+  const lookup = () => {
+    if (due()) {
       let why = 'not found';
       const found = find((w) => (why = w));
-      const before = memo;
-      memo = found ?? null;
-      missAt = now();
-      if (found) {
-        d.log?.(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
-        if (before === null) {
-          try {
-            d.lateHit?.(found);
-          } catch (e) {
-            d.log?.(`python: rewriting the python shim for the pinned python failed (${(e as Error).message}); the next start writes it`);
-          }
-        }
-      } else if (before === undefined) d.log?.(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
+      keep(found, why);
     }
     return memo ?? undefined;
   };
+  return Object.assign(lookup, { due, keep });
 }
 
 function runUvDefault(uv: string, args: string[], env: NodeJS.ProcessEnv): Promise<Ran> {

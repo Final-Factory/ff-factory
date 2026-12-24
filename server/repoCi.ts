@@ -385,6 +385,13 @@ export async function prMerge(gh: Runner, c: RepoCi, pr: number): Promise<{ open
   };
 }
 
+/** w11144: the branch a pull request merges into: another pull request's when it is stacked. */
+export async function prBaseBranch(gh: Runner, c: RepoCi, pr: number): Promise<string> {
+  const ref = (await ghJson<{ base?: { ref?: string } }>(gh, [`repos/${c.repo}/pulls/${pr}`])).base?.ref;
+  if (!ref) throw new Error(`pull request #${pr} of ${c.repo} names no base`);
+  return ref;
+}
+
 type Patched = { patch?: string }[];
 /** Whether a diff adds or removes a line with `word` in it. */
 const names = (files: Patched | undefined, word: string) =>

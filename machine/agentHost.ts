@@ -159,13 +159,50 @@ export class LineTail {
   /**
    * Read what was appended since the last call. `openOffLoop` (w6695, the daemon's poll timer): when the kept handle has
    * to be opened again, open it off the loop and read on the next poll, as reopening it held BEAST's daemon 6.9 s and 7.9 s
-   * (2026-11-28 04:28Z). Calls that must read now (adopting a host, one that has gone) open it here as before.
+   * (2026-11-28 04:28Z). An open handle's size is asked off the loop too (w11127: one fstat held it for 5.9 s), and only a
+   * file that grew is read; `after` then runs. Calls that must read now (adopting a host, one that has gone) do it all here.
    */
-  poll(openOffLoop = false) {
-    if (openOffLoop && this.fd === undefined && this.keepOpenMs > 0) {
-      this.openLater();
+  poll(openOffLoop = false, after?: () => void) {
+    if (openOffLoop && this.keepOpenMs > 0) {
+      if (this.fd === undefined) this.openLater();
+      else this.lookLater(this.fd, after);
       return;
     }
+    this.read();
+  }
+
+  /** w11127: a size being asked off the loop. */
+  private looking = false;
+
+  private lookLater(fd: number, after?: () => void) {
+    if (this.looking) return;
+    this.looking = true;
+    // As a poll under way: a close() meanwhile leaves the handle open until the answer is here, so its number is not reused.
+    this.depth++;
+    this.closing++;
+    const gen = this.openGen;
+    fs.fstat(fd, (err, st) => {
+      this.looking = false;
+      this.endRead();
+      this.closing--;
+      if (gen !== this.openGen || this.fd !== fd) return;
+      if (err) {
+        console.log(new Date().toISOString(), `reading ${this.file}: ${err.message}`);
+        this.close(true);
+        return;
+      }
+      if (st.size <= this.offset) return;
+      this.read(st.size);
+      after?.();
+    });
+  }
+
+  private endRead() {
+    if (--this.depth === 0) for (const d of this.deferred.splice(0)) this.closeLater(d);
+  }
+
+  /** Reads and handles what is there; `known` is the size, when it was just asked. */
+  private read(known?: number) {
     let fd = this.fd;
     let own = false;
     this.depth++;
@@ -178,7 +215,7 @@ export class LineTail {
           this.closer.unref?.();
         } else own = true;
       }
-      const size = fs.fstatSync(fd).size;
+      const size = known ?? fs.fstatSync(fd).size;
       while (this.offset < size) {
         const buf = Buffer.alloc(Math.min(size - this.offset, 8 * 1024 * 1024));
         const n = fs.readSync(fd, buf, 0, buf.length, this.offset);
@@ -202,7 +239,7 @@ export class LineTail {
     } finally {
       // w6639: off the loop (a close here held BEAST's daemon 6.7 s, 2026-11-28 01:00Z): nothing waits on these.
       if (own && fd !== undefined) this.closeLater(fd);
-      if (--this.depth === 0) for (const d of this.deferred.splice(0)) this.closeLater(d);
+      this.endRead();
     }
   }
 
@@ -1013,7 +1050,10 @@ export class HostedSession implements SessionHandle {
   /** `timer` (w6695): the poll timer's, whose tail may open its file off the loop; adopt's reads at once. */
   private poll(timer = false) {
     if (!this.tail) return;
-    this.tail.poll(timer);
+    const tail = this.tail;
+    tail.poll(timer, () => {
+      if (this.tail === tail) this.saveOffset();
+    });
     this.saveOffset();
     const now = Date.now();
     if (timer) {

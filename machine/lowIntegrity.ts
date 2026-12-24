@@ -22,6 +22,7 @@ import path from 'node:path';
 import { sharedLockParents, sharedLockRel } from './sharedLockPaths.ts';
 import { hasTrickName, isLink as isLinkFs, removeLink } from '../server/fsLink.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { lowUnityDir } from './compilerServer.ts';
 import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, STEAM_CHILD, STEAM_SECRET_FILES, TOOLS_MEDIUM_CHILD } from '../server/claudeHome.ts';
 
@@ -491,6 +492,12 @@ export const isExplicitMedium = (icaclsOut: string) => /Mandatory Label\\Medium 
 export const trickWarning = (p: string) =>
   `worker integrity: WARNING: ${JSON.stringify(p)} has a name ending in a dot or a space, or a device name such as NUL, skipped: not labelled, since icacls would open another path (perhaps a junction beside it) or fail on it (w6380, w6452)`;
 
+/** Whether `p`, or a folder on the way up from it to `top` (both included), is a link. */
+export function linkBetween(p: string, top: string, isLink: (p: string) => boolean = isLinkFs): boolean {
+  for (let q = p; inside(q, top); q = path.dirname(q)) if (isLink(q)) return true;
+  return false;
+}
+
 /**
  * Labels each target Low unless it is already, and says what it did. icacls' label on a folder with (OI)(CI) reaches
  * the files already in it (measured, w5333). Never throws: a target it cannot label is reported, and the caller runs its
@@ -502,18 +509,20 @@ export const trickWarning = (p: string) =>
  * daemon's token is not elevated, so Administrators:(F) does not count) icacls answers "Access is denied". The owner may
  * still change the DACL, so labelLow then grants the account Full on the path and labels it again (measured on BEAST,
  * w5402: denied, then the grant, then the label succeeds and reaches the files inside).
+ *
+ * w11127: each link check runs whole on the fence's own thread (one held BEAST's event loop for 57.6 s). It is made at the
+ * same point as before; a check that could not be made counts as a failure, never as "no link".
  */
-export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) => void, account = currentAccount(), isLink: (p: string) => boolean = isLinkFs): Promise<boolean> {
+export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) => void, account = currentAccount(), isLink?: (p: string) => boolean): Promise<boolean> {
   let ok = true;
   // Review w6377: a path inside a guarded folder (cache, cache/nuget), or one on the way to it, that is a link now: icacls
   // would label where it leads (the daemon's folder, when a worker moved cache/slots aside and planted a junction there).
   const guard = t.guard ?? [];
   const tops = guard.filter((g) => !guard.some((h) => !same(h, g) && inside(g, h)));
-  const linkedOnTheWay = (p: string) => {
+  const linkedOnTheWay = async (p: string) => {
     const top = tops.find((g) => inside(p, g));
     if (!top) return false;
-    for (let q = p; inside(q, top); q = path.dirname(q)) if (isLink(q)) return true;
-    return false;
+    return isLink ? linkBetween(p, top, isLink) : startCheck('fence', 'linkBetween', p, top);
   };
   // Under "on", guarded folders that could not turn Medium first: nothing inside one is labelled Low this pass.
   const open: string[] = [];
@@ -567,7 +576,16 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
       tricked.add(p);
       return;
     }
-    if (linkedOnTheWay(p)) {
+    let linked: boolean;
+    try {
+      linked = await linkedOnTheWay(p);
+    } catch (e) {
+      ok = false;
+      failed.push(p);
+      say(`worker integrity: could not label ${p} Low: whether it is a link could not be checked (${(e as Error).message}) (w11127)`);
+      return;
+    }
+    if (linked) {
       // Not a failure: a worker could otherwise turn the fence off by planting a link. Its own folder is not labelled.
       say(`worker integrity: WARNING: ${p} is (or lies below) a junction or symlink now, not labelled: icacls would label where it leads (w6377)`);
       return;
@@ -612,7 +630,7 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
       try {
         if (!fs.existsSync(g)) continue;
         if (hasTrickName(g)) throw new Error('its name, or a name on the way to it, ends in a dot or a space or is a device name such as NUL, so icacls would open another path or fail on it (w6380, w6452)');
-        if (isLink(g) || linkedOnTheWay(path.dirname(g))) throw new Error('it is (or lies below) a junction or symlink now');
+        if (await linkedOnTheWay(g)) throw new Error('it is (or lies below) a junction or symlink now');
         const now = await exec('icacls', [g], { timeoutMs: 60_000 });
         if (now.code === 0 && isExplicitMedium(now.stdout)) continue;
         await setLabel(g, MEDIUM_LABEL);
@@ -632,7 +650,7 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
     try {
       if (!fs.existsSync(p) || open.some((o) => inside(p, o))) continue;
       if (hasTrickName(p)) throw new Error('its name, or a name on the way to it, ends in a dot or a space or is a device name such as NUL, so icacls would open another path or fail on it (w6380, w6452)');
-      if (linkedOnTheWay(p)) throw new Error('it is (or lies below) a junction or symlink now (w6377)');
+      if (await linkedOnTheWay(p)) throw new Error('it is (or lies below) a junction or symlink now (w6377)');
       const now = await exec('icacls', [p], { timeoutMs: 60_000 });
       // w5615: a shared-lock folder until it carries Medium of its own (its parent's Medium reaches it inherited, not its files).
       if (now.code !== 0 || (tree(p) ? isExplicitMedium(now.stdout) : !isLabelledLow(now.stdout))) continue;
@@ -886,8 +904,11 @@ export const execOffThread: ExecAsync = (cmd, args) =>
   );
 
 /** One program a LowCopies step runs: run by `exec` (make, check) or `execAsync` (makeAsync). */
-type Step = { cmd: string; args: string[] };
-const powershell = (script: string): Step => ({ cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] });
+type Program = { cmd: string; args: string[] };
+/** One slow piece of file work of a LowCopies step (w11127): on the event loop in make and check, on a thread in makeAsync. */
+type FileWork = { file: 'hash'; path: string } | { file: 'copy'; path: string; to: string } | { file: 'remove'; path: string };
+type Step = Program | FileWork;
+const powershell = (script: string): Program => ({ cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] });
 
 /** A file's SHA-256, read in 1 MB pieces: about 250 ms for claude.exe's 300 MB (measured on BEAST, w5838). */
 export function fileHash(p: string): string {
@@ -938,6 +959,14 @@ export function removeEntry(p: string): void {
     return;
   }
   fs.rmSync(p, { recursive: !st.isSymbolicLink() && st.isDirectory(), force: true });
+}
+
+/** A LowCopies step's file work (w11127); a hash is answered as text, the rest as ''. */
+export function lowFileWork(s: FileWork, hash: (p: string) => string = fileHash, remove: (p: string) => void = removeEntry): string {
+  if (s.file === 'hash') return hash(s.path);
+  if (s.file === 'copy') fs.copyFileSync(s.path, s.to);
+  else remove(s.path);
+  return '';
 }
 
 /** These keys of `env` (any case, as Windows' are), for a run that should have only them (w5838). */
@@ -1132,7 +1161,8 @@ export class LowCopies {
   private keptSaid = new Set<string>();
   private execAsync: ExecAsync;
   /**
-   * w6479: the names a make still in flight (makeAsync, awaiting its PowerShell or icacls) has taken for its copy: a make
+   * w6479: the names a make still in flight (makeAsync, awaiting its PowerShell or icacls) has taken for its copy, and those
+   * it is removing (w11127), so none is taken for a copy while its removal is under way: a make
    * that runs meanwhile neither picks one, nor removes it or its `.part` as an old copy or a stray. Empty between makes,
    * so a make that runs alone does exactly what it did before.
    */
@@ -1149,13 +1179,23 @@ export class LowCopies {
     this.execAsync = execAsync ?? (exec === execSync ? execOffThread : async (cmd, args) => exec(cmd, args));
   }
 
+  private fileWork(s: FileWork): Ran {
+    return { code: 0, stdout: lowFileWork(s, this.hash, this.remove), stderr: '' };
+  }
+
+  /** fileWork on the fence's thread: its errors come back with their code. A test's own hash or remove runs here. */
+  private async fileWorkAsync(s: FileWork): Promise<Ran> {
+    if (this.hash !== fileHash || this.remove !== removeEntry) return this.fileWork(s);
+    return { code: 0, stdout: await startCheck('fence', 'lowFileWork', s), stderr: '' };
+  }
+
   /** Runs a step body with `exec`, each program in turn: a throw from it is thrown into the body, where a call was. */
   private drive<T>(g: Generator<Step, T, Ran>): T {
     let n = g.next();
     while (!n.done) {
       let r: Ran;
       try {
-        r = this.exec(n.value.cmd, n.value.args);
+        r = 'file' in n.value ? this.fileWork(n.value) : this.exec(n.value.cmd, n.value.args);
       } catch (e) {
         n = g.throw(e);
         continue;
@@ -1165,13 +1205,13 @@ export class LowCopies {
     return n.value;
   }
 
-  /** drive's twin for makeAsync: each program runs off the event loop (execAsync), the same programs in the same order. */
+  /** drive's twin for makeAsync: each program and each hash, copy and removal runs off the event loop, in the same order. */
   private async driveAsync<T>(g: Generator<Step, T, Ran>): Promise<T> {
     let n = g.next();
     while (!n.done) {
       let r: Ran;
       try {
-        r = await this.execAsync(n.value.cmd, n.value.args);
+        r = await ('file' in n.value ? this.fileWorkAsync(n.value) : this.execAsync(n.value.cmd, n.value.args));
       } catch (e) {
         n = g.throw(e);
         continue;
@@ -1181,11 +1221,11 @@ export class LowCopies {
     return n.value;
   }
 
-  private sourceHash(exe: string): string {
+  private *sourceHash(exe: string): Generator<Step, string, Ran> {
     const key = statKey(exe);
     const had = this.sources.get(exe);
     if (had?.key === key) return had.hash;
-    const hash = this.hash(exe);
+    const hash = (yield { file: 'hash', path: exe }).stdout;
     this.sources.set(exe, { key, hash });
     return hash;
   }
@@ -1213,7 +1253,7 @@ export class LowCopies {
   /** make's body: each program it runs is a step (yield), answered by drive or driveAsync. */
   private *makeSteps(exe: string): Generator<Step, string | undefined, Ran> {
     // Copies made by another make while this one waits on a program (makeAsync) are that make's: never pruned by this one.
-    const before = new Set(this.copies.keys());
+    const before = new Map(this.copies);
     try {
       const st = fs.statSync(exe);
       const dir = lowToolsDir(this.root);
@@ -1222,17 +1262,18 @@ export class LowCopies {
       this.sweep(dir);
       const base = path.basename(exe, path.extname(exe));
       const stem = `${base}-${st.size}-${Math.floor(st.mtimeMs)}`;
-      const want = this.sourceHash(exe);
+      const want = yield* this.sourceHash(exe);
       const names = Array.from({ length: COPY_SLOTS }, (_, n) => path.join(dir, `${stem}${n ? `-${n}` : ''}${path.extname(exe)}`));
-      for (const p of names) if (this.copies.get(p)?.source === exe && fs.existsSync(p) && this.sameAs(p, want)) return p;
+      for (const p of names) if (this.copies.get(p)?.source === exe && fs.existsSync(p) && (yield* this.sameAs(p, want)) && this.copies.has(p)) return p;
       // w6321: every taken name is an earlier run's copy or not its source's bytes, so all of them go in one pass (one
       // PowerShell call where Node cannot remove them, removeCopies); one still running is kept and its name skipped.
       const taken = names.filter((p) => fs.existsSync(p) && !this.busy.has(p));
       for (const p of taken) {
-        if (!this.sameAs(p, want)) this.say(`worker integrity: WARNING: the Low copy ${p} is not ${exe} (its bytes differ, or it cannot be read); made again (w5838)`);
+        if (!(yield* this.sameAs(p, want))) this.say(`worker integrity: WARNING: the Low copy ${p} is not ${exe} (its bytes differ, or it cannot be read); made again (w5838)`);
         else this.say(`worker integrity: ${p} was made by an earlier daemon run; made again, never taken over (w5838)`);
       }
-      const kept = yield* this.removeCopies(taken);
+      // Another make may have taken or replaced one of these while they were read (w11127): that one is its copy.
+      const kept = yield* this.removeCopies(taken.filter((p) => !this.busy.has(p) && this.copies.get(p) === before.get(p)));
       for (const [p, why] of kept) {
         this.keptSaid.add(p);
         this.say(`worker integrity: could not remove ${p} (${why}); its name is skipped (w6321)`);
@@ -1259,11 +1300,11 @@ export class LowCopies {
   }
 
   /** makeSteps' copy, lock and check of `exe` at the free name `copy` (held in busy meanwhile); throws why it could not. */
-  private *place(exe: string, copy: string, want: string, dir: string, before: Set<string>): Generator<Step, string, Ran> {
+  private *place(exe: string, copy: string, want: string, dir: string, before: ReadonlyMap<string, unknown>): Generator<Step, string, Ran> {
     {
       const part = `${copy}.part`;
       fs.rmSync(part, { force: true });
-      fs.copyFileSync(exe, part);
+      yield { file: 'copy', path: exe, to: part };
       // w5904: the access list and the Low label in one call, while the `.part` is still Medium (no label: a Low worker
       // cannot open it for writing), and only then its name. icacls' two calls are the fallback, with a WARNING.
       const ps = yield powershell(lockCopyScript(part));
@@ -1281,7 +1322,7 @@ export class LowCopies {
       const readOnly = (locked || g?.code === 0) && isReadOnlyCopy(now.stdout);
       if (!readOnly) this.say(`worker integrity: WARNING: could not make the Low copy ${copy} read-only (${g ? (g.stderr || g.stdout).trim().slice(-200) || 'its access list still lets someone write it' : locked ? 'its access list still lets someone write it' : 'no account name'}); it is hashed in full before every run, as every copy is (w5838)`);
       // Checked once it is labelled and read-only, so nothing written before that is run.
-      if (this.hash(copy) !== want) throw new Error(`its bytes differ from ${exe} after copying`);
+      if ((yield { file: 'hash', path: copy }).stdout !== want) throw new Error(`its bytes differ from ${exe} after copying`);
       this.copies.set(copy, { source: exe, readOnly });
       yield* this.prune(dir, copy, before);
       return copy;
@@ -1294,10 +1335,10 @@ export class LowCopies {
    * on LothDesktop: Node's rmSync and .NET's File.Delete both, EPERM / access denied), so one still running stays and is
    * tried again after the next copy is made; it is said once per daemon run, not at every make.
    */
-  private *prune(dir: string, keep: string, before: Set<string>): Generator<Step, void, Ran> {
+  private *prune(dir: string, keep: string, before: ReadonlyMap<string, unknown>): Generator<Step, void, Ran> {
     // This run's copies of other programs stay (each still its program's copy); its own older one of `keep`'s program goes.
     // w6479: so do the copies another make made or is making while this one waited (not in `before`, or busy).
-    const current = new Set([...this.copies].filter(([p, c]) => p !== keep && (c.source !== this.copies.get(keep)?.source || !before.has(p))).map(([p]) => p));
+    const current = new Set([...this.copies].filter(([p, c]) => p !== keep && (c.source !== this.copies.get(keep)?.source || before.get(p) !== c)).map(([p]) => p));
     const old = fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => p !== keep && !current.has(p) && !this.busy.has(p));
     for (const [p, why] of yield* this.removeCopies(old)) {
       if (this.keptSaid.has(p)) continue;
@@ -1314,11 +1355,21 @@ export class LowCopies {
    * A copy a live process runs is refused by Windows either way (measured), so it is never removed.
    */
   private *removeCopies(paths: readonly string[]): Generator<Step, Map<string, string>, Ran> {
+    for (const p of paths) this.busy.add(p);
+    try {
+      return yield* this.removeHeld(paths);
+    } finally {
+      for (const p of paths) this.busy.delete(p);
+    }
+  }
+
+  /** removeCopies' body, its names held in busy meanwhile. */
+  private *removeHeld(paths: readonly string[]): Generator<Step, Map<string, string>, Ran> {
     const kept = new Map<string, string>();
     const retry: { p: string; why: string }[] = [];
     for (const p of paths) {
       try {
-        this.remove(p);
+        yield { file: 'remove', path: p };
         this.copies.delete(p);
       } catch (e) {
         const err = e as NodeJS.ErrnoException;
@@ -1374,9 +1425,9 @@ export class LowCopies {
   }
 
   /** Whether `copy` has these bytes; a copy that cannot be read (a folder, a locked file planted at its name) has not. */
-  private sameAs(copy: string, want: string): boolean {
+  private *sameAs(copy: string, want: string): Generator<Step, boolean, Ran> {
     try {
-      return this.hash(copy) === want;
+      return (yield { file: 'hash', path: copy }).stdout === want;
     } catch {
       return false;
     }
@@ -1416,7 +1467,7 @@ export class LowCopies {
       // BEAST). Its stat is no proof: a worker that could write it can put its times back after a same-size rewrite.
       if (this.folderOpen) this.sweep(path.dirname(copy));
       const sourceSame = this.sources.get(c.source)?.key === statKey(c.source);
-      if (sourceSame && this.hash(copy) === this.sourceHash(c.source)) return copy;
+      if (sourceSame && this.hash(copy) === this.drive(this.sourceHash(c.source))) return copy;
       if (sourceSame) this.say(`worker integrity: WARNING: the Low copy ${copy} was changed since it was made from ${c.source}; made again before this run (w5838)`);
     } catch (e) {
       this.say(`worker integrity: WARNING: the Low copy ${copy} could not be checked (${(e as Error).message}); made again before this run (w5838)`);

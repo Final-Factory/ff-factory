@@ -111,10 +111,10 @@ import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson,
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
-import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser } from './tokenPool.ts';
+import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
-import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -2283,10 +2283,10 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     },
     settings: store.settings,
     poolPeople: people,
-    // w10804: subscription accounts eligible for `me` to pin in Settings (own + shared portal pool, metadata only).
+    // w10804: subscription accounts eligible for `me` to pin in Settings (own, shared or lent here; metadata only).
     poolAccounts: vault
       .list()
-      .filter((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && (e.share === 'anyone' || (e.owner && e.owner.toLowerCase() === me.userId.toLowerCase())))
+      .filter((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && servesPerson(e, me.userId))
       .map((e) => ({ name: e.name, kind: e.kind as 'claude' | 'antigravity', ...(e.owner ? { owner: e.owner } : {}), share: e.share })),
     live,
     // w4238: an owner's page offers the buttons of another owner's waiting question; a member's page never needs the list.
@@ -5395,8 +5395,9 @@ function limitsClearFor(s: SessionInfo): boolean | undefined {
   // can serve a worker now (the rule a new job gets, retired and used-up accounts skipped), not that one account's meters.
   const person = agents.orchestrators.sessionPersonOf(s.id) ?? s.requestedBy?.userId;
   // w1717: the pool the person's setting picks, their own unless they chose another's.
-  const pool = person ? poolForRef(agents.poolOf(person), gatePools()) : undefined;
-  if (pool) return pool.serves;
+  // w10805: with the accounts shared with every member, so someone with no account of their own is judged by those.
+  const pool = person ? personPool(person) : [];
+  if (pool.length) return pool.some((t) => t.priority);
   const source = sourceOf(s);
   const u = accountsNow().find((a) => a.sources.includes(source))?.usage;
   if (!u?.available) return undefined;
@@ -5417,6 +5418,10 @@ function ownerPoolServes(label: string): boolean | undefined {
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
   return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
+}
+/** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member. */
+function personPool(person: string) {
+  return vault.claudePoolFor(person, { poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
 function gatePools(): [string, GatePoolToken[]][] {
   const pools = gatePoolsRaw();
@@ -5903,6 +5908,8 @@ agents.tokenStopped = (account) => {
 // w1375: a retired or used-up token is one the pool skips for every new job; a live worker process on it restarts on its person's usable account at its next message.
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
 agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
+agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
+agents.tokenGone = (account) => vault.gone(account);
 agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
   for (const list of gatePoolsRaw().values()) {
@@ -5912,7 +5919,7 @@ agents.tokenUnusable = (account) => {
     }
   }
   // w10138: a vault token removed or disabled since this worker started is no longer usable; move off it before the next turn.
-  if (account.startsWith('token:') && !vault.list().some((e) => e.kind === 'claude' && !e.disabled && `token:${e.fingerprint}` === account)) {
+  if (account.startsWith('token:') && vault.gone(account)) {
     return 'a vault token that was removed or disabled';
   }
   return undefined;
@@ -5924,8 +5931,15 @@ const tokenLabel = (account: string) => {
   const e = vault.list().find((x) => x.kind === 'claude' && `token:${x.fingerprint}` === account);
   return e ? `${e.name} …${e.last4}` : undefined;
 };
-const poolViews = () => [...gatePoolsRaw()].map(([person, list]) => [person, list.map((t) => ({ key: `token:${t.entry.fingerprint}`, label: `${t.entry.name} …${t.entry.last4}`, state: t.view.state, why: t.view.why, ...(t.view.capped ? { capped: true } : {}) }))] as const);
-agents.orchestratorTokenOut = (account, pool) => orchestratorOut(poolViews(), account, pool);
+const tokenView = (t: { entry: { name: string; last4: string; fingerprint: string }; view: PoolView }) => ({ key: `token:${t.entry.fingerprint}`, label: `${t.entry.name} …${t.entry.last4}`, state: t.view.state, why: t.view.why, ...(t.view.capped ? { capped: true } : {}) });
+const poolViews = () => [...gatePoolsRaw()].map(([person, list]) => [person, list.map(tokenView)] as const);
+// w10805: a person's orchestrator moves within every account it may run on (personPool), not only those one person owns.
+const personTokenOut = (account: string, person: string) => {
+  const pool = agents.poolOf(person);
+  const others = poolViews().filter(([who]) => who.toLowerCase() !== pool.toLowerCase());
+  return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
+};
+agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), account, pool));
 /**
  * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
  * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
@@ -5988,7 +6002,7 @@ const tokenSwitch = new TokenSwitch({
     // A config move into a pool with no room is no resume (it waits; the config change alerted, review of #1312).
     if (agents.orchestrators.isDispatcher(s)) return !!s.account && !!dispatcherMoveWhy(s.account) && dispatcherHasRoom();
     const person = agents.orchestrators.ownerOf(s)?.userId;
-    return !!person && !!s.account && !!orchestratorOut(poolViews(), s.account, agents.poolOf(person));
+    return !!person && !!s.account && !!personTokenOut(s.account, person);
   },
   resume: (s, text) => {
     try {

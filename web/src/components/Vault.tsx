@@ -164,7 +164,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
         )}
       </div>
       <div className="small dim">
-        {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`} · for {e.roles.map((r) => ROLE_WORDS[r] ?? r).join(' and ')} · on {e.machines.includes('*') ? 'every computer' : e.machines.join(', ')}
+        {e.fromHub ? `everyone in this project${owner ? ` (${owner}'s)` : ''}` : e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`} · for {e.roles.map((r) => ROLE_WORDS[r] ?? r).join(' and ')} · on {e.machines.includes('*') ? 'every computer' : e.machines.join(', ')}
         {e.disabled ? ' · disabled' : ''} · {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
       {e.kind === 'claude' && claude && (
@@ -272,7 +272,7 @@ function ClaudeLendingPanel() {
   return (
     <div className="vault-add" data-testid="vault-lending">
       <span className="small">Your Claude and Google sign-ins in the projects</span>
-      <p className="small dim">Your Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. One for any run serves everyone in the project; one for your own work goes only to projects you are in. Switch a project off to leave it out: it loses them within seconds.</p>
+      <p className="small dim">Your Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. In a project, everyone there can use them. One for your own work goes only to projects you are in. Switch a project off to leave it out: it loses them within seconds.</p>
       <ul className="vault-list">
         {list.map((p) => (
           <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>

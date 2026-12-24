@@ -6,6 +6,7 @@
 //   node machine/daemon.ts [config.json]      (default <home>/.ff-factory/daemon.json; a deploy passes it)
 import { onSlowCheck } from '../server/checkLane.ts';
 import { startCheck } from '../server/startChecks.ts';
+import type { StartChecks } from '../server/startChecksThread.ts';
 import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -147,6 +148,7 @@ import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admission
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
+import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
@@ -258,7 +260,7 @@ import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
@@ -2653,7 +2655,8 @@ export class Daemon {
       },
       platform: process.platform,
       envChanged: () => this.runnerEnv?.recheck(),
-      python: () => {
+      python: async () => {
+        await this.lookAtPinnedTools();
         const dir = this.agentPythonDir();
         const exe = dir ? path.join(dir, 'python.exe') : undefined;
         return exe && fs.existsSync(exe) ? exe : undefined;
@@ -2725,7 +2728,7 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
-    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes() });
+    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers });
     if (cfg.root) {
       this.leavings = new SlotLeavings({
         root: cfg.root,
@@ -2880,16 +2883,19 @@ export class Daemon {
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         const resumedDone = opts.resume?.done;
         const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0;
+        const before: CleanupRun['removed'] = [];
+        const was = opts.resume?.soFar;
+        const soFar = () => ({ removed: (was?.removed ?? 0) + before.length, bytes: (was?.bytes ?? 0) + before.reduce((n, x) => n + x.bytes, 0) });
         if (!skipPrelude) {
-          passOpts.step?.('stray temp', {});
+          passOpts.step?.('stray temp', {}, soFar());
           await this.sweepStrayTemp(opts.dryRun);
-          passOpts.step?.('library seed', {});
+          passOpts.step?.('library seed', {}, soFar());
           await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
-          passOpts.step?.('stopped workers\' clones', {});
-          await this.sweepPausedClones(low, opts.dryRun);
-          passOpts.step?.('closed workers\' unpushed clones', {});
-          await this.sweepClosedClones(low, opts.dryRun);
+          passOpts.step?.('stopped workers\' clones', {}, soFar());
+          before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
+          passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
+          before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -2913,6 +2919,7 @@ export class Daemon {
           opts: passOpts,
           guard,
           mode: settings.mode,
+          before,
           failedLeftovers,
           regular: () => planCleanup({ rules, guard, low, critical: opts.critical, ...(floorMode === 'off' ? {} : { staleLock: { mode: 'warn', cmds: async () => (await this.procs()).map((p) => p.cmd), log } }), libraries: { roots: onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], deleteDays: DEFAULT_CLEANUP.libraryDeleteDays }, repoCache, failedLeftovers, log }),
           // Plus the install folder's own leftovers (w899): build caches, the nightly lab, stopped sessions' temp, runaway task output.
@@ -3337,7 +3344,7 @@ export class Daemon {
       plan: async () => planOwnLeftovers(await inputs()),
       run: async (plan: Awaited<ReturnType<typeof planOwnLeftovers>>) => {
         const i = await inputs();
-        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }));
+        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
       },
     };
   }
@@ -3595,6 +3602,9 @@ export class Daemon {
   }
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
+  /** Who borrows git objects from whom in the install folder, looked up once for all that a pass removes (w11049). */
+  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots(), process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined], log: (line) => log(line) });
+
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
     return {
@@ -3605,6 +3615,7 @@ export class Daemon {
         ...[keepGitBashTmp(this.bashTmp, [systemTempDir(), os.tmpdir(), ...this.agentTempRoots()])].filter((x): x is string => !!x),
       ],
       home: HOME,
+      borrowers: this.borrowers,
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
@@ -3700,7 +3711,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun, this.borrowers).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -3725,14 +3736,14 @@ export class Daemon {
   private readonly closedCloneSeen: CloneMemo = new Map();
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
-  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<void> {
+  private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
-    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const token = async () => (await this.machineGhRead()).GH_TOKEN;
     const until = Date.now() + 5 * 60_000;
-    await sweepClosedClones({
+    const done = await sweepClosedClones({
       root,
       tempRoots: this.agentTempRoots(),
       closed: this.closedSessionDirs(),
@@ -3786,9 +3797,11 @@ export class Daemon {
       },
       log: (line) => log(`clean-up: ${line} (w10337)`),
       act: mode === 'on' && !dryRun,
+      borrowers: this.borrowers,
       seen: this.closedCloneSeen,
       until,
-    }).catch((e) => log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`));
+    }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
+    return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
   }
 
   /** Verdicts on stopped workers' clones, so a pass every few minutes neither judges nor logs again (machine/pausedClones.ts). */
@@ -3800,19 +3813,19 @@ export class Daemon {
   }
 
   /** w10337: the unchanged checked-out files of a stopped worker's clone go, its git folder stays (machine/pausedClones.ts has the rule). */
-  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<void> {
+  private async sweepPausedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
     // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
     if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
-    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
       const id = ids.get(dir);
       // One due back within the half hour would only get them back again.
       return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
     };
-    await sweepPausedClones({
+    const done = await sweepPausedClones({
       root,
       tempRoots: this.agentTempRoots(),
       paused: [...ids.keys()].filter(still),
@@ -3824,7 +3837,8 @@ export class Daemon {
       remove: mode === 'on' && !dryRun,
       seen: this.pausedCloneSeen,
       until: Date.now() + 5 * 60_000,
-    }).catch((e) => log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`));
+    }).catch((e) => (log(`clean-up: stopped workers' clones could not be judged: ${(e as Error).message}`), []));
+    return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'paused-clone-files', why: "the unchanged files of a stopped worker's clone" })) : [];
   }
 
   /** The delete of a seed set aside, which goes on after its pass: 14 to 90 GB must not hold the pass, nor a sandbox's copy. */
@@ -4294,6 +4308,7 @@ export class Daemon {
     // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
     const pinnedGhExe = this.pinnedGhDecision();
+    void this.lookAtPinnedTools();
     if (this.probes.gh) {
       const probe = this.probes.gh;
       this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
@@ -4352,7 +4367,7 @@ export class Daemon {
       this.pythonShimBins.add(bin);
       // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
       // of a failed write (retryShimWrite) after a late hit points it there too and never removes it.
-      installPythonShim(bin, process.env.PATH, undefined, undefined, this.agentPythonDir());
+      installPythonShim(bin, process.env.PATH, undefined, undefined, () => this.agentPythonDir());
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
@@ -4549,9 +4564,11 @@ export class Daemon {
     // Agents run it against the worker install's uv cache, which nothing else fills (w5377); w5565: Medium agents against
     // their own (mediumUvCacheDir), sandbox agents against the workers' one. One after the other: the same uv downloads.
     if (mcp.server && this.cfg.root) {
-      const { command, args } = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
+      const server = mcp.server;
       const root = this.cfg.root;
       void (async () => {
+        await this.lookAtPinnedTools();
+        const { command, args } = withPinnedUvx(server, () => this.pinnedUvDecision());
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
           const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx, account: currentAccount(), copyAs: this.uvRunAs(dir) }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) for (const l of m.split('\n')) log(l);
@@ -5152,7 +5169,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      await this.lookAtPinnedRust();
+      await this.lookAtPinnedTools();
       const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -5386,7 +5403,7 @@ export class Daemon {
       // w11127: the baseline's file checks run on a thread, where one may take a minute on a busy computer; the hello does
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
-      const probing = this.lookAtPinnedRust()
+      const probing = this.lookAtPinnedTools()
         .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
@@ -5668,7 +5685,7 @@ export class Daemon {
     if (!root || this.droppingRetired) return;
     this.droppingRetired = true;
     try {
-      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root), ffuSlotOwnedPaths(root));
+      const { gone, failed } = await this.sharedWrite(() => dropRetiredSlots(root, undefined, this.borrowers), ffuSlotOwnedPaths(root));
       if (gone.length) log(`ffu slots: deleted the folders of retired ${gone.join(', ')} (w10899)`);
       const why = failed.join('; ');
       if (why && why !== this.lastDropFail) log(`ffu slots: a retired slot's folder could not be deleted yet: ${why} (w10899)`);
@@ -6675,6 +6692,7 @@ export class Daemon {
    */
   private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
     this.preparedRuns.delete(id);
+    await this.lookAtPinnedTools();
     // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
     for (const t of this.sessionTemps(id)) {
       const back = this.restoreClonesOf(id, t).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
@@ -7254,7 +7272,6 @@ export class Daemon {
       log: (l) => log(l),
     });
   }
-  private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
@@ -7382,11 +7399,34 @@ export class Daemon {
       onFirstMiss: (why) => log(`gitleaks: the pinned gitleaks is not placed here yet (${why}); looking again each minute it is asked for`),
     },
   );
-  /** w11127: pinnedRustDecision's look, made on a thread, for the hello: its stamp check held BEAST's daemon for 5 s. */
-  private async lookAtPinnedRust(): Promise<void> {
-    if (!this.pinnedRustDue()) return;
-    const { found, why } = await startCheck('soon', 'pinnedRust', this.cfg.root, appDirOfConfig(this.cfg));
-    if (this.pinnedRustDue()) this.keepPinnedRust(found, why);
+  private pinnedToolsLook?: Promise<void>;
+  /**
+   * w11127: the looks of the pinned tools' decisions, made on a thread: on Windows each stamp check hashes the tool's whole
+   * folder, and one held BEAST's daemon for 17 s at its start. A decision asked for before its look is done looks itself, so
+   * a step that can wait asks here first. Never throws.
+   */
+  private lookAtPinnedTools(): Promise<void> {
+    return (this.pinnedToolsLook ??= this.askPinnedTools().finally(() => (this.pinnedToolsLook = undefined)));
+  }
+
+  private async askPinnedTools(): Promise<void> {
+    const appDir = appDirOfConfig(this.cfg);
+    const look = async <T>(tool: Parameters<StartChecks['pinnedTool']>[0], lookup: Pick<KeptLookup<T>, 'due' | 'keep'>) => {
+      if (!lookup.due()) return;
+      try {
+        const { found, why } = await startCheck('tools', 'pinnedTool', tool, this.cfg.root, appDir, this.pinnedToolParents());
+        lookup.keep(found as T | undefined, why);
+      } catch (e) {
+        log(`pinned tools: ${tool} was not looked at on its thread (${(e as Error).message}); its first use looks (w11127)`);
+      }
+    };
+    await look('uv', this.pinnedUvDecision);
+    await look('gh', this.pinnedGhDecision);
+    await look('python', this.agentPythonDir);
+    await look('agy', this.pinnedAgyDecision);
+    await look('shellcheck', this.pinnedShellcheckDecision);
+    await look('gitleaks', this.pinnedGitleaksDecision);
+    await look<{ rustc: string; cargo: string }>('rust', { due: () => this.pinnedRustDue(), keep: (found, why) => void (this.pinnedRustDue() && this.keepPinnedRust(found, why)) });
   }
 
   private pinnedRustDue(): boolean {
@@ -7424,15 +7464,14 @@ export class Daemon {
    * would leave them an empty cache and no Unity MCP bridge; `uv cache prune` of one uv version deletes the buckets of the
    * other. The next daemon start asks again. The stamp check hashes the Windows copy once.
    */
-  private pinnedUvDecision(): { uv: string; uvx: string } | undefined {
-    if (this.pinnedUvMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why: (w) => (why = w) });
-      this.pinnedUvMemo = found ?? null;
-      log(found ? `uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)` : `uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`);
-    }
-    return this.pinnedUvMemo ?? undefined;
-  }
+  private readonly pinnedUvDecision = pinnedToolLookup<{ uv: string; uvx: string }>(
+    (why) => pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      recheckMs: Infinity,
+      onHit: (found) => log(`uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)`),
+      onFirstMiss: (why) => log(`uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`),
+    },
+  );
   /** A uv cache warm, as the daemon's own write when its cache is a shared-lock folder (w6314, review w6316 finding 1). */
   private uvWarmAsDaemon<T>(dir: string, f: () => Promise<T>): Promise<T> {
     return asDaemonWrite(this.sharedWrites, this.cfg.root, [dir], f);
@@ -8165,6 +8204,7 @@ export class Daemon {
       }
       // w9149: sandbox Antigravity workers run a Low copy of agy.exe too, so their process tree starts at Low like claude.exe
       // (without it agy.exe ran at Medium and Low-labelled children loading user32.dll exited 0xC0000142).
+      await this.lookAtPinnedTools();
       const agySrc = this.pinnedAgyDecision();
       let agy: string | undefined;
       if (agySrc) {

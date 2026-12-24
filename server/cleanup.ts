@@ -13,6 +13,7 @@ import { removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink } from './fsLink.ts';
+import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
@@ -126,6 +127,8 @@ export interface CleanupGuard {
   resumable?: string[];
   /** The portal has not yet said which stopped workers a request waits for (w10337): any slot's holder counts as one of them. */
   waitersUnknown?: boolean;
+  /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
+  borrowers?: Borrowers;
 }
 
 export interface CleanupItem {
@@ -2419,22 +2422,29 @@ export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, c
  */
 export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
-  for (const it of items) {
+  await borrowersFirst(items, guard.borrowers, async (it, borrowed) => {
     const g = it.base ? relaxFor(it.base, guard) : guard;
     const no = it.rule === 'leftover' ? undefined : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
     if (no) {
       out.failed.push({ path: it.path, why: `refused: ${no}` });
-      continue;
+      return;
     }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
-    if (busy === SPACE_BACK || busy === TURNED_OFF) continue; // enough went, or the rule was turned off: the rest stay by design, no failure
+    if (busy === SPACE_BACK || busy === TURNED_OFF) return; // enough went, or the rule was turned off: the rest stay by design, no failure
     if (busy) {
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
-      continue;
+      return;
+    }
+    // Half removed already, or a cargo target's units and a scene archive: none of them lends anything.
+    const kept = it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
+    if (kept === AFTER_BORROWERS) return;
+    if (kept) {
+      out.failed.push({ path: it.path, why: `kept: ${kept}` });
+      return;
     }
     await removeRenamed(it, out, failedLeftovers, busyNow);
-  }
+  });
   failedLeftovers?.save();
   return out;
 }
