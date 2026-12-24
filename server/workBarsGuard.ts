@@ -551,7 +551,7 @@ const HEREDOC_LEFT = /\b(?:cat|tee)\b[^\n]*<</;
 /** Detect game/FFU GPU launches and uncapped/load/bench runs in a shell command and its invoked scripts. */
 export function detectWorkload(
   cmd: string,
-  o: { cwd?: string; env?: Record<string, string | undefined>; readFile?: (p: string) => string | undefined } = {},
+  o: { platform?: NodeJS.Platform; cwd?: string; env?: Record<string, string | undefined>; readFile?: (p: string) => string | undefined } = {},
 ): DetectedWorkload {
   const readFile =
     o.readFile ??
