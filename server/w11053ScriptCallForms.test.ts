@@ -255,3 +255,49 @@ test('w11053: the hook refuses each form on this computer, with real files', asy
   assert.equal(await reason('Bash', 'cd "$TMPDIR"; bash capped.sh a'), '');
   assert.equal(await reason('Bash', 'cd "$TMPDIR"; bash build.sh'), '');
 });
+
+test('w11053: what builds and tests say or name starts no client', () => {
+  // Each was refused in a replay of 382 scripts workers had written, or was refused before it.
+  const texts: Record<string, string> = {
+    'a comment that names a script': 'bash build_player.sh # the flags; bash capped.sh sets them\n# see also; bash go.sh\n',
+    'a comment that starts with the engine': "#!/bin/bash\n# pdbs were left over; ffu PR 1490's check run 4683\ncargo test --workspace\n",
+    "a crate's test program": 'H=target/debug/deps/ffu_headless-e37112dce51240f5.exe\npython capped.py 8 1500 "$H" players_saves_keep --nocapture\n"$H" ff1\n',
+    'the ledger server': 'target/debug/ffu-ledger --listen 127.0.0.1:0\n',
+    'bots, which draw nothing': 'target/release/ffu-bots run --connect 127.0.0.1:4000 --bots 4 --seconds "$SECS"\n',
+  };
+  for (const d of DISKS) {
+    for (const [name, text] of Object.entries(texts)) {
+      const r = (p: string) => (p.replace(/\\/g, '/') === `${d.tmp}/ordinary.sh` ? text : reader(d)(p));
+      const found = detectWorkload('cd "$TMPDIR"; bash ordinary.sh', { cwd: d.cwd, env: envOf(d), platform: d.platform, readFile: r });
+      assert.deepEqual([found.gpuLaunch, found.loadOrUncapped], [undefined, undefined], `${d.platform}: ${name}`);
+    }
+  }
+  const cmd = '@echo off\r\nset FFU_DIR=V:/slots/slot2/ffu\r\ncd /d V:\\slots\\slot2\\ffu\r\ncargo %*\r\n';
+  const found = detectWorkload('cmd /c "F:\\ffw\\tmp\\ffa-a\\run_cargo.cmd build"', { cwd: DISKS[0].cwd, env: envOf(DISKS[0]), platform: 'win32', readFile: (p) => (/run_cargo\.cmd$/.test(p) ? cmd : undefined) });
+  assert.deepEqual([found.gpuLaunch, found.loadOrUncapped], [undefined, undefined]);
+});
+
+test('w11053: a comment mark inside quotes hides no launch', () => {
+  for (const d of DISKS) {
+    assert.ok(detect(d, `echo "a # b"; ${d.exe} --vsync off`).loadOrUncapped);
+    assert.ok(detect(d, `echo "run # 2; done" && bash "$TMPDIR/go.sh" a`).loadOrUncapped);
+  }
+});
+
+test('w11053: one check reads each file once and stops at a bound, since it runs before every shell command', () => {
+  const d = DISKS[2];
+  const reads = new Map<string, number>();
+  // 40 scripts that each call all the others with new arguments, from folders of their own.
+  const body = Array.from({ length: 40 }, (_, i) => `cd /srv/f${i}; bash $TMPDIR/s${i}.sh "$1${i}" word${i} other${i}`).join('\n');
+  detectWorkload(`${body}\nbash $TMPDIR/s1.sh`, {
+    cwd: d.cwd,
+    env: envOf(d),
+    platform: d.platform,
+    readFile: (p) => {
+      reads.set(p, (reads.get(p) ?? 0) + 1);
+      return /\/s\d+\.sh$/.test(p) ? body : undefined;
+    },
+  });
+  assert.ok(reads.size > 0 && reads.size <= 1500, `${reads.size} files looked up`);
+  assert.equal(Math.max(...reads.values()), 1);
+});

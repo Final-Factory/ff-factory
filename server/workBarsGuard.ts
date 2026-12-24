@@ -63,6 +63,11 @@ const NON_GPU_FFU_NAMES = new Set([
   'ffu-net',
   'ffu-proto',
   'ffu-launcher',
+  'ffu-agent',
+  'ffu-directory',
+  'ffu-ledger',
+  'ffu-mcp',
+  'ffu-oracle',
   'ffu-updater',
 ]);
 
@@ -73,7 +78,8 @@ export function isFfuClientBinary(word: string): boolean {
   if (!/^ffu(?:[-_.][a-z0-9_.-]+)?(?:\.exe)?$/i.test(base)) return false;
   // A variable (`ffu_test_jobs`), a mktemp template (`ffu-frame-times-XXXXXX`) or a build's side file (`ffu.d`, `ffu.pdb`).
   if (/^ffu_[^.]*$|x{6}$|\.(?:d|pdb|rs|toml|json|txt|log|zip|sha256)$/i.test(base)) return false;
-  const stem = base.replace(/\.exe$/i, '').toLowerCase();
+  // A crate's test program is the crate's name and a hash (`ffu_headless-e37112dce51240f5.exe`).
+  const stem = base.replace(/\.exe$/i, '').toLowerCase().replace(/^(ffu_\w+)-[0-9a-f]{16}$/, (_, crate: string) => crate.replace(/_/g, '-'));
   return !NON_GPU_FFU_NAMES.has(stem);
 }
 
@@ -153,6 +159,18 @@ function tokenize(seg: string): string[] {
 type Env = Record<string, string | undefined> | undefined;
 /** Variables by lower-case name (PowerShell and cmd ignore case). */
 type Vars = Map<string, string>;
+/** Variables that count their changes, so commands between two changes share one copy of them. */
+class Scope extends Map<string, string> {
+  changes = 0;
+  override set(key: string, value: string): this {
+    this.changes++;
+    return super.set(key, value);
+  }
+  override delete(key: string): boolean {
+    this.changes++;
+    return super.delete(key);
+  }
+}
 
 /** Where a path whose variables are filled in lies, in the spellings Git Bash and Windows give it. */
 function resolvePaths(p: string, dirs: readonly string[], env: Env, platform: NodeJS.Platform): string[] {
@@ -174,7 +192,6 @@ function resolvePaths(p: string, dirs: readonly string[], env: Env, platform: No
 }
 
 const SCRIPT_EXT = /\.(?:sh|bash|zsh|py|ps1|cmd|bat|m?js|ts)$/i;
-const JS_EXT = /\.(?:m?js|ts)$/i;
 /** Programs that only read, name or copy what follows: a script after them is not run. */
 const READERS = /^(?:echo|printf|cat|grep|egrep|rg|sed|awk|head|tail|less|wc|ls|dir|cp|mv|rm|ln|touch|mkdir|chmod|chown|stat|file|diff|cmp|sort|uniq|cut|tr|tee|test|\[+|which|where|type|command|man|git|gh|ff-pr|kill|pkill|pgrep|killall|taskkill|tasklist|ps|wait|trap|export|set|unset|alias|shellcheck|shfmt|write-\w+|get-\w+|select-\w+|test-\w+|remove-\w+|copy-\w+|move-\w+|set-\w+|add-\w+|out-\w+|stop-\w+|gc|gci|ssh|scp|rsync|curl|docker)(?:\.exe)?$/;
 /** Programs that run the command given after their own options. */
@@ -242,6 +259,19 @@ function foldPaths(text: string, scriptDir: string | undefined): string {
 /** What a command that reads the one before it through a pipe starts with. */
 const PIPED = '\u0001';
 const oneLine = (m: string) => m.replace(/\s*\r?\n\s*/g, ' ');
+
+/** A shell or PowerShell text without its comments: `# see nightly.sh; ffu PR 12's run` starts nothing. */
+function withoutComments(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      if (/^\s*#(?!!)/.test(line)) return '';
+      const at = line.search(/\s#\s/);
+      const before = line.slice(0, Math.max(at, 0));
+      return at > 0 && count(before, /"/g) % 2 === 0 && count(before, /'/g) % 2 === 0 ? before : line;
+    })
+    .join('\n');
+}
 
 /** The simple commands of a text, the ones inside `{ }`, `( )` and `$( )` included. */
 function commandsOf(text: string, nested = true): string[] {
@@ -364,6 +394,8 @@ interface ScanOptions {
   dirs: readonly string[];
   env?: Env;
   readFile: (p: string) => string | undefined;
+  /** What is left of the work one check may do, shared by every script it follows. */
+  budget: { commands: number };
   /** Files the command itself makes (`cat > x <<EOF`, `cp`, `sed`, `echo >`), by base name: they are not on disk yet. */
   written: Map<string, string>;
   /** Whether the text is cmd's, which runs `go` as go.cmd. */
@@ -436,11 +468,18 @@ function sedText(words: string[], text: string): string {
 }
 
 /** Every command of a text, each with its variables as they stand there. */
-function readCommands(source: string, o: ScanOptions, vars: Vars, nested = 0): ScannedCommand[] {
+function readCommands(source: string, o: ScanOptions, vars: Scope, nested = 0): ScannedCommand[] {
   const scriptDir = o.file ? path.dirname(o.file) : undefined;
   if (scriptDir) vars.set('psscriptroot', scriptDir);
   const text = foldPaths(o.args ? bindParams(source, o.args, vars) : source, scriptDir);
   let dirs = o.dirs;
+  let copy: Vars = new Map(vars);
+  let copied = vars.changes;
+  const varsNow = () => {
+    if (copied !== vars.changes) copy = new Map(vars);
+    copied = vars.changes;
+    return copy;
+  };
   const stand = () => {
     if (!dirs[0]) return;
     vars.set('pwd', dirs[0]);
@@ -448,7 +487,7 @@ function readCommands(source: string, o: ScanOptions, vars: Vars, nested = 0): S
   };
   stand();
   const commands: ScannedCommand[] = [];
-  for (const raw of commandsOf(text, !(o.file && CODE_EXT.test(o.file)))) {
+  for (const raw of commandsOf(o.cmd ? text : withoutComments(text), !(o.file && CODE_EXT.test(o.file)))) {
     const piped = raw.startsWith(PIPED);
     let seg = raw.replace(PIPED, '').trim().replace(/^[&@]\s*(?=["'$\w.])/, '');
     // The end of a group that opened in an earlier command: `(cd /tmp && bash go.sh)`.
@@ -492,9 +531,8 @@ function readCommands(source: string, o: ScanOptions, vars: Vars, nested = 0): S
     // `start` is Start-Process in PowerShell and a launcher in cmd and Git Bash, which have no -FilePath.
     const starts = START_PROCESS.test(tokens[0] ?? '') && (tokens[0].toLowerCase() !== 'start' || /\s-(?:FilePath|Arg)/i.test(seg));
     // Code that changes folder reads `$PWD` and `%CD%` after it does (`cmd /c "cd /d X && %CD%\\go.cmd"`).
-    const moved = new Map(vars);
-    for (const name of ['pwd', 'cd']) moved.delete(name);
-    const all = tokens.map((w) => fill(w, /\s/.test(w) && /\b(?:cd|chdir|pushd|Set-Location)\s/i.test(w) ? moved : vars, o.env));
+    const moved = () => new Map([...vars].filter(([name]) => name !== 'pwd' && name !== 'cd'));
+    const all = tokens.map((w) => fill(w, /\s/.test(w) && /\b(?:cd|chdir|pushd|Set-Location)\s/i.test(w) ? moved() : vars, o.env));
     const words = (starts ? startProcessWords(seg, vars, o.env) : undefined) ?? all;
 
     // `for s in a.sh b.sh`: the loop's variable is each of them in turn, kept as one list of words.
@@ -516,7 +554,7 @@ function readCommands(source: string, o: ScanOptions, vars: Vars, nested = 0): S
     // The folder one command is given for itself: `env -C`, `Start-Process -WorkingDirectory`, `start /D`.
     const own1 = all.flatMap((w, i) => (/^(?:-C|--chdir|--directory|-wd|-wo\w*|\/D)$/i.test(w) ? [all[i + 1] ?? ''] : (/^--(?:chdir|directory)=(.+)$/.exec(w)?.slice(1) ?? [])));
     const at = own1.flatMap((w) => resolvePaths(w, dirs.slice(0, 1), o.env, o.platform));
-    commands.push({ seg, piped, words, own, dirs: at.length ? [...at, ...dirs] : dirs, vars: new Map(vars) });
+    commands.push({ seg, piped, words, own, dirs: at.length ? [...at, ...dirs] : dirs, vars: varsNow() });
   }
   return commands;
 }
@@ -559,8 +597,9 @@ function programAt(words: string[]): { at: number; launcher: string } {
 }
 
 function scanText(source: string, o: ScanOptions, depth: number, visited: Set<string>, out: Found, parentVars: Vars): void {
-  if (depth > 6) return;
-  const commands = readCommands(source, o, new Map(parentVars));
+  if (depth > 6 || o.budget.commands <= 0) return;
+  const commands = readCommands(source, o, new Scope(parentVars));
+  o.budget.commands -= commands.length;
   const everywhere = [...new Set(commands.flatMap((c) => c.dirs)), ...resolvePaths('/tmp', [], o.env, 'win32')];
   // The markers are read on all commands together: a script may set FFU_VSYNC or build its argument list away from the launch.
   const uncapped = UNCAPPED_OR_TIMING_MARKER.test(commands.map((c) => withoutHeld(c.own)).join(' '));
@@ -573,16 +612,19 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     const bare = exe.replace(/[\\/]+$/, '');
     const base = baseOf(bare).toLowerCase();
     const game = PLAYER_BINARY.test(bare);
-    out.gpuLaunch ??= game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`;
-    if (!isHeld(own)) out.loose = true;
-    if (/^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base) ? written : value || isLoad(own)) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
+    const drawless = /^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base);
+    if (!drawless) {
+      out.gpuLaunch ??= game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`;
+      if (!isHeld(own)) out.loose = true;
+    }
+    if (drawless ? written : value || isLoad(own)) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
   };
 
   // Python and Node code names the program in a list or a string, not as a command.
   if (o.file && CODE_EXT.test(o.file)) {
     const exe = CODE_START.test(source) ? clientExeIn(source) : undefined;
     if (exe) client(exe, flat(source), CODE_VALUE_MARKER.test(source));
-    if (JS_EXT.test(o.file)) return;
+    return;
   }
 
   /** Scan another text as part of this one: code in a command, or a script's. */
@@ -757,7 +799,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
         fileText(rest.join(' '));
         return;
       }
-    } else if (SCRIPT_EXT.test(prog) || ((/[\\/]/.test(prog) || inCmd) && !/\.exe$/i.test(prog) && !/^(?:\/usr)?\/s?bin\//.test(prog) && !isFfuClientBinary(prog) && !PLAYER_BINARY.test(prog))) script = prog;
+    } else if (SCRIPT_EXT.test(prog) || ((/[\\/]/.test(prog) || (inCmd && !READERS.test(progBase) && findScript(prog, c.dirs, o))) && !/\.exe$/i.test(prog) && !/^(?:\/usr)?\/s?bin\//.test(prog) && !isFfuClientBinary(prog) && !PLAYER_BINARY.test(prog))) script = prog;
 
     // A command inside a command: `flock l bash go.sh`, `xargs ./go.sh`, `find -exec`, cmd's `for ... do` and `if exist`.
     const runs = WRAPPERS.test(progBase) || (o.cmd === true && launcher === 'if');
@@ -785,7 +827,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     }
     const dirs = [...c.dirs, ...everywhere, ...(o.file ? [path.dirname(o.file)] : [])];
     // A loop's variable holds each of its scripts.
-    const hits = [script, ...(/\s/.test(script) ? script.split(/\s+/) : [])].flatMap((name) => findScript(name, dirs, o) ?? []);
+    const hits = [script, ...(/\s/.test(script) ? script.split(/\s+/).filter((w) => SCRIPT_EXT.test(w)) : [])].flatMap((name) => findScript(name, dirs, o) ?? []);
     const base = baseOf(script);
     const exeRun = () => {
       if (exeArg && isLoad(own)) out.loadOrUncapped ??= `a script running uncapped/timing \`${exeBase}\``;
@@ -853,6 +895,9 @@ function takeStoredText(cmd: string, written: Map<string, string>): string {
 const HEREDOC_LEFT = /\b(?:cat|tee)\b[^\n]*<</;
 
 const MAX_SCRIPT_BYTES = 1_000_000;
+/** The most one check does: it runs before every shell command. What lies past it counts as a script that cannot be read. */
+const MAX_COMMANDS = 20_000;
+const MAX_LOOKUPS = 1_500;
 
 /** Detect game/FFU GPU launches and uncapped/load/bench runs in a shell command and its invoked scripts. */
 export function detectWorkload(
@@ -871,12 +916,20 @@ export function detectWorkload(
         return undefined;
       }
     });
+  const seen = new Map<string, string | undefined>();
+  const readOnce = (p: string) => {
+    if (!seen.has(p)) {
+      if (seen.size >= MAX_LOOKUPS) return undefined;
+      seen.set(p, readFile(p));
+    }
+    return seen.get(p);
+  };
   const out: Found = {};
   const env = Object.fromEntries(Object.entries(o.env ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
   const written = new Map<string, string>();
   // cygpath's `-m` is no commit message, whose text is taken out.
   const said = cmd.replace(/\b(cygpath|wslpath)((?:\s+-\w+)*?)\s+-m\b/g, '$1$2 -w');
-  scanText(takeStoredText(said, written), { platform, dirs: o.cwd ? [o.cwd] : [], env, readFile, written }, 0, new Set(), out, new Map());
+  scanText(takeStoredText(said, written), { platform, dirs: o.cwd ? [o.cwd] : [], env, readFile: readOnce, written, budget: { commands: MAX_COMMANDS } }, 0, new Set(), out, new Map());
   delete out.loose;
   return out;
 }
