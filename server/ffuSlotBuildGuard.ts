@@ -2,7 +2,7 @@
  * w5920 (the enforce step of w5885; lothsahn: "Update instructions so workers block on those slots instead of doing builds in
  * temp directories to workaround and causing space issues"). A worker that holds no ffu slot and runs cargo build, test,
  * check, clippy, run, bench or nextest on ffu outside `<root>/ffu-sandboxes` is refused in the PreToolUse guard
- * (server/guard.ts), and told to wait for a slot: `ffu-slot take --wait 9 --branch <b>`, or a wake_me check-in.
+ * (server/guard.ts), and told to wait for a slot: `ffu-slot take --wait 9 --branch <b>`, or blocked_on with ffu_slot: true (w10898).
  * w5885's warn stage (server/ffuSlotBuildHook.ts, #1299) noted the same commands after they ran; it now uses this file's
  * matcher too, so a note and a refusal always agree.
  *
@@ -415,7 +415,7 @@ export function ffuSlotRefusal(build: FfuBuild): string {
     `w5920: refused: \`${build.text}\` builds ffu outside an ffu slot${build.dir ? ` (in ${build.dir.replace(/\\/g, '/')})` : ''}, and you hold none. ` +
     `ffu builds only in a slot, whose warm target is shared: take one with \`eval "$(ffu-slot take --branch ${branchHint})"\`, ` +
     `then build in its checkout, chained with \`&&\` (a failed take prints \`false\`, which stops the chain). If none is free (exit 4), wait for one: \`ffu-slot take --wait 9 --branch ${branchHint}\` ` +
-    `(it looks every 30 s), or set a wake_me check-in, end your turn and take again. Never build ffu in your temp folder or a ` +
+    `(it looks every 30 s), or call blocked_on with ffu_slot: true, end your turn and take when resumed. Never build ffu in your temp folder or a ` +
     `clone of your own: their targets filled LothDesktop on 2026-11-25 (w5885). A light clone with no cargo build is fine. ` +
     `ff-factory docs/ffu-sandboxes.md.`
   );

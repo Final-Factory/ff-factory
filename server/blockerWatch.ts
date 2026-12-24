@@ -119,6 +119,8 @@ export interface BlockerWatchDeps {
   workerAway?: (sessionId: string) => string | undefined;
   /** Whether a Claude account's meters are clear (by its email or label); undefined when unknown. */
   usageClear?: (account: string) => boolean | undefined;
+  /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
+  ffuSlot?: BlockerFacts['ffuSlot'];
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (Machines.diskRoom); undefined when unknown. */
   disk?: (machineId: string) => { freeBytes: number; warnGB: number } | undefined;
   /** When the nightly lab last posted its results (ms). */
@@ -1166,6 +1168,7 @@ export class BlockerWatch {
       ...(this.d.workerAway ? { workerAway: this.d.workerAway } : {}),
       ...(this.d.usageClear ? { usageClear: this.d.usageClear } : {}),
       ...(this.d.disk ? { disk: this.d.disk } : {}),
+      ...(this.d.ffuSlot ? { ffuSlot: this.d.ffuSlot } : {}),
       nightlyAt: this.d.nightlyAt?.(),
       ci: (ref, head) => ci.get(ciKey(ref, head)),
       ciUnreadable: (ref) => {

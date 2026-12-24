@@ -1,5 +1,6 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { isFfuCargoWork } from '../shared/capacity.ts';
+import { slotWaitsOf } from './ffuSlotWait.ts';
 import { priorityRank, WORK_OPEN, type HeldCheckIn, type SessionStatus, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
@@ -147,6 +148,11 @@ export interface SessionOwner {
    * all in it is pushed and no build runs there (machine/ffuSlots.ts slotFree). Absent from an older portal: the older rules hold.
    */
   ciWait?: true;
+  /**
+   * w10898: since when (ISO) it sleeps in this machine's ffu slot line, or was just resumed for a slot there (server/ffuSlotWait.ts):
+   * its place is kept and no worker behind it takes the slot. Absent from an older portal.
+   */
+  slotWait?: string;
 }
 
 /**
@@ -171,6 +177,11 @@ export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: strin
   return ownersIn(resumableIndex(work), sessions);
 }
 
+const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string } => {
+  const w = slotWaitsOf(mine, Date.now()).find((x) => x.session === session);
+  return w ? { slotWait: w.since } : {};
+};
+
 /** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */
 export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionStatus }>): Record<string, SessionOwner> {
   const out: Record<string, SessionOwner> = {};
@@ -182,6 +193,7 @@ export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string;
       requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
       // blocked_on is called mid-turn: only once the turn is over (w10898)
       ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
+      ...slotWaitOf(mine, s.id),
     };
   }
   return out;

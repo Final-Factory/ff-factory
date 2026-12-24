@@ -3108,6 +3108,8 @@ export interface WorkItem {
    * waiting to fire, no message waiting for a sandbox), and tells the dispatcher after a few tries.
    */
   gateResumes?: GateResume[];
+  /** w10898: the workers resumed for an ffu build slot: it stays set aside for each for SLOT_GRANT_MS (server/ffuSlotWait.ts). `since`: when its wait began. */
+  slotGrants?: { session: string; machine: string; since: string; at: string }[];
   /**
    * w5328: the computers a gate resume must run on, set when a worker's blocked_on deploys:[<machine>] cleared and none of the
    * named machines is the worker's own (w5319 waited on m5's update from lothdesktop, and its check after it is m5's). The
@@ -3515,10 +3517,10 @@ export interface WorkPr {
  * (the nightly lab.lock), a time, the CI checks of a pull request, (w754) a pull request merging, or (w2459) enough
  * computers signed in to Steam for a pair run that needs it.
  */
-export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk';
-export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk'];
-/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, so it stays out of the dispatcher's always-loaded schema. */
-export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker');
+export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot';
+export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot'];
+/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
+export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
 
 /** A worker a gate's clearing resumed (w1094, WorkItem.gateResumes). */
 export interface GateResume {
@@ -3541,6 +3543,7 @@ export interface WorkBlocker {
    * ci and pr: the pull request ("owner/repo#123"). time and steam: absent (steam reads the blocked pair run itself).
    * worker (w2476): another worker's session id on the same request, whose DONE for its part or final report clears it.
    * disk (w3338): the machine id whose sandbox volume is low on free space.
+   * ffuslot (w10898): the machine id whose ffu build slots its worker waits in line for (server/ffuSlotWait.ts).
    */
   ref?: string;
   /** request (and a lock some request holds): clears when that request closes as done (`done`, default) or reports. */

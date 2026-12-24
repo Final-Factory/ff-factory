@@ -123,7 +123,7 @@ instead of doing builds in temp directories to workaround and causing space issu
 "Build in your temp folder this time (CARGO_TARGET_DIR="$TMPDIR/ffu-target")", and on LothDesktop on 2026-11-25 five
 workers did (w5478, w5475, w5589, w5775, w5788; their transcripts), while 6d0f156a held slot1 all day doing Unity work.
 Now a worker that gets exit 4 runs `ffu-slot take --wait <minutes> --branch <b>` (it looks every 30 s; keep it under the
-Bash tool's 10 min), or sets a wake_me check-in and ends its turn, then takes again. It never builds ffu in `$TMPDIR`, a
+Bash tool's 10 min), or calls `blocked_on` with `ffu_slot: true` and ends its turn ("Waiting asleep", w10898). It never builds ffu in `$TMPDIR`, a
 clone or a worktree of its own. A light clone with no cargo build, for reading or a `git merge` only, is fine: it holds no
 target (the disk cost was the targets: 15.4 GB in one worker's `$TMPDIR/ffu-target`, w3330).
 
@@ -207,6 +207,23 @@ slot (once the computer has an agent seat for it: w7595's new worker on m5 waite
 hour per waiter, w7622). A worker mid-turn cannot be
 moved, so `take --wait` says once, after 20 min in line, to push its branch, start the wait again in the background
 and end its turn, or end it with a wake_me check-in (its place is kept meanwhile).
+
+**Waiting asleep: `blocked_on` with `ffu_slot: true`** (w10898, lothsahn). On 2026-12-24 two m3 workers that found both slots held
+opened ffu #3412 and #3413 with code nothing had compiled, so CI was the first compile: a plain error there costs a CI run and
+another after the fix, while ffu's CI queue held about 100 pull requests. A worker with ffu code to compile and no slot free
+now ends its turn on that wait and pushes when it has built, linted and tested.
+- **The wait** is a gate of kind `ffuslot` on the worker's own computer, set only by the worker and waited for alone. It is
+  refused to a worker that already holds a slot (it could wait for its own), and where no slots are reported.
+- **Its turn** (`slotTurn`, `server/ffuSlotWait.ts`): free slots go to those just resumed for one, then by priority, then by who
+  asked first, over sleeping and asking workers alike. Low disk, a computer offline or paused, or a report older than the
+  wait never clears it. A day without a slot marks it stuck.
+- **The slot is set aside** for 10 min (`SLOT_GRANT_MS`) from the resume, and counts as taken for a new FFU worker placed there.
+- **The daemon keeps the place**: the clean-up facts name who sleeps (`SessionOwner.slotWait`), so its place outlives the 30 min
+  and a freed slot is held back from those behind it. With the portal's link down, or its word over 15 min old, it holds nothing
+  back. A closed request ends the wait.
+- **Mixed versions**: an older daemon ignores the mark, so a resumed worker may find the slot taken and waits again; an older
+  portal refuses the call, and the worker uses `take --wait` or wake_me as before.
+Test: `server/w10898SlotWait.test.ts`.
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command
@@ -484,8 +501,8 @@ nobody cleans up. No build work at all on a computer is its `noBuildWork` settin
 
 **A cargo build of ffu outside a slot is refused** (w5920, the enforce step after w5885's warn stage; `server/ffuSlotBuildGuard.ts`
 in the PreToolUse guard). A worker that holds no slot and runs `cargo build`, `test`, `check`, `clippy`, `run`, `bench`,
-`nextest`, `doc`, `rustc`, `fix` or `install --path` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or set a wake_me
-check-in and take again, whatever its target: the w4258 guard's old fallback, "a worker with no slot still builds in its
+`nextest`, `doc`, `rustc`, `fix` or `install --path` on ffu outside `ffu-sandboxes` is refused, and told to run `ffu-slot take --wait 9 --branch <b>` or call `blocked_on`
+with `ffu_slot: true`, whatever its target: the w4258 guard's old fallback, "a worker with no slot still builds in its
 temp folder", is gone. That guard no longer judges a worker with no slot at all, so a temp target for another Rust project
 (`CARGO_TARGET_DIR="$TMPDIR/ffu-target" cargo build` in a probe crate) passes: whether a build is ffu is decided once, from
 the crate's Cargo.toml, not from letters in a path (review w7889). `cargo -C <dir> build` (or `-C<dir>`) is read in that folder.

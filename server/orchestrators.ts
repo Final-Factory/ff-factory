@@ -125,7 +125,8 @@ import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOw
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import type { AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import { SLOT_GRANT_MS } from './ffuSlotWait.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -569,6 +570,8 @@ export interface OrchestratorsDeps {
   machineOnline?: (id: string) => boolean | undefined;
   /** w4257: a machine's sandbox volume as a disk gate reads it (Machines.diskRoom); undefined when unknown. */
   machineDisk?: (id: string) => { freeBytes: number; warnGB: number } | undefined;
+  /** w10898: a machine's ffu build slots as its daemon last reported them; undefined when it reported none. */
+  ffuSlots?: (id: string) => FfuSlotsReport | undefined;
   /** w2304: who plays Final Factory on a machine now, or in the grace after (w1894, MachineManager.personPlayOf), as a phrase. */
   personPlaying?: (id: string) => string | undefined;
   /** w2443: why a machine is paused from its tray (pauseWhy), or undefined while it runs. */
@@ -6139,7 +6142,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /** A gate as recorded (w754): the dispatcher's blocker, or a worker's blocked_on. */
   private makeGate(b: Omit<WorkBlocker, 'at' | 'by' | 'sha'>, at: string, by: string): WorkBlocker {
-    const ref = b.kind === 'request' || b.kind === 'machine' || b.kind === 'deploy' || b.kind === 'disk' ? b.ref?.trim().toLowerCase() : b.ref?.trim();
+    const ref = b.kind === 'request' || b.kind === 'machine' || b.kind === 'deploy' || b.kind === 'disk' || b.kind === 'ffuslot' ? b.ref?.trim().toLowerCase() : b.ref?.trim();
     const sha = b.kind === 'deploy' ? this.d.deploySha?.(ref) : undefined;
     return {
       kind: b.kind,
@@ -6246,6 +6249,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const owner = this.gateOwner(w, gates);
     if (!owner) return [];
     const sid = owner.sid;
+    // w10898: the slot it is resumed for stays its for a while, so the next look gives it to nobody else.
+    const slot = gates.find((g) => g.kind === 'ffuslot' && g.ref && g.ref === this.store.sessions.get(sid)?.machineId?.toLowerCase());
+    if (slot) w.slotGrants = [...(w.slotGrants ?? []).filter((x) => x.session !== sid && this.now().getTime() - Date.parse(x.at) < SLOT_GRANT_MS), { session: sid, machine: slot.ref!, since: slot.at, at: this.now().toISOString() }];
     // w10144: when a handed-up follow-up clears while the parent worker's machine is offline, do not queue a wake on
     // the offline machine — return [] so unblock hands the parent back to the dispatcher to place on an online machine.
     const isHandUpGate = gates.some((g) => g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase()));
@@ -8513,13 +8519,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   workerBlocked(
     sessionId: string,
-    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> },
+    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; ffuSlot?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> },
   ): string {
     const w = this.workerRequest(sessionId, a.request, 'blocked_on', { reopen: true });
     const what = (a.what ?? '').split(/ +/).join(' ').trim();
     if (!what) throw new Error('say what it waits for (what), for example: w727 PR 1291 and w752 fix merged into master');
     // w1089: a wait for a sandbox, slot, editor or RAM is capacity, which is Queued and done by the send queue, not a block.
-    const capacity = capacityBlockProblem(what, 'worker');
+    const capacity = a.ffuSlot ? undefined : capacityBlockProblem(what, 'worker');
     if (capacity) throw new Error(capacity);
     const now = this.now();
     const asked: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[] = [];
@@ -8547,6 +8553,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const above = diskAboveLine(m, this.d.machineDisk?.(m));
       if (above) throw new Error(`disk: ${above}, above the line a disk wait clears at, so the disk is not low now: carry on with your work and do not end your turn for it (a [disk critical] notice that reached you after the clean-up freed the disk is over)`);
       asked.push({ kind: 'disk', ref: m, what: `free disk space on ${m}` });
+    }
+    // w10898: its place in the ffu slot line of its own computer. Alone: a slot set aside for a worker that still waits on more stands idle.
+    if (a.ffuSlot) {
+      if (asked.length) throw new Error('ffu_slot: wait for the slot alone; wait for the rest once your code is compiled and pushed');
+      const m = this.store.sessions.get(sessionId)?.machineId?.trim().toLowerCase();
+      const report = m ? this.d.ffuSlots?.(m) : undefined;
+      if (!m || !report) throw new Error(`ffu_slot: ${m ?? 'your computer'} has reported no ffu build slots, so none can be waited on: run \`ffu-slot take --wait 9 --branch <your branch>\``);
+      const mine = report.slots.find((s) => s.holder === sessionId);
+      if (mine) throw new Error(`ffu_slot: you hold ${mine.id} on ${m} already${mine.branch ? ` (${mine.branch})` : ''}: build there. For another branch, push this one and run \`ffu-slot release\`, then take again`);
+      asked.push({ kind: 'ffuslot', ref: m, what: `an ffu build slot on ${m}` });
     }
     if (!asked.length) throw new Error('name what it waits for: requests (ids), reports (ids of requests whose worker must report first), prs (owner/repo#123 or a github.com link), deploys ("portal" or a machine id) and/or disk (true: free disk space on your machine). A person is waiting_on_person; a time is wake_me');
     asked[0] = { ...asked[0], what: clip(what, 200) };

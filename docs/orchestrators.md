@@ -1399,7 +1399,7 @@ without one means it is off or failing, worth a person's look.
   `question.at`), stamped `(w3615 repair)`; a question asked after the decision stays.
 - **A worker whose request waits only on other requests or PRs does not poll** (w754; w750's worker polled `gh pr view` every
   20 to 25 minutes with `wake_me`, and a pending check-in made the ledger say Working). Three parts:
-  1. **The signal is structured**: the worker tool `blocked_on` ({requests?, prs?, what, request?}; `Agents.declareBlocked` →
+  1. **The signal is structured**: the worker tool `blocked_on` ({requests?, prs?, ffu_slot?, what, request?}; `ffu_slot`: ffu-sandboxes.md, "Waiting asleep"; `Agents.declareBlocked` →
      `Orchestrators.workerBlocked`) blocks the request on those (`by: worker <id>`; `prs` are `pr` gates), cancels the
      worker's check-in and tells it to end its turn. The dispatcher's `decide_work block` is the other way in. The backstop
      for a lost call is the report's `still open:` line (`BlockerWatch.recordReportedWaits`): a stopped worker's line that

@@ -74,13 +74,25 @@ export function mergePlaces(base: string, waiters: readonly FfuWaiter[]): FfuWai
   });
 }
 
+/** How old the portal's word may be and still keep a sleeping worker's place (the clean-up facts' own freshness). */
+const SLEEP_FACTS_MS = 15 * 60_000;
+
+/**
+ * w10898: whether the portal says this session sleeps in the slot line (SessionOwner.slotWait: its blocked_on for a slot, or its
+ * resume for one a few minutes ago). It counts as asking: its place is kept, and the slot it is resumed for goes to nobody
+ * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume.
+ */
+export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
+  !!facts?.connected && !!facts.owners?.[session]?.slotWait && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
+
 /** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
 export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {
   const holders = st.slots.map((s) => {
     const o = s.holder ? facts?.owners?.[s.holder] : undefined;
     return [s.id, s.holder ?? '', s.branch ?? '', s.freedFrom ?? '', s.holder ? !!facts?.live?.includes(s.holder) : '', o?.requests.map((r) => `${r.id}:${r.status}:${r.with ? 1 : 0}:${r.priority ?? ''}`) ?? ''];
   });
-  return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders]);
+  const asleep = (st.waiters ?? []).filter((w) => facts?.owners?.[w.session]?.slotWait).map((w) => w.session);
+  return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders, asleep]);
 }
 
 /**

@@ -1,0 +1,75 @@
+/**
+ * w10898: a worker with ffu code to compile and no slot free ends its turn (blocked_on with ffu_slot: true) and is resumed when
+ * a slot on its computer is its to take, in its turn. On 2026-12-24 two m3 workers that found both slots held opened ffu PRs
+ * #3412 and #3413 that nothing had compiled, so CI was the first compile.
+ *
+ * The portal keeps the wait (WorkBlocker kind `ffuslot`) and tells the computer's daemon who sleeps in its line
+ * (SessionOwner.slotWait), so the place is kept and a worker behind it does not take the slot first (machine/ffuSlots.ts
+ * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
+ */
+import { ffuSlotFreeOf, ffuWaiterAsking } from '../shared/capacity.ts';
+import { gateSetter, gatesOf } from '../shared/blockers.ts';
+import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
+
+/** How long the slot a resumed worker was told of stays set aside for it: its start and its first take, minutes on a busy computer. */
+export const SLOT_GRANT_MS = 10 * 60_000;
+
+/** A worker asleep in a computer's slot line, or (`granted`) just resumed for a slot it has not taken yet. */
+export interface SlotWait {
+  session: string;
+  machine: string;
+  /** When its wait began (ISO). */
+  since: string;
+  rank: number;
+  granted?: true;
+}
+
+export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {
+  const out: SlotWait[] = [];
+  for (const w of items) {
+    if (!WORK_OPEN.includes(w.status)) continue;
+    const rank = priorityRank(w.priority ?? 'normal');
+    if (w.status === 'blocked' && w.blocked) {
+      for (const g of gatesOf(w)) {
+        const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
+        if (session && g.ref) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+      }
+    }
+    for (const g of w.slotGrants ?? []) {
+      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true });
+    }
+  }
+  return out;
+}
+
+/** Those of `waits` on `machine` that hold no slot in its report: each will take one before a new FFU worker there does. */
+export const slotSleepers = (waits: readonly SlotWait[], machine: string, r: FfuSlotsReport | undefined): string[] =>
+  [...new Set(waits.filter((w) => w.machine === machine.toLowerCase() && !r?.slots.some((s) => s.holder === w.session)).map((w) => w.session))];
+
+/**
+ * Whether a slot on `machine` is `session`'s to take now. The free slots go to those resumed for one that have not taken it
+ * yet, then in the line's own order (priority, then who asked first), over the workers asleep in it and those still asking.
+ * `rankOf`: the priority rank of a session that asks. A report from before the wait says nothing of it: the worker had just
+ * been refused.
+ */
+export function slotTurn(o: { machine: string; session: string; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): { ready: boolean; why: string } {
+  const { report: r, session } = o;
+  const m = o.machine.toLowerCase();
+  if (!r) return { ready: false, why: `${m} has not reported its ffu build slots yet` };
+  const here = o.waits.filter((w) => w.machine === m);
+  const me = here.find((w) => w.session === session && !w.granted);
+  if (!me) return { ready: false, why: `${session} is not in line on ${m}` };
+  if ((Date.parse(r.at) || 0) <= (Date.parse(me.since) || 0)) return { ready: false, why: `${m} has not reported its ffu build slots since the wait began` };
+  const mine = r.slots.find((s) => s.holder === session);
+  if (mine) return { ready: true, why: `it holds ${mine.id} on ${m}` };
+  const holds = new Set(r.slots.map((s) => s.holder));
+  // The daemon's line knows when it first asked, which is before it went to sleep.
+  const first = (s: string, d: string) => Date.parse(r.waiters?.find((w) => w.session === s)?.since ?? d) || 0;
+  const line = [
+    ...here.filter((w) => !holds.has(w.session)).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
+    ...(r.waiters ?? []).filter((w) => !w.disk && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
+  ].sort((a, b) => (a.rank === b.rank ? 0 : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
+  const ahead = line.findIndex((x) => x.session === session);
+  if (ffuSlotFreeOf(r, ahead, o.freeBytes, o.warnGB)) return { ready: true, why: `a build slot on ${m} is set aside for you for ${SLOT_GRANT_MS / 60_000} minutes: run \`eval "$(ffu-slot take --wait 9 --branch <your branch>)"\` first, then build, lint (clippy, tests included) and test before you push` };
+  return { ready: false, why: `no build slot on ${m} is free for it yet (${ahead ? `${ahead} ahead of it in line` : 'it is next in line'})` };
+}
