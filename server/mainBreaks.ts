@@ -57,7 +57,7 @@ export function classifyBreakCause(opts: {
   if (opts.failedTests.length === 0 && !hasCompileFail && opts.jobConclusions.some((c) => c === 'timed_out' || c === 'cancelled')) return 'infrastructure';
 
   // A failed build step with no test to name is main not compiling, as compileError is: no gate's choice of tests missed it (w11155).
-  if (hasCompileFail && opts.failedTests.length === 0) return 'merge-clash';
+  if (hasCompileFail && opts.failedTests.length === 0 && !opts.jobConclusions.includes('timed_out')) return 'merge-clash';
 
   // 3. Merge clash: culprit PR had a green gate against an older base and broke compile or a test that WAS in its gate
   if (opts.culpritPrHadGreenGate && (hasCompileFail || opts.culpritPrGateRanTest === true || opts.culpritPrGateStale)) {
@@ -597,13 +597,19 @@ async function gateOf(
     const ranOn = new Set(legs.map((l) => osOf(l.mode)));
     ranTest = legs.length > 0;
     if (ranTest && test.redOn.size > 0 && ![...ranOn, ...test.redOn].includes(null) && ![...ranOn].some((o) => test.redOn.has(o))) {
+      // A pull request's gate gets an automatic `fp` when the test passes later with its diff unchanged. So does every innocent one
+      // that was red only until main was fixed: no flake, unless it passed on that branch while main was still broken.
       const since = await read(
         `SELECT r.mode FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
-          WHERE t.name = ? AND coalesce(f.label, '') <> 'fp' AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?`,
+          WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
+            AND (coalesce(f.label, '') <> 'fp' OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
+              SELECT 1 FROM results x JOIN runs p ON p.id = x.run_id
+               WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ?)))`,
         test.name,
         repo,
         repo,
         typeof mergedAt === 'string' ? mergedAt : beforeIso,
+        test.until,
         test.until,
       );
       ranTest = since.some((f) => ranOn.has(osOf(f.mode)));

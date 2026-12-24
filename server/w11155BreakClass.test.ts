@@ -33,6 +33,8 @@ async function classOf(o: {
   /** Pull request gates after the merge, on their own branches. */
   later?: Leg[];
   laterAt?: string;
+  /** When that branch passed the test again, its diff unchanged. */
+  laterPass?: { created: string; done: string };
   /** Run the automatic labeller; label every failure `fp`, by hand; or label those of one leg. */
   label?: 'auto' | 'by hand' | { mode: string };
   /** A second red main run, before the fix, and the tests it saw fail again alone. */
@@ -53,7 +55,7 @@ async function classOf(o: {
       h.addRun(
         {
           source: reason === 'pr-gate' ? 'pr-gate' : 'master-batch', key: `leg${++key}`, repo: FFU_REPO, ciRun: runId, attempt: 1, sha: shaOf(pr), mode: leg.mode,
-          started: created, finished: done, ...(reason === 'pr-gate' ? { pr } : {}),
+          started: created, finished: done, branch: reason === 'pr-gate' ? `b${pr}` : 'main', ...(reason === 'pr-gate' ? { pr } : {}),
         },
         [
           ...(leg.failed ?? []).map((name) => ({ name, outcome: 'fail' as const, ms: 1 })),
@@ -85,6 +87,7 @@ async function classOf(o: {
     if (o.later) ciRun(5, 'pr-gate', 3447, o.laterAt ?? at('17:00'), at('19:00'), 'failure', o.later);
     if (o.second) ciRun(7, 'main-batch', 3450, at('18:30'), at('19:10'), 'failure', o.second.red);
     if (o.second?.alone) h.noteReruns(FFU_REPO, 7, 1, JSON.stringify({ passed: {}, failed: o.second.alone }));
+    if (o.laterPass) ciRun(8, 'pr-gate', 3447, o.laterPass.created, o.laterPass.done, 'success', on('gate-Linux'));
     if (o.label === 'auto') assert.ok((await labelFailures(h, async () => [])) > 0);
     else if (o.label) {
       const mode = o.label === 'by hand' ? '%' : o.label.mode;
@@ -94,7 +97,10 @@ async function classOf(o: {
     }
     if (o.fixNamesCulprit) merged(3480, at('19:30'), { prs: [CULPRIT], tests: ['limited_checks'], compile: false });
     ciRun(6, 'main-batch', 3480, at('20:00'), at('21:00'), 'success', [{ mode: 'test-Windows', passed: [LIMITED] }]);
-    const { breaks } = await deriveMainBreaks(h, FFU_REPO, at('00:00'), at('23:00'), async (sql, ...args) => h.all(sql, ...args));
+    const { breaks } = await deriveMainBreaks(h, FFU_REPO, at('00:00'), at('23:00'), async (sql, ...args) => {
+      for (const step of h.all(`EXPLAIN QUERY PLAN ${sql}`, ...args)) assert.doesNotMatch(String(step.detail), /^SCAN /, sql);
+      return h.all(sql, ...args);
+    });
     assert.equal(breaks.length, 1);
     return { cause: breaks[0]!.cause, pr: breaks[0]!.pr };
   } finally {
@@ -168,4 +174,17 @@ test('a build step that failed with no test to name is a clash with or without a
   assert.equal(classifyBreakCause(build), 'merge-clash');
   assert.equal(classifyBreakCause({ ...build, machineKill: true }), 'infrastructure');
   assert.equal(classifyBreakCause({ ...build, failedTests: [{ name: LIMITED, label: null }] }), 'gate-missed');
+});
+
+test('a later gate red on the gate\'s OS only until main was fixed is no flake, whatever the labeller says; one that passed while main was broken is', async () => {
+  const named = { red: redOnWindows, fixNamesCulprit: true, gate: on('gate-linux-Linux'), later: [{ mode: 'gate-Linux', failed: [LIMITED] }], label: 'auto' as const };
+  assert.equal((await classOf({ ...named, laterPass: { created: at('21:30'), done: at('22:00') } })).cause, 'merge-clash');
+  assert.equal((await classOf({ ...named, laterPass: { created: at('19:05'), done: at('19:20') } })).cause, 'gate-missed');
+  // A failure there after main was fixed is another matter.
+  assert.equal((await classOf({ ...named, label: undefined, laterAt: at('20:30') })).cause, 'gate-missed');
+});
+
+test('a build step that ran out of time is not main failing to compile', () => {
+  const gate = { culpritPrGateRanTest: null, culpritPrHadGreenGate: false, culpritPrGateStale: false };
+  assert.equal(classifyBreakCause({ failedTests: [], failedSteps: [{ category: 'compile', name: 'clippy' }], jobConclusions: ['timed_out'], ...gate }), 'gate-missed');
 });
