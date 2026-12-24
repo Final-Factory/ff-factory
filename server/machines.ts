@@ -2509,7 +2509,7 @@ export class MachineManager {
    * purpose, its sandbox released or due to be, moved to another computer).
    */
   private heldStart(s: SessionHandle): boolean {
-    return !s.info.turns && !s.info.releaseDue && !s.info.placeReleased && !isMidTurn(s.info) && this.sessions.hasQueued(s.info.id);
+    return s.info.kind === 'worker' && !s.info.turns && !s.info.releaseDue && !s.info.placeReleased && !isMidTurn(s.info) && this.sessions.hasQueued(s.info.id);
   }
 
   /**
