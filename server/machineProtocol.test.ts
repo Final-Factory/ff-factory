@@ -302,12 +302,15 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10899 (no bump): `ffu_slot_count` (portal to daemon, new): how many ffu build slots the computer may have, sent at each connect
 // and when the setting changes. An older daemon's switch has no such case and drops it: it keeps 4, and the portal reads its
 // report under the count. An older portal never sends it: the daemon keeps the count its file holds, or 4.
+// w10894 (no bump): `agentLimit?: number` on `welcome` (portal to daemon, optional): the machine's one agent limit, every agent one
+// slot. An older daemon ignores it and doubles maxSessions for light agents, so it is only laxer than its portal, which holds
+// the limit; an older portal omits it and the daemon keeps that portal's total (shared/agentBudget.ts limitOfWelcome).
 // w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
 // both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
 // portal sends neither.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
-const DECIDED = { protocol: 9, fingerprint: 'd754f471b0dfc894' };
+const DECIDED = { protocol: 9, fingerprint: '614436798c3be252' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -51,6 +51,8 @@ on:
       - 'scripts/worker/elevatedRun.ts'
       - 'scripts/worker/elevatedCheck.ts'
       - 'scripts/worker/portalSsh.ts'
+      - 'server/cellUpdate.ts'
+      - 'server/cellUpdateLookup.test.ts'
       - 'server/cleanup.test.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'

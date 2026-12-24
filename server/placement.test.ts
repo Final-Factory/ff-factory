@@ -10,7 +10,7 @@ import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadTex
  */
 
 const GB = 1024 ** 3;
-const BEAST: Computer = { id: 'beast', online: true, live: 7, midTurn: 5, maxAgents: 6, sandboxes: 5, maxSandboxes: 5, freeSandboxes: 0, memUsedBytes: 55 * GB, memTotalBytes: 64 * GB, editors: 2, maxEditors: 3 };
+const BEAST: Computer = { id: 'beast', online: true, live: 7, midTurn: 5, maxAgents: 12, sandboxes: 5, maxSandboxes: 5, freeSandboxes: 0, memUsedBytes: 55 * GB, memTotalBytes: 64 * GB, editors: 2, maxEditors: 3 };
 const LOTH: Computer = { id: 'lothdesktop', online: true, live: 2, midTurn: 1, maxAgents: 5, sandboxes: 3, maxSandboxes: 5, freeSandboxes: 2, memUsedBytes: 30 * GB, memTotalBytes: 64 * GB, editors: 1, maxEditors: 2 };
 /** Both idle: no agents, sandboxes free, RAM mostly free. */
 const idle = (id: string, maxAgents: number): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents, sandboxes: 2, maxSandboxes: 5, freeSandboxes: 2, memUsedBytes: 16 * GB, memTotalBytes: 64 * GB, editors: 0, maxEditors: 2 });
@@ -78,7 +78,7 @@ test('w416: BEAST full (the 05:22 numbers): busy, LothDesktop is next, and the c
   assert.equal(roomOf(BEAST), 0);
   const lines = capacityLines([BEAST, LOTH]);
   assert.match(lines[0], /^## Capacity/);
-  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 7 live agents of 6 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 6 mid-turn)');
+  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 7 live agents of 12 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 12 mid-turn)');
   assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 2 live agents of 5 \(1 mid-turn\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
   assert.equal(lines[3], 'Next new game-repo work: lothdesktop (the only one with room; beast is busy).');
   assert.match(placementHint('beast', [BEAST, LOTH]) ?? '', /^ Note: beast is busy \(RAM 86% used; no free sandbox .*\); the next new game-repo work goes to lothdesktop/);
@@ -101,7 +101,7 @@ test('w10397: a computer at full CPU with half its agents mid-turn takes no new 
 test('w416: each reason alone makes a computer busy: its agent limit, RAM at the line, no sandbox to use or make', () => {
   const ok: Computer = { ...BEAST, live: 3, memUsedBytes: 40 * GB, freeSandboxes: 1 };
   assert.equal(hasRoom(ok), true);
-  assert.deepEqual(busyReasons({ ...ok, live: 6, midTurn: 6 }), ['6 agents mid-turn of 6'], 'at the limit is busy');
+  assert.deepEqual(busyReasons({ ...ok, live: 12, midTurn: 12 }), ['12 agents mid-turn of 12'], 'at the limit is busy');
   // w1983 (BEAST at 03:50Z on 2026-10-24: "9 live agents of 6", 3 mid-turn, beast/slot4 free): idle agents between turns
   // do not fill the cap, as start_agent's gate (machines.ts capFull) does not count them either.
   assert.deepEqual(busyReasons({ ...ok, live: 9, midTurn: 3 }), [], 'idle workers between turns leave room');
@@ -183,7 +183,7 @@ test('w615: a machine whose GPU Whisper is loaded says how much VRAM it holds; u
   assert.deepEqual(voiceVram({ state: 'ready' }), {});
   assert.deepEqual(voiceVram(undefined), {});
   const lines = capacityLines([{ ...BEAST, voiceVramMiB: 1161 }, LOTH]);
-  assert.match(lines[1], /; editors 2 of 3; Whisper holds ~1\.1 GB VRAM \(unloaded for the editors when VRAM runs short\); agent slot: free \(5 of 6 mid-turn\)$/);
+  assert.match(lines[1], /; editors 2 of 3; Whisper holds ~1\.1 GB VRAM \(unloaded for the editors when VRAM runs short\); agent slot: free \(5 of 12 mid-turn\)$/);
   assert.doesNotMatch(lines[2], /Whisper/);
 });
 

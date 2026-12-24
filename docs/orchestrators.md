@@ -2023,7 +2023,8 @@ their wait one by one while their workers' computer was on hold; nobody set them
 again the merge-on-green CI wait each request's worker last set itself, read from its transcript (`server/ciRequeue.ts`), with
 all of `blocked_on`'s checks. It takes its old place, because the queue remembers a run it cancelled for 7 days. Nobody is
 resumed and nothing jumps the order. A request is left out, with why, when it is not active, waits on something else, its worker
-is running or was sent a message since, its last wait had no merge on green, or the pull request conflicts, is closed or has a
+is running or was sent a message since (FF Factory's own notices the worker answered with the same "still open: blocked on CI on"
+line do not count; a person's or an orchestrator's does, delivered or not), its last wait had no merge on green, or the pull request conflicts, is closed or has a
 head that is neither the one the queue cancelled nor the queue's own merge of the trunk on it. Check for a stated hold ("do not merge") first: the tool cannot.
 
 **Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
@@ -4184,7 +4185,7 @@ to do; ignore this reminder" notes, so no past wake had failed to fire and no re
 
 **The limits count agents mid-turn, nothing else** (w384, 2026-10-04: a follow-up to an idle worker was refused with
 "already 6 agents running" while six idle workers held every slot). A machine's
-agent cap (`max_sandbox_agents`: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
+agent cap (`machine_settings` `agentLimit`, w10894: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
 limit of its own since w510: it runs no workers, and `limits.maxSessions` is retired) count sessions that are
 running, starting or waiting for a permission answer (`isMidTurn`, `server/sessions.ts`). An idle session, its process up
 or not, takes no slot. Orchestrators never count. The Unity editor limits are unchanged.

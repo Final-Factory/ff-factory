@@ -1,42 +1,34 @@
 import type { MachineStats } from './types.ts';
 
 /**
- * w9530: separate light-agent concurrency headroom and queue-wait exclusion so lightweight agent-only
- * work (light agent folders, ~0.7 GB RAM peak measured on m5) and workers sitting idle in local resource
- * queues (ffu-slot, bench, Unity slot) do not block game sandboxes or new agent-only work while machines
- * have real CPU, RAM and editor headroom.
+ * What a computer's agent limit counts (w10894): every agent mid-turn there takes one slot, in a game sandbox, in a light
+ * agent folder or standing. Not counted: a session that only waits its turn in a local queue (w9530: ffu-slot, bench, a
+ * Unity slot). Unity editors, game sandboxes, FFU build slots, CI runners and the CPU, RAM and disk rules have limits of
+ * their own, so an editor-heavy load is held by those, not by a second agent limit.
  *
- * Shared between the portal (server/machines.ts, server/agents.ts, server/placement.ts) and the daemon
- * (machine/daemon.ts, machine/sandboxes.ts) so both sides always agree on the effective cap and counts.
+ * Shared between the portal (server/machines.ts, server/agents.ts, server/placement.ts) and the daemon (machine/daemon.ts).
  */
 
 /** Active ffu-slot waiter freshness window (matches machine/ffuSlots.ts WAITER_ACTIVE_MS). */
 export const FFU_WAITER_ACTIVE_MS = 3 * 60_000;
 
-/**
- * Total mid-turn agent multiplier for multi-slot machines whose daemon supports light agent folders
- * (w5924) and the w9530 light-agent cap (`hello.lightCap`).
- *
- * Sized from measured m5/beast headroom: light-folder workers peak at ~0.7 GB RAM (vs. 8-12 GB for a
- * Unity editor) and spend most of their turn waiting on model responses or external tools. Heavy
- * game-sandbox workers remain capped at `baseCap` (and gated by free sandboxes, editors and 85% RAM);
- * light-agent headroom above `baseCap` is additionally gated by RAM (85% burst pause, 95% hard stop).
- * One-slot machines (`baseCap <= 1`, e.g. lothlaptop) stay at `baseCap` to preserve w1832/w2055 rules.
- */
-export const LIGHT_CAP_MULTIPLIER = 2;
-
 /** RAM %, above which no new agent-only work starts at all (hard safety ceiling against OOM). */
 export const AGENT_RAM_CRITICAL_PCT = 95;
 
 /**
- * Total mid-turn agent cap across game sandboxes, light agent folders, and standing agents.
- * Returns `baseCap * LIGHT_CAP_MULTIPLIER` when the machine has `lightCap` and `baseCap >= 2`,
- * otherwise `baseCap` unchanged.
+ * How many agents may be mid-turn before a computer at 85% RAM takes no more agent-only work: half its agent limit, at
+ * least 2. It is where light work already paused before w10894 (above the limit without the doubling).
  */
-export function totalAgentCap(baseCap: number, lightCap: boolean): number {
-  if (!lightCap || baseCap < 2) return baseCap;
-  return baseCap * LIGHT_CAP_MULTIPLIER;
-}
+export const ramPauseAt = (agentLimit: number): number => Math.max(2, Math.ceil(agentLimit / 2));
+
+/**
+ * The agent total a portal from before w10894 runs a computer by, from the base limit it sends: doubled from 2 up (w9530's
+ * room for light agents). Only for an older portal's welcome (machine/daemon.ts).
+ */
+export const legacyAgentTotal = (base: number): number => (base < 2 ? base : base * 2);
+
+/** The agent limit a daemon holds: the one its portal's welcome names (w10894), or the total an older portal meant. */
+export const limitOfWelcome = (w: { agentLimit?: number; maxSessions: number }, hasPool: boolean): number => w.agentLimit ?? (hasPool ? legacyAgentTotal(w.maxSessions) : w.maxSessions);
 
 /**
  * Sessions currently waiting in a local resource queue on a machine (doing no CPU/build work):

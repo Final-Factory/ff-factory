@@ -327,3 +327,49 @@ test('w10758: the finished-CI sweep leaves a PR held for a grouped recheck block
     clock += 2 * 60_000;
   }
 });
+
+test('w10758: a pair whose run does not cover the merge is no recheck: the PR gets its solo check even one below the cap', async (t) => {
+  const { store, o } = setup(t);
+  const merged: string[] = [];
+  mergeOnGreenArm(o, () => true);
+  const ref = 'Final-Factory/ffu#3251';
+  const head = '2222222222222222222222222222222222222222';
+  putRequests(store, [
+    {
+      id: 'w9004',
+      title: 'ffu pr',
+      status: 'blocked',
+      blocked: { kind: 'ci' as const, ref, head, what: 'CI', by: 's1', at: new Date().toISOString(), mergeOnGreen: { head, headRef: 'w10471', rechecks: 1, session: 's1', report: 'DONE: w9004\nLearned: nothing new' } },
+    },
+  ]);
+  let verified = 0;
+  const solo: string[] = [];
+  const watch = new BlockerWatch({
+    store,
+    orchestrators: o,
+    prHealth: async () => ({ state: 'open', head, headRef: 'w10471', headRepo: 'Final-Factory/ffu' }),
+    ci: async () => ({ done: true, green: true, head, text: 'all green' }),
+    freshCheck: async (r) => {
+      solo.push(r);
+      return { action: 'recheck', newHead: '3333333333333333333333333333333333333333', crates: ['ffu-client'], why: 'main moved in ffu-client' };
+    },
+    merge: async (r) => {
+      merged.push(r);
+    },
+    groupedRecheck: {
+      enabled: () => true,
+      tick: async () => {},
+      status: () => (verified ? 'solo' : 'ready'),
+      verifyReadyToMerge: async () => {
+        verified++;
+        return { action: 'solo', why: 'its pair partner #3208 did not merge' };
+      },
+      noteMerged: () => {},
+      noteFailedMerge: () => {},
+    } as unknown as GroupedRecheck,
+  });
+  await watch.tick();
+  assert.equal(verified, 1);
+  assert.deepEqual(solo, [ref]);
+  assert.deepEqual(merged, []);
+});

@@ -94,6 +94,19 @@ with `-Priority 4` (Normal in all three); a task registered before that needs no
 
 State and log: `update-all.json` and `update-all.log` beside the list; a lock file there keeps two passes from overlapping.
 
+## The lead's update call (w10801, w10938)
+
+Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell, and the cell starts
+`update-all.ts --only <itself> --immediate` instead of waiting for the next scheduled pass (`server/cellUpdate.ts`).
+
+- **Finding the updater:** the cell looks in each folder above its own for `instances/instances.json`, then `instances.json`,
+  and takes the first list with an instance whose app folder is its own, however deep the cell sits. Only when there is none
+  does it ask Windows for the task `ff-instances-update` (at most 10 s, with the portal running on meanwhile).
+- **When it cannot:** the cell answers 503 with every reason and logs `on-demand update not started: <why>`; the lead logs
+  `POST /internal/cell-update failed (503): <why>`. The scheduled pass still updates the cell.
+- **`answered 404 (cell runs code older than w10801 ...)`** in the lead's log means the cell has no such call at all. Before
+  w10938 a failed lookup was a 404 too, and read as old code (audiology-demo on BEAST, 2026-12-24).
+
 ## A roll that dies in the middle (w7265)
 
 On 2026-11-30 BEAST lost power (Kernel-Power 41) at 17:43Z while the updater was in Lens Scout's web `npm ci`. Nothing on

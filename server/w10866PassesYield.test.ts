@@ -7,7 +7,7 @@ import { BlockerWatch } from './blockerWatch.ts';
 import { putRequests, setup, T0 as KIT_T0 } from './orchestratorsTestKit.ts';
 import { PlaceAgain, RELEASE_AFTER_MS } from './placeAgain.ts';
 import type { Pressure } from './priorityReclaim.ts';
-import { runSliced, runWhole } from './slices.ts';
+import { LET_GO, runSliced, runWhole } from './slices.ts';
 import type { Machine, MachineSandbox, SessionInfo, WorkItem, WorkPriority } from '../shared/types.ts';
 
 const NOW = Date.parse('2026-12-24T05:00:00Z');
@@ -35,6 +35,10 @@ test('w10866: runSliced gives each stretch its own scope, and the loop goes free
   seen.length = 0;
   scope = 0;
   assert.equal(await runSliced(steps(), Infinity, within), 'a1,b1,c1');
+  // LET_GO ends a stretch with budget left.
+  let n = 0;
+  await runSliced((function* () { yield; yield LET_GO; yield; })(), Infinity, (fn) => (n++, fn()));
+  assert.equal(n, 2);
 });
 
 // ---- The blocker watch ----
@@ -251,6 +255,18 @@ test('w10866: a sandbox picked for queued work is left alone when that work star
   assert.deepEqual(taken(await rig().p.tickSliced(-1)), ['m5/slot1', 'm5/slot2'], 'nothing changed: as whole');
   assert.deepEqual(taken(await rig((_r, queued) => void queued.clear()).p.tickSliced(-1)), ['m5/slot1'], 'w2 started elsewhere');
   assert.deepEqual(taken(await rig((_r, _q, prio) => void (prio.b = 'high')).p.tickSliced(-1)), ['m5/slot1'], 'its own work is as urgent now');
+});
+
+test('w10866: the release pass reads what presses, reads it again and acts in three stretches, however much budget is left', async () => {
+  const reads: number[] = [];
+  const r = releaseRig(far, { pressure: () => (reads.push(r.scopes()), [want('w1')]), prio: { a: 'low', b: 'low', c: 'low' }, queued: new Set(['w1']) });
+  await r.p.tickSliced(Infinity);
+  assert.deepEqual(reads, [1, 2]);
+  assert.equal(r.scopes(), 3);
+  // Closed between the two readings: nothing is picked or released.
+  const c = releaseRig(far, { pressure: () => (meanwhile(() => c.p.close()), [want('w1')]), prio: { a: 'low', b: 'low', c: 'low' }, queued: new Set(['w1']) });
+  assert.deepEqual(await c.p.tickSliced(Infinity), []);
+  assert.equal(c.sessions.get('a')!.placeReleased, undefined);
 });
 
 test('w10866: a release pass asked for during one runs after it, and none goes on once the portal closes', async () => {

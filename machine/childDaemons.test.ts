@@ -124,7 +124,7 @@ async function portal(t: { after: (fn: () => void | Promise<void>) => void }, na
 function cellDeps(p: Awaited<ReturnType<typeof portal>>, project: string): CellMachineDeps {
   return {
     has: (id) => p.store.machines.has(id),
-    register: (id, cap) => p.mm.register({ id, host: id, purpose: `assigned to ${project} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: p.url, noSsh: true, maxSandboxAgents: cap }).token,
+    register: (id, cap) => p.mm.register({ id, host: id, purpose: `assigned to ${project} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: p.url, noSsh: true, agentLimit: cap }).token,
     issue: (id) => issueMachineToken(p.dataDir, id),
     revoke: (id) => revokeMachineToken(p.dataDir, id),
     log: () => undefined,
