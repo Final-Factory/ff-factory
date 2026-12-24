@@ -1349,6 +1349,9 @@ cell until that repo has a home the VM reaches.
     project's first /for-me, the reload's layout shift), `speed-tabs` (each project tab to its page and chat up, back to
     All projects, Portal settings to its sheet with `--owner`) and `speed-chat` (All projects chat: Send to the message on
     screen, and to the probe's answer). A project that is down is named, not timed. Helpers: e2e/probe/speedMeasure.ts.
+  `views` (w10824): the hub's own ledger (Dispatcher), machines (Overview), chat and Settings, each opened 10 times and timed the
+    same way, and every browser error on the way (uncaught, console, a script or style that did not load): one fails it. CI runs
+    the same check against its own portal (e2e/viewsProbe.spec.ts; e2e/probe/viewsCheck.ts).
   `look` (w8988, the live re-probe after w8938's fixes), run as a member or with `--owner` (who manages the portal: the
     Settings gear): the All projects view 2 s after it opens, as it comes and with one project's read held back 8 s in
     the browser (what answered shows, the late one is named); the tab bar at rest, after one tap on its arrow and on a
