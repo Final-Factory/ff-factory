@@ -14,6 +14,7 @@ import { agentLimitRefusal } from '../machine/sandboxes.ts';
 import { legacyAgentTotal, limitOfWelcome } from '../shared/agentBudget.ts';
 import { parseMachineConfig, sanitizeMachineConfigReport } from '../shared/machineConfig.ts';
 import { LOTH, twoComputers } from './orchestratorsTestKit.ts';
+import { startTestMachine } from './testMachine.ts';
 import type { Config } from './config.ts';
 import type { Machine, SessionInfo } from '../shared/types.ts';
 
@@ -319,4 +320,29 @@ test('w10894: a machine.json with the retired key is still read, and the portal 
 test('w10894: the size classes of the numbers lothsahn gave', () => {
   const at = Object.fromEntries(Object.entries(FLEET).map(([id, f]) => [id, classOf({ maxAgents: f.limit })]));
   assert.deepEqual(at, { beast: 'xlarge', biscuit: 'large', lothdesktop: 'xlarge', m3: 'medium', m5: 'large', lothlaptop: 'medium' });
+});
+
+test('w10894: one placement pass counts the running agents of every computer in one walk of the sessions, not one per computer', async (t) => {
+  const env = await twoComputers(t);
+  const all = env.sessions.sessions;
+  const values = all.values.bind(all);
+  const walksOf = (fn: () => unknown) => {
+    let walks = 0;
+    all.values = () => (walks++, values());
+    try {
+      fn();
+    } finally {
+      all.values = values;
+    }
+    return walks;
+  };
+  const two = walksOf(() => env.agents.places());
+  for (const id of ['third', 'fourth', 'fifth']) {
+    const m = await startTestMachine(env.machines, { id, sandboxes: ['slot1'] });
+    env.closers.push(() => m.stop());
+  }
+  const places = env.agents.places();
+  assert.equal(places.length, 5);
+  assert.equal(walksOf(() => env.agents.places()), two);
+  for (const p of places) assert.equal(p.running, env.machines.runningOn(p.id), p.id);
 });
