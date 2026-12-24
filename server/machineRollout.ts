@@ -146,6 +146,8 @@ export interface RolloutHost {
   childManaged?(id: string): boolean;
   /** The installer's form over the daemon's link, to the deployed commit: its update job's report (server/machines.ts linkUpdate). */
   linkUpdate?(id: string, form: 'update' | 'tools', commit: string, timeoutMs?: number): Promise<LinkUpdateReport>;
+  /** w11146: the commit the portal's own checkout is at. */
+  portalCommit?(): Promise<string | undefined>;
   /** w11146: back over the daemon's link to the commit recorded for it (verifiedOf); machines.ts refuses any other. */
   linkRollback?(id: string, commit: string): Promise<LinkUpdateReport>;
   /** Send the report to a person's orchestrator, or (no person) the dispatcher. */
@@ -203,6 +205,8 @@ export interface MachineOutcome {
   rollbackError?: string;
   /** w11146: its Claude check and its rollback both failed: when it was last looked at, and how often since. */
   recheck?: { at: string; tries: number };
+  /** w11146: its Claude check has begun and not ended: a portal that starts again meanwhile runs it again. */
+  checkDue?: boolean;
   /** w11146: the check that failed first, on a machine that passed when it was looked at again. */
   firstCheck?: string;
   at?: string;
@@ -372,7 +376,7 @@ export class MachineRollout {
     if (saved && typeof saved === 'object' && saved.machines) this.state = saved;
     // A run the last portal was in the middle of is lost with it: the machine is looked at again (its daemon says where it is).
     for (const o of Object.values(this.state.machines)) {
-      if (o.status === 'updating') Object.assign(o, { status: 'pending', note: 'the portal restarted during its update; looked at again' });
+      if (o.status === 'updating' || o.checkDue) Object.assign(o, { status: 'pending', checkDue: true, note: 'the portal restarted during its update; looked at again' });
       if (o.tools?.status === 'publishing') delete o.tools;
     }
   }
@@ -411,14 +415,15 @@ export class MachineRollout {
   }
 
   /**
-   * w11146: the record for the next rollout: the commit of the one that ends here for every machine it updated and checked
-   * ('ok'). One already on that commit ('current') was not checked by this rollout, so it only fills an empty record.
+   * w11146: the record for the next rollout: the commit of the one that ends here, for every machine that passed its Claude
+   * check on it. One whose check was skipped, cut short or never made, and one that only said it was on that commit
+   * ('current'), keeps the record it had, or none.
    */
   private passedBefore(): Record<string, string> {
     const { sha, machines, verified } = this.state;
     const out = { ...verified };
     if (!sha || !FULL_SHA.test(sha)) return out;
-    for (const [id, o] of Object.entries(machines)) if ((o.status === 'ok' && o.smoke?.ok !== false) || (o.status === 'current' && !out[id])) out[id] = sha;
+    for (const [id, o] of Object.entries(machines)) if (o.status === 'ok' && !o.checkDue && o.smoke?.ok === true && !o.smoke.skipped) out[id] = sha;
     return out;
   }
 
@@ -516,7 +521,17 @@ export class MachineRollout {
           continue;
         } else if (!this.needsUpdate(m.id, sha)) {
           delete o.inFlight;
-          Object.assign(o, { status: 'current', before: this.d.host.daemon(m.id), after: this.d.host.daemon(m.id), at: new Date(this.now()).toISOString() });
+          if (o.checkDue && this.d.host.smokeClaude) {
+            // w11146: its update ended while the portal restarted: it counts once its check passes.
+            Object.assign(o, { status: 'ok', after: this.d.host.daemon(m.id), note: undefined });
+            await this.checkClaude(m, o, sha, o.before);
+            o.at = new Date(this.now()).toISOString();
+            // (Its status changed in there, which the compiler cannot see.)
+            if (this.isCanary(m.id) && (o.status as MachineOutcome['status']) === 'failed') this.haltFromCanary(m.id, o.note ?? 'canary update failed');
+          } else {
+            delete o.checkDue;
+            Object.assign(o, { status: 'current', before: this.d.host.daemon(m.id), after: this.d.host.daemon(m.id), at: new Date(this.now()).toISOString() });
+          }
         } else {
           const held = this.heldBack(m.id);
           if (held) {
@@ -670,10 +685,10 @@ export class MachineRollout {
       if (r.code === 0) {
         Object.assign(o, { status: 'ok', after: host.daemon(m.id) ?? sha.slice(0, 12) });
       } else {
-        await this.afterFailure(m, o, sha, before, `the installer exited ${r.code}`);
+        await this.afterFailure(m, o, sha, `the installer exited ${r.code}`);
       }
     } catch (e) {
-      await this.afterFailure(m, o, sha, before, (e as Error).message);
+      await this.afterFailure(m, o, sha, (e as Error).message);
     }
   }
 
@@ -731,7 +746,7 @@ export class MachineRollout {
         Object.assign(o, { status: 'failed', note: `${why}; nothing was changed, and the daemon keeps working` });
       } else {
         delete o.inFlight;
-        await this.afterFailure(m, o, sha, before, why);
+        await this.afterFailure(m, o, sha, why);
       }
       return;
     }
@@ -828,16 +843,16 @@ export class MachineRollout {
       ...(res.modelId ? { modelId: res.modelId } : {}),
       error: err,
     };
-    // w11146: over the link, to the commit the portal recorded for it, whatever its daemon said it ran.
+    // w11146: to the commit the portal recorded for it, over the link and over ssh, whatever its daemon said it ran.
     const viaLink = this.viaLink(m.id);
-    const to = viaLink ? this.verifiedOf(m.id) : before;
+    const to = this.verifiedOf(m.id);
     console.log(`machine rollout: ${m.id}: Claude smoke FAILED (${err}); rolling back to ${to?.slice(0, 9) ?? 'unknown'}`);
     let rolledBack = false;
     let why: string | undefined;
-    if (viaLink && !to) {
-      why = 'the portal has no record of an earlier verified commit for it';
+    if (!to) {
+      why = `the portal has no record of an earlier verified commit for it${before ? ` (its daemon said it ran ${before.slice(0, 9)}, which alone is not enough)` : ''}`;
       o.rollback = 'failed';
-    } else if (to && SHA.test(to) && !sameCommit(to, sha)) {
+    } else if (!sameCommit(to, sha)) {
       if (viaLink) {
         try {
           if (!host.linkRollback) throw new Error('this portal sends no rollback over the link');
@@ -867,7 +882,7 @@ export class MachineRollout {
       }
       if (rolledBack) o.after = host.daemon(m.id) ?? to;
     } else {
-      why = `the commit it ran before is ${to ? 'the deployed one' : 'not known'}`;
+      why = 'the earlier verified commit recorded for it is the deployed one';
       o.rollback = 'failed';
     }
     if (!rolledBack) {
@@ -878,9 +893,17 @@ export class MachineRollout {
     Object.assign(o, {
       status: 'failed',
       note: rolledBack
-        ? `Claude smoke check failed (${err}); rolled back to ${to?.slice(0, 9)}`
+        ? `Claude smoke check failed (${err}); rolled back to ${to!.slice(0, 9)}`
         : `Claude smoke check failed (${err}); rollback to ${to?.slice(0, 9) ?? 'unknown'} failed`,
     });
+  }
+
+  /** w11146: verifyClaudeSmoke, marked in the saved state while it runs: a restart of the portal meanwhile does not lose it. */
+  private async checkClaude(m: RolloutMachine, o: MachineOutcome, sha: string, before: string | undefined): Promise<void> {
+    o.checkDue = true;
+    this.save();
+    await this.verifyClaudeSmoke(m, o, sha, before);
+    delete o.checkDue;
   }
 
   /** w11146: how long after its nth look a machine is looked at again. */
@@ -897,9 +920,20 @@ export class MachineRollout {
   private async recheckSmoke(m: RolloutMachine, o: MachineOutcome, sha: string): Promise<void> {
     const c = o.recheck;
     const host = this.d.host;
+    const old = this.verifiedOf(m.id);
+    if (o.firstCheck && o.status === 'ok' && old && !sameCommit(old, sha) && sameCommit(host.daemon(m.id), old)) {
+      // The rollback the portal had stopped waiting for went through after the look that passed.
+      Object.assign(o, { status: 'failed', rollback: 'ok', after: host.daemon(m.id), note: `Claude smoke check failed (${o.firstCheck}); it passed when looked at again, and then its rollback to ${old.slice(0, 9)} went through` });
+      for (const k of ['firstCheck', 'smoke', 'told'] as const) delete o[k];
+      console.log(`machine rollout: ${m.id}: ${o.note}`);
+      return;
+    }
     if (!c || o.status !== 'failed' || !host.smokeClaude || c.tries >= this.lim.rechecks || this.now() - Date.parse(c.at) < this.recheckWaitMs(c.tries)) return;
     // Not while its agent tools are being installed or a timed run holds it: both make it slow, and a check would slow the run.
     if (!host.online(m.id) || !host.hello(m.id) || o.tools?.status === 'publishing' || this.heldBack(m.id)) return;
+    // The portal runs other code already (its next rollout is about to start): this one's outcome is not corrected any more.
+    const portal = await host.portalCommit?.();
+    if (portal && !sameCommit(portal, sha)) return;
     const runs = host.daemon(m.id);
     if (!sameCommit(runs, sha)) {
       delete o.recheck;
@@ -984,7 +1018,8 @@ export class MachineRollout {
     else if (this.viaLink(m.id)) await this.updateOverLink(m, o, sha, before);
     else await this.updateOverSsh(m, o, sha, before);
     if (o.status === 'ok') await this.checkEnded(m.id, o, sha);
-    if (o.status === 'ok' && this.d.host.smokeClaude) await this.verifyClaudeSmoke(m, o, sha, before);
+    delete o.checkDue;
+    if (o.status === 'ok' && this.d.host.smokeClaude) await this.checkClaude(m, o, sha, before);
     o.at = new Date(this.now()).toISOString();
     // A failed Claude check (w11146) is no failed update: it is looked at again (recheckSmoke), not sent again.
     const checkFailed = o.smoke?.ok === false;
@@ -1004,18 +1039,20 @@ export class MachineRollout {
   /**
    * An update that did not succeed. The installer changes nothing when a prerequisite is missing and leaves the old
    * daemon running, so a machine seen online is simply kept as it was. One that stays offline or outdated is put back on
-   * the commit it ran before, with the same installer.
+   * the last verified commit recorded for it (verifiedOf), with the same installer.
    */
-  private async afterFailure(m: RolloutMachine, o: MachineOutcome, sha: string, before: string | undefined, why: string) {
+  private async afterFailure(m: RolloutMachine, o: MachineOutcome, sha: string, why: string) {
     const host = this.d.host;
+    // w11146: only the portal's own record names the commit, never what the daemon said it ran.
+    const to = this.verifiedOf(m.id);
     const waited = await this.waitOnline(m.id);
     if (waited) {
       Object.assign(o, { status: 'failed', note: `${why}; the daemon is online (${host.daemon(m.id) ?? 'commit unknown'}) and keeps working` });
       return;
     }
-    if (before && SHA.test(before) && !this.isLinkOnly() && !host.noSsh?.(m.id)) {
+    if (to && !this.isLinkOnly() && !host.noSsh?.(m.id)) {
       try {
-        const r = await host.ssh(m.target, this.installCommand(m, sha, before), this.lim.installMs);
+        const r = await host.ssh(m.target, this.installCommand(m, sha, to), this.lim.installMs);
         o.summary = [...(o.summary ?? []), ...installerSummary(`${r.stdout}\n${r.stderr}`).map((l) => `rollback: ${l}`)].slice(-18);
         const back = r.code === 0 || (await this.waitOnline(m.id));
         o.rollback = back ? 'ok' : 'failed';
@@ -1025,7 +1062,7 @@ export class MachineRollout {
     } else o.rollback = 'failed';
     Object.assign(o, {
       status: 'failed',
-      note: o.rollback === 'ok' ? `${why}; the daemon was offline, so the installer put it back on ${before?.slice(0, 9)}` : `${why}; the daemon is OFFLINE and could not be put back: it needs a person (the machine's daemon log)`,
+      note: o.rollback === 'ok' ? `${why}; the daemon was offline, so the installer put it back on ${to!.slice(0, 9)}` : `${why}; the daemon is OFFLINE and could not be put back${to ? '' : ' (the portal has no record of an earlier verified commit for it)'}: it needs a person (the machine's daemon log)`,
     });
   }
 

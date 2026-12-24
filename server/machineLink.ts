@@ -73,6 +73,11 @@ export class UpdateBundles {
     if ((await git(this.root, ['rev-parse', '--is-shallow-repository']).catch(() => '')).trim() === 'true') throw new Error(`the portal's checkout at ${this.root} is a shallow clone, whose bundle no machine can fetch`);
   }
 
+  /** The commit the portal's checkout is at. */
+  head(): Promise<string | undefined> {
+    return portalCommit(this.root);
+  }
+
   private full(commit: string): Promise<UpdateBundle> {
     let p = this.made.get(commit);
     if (!p) {
@@ -138,6 +143,11 @@ export class UpdateBundles {
    */
   private async withHeadAt(commit: string, fn: (cwd: string) => Promise<unknown>): Promise<void> {
     const common = path.resolve(this.root, (await git(this.root, ['rev-parse', '--git-common-dir'])).trim());
+    // One left by a portal that stopped in the middle; making a bundle takes minutes at most.
+    for (const n of fs.readdirSync(this.dir).filter((x) => x.startsWith('rollback-'))) {
+      const old = path.join(this.dir, n);
+      if (Date.now() - (fs.statSync(old, { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > 60 * 60_000) fs.rmSync(old, { recursive: true, force: true });
+    }
     const dir = fs.mkdtempSync(path.join(this.dir, 'rollback-'));
     try {
       await git(dir, ['init', '--quiet', '--bare']);

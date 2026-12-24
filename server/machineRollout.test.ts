@@ -131,8 +131,8 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
     new MachineRollout({ host, dataDir: dir, enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
   const verify = (sha = NEW, at = clock) => fs.writeFileSync(path.join(dir, VERIFIED_FILE), JSON.stringify({ sha, previous: OLD, at: new Date(at).toISOString() }));
   /** An earlier rollout, of `sha`, that every machine passed: the portal's own record of what each ran last (w11146). */
-  const passed = (sha = OLD) => fs.writeFileSync(path.join(dir, ROLLOUT_FILE), JSON.stringify({ sha, reported: true, machines: Object.fromEntries(machines.map((m) => [m.id, { status: 'ok', told: true }])) }));
-  return { dir, passed, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
+  const passed = (sha = OLD) => fs.writeFileSync(path.join(dir, ROLLOUT_FILE), JSON.stringify({ sha, reported: true, machines: Object.fromEntries(machines.map((m) => [m.id, { status: 'ok', smoke: { ok: true }, told: true }])) }));
+  return { dir, host, passed, calls, toolCalls, told, linkCalls, make, verify, advance: (ms: number) => void (clock += ms), setHello: (ids: string[]) => ((adopted = new Set(ids)), (helloAt = clock + 1)), find };
 }
 
 test('a verified deploy updates every online machine with the installer, naming no setting, and reports once to whoever asked', async () => {
@@ -321,16 +321,18 @@ test('a failed run that leaves the machine offline is put back on the commit it 
       },
     }),
   ]);
+  w.passed();
   w.verify();
   await w.make().tick();
   assert.equal(w.calls.length, 2);
-  assert.match(w.calls[1].remote, /--daemon-ref 1111111 --machine-config warn$/, 'the installer at the commit it ran before');
-  assert.match(w.told[0].text, /- m5: FAILED: .*the daemon was offline, so the installer put it back on 1111111\./);
+  assert.match(w.calls[1].remote, new RegExp(`--daemon-ref ${OLD} --machine-config warn$`), 'the installer at the last commit it passed on (w11146)');
+  assert.match(w.told[0].text, /- m5: FAILED: .*the daemon was offline, so the installer put it back on 1111111aa\./);
   assert.match(w.told[0].text, /Rollback: ok/);
 });
 
 test('a machine that stays offline after the failure and the rollback is called out as needing a person', async () => {
   const w = world([mac('m5', { run: () => ({ code: 1, out: 'FAILED', after: { online: false } }) })]);
+  w.passed();
   w.verify();
   await w.make().tick();
   assert.equal(w.calls.length, 2);
@@ -590,10 +592,11 @@ test("w1596: over the link, a new daemon that did not come back is put back by i
 
   const quiet = mac('biscuit', { linkRun: () => ({ throws: 'biscuit did not answer its update job in 25 minute(s)', after: { online: false } }), run: () => ({ code: 0, after: { online: true, daemon: OLD.slice(0, 7) } }) });
   const w3 = world([quiet], { tools: false });
+  w3.passed();
   w3.verify();
   await w3.make().tick();
   assert.equal(w3.calls.length, 1, 'offline after the job went quiet: the installer put it back over ssh, where the portal can reach it');
-  assert.match(w3.calls[0].remote, /--daemon-ref 1111111 --machine-config warn$/);
+  assert.match(w3.calls[0].remote, new RegExp(`--daemon-ref ${OLD} --machine-config warn$`));
   assert.match(w3.told[0].text, /Rollback: ok\./);
 });
 
@@ -947,6 +950,7 @@ test('w5516: every installer the rollout runs is fetched at the verified commit 
     mac('m5', { run: () => (++n === 1 ? { code: 1, out: 'FAILED', after: { online: false } } : { code: 0, out: 'After: daemon 1111111', after: { online: true, daemon: OLD.slice(0, 7) } }) }),
     mac('beast', { platform: 'win32', root: 'C:\\ffw', target: 'rydin@beast' }),
   ]);
+  w.passed();
   w.verify();
   await w.make().tick();
   const remotes = [...w.calls, ...w.toolCalls].map((c) => c.remote);
@@ -956,7 +960,7 @@ test('w5516: every installer the rollout runs is fetched at the verified commit 
     assert.match(r, new RegExp(`(--ref|-Ref) ${NEW} `), r);
     assert.doesNotMatch(r, /ff-factory\/main\//, r);
   }
-  assert.match(w.calls.find((c) => c.target === 'ben@m5' && /--daemon-ref/.test(c.remote))!.remote, new RegExp(`--ref ${NEW} --root .* --daemon-ref 1111111 --machine-config warn$`), "the rollback names the commit it goes back to, with the verified commit's installer");
+  assert.match(w.calls.find((c) => c.target === 'ben@m5' && /--daemon-ref/.test(c.remote))!.remote, new RegExp(`--ref ${NEW} --root .* --daemon-ref ${OLD} --machine-config warn$`), "the rollback names the commit it goes back to, with the verified commit's installer");
 });
 
 test('w5516: a daemon that comes back on another commit than the verified one is a failure, named, with nothing put back', async () => {
@@ -1427,4 +1431,81 @@ test('w11146: the record moves on only when a computer passed a rollout: not whe
   await r.tick();
   assert.deepEqual(['a', 'b', 'c'].map((id) => r.verifiedOf(id)), [NEW, OLD, OLD]);
   assert.equal(r.verifiedOf('nobody'), undefined);
+});
+
+test('w11146: only a check that ran and passed is recorded: not one skipped, never made or cut short, nor a computer that only says it is on the commit', async () => {
+  const third = 'd'.repeat(40);
+  const outcomes: Record<string, object> = {
+    passed: { status: 'ok', smoke: { ok: true } },
+    skipped: { status: 'ok', smoke: { ok: true, skipped: true } },
+    none: { status: 'ok' },
+    cut: { status: 'ok', smoke: { ok: true }, checkDue: true },
+    current: { status: 'current' },
+    failed: { status: 'failed', smoke: { ok: false } },
+  };
+  const ids = Object.keys(outcomes);
+  for (const verified of [undefined, Object.fromEntries(ids.map((id) => [id, OLD]))]) {
+    const w = world(ids.map((id) => mac(id, { online: false })), { tools: false });
+    fs.writeFileSync(path.join(w.dir, ROLLOUT_FILE), JSON.stringify({ sha: NEW, reported: true, machines: outcomes, ...(verified ? { verified } : {}) }));
+    w.verify(third);
+    const r = w.make();
+    await r.tick();
+    assert.equal(r.state.sha, third);
+    assert.deepEqual(ids.map((id) => r.verifiedOf(id)), ids.map((id) => (id === 'passed' ? NEW : verified && OLD)));
+  }
+});
+
+test("w11146: a rollback over ssh names the portal's own record too, never the daemon's word, and without one none is sent", async () => {
+  const LIE = 'e'.repeat(40);
+  for (const seeded of [true, false]) {
+    let n = 0;
+    const offline = mac('m5', { daemon: LIE, run: () => (++n === 1 ? { code: 1, after: { online: false } } : { code: 0, after: { online: true, daemon: OLD.slice(0, 7) } }) });
+    const broken = mac('m3', { daemon: LIE, run: (remote) => ({ code: 0, after: { online: true, daemon: /--daemon-ref/.test(remote) ? OLD.slice(0, 7) : NEW.slice(0, 7) } }), smoke: () => ({ ok: false, error: 'broken', durationMs: 1 }) });
+    const w = world([offline, broken], { tools: false });
+    if (seeded) w.passed();
+    w.verify();
+    await w.make().tick();
+    const refs = w.calls.map((c) => / --daemon-ref (\S+)/.exec(c.remote)?.[1]).filter(Boolean);
+    assert.deepEqual(refs, seeded ? [OLD, OLD] : []);
+    if (!seeded) assert.equal(w.told[0]?.text.match(/no record of an earlier verified commit/g)?.length ?? 0, 2);
+  }
+});
+
+test('w11146: a check the restart of the portal cut short is made again, and a canary that then fails it halts the rollout', async () => {
+  for (const passes of [true, false]) {
+    let checks = 0;
+    const link = { linkRun: (_f: string, commit: string) => ({ after: { online: true, daemon: commit.slice(0, 7) } }) };
+    const canary = mac('lothdesktop', { ...link, daemon: NEW.slice(0, 7), smoke: () => (checks++, passes ? { ok: true, durationMs: 1 } : { ok: false, error: 'broken', durationMs: 1 }) });
+    const w = world([canary, mac('m3', link)], { tools: false });
+    fs.writeFileSync(path.join(w.dir, ROLLOUT_FILE), JSON.stringify({ sha: NEW, machines: { lothdesktop: { status: 'ok', before: OLD.slice(0, 7), checkDue: true }, m3: { status: 'pending' } } }));
+    const r = w.make();
+    await r.tick();
+    assert.equal(checks, 1);
+    assert.equal(r.state.machines.lothdesktop.status, passes ? 'ok' : 'failed');
+    assert.equal(r.state.machines.lothdesktop.checkDue, undefined);
+    assert.equal(r.state.halted?.by, passes ? undefined : 'lothdesktop');
+    assert.equal(r.state.machines.m3.status, passes ? 'ok' : 'skipped');
+  }
+});
+
+test('w11146: a rollback that goes through after a look that passed is recorded, and no look is made once the portal runs newer code', async () => {
+  const m = slowSmoke();
+  const w = world([m], { tools: false });
+  w.passed();
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  w.host.portalCommit = async () => 'd'.repeat(40);
+  w.advance(6 * 60_000);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.recheck?.tries, 0, 'not looked at');
+  w.host.portalCommit = async () => NEW;
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'ok');
+  m.daemon = OLD.slice(0, 7);
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.equal(r.state.machines.beast.rollback, 'ok');
+  assert.match(w.told.at(-1)!.text, /- beast: FAILED: .*its rollback to 1111111aa went through/);
 });

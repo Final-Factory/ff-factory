@@ -1557,6 +1557,7 @@ export class Agents {
           return base(rec.root) === tag || base(rec.appDir ? path.dirname(rec.appDir) : undefined) === tag;
         },
         linkUpdate: (id, form, commit, timeoutMs) => machines.linkUpdate(id, { form, commit, ...(timeoutMs ? { timeoutMs } : {}) }),
+        portalCommit: () => machines.bundles.head(),
         linkRollback: (id, commit) => machines.linkUpdate(id, { commit, rollback: true }),
         tell: (person, text) => {
           const to = person ? this.orchestrators.personalFor(person, this.orchestrators.holdsPortal(person.userId)).info.id : store.orchestratorId;

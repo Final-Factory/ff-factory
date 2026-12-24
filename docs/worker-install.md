@@ -624,19 +624,21 @@ and not put back while it was healthy, on the new code. Since w11146:
 - **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
   was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
   error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
-- **A rollback over the link sends one commit only.** The portal keeps, per machine, the last verified commit that machine
-  passed a rollout on (`verified` in the rollout's own state file, `verifiedOf`), written from the portal's own outcomes when
-  the next rollout starts and never from what a daemon says it ran. A machine that failed, was offline or was skipped keeps its
-  older record; one found already on the commit only fills an empty record. `UpdateBundles.prepareRollback` refuses any commit
-  that is not exactly that record, in full, and an earlier commit of the portal's own code; every other request still gets HEAD
-  or nothing. The daemon's own check that the commit is on GitHub's `main` is unchanged. The bundle is made in a scratch
-  repository that borrows the portal's objects, so the portal's checkout never moves. It puts back code only: a rollback with
-  agent tools or settings is refused.
+- **A rollback names one commit only**, over the link and over ssh. The portal keeps, per machine, the last verified commit on
+  which that machine passed its Claude check (`verified` in the rollout's own state file, `verifiedOf`), written when the next
+  rollout starts and never from what a daemon says it ran. A machine that failed, was offline or skipped, was found already on
+  the commit, or whose check was skipped keeps its older record, or has none and then no rollback. Over the link
+  `UpdateBundles.prepareRollback` refuses any commit that is not exactly that record, in full, and an earlier commit of the
+  portal's own code; every other request still gets HEAD or nothing. The daemon's own check that the commit is on GitHub's
+  `main` is unchanged. The bundle is made in a scratch repository that borrows the portal's objects, so the portal's checkout
+  never moves. It puts back code only: a rollback with agent tools or settings is refused.
+- **A check the portal's restart cut short is made again** (`checkDue`): the machine counts as updated once it passes.
 - **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
 - **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
   more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
   restarted. A pass records it as updated, naming the first failure; the canary's pass also lifts the halt it caused, so the
-  machines that halt skipped are updated. After the third failing look it stays failed.
+  machines that halt skipped are updated. After the third failing look it stays failed. No look is made once the portal runs
+  newer code, and a machine whose rollback goes through after a look that passed is recorded as failed and put back.
 
 ### The tailnet (w1592)
 
