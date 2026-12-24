@@ -12,6 +12,9 @@ export const MACHINE_SEND_MS = 100;
 export class MachineSends {
   private due = new Map<string, Machine>();
   private running = false;
+  /** Changes and sends so far, and the count at each machine's last one (`movedSince`). */
+  seq = 0;
+  private moved = new Map<string, number>();
   private send: (m: Machine) => void;
   private waitMs: number;
 
@@ -22,6 +25,7 @@ export class MachineSends {
 
   add(m: Machine) {
     this.due.set(m.id, m);
+    this.moved.set(m.id, ++this.seq);
     if (this.running) return;
     this.running = true;
     setTimeout(() => this.next(), this.waitMs).unref();
@@ -30,6 +34,12 @@ export class MachineSends {
   /** A removed machine: a view of it sent after its removal would put it back on the pages. */
   drop(id: string) {
     this.due.delete(id);
+    this.moved.delete(id);
+  }
+
+  /** Whether the machine changed, or was sent to the pages, after `seq` was read: a view of it built then may be old. */
+  movedSince(id: string, seq: number): boolean {
+    return (this.moved.get(id) ?? 0) > seq;
   }
 
   private next() {
@@ -40,6 +50,7 @@ export class MachineSends {
     }
     const [id, m] = first.value;
     this.due.delete(id);
+    this.moved.set(id, ++this.seq);
     try {
       this.send(m);
     } catch (e) {

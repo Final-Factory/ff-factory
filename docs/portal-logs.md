@@ -275,7 +275,9 @@ message:
 - `, queued <ms>` before `(<n> open)` (w7668): how long the open waited for its turn. Each open's first state is built on
   a turn of the event loop of its own, in arrival order (server/pageOpenQueue.ts), so the machine links' handshakes and
   the other sockets are served between two pages' builds. Before w7668, opens that arrived together were built back to
-  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them.
+  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them. Since w10983 a build
+  takes two turns: `machines` and `room` first, then the rest and the JSON; the line's times are the sum of both, and
+  `queued` includes the first.
 - `page socket closed before its first state: <login>, after <ms>ms queued (<n> queued)` (w7668): the page gave up on
   that attempt (or left) while it waited for its turn, so no state was built for it.
 - `page socket first state sent: <login> via <path>, <ms>ms after the open` (w5861): only when handing the first state to

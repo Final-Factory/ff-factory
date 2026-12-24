@@ -2123,7 +2123,7 @@ const flushSessionRevs = () => {
  * The app as `user` (a login name) sees it: their own orchestrator is the home chat (made on first sight). `have`: the
  * sessionsRev of the state a reconnecting page holds (w5907): its sessions part then holds only what changed since.
  */
-function appState(user: string | undefined, have?: string | null, phases?: [string, number][]): AppState {
+function appState(user: string | undefined, have?: string | null, phases?: [string, number][], placed?: PagePlaced): AppState {
   // w5533: only a signed-in login gets a state; a page whose login is gone is closed before it gets here (openPages).
   const me = auth.userInfo(user);
   if (!me) throw new HttpError(401, 'login required');
@@ -2134,7 +2134,27 @@ function appState(user: string | undefined, have?: string | null, phases?: [stri
   // every sandbox's claims over all sessions, and roomNow/roomExtras computed places() three times: 0.6-1.2 s of the
   // page's connect (stall profiles 2026-11-27, appState > free > claimedBy > claims).
   // w6428: and each sandbox's FREE once (Agents.pageRead): placesNow asked it twice more after the machine views.
-  return agents.pageRead(() => appStateIn(me, mine, have, lap));
+  return agents.pageRead(() => appStateIn(me, mine, have, lap, placed));
+}
+
+/** w10983: the parts of a page's first state that placement works out, built one turn of the loop before the rest. */
+interface PagePlaced {
+  seq: number;
+  machines: Map<Machine, Machine>;
+  room: ReturnType<typeof agents.roomNow>;
+  roomExtras: ReturnType<typeof agents.roomExtras>;
+}
+function pagePlaced(phases: [string, number][]): PagePlaced {
+  const lap = phaseLap(phases);
+  return agents.pageRead(() => {
+    const seq = machineSends.seq;
+    const views = new Map(machines.list().map((m) => [m, machineView(m)]));
+    lap('machines');
+    const room = agents.roomNow();
+    const roomExtras = agents.roomExtras();
+    lap('room');
+    return { seq, machines: views, room, roomExtras };
+  });
 }
 
 /**
@@ -2151,12 +2171,13 @@ function phaseLap(phases: [string, number][] | undefined): (name: string) => voi
   };
 }
 
-function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: ReturnType<typeof agents.orchestrators.personalFor>, have: string | null | undefined, lap: (name: string) => void): AppState {
+function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: ReturnType<typeof agents.orchestrators.personalFor>, have: string | null | undefined, lap: (name: string) => void, placed?: PagePlaced): AppState {
   const work = isPortalOnlyHub(cfg) ? agents.orchestrators.forPage().filter((w) => w.ledger === 'portal') : agents.orchestrators.forPage();
   lap('work');
   const standingAgents = agents.standing.list();
   lap('standing');
-  const machineList = machines.list().map(machineView);
+  // w10983: a machine that changed since its view was built, or whose newer view the open pages got meanwhile, is viewed again.
+  const machineList = machines.list().map((m) => (placed && !machineSends.movedSince(m.id, placed.seq) ? placed.machines.get(m) : undefined) ?? machineView(m));
   lap('machines');
   const live = liveHub.viewsFor(me.userId);
   // w5861: without the fields the page never reads; w5907: only the sessions the page shows on open (server/pageState.ts).
@@ -2179,9 +2200,9 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('machineStats');
   const reportList = reports.all();
   lap('reports');
-  const room = agents.roomNow();
+  const room = placed?.room ?? agents.roomNow();
   lap('room');
-  const roomExtras = agents.roomExtras();
+  const roomExtras = placed?.roomExtras ?? agents.roomExtras();
   lap('roomExtras');
   const intakeSummary = intake.summary();
   const ledger = ledgerSweep.state();
@@ -4837,6 +4858,13 @@ server.on('upgrade', (req, socket, head) => {
     // w7668: the first state is built on a turn of the loop of its own (server/pageOpenQueue.ts), after the machine links'
     // and other sockets' I/O that came in meanwhile, and not at all for a socket the page already closed. The page joins
     // the broadcasts (clients) only with it, so no event reaches it before its state.
+    // w10983: what placement works out (each computer's view, the room) is built on the turn before the rest.
+    let placed: PagePlaced | undefined;
+    let placedMs = 0;
+    let placedCost = '';
+    const phases: [string, number][] = [];
+    const placeMarks = () => [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
+    const placeSince = (marks: ReturnType<typeof placeMarks>) => `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
     pageOpens.add(
       () => ws.readyState === ws.OPEN,
       (queuedMs) => {
@@ -4848,13 +4876,12 @@ server.on('upgrade', (req, socket, head) => {
           probePool((lag) => pageSockets.pool(ws, lag));
           const q = new URL(req.url ?? '/', 'http://x').searchParams;
           // w6336: a reconnecting page's parts it holds unchanged are left out (shared/pageParts.ts).
-          const phases: [string, number][] = [];
           // w6428: what placement cost within this build (free, places, claims), for the line's 'place' part.
-          const marks = [costMark(agents.placeCost.free), costMark(agents.placeCost.places), costMark(agents.placeAgain.claimsCost)] as const;
+          const marks = placeMarks();
           // w6763: a fresh load's rev and hashes come from the page's saved copy, taken only when it is this person's.
           const own = holdsOwnCopy(q.get('u'), user);
-          const whole = appState(user, own ? q.get('have') : null, phases);
-          const place = `${costSince('places', agents.placeCost.places, marks[1])}${costSince('free', agents.placeCost.free, marks[0])}${costSince('claims', agents.placeAgain.claimsCost, marks[2])}`.trim();
+          const whole = appState(user, own ? q.get('have') : null, phases, placed);
+          const place = `${placedCost} ${placeSince(marks)}`.trim();
           const tKeep = performance.now();
           const state = dropKeptParts(whole, own ? q.get('parts') : null, cachedWorkHash);
           const t1 = performance.now();
@@ -4872,7 +4899,7 @@ server.on('upgrade', (req, socket, head) => {
             pageSockets.cpu(ws, cpuSampler.between(cpuAtOpen, cpuSampler.sample()));
             pageSockets.sent(ws, sentPerf - t0, sentPerf);
           });
-          pageSockets.opened(ws, user, req, { ms: built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids?.length ?? whole.work?.length ?? 0 } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
+          pageSockets.opened(ws, user, req, { ms: placedMs + built, bytes: first.length, sessions: state.sessions.length, delta: !!state.sessionsDelta, buildMs: placedMs + t1 - t0, jsonMs: built - (t1 - t0), kept: state.partsKept, checked: pageSessionsCache.checked, work: state.workDelta ? { sent: state.work?.length ?? 0, of: state.workDelta.ids?.length ?? whole.work?.length ?? 0 } : undefined, phases, place, queuedMs }, { arrivedAt, deflate });
           if (Date.now() - lastSizesAt >= 3_600_000) {
             lastSizesAt = Date.now();
             setImmediate(() => console.log(`page state sizes: ${stateSizes(state)}`));
@@ -4883,6 +4910,14 @@ server.on('upgrade', (req, socket, head) => {
         }
       },
       (queuedMs) => console.log(`page socket closed before its first state: ${user}, after ${Math.round(queuedMs)}ms queued (${pageOpens.size} queued)`),
+      () => {
+        const t0 = performance.now();
+        const marks = placeMarks();
+        placed = pagePlaced(phases);
+        placedCost = placeSince(marks);
+        placedMs = performance.now() - t0;
+        stallProfiler?.noteSpan('state build', placedMs);
+      },
     );
   });
 });
