@@ -149,6 +149,8 @@ import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './un
 import { seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, type LeftoverDeps } from './leftovers.ts';
+import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
+import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
@@ -4319,6 +4321,7 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
     // w9691: 10-minute machine usage-stats history (written locally under <appDir>/logs/ and sent to the portal; skipped while bench/timing locked).
     if (process.env.FF_KEEP_AWAKE !== 'off') {
+      watchSpawns();
       const usageTick = this.timerFn('recordUsageSample', () => void this.recordUsageSample());
       this.timers.push(setTimeout(usageTick, 30_000).unref());
       this.timers.push(setInterval(usageTick, USAGE_HISTORY_EVERY_MS).unref());
@@ -5208,6 +5211,7 @@ export class Daemon {
    * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
    */
   private usageHistoryBusy = false;
+  private daemonMeter = new DaemonMeter(realDaemonMeterDeps(takeSpawnCounts, () => this.pause.current()));
   private async recordUsageSample() {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
@@ -5221,6 +5225,7 @@ export class Daemon {
         getHostStats: async () =>
           this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(this.diskPath()),
         getProcs: () => procs,
+        getDaemon: (other) => this.daemonMeter.take(other),
         getUnity: () => this.slots.report(),
         getAgents: () => {
           const c = this.census();
