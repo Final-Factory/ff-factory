@@ -73,6 +73,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/runnerCopy.ts|process.execPath': "the daemon's own node (process.execPath) running COPY_CHILD, a fixed script that copies a runner's folder into the move's staging folder (copyRunnerFolder, w8259)",
   'server/fsLink.ts|process.execPath': "the daemon's own node (process.execPath) running PINNED_CHILD, a fixed script that writes or removes one named file in a folder under the worker root (pinnedOps, w8106)",
   'server/tmpWriteFence.ts|cygpath': "Git for Windows' cygpath.exe (cygpathCandidates), asked only `cygpath -w /tmp` (gitBashTmpSync, w7771)",
+  'server/spawnThread.ts|process.execPath': "the portal's own node running THREAD, the fixed script that starts programs for it (startCarrier, w10867)",
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',

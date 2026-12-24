@@ -35,7 +35,8 @@ export async function run(cmd: string, args: string[], opts: RunOptions = {}): P
   // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
-    // w6077: the daemon starts programs from its spawn thread (server/spawnThread.ts); elsewhere this is execFile itself.
+    // w6077, w10867: the daemon starts programs from its spawn thread, the portal on Linux from its helper process
+    // (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
       cmd,
       f.args,

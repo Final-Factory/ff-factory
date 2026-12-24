@@ -39,8 +39,8 @@ function end(pid: number) {
   }
 }
 
-for (const thread of [false, true]) {
-  const where = thread ? 'on the spawn thread' : 'on the calling thread';
+for (const thread of [false, 'thread', 'process'] as const) {
+  const where = thread === 'process' ? 'in the helper process' : thread ? 'on the spawn thread' : 'on the calling thread';
 
   test(`w6784: warn only: a probe stuck past its kill is said, and another of its kind still starts (${where})`, { skip: !posix }, async () => {
     const lines = setUp('warn');

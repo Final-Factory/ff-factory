@@ -971,6 +971,13 @@ export class PermissionAnswerRefused extends Error {
 export const DECISION_WORDS_HOURS = 72;
 export const DECISION_WORDS_MIN = 4;
 
+/** w10866: Orchestrators.trunkFixFacts. */
+interface TrunkFixFacts {
+  reverts: () => number[];
+  fixes: () => { requestIds: Set<string>; prs: Set<number> };
+  red: () => CiHold | undefined;
+}
+
 export class Orchestrators {
   private readonly d: OrchestratorsDeps;
   readonly now: () => Date;
@@ -6688,6 +6695,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] = [];
     const seen = new Set<string>();
     const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
+    const facts = this.trunkFixFacts(repo);
     for (const w of ws) {
       for (const g of gatesOf(w)) {
         if (g.kind !== 'ci' || !g.ref || repoOfRef(g.ref) !== r) continue;
@@ -6695,7 +6703,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const key = `${g.ref.toLowerCase()}@${(g.head ?? '').toLowerCase()}`;
         if (pr === undefined || seen.has(key)) continue;
         seen.add(key);
-        const trunkFix = this.isTrunkFixWork(w, repo, pr, g.mergeOnGreen?.headRef);
+        const trunkFix = this.isTrunkFixWork(w, repo, pr, g.mergeOnGreen?.headRef, facts);
         const recheck = !!g.mergeOnGreen?.recheck;
         out.push({
           request: w.id,
@@ -6794,18 +6802,34 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
+   * w10866: what isTrunkFixWork reads of the whole ledger, each worked out at its first use and kept: for one synchronous
+   * pass that changes no request and no hold. Worked out per waiting request, it held the portal 1.0 to 2.3 s on 2026-12-24.
+   */
+  private trunkFixFacts(repo: string): TrunkFixFacts {
+    const r = repo.toLowerCase();
+    let reverts: number[] | undefined;
+    let fixes: { requestIds: Set<string>; prs: Set<number> } | undefined;
+    let red: { h?: CiHold } | undefined;
+    return {
+      reverts: () => (reverts ??= this.pendingReverts?.(repo) ?? []),
+      fixes: () => (fixes ??= this.openRedMainFixes(repo)),
+      red: () => (red ??= { h: this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h }).h,
+    };
+  }
+
+  /**
    * w10234: whether `w` (and optionally its PR `pr` / branch `headRef` in `repo`) is fixing a broken trunk (red main / master).
    * Safe signals: automatic or manual revert branch (`revert-<n>-<head>`), pending BatchReverts PR, open red-main request or
    * any request/PR it waits on (e.g. w10141 -> w10227 / ffu#3050), linked to an active trunk-red hold, or frantic `[fixes-trunk]`.
+   * A pass over many requests gives one `facts` to all of them (trunkFixFacts, w10866).
    */
-  isTrunkFixWork(w: WorkItem, repo: string, pr?: number, headRef?: string): boolean {
+  isTrunkFixWork(w: WorkItem, repo: string, pr?: number, headRef?: string, facts: TrunkFixFacts = this.trunkFixFacts(repo)): boolean {
     if (isRevertBranch(headRef)) return true;
-    if (pr !== undefined && (this.pendingReverts?.(repo) ?? []).includes(pr)) return true;
-    const { requestIds, prs } = this.openRedMainFixes(repo);
+    if (pr !== undefined && facts.reverts().includes(pr)) return true;
+    const { requestIds, prs } = facts.fixes();
     if (requestIds.has(w.id)) return true;
     if (pr !== undefined && prs.has(pr)) return true;
-    const r = repo.toLowerCase();
-    const red = this.allCiHolds().find(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r)?.h;
+    const red = facts.red();
     if (red?.trunk) {
       if (red.trunk.fixRequest === w.id) return true;
       if (pr !== undefined && red.trunk.fixPr === pr) return true;
@@ -7070,12 +7094,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const held: string[] = [];
     const told: string[] = [];
     const trunkFixPrSet = h.kind === 'trunk-red' ? new Set(this.trunkFixPrs(h)) : undefined;
+    // w10866: one for the requests up to the next one held, whose changed waits and history are read again.
+    let facts = this.trunkFixFacts(h.repo);
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked' || !w.blocked) continue;
       // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
       if (w.id === holderOf(h)) continue;
       // w10234: a trunk-red hold never holds a request fixing a failure on trunk (or its PRs), whatever test the hold is about.
-      if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo)) continue;
+      if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo, undefined, undefined, facts)) continue;
       // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
       if (w.ciHeld && w.ciHeld.hold !== h.id) continue;
       const gates = gatesOf(w);
@@ -7112,6 +7138,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(w, `CI hold ${h.id} (${h.by}): its wait on CI on ${refs.join(', ')} now waits for ${holdWaitsFor(h)}; its worker is not woken, and ${waitsForTrunk(h) ? `is woken once to merge ${trunkOf(h)} and push` : 'gets the CI wait back'} when the hold clears${cancelled}`);
       this.store.putWork(w);
       held.push(w.id);
+      facts = this.trunkFixFacts(h.repo);
     }
     if (held.length) console.log(`ledger: CI hold ${h.id}: held ${held.join(', ')}${told.length ? `; told ${told.join(', ')} (in a turn)` : ''}`);
     return { held, told };

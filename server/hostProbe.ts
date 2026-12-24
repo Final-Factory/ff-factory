@@ -1,6 +1,6 @@
-import { Worker } from 'node:worker_threads';
 import { type ProbeTicket, probeBegin } from './probeGuard.ts';
 import type { RunResult } from './proc.ts';
+import { type Carrier, spawnMode, startCarrier } from './spawnThread.ts';
 
 /**
  * w6234: the host-stats probes (nvidia-smi, the Windows GPU counters, vm_stat, sysctl) never hold the portal's event loop.
@@ -8,13 +8,13 @@ import type { RunResult } from './proc.ts';
  * Why a worker thread and not just execFile: execFile is asynchronous only once the child is running. The spawn itself
  * (CreateProcess on Windows, libuv's uv_spawn) runs on the calling thread, and on a fully loaded BEAST (2026-11-26, 32 cores
  * at 99.9%) Lens Scout's stall profiles read "Own time: spawn 11.4 s ... gpu (server/system.ts:189)", 27-38 s per stall at
- * its worst, every 5 s refresh. Here the spawn runs on a thread of its own, so a slow one blocks only that thread.
+ * its worst, every 5 s refresh. Here the spawn runs on a thread of its own, so a slow one blocks only that thread. On the
+ * Linux portal it runs in a helper process (w10867, server/spawnThread.ts): a fork from any thread of a big process stalls it.
  */
 
-// Plain JavaScript, run as an eval worker (CommonJS). execFile answers by callback, so jobs run side by side; only each
+// Plain JavaScript (CommonJS), run by startCarrier, which gives it `parentPort`. execFile answers by callback, so jobs run side by side; only each
 // spawn holds the thread, while it starts.
 const WORKER_SOURCE = `
-const { parentPort } = require('node:worker_threads');
 const { execFile } = require('node:child_process');
 parentPort.on('message', ({ id, cmd, args, timeoutMs, cwd, env, maxBuffer }) => {
   try {
@@ -34,7 +34,7 @@ parentPort.on('message', ({ id, cmd, args, timeoutMs, cwd, env, maxBuffer }) => 
 });
 `;
 
-let worker: Worker | undefined;
+let worker: Carrier | undefined;
 let nextId = 0;
 const pending = new Map<number, (r: RunResult) => void>();
 /** w6784: each probe's guard ticket, by id, until its answer comes from the thread (late too: it exited after all). */
@@ -45,10 +45,9 @@ function idle() {
   if (!pending.size) worker?.unref();
 }
 
-function probeWorker(): Worker {
+function probeWorker(): Carrier {
   if (worker) return worker;
-  const w = new Worker(WORKER_SOURCE, { eval: true });
-  w.on('message', (m: RunResult & { id: number }) => {
+  const onMessage = (m: RunResult & { id: number }) => {
     tickets.get(m.id)?.done();
     tickets.delete(m.id);
     const done = pending.get(m.id);
@@ -56,7 +55,7 @@ function probeWorker(): Worker {
     idle();
     const { id: _id, ...r } = m;
     done?.(r);
-  });
+  };
   const lost = (why: string) => {
     if (worker === w) worker = undefined;
     for (const t of tickets.values()) t.done();
@@ -66,8 +65,7 @@ function probeWorker(): Worker {
       done({ code: -1, stdout: '', stderr: `host probe thread ${why}` });
     }
   };
-  w.on('error', (e: Error) => lost(`failed: ${e.message}`));
-  w.on('exit', (c) => lost(`exited (${c})`));
+  const w: Carrier = startCarrier(spawnMode() || 'thread', WORKER_SOURCE, onMessage, (why) => lost(`ended (${why})`));
   worker = w;
   return w;
 }
@@ -106,7 +104,7 @@ export function runOffThread(cmd: string, args: string[], timeoutMs: number, opt
     try {
       const w = probeWorker();
       w.ref();
-      w.postMessage({ id, cmd, args, timeoutMs, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.env ? { env: { ...opts.env } } : {}), ...(opts.maxBuffer ? { maxBuffer: opts.maxBuffer } : {}) });
+      w.postMessage({ id, cmd, args, timeoutMs, ...(opts.cwd ? { cwd: opts.cwd } : {}), env: { ...(opts.env ?? process.env) }, ...(opts.maxBuffer ? { maxBuffer: opts.maxBuffer } : {}) });
     } catch (e) {
       // w6784 (w6785's review): a thread that cannot start or a message it cannot take ends the ticket, or the kind lingers for good.
       clearTimeout(timer);
