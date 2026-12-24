@@ -4640,7 +4640,7 @@ function sendStream(req: http.IncomingMessage, res: http.ServerResponse, f: Stre
 
 // Sockets die silently (a laptop asleep, a phone suspending the tab, a NAT or proxy dropping an idle
 // connection): no close ever arrives, so neither side would notice. Every SOCKET_PING_MS the server
-// drops the sockets that did not answer the last protocol ping, and sends each page a 'ping' event it
+// drops the sockets that answered neither of the last two protocol pings, and sends each page a 'ping' event it
 // can see (browsers hide protocol pings), so a page that hears nothing knows to reconnect and refetch.
 // w10772: a beat the event loop held up drops nobody (PageBeat): their answers are still unread.
 const pageBeat = new PageBeat<WebSocket>(SOCKET_PING_MS);
@@ -4898,7 +4898,7 @@ const usage = new UsageTracker(cfg, () => {
   }
   // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once.
   blockerWatch.kick();
-  sessions.drain();
+  sessions.drainSliced();
 });
 // The vault's Claude tokens (docs/vault.md) are the ones polled: every Claude process runs on one (w1078).
 usage.personTokens = () => vault.claudeTokens();

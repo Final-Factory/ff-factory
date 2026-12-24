@@ -148,6 +148,11 @@ test('w10772: a ping round after a freeze drops no page; a page still silent on 
   // A 25.9 s freeze, as on 2026-12-23: the round runs before the answers that came meanwhile are read.
   assert.deepEqual(round(41_000), [true, 'ping ok', 'ping dead', 'ping fresh']);
   b.heard(ok);
-  assert.deepEqual(round(56_000), [false, 'ping ok', 'drop dead', 'ping fresh']);
-  assert.deepEqual(round(71_100), [false, 'drop ok', 'ping fresh'], 'silent for a whole round on time: dropped as before');
+  assert.deepEqual(round(56_000), [false, 'ping ok', 'ping dead', 'ping fresh'], 'silent once: one busy interval can lose an answer');
+  b.heard(ok);
+  assert.deepEqual(round(71_100), [false, 'ping ok', 'drop dead', 'ping fresh'], 'silent twice in a row: dropped');
+  assert.deepEqual(round(86_100), [false, 'ping ok', 'ping fresh']);
+  b.heard(ok);
+  assert.deepEqual(round(101_100), [false, 'ping ok', 'ping fresh']);
+  assert.deepEqual(round(116_100), [false, 'ping ok', 'ping fresh'], 'an answer in between starts the count again');
 });

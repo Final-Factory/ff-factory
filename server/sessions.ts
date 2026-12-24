@@ -1907,6 +1907,9 @@ export class AgentSession implements SessionHandle {
   }
 }
 
+/** w10772: how long a drain of the send queue runs before the event loop gets a turn (SessionManager.drainSliced). */
+export const DRAIN_SLICE = { ms: 100 };
+
 export class SessionManager {
   /** The coordinators' per-turn model (w1158, server/turnModel.ts), set by Agents at boot; nothing else is switched. */
   turnModel?: TurnModelPick;
@@ -2049,7 +2052,7 @@ export class SessionManager {
     // A turn's end frees a slot: a message a daemon refused at its agent cap (w3597) is tried again with the rest.
     this.events.on('turnEnd', () => (this.clearCapRefused(), this.drainSoon()));
     this.events.on('ended', () => (this.clearCapRefused(), this.drainSoon()));
-    this.drainTimer = setInterval(() => this.drain(), 30_000);
+    this.drainTimer = setInterval(() => this.drainSliced(), 30_000);
     this.drainTimer.unref?.();
   }
 
@@ -2283,6 +2286,9 @@ export class SessionManager {
   /** w3843: a drain under way (a drain asked meanwhile runs again after it, never inside it), and its queue not yet written. */
   private draining = false;
   private drainAgain = false;
+  /** w10772: the drain under way, kept while the event loop runs between its stretches (draining is false then). */
+  private drainPass?: { round: number; sent: number; steps: Generator<void, void> };
+  private drainSliceMs = Infinity;
   private queueDirty = false;
 
   private writeQueue() {
@@ -2382,11 +2388,27 @@ export class SessionManager {
   }
 
   private drainSoon() {
-    setImmediate(() => this.drain());
+    setImmediate(() => this.drainSliced());
   }
 
-  /** Deliver the queued messages that may go now, in order. Returns how many went. */
+  /**
+   * Deliver the queued messages that may go now, in order, before this returns (and first the rest of a sliced drain under
+   * way). Returns how many went. The portal itself calls drainSliced: a long queue here holds the event loop throughout.
+   */
   drain(now = Date.now()): number {
+    return this.drainRun(Infinity, now);
+  }
+
+  /**
+   * w10772: drain() in stretches of DRAIN_SLICE.ms with the event loop free between them; the first runs before this returns.
+   * Whole, it held the portal 19.8 s, 15.8 s and 11.6 s on 2026-12-23, each time a computer's daemon had dropped its link.
+   */
+  drainSliced(): void {
+    this.drainRun(DRAIN_SLICE.ms, Date.now());
+  }
+
+  /** One stretch of a drain (`resumed`: of the one under way), at most three rounds in all; sliceMs Infinity runs to its end. */
+  private drainRun(sliceMs: number, now: number, resumed = false): number {
     if (this.done) return 0;
     // w3843: a drain asked during one (a placement that failed at once drains from its finally) runs after it. Run inside,
     // it walked the whole queue again (once per sandbox tried) and the outer pass went on over a queue it had changed.
@@ -2394,32 +2416,59 @@ export class SessionManager {
       this.drainAgain = true;
       return 0;
     }
+    if (resumed && !this.drainPass) return 0;
+    if (this.drainPass && !resumed) {
+      this.drainAgain = true;
+      if (sliceMs !== Infinity) return 0;
+    }
+    if (!this.drainPass) this.drainAgain = false;
+    const p = (this.drainPass ??= { round: 1, sent: 0, steps: this.drainOnce(now) });
+    const t0 = performance.now();
+    let paused = false;
     this.draining = true;
-    let sent = 0;
+    this.drainSliceMs = sliceMs;
     try {
-      for (let round = 0; round < 3; round++) {
+      for (;;) {
+        // Each stretch has its own memo: what changed while the loop was free is read again.
+        const step = () => p.steps.next();
+        const r = this.placementPass ? this.placementPass(step) : step();
+        paused = !r.done;
+        if (paused) break;
+        if (!this.drainAgain || p.round >= 3) break;
+        p.round++;
         this.drainAgain = false;
-        const at = round ? Date.now() : now;
-        sent += this.placementPass ? this.placementPass(() => this.drainOnce(at)) : this.drainOnce(at);
-        if (!this.drainAgain) break;
+        p.steps = this.drainOnce(Date.now());
+        paused = performance.now() - t0 >= sliceMs;
+        if (paused) break;
       }
     } finally {
       this.draining = false;
+      if (!paused) this.drainPass = undefined;
       if (this.queueDirty) {
         this.queueDirty = false;
         this.writeQueue();
       }
     }
-    if (this.drainAgain) this.drainSoon();
-    return sent;
+    if (paused) setImmediate(() => this.drainRun(DRAIN_SLICE.ms, 0, true));
+    else if (this.drainAgain) this.drainSoon();
+    return p.sent;
   }
 
-  private drainOnce(now: number): number {
-    let sent = 0;
+  /** One round over the queue; it yields where a stretch ends (drainRun), and counts what went in drainPass.sent. */
+  private *drainOnce(now: number): Generator<void, void> {
     // w3843: what changes placement (a send, a drop, a fresh start) runs without the drain's memo of places and claims.
     // w6381: one inside another (deliver's drop) runs as it is: the outer one empties the memo as it ends, after both.
     let freeing = false;
+    // w10772: whether the message under way emptied the memo, the messages since it was built, and when the stretch and the
+    // first message after the build began and ended. Building it costs far more than reading it, so a stretch that still has
+    // it runs sliceMs past the build; one that lost it ends at sliceMs in all, since the next message builds it either way.
+    let emptied = false;
+    let since = 0;
+    let began = performance.now();
+    let built = 0;
+    let yielded = false;
     const free = <T>(fn: () => T): T => {
+      emptied = true;
       if (freeing || !this.placementFree) return fn();
       freeing = true;
       try {
@@ -2437,6 +2486,30 @@ export class SessionManager {
     const offline = new Set<string>();
     for (const q of [...this.queue]) {
       if (held.has(q.id)) continue;
+      const t = performance.now();
+      if (emptied) since = 0;
+      else if (since === 1) built = t;
+      if (emptied ? t - began >= this.drainSliceMs : since > 0 && t - built >= this.drainSliceMs) {
+        yield;
+        yielded = true;
+        since = 0;
+        began = performance.now();
+        // A computer may have come back meanwhile: the next send there is tried as a send that changes placement.
+        offline.clear();
+      }
+      emptied = false;
+      since++;
+      // The queue may have changed while the loop was free: gone, or no longer its session's first (they go in order, w496).
+      if (yielded) {
+        const first = this.queue.find((x) => x.id === q.id);
+        if (first !== q) {
+          if (first) {
+            held.add(q.id);
+            this.drainAgain = true;
+          }
+          continue;
+        }
+      }
       const s = this.sessions.get(q.id);
       const drop = () =>
         free(() => {
@@ -2503,7 +2576,10 @@ export class SessionManager {
       }
       const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId);
       // Its process may have been stopped for the restart: placement is read again.
-      if (restart) this.placementChanged?.();
+      if (restart) {
+        emptied = true;
+        this.placementChanged?.();
+      }
       // w3597: refused at its machine's agent cap: it waits for a turn to end there (requeueRefused) or CAP_REFUSED_HOLD_MS.
       const refused = q.capRefusedAt && now - (Date.parse(q.capRefusedAt) || 0) < CAP_REFUSED_HOLD_MS ? q.why : undefined;
       let hold = onHold ?? (restart || this.fullFor(s) || refused);
@@ -2550,10 +2626,9 @@ export class SessionManager {
         continue;
       }
       const mid = s.info.machineId;
-      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) sent++;
+      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) this.drainPass!.sent++;
       else if (mid && OFFLINE.test(this.deliverError ?? '') && this.deliverError!.startsWith(`machine ${mid} `)) offline.add(mid);
     }
-    return sent;
   }
 
   /** w6513: why the last deliver's send failed (drainOnce's offline machines), or undefined once it went. */

@@ -361,10 +361,10 @@ if (AD_ROUNDS > 0) {
     setImmediate(beat);
     fire?.();
     const first = performance.now() - t0;
-    // No request left over sends no ping: the round ends once nothing started or blocked for 1.5 s (45 s at most).
+    // No request left over sends no ping: the round ends once nothing started or blocked for 10 s (45 s at most): a pass goes on through a long quiet stretch (w10781).
     let pingedAt = 0;
     void done.then(() => (pingedAt = performance.now()));
-    while (!pingedAt && performance.now() - t0 < 45_000 && performance.now() - Math.max(busyAt, lastStart) < 1500) await new Promise((res) => realTimeout(res, 20));
+    while (!pingedAt && performance.now() - t0 < 45_000 && performance.now() - Math.max(busyAt, lastStart) < 10_000) await new Promise((res) => realTimeout(res, 20));
     const end = pingedAt || Math.max(busyAt, lastStart);
     await new Promise((res) => setImmediate(res));
     on = false;
