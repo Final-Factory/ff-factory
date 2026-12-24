@@ -305,7 +305,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10894 (no bump): `agentLimit?: number` on `welcome` (portal to daemon, optional): the machine's one agent limit, every agent one
 // slot. An older daemon ignores it and doubles maxSessions for light agents, so it is only laxer than its portal, which holds
 // the limit; an older portal omits it and the daemon keeps that portal's total (shared/agentBudget.ts limitOfWelcome).
-const DECIDED = { protocol: 9, fingerprint: 'dee669dadd00c056' };
+// w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
+// both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
+// portal sends neither.
+const DECIDED = { protocol: 9, fingerprint: '8f9028d37e153a73' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

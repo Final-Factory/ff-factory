@@ -69,6 +69,8 @@ const span = (ms: number) => {
 export const LIGHT_GRACE_MS = 15 * 60_000;
 /** w5924: a light folder whose delete was refused (unpushed work in it) is tried again after this. */
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
+/** w10896: how soon a light folder whose unsaved work only waits for room to file a request is asked about again. */
+export const LIGHT_SOON_MS = 3_600_000;
 
 /** w10659: folders one computer retires at once: each is a git check and a delete of some GB beside its agents' work. */
 const RETIRES_AT_ONCE = 2;
@@ -89,6 +91,8 @@ interface LightRefusal {
   at: number;
   why: string;
   createdAt: string;
+  /** w10896: only room or a held computer keeps its work from being seen to: asked again after LIGHT_SOON_MS. */
+  soon?: true;
 }
 
 /** w10895: why a light folder stays; `unsaved` when it holds work or files that are nowhere else. */
@@ -546,6 +550,10 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  /** w10896 (server/folderSaves.ts): what the ledger says of a light folder's unsaved work. An open request on it keeps it; a state a closed one cleared may go now. */
+  lightSaving?: (machineId: string, id: string) => { open?: string; cleared?: string };
+  /** w10896: a finished worker's folder was refused for `why`: the words to report, and whether to ask again soon, and whether a person is to hear it now (Kept). */
+  lightUnsaved?: (machineId: string, sb: MachineSandbox, why: string) => { why: string; soon?: true; person?: boolean };
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
   /** w10659: the computer's limit on light folders (server/lightCap.ts), or undefined where its daemon cannot retire one. */
@@ -672,6 +680,8 @@ export class PlaceAgain {
   /** w5924: light agent folders being deleted, and when a delete was refused (unpushed work), by "<machine>/<folder>". */
   private readonly dropping = new Set<string>();
   private readonly dropRefused = new Map<string, LightRefusal>();
+  /** w10896: the cleared state each light folder was last asked to go in, so one refused for another reason waits LIGHT_RETRY_MS as ever. */
+  private readonly clearedTried = new Map<string, string>();
   /** w6993: the light folders (machine/id@createdAt) lightSweepLeft "warn" has journalled as ones "on" would delete. */
   private readonly leftWarned = new Set<string>();
   /** w10659: "<machine>/<folder>" being retired (each is in `dropping` too), when a retire of it was refused, and the folders last journalled per computer in warn mode. */
@@ -1375,7 +1385,11 @@ export class PlaceAgain {
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
-        if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS || this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
+        if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) continue;
+        const saving = this.d.lightSaving?.(m.id, sb.id);
+        if (saving?.open) continue;
+        const cleared = saving?.cleared && this.clearedTried.get(key) !== saving.cleared ? saving.cleared : undefined;
+        if (!cleared && this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
         const here = sessionsIn(m.id, sb.id);
         const holders = here.filter((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s));
         let left: SessionInfo[] = [];
@@ -1401,6 +1415,7 @@ export class PlaceAgain {
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
           this.d.save(s);
         }
+        if (cleared) this.clearedTried.set(key, cleared);
         this.dropping.add(key);
         did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
         const p = this.d
@@ -1410,9 +1425,15 @@ export class PlaceAgain {
             console.log(`place again: deleted the light agent folder ${key}`);
           })
           .catch((e) => {
-            const why = (e as Error).message;
-            if (this.dropRefused.get(key)?.createdAt !== sb.createdAt) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
-            this.dropRefused.set(key, { at: this.now(), why, createdAt: sb.createdAt });
+            let kept: { why: string; soon?: true; person?: boolean } | undefined;
+            try {
+              kept = this.d.lightUnsaved?.(m.id, sb, (e as Error).message);
+            } catch (err) {
+              console.error(`place again: what light agent folder ${key} holds could not be handed on: ${(err as Error).message}`);
+            }
+            const why = kept?.why ?? (e as Error).message;
+            if (kept?.person ?? this.dropRefused.get(key)?.createdAt !== sb.createdAt) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
+            this.dropRefused.set(key, { at: this.now(), why, createdAt: sb.createdAt, ...(kept?.soon ? { soon: true as const } : {}) });
             console.warn(`place again: light agent folder ${key} kept: ${why}`);
           })
           .finally(() => {
@@ -1563,7 +1584,7 @@ export class PlaceAgain {
   /** w10895: whether a delete of this very folder was refused lately and nobody in it has worked since: what refused it is still there. */
   private refusedNow(of: Map<string, LightRefusal>, key: string, sb: MachineSandbox, here: SessionInfo[], now: number): boolean {
     const r = of.get(key);
-    return !!r && r.createdAt === sb.createdAt && now - r.at < LIGHT_RETRY_MS && !here.some((s) => workedAt(s) > r.at);
+    return !!r && r.createdAt === sb.createdAt && now - r.at < (r.soon ? LIGHT_SOON_MS : LIGHT_RETRY_MS) && !here.some((s) => workedAt(s) > r.at);
   }
 
   /** w10895: ask about a kept folder again at the next pass: what it held that is nowhere else has been saved. */

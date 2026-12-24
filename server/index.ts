@@ -60,6 +60,7 @@ import { Notifier } from './notify.ts';
 import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
+import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
 import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
@@ -1117,7 +1118,7 @@ const CELL_ROUTE = /^\/(api|ws|live|mcp|machine)(\/|$)/;
  */
 function cellPath(req: http.IncomingMessage, res: http.ServerResponse, url: URL, id: string, rest: string | undefined) {
   if (id === HUB_PROJECT && !isPortalOnlyHub(cfg)) {
-    res.writeHead(308, { location: `${rest || '/'}${url.search}`, 'cache-control': 'no-store' });
+    res.writeHead(308, { location: ownPath(rest, url.search), 'cache-control': 'no-store' });
     return res.end();
   }
   if (!rest) {

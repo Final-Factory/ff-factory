@@ -6,13 +6,19 @@
 // kernel killed a 3.6 GB compile. Slot builds do not go through that gate, so the daemon holds them: while a CI job runs
 // and little memory is left, this stands in as BenchQuiet's holder, which pauses the other sessions' compiles with all its
 // safeguards (the 15-minute cap, quiet.json, resume on a daemon's stop).
+//
+// w10898: that alone paused every build at once and let every build go on at once. On 2026-12-24 the paused compiles held
+// 6.4 to 10 GB themselves, which kept biscuit below the 12 GB they waited for, so they stood still about two thirds of the
+// time and CI's own tests waited beside them. So while a CI job runs, builds queue: one goes on only when there is memory for
+// it beside the CI job and the builds already running, the oldest first, and the rest are held before they grow.
 
-import type { QuietHolder } from './benchQuiet.ts';
+import type { QuietBuild, QuietHolder } from './benchQuiet.ts';
+import { PAUSE_CAP_MS } from './benchQuiet.ts';
 
 export interface CiMemorySettings {
   /** Pause workers' compiles while a CI job runs and less than this is available (GB). */
   pauseBelowAvailGB: number;
-  /** Let them go on once this much is available again (GB). */
+  /** The first may go on once this much is available again (GB); the gap between the two marks is the room one build needs. */
   resumeAtAvailGB: number;
 }
 
@@ -30,10 +36,36 @@ export interface CiMemoryDeps {
   now: () => number;
 }
 
-/** BenchQuiet's holder while a CI job is short of memory: one ticket from the low mark to the high one. */
+/** A build that already holds most of its room still needs this much to go on (GB): its next crate, or a link. */
+export const RESUME_ROOM_GB = 2;
+/** A session keeps its place this long with no cargo running: `cargo clippy; cargo test` is one build, not two. */
+export const PLACE_KEPT_MS = 60_000;
+
+interface Place {
+  running: boolean;
+  /** When it was last made to wait; unset while it runs. */
+  waitsSince?: number;
+  /** What it may grow to (GB): the room it was let go with, kept for it until it holds it. Unset, one build's room. */
+  upTo?: number;
+  /** It waited out the cap and went without room; one such build at a time. */
+  overdue?: boolean;
+  /** When it last ran a compiler. */
+  seenAt: number;
+}
+
+const gb = (n: number) => `${Math.max(0, n).toFixed(1)} GB`;
+
+/** BenchQuiet's holder while a CI job runs: which sessions' builds may compile beside it, in the order they came. */
 export class CiMemory {
   private readonly d: CiMemoryDeps;
   private ticket?: string;
+  /** By session, in the order their builds were first seen: the queue. */
+  private places = new Map<string, Place>();
+  /** Whether a look was taken since a CI job began: what already compiled then goes on (nothing running is interrupted). */
+  private looked = false;
+  /** This ticket held a build (so a later quiet moment ends it, and with it the cap's marks). */
+  private held = false;
+  private holding = false;
 
   constructor(d: CiMemoryDeps) {
     this.d = d;
@@ -42,9 +74,86 @@ export class CiMemory {
   holder(): QuietHolder | undefined {
     const s = this.d.settings;
     const avail = s && this.d.ciJobs() ? this.d.availGB() : undefined;
-    if (!s || avail === undefined || avail >= s.resumeAtAvailGB) this.ticket = undefined;
-    else if (!this.ticket && avail < s.pauseBelowAvailGB) this.ticket = `ci-memory-${new Date(this.d.now()).toISOString().slice(11, 19)}Z`;
-    if (!this.ticket) return undefined;
-    return { ticket: this.ticket, only: COMPILE_TOOL_RE, why: 'a CI job is short of memory', over: 'the CI job ended or has memory again' };
+    if (!s || avail === undefined) {
+      this.ticket = undefined;
+      this.held = this.holding = false;
+      // jobs or memory not known for a moment keeps the queue: nobody in it becomes a build that was here first
+      if (s && this.d.ciJobs() === 0) {
+        this.places.clear();
+        this.looked = false;
+      }
+      return undefined;
+    }
+    if (this.held && !this.holding && avail >= s.resumeAtAvailGB) this.ticket = undefined;
+    if (!this.ticket) {
+      this.ticket = `ci-memory-${new Date(this.d.now()).toISOString().slice(11, 19)}Z`;
+      this.held = false;
+    }
+    return {
+      ticket: this.ticket,
+      only: COMPILE_TOOL_RE,
+      why: 'a CI job runs and there is no memory for them beside it',
+      over: 'the CI job ended',
+      fresh: avail >= s.resumeAtAvailGB,
+      hold: (builds) => this.hold(builds, s, avail),
+    };
+  }
+
+  /** The sessions that wait now, each with its reason in plain words. */
+  private hold(builds: QuietBuild[], s: CiMemorySettings, avail: number): Map<string, string> {
+    const t = this.d.now();
+    const live = new Map(builds.map((b) => [b.session, b]));
+    for (const [id, p] of this.places) if (!live.get(id)?.compiling && t - p.seenAt >= PLACE_KEPT_MS) this.places.delete(id);
+    for (const b of builds) {
+      const p = this.places.get(b.session);
+      if (p) p.seenAt = b.compiling ? t : p.seenAt;
+      // a cargo that has started no compiler yet holds little, and may hold cargo's package lock, which CI's cargo needs too
+      else if (b.compiling) this.places.set(b.session, { running: !this.looked, seenAt: t, ...(this.looked ? { waitsSince: t } : {}) });
+    }
+    this.looked = true;
+
+    const oneBuild = s.resumeAtAvailGB - s.pauseBelowAvailGB;
+    const needOf = (b: QuietBuild) => Math.max(RESUME_ROOM_GB, oneBuild - b.heldGB);
+    const short = avail < s.pauseBelowAvailGB;
+    const compiling = [...this.places].flatMap(([id, place]) => (live.get(id)?.compiling ? [{ b: live.get(id)!, place }] : []));
+    if (short) {
+      for (const place of this.places.values()) place.running = place.overdue = false;
+      for (const { place } of compiling) place.waitsSince ??= t;
+    } else {
+      // what the running builds may still take is spoken for
+      let room = avail - s.pauseBelowAvailGB;
+      for (const { b, place } of compiling) if (place.running) room -= Math.max(0, (place.upTo ?? oneBuild) - b.heldGB);
+      let open = true;
+      let overdue = compiling.some(({ place }) => place.running && place.overdue);
+      for (const { b, place } of compiling) {
+        if (place.running) continue;
+        const need = needOf(b);
+        // strictly in order, so a small build never passes a large one for ever; one that waited out the cap goes regardless,
+        // but alone: several without room would take what the CI job is about to need
+        const served = !overdue && place.waitsSince !== undefined && t - place.waitsSince >= PAUSE_CAP_MS;
+        const fits = open && room >= need;
+        if (!fits && !served) {
+          open = false;
+          place.waitsSince ??= t;
+          continue;
+        }
+        place.running = true;
+        place.waitsSince = undefined;
+        place.upTo = b.heldGB + need;
+        place.overdue = !fits;
+        overdue ||= !fits;
+        room -= need;
+      }
+    }
+
+    const out = new Map<string, string>();
+    for (const { b, place } of compiling) {
+      if (place.running) continue;
+      const ahead = out.size ? `, ${out.size} build${out.size > 1 ? 's' : ''} ahead of it` : ', next in line';
+      out.set(b.session, `waits for memory beside a CI job (${gb(avail)} free, it starts when ${gb(s.pauseBelowAvailGB + needOf(b))} is there${ahead})`);
+    }
+    this.holding = out.size > 0;
+    this.held ||= this.holding;
+    return out;
   }
 }

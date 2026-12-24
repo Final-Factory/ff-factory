@@ -37,6 +37,7 @@ import type { PortalPinStatus } from '../machine/portalPin.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 import { branchProblem, normalizePurpose, slugify } from './sandboxes.ts';
 import { gameSandboxes, lightFolders } from '../shared/sandboxKind.ts';
+import { lightLeftOf } from './folderSaves.ts';
 import { isLightId, lightName } from '../machine/lightFolders.ts';
 import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
@@ -3269,6 +3270,8 @@ export class MachineManager {
       this.liveCountsChanged();
     }
     if (moved || saved || lost) {
+      const left = lightLeftOf(s.info);
+      if (left) s.info.lightLeft = left;
       delete s.info.movedFrom;
       delete s.info.savedWork;
       delete s.info.liveLost;
@@ -4668,12 +4671,13 @@ export class MachineManager {
   /**
    * Delete a light agent folder (w5924). Its daemon refuses while an agent runs in it, and while a git repository in it holds
    * work its remotes lack (uncommitted or untracked files, unpushed commits, a stash), unless `force` (a person's word). `retire`: its worker still has open work (w10659).
+   * `saves` (w10896): its workers are finished, so it refuses everything unsaved, except in the state `cleared` marks.
    */
-  async deleteLightFolder(machineId: string, id: string, force = false, retire = false): Promise<string> {
+  async deleteLightFolder(machineId: string, id: string, force = false, retire = false, saves?: { over: true | 'warn'; cleared?: string }): Promise<string> {
     const m = this.requireSandboxDaemon(machineId);
     const sb = this.requireSandbox(m.id, id);
     if (sb.kind !== 'light') throw new Error(`${m.id}/${id} is a game sandbox, not a light folder: delete_sandbox deletes game sandboxes`);
-    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true } : {}) }, 10 * 60_000);
+    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true } : {}), ...(saves ? { over: saves.over, ...(saves.cleared ? { saved: saves.cleared } : {}) } : {}) }, 10 * 60_000);
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id || s.createdAt !== sb.createdAt);
     this.store.putMachine(m);
     return text;
