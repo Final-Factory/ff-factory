@@ -309,7 +309,8 @@ test('w6630: localWorkWhy and unpushedWorkWhy name the work a submodule holds', 
   assert.match(deepWhy, /submodule git folder \.git\/modules\/unborn: its git state could not be read/);
   assert.equal(await unpushedWorkWhy(deep), undefined);
   assert.equal(await localWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');
-  assert.equal(await unpushedWorkWhy(clean, 15_000, 4), undefined);
+  // w11008: a level nobody looked at is kept by both checks.
+  assert.equal(await unpushedWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');
 
   // An untracked clone inside: unpushedWorkWhy counts no uncommitted change, so it reads that clone's own work.
   const nested = pushedClone(remotes, path.join(base, 'nested', 'ff'));

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
 import { isLink } from './fsLink.ts';
-import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, within } from './cleanup.ts';
+import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
 import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, isCargoTarget, isGoneSlotTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
@@ -1068,12 +1068,14 @@ export function gitIgnores(repo: string, p: string, timeoutMs = 30_000): Promise
  */
 export async function gitKeeps(p: string, root: string, localWork: (dir: string) => Promise<string | undefined> = (d) => localWorkWhy(d, 60_000)): Promise<string | undefined> {
   const held: string[] = [];
-  for (const { repo, around } of reposAround(p, root)) {
+  // Those inside at any depth, as the clean-up itself looks (w11008); reposAround finds the one around it.
+  const { repos, unread } = await reposUnder(p);
+  for (const { repo, around } of [...reposAround(p, root).filter((r) => r.around), ...repos.map((r) => ({ repo: r.repo, around: false }))]) {
     if (around && (await gitIgnores(repo, p))) continue;
     const why = await localWork(repo);
     if (why) held.push(`${repo}${around ? ' (around it)' : ''}: ${why}`);
   }
-  if (!held.length) return undefined;
+  if (!held.length) return unread && `not every folder in it could be searched for git repos (${unread}): look at it before anything is deleted`;
   return `holds a git repo with uncommitted or unpushed work (${held.join('; ')}), as the portal's clean-up keeps it (w1387): push it or ask its person; never delete it`;
 }
 
