@@ -13,7 +13,7 @@
 import type { Runner } from './githubTokens.ts';
 import type { CiHold, TrunkBreak } from '../shared/types.ts';
 import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
-import { addToBreak, cancelPlan, detectBreak, detectTestBreak, firstBuildError, isFix, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+import { addToBreak, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, isFix, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
@@ -40,6 +40,8 @@ export interface TrunkHoldsLedger {
   holdFixPrs?: (h: Pick<CiHold, 'repo' | 'trunk'>) => number[];
   /** w10270: raise or file one fix request for a test that fails now and then (no hold is set for it). */
   ensureFlakyFix?: (c: RepoCi, brk: TrunkBreak) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
+  /** w10855: raise or file one frantic fix request for a test broken on the trunk on one OS only (no hold is set for it). */
+  ensureOneOsFix?: (c: RepoCi, brk: TrunkBreak, os: string) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
 }
 
 export interface TrunkWatchDeps {
@@ -292,7 +294,14 @@ export class TrunkWatch {
    */
   private async passesOf(gh: Runner, c: RepoCi, brk: TrunkBreak, since: string, fixPrs: readonly number[]): Promise<{ passes: TestPass[]; fixers: Set<number>; ofFix: (p: TestPass) => boolean }> {
     if (!this.d.testPasses || !brk.test) return { passes: [], fixers: new Set(), ofFix: () => false };
-    const passes = (await Promise.resolve(this.d.testPasses(c.repo, brk.test, since)).catch(() => [] as TestPass[])).slice(0, 30);
+    const found = (await Promise.resolve(this.d.testPasses(c.repo, brk.test, since)).catch(() => [] as TestPass[]));
+    // w10855: the newest 30 of each OS: the busier OS's never push the other's out.
+    const seen = new Map<string | undefined, number>();
+    const passes = found.filter((p) => {
+      const n = (seen.get(p.os) ?? 0) + 1;
+      seen.set(p.os, n);
+      return n <= 30;
+    });
     for (const p of passes) await this.createdAtOf(gh, c, p.run);
     const fixers = new Set<number>(fixPrs);
     const word = testNameNeedles(brk.test).shortName;
@@ -323,7 +332,8 @@ export class TrunkWatch {
    * 1. runs created before `minTestAtMs` (the rule's deploy, or the last hold's clearing);
    * 2. runs of a trunk without its fix (the broken file's newest commit, or landedFix);
    * 3. failures the trunk's passes outweigh (passEvidence). Passes between the failures mean it fails now and then: it gets
-   *    a fix request instead of a hold.
+   *    a fix request instead of a hold, unless each branch fails it for a reason of its own (failForOwnReasons, w10855).
+   *    A test that one OS passes and three branches fail on another, with no pass there, is broken there: oneOsBreak.
    * And when a green, mergeable fix is open already: merging it is all that is left to do.
    */
   private async verifyTestBreak(gh: Runner, c: RepoCi, cand: TrunkBreak, allTestFails: readonly TestFailure[], minTestAtMs: number, now: number): Promise<TrunkBreak | undefined> {
@@ -364,10 +374,28 @@ export class TrunkWatch {
     const good = passEvidence(passes, { trunk: c.trunk, tip, runCreated: this.runCreated, isFix: ofFix });
     const after = good ? detect(current.filter((f) => ms(f) > good.afterMs)) : brk;
     if (!after) {
-      // Passed between its failures: it fails now and then. Only passed after them all: it was fixed.
-      const times = current.map(ms);
+      // w10855: a pass on one OS says nothing of a failure on another (session_end, broken on Windows only for 163 minutes).
+      for (const os of new Set(current.map((f) => f.os))) {
+        if (!os) continue;
+        const there = passes.filter((p) => p.os === os);
+        const goodThere = passEvidence(there, { trunk: c.trunk, tip, runCreated: this.runCreated, isFix: ofFix });
+        const bad = current.filter((f) => f.os === os && ms(f) > (goodThere?.afterMs ?? 0));
+        const broken = detect(bad);
+        if (!broken) continue;
+        if (failForOwnReasons(bad)) continue;
+        const green = await this.greenFix(gh, c, broken, there, fixers);
+        if (green) this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ${test} is broken on ${c.trunk} on ${os} only; its fix #${green} is green and can merge`);
+        else this.oneOsBreak(c, broken, os);
+        return undefined;
+      }
+      if (failForOwnReasons(current)) {
+        this.sayOnce(`${c.repo} ${test}`, `${c.repo}: ignoring ${test}: it passes on ${c.trunk}, and each branch that fails it names something of its own: theirs to fix`);
+        return undefined;
+      }
+      // Passed between its failures on the same OS: it fails now and then. Only passed after them all: it was fixed.
       const between = passes.some((p) => {
         const at = Date.parse(this.runCreated.get(p.run) ?? '') || 0;
+        const times = current.filter((f) => f.os === p.os).map(ms);
         return !ofFix(p) && at > Math.min(...times) && at < Math.max(...times);
       });
       const req = between ? this.d.ledger.ensureFlakyFix?.(c, brk) : undefined;
@@ -381,6 +409,19 @@ export class TrunkWatch {
     }
     if (after.bases.length === 0 && tip) after.bases = [tip];
     return after;
+  }
+
+  /**
+   * w10855: what a test broken on the trunk on one OS only gets: a frantic fix request and no hold. A hold stops every pull
+   * request's CI, and most of it runs on the other OS: of the 17 gate runs that finished while session_end was broken on
+   * Windows (2026-12-23, 16:08Z to 17:36Z), 13 ran on Linux, where it passed. To change that, change this method:
+   * - hold all PR CI, as for any break: have it answer `brk`, and verifyTestBreak return that;
+   * - hold that OS's jobs only: ffu's gate must first be split by OS. It is one job on `runs-on: ffu`, any runner, so
+   *   which OS a run gets is not known until a runner has taken it, and there is nothing to cancel by.
+   */
+  private oneOsBreak(c: RepoCi, brk: TrunkBreak, os: string): void {
+    const req = this.d.ledger.ensureOneOsFix?.(c, brk, os);
+    this.sayOnce(`${c.repo} ${brk.test}`, `${c.repo}: no hold for ${brk.test}: broken on ${c.trunk} on ${os} only${req ? `, frantic fix request ${req.id} (${req.action})` : ''}`);
   }
 
   /**

@@ -56,6 +56,10 @@ export interface TestFailure {
   file?: string;
   /** Clipped failure message. */
   error: string;
+  /** w10855: the OS of the job that failed it (osOfMode), if its mode names one. */
+  os?: string;
+  /** w10855: what the whole message names (failureNames). */
+  names?: string[];
   /** Trunk base sha if recorded. */
   base?: string;
   /** PR head sha if recorded. */
@@ -86,8 +90,43 @@ export interface TestPass {
   /** When the run started (ISO), if recorded. */
   started?: string;
   test: string;
+  /** w10855: the OS of the job that passed it (osOfMode), if its mode names one. */
+  os?: string;
   base?: string;
   head?: string;
+}
+
+/** w10855: the OS a recorded job ran on, from its mode ("gate-Linux", "test-Windows"). Undefined for FF1's, which name none. */
+export function osOfMode(mode: string | null | undefined): string | undefined {
+  return /-(Linux|Windows|macOS)$/.exec(mode ?? '')?.[1];
+}
+
+/**
+ * w10855: what a failure message names: source files (by base name), snake_case and PascalCase identifiers. What differs
+ * between two failures of one cause is left out: numbers, times, thread ids, and the folders of an absolute path (a runner's
+ * own, random temp folders), so any word with a digit too. `cut`: the message was cut there, and its last word may be half of one.
+ */
+export function failureNames(message: string, cut = false): string[] {
+  const text = (cut ? message.replace(/[\w.]+$/, '') : message).replace(/(?:\b[A-Za-z]:|(?<![\w.)\]]))(?:[\\/]+[^\\/\s"',:()[\]]+)+/g, (p) => ` ${p.split(/[\\/]+/).pop()} `);
+  const out = new Set<string>();
+  for (const m of text.matchAll(/\w+(?:\.(?:rs|cs)\b)?/g)) {
+    const w = m[0];
+    if (/\.(?:rs|cs)$/.test(w)) out.add(w);
+    else if (!/\d/.test(w) && w.length >= 8 && (/[A-Za-z]_[A-Za-z]/.test(w) || /^(?:[A-Z][a-z]+){2,}$/.test(w))) out.add(w);
+  }
+  return [...out];
+}
+
+/**
+ * w10855: whether each branch fails the test for a reason of its own: every one's messages name something no other branch's
+ * do. A test that checks a list (tick_census::every_station_tick_reader_is_classified) fails so on each pull request that
+ * forgot its own entry: nothing is wrong with the test or the trunk. Two branches that name the same things fail alike.
+ */
+export function failForOwnReasons(fails: readonly TestFailure[]): boolean {
+  const byBranch = new Map<string, Set<string>>();
+  for (const f of fails) byBranch.set(f.branch, new Set([...(byBranch.get(f.branch) ?? []), ...(f.names ?? [])]));
+  const all = [...byBranch.values()];
+  return all.length >= 2 && all.every((mine) => [...mine].some((n) => all.every((other) => other === mine || !other.has(n))));
 }
 
 /** w10270: a test harness's name for a whole test program that was killed or crashed ("ffu-server/ffu_server::(binary)"). */

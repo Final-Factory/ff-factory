@@ -1856,9 +1856,18 @@ CI for 36 minutes over a test that hung now and then, 33 of them after its fix (
 - Failures from before the test last passed on the trunk do not count: a trunk run passed it, or gates of two different
   branches did, a fix's own branch left out (`passEvidence`). If it passed between its failures it fails now and then: one
   fix request is raised or filed at `high` (`ensureFlakyFix`), and nothing is held.
+- A pass on one OS does not excuse a failure on another (w10855). The OS comes from the run's mode (`gate-Windows`);
+  FinalFactory's modes name none, so there nothing changes. When three branches fail the test on one OS and it has not
+  passed there on two branches since, while the other OS passes it, it is broken on that OS only: one fix request is
+  raised or filed at `frantic` (`ensureOneOsFix`), and nothing is held. On 2026-12-23 `session_end` was broken on Windows
+  for 163 minutes, and Linux's passes hid it. `oneOsBreak` in server/trunkWatch.ts is the one place that decides this, and
+  its comment says how to hold instead.
+- When the test passes on the trunk and each failing branch's message names a file or identifier that no other branch's
+  does (`failForOwnReasons`, w10855), each has its own mistake to fix, as with a test that checks a list
+  (`tick_census`): nothing is filed. Numbers, times and an absolute path's folders do not count as a difference.
 - With an open fix whose gate is green and which can merge, nothing is held: merging it is all that is left.
 
-A hold on a test also clears when the test passes on the trunk by the same measure. Replays of that day are in
+A hold on a test also clears when the test passes on the trunk by the same measure. Replays of those days are in
 server/w10270TrunkHoldFalseHolds.test.ts.
 
 **Mass merge mode (an operator's call, never automatic).** Merging many pull requests at once is very disruptive.
