@@ -145,7 +145,7 @@ export interface HookRefreshDeps {
   /** Whether a file exists (fs.existsSync when absent): the Windows PATH's bash. */
   exists?(file: string): boolean;
   /** Windows: the python the hook runs bench_queue.py with (<root>\tools\python\python.exe), undefined when absent. */
-  python?(): string | undefined;
+  python?(): string | undefined | Promise<string | undefined>;
   /** Makes the hook folder (fs.mkdirSync recursive when absent; the daemon's is pinnedHookDir, w8299). */
   mkdir?(dir: string): void | Promise<void>;
   /** w7315: told after an install changed a runner's .env, so runner env looks at its listener again (Windows restarts). */
@@ -306,7 +306,7 @@ export class HookRefresh {
         if (envPath === undefined) return no('its .env sets no PATH, so which bash runs the hook is unknown (Git Bash must come before System32)');
         const bash = firstOnPath(envPath, 'bash.exe', (f) => this.d.exists?.(f) ?? fs.existsSync(f));
         if (!bash || !/\\git\\(usr\\)?bin\\bash\.exe$/i.test(bash)) return no(`the first bash on its .env PATH is ${bash ?? '(none)'}, not Git Bash`);
-        const py = this.d.python?.();
+        const py = await this.d.python?.();
         if (!py) return no("this install's python (<root>\\tools\\python\\python.exe) is not there");
         files.push([p.join(dir, 'python-path'), `${py}\n`, false]);
       }

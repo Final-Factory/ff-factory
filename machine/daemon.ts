@@ -6,6 +6,7 @@
 //   node machine/daemon.ts [config.json]      (default <home>/.ff-factory/daemon.json; a deploy passes it)
 import { onSlowCheck } from '../server/checkLane.ts';
 import { startCheck } from '../server/startChecks.ts';
+import type { StartChecks } from '../server/startChecksThread.ts';
 import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -255,7 +256,7 @@ import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
+import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
@@ -2630,7 +2631,8 @@ export class Daemon {
       },
       platform: process.platform,
       envChanged: () => this.runnerEnv?.recheck(),
-      python: () => {
+      python: async () => {
+        await this.lookAtPinnedTools();
         const dir = this.agentPythonDir();
         const exe = dir ? path.join(dir, 'python.exe') : undefined;
         return exe && fs.existsSync(exe) ? exe : undefined;
@@ -4282,6 +4284,7 @@ export class Daemon {
     // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
     const pinnedGhExe = this.pinnedGhDecision();
+    void this.lookAtPinnedTools();
     if (this.probes.gh) {
       const probe = this.probes.gh;
       this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
@@ -4340,7 +4343,7 @@ export class Daemon {
       this.pythonShimBins.add(bin);
       // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
       // of a failed write (retryShimWrite) after a late hit points it there too and never removes it.
-      installPythonShim(bin, process.env.PATH, undefined, undefined, this.agentPythonDir());
+      installPythonShim(bin, process.env.PATH, undefined, undefined, () => this.agentPythonDir());
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
@@ -4536,9 +4539,11 @@ export class Daemon {
     // Agents run it against the worker install's uv cache, which nothing else fills (w5377); w5565: Medium agents against
     // their own (mediumUvCacheDir), sandbox agents against the workers' one. One after the other: the same uv downloads.
     if (mcp.server && this.cfg.root) {
-      const { command, args } = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
+      const server = mcp.server;
       const root = this.cfg.root;
       void (async () => {
+        await this.lookAtPinnedTools();
+        const { command, args } = withPinnedUvx(server, () => this.pinnedUvDecision());
         for (const [dir, forWhom] of [[mediumUvCacheDir(root), 'Medium agents'], [workerUvCacheDir(root), 'sandbox agents']] as const) {
           const m = await this.uvWarmAsDaemon(dir, () => warmUvCache(command, uvWarmRuns({ command, args }), dir, runQuietEnv, uvPythonPin(appDirOfConfig(this.cfg)), forWhom, { root, appDir: appDirOfConfig(this.cfg), pinnedUvx: this.pinnedUvDecision()?.uvx, account: currentAccount(), copyAs: this.uvRunAs(dir) }, uvWarmGuardOf(this.cfg.uvWarmGuard))).catch((e) => `unity mcp: filling the uv cache for ${forWhom} failed: ${(e as Error).message}`);
           if (m) for (const l of m.split('\n')) log(l);
@@ -5139,7 +5144,7 @@ export class Daemon {
     if (this.baselineRereading || this.ws?.readyState !== WebSocket.OPEN) return;
     this.baselineRereading = true;
     try {
-      await this.lookAtPinnedRust();
+      await this.lookAtPinnedTools();
       const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -5373,7 +5378,7 @@ export class Daemon {
       // w11127: the baseline's file checks run on a thread, where one may take a minute on a busy computer; the hello does
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
-      const probing = this.lookAtPinnedRust()
+      const probing = this.lookAtPinnedTools()
         .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
@@ -6662,6 +6667,7 @@ export class Daemon {
    */
   private async prepareRun(id: string, spec: LaunchSpec): Promise<void> {
     this.preparedRuns.delete(id);
+    await this.lookAtPinnedTools();
     // w10337: a clone whose files the clean-up took out while this worker was stopped has them back before it looks.
     for (const t of this.sessionTemps(id)) {
       const back = this.restoreClonesOf(id, t).catch((e) => log(`agent ${id}: its clones' files could not be looked at: ${(e as Error).message} (w10337)`));
@@ -7241,7 +7247,6 @@ export class Daemon {
       log: (l) => log(l),
     });
   }
-  private pinnedUvMemo?: { uv: string; uvx: string } | null;
   private pinnedRustMemo?: { rustc: string; cargo: string } | null;
   private pinnedRustMissAt = 0;
   private pinnedRustWhy = 'not looked for yet';
@@ -7369,11 +7374,34 @@ export class Daemon {
       onFirstMiss: (why) => log(`gitleaks: the pinned gitleaks is not placed here yet (${why}); looking again each minute it is asked for`),
     },
   );
-  /** w11127: pinnedRustDecision's look, made on a thread, for the hello: its stamp check held BEAST's daemon for 5 s. */
-  private async lookAtPinnedRust(): Promise<void> {
-    if (!this.pinnedRustDue()) return;
-    const { found, why } = await startCheck('soon', 'pinnedRust', this.cfg.root, appDirOfConfig(this.cfg));
-    if (this.pinnedRustDue()) this.keepPinnedRust(found, why);
+  private pinnedToolsLook?: Promise<void>;
+  /**
+   * w11127: the looks of the pinned tools' decisions, made on a thread: on Windows each stamp check hashes the tool's whole
+   * folder, and one held BEAST's daemon for 17 s at its start. A decision asked for before its look is done looks itself, so
+   * a step that can wait asks here first. Never throws.
+   */
+  private lookAtPinnedTools(): Promise<void> {
+    return (this.pinnedToolsLook ??= this.askPinnedTools().finally(() => (this.pinnedToolsLook = undefined)));
+  }
+
+  private async askPinnedTools(): Promise<void> {
+    const appDir = appDirOfConfig(this.cfg);
+    const look = async <T>(tool: Parameters<StartChecks['pinnedTool']>[0], lookup: Pick<KeptLookup<T>, 'due' | 'keep'>) => {
+      if (!lookup.due()) return;
+      try {
+        const { found, why } = await startCheck('tools', 'pinnedTool', tool, this.cfg.root, appDir, this.pinnedToolParents());
+        lookup.keep(found as T | undefined, why);
+      } catch (e) {
+        log(`pinned tools: ${tool} was not looked at on its thread (${(e as Error).message}); its first use looks (w11127)`);
+      }
+    };
+    await look('uv', this.pinnedUvDecision);
+    await look('gh', this.pinnedGhDecision);
+    await look('python', this.agentPythonDir);
+    await look('agy', this.pinnedAgyDecision);
+    await look('shellcheck', this.pinnedShellcheckDecision);
+    await look('gitleaks', this.pinnedGitleaksDecision);
+    await look<{ rustc: string; cargo: string }>('rust', { due: () => this.pinnedRustDue(), keep: (found, why) => void (this.pinnedRustDue() && this.keepPinnedRust(found, why)) });
   }
 
   private pinnedRustDue(): boolean {
@@ -7411,15 +7439,14 @@ export class Daemon {
    * would leave them an empty cache and no Unity MCP bridge; `uv cache prune` of one uv version deletes the buckets of the
    * other. The next daemon start asks again. The stamp check hashes the Windows copy once.
    */
-  private pinnedUvDecision(): { uv: string; uvx: string } | undefined {
-    if (this.pinnedUvMemo === undefined) {
-      let why = 'not found';
-      const found = pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why: (w) => (why = w) });
-      this.pinnedUvMemo = found ?? null;
-      log(found ? `uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)` : `uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`);
-    }
-    return this.pinnedUvMemo ?? undefined;
-  }
+  private readonly pinnedUvDecision = pinnedToolLookup<{ uv: string; uvx: string }>(
+    (why) => pinnedUv(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }),
+    {
+      recheckMs: Infinity,
+      onHit: (found) => log(`uv: the pinned uv ${PINNED_UV.version} at ${found.uv} (w7004)`),
+      onFirstMiss: (why) => log(`uv: the pinned uv is not placed here yet (${why}); keeping ${findUv() ?? 'none'}`),
+    },
+  );
   /** A uv cache warm, as the daemon's own write when its cache is a shared-lock folder (w6314, review w6316 finding 1). */
   private uvWarmAsDaemon<T>(dir: string, f: () => Promise<T>): Promise<T> {
     return asDaemonWrite(this.sharedWrites, this.cfg.root, [dir], f);
@@ -8152,6 +8179,7 @@ export class Daemon {
       }
       // w9149: sandbox Antigravity workers run a Low copy of agy.exe too, so their process tree starts at Low like claude.exe
       // (without it agy.exe ran at Medium and Low-labelled children loading user32.dll exited 0xC0000142).
+      await this.lookAtPinnedTools();
       const agySrc = this.pinnedAgyDecision();
       let agy: string | undefined;
       if (agySrc) {
