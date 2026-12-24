@@ -1,6 +1,6 @@
 // Derived CI metrics engine & scoreboard (w10240): computes main health (breaks/merged PR, break->detect->fix,
 // hours red, 4-class break causes), cost (runner-hours/merged PR by job/step/reason, wasted hours, cache hit rate),
-// speed (PR opened->merged median/p90 split into runner wait, build, tests, reruns, red-main wait), agent time
+// speed (PR opened->merged median/p90 split into runner wait, held back, build, tests, reruns, red-main wait), agent time
 // (turns & tokens from SpendStore), daily trends, markers, and before/after comparisons for any date or PR.
 // All database reads run off the loop: a scoreboard's in one thread of its own (TestHistory.reader), others by allApart.
 import type { SpendStore } from './spend.ts';
@@ -64,6 +64,38 @@ function overlapMs(aStart: number, aEnd: number, intervals: readonly { startMs: 
     const e = Math.min(aEnd, iv.endMs);
     if (e > s) total += e - s;
   }
+  return total;
+}
+
+/** A gate run of a pull request, as heldBackMs reads it. */
+export interface GateSpan {
+  attempt: number;
+  conclusion: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+/**
+ * How long a pull request had no gate going after one was cancelled, up to its merge (w10941). The CI queue holds a
+ * pull request back by cancelling its fresh run and starting another hours later, so neither run's own queue time shows
+ * the wait. A run replaced by a newer push adds nothing: the newer run is already there when the old one ends.
+ */
+export function heldBackMs(runs: GateSpan[], mergedMs: number): number {
+  const spans = runs.map((r) => ({
+    cancelled: r.conclusion === 'cancelled',
+    // A re-run keeps its first attempt's created_at.
+    fromMs: Date.parse(r.attempt > 1 && r.startedAt ? r.startedAt : r.createdAt),
+    toMs: r.completedAt ? Date.parse(r.completedAt) : Infinity,
+  }));
+  let total = 0;
+  spans.forEach((s, i) => {
+    if (!s.cancelled || !(s.toMs < mergedMs)) return;
+    const covered = spans.some((o, k) => k !== i && o.fromMs <= s.toMs && (o.toMs > s.toMs || (o.toMs === s.toMs && k > i)));
+    if (covered) return;
+    const next = Math.min(mergedMs, ...spans.filter((o) => o.fromMs > s.toMs).map((o) => o.fromMs));
+    total += next - s.toMs;
+  });
   return total;
 }
 
@@ -269,9 +301,10 @@ export async function deriveWindowSnapshot(
     }
   }
 
-  // 7. Speed: PR opened -> merged and 5-way breakdown per merged PR
+  // 7. Speed: PR opened -> merged and its breakdown per merged PR
   const openedToMerged: number[] = [];
   const runnerWaits: number[] = [];
+  const heldBacks: number[] = [];
   const builds: number[] = [];
   const testsArr: number[] = [];
   const rerunsArr: number[] = [];
@@ -282,7 +315,7 @@ export async function deriveWindowSnapshot(
     // Fetch all PR runs and step category sums for these PRs (look back 14 days before window start for PRs opened earlier)
     const prRunSince = new Date(Date.parse(sinceIso) - 14 * DAY_MS).toISOString();
     const prRuns = await read(
-      `SELECT pr, run_id, attempt, reason, conclusion, created_at, completed_at,
+      `SELECT pr, run_id, attempt, reason, conclusion, created_at, started_at, completed_at,
               coalesce(queue_s, 0) AS queue_s, coalesce(run_s, 0) AS run_s
          FROM ci_runs INDEXED BY ci_runs_created
         WHERE repo = ? AND pr IN (${mergedHere}) AND reason IN ('pr-gate', 'recheck') AND created_at >= ? AND created_at < ?
@@ -329,6 +362,16 @@ export async function deriveWindowSnapshot(
       if (pRuns.length > 0) {
         const qMin = pRuns.reduce((s, r) => s + Number(r.queue_s ?? 0), 0) / 60;
         runnerWaits.push(qMin);
+        if (Number.isFinite(mergedMs)) {
+          const spans = pRuns.map((r) => ({
+            attempt: Number(r.attempt ?? 1),
+            conclusion: r.conclusion as string | null,
+            createdAt: String(r.created_at),
+            startedAt: (r.started_at as string | null) ?? null,
+            completedAt: (r.completed_at as string | null) ?? null,
+          }));
+          heldBacks.push(heldBackMs(spans, mergedMs) / 60_000);
+        }
         const st = stepsByPr.get(pr);
         if (st) {
           builds.push(st.buildS / 60);
@@ -352,6 +395,7 @@ export async function deriveWindowSnapshot(
     mergedPrs,
     openedToMergedMin: { p50: percentile(openedToMerged, 50), p90: percentile(openedToMerged, 90), mean: meanOf(openedToMerged) },
     runnerWaitMin: { p50: percentile(runnerWaits, 50), p90: percentile(runnerWaits, 90) },
+    heldBackMin: { p50: percentile(heldBacks, 50), p90: percentile(heldBacks, 90) },
     buildMin: { p50: percentile(builds, 50), p90: percentile(builds, 90) },
     testsMin: { p50: percentile(testsArr, 50), p90: percentile(testsArr, 90) },
     rerunsMin: { p50: percentile(rerunsArr, 50), p90: percentile(rerunsArr, 90) },
@@ -732,7 +776,7 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
   lines.push('');
   lines.push(
     `Speed split (prev 7d, n=${s.prev7d.speed.mergedPrs}): open->merge p50 ${s.prev7d.speed.openedToMergedMin.p50 ?? '—'}m / p90 ${s.prev7d.speed.openedToMergedMin.p90 ?? '—'}m | ` +
-      `queue p50 ${s.prev7d.speed.runnerWaitMin.p50 ?? '—'}m | build p50 ${s.prev7d.speed.buildMin.p50 ?? '—'}m | tests p50 ${s.prev7d.speed.testsMin.p50 ?? '—'}m | ` +
+      `queue p50 ${s.prev7d.speed.runnerWaitMin.p50 ?? '—'}m | held back p50 ${s.prev7d.speed.heldBackMin.p50 ?? '—'}m / p90 ${s.prev7d.speed.heldBackMin.p90 ?? '—'}m | build p50 ${s.prev7d.speed.buildMin.p50 ?? '—'}m | tests p50 ${s.prev7d.speed.testsMin.p50 ?? '—'}m | ` +
       `reruns p50 ${s.prev7d.speed.rerunsMin.p50 ?? '—'}m | red-main wait p50 ${s.prev7d.speed.redMainWaitMin.p50 ?? '—'}m`,
   );
   if (s.backlogThroughput?.length) {

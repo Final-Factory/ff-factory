@@ -1,0 +1,1 @@
+- **w10941**: The CI scoreboard's speed split shows how long pull requests were held back (no gate going after one was cancelled). On 2026-12-23/24 that was more than half of ffu's opened-to-merged time, and no part of the split showed it.
