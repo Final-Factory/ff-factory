@@ -3,6 +3,7 @@ import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
+import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
@@ -31,7 +32,7 @@ import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
 import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
-import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, unwaitedAnswer } from './machineLink.ts';
+import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
@@ -60,7 +61,7 @@ import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
 import { DRY_RUN_WHY, dryRun, refuseInDryRun } from './dryRun.ts';
-import { writeKnownHosts, type MachineSsh } from './machineSsh.ts';
+import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
@@ -1610,6 +1611,11 @@ export class MachineManager {
     if (!was && free()) this.onFfuSlotFreed?.(id);
   }
 
+  /** w10898: machine `id`'s memory marks changed (its record's ciMemory): its daemon hears them now when it is linked, else as it connects. */
+  ciMemoryChanged(id: string) {
+    this.post(id, { type: 'ci_memory', marks: ciMemoryOf(this.require(id)) }, false);
+  }
+
   /** w10899: each machine's last slot report as its daemon sent it, before its count is applied. */
   private readonly ffuReports = new Map<string, FfuSlotsReport>();
   private limitedFfu(id: string, r: FfuSlotsReport): FfuSlotsReport {
@@ -2208,7 +2214,9 @@ export class MachineManager {
       try {
         return await this.linkUpdateWith(id, thin, o);
       } catch (e) {
-        if (!THIN_REFUSED.test((e as Error).message)) throw e;
+        // w10940: a slow computer's timed-out scan says nothing about the bundle, and the full one (62 MB against a few) only
+        // gives it more to do at once: the caller has the reason, and the rollout sends this one again later.
+        if (e instanceof UpdateScanTimedOut || !THIN_REFUSED.test((e as Error).message)) throw e;
         console.log(`machine ${id}: its daemon could not read the incremental bundle (${(e as Error).message}); sending the full one`);
       }
     }
@@ -2596,7 +2604,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...(prev?.limitSettings ? { limitSettings: prev.limitSettings } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.ciMemory ? { ciMemory: prev.ciMemory } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...(prev?.limitSettings ? { limitSettings: prev.limitSettings } : {}), ...m };
     // A new record gets its limit here, so the next start's migrateAgentLimit (for records from before w10894) leaves it.
     if (!this.cfg.cellMode) pinAgentLimit(machine);
     const token = stageMachineToken(this.cfg.dataDir, m.id);
@@ -2782,6 +2790,9 @@ export class MachineManager {
   deployMachine(opts: { id: string; host?: string; portalUrl?: string; repoPath?: string; purpose?: string; force?: boolean; local?: boolean; workerInstall?: boolean } & MachineDirs & SandboxLimits & PoolExtras) {
     const typed = opts.id.trim();
     const id = typed.toLowerCase();
+    // w8916: the host becomes an argument of ssh and scp, so only a host or user@host is taken.
+    const hostProblem = opts.host === undefined || opts.host === '' ? undefined : sshTargetProblem(opts.host);
+    if (hostProblem) throw new Error(hostProblem);
     refuseInDryRun(`deploying ${id}`);
     if (!MACHINE_ID.test(id)) throw new Error(`machine id "${id}" must be lower-case letters, digits and dashes (e.g. "m5")`);
     if (this.deploying.has(id)) throw new Error(`${id} is already being deployed`);
@@ -3650,6 +3661,7 @@ export class MachineManager {
     const cleanup = this.cleanupFor?.(id);
     if (cleanup) ws.send(JSON.stringify({ type: 'cleanup_config', config: cleanup } satisfies ToDaemon));
     ws.send(JSON.stringify({ type: 'ffu_slot_count', count: ffuSlotCountOf(m) } satisfies ToDaemon)); // w10899: one set while it was offline
+    ws.send(JSON.stringify({ type: 'ci_memory', marks: ciMemoryOf(m) } satisfies ToDaemon)); // w10898: likewise
     const activity = this.activityFor?.(id);
     if (activity) ws.send(JSON.stringify({ type: 'activity_config', config: activity } satisfies ToDaemon));
     // w7722, warn only: the portal's key and addresses for the daemon's ssh key audit (it reads and reports, nothing more)
@@ -4268,7 +4280,7 @@ export class MachineManager {
         return;
       }
       case 'self_update_ack':
-        if (!this.linkAcks.settle(msg.id, msg.ok ? true : new Error(`${id} refused it: ${msg.error ?? 'no reason given'}`)) && !this.linkAcks.repeat(msg.id)) console.log(unwaitedAnswer(id, msg.id, this.linkAcks.late(msg.id), msg.ok ? 'took it' : `refused it: ${msg.error ?? 'no reason given'}`));
+        if (!this.linkAcks.settle(msg.id, msg.ok ? true : updateRefused(id, msg)) && !this.linkAcks.repeat(msg.id)) console.log(unwaitedAnswer(id, msg.id, this.linkAcks.late(msg.id), msg.ok ? 'took it' : `refused it: ${msg.error ?? 'no reason given'}`));
         return;
       case 'self_update_report': {
         const r = msg.report;
@@ -4324,7 +4336,7 @@ export class MachineManager {
         const raw = keptFfuReport(msg.ffuSlots, this.ffuReports.get(id), Date.now());
         if (raw) this.ffuReports.set(id, raw);
         const ffuSlots = raw && this.limitedFfu(id, raw); // w10899: under its count, also from a daemon that does not know it
-        const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), at: new Date().toISOString() };
+        const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(msg.ciMemory ? { ciMemory: msg.ciMemory } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
         const was = this.stats.get(id)?.personPlay;
         const prevDisk = this.diskRoom(id);

@@ -16,7 +16,7 @@
 // No module here may need an npm package: linkJob.ts imports these from a checkout that has none.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { gitExecFile } from '../server/safeGit.ts';
+import { gitExecFile, isScanTimeout } from '../server/safeGit.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -451,7 +451,7 @@ async function keptPart(part: string, total: number, log?: (line: string) => voi
 const git = (args: string[], timeoutMs = 5 * 60_000) =>
   new Promise<string>((resolve, reject) =>
     gitExecFile(args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) =>
-      err ? reject(new Error(`git ${args[0] === '-C' ? args[2] : args[0]} failed: ${String(stderr || err.message).trim().split('\n').pop()}`)) : resolve(String(stdout)),
+      err ? reject(new Error(`git ${args[0] === '-C' ? args[2] : args[0]} failed: ${String(stderr || err.message).trim().split('\n').pop()}`, { cause: err })) : resolve(String(stdout)),
     ),
   );
 
@@ -465,7 +465,9 @@ export async function checkoutFromBundle(src: string, bundle: string, commit: st
     await git(['init', '--quiet', src]);
   }
   await git(['-C', src, 'bundle', 'verify', '--quiet', bundle]).catch((e) => {
-    throw new Error(`the bundle is not one git can read (${(e as Error).message})`);
+    // w10940: the fence refused before git looked at the bundle, so this says nothing about the bundle.
+    if (isScanTimeout(e)) throw e;
+    throw new Error(`the bundle is not one git can read (${(e as Error).message})`, { cause: e });
   });
   await git(['-C', src, 'fetch', '--quiet', '--no-tags', bundle, '+HEAD:refs/ff-update/portal']);
   const got = (await git(['-C', src, 'rev-parse', '--verify', 'refs/ff-update/portal^{commit}'])).trim();
@@ -490,9 +492,10 @@ export async function checkPublished(src: string, commit: string, origin: Publis
   if (!/^[\w.-]+$/.test(origin.branch)) throw new Error(`the published branch "${origin.branch}" is not a branch name`);
   const ref = `refs/remotes/ff-published/${origin.branch}`;
   await git(['-C', src, 'fetch', '--quiet', '--no-tags', origin.url, `+refs/heads/${origin.branch}:${ref}`], 3 * 60_000).catch((e) => {
-    throw new Error(`could not read ${origin.branch} at ${origin.url} to check commit ${commit.slice(0, 12)} is published there (${(e as Error).message}): nothing was changed`);
+    throw new Error(`could not read ${origin.branch} at ${origin.url} to check commit ${commit.slice(0, 12)} is published there (${(e as Error).message}): nothing was changed`, { cause: e });
   });
-  await git(['-C', src, 'merge-base', '--is-ancestor', commit, ref]).catch(() => {
+  await git(['-C', src, 'merge-base', '--is-ancestor', commit, ref]).catch((e) => {
+    if (isScanTimeout(e)) throw e;
     throw new Error(`commit ${commit.slice(0, 12)} is not on ${origin.branch} at ${origin.url}: refused, nothing was changed`);
   });
 }
@@ -753,9 +756,9 @@ export class SelfUpdater {
 
   /** self_update: check the bundle, check out its commit, start the job; answered with self_update_ack. */
   async onSelfUpdate(msg: Extract<ToDaemon, { type: 'self_update' }>): Promise<void> {
-    const refuse = (error: string) => {
+    const refuse = (error: string, reason?: 'scan-timeout') => {
       this.deps.log(`update over the link refused: ${error}`);
-      this.answer({ type: 'self_update_ack', id: msg.id, ok: false, error });
+      this.answer({ type: 'self_update_ack', id: msg.id, ok: false, error, ...(reason ? { reason } : {}) });
     };
     if (this.deps.disabled) return refuse('child daemons do not self-update; update the parent daemon instead');
     const inst = await this.installAsync();
@@ -779,7 +782,7 @@ export class SelfUpdater {
       this.deps.log(`update over the link: the bundle checked (SHA-256 and commit), job ${msg.id} started as ${how}`);
       this.answer({ type: 'self_update_ack', id: msg.id, ok: true });
     } catch (e) {
-      refuse((e as Error).message);
+      refuse((e as Error).message, isScanTimeout(e) ? 'scan-timeout' : undefined);
     } finally {
       this.busy = false;
     }

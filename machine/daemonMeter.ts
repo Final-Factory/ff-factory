@@ -16,9 +16,11 @@ export interface DaemonMeterDeps {
   pause: () => { paused: boolean; since?: string };
   /** Windows process listings since the last call, by the code that asked (machine/procListings.ts). */
   listings?: () => Map<string, number>;
+  /** The main loop's share since the last call (server/stallProfile.ts LoopTally). */
+  loop?: () => UsageDaemon['loop'];
 }
 
-export function realDaemonMeterDeps(spawns: DaemonMeterDeps['spawns'], pause: DaemonMeterDeps['pause'], listings?: DaemonMeterDeps['listings']): DaemonMeterDeps {
+export function realDaemonMeterDeps(spawns: DaemonMeterDeps['spawns'], pause: DaemonMeterDeps['pause'], listings?: DaemonMeterDeps['listings'], loop?: DaemonMeterDeps['loop']): DaemonMeterDeps {
   return {
     now: Date.now,
     cpuUs: () => {
@@ -32,6 +34,7 @@ export function realDaemonMeterDeps(spawns: DaemonMeterDeps['spawns'], pause: Da
     spawns,
     pause,
     listings,
+    loop,
   };
 }
 
@@ -55,6 +58,7 @@ export class DaemonMeter {
     const secs = (now.at - was.at) / 1000;
     const spawns = this.d.spawns();
     const listings = this.d.listings?.() ?? new Map<string, number>();
+    const loop = this.d.loop?.();
     this.last = now;
     if (!(secs >= 1)) return undefined;
     const per = (a: number, b: number) => round1(Math.max(0, b - a) / secs);
@@ -69,6 +73,7 @@ export class DaemonMeter {
       started: total(spawns),
       ...(spawns.size ? { top: most(spawns) } : {}),
       ...(listings.size ? { listings: total(listings), listedBy: most(listings) } : {}),
+      ...(loop ? { loop } : {}),
       ...(p.paused ? { paused: since <= was.at ? ('whole' as const) : ('part' as const) } : {}),
     };
   }

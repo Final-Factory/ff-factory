@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BenchQuiet, PAUSE_CAP_MS, quietBuilds, type QuietBuild, type QuietState } from './benchQuiet.ts';
-import { CI_MEMORY, CiMemory, PLACE_KEPT_MS } from './ciMemory.ts';
+import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
+import { CiMemory, PLACE_KEPT_MS } from './ciMemory.ts';
 import { memOfPids, parseByteLines, parsePsMem } from './procMemory.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { Proc } from './unity.ts';
@@ -10,8 +11,8 @@ import type { Proc } from './unity.ts';
 const b = (session: string, heldGB = 0, compiling = true): QuietBuild => ({ session, heldGB, compiling });
 
 function kit() {
-  const k = { t: Date.parse('2026-12-24T06:00:00Z'), avail: 20 as number | undefined, jobs: 1 as number | undefined };
-  const ci = new CiMemory({ settings: CI_MEMORY.biscuit, ciJobs: () => k.jobs, availGB: () => k.avail, now: () => k.t });
+  const k = { t: Date.parse('2026-12-24T06:00:00Z'), avail: 20 as number | undefined, jobs: 1 as number | undefined, marks: '8/12' };
+  const ci = new CiMemory({ settings: () => ciMemoryMarks(k.marks), ciJobs: () => k.jobs, availGB: () => k.avail, now: () => k.t });
   /** One 5 s look: the sessions that wait. */
   const look = (avail: number, ...builds: QuietBuild[]) => {
     k.t += 5_000;
@@ -204,4 +205,16 @@ test('memory per process reads the answer of each system, and this process', asy
   const own = (await memOfPids(process.platform, [process.pid])).get(process.pid);
   assert.ok(own && own > 0.01 && own < 8, String(own));
   assert.deepEqual([...(await memOfPids(process.platform, []))], []);
+});
+
+test('the marks are read at every look: other marks hold at once, and off lets every build go and forgets the queue', () => {
+  const { k, ci, look } = kit();
+  look(20);
+  assert.deepEqual(look(10, b('a')), ['a']);
+  k.marks = '6/8';
+  assert.deepEqual(look(10, b('a')), [], '10 GB leaves room above 6/8');
+  k.marks = 'off';
+  assert.equal(ci.holder(), undefined);
+  k.marks = '8/12';
+  assert.deepEqual(look(10, b('a')), [], 'it already ran when the marks came back');
 });

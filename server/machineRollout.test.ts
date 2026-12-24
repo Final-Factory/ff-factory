@@ -7,7 +7,7 @@ import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
-import { UpdateNotReached } from './machineLink.ts';
+import { UpdateNotReached, UpdateScanTimedOut } from './machineLink.ts';
 import { tmpDir } from './testTmp.ts';
 
 /** The rollout after a verified portal deploy (w887, docs/ops-worker.md "After a verified deploy"). */
@@ -37,7 +37,7 @@ interface FakeMachine extends RolloutMachine {
   noSsh?: boolean;
   /** w10137: post-update Claude smoke session result for this machine. */
   smoke?: () => { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean; durationMs: number };
-  linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; after?: { online: boolean; daemon?: string }; hang?: boolean };
+  linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; scanTimedOut?: boolean; after?: { online: boolean; daemon?: string }; hang?: boolean };
 }
 
 /** What `worker.ts tools` prints (server/agentTools.ts), shortened to the lines the rollout reads. */
@@ -104,7 +104,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
       // w5967: a job that never reports (beast's tools job 442c5638).
       if (r.hang) return new Promise<LinkUpdateReport>(() => undefined);
       if (r.after) Object.assign(find(id), r.after);
-      if (r.throws) throw r.notReached ? new UpdateNotReached(r.throws) : new Error(r.throws);
+      if (r.throws) throw r.notReached ? new UpdateNotReached(r.throws) : r.scanTimedOut ? new UpdateScanTimedOut(r.throws) : new Error(r.throws);
       return { id: 'j', form, commit, ok: true, exit: 0, log: '', at: '', ...r.report };
     },
     tell: (to, text) => told.push({ to, text }),
@@ -1169,4 +1169,102 @@ test('w10137: when a non-canary machine fails Claude smoke check, it rolls back 
   assert.equal(r.state.machines.m5.rollback, 'ok');
   assert.equal(r.state.machines.m5.after, OLD.slice(0, 7));
   assert.equal(r.state.halted, undefined);
+});
+
+// w10940: BEAST 2026-12-24 09:04Z: the git config scan before its update ran into its 60 s limit, and nothing sent it again.
+const scanMsg = (id: string) => `${id} refused it: git fetch failed: fatal: refused by FF Factory (w6632): the fence's scan of this repository's config timed out after 60 s`;
+const MIN = 60_000;
+
+test('w10940: an update whose config scan timed out is sent again by itself after 10 min, not before and not while offline, and goes through', async () => {
+  let tries = 0;
+  const m = mac('beast', { linkRun: () => (++tries === 1 ? { throws: scanMsg('beast'), scanTimedOut: true } : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }) });
+  const w = world([m], { tools: false });
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.equal(r.state.machines.beast.status, 'failed');
+  assert.match(w.told[0].text, /- beast: FAILED: .*timed out after 60 s; nothing was changed.*; sent again by itself in 10 min/);
+  w.advance(9 * MIN);
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1, 'too soon');
+  w.advance(2 * MIN);
+  m.online = false;
+  await r.tick();
+  assert.equal(w.linkCalls.length, 1, 'offline');
+  m.online = true;
+  await r.tick();
+  assert.equal(w.linkCalls.length, 2);
+  assert.equal(r.state.machines.beast.status, 'ok');
+  assert.match(w.told.at(-1)!.text, /- beast: updated/);
+  r.close();
+});
+
+test('w10940: the resends are bounded (3, after 10, 20 and 40 min) across a portal restart, and then the failure says they ran out', async () => {
+  const m = mac('beast', { linkRun: () => ({ throws: scanMsg('beast'), scanTimedOut: true }) });
+  const w = world([m], { tools: false });
+  w.verify();
+  let r = w.make();
+  await r.tick();
+  const sentAfter: number[] = [];
+  let since = 0;
+  for (let min = 0; min < 300; min += 5) {
+    const n = w.linkCalls.length;
+    w.advance(5 * MIN);
+    since += 5;
+    await r.tick();
+    if (w.linkCalls.length > n) {
+      sentAfter.push(since);
+      since = 0;
+    }
+    if (min === 15) {
+      await r.idle();
+      r.close();
+      r = w.make();
+    }
+  }
+  assert.deepEqual(sentAfter, [10, 20, 40]);
+  const o = r.state.machines.beast;
+  assert.equal(o.status, 'failed');
+  assert.match(o.note ?? '', /its 3 resends are used up and the scan still timed out: the computer has been too slow all this time, so it waits for the next deploy/);
+  assert.doesNotMatch(o.note ?? '', /sent again by itself/);
+  assert.match(w.told.at(-1)!.text, /- beast: FAILED: .*resends are used up/);
+  r.close();
+});
+
+test('w10940: a scan cut by its output limit is a real refusal: never sent again', async () => {
+  const m = mac('beast', { linkRun: () => ({ throws: "beast refused it: git fetch failed: fatal: refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (ERR_CHILD_PROCESS_STDIO_MAXBUFFER), so a key after the cut would run unchecked" }) });
+  const w = world([m]);
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  for (let i = 0; i < 20; i++) {
+    w.advance(10 * MIN);
+    await r.tick();
+  }
+  assert.deepEqual(w.linkCalls.map((c) => c.form), ['update', 'tools']);
+  assert.equal(r.state.machines.beast.scanTimeout, undefined);
+  r.close();
+});
+
+test('w10940: a tools run whose scan timed out is sent again on its own; an update whose resend fails another way is not sent a third time', async () => {
+  let tools = 0;
+  const m = mac('beast', {
+    linkRun: (form) => (form === 'tools' ? (++tools === 1 ? { throws: scanMsg('beast'), scanTimedOut: true } : { report: { log: toolsOut() } }) : { report: { ok: true }, after: { online: true, daemon: NEW.slice(0, 7) } }),
+  });
+  let updates = 0;
+  const m3 = mac('m3', { linkRun: (form) => (form === 'update' && ++updates === 1 ? { throws: scanMsg('m3'), scanTimedOut: true } : form === 'update' ? { throws: 'm3 refused it: some other reason' } : { report: { log: toolsOut() } }) });
+  const w = world([m, m3]);
+  w.verify();
+  const r = w.make();
+  await r.tick();
+  assert.match(r.state.machines.beast.tools?.note ?? '', /sent again by itself in 10 min/);
+  for (let i = 0; i < 20; i++) {
+    w.advance(11 * MIN);
+    await r.tick();
+  }
+  assert.deepEqual(w.linkCalls.filter((c) => c.id === 'beast').map((c) => c.form), ['update', 'tools', 'tools']);
+  assert.equal(r.state.machines.beast.tools?.status, 'ok');
+  assert.equal(updates, 2);
+  assert.match(r.state.machines.m3.note ?? '', /some other reason/);
+  r.close();
 });

@@ -150,7 +150,7 @@ test('w5278: start_agent with branch answers before the switch, holds the reques
     title: 'Moved work',
     work_id: 'w1',
   });
-  assert.match(again.text, /^ERROR: w1 is being started already: a start_agent for it is starting it in pc(\/alpha)? now/);
+  assert.match(again.text, /^ERROR: w1 is being started already: another start of it \(start_agent, auto-dispatch or a move\) is starting it in pc(\/alpha)? now/);
   const other = await call(dispatcher(), 'start_agent', {
     sandbox: 'pc/alpha',
     prompt: 'x',

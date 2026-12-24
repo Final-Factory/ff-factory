@@ -21,7 +21,26 @@
  * class is skipped until it comes back, re-checked every pass.
  */
 import { atLeast, type WorkPriority } from '../shared/types.ts';
-import { agentBusyReasons, avoidOf, busyReasons, classOf, GAME_CI_MEM_RESERVE_GB, GAME_CI_MEM_UNITY_GB, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+import { MEM_RESERVE_GB, UNITY_LAUNCH_MEM_GB, UNITY_MEM_SHARE } from '../shared/unityMemory.ts';
+import { agentBusyReasons, avoidOf, busyReasons, classOf, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
+
+const NOT_A_NAME = String.raw`(?!(?:not|never|no|avoid|except|without|off|on|to|in|at|or|and|nor)\b)[\w-]+`;
+const RUNNER_SETUP = new RegExp(
+  String.raw`\b(?:no|without|(?:not|never|don['’]t)\s+(?:to\s+)?(?:add|install|register|create|make|set\s+up|change|start))` +
+    String.raw`(?:\s+${NOT_A_NAME}){0,3}?\s+(?:runners?(?:\s+(?:count|slots?|services?|changes?|settings?|restarts?))?|(?:config(?:uration)?|settings?)(?:\s+changes?)?|reboots?|restarts?)` +
+    String.raw`(?:\s+(?:is\s+|are\s+)?(?:needed|required|wanted))?` +
+    String.raw`\s+(?:on|to|of|for|at|in)\s+(?:the\s+)?${NOT_A_NAME}(?:(?:\s*[,/]\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)(?:(?:on|to|of|for|at|in)\s+)?${NOT_A_NAME})*`,
+  'gi',
+);
+
+/**
+ * `text` without its phrases about how a computer is set up ("no extra runner on biscuit", "do not install a runner on
+ * m3"): they say what not to change there, not that the work stays off it. w10842's link leg, pinned to biscuit, was read
+ * as barred from it by that phrase and waited 4 h (w10922). Each becomes ";", which ends the reach of a "not" before it.
+ */
+export function withoutSetupPhrases(text: string): string {
+  return text.replace(RUNNER_SETUP, ';');
+}
 
 /**
  * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
@@ -29,7 +48,7 @@ import { agentBusyReasons, avoidOf, busyReasons, classOf, GAME_CI_MEM_RESERVE_GB
  */
 export function excludedMachinesFromText(text: string | undefined, known: readonly string[]): Record<string, string> {
   if (!text?.trim() || !known.length) return {};
-  const body = text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, '');
+  const body = withoutSetupPhrases(text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, ''));
   const out: Record<string, string> = {};
   for (const raw of known) {
     const id = placeId(raw);
@@ -241,9 +260,6 @@ export function timedRelocateStep(from: string, places: readonly Computer[], pre
   return { to: idle.id, why: `${classText(idle)} became idle while it waited on ${classText(here)} ${waits}, which would idle every other slot there; a timed leg runs on the smallest idle computer${osText(platform)} (w2055, w2168)` };
 }
 
-/** The most of a computer's RAM a pinned game leg may ask to be free (w10795): a need above what a small computer ever has free never starts. */
-const PINNED_MEM_SHARE = 0.6;
-
 const freeMemGB = (c: Computer): number | undefined => (c.memTotalBytes && c.memUsedBytes !== undefined ? (c.memTotalBytes - c.memUsedBytes) / 1024 ** 3 : undefined);
 
 /**
@@ -253,7 +269,7 @@ const freeMemGB = (c: Computer): number | undefined => (c.memTotalBytes && c.mem
  * holds that editor while a job runs. On biscuit (26.5 GB) the ordinary 24 GB was never free with a job running.
  */
 export const pinnedMemNeedGB = (c: Pick<Computer, 'memTotalBytes'>): number =>
-  Math.min(GAME_CI_MEM_UNITY_GB + GAME_CI_MEM_RESERVE_GB, c.memTotalBytes ? (PINNED_MEM_SHARE * c.memTotalBytes) / 1024 ** 3 : Infinity);
+  Math.min(UNITY_LAUNCH_MEM_GB + MEM_RESERVE_GB, c.memTotalBytes ? (UNITY_MEM_SHARE * c.memTotalBytes) / 1024 ** 3 : Infinity);
 
 /**
  * What `c` lacks for a leg pinned to it, each with its measured value beside the needed one; [] when the leg can start
@@ -263,7 +279,7 @@ export const pinnedMemNeedGB = (c: Pick<Computer, 'memTotalBytes'>): number =>
 export function pinnedShort(c: Computer, kind: LegKind = 'game', ffu = false): string[] {
   const out: string[] = [];
   if (kind === 'game') {
-    out.push(...busyReasons({ ...c, ciBusy: 0 }));
+    out.push(...busyReasons({ ...c, ciBusy: 0, ciClaimGB: 0 }));
     const free = freeMemGB(c);
     const need = pinnedMemNeedGB(c);
     if (c.ciBusy && free !== undefined && free < need) out.push(`${free.toFixed(1)} GB RAM free, ${need.toFixed(1)} GB needed for its Unity editor`);
@@ -306,7 +322,7 @@ export function pinnedLegHold(c: Computer, legs: readonly PinnedLeg[], takes: { 
   const games = held.filter((l) => l.kind === 'game').length;
   const ffus = held.filter((l) => l.ffu).length;
   const free = freeMemGB(c);
-  const memFor = pinnedMemNeedGB(c) + games * GAME_CI_MEM_UNITY_GB;
+  const memFor = pinnedMemNeedGB(c) + games * UNITY_LAUNCH_MEM_GB;
   let what: string | undefined;
   if (takes.sandbox && games && c.freeSandboxes <= games) what = `next free sandbox (${c.freeSandboxes} free)`;
   else if (takes.ffu && ffus && c.ffuSlotsFree !== undefined && c.ffuSlotsFree <= ffus) what = `next free ffu build slot (${c.ffuSlotsFree} free)`;

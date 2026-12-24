@@ -1221,7 +1221,7 @@ test('w2900: parallel workers on one request each get their own timed leg; a dif
   agentsRoomFacts(agents, { game: ['pc'] });
   putRequests(store, [{ id: 'w1', title: 'FFU engine: fan out every unblocked PLAN.md row to parallel workers', brief: 'Rows D and E, in parallel.' }]);
   const rowE = await startedFor(env, 'w1');
-  const rowD = await startedFor(env, 'w1', { override_duplicate: 'row D of the fan-out, a parallel worker' });
+  const rowD = await startedFor(env, 'w1', { another_worker: 'row D of the fan-out, a parallel worker' });
   assert.notEqual(rowD.id, rowE.id);
   agents.places = () => askFleet();
   const legs = () => [...store.work.values()].filter((x) => x.timedLeg?.for === 'w1');

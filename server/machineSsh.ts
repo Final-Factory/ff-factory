@@ -38,6 +38,16 @@ export interface MachineSsh {
   at: string;
 }
 
+/**
+ * Why `host` is no ssh target for a machine reached over ssh (w8916), or undefined: `host` or `user@host` in the characters a
+ * name, an address or an ssh config alias has, never starting with a dash (ssh would read that as an option).
+ */
+export function sshTargetProblem(host: unknown): string | undefined {
+  if (typeof host !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.:@\[\]-]{0,319}$/.test(host) || !/^(?:[^@]+@)?[A-Za-z0-9_\[][^@]*$/.test(host))
+    return 'host: the name the portal reaches this machine by over ssh, "host" or "user@host" (letters, digits, ".", "_", "-", ":"), not starting with a dash';
+  return undefined;
+}
+
 /** A registration's body (POST /machine/ssh), checked: what to keep, or why it is refused. */
 export function parseSshRegistration(body: unknown, now = new Date()): MachineSsh | { error: string } {
   const b = (body ?? {}) as Record<string, unknown>;

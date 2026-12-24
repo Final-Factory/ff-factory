@@ -3,7 +3,7 @@
 // it runs from (deploy/vm/guest/fff-update makes each release a worktree of one clone), at its HEAD. The bundle's SHA-256
 // and size go in the `self_update` message on the machine's own authenticated link; the machine downloads it with its own
 // credential (GET /machine/update/<sha256>, only a machine it was offered to) and checks both, and git checks the commit.
-import { gitExecFile } from './safeGit.ts';
+import { gitExecFile, scanTimedOutText } from './safeGit.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -176,6 +176,29 @@ export async function updateBundleFor(pathname: string, machineOf: () => string 
  * touched, and never updated it when it came back. Such an update stays due instead.
  */
 export class UpdateNotReached extends Error {}
+
+/**
+ * w10940: the daemon refused the update because the git fence's scan of its checkout's config ran into its time limit. Nothing
+ * on it changed, and the same update can pass once the computer is less busy (BEAST 2026-12-24 09:04Z: the scan passed
+ * before and after in the same checkout), so the rollout sends it again.
+ */
+export class UpdateScanTimedOut extends Error {}
+
+/**
+ * How a daemon from before w10940 says it, with no `reason`: the scan's timeout ended git with SIGTERM (or ETIMEDOUT). Its
+ * output limit reads ERR_CHILD_PROCESS_STDIO_MAXBUFFER or ENOBUFS there and stays a refusal like any other. A daemon from
+ * w10940 on never writes this text for a timeout.
+ */
+const OLD_SCAN_TIMEOUT = /the fence's scan of this repository's config was cut short \((?:SIGTERM|ETIMEDOUT|timed out)\)(?:.*? and remove it)?/s;
+
+/** The error of an update or tools run the daemon refused (self_update_ack with ok: false). */
+export function updateRefused(id: string, a: { error?: string; reason?: string }): Error {
+  const text = `${id} refused it: ${a.error ?? 'no reason given'}`;
+  if (a.reason === 'scan-timeout') return new UpdateScanTimedOut(text);
+  // The old text blames a config entry: said as it is now.
+  if (a.reason === undefined && OLD_SCAN_TIMEOUT.test(text)) return new UpdateScanTimedOut(text.replace(OLD_SCAN_TIMEOUT, () => scanTimedOutText()));
+  return new Error(text);
+}
 
 /** How long the portal waits for a daemon to take an update or tools publish over its link (self_update_ack, w1641). */
 export const LINK_ACK_MS = 12 * 60_000;

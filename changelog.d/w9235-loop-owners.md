@@ -1,0 +1,1 @@
+- **The usage history names what keeps a computer's FF Factory daemon busy** (w9235, for lothsahn): each 10-minute sample now says how busy the daemon's main loop was and which of its functions kept it busy, so a daemon that costs too much names its own cause: `portal_logs` source `usage_history`.

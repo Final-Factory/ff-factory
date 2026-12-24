@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector';
-import { StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
+import { LoopTally, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
 
 function busyLoopForStallTest(ms: number) {
   const end = Date.now() + ms;
@@ -119,4 +119,47 @@ test('w6416: windows overlap, so a roll starts the next profile warm, and each w
     await new Promise((ok) => setTimeout(ok, 100));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w9235: the loop tally gives each busy sample to our nearest function and starts afresh after a take', () => {
+  const frame = (functionName: string, url = '') => ({ functionName, url, lineNumber: 9, columnNumber: 0 });
+  const p: CpuProfile = {
+    nodes: [
+      { id: 1, callFrame: frame('(root)'), children: [2, 3, 6] },
+      { id: 2, callFrame: frame('(idle)') },
+      { id: 3, callFrame: frame('loopRun', 'file:///app/server/loopWatch.ts'), children: [4] },
+      { id: 4, callFrame: frame('walk', 'file:///app/machine/slotCaches.ts'), children: [5] },
+      { id: 5, callFrame: frame('statSync', 'node:fs') },
+      { id: 6, callFrame: frame('(garbage collector)') },
+    ],
+    startTime: 0,
+    endTime: 10_000,
+    samples: [2, 2, 2, 2, 5, 5, 5, 4, 6, 3],
+    timeDeltas: Array(10).fill(1000),
+  };
+  p.timeDeltas!.push(1000);
+  const t = new LoopTally();
+  assert.equal(t.take(), undefined);
+  t.add(p);
+  t.add(p);
+  assert.deepEqual(t.take(), {
+    busyPct: 60,
+    by: [{ name: 'walk (machine/slotCaches.ts:10)', pct: 40 }, { name: '(garbage collector)', pct: 10 }, { name: 'loopRun (server/loopWatch.ts:10)', pct: 10 }],
+  });
+  assert.equal(t.take(), undefined);
+});
+
+test('w9235: the profiler hands over a window without a stall', async () => {
+  const t = new LoopTally();
+  const lines: string[] = [];
+  const s = new StallProfiler({ dataDir: '/nonexistent', worstLagSince: () => 0, log: (l) => lines.push(l), onWindow: (p) => t.add(p) }).start();
+  try {
+    busyLoopForStallTest(300);
+    s.roll();
+    await new Promise((ok) => setTimeout(ok, 50));
+  } finally {
+    s.stop();
+  }
+  const got = t.take();
+  assert.ok(got && got.by.some((b) => b.name.includes('(server/stallProfile.test.ts:') && b.pct > 30), JSON.stringify({ got, lines }));
 });

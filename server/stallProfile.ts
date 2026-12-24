@@ -95,6 +95,57 @@ export function summarizeProfile(p: CpuProfile, top = 6, within?: [number, numbe
   return { totalMs: Math.round(totalMs), self: list(self), under: list(under) };
 }
 
+/**
+ * w9235: how busy the main loop was between two calls of `take`, and which of our functions kept it busy: every sample goes to
+ * the function of ours nearest to the running code, so the shares add up and a wrapper does not hide what it called.
+ */
+export class LoopTally {
+  private busyMs = 0;
+  private spanMs = 0;
+  private owners = new Map<string, number>();
+
+  add(p: CpuProfile) {
+    const byId = new Map(p.nodes.map((n) => [n.id, n]));
+    const parent = new Map<number, number>();
+    for (const n of p.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+    const ownerOf = new Map<number, string>();
+    const owner = (id: number) => {
+      const known = ownerOf.get(id);
+      if (known) return known;
+      let name = byId.get(id)?.callFrame.functionName === '(garbage collector)' ? '(garbage collector)' : '(node itself)';
+      for (let a: number | undefined = id; a !== undefined; a = parent.get(a)) {
+        const f = byId.get(a)?.callFrame;
+        if (f && ours(f)) {
+          name = where(f);
+          break;
+        }
+      }
+      ownerOf.set(id, name);
+      return name;
+    };
+    const samples = p.samples ?? [];
+    this.spanMs += (p.endTime - p.startTime) / 1000;
+    for (let i = 0; i < samples.length; i++) {
+      if (byId.get(samples[i])?.callFrame.functionName === '(idle)') continue;
+      const ms = (p.timeDeltas?.[i + 1] ?? SAMPLE_US) / 1000;
+      this.busyMs += ms;
+      const k = owner(samples[i]);
+      this.owners.set(k, (this.owners.get(k) ?? 0) + ms);
+    }
+  }
+
+  take(top = 5): { busyPct: number; by: { name: string; pct: number }[] } | undefined {
+    const { busyMs, spanMs, owners } = this;
+    this.busyMs = 0;
+    this.spanMs = 0;
+    this.owners = new Map();
+    if (!(spanMs > 0)) return undefined;
+    const pct = (ms: number) => Math.round((ms / spanMs) * 1000) / 10;
+    const by = [...owners].sort((a, b) => b[1] - a[1]).slice(0, top).map(([name, ms]) => ({ name, pct: pct(ms) })).filter((o) => o.pct > 0);
+    return { busyPct: pct(busyMs), by };
+  }
+}
+
 export class StallProfiler {
   private session?: Session;
   private timer?: NodeJS.Timeout;
@@ -108,6 +159,8 @@ export class StallProfiler {
   private readonly stallMs: number;
   /** Whose functions the lines name: "the portal's" (default) or "the daemon's" (w6077). */
   private readonly whose: string;
+  /** Every window's profile, stall or none (w9235: LoopTally). */
+  private readonly onWindow?: (p: CpuProfile) => void;
   /** Slow spans noted in this window (noteSpan): what, when it ended (epoch ms) and how long. */
   private spans: { what: string; end: number; ms: number }[] = [];
   /** w6416: windows overlap as console profiles (true), or stop and start the session's own profile (false, older Node). */
@@ -118,13 +171,14 @@ export class StallProfiler {
   /** w6416: the last roll's cost in ms and its profile's size, for tests and the roll line. */
   lastRoll?: { startMs: number; endMs: number; summaryMs: number; totalMs: number; nodes: number; samples: number };
 
-  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string }) {
+  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string; onWindow?: (p: CpuProfile) => void }) {
     this.dir = path.join(o.dataDir, 'profiles');
     this.worstLagSince = o.worstLagSince;
     this.blocksSince = o.blocksSince ?? (() => []);
     this.log = o.log ?? ((l) => console.warn(l));
     this.stallMs = o.stallMs ?? PROFILE_STALL_MS;
     this.whose = o.whose ?? "the portal's";
+    this.onWindow = o.onWindow;
   }
 
   start() {
@@ -218,6 +272,7 @@ export class StallProfiler {
       if (!profile) return;
       const t2 = performance.now();
       this.logSpans(profile, from, spans);
+      this.onWindow?.(profile);
       if (lag >= this.stallMs) void this.keep(profile, lag, from, blocks);
       const t3 = performance.now();
       this.lastRoll = { startMs: tStart, endMs: tEnd, summaryMs: t3 - t2, totalMs: t3 - t0, nodes: profile.nodes.length, samples: profile.samples?.length ?? 0 };
