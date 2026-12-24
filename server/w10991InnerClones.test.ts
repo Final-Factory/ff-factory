@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clonesInside, localWorkWhy, ownUnpushedWork, unpushedWorkWhy } from '../server/cleanup.ts';
+import { clonesInside, hasRealCommits, localWorkWhy, ownUnpushedWork, unpushedWorkWhy } from '../server/cleanup.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 const TEST = 'test <test@example.com>';
@@ -167,4 +167,15 @@ test('w10991: a worktree in it whose git folder is gone holds no commit', async 
   assert.match((await unpushedWorkWhy(outer)) ?? '', /clone target\/wt: 1 commit on no remote/);
   fs.rmSync(main, { recursive: true, force: true });
   assert.equal(await unpushedWorkWhy(outer), undefined);
+});
+
+test('w10991: a fixture by name alone (installLeftovers) is one only while no real commit shows', async (t) => {
+  const s = session(t);
+  const tests = repo(path.join(s, 'agent-tools-AbC123', 'x'), TEST);
+  assert.equal(await hasRealCommits(tests), false);
+  git(tests, REAL, 'commit', '-q', '--allow-empty', '-m', 'real');
+  assert.equal(await hasRealCommits(tests), true);
+  const half = path.join(s, 'build-player-restore-0iti1_sb');
+  put(path.join(half, '.git', 'config'), '');
+  assert.equal(await hasRealCommits(half), false, 'a half-deleted one shows none');
 });

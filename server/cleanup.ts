@@ -523,6 +523,24 @@ const TEST_WHO = /^(?:[^<>]*<[^<>@\s]+@(?:t|e|(?:[\w-]+\.)*example\.(?:com|org|n
 /** More commits than this are no fixture's. */
 const TEST_COMMITS = 2000;
 
+/** Whether a repository has commits and each one git knows (all refs, stashes and reflogs, author and committer) is by a test's identity. */
+async function byTestsOnly(git: (...a: string[]) => Promise<string>): Promise<boolean> {
+  const who = (await git('log', '--all', '--reflog', `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>')).split(/\r?\n/).filter(Boolean);
+  return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => TEST_WHO.test(w));
+}
+
+/**
+ * Whether a commit in the repository `dir` is by someone who is no test. A repository git cannot read shows none: on Windows a
+ * test leaves its own half deleted. A git stopped at its time limit may have hidden one.
+ */
+export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean> => {
+  const git = (...a: string[]) =>
+    new Promise<string>((resolve, reject) =>
+      gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
+    );
+  return git('log', '--all', '--reflog', '--max-count=1', '--format=%H').then(async (one) => !!one && !(await byTestsOnly(git)), gitWasStopped);
+};
+
 /**
  * w10985: a throwaway repository a test left in a worker's `ffa-<session>` folder, whatever its folder is called: it has a remote,
  * every remote is a path inside that same folder, and every commit it holds, stashes and reflogs included, was written and
@@ -538,8 +556,7 @@ async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<str
     const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
     if (!urls.length || !urls.every((u) => remoteInside(dir, u, top))) return false;
   }
-  const who = lines(await git('log', '--all', '--reflog', `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>'));
-  return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => TEST_WHO.test(w));
+  return byTestsOnly(git);
 }
 
 /** Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. */
