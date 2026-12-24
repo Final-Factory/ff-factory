@@ -296,7 +296,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // daemon offers no lightRetire, so it is never asked to retire; an older portal ignores the first and never sends the second.
 // w10802 (no bump): `childManaged?: boolean` on `hello` (daemon to portal, optional): marks an S3 child daemon managed by its
 // parent so a project cell's MachineRollout skips it. An older portal ignores it; an older daemon omits it and the cell falls back.
-const DECIDED = { protocol: 9, fingerprint: 'fb7af76b7d8bd295' };
+// w10899 (no bump): `ffu_slot_count` (portal to daemon, new): how many ffu build slots the computer may have, sent at each connect
+// and when the setting changes. An older daemon's switch has no such case and drops it: it keeps 4, and the portal reads its
+// report under the count. An older portal never sends it: the daemon keeps the count its file holds, or 4.
+const DECIDED = { protocol: 9, fingerprint: 'cdd54f8974cb70d5' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -451,7 +451,7 @@ export function inSlices<T>(
   })();
 }
 /** "Capacity may have freed" wakes of the dispatcher: after a quiet spell, at least this far apart, at most this many an hour. */
-const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000 };
+const CAPACITY = { quietMs: 30_000, gapMs: 2 * 60_000, perHour: 20, maxQuietMs: 2 * 60_000, /** Fitting requests the ping writes in full; the rest are ids (w10887: it averaged 14,730 tokens). */ pingLines: 20 };
 /**
  * w2956: a request with a standing target ("keep 8 to 10 rows running") is checked this long after a worker on it ends a
  * turn, stops or merges, or a daemon connects (so a check-in or a gate its worker sets as it ends counts), and its
@@ -12895,13 +12895,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const rest = queued
           .map((w) => this.store.work.get(w.id))
           .filter((w): w is WorkItem => !!w && waitsForRoom(w) && !usableIds.has(w.id));
-        // w1944: why the room now is no room for one, when that is it ("w1941: m5 is a Mac, which refuses ...").
-        const restLine = (w: WorkItem) => {
+        // w1944: why the room now is no room for one, when that is it ("w1941 (m5 is a Mac, which refuses ...)"). w10887: each
+        // reason once, with every request it holds back: the same computer's reason was repeated for each of them.
+        const whys = new Map<string, string[]>();
+        const plain: string[] = [];
+        for (const w of rest) {
           const { unfit: u, short } = fit(w);
-          const why = [...(short ? [short] : []), ...u.map((x) => x.why)];
-          return why.length ? `${w.id} (${why.join('; ')})` : w.id;
-        };
-        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.map(line).join('; ')}.${rest.length ? ` Queued with no room for them now: ${rest.map(restLine).join(', ')}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
+          const why = new Set([...(short ? [short] : []), ...u.map((x) => x.why)]);
+          if (!why.size) plain.push(w.id);
+          for (const y of why) whys.set(y, [...(whys.get(y) ?? []), w.id]);
+        }
+        const restText = [...(plain.length ? [plain.join(', ')] : []), ...[...whys].map(([why, ids]) => `${ids.join(', ')} (${why})`)].join('; ');
+        const more = liveUsable.slice(CAPACITY.pingLines).map((w) => w.id);
+        const moreText = more.length ? `; and ${more.length} more that fit, in the same order (list_work id has each): ${more.join(', ')}` : '';
+        this.toDispatcher(`[ledger] Capacity may have freed (${events.map(old).join('; ')}). Room now: ${room}. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: ${liveUsable.slice(0, CAPACITY.pingLines).map(line).join('; ')}${moreText}.${rest.length ? ` Queued with no room for them now: ${restText}.` : ''} Start what fits now (start_agent into a FREE sandbox: list_sandboxes marks them, and check the sandbox is still free); leave queued only what no computer with room can take, and block what waits on something else. A computer's room goes to started work that runs only there before general work of its priority or lower (w2049); higher work that fits another computer with room starts there.`);
       };
       const adMode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
       const assess = this.d.autoAssess;
