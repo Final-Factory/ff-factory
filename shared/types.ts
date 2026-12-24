@@ -883,9 +883,10 @@ export interface FfuSlotsReport {
   /**
    * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
    * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
-   * push failed.
+   * push failed. w11177: `refused`: GitHub refuses it for good, so it is due only until the daemon's sweep has logged that; so is a
+   * pushed one that left out a file GitHub cannot take.
    */
-  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; refused?: true; error?: string }[];
   /**
    * w7581: the workers in line for a slot there (machine/ffuSlots.ts FfuSlotState.waiters, those still in line), oldest first:
    * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer

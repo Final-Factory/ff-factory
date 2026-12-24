@@ -240,18 +240,24 @@ export function age(root: string, id: string, when: number) {
 }
 
 /** w6803: a GitHub stand-in for a test's pushes: refused while `down` says why, and GH007 for a pushed tip whose author or committer email is not a noreply one. */
-export function github<D extends FfuSlotDeps>(d: D, o: { down?: string; gh007?: boolean }): D {
+export function github<D extends FfuSlotDeps>(d: D, o: { down?: string; gh007?: boolean; pushes?: string[] }): D {
   const real = d.git;
-  d.git = (args, cwd) => {
+  d.git = (args, cwd, env) => {
     const i = args.indexOf('push');
-    if (i < 0) return real(args, cwd);
+    if (i < 0) return real(args, cwd, env);
+    o.pushes?.push(args.at(-1)!.split(':')[0]!);
     if (o.down) return { code: 1, out: '', err: o.down };
     if (o.gh007) {
       const src = args[args.length - 1].split(':')[0];
       const who = real(['log', '-1', '--format=%ae %ce', src], cwd).out.trim().split(' ');
       if (who.some((e) => !/@users\.noreply\.github\.com$/.test(e))) return { code: 1, out: '', err: 'remote: error: GH007: Your push would publish a private email address.\nTo github.com:x/ffu.git\n ! [remote rejected] (push declined due to email privacy restrictions)' };
     }
-    return real(args, cwd);
+    if (d.fileLimit) {
+      // GH001, judged as GitHub does: over every commit the push carries, not the tip alone
+      const src = args.at(-1)!.split(':')[0]!;
+      if (real(['rev-list', '--objects', `--filter=blob:limit=${d.fileLimit + 1}`, '--filter-print-omitted', src, '--not', '--remotes'], cwd).out.includes('~')) return { code: 1, out: '', err: "remote: error: File big is 323.84 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.\n ! [remote rejected] (pre-receive hook declined)" };
+    }
+    return real(args, cwd, env);
   };
   return d;
 }

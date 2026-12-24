@@ -145,6 +145,7 @@ import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuF
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
+import { type RescueRefusals, leftOutText, writeRescueRefusals } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -1466,6 +1467,19 @@ export class Daemon {
     } catch (e) {
       log(`checkout pin: could not write its mode file: ${(e as Error).message}`);
     }
+    // w11177: beside it, and as often: whether a rescue push GitHub refuses for good is settled (every ffu-slot run reads the file)
+    const refusals = this.rescueRefusals();
+    try {
+      writeRescueRefusals(this.cfg.root, refusals);
+    } catch (e) {
+      log(`rescue refusals: could not write their mode file: ${(e as Error).message}`);
+    }
+    if (refusals !== this.refusalsSaid) log(`rescues GitHub refuses for good: ${refusals === 'on' ? 'a file over its size limit is left out, any other is said once and not tried again' : 'sent again on every pass (off)'} (staleOutput rescueRefusals ${refusals}, w11177)`);
+    this.refusalsSaid = refusals;
+  }
+  private refusalsSaid?: RescueRefusals;
+  private rescueRefusals(): RescueRefusals {
+    return staleOutputSettings(this.cleanupSettings.staleOutput).rescueRefusals;
   }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtx?: StaleContext;
@@ -3510,7 +3524,7 @@ export class Daemon {
     });
     if (notes.length) report.notes = [...notes, ...(report.notes ?? [])];
     const earlier = (state.rescues ?? []).filter((r) => r.holder === msg.session || r.holder === msg.session.slice(0, 8));
-    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot }));
+    if (earlier.length) report.slotRescues = earlier.map((r) => ({ branch: r.pushedAs ?? r.branch, pushed: r.pushed, slot: r.slot, ...(r.refused ? { refused: true } : {}), ...(r.leftOut?.length ? { leftOut: `${leftOutText(r.leftOut)}, on branch ${r.branch} in its shared ffu clone` } : {}) }));
     log(`move rescue (w6998): ${msg.session} (${msg.request}), ${msg.save ? 'saved' : 'read only'}: ${report.checkouts.map((c) => `${c.label} ${c.dirty}/${c.unpushed}${c.rescue ? ` -> ${c.rescue.ref}${c.rescue.pushed ? ' pushed' : ''}` : ''}`).join(', ') || 'no checkouts'}; temp ${report.temp ? `${report.temp.files} file(s)${report.temp.attachment ? ` -> ${report.temp.attachment}` : ''}` : 'none'}`);
     return report;
   }
@@ -3811,6 +3825,7 @@ export class Daemon {
       act: mode === 'on' && !dryRun,
       borrowers: this.borrowers,
       seen: this.closedCloneSeen,
+      settle: this.rescueRefusals() === 'on',
       until,
     }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
     return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
