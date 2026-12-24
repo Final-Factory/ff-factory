@@ -51,7 +51,7 @@ function ledger(t: TestContext) {
     why: 'main has a broken test',
     at: '2026-12-24T03:50:00Z',
     kind: 'trunk-red',
-    trunk: { kind: 'test', test: 'ffu-ui/no_battle_zones::x', key: 'test:x', since: '2026-12-24T03:50:00Z', latestFailAt: '2026-12-24T03:50:00Z', error: 'fail', bases: ['1111111111'], runs: [1], branches: ['b1'], fixRequest: 'w999' },
+    trunk: { kind: 'test', test: 'ffu-ui/no_battle_zones::x', key: 'test:x', file: 'crates/ffu-ui/src/x.rs', since: '2026-12-24T03:50:00Z', latestFailAt: '2026-12-24T03:50:00Z', error: 'fail', bases: ['1111111111'], runs: [1], branches: ['b1'], fixRequest: 'w999' },
   };
   orch.putRepoCiHold(hold);
   const inner = orch as unknown as { openRedMainFixes: (r: string) => unknown };
