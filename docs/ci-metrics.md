@@ -148,6 +148,36 @@ not unpack a mark saved on Windows (file owner), so the API recovered it.
 quick runs replayed from their logs through the new rule (build only what both the pull request and main's move reach), 1 needs
 no build, 14 need 1 to 3 crates, 21 need 4 to 11, 20 need 12 to 20 and 6 need all. The 4 that failed keep the crate that was red.
 
+**After, 24 hours** (measured, w10400's check for w10223: runs created 2026-12-23 13:50Z, when ffu#3164 merged, to 12-24 13:50Z;
+finished `gate` jobs of pull requests, sorted by an earlier green or failed run with the same `green_key`, not by `reason`; the 73 runs
+before, sorted the same way, are all true repeats):
+
+| Same change after a green | Before: runs | Median min | Runner-h per run | After: runs | Median min | Runner-h per run |
+|---|---|---|---|---|---|---|
+| All | 73 | 12.8 | 0.243 | 105 | 9.3 | 0.194 |
+| FFBox (loth2400) | 31 | 14.6 | 0.251 | 47 | 9.2 | 0.161 |
+| LothLaptop | 19 | 11.7 | 0.229 | 28 | 8.0 | 0.164 |
+| BEAST | 13 | 17.5 | 0.350 | 18 | 18.9 | 0.377 |
+| biscuit | 10 | 4.8 | 0.106 | 12 | 5.9 | 0.122 |
+
+- The control: all other gates of pull requests went from a median 14.9 min (125 runs, 0.279 h each) to 13.6 (269, 0.266 h). Other build
+  changes landed in the same days (ffu#3126 and w10332's later work), so not all of the repeat runs' gain is ffu#3164's.
+- BEAST and biscuit show no gain. Two of BEAST's 18 (runs 51517867949 and 51560959092, 1.75 h) hung after their build in a check beside
+  it until the 50-minute limit; ffu#3403 (w10979) fixed that. Without them all repeats cost 0.181 h each.
+- All 105 took quick mode with `mark=cache`: no miss, no API fallback, no full reuse. FFBox restores marks saved on Windows.
+
+| Cause, after | Green | Failed | Runner-hours | Mode |
+|---|---|---|---|---|
+| Same change after a green | 99 | 6 | 20.4 | quick |
+| Same change after a failure | 3 | 1 | 1.2 | full |
+| New change after a green | 24 | 7 | 9.0 | full (1 grouped) |
+| New change after a failure, no green yet | 37 | 10 | 14.3 | full |
+| First gate | 132 | 55 | 47.1 | full |
+| Grouped check of two pull requests (`pr` null) | 13 | 1 | 4.0 | quick |
+
+**Did quick mode let anything through?** None found. Of its 6 failures 4 were a test or a compile error in a crate it still builds, 2 the
+hang above. The one main break in the window blamed on a merge (ffu#3107, a clash with a newer merge) had a full gate last.
+
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
