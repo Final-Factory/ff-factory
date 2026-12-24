@@ -641,6 +641,16 @@ test('w11165: when the new copy cannot get its stamp, the old copy and its stamp
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
 });
 
+test('w11165: when neither the stamp nor the old copy can be put in place, the new copy stays rather than none', async () => {
+  const { root } = await placed();
+  const live = agentRustDir(root);
+  const { d } = rust();
+  const r = await failing('renameSync', (from, to) => (to === path.join(root, 'tools', 'rust.json') || (to === live && /\.old-\d+$/.test(from)) ? 'EBUSY' : undefined), () => ensureAgentRust(root, d));
+  assert.equal(r, undefined);
+  assert.ok(fs.existsSync(path.join(live, 'rustup', 'toolchains', TC, 'bin', 'rustc.exe')));
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'current', 'its bytes are the ones the stamp names');
+});
+
 test('w11165: the only copy, left aside and held, is waited for and never tidied away', async () => {
   const { root } = await placed(true);
   const now = Date.now();

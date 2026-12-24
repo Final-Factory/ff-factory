@@ -260,7 +260,12 @@ export async function ensureAgentRust(root: string, d: AgentRustDeps): Promise<A
         if (swapped && !runningIn(dir)) await renameHeld(dir, stage, d.retryMs);
         if (!fs.existsSync(dir)) await renameHeld(old, dir, d.retryMs);
       } catch {
-        // left aside: a later run puts it back when none is there
+        // left aside: a later run puts it back when none is there. Until then the new copy, checked but unstamped, serves.
+        try {
+          if (swapped && !fs.existsSync(dir)) await renameHeld(stage, dir, d.retryMs);
+        } catch {
+          // neither can take the place: the next run places one
+        }
       }
     }
     remove(stage);
