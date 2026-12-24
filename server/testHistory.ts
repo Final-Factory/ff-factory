@@ -399,6 +399,9 @@ CREATE TABLE IF NOT EXISTS ci_runs(
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
 CREATE INDEX IF NOT EXISTS ci_runs_reason ON ci_runs(repo, reason, created_at);
+CREATE TABLE IF NOT EXISTS ci_reason_changes(
+  repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, old_reason TEXT NOT NULL, new_reason TEXT NOT NULL,
+  why TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_jobs(
   repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
   name TEXT NOT NULL, status TEXT NOT NULL, conclusion TEXT, runner TEXT, computer TEXT,
@@ -553,6 +556,16 @@ export interface CiPrRecord {
   blames?: string | null;
 }
 
+/** A place in ci_runs by its key: the rows after it are still to read. */
+export type RunCursor = { runId: number; attempt: number };
+
+/** w10868: one batch of relabelRechecks: rows changed per day created, the rows it could not decide, and where the next batch starts (null: none left). */
+export interface RecheckRelabel {
+  changed: Record<string, number>;
+  undecided: { runId: number; attempt: number; why: string }[];
+  next: RunCursor | null;
+}
+
 /** What the writer thread is asked (server/testHistoryWriter.ts): one run to record, or a prune, at the caller's time. */
 export type WriterJob =
   | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
@@ -560,6 +573,7 @@ export type WriterJob =
   | { op: 'prune'; keepDays: number }
   | { op: 'dedupeCiFiles' }
   | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
+  | { op: 'relabelRechecks'; repo: string; after: RunCursor; limit: number }
   | { op: 'addCiPrs'; prs: readonly CiPrRecord[] }
   | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
   | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string }
@@ -762,6 +776,58 @@ export class TestHistory {
     return !!this.db
       .prepare("SELECT 1 FROM ci_runs WHERE repo = ? AND pr = ? AND green_key = ? AND conclusion = 'success' AND created_at < ? LIMIT 1")
       .get(repo, pr, greenKey, beforeIso);
+  }
+
+  /** relabelRechecks in the writer thread. */
+  relabelRechecksApart(repo: string, after: RunCursor, limit: number): Promise<RecheckRelabel> {
+    return this.ask({ op: 'relabelRechecks', repo, after, limit });
+  }
+
+  /**
+   * w10868: up to `limit` stored ffu pull request rechecks after `after`, held to classifyRunReason's rule since w10400: a
+   * recheck found an earlier green's mark or has an earlier green on the same key; any other is a pr-gate. (Before w10400 a
+   * "Merge branch 'main'" head commit alone made one.) The old reason is kept in ci_reason_changes. Any cache_hit value is a
+   * mark found (0 in rows from before w10400). A run where no job ran has nothing to show, and the rule calls it a pr-gate.
+   */
+  relabelRechecks(repo: string, after: RunCursor, limit: number): RecheckRelabel {
+    return this.tx(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT r.run_id, r.attempt, substr(r.created_at, 1, 10) AS day, r.pr, r.green_key, coalesce(r.runner_s, 0) AS runner_s,
+                  EXISTS (SELECT 1 FROM ci_jobs j WHERE j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt AND j.cache_hit IS NOT NULL) AS hit,
+                  EXISTS (SELECT 1 FROM ci_runs p INDEXED BY ci_runs_pr WHERE p.repo = r.repo AND p.pr = r.pr AND p.green_key = r.green_key
+                           AND p.conclusion = 'success' AND p.created_at < r.created_at) AS prior,
+                  EXISTS (SELECT 1 FROM ci_steps s WHERE s.repo = r.repo AND s.run_id = r.run_id AND s.attempt = r.attempt) AS steps
+             FROM ci_runs r
+            WHERE r.repo = ? AND r.reason = 'recheck' AND r.workflow = 'ci.yml' AND r.event = 'pull_request' AND (r.run_id, r.attempt) > (?, ?)
+            ORDER BY r.run_id, r.attempt LIMIT ?`,
+        )
+        .all(repo, after.runId, after.attempt, limit) as Row[];
+      const at = new Date(this.now()).toISOString();
+      const keep = this.db.prepare(
+        "INSERT OR IGNORE INTO ci_reason_changes(repo, run_id, attempt, old_reason, new_reason, why, at) VALUES(?, ?, ?, 'recheck', 'pr-gate', ?, ?)",
+      );
+      const set = this.db.prepare("UPDATE ci_runs SET reason = 'pr-gate' WHERE repo = ? AND run_id = ? AND attempt = ?");
+      const out: RecheckRelabel = { changed: {}, undecided: [], next: null };
+      for (const r of rows) {
+        if (r.hit || r.prior) continue;
+        const runId = Number(r.run_id);
+        const attempt = Number(r.attempt);
+        const unknown =
+          Number(r.runner_s) > 0 && !r.steps ? 'it ran, but none of its steps are stored' : r.green_key && r.pr === null ? 'it has a green key but no pull request' : undefined;
+        if (unknown) {
+          out.undecided.push({ runId, attempt, why: unknown });
+          continue;
+        }
+        keep.run(repo, runId, attempt, 'w10868: no mark found and no earlier green on its key', at);
+        set.run(repo, runId, attempt);
+        const day = String(r.day);
+        out.changed[day] = (out.changed[day] ?? 0) + 1;
+      }
+      const last = rows.at(-1);
+      if (last && rows.length === limit) out.next = { runId: Number(last.run_id), attempt: Number(last.attempt) };
+      return out;
+    });
   }
 
   /** w10240: look up PR metadata by head_sha or branch when GitHub omits pull_requests on a workflow_run. */
@@ -1192,6 +1258,7 @@ export class TestHistory {
     const runsCutoff = new Date(this.now() - KEEP_CI_RUNS_DAYS * DAY).toISOString();
     this.db.prepare('DELETE FROM ci_steps WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_steps.repo AND r.run_id = ci_steps.run_id AND r.attempt = ci_steps.attempt AND r.created_at < ?)').run(stepsCutoff);
     this.db.prepare('DELETE FROM ci_jobs WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_jobs.repo AND r.run_id = ci_jobs.run_id AND r.attempt = ci_jobs.attempt AND r.created_at < ?)').run(jobsCutoff);
+    this.db.prepare('DELETE FROM ci_reason_changes WHERE EXISTS (SELECT 1 FROM ci_runs r WHERE r.repo = ci_reason_changes.repo AND r.run_id = ci_reason_changes.run_id AND r.attempt = ci_reason_changes.attempt AND r.created_at < ?)').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_runs WHERE created_at < ?').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_prs WHERE coalesce(merged_at, closed_at, updated_at) < ?').run(runsCutoff);
     this.db.prepare('DELETE FROM ci_markers WHERE at < ?').run(runsCutoff);
