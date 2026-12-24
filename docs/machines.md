@@ -2268,7 +2268,7 @@ file; `--no-ext-diff --no-textconv` on `diff`/`log`/`show`; and keys a repositor
 diff `textconv`, a merge driver, a credential helper, `core.sshCommand`, git-lfs transfer agents) read by one `git config`
 call and set back to the user's or system's value, else a neutral one (git-lfs's own filter for `filter.lfs.*`).
 That last part has a race: a key written between the scan and the call wins, so it narrows the gap without closing it.
-A scan that does not end by itself (its output over 4 MiB, its 15 s timeout, a signal, an unexpected exit) refuses the call (w6632): rows read before a cut are not the whole config.
+A scan that does not end by itself (its output over 4 MiB, its 60 s timeout, a signal, an unexpected exit) refuses the call (w6632): rows read before a cut are not the whole config. A timeout's refusal says so and names a slow computer as the likely cause; the other cuts say to look for an oversized or hanging config entry (w10940).
 A repository-set `url.<base>.insteadOf` cannot be overridden by value (the longest prefix wins and the repository's entry
 wins a tie), so a fetch, push, clone or ls-remote in a checkout that sets one is refused (w5573). git keeps the first value
 of `remote.<name>.uploadpack`, `remote.<name>.receivepack` and `core.gitProxy` (w6570), so an override does nothing for them:
@@ -2726,7 +2726,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   later, lower work meanwhile, and the leg said nothing. Now `pinnedShort` (`server/timedLegPlace.ts`) asks only what the
   leg's own seat uses. A **game** leg: a sandbox, an agent slot and `pinnedMemNeedGB` (14 GB, at most 60% of the
   computer's RAM), with nothing kept for CI. That is safe because the daemon's Unity gate is unchanged
-  (`machine/unitySlots.ts`, 24 GB while a CI job runs) and the leg takes its exclusive bench ticket, which pauses the
+  (`machine/unitySlots.ts`, w10901: its own room plus 10 GB per CI job, a held one included) and the leg takes its exclusive bench ticket, which pauses the
   runners, before it opens Unity. An **FFU** leg: an agent slot, disk and an ffu slot; `timed_place` files it as `needs: agent`
   (`ffuTimedLeg`) and it starts in a light folder. While it waits, `pinnedLegHold` keeps the computer's next such place
   from lower-ranked work (priority, then age). After 2 h (`PINNED_STUCK_MS`), and every 2 h after, the leg and its asker
@@ -3384,7 +3384,7 @@ LothDesktop and Beast, not just when BEAST is full").
   - Read by `start_agent` (refused for the dispatcher, with the leg to start first or drop), by `heldFor` (the room/WRONG
     flag, room moves, timed starts) and by `reclaimPressure` (a priority reclaim does not take a slot a leg ahead waits for).
   - The leg is not started by itself: its request usually has a worker running elsewhere, so a second one is the
-    dispatcher's call (`start_agent` with `work_id`, `override_duplicate` when that worker still runs).
+    dispatcher's call (`start_agent` with `work_id`, `another_worker` when that worker still runs).
   - Moves (w2046, the agent-cap move, resume into another sandbox): a request's legs pin it like `queuedFor.needs` and
     `decide_work pin` do (`moveFacts` `pinned`; at 00:23Z the agent-cap move took w5857, Queued for beast or biscuit to
     keep it off lothdesktop, to lothdesktop/slot1), and `moveDecision` now skips a computer in `held` for work of either

@@ -225,7 +225,28 @@ the task's process group SIGKILLed, then `wait` returns the command's output and
   placement's busy line), `unity start` included: one more editor takes 8-12 GB and a Burst build 4-10 GB more, about a
   quarter of 64 GB, and LothDesktop paged at 63 of 64. The queue waits; after 10 minutes on RAM the orchestrator is told.
   This host's own daemon's guard has a free-RAM gate on its editors too (`limits.minFreeRamGB`, 10 GB, handed to it by
-the portal; `server/hostHealth.ts` `blockReason`).
+the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the memory rule below stands in its place.
+- **Memory: a Unity starts only where it fits (w10901).** One rule, `shared/unityMemory.ts`, for the placement and the start
+  itself, on every computer alike. The free memory must hold what the Unity grows to (editor 14 GB, batch build 15 GB,
+  plus 4 GB left free; together at most 60% of the computer's RAM), 10 GB for each CI job there, and what running builds
+  and Unity started lately have yet to take. **A CI job held at its first step by a timed run counts**: it runs as soon as
+  that ends. Only the holder of that timed run starts without counting it.
+  - *The count.* `<root>/ffu-sandboxes/build-gate`, the claims folder of ffu's `build_gate.py`: every CI step and worker
+    step it admits writes there what it may still take. The daemon writes one claim for all its Unity, only for what they have
+    yet to grow into (peak less held, until 30 minutes old), since CI's gate waits up to 20 minutes on claims. Workers'
+    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held).
+  - *The start.* It writes its claim, looks again, and only then starts, one start at a time: two starts at once, or a start
+    and a CI step, never count on the same memory.
+  - *It does not fit.* `unity start` answers "Queued (w10901)" with the free and the needed memory, holds no slot, and
+    starts by itself when memory frees: by priority, then the oldest. `unity stop` takes it out. After 30 minutes only CI
+    jobs and claims hold it (programs that stay give nothing back), with 14 GB still asked beside a CI job.
+  - *Placement* (`server/placement.ts` `pickComputer`) gives game work to a computer whose memory holds an editor now, or
+    where a free sandbox already has one up, before any other.
+  - *Not covered*: a restart of a running editor keeps its slot and is not checked; a computer without `max_unity` has no
+    slot queue, so there only the placement counts; one that reports no memory keeps the RAM % rule alone.
+  - *Why*: on 2026-12-23 at 23:22:59Z an editor started on biscuit with 15.4 of 26.5 GB free, 2 s after a timed run ended.
+    CI's `check (Linux)` was still held and counted as no job. The editor grew to 13.6 GB beside the job's compile and the
+    kernel killed it at 23:50:46Z.
 - **The backstop.** Unity started outside the gate counts all the same. When the machine stays over its limit for 15 s
   (`OVER_NOTICE_MS`; an editor that quits is counted outside for a few seconds) the orchestrator is told once ("over its
   limit... Started outside the slot gate: batch FinalFactory (started by python.exe)", each with its parent's name), and

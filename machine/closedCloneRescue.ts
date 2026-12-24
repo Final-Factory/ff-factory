@@ -1,16 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
+import { RESCUE_BEGUN, norm, unpushedWorkWhy, within } from '../server/cleanup.ts';
 import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
+import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy, trulyWithin, workerFolders } from './pausedClones.ts';
 
 /**
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
  * remote (server/cleanup.ts unpushedWorkWhy). On m3 (2026-12-24) one such FFU checkout held 3.95 GB for twelve edited files and
  * one commit of a pull request long merged. This rule saves that work first, edits, untracked files, and every local branch and
- * stash that origin lacks (a clone where only a tag holds a commit stays; ignored files are not saved), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
+ * stash that origin lacks (a clone where only a tag, a note or another ref holds a commit stays, and so does one with ignored files that are no
+ * build output), to `rescue/move/closed-<session>-...` branches on the clone's own private GitHub repository, by the rescue a moved
  * worker gets (moveRescue.ts rescueCheckout), and removes the clone only once the push landed whole. A public repository's clone
  * stays: a push there cannot be taken back. Every OS.
  */
@@ -118,16 +119,46 @@ export async function cloneState(dir: string): Promise<string> {
   };
   const status = await cloneGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all'], 5 * 60_000);
   const files = status.split('\0').filter(Boolean).flatMap((l) => [`${l} ${at(path.join(dir, l.slice(3)))}`]);
-  const git = (...a: string[]) => cloneGit(dir, a).catch(() => '');
-  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD'), await git('for-each-ref'), await git('stash', 'list', '--format=%H'), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+  const git = (...a: string[]) => cloneGit(dir, a);
+  // A detached HEAD has no name; any other call that fails keeps the clone.
+  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD').catch(() => ''), await git('for-each-ref'), await stashes(dir), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+}
+
+const stashes = (dir: string) => cloneGit(dir, ['stash', 'list', '--format=%H']);
+
+/** Folders a build or a tool makes again, when git ignores the whole of one, and such files. Any other ignored file may be somebody's only copy. */
+const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|Library|obj|__pycache__|\.(?:venv|vs|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/;
+const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|tsbuildinfo|dwo)$/i;
+
+/** The ignored files that no rebuild brings back: they are not pushed (one may be a secret), so they keep the clone. */
+async function ignoredWhy(dir: string): Promise<string | undefined> {
+  // A folder is named whole ("target/") only when git tracks nothing in it; a file inside a tracked build/ is named itself.
+  // An untracked folder that is not ignored but holds only ignored files is named before what it holds: what it holds decides.
+  const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000))
+    .split('\0')
+    .filter((f, i, all) => !(f.endsWith('/') && all[i + 1]?.startsWith(f)))
+    .filter((f) => f && f !== CLONE_NOTE && !(f.endsWith('/') ? REBUILT_DIR : REBUILT_FILE).test(path.posix.basename(f)));
+  return found.length ? `it holds ignored files, which are not pushed (${found.slice(0, 3).join(', ')}${found.length > 3 ? `, ${found.length - 3} more` : ''})` : undefined;
+}
+
+/** Writes a mark in the clone's git folder anew: never through a link somebody put there. */
+function writeMark(dir: string, name: string): string {
+  const p = path.join(dir, '.git', name);
+  fs.rmSync(p, { force: true });
+  fs.writeFileSync(p, '', { flag: 'wx' });
+  return p;
 }
 
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
-/** What the rescue would leave behind without saying so: a commit only a tag holds, or LFS files this machine cannot push. */
+/** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
 async function wouldMiss(dir: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
   const tagged = Number(await cloneGit(dir, ['rev-list', '--count', '--tags', '--not', '--branches', '--remotes', 'HEAD']));
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
+  const other = Number(await cloneGit(dir, ['rev-list', '--count', '--exclude=refs/stash', '--exclude=refs/prefetch/*', '--all', '--not', '--branches', '--remotes', 'HEAD']));
+  if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
+  const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
+  if (kept) return kept;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
   const objects = path.join(dir, '.git', 'lfs', 'objects');
   return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
@@ -195,7 +226,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
         const work = await unpushedWorkWhy(dir, 60_000);
         const bytes = work ? await d.size(dir) : 0;
-        if (!work || bytes < (d.minBytes ?? MIN_BYTES)) {
+        // One whose rescue was begun is finished whatever its size.
+        if (!work || (bytes < (d.minBytes ?? MIN_BYTES) && !fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN)))) {
           say(dir, '');
           continue;
         }
@@ -252,22 +284,30 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           }
           used = lastUsed(dir);
         }
+        if (lastUsed(dir) !== used) {
+          stays('it was used meanwhile');
+          continue;
+        }
+        writeMark(dir, RESCUE_BEGUN);
+        used = lastUsed(dir);
         const state = await cloneState(dir);
+        const held = (await stashes(dir)).split('\n').filter(Boolean);
         const r = await d.rescue(dir, session);
-        const unsaved = notSaved(r);
+        const unsaved = notSaved(r) ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
         if (unsaved) {
           stays(`its work could not be saved: ${unsaved}`);
           continue;
         }
         // The push took a while: whatever was written since is not in it.
+        const ignored = await ignoredWhy(dir);
+        const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
         const user = await d.user(session);
-        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : lastUsed(dir) !== used || (await cloneState(dir)) !== state ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : !trulyWithin(dir, d.root) ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
         if (why) {
           stays(why);
           continue;
         }
-        const mark = path.join(dir, '.git', SAVED_MARK);
-        fs.writeFileSync(mark, '');
+        const mark = writeMark(dir, SAVED_MARK);
         let refused = '';
         const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
         if (doomed === dir) {

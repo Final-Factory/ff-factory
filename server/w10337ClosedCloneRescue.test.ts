@@ -8,6 +8,7 @@ import path from 'node:path';
 import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { removeFiles } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
+import { unpushedWorkWhy } from '../server/cleanup.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -45,7 +46,7 @@ function world(t: { after: (fn: () => void) => void }) {
   put(path.join(clone, 'a.txt'), 'edited\n');
   put(path.join(clone, 'new.txt'), 'new\n');
   const log: string[] = [];
-  const s = { closed: true, user: undefined as string | undefined, later: 2 * CLOSED_CLONE_MS, priv: true as boolean | undefined, rescues: 0, during: () => {} };
+  const s = { closed: true, user: undefined as string | undefined, later: 2 * CLOSED_CLONE_MS, priv: true as boolean | undefined, rescues: 0, during: () => {}, fails: (_args: string[]) => false };
   const d: ClosedClonesDeps = {
     root,
     tempRoots: [path.join(root, 'tmp')],
@@ -70,11 +71,12 @@ function world(t: { after: (fn: () => void) => void }) {
           localOrigin: true,
           rescueBranches: true,
           publish: async () => Promise.reject(new Error('none')),
-          git: (args, cwd, e) => new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
+          git: (args, cwd, e) => s.fails(args) ? Promise.resolve({ code: 1, out: '', err: '' }) : new Promise((res) => execFile('git', args, { cwd, env: { ...env, ...e }, maxBuffer: 1e8 }, (err, out, er) => res({ code: err ? 1 : 0, out, err: er }))),
         },
         { dir, label: 'clone' },
       );
       s.during();
+      fs.rmSync(scratch, { recursive: true, force: true });
       return r;
     },
     log: (l) => log.push(l),
@@ -84,6 +86,21 @@ function world(t: { after: (fn: () => void) => void }) {
   const branches = () => git(remote, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/rescue').split('\n').filter(Boolean);
   return { root, remote, session, clone, log, s, d, branches };
 }
+
+const keepRef = (clone: string, ref: string) => {
+  const tree = git(clone, 'rev-parse', 'HEAD^{tree}');
+  git(clone, 'update-ref', ref, git(clone, 'commit-tree', '-m', 'kept', tree));
+};
+const trackedBuild = (clone: string) => {
+  put(path.join(clone, 'build', 'make.sh'));
+  git(clone, 'add', 'build');
+  git(clone, 'commit', '-qm', 'build', '--', 'build');
+  ignored(clone, 'build/secrets.env');
+};
+const ignored = (clone: string, ...files: string[]) => {
+  fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '\nsecrets.env\nout/\ntarget/\n*.log\n');
+  for (const f of files) put(path.join(clone, f));
+};
 
 test('w10337: every kind of unpushed work is on the remote before the clone goes', async (t) => {
   const w = world(t);
@@ -150,6 +167,15 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
     ['submodules', (w) => fs.mkdirSync(path.join(w.clone, '.git', 'modules')), /submodules/],
     ['a clone in its build folder', (w) => git(w.root, 'clone', '-q', w.remote, path.join(w.clone, 'target', 'x', 'inner')), /another clone is inside/],
     ['a deep clone that borrows from it', (w) => git(w.root, 'clone', '-q', '--shared', w.clone, path.join(w.root, 'tmp', 'ffa-9', 'a', 'b', 'c', 'd', 'e')), /lives off it/],
+    ['a commit only a ref of its own holds', (w) => keepRef(w.clone, 'refs/keep/mine'), /only a note or a ref of its own/],
+    ['a note', (w) => git(w.clone, 'notes', 'add', '-m', 'n', 'HEAD'), /only a note or a ref of its own/],
+    ['an ignored file no build makes', (w) => ignored(w.clone, 'secrets.env', 'out/result.json', 'target/x.o'), /ignored files, which are not pushed \((?:secrets\.env, out\/|out\/, secrets\.env)\)/],
+    ['an ignored file in a tracked build folder', (w) => trackedBuild(w.clone), /not pushed \(build\/secrets\.env\)/],
+    ['an ignored file beside build output in an untracked folder', (w) => ignored(w.clone, 'crates/a/target/y.o', 'crates/a/bench.log'), /not pushed \(crates\/a\/bench\.log\)/],
+    ['an ignored log', (w) => ignored(w.clone, 'bench.log'), /not pushed \(bench\.log\)/],
+    ['an ignored file written during the push', (w) => (w.s.during = () => ignored(w.clone, 'src/deep/secrets.env')), /used while its work was saved/],
+    ['the stash could not be read', (w) => (w.s.fails = (x) => x.includes('for-each-ref') && x.includes('refs/stash')), /could not be read/],
+    ['the older stashes could not be read', (w) => (w.s.fails = (x) => x.includes('log') && x.includes('refs/stash')), /older stashes were not read/],
     ['a file git looks away from', (w) => git(w.clone, 'update-index', '--assume-unchanged', 'b.txt'), /look away/],
   ];
   for (const [name, make, said] of cases)
@@ -214,4 +240,48 @@ test('w10337: only a rescue that names no gap counts as saved', () => {
   for (const bad of [{ error: 'e' }, { othersError: 'e' }, { othersLeftOut: 2 }, { othersEarlier: 1 }, { head: undefined }, { rescue: undefined }, { rescue: { ...ok.rescue, pushed: false } }, { rescue: { ...ok.rescue, pushed: false, bundle: 'att_x' } }])
     assert.ok(notSaved({ ...ok, ...bad } as never), JSON.stringify(bad));
   assert.deepEqual([undefined, 'on', ' OFF ', 'yes'].map(closedCloneMode), ['warn', 'on', 'off', 'warn']);
+});
+
+test('w10337: a clone with a git filter of its own stays: the push would hold less than its files', async (t) => {
+  const w = world(t);
+  git(w.clone, 'config', 'filter.strip.clean', 'cat >/dev/null; printf stored');
+  put(path.join(w.clone, '.git', 'info', 'attributes'), '*.nb filter=strip\n');
+  put(path.join(w.clone, 'big.nb'), 'output git never stores');
+  assert.equal((await sweepClosedClones(w.d)).length, 0);
+  assert.match(w.log.at(-1)!, /stays: a git filter \(strip\)/);
+  assert.equal(fs.readFileSync(path.join(w.clone, 'big.nb'), 'utf8'), 'output git never stores');
+  assert.deepEqual(w.branches(), []);
+});
+
+test('w10337: build output that git ignores does not keep a clone', async (t) => {
+  const w = world(t);
+  ignored(w.clone, 'target/debug/x.o', 'crates/a/target/y.o');
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+});
+
+test('w10337: a clone kept after its push still counts as work, and a later pass saves what was written meanwhile', async (t) => {
+  const w = world(t);
+  w.s.during = () => put(path.join(w.clone, 'late.txt'), 'late\n');
+  assert.equal((await sweepClosedClones(w.d)).length, 0);
+  assert.match(w.log.at(-1)!, /used while its work was saved/);
+  // Its commits may all be on the remote now: the older rule for closed workers' folders asks only this.
+  git(w.clone, 'stash', 'drop');
+  git(w.clone, 'push', '-q', 'origin', 'main', 'side', 'rescue/mine');
+  assert.match((await unpushedWorkWhy(w.clone))!, /did not finish/);
+  w.s.during = () => {};
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+  assert.ok(w.branches().some((b) => git(w.remote, 'ls-tree', '--name-only', b).includes('late.txt')));
+});
+
+test('w10337: a mark is never written through a link', { skip: process.platform === 'win32' }, async (t) => {
+  const w = world(t);
+  const outside = path.join(w.root, 'outside');
+  put(outside, 'keep me');
+  for (const name of ['ff-rescue-begun', SAVED_MARK]) {
+    fs.symlinkSync(outside, path.join(w.clone, '.git', name));
+    await sweepClosedClones(w.d);
+    assert.match(w.log.join('\n'), /is a link/);
+    fs.rmSync(path.join(w.clone, '.git', name));
+  }
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
 });

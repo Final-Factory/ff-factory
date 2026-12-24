@@ -115,7 +115,7 @@ export function pool(r: ReturnType<typeof repos>, o: { free?: () => number | und
       ...(o.awaitConfigure ? { awaitConfigure: true } : {}),
       ...(o.storeLocked ? { storeLocked: o.storeLocked } : {}),
       ...(o.bootTicket ? { bootTicket: o.bootTicket } : {}),
-      ...(o.slots ? { editorSlot: (id: string) => o.slots!().startRefusal(`sandbox:${id}`), slotsStatus: async () => (await o.slots!().tick(), o.slots!().describe()) } : {}),
+      ...(o.slots ? { editorSlot: (id: string, taken: () => void) => o.slots!().editorStart(`sandbox:${id}`, taken), editorMemory: (id: string) => o.slots!().editorMemShort(`sandbox:${id}`), slotsStatus: async () => (await o.slots!().tick(), o.slots!().describe()) } : {}),
     },
     d,
   );

@@ -9,11 +9,12 @@ import type { BenchState, BenchTicketGlance, MachineStats, UnitySlotsReport } fr
 
 export interface QueueWait {
   /**
-   * `bench`: a worker's own ticket; `editor`: its sandbox editor's start, queued in the bench queue; `slot`: a Unity slot;
+   * `bench`: a worker's own ticket; `editor`: its sandbox editor's start, queued in the bench queue; `memory`: that start,
+   * waiting until the computer's memory holds it (w10901); `slot`: a Unity slot;
    * `full`: the machine has no Unity slot to give now (no worker named: a refused editor start waits on it,
    * SessionInfo.editorRefused); `refused`: that wait, as one worker's.
    */
-  kind: 'bench' | 'editor' | 'slot' | 'full' | 'refused';
+  kind: 'bench' | 'editor' | 'memory' | 'slot' | 'full' | 'refused';
   machine: string;
   /** The worker session that waits (FF_SESSION_ID); absent for an editor's start, which the daemon queues for the sandbox. */
   session?: string;
@@ -79,6 +80,12 @@ export function queueWaitsOf(machine: string, st: Pick<MachineStats, 'bench' | '
   for (const w of u?.waiting ?? []) {
     if (!w.session) continue;
     const since = hhmm(w.since);
+    // w10901: an editor's start that waits for memory: its session is the editor's own (machine/benchRaise.ts editorBenchSession)
+    if (w.session.startsWith('editor:')) {
+      const at = w.position ?? u!.waiting.indexOf(w) + 1;
+      out.push({ kind: 'memory', machine, sandbox: w.session.slice('editor:'.length), on: `memory for a Unity editor on ${machine} (${inQueue(at - 1)})`, what: `${clip(w.why, 200)}${since ? `, waiting since ${since}` : ''}` });
+      continue;
+    }
     out.push({ kind: 'slot', machine, session: w.session, on: slotWaitOn(machine, u!, w), what: `${w.count} Unity slot${w.count === 1 ? '' : 's'} for "${clip(w.label, 80)}"${since ? `, waiting since ${since}` : ''}: ${clip(w.why, 120)}` });
   }
   // No slot to give now, by the slot gate's own rule (machine/unitySlots.ts assess): every slot in use, launches already

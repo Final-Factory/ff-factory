@@ -247,9 +247,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
 }
 
 /**
- * w8926 (docs/vault.md §17): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
- * their own Claude entries to it: one sign-in here serves their orchestrator and workers there, nothing pasted into the
- * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
+ * w8926 (docs/vault.md §17): on the main portal, every project with a cell, each with a switch for the signed-in person's own
+ * Claude and Google sign-ins: on by default (w10805), and off for any project, one they do not own included (w10948). Off
+ * takes them back. Shows nothing on a project's own page.
  */
 function ClaudeLendingPanel() {
   const api = useVaultApi();
@@ -271,8 +271,8 @@ function ClaudeLendingPanel() {
   };
   return (
     <div className="vault-add" data-testid="vault-lending">
-      <span className="small">Your Claude sign-in in your projects</span>
-      <p className="small dim">Your own Claude entries and Antigravity (Google) sign-ins here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
+      <span className="small">Your Claude and Google sign-ins in the projects</span>
+      <p className="small dim">Your Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. One for any run serves everyone in the project; one for your own work goes only to projects you are in. Switch a project off to leave it out: it loses them within seconds.</p>
       <ul className="vault-list">
         {list.map((p) => (
           <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
@@ -280,7 +280,7 @@ function ClaudeLendingPanel() {
               <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
             </label>{' '}
             <span className="small dim">
-              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the computer it runs on') : 'not lent'}
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your sign-ins goes there: their grants, or the project\'s own limit, leave it out') : 'not lent'}
               {p.chosen ? '' : ' (the default)'}
             </span>
             {p.chosen && (
