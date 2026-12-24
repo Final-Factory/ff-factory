@@ -10,8 +10,8 @@
  * folder on this computer, which git starts without these settings. A caller's own -c wins, as git takes the last one; a git
  * config file does not. Maintenance a fetch starts gets the same limits.
  */
-const LIMITS = ['-c', 'pack.threads=2', '-c', 'core.packedGitLimit=1g', '-c', 'core.packedGitWindowSize=64m'];
+export const DOWNLOAD_LIMITS = ['-c', 'pack.threads=2', '-c', 'core.packedGitLimit=1g', '-c', 'core.packedGitWindowSize=64m'];
 const DOWNLOADS = new Set(['fetch', 'clone', 'pull']);
 
 /** git's arguments with the limits first when one of them is a downloading command; else as they are. On any other command they are harmless. */
-export const limitDownload = (args: string[]): string[] => (args.some((a) => DOWNLOADS.has(a)) ? [...LIMITS, ...args] : args);
+export const limitDownload = (args: string[]): string[] => (args.some((a) => DOWNLOADS.has(a)) ? [...DOWNLOAD_LIMITS, ...args] : args);

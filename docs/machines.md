@@ -2486,6 +2486,19 @@ takes such work".
     could not be read, a git call that failed, or a remote that did not answer gives no mark, so nothing is filed on a guess; a day after its workers'
     last activity such a folder is a person's to look at. The list names every finding first (stashes, worktrees, an unfinished
     rebase), then 20 files and 20 commits, and how many more.
+  - *Is a commit saved (w11250).* A commit is saved when a branch or pull request that `git ls-remote` lists at that moment holds
+    it. The clone often cannot tell: below the tip of a branch, in a shallow clone, the history that would show it is missing.
+    So GitHub is asked (`machine/onGithub.ts`, through the daemon's `gh`): `commits/<sha>/pulls` for the pull requests a commit is in
+    (422: GitHub does not have it), then `compare/<listed tip>...<sha>` for those, for branches named like the clone's own or for
+    the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
+    shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
+    unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
+    one. At most 20 commits a check and 300 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
+    Tests: `server/w11250OnGithub.test.ts`.
+  - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
+    commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
+    the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.
   - *The request.* `low` priority, agent-only, pinned to that computer, for the person of the request the work came from and
     on their account; it keeps the untrusted mark of an untrusted source. The mark is on the request (`folderSave`), so a
     restart forgets nothing (closed ones are kept 90 days for this): one open request per folder, never a second for the same mark, at most 3 for one folder, one open per

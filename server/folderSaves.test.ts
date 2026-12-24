@@ -463,7 +463,7 @@ function real(t: { after: (f: () => void) => void }) {
   sh(repo, 'add', '.');
   sh(repo, 'commit', '-q', '-m', 'one');
   sh(repo, 'push', '-q', '-u', 'origin', 'main');
-  const git: GitRun = async (cwd, a) => (a[0] === 'remote' && a[1] === 'get-url' ? { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' } : run('git', ['-C', cwd, ...a], { timeoutMs: 60_000 }));
+  const git: GitRun = async (cwd, a, env) => (a[0] === 'remote' && a[1] === 'get-url' ? { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' } : run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } }));
   const write = (rel: string, text = 'x') => {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
     fs.writeFileSync(path.join(dir, rel), text);
@@ -660,7 +660,7 @@ test('w10896: with real git: what git could not answer gives no mark', async (t)
   c.sh(c.repo, 'add', '.');
   c.sh(c.repo, 'commit', '-q', '-m', 'adds b');
   assert.ok((await c.refused()).state);
-  const ends = (code: number, ...has: string[]): GitRun => async (cwd, a) => (has.every((h) => a.includes(h)) ? { code, stdout: '', stderr: '' } : c.git(cwd, a));
+  const ends = (code: number, ...has: string[]): GitRun => async (cwd, a, env) => (has.every((h) => a.includes(h)) ? { code, stdout: '', stderr: '' } : c.git(cwd, a, env));
   for (const g of [ends(2, 'get-url', 'origin'), ends(128, 'merge-tree'), ends(124, 'for-each-ref', '--format=%(objectname) %(refname)'), ends(124, 'symbolic-ref')]) {
     const r = await c.refused({}, g);
     assert.equal(r.state, undefined);

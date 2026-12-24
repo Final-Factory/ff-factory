@@ -1,0 +1,232 @@
+import test, { beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { LIGHT_DIR, LightFolders, onlyHere, type GitRun } from '../machine/lightFolders.ts';
+import { forgetAncestors, githubAsker, githubSlug, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
+import { UNCHECKED } from '../shared/folderState.ts';
+import { run } from './proc.ts';
+
+beforeEach(forgetAncestors);
+
+const sh = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+/** A light folder with a shallow clone of a remote whose branch `w770-work` is two commits past what the clone holds. */
+function shallow(t: { after: (f: () => void) => void }) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-on-github-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bare = path.join(root, 'r.git');
+  const full = path.join(root, 'full');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  for (const k of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) sh(bare, 'config', k, 'true');
+  execFileSync('git', ['clone', '-q', bare, full], { stdio: 'ignore' });
+  const commit = (dir: string, file: string): string => {
+    fs.writeFileSync(path.join(dir, file), file);
+    sh(dir, 'add', '.');
+    sh(dir, 'commit', '-q', '-m', file);
+    return sh(dir, 'rev-parse', 'HEAD');
+  };
+  sh(full, 'checkout', '-q', '-B', 'main');
+  for (const f of ['one', 'two', 'three']) commit(full, f);
+  sh(full, 'push', '-q', 'origin', 'main');
+  const dir = path.join(root, LIGHT_DIR, 'agent1');
+  const repo = path.join(dir, 'r');
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['clone', '-q', '--depth=1', pathToFileURL(bare).href, repo], { stdio: 'ignore' });
+  sh(repo, 'checkout', '-q', '-b', 'w770-work');
+  const sha = commit(repo, 'mine');
+  const calls: string[] = [];
+  const pulls = new Map<string, number[]>();
+  const gone = new Set<string>();
+  /** GitHub, as measured on 2026-12-24: 422 for a commit it does not have, 404 where two share no history. */
+  const github: AskGithub = async (p) => {
+    calls.push(p);
+    const known = (s: string) => {
+      try {
+        sh(bare, 'cat-file', '-e', `${s}^{commit}`);
+        return true;
+      } catch {
+        return gone.has(s);
+      }
+    };
+    const pr = /^repos\/o\/r\/commits\/(\w+)\/pulls/.exec(p);
+    if (pr) return known(pr[1]!) ? { status: 200, body: (pulls.get(pr[1]!) ?? []).map((number) => ({ number })) } : { status: 422 };
+    const [, tip, s] = /^repos\/o\/r\/compare\/(\w+)\.\.\.(\w+)\?/.exec(p)!;
+    if (!known(s!)) return { status: 404 };
+    const base = sh(bare, 'merge-base', tip!, s!);
+    const ahead = Number(sh(bare, 'rev-list', '--count', `${tip}..${s}`));
+    return { status: 200, body: { status: ahead ? 'diverged' : 'behind', ahead_by: ahead, merge_base_commit: { sha: base } } };
+  };
+  const ran: string[][] = [];
+  const base: GitRun = async (cwd, a, env) => {
+    ran.push(a);
+    if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' };
+    return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
+  };
+  const withGithub = (ask: AskGithub, git = base): GitRun => Object.assign((...x: Parameters<GitRun>) => git(...x), { github: ask });
+  const remove = (git: GitRun, o: { over?: true; retire?: boolean } = { over: true }) => new LightFolders({ root: () => root, git, places: async () => [] }).remove('agent1', o);
+  const objects = path.join(repo, '.git', 'objects');
+  const files = () => fs.readdirSync(objects, { recursive: true }).map(String).sort();
+  /** The branch as somebody pushed it on: `sha` is below its tip. */
+  const pushOn = (branch = 'w770-work') => {
+    sh(repo, 'push', '-q', pathToFileURL(bare).href, `HEAD:refs/heads/${branch}`);
+    sh(full, 'fetch', '-q', 'origin');
+    sh(full, 'checkout', '-q', '-B', branch, `origin/${branch}`);
+    commit(full, 'later');
+    sh(full, 'push', '-q', 'origin', branch);
+  };
+  return { root, bare, full, dir, repo, sha, commit, calls, pulls, github, base, withGithub, remove, files, pushOn, ran };
+}
+const over = () => ({ files: [], commits: [], commitCount: 0, made: [] });
+
+for (const [name, o] of [['a finished worker\'s folder', { over: true }], ['a waiting worker\'s folder', { retire: true }], ['a plain delete', {}]] as const)
+  test(`w11250: a commit below a branch's tip is saved, in a shallow clone too, and nothing is downloaded: ${name}`, async (t) => {
+    const c = shallow(t);
+    c.pushOn();
+    await assert.rejects(c.remove(c.base, o), /delete refused/, 'git alone cannot tell');
+    c.ran.length = 0;
+    const before = c.files();
+    assert.deepEqual(await onlyHere(c.dir, c.withGithub(c.github), over()), []);
+    assert.deepEqual(c.files(), before);
+    assert.match(await c.remove(c.withGithub(c.github), o), /^Deleted/);
+    assert.ok(!c.ran.some((a) => a.includes('fetch')), 'no fetch');
+  });
+
+test('w11250: a branch of another name is found by the pull request, and by the request in its name', async (t) => {
+  const c = shallow(t);
+  c.pushOn('other');
+  await assert.rejects(c.remove(c.withGithub(c.github)), /1 commit\(s\) its remotes do not have now/, 'nothing leads to it: it counts as unsaved');
+  c.pulls.set(c.sha, [5]);
+  sh(c.bare, 'update-ref', 'refs/pull/5/head', 'refs/heads/other');
+  sh(c.bare, 'update-ref', '-d', 'refs/heads/other');
+  assert.deepEqual(await onlyHere(c.dir, c.withGithub(c.github), over()), [], 'GitHub lists a pull request\'s commits after its branch is gone');
+  sh(c.bare, 'update-ref', 'refs/heads/saved/w770-kept', 'refs/pull/5/head');
+  sh(c.bare, 'update-ref', '-d', 'refs/pull/5/head');
+  c.pulls.clear();
+  forgetAncestors();
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+});
+
+test('w11250: a commit on no remote keeps the folder, with a mark, so its work is seen to', async (t) => {
+  const c = shallow(t);
+  const before = c.files();
+  await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => /1 commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
+  // A commit on top of a saved one is not saved with it.
+  c.pushOn();
+  c.commit(c.repo, 'newer');
+  await assert.rejects(c.remove(c.withGithub(c.github)), /delete refused/);
+  assert.ok(before.every((f) => c.files().includes(f)));
+  assert.deepEqual(c.files().filter((f) => /tmp_/.test(f)), []);
+});
+
+test('w11250: a commit GitHub shows but no branch holds now is not saved, though a branch held it before', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  const git = c.withGithub(c.github);
+  assert.deepEqual(await onlyHere(c.dir, git, over()), []);
+  const asked = c.calls.length;
+  assert.deepEqual(await onlyHere(c.dir, git, over()), []);
+  assert.equal(c.calls.length, asked, 'an ancestor stays one: not asked twice');
+  // Forced back, then deleted: the commit is still in the remote's store, as on GitHub.
+  sh(c.bare, 'update-ref', 'refs/heads/w770-work', 'refs/heads/main');
+  await assert.rejects(c.remove(git), /1 commit\(s\) its remotes do not have now/);
+  sh(c.bare, 'update-ref', '-d', 'refs/heads/w770-work');
+  await assert.rejects(c.remove(git), /1 commit\(s\) its remotes do not have now/);
+  assert.ok(c.calls.length > asked);
+});
+
+test('w11250: when GitHub cannot be asked the folder stays and says why, with no mark', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  const down = c.withGithub(async () => ({ why: 'error connecting to api.github.com' }));
+  const says = /could not be asked: error connecting to api\.github\.com/;
+  await assert.rejects(c.remove(down), (e: Error) => says.test(e.message) && e.message.endsWith(UNCHECKED));
+  await assert.rejects(c.remove(down, { retire: true }), says);
+  await assert.rejects(c.remove(down, {}), says);
+  await assert.rejects(c.remove(c.withGithub(async () => ({ status: 404 }))), (e: Error) => /does not show o\/r to this computer's login/.test(e.message) && e.message.endsWith(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+});
+
+test('w11250: a fetch that is cut off leaves nothing in the clone, and the folder stays unchecked', async (t) => {
+  const c = shallow(t);
+  c.commit(c.full, 'four');
+  sh(c.full, 'push', '-q', 'origin', 'main');
+  const before = c.files();
+  let cut = 0;
+  const git: GitRun = async (cwd, a, env) => {
+    if (!a.includes('fetch')) return c.base(cwd, a, env);
+    cut++;
+    fs.mkdirSync(path.join(env!.GIT_OBJECT_DIRECTORY!, 'pack'), { recursive: true });
+    for (const f of ['tmp_pack_abc123', 'pack-1234.keep']) fs.writeFileSync(path.join(env!.GIT_OBJECT_DIRECTORY!, 'pack', f), 'half');
+    return { code: -1, stdout: '', stderr: '', timedOut: true };
+  };
+  await assert.rejects(c.remove(c.withGithub(c.github, git)), (e: Error) => /newest commit of its default branch could not be read/.test(e.message) && e.message.endsWith(UNCHECKED));
+  assert.equal(cut, 1);
+  assert.deepEqual(c.files(), before);
+});
+
+test('w11250: work squashed into the trunk of a shallow clone is told, and the clone gets nothing', async (t) => {
+  const c = shallow(t);
+  fs.writeFileSync(path.join(c.full, 'mine'), 'mine');
+  c.commit(c.full, 'mine');
+  c.commit(c.full, 'five');
+  sh(c.full, 'push', '-q', 'origin', 'main');
+  const before = c.files();
+  assert.deepEqual(await onlyHere(c.dir, c.withGithub(c.github), over()), []);
+  assert.deepEqual(c.files(), before);
+});
+
+test('w11250: only a listed tip GitHub calls a descendant proves a commit', async () => {
+  const sha = 'a'.repeat(40);
+  const tip = 'b'.repeat(40);
+  const refs = new Map([['refs/heads/x', tip]]);
+  const answers = (compare: GithubAnswer): AskGithub => async (p) => (p.includes('/pulls') ? { status: 200, body: [{ number: 9 }] } : compare);
+  const yes = { status: 'behind', ahead_by: 0, merge_base_commit: { sha } };
+  const ask = (compare: GithubAnswer, r = refs, also = ['refs/heads/x']) => onGithub(answers(compare), 'o/r', sha, r, also);
+  for (const body of [{}, null, 'x', { ...yes, status: 'diverged' }, { ...yes, ahead_by: 1 }, { ...yes, ahead_by: undefined }, { ...yes, merge_base_commit: { sha: tip } }, { ...yes, merge_base_commit: null }])
+    assert.deepEqual(await ask({ status: 200, body }), { saved: false }, JSON.stringify(body));
+  assert.deepEqual(await ask({ status: 404 }), { saved: false });
+  assert.deepEqual(await ask({ why: 'down' }), { saved: false, why: 'down' });
+  assert.deepEqual(await ask({ status: 200, body: yes }, new Map()), { saved: false }, 'a ref the remote does not list is not asked about');
+  // GitHub makes its trial merges anew: they keep nothing.
+  assert.deepEqual(await ask({ status: 200, body: yes }, new Map([['refs/pull/9/merge', tip]]), ['refs/pull/9/merge']), { saved: false });
+  assert.deepEqual(await ask({ status: 200, body: yes }), { saved: true });
+});
+
+test('w11250: gh is asked with a limit of its own, and left alone once GitHub says it was too much', async () => {
+  let now = 0;
+  let next = { code: 0, stdout: '[]', stderr: '', timedOut: false };
+  const seen: string[][] = [];
+  const ask = githubAsker(async (a) => (seen.push(a), next), () => now, 8);
+  const fails = (stderr: string, timedOut = false) => void (next = { code: 1, stdout: '', stderr, timedOut });
+  assert.deepEqual(await ask('repos/o/r'), { status: 200, body: [] });
+  assert.deepEqual(seen[0], ['api', '--hostname', 'github.com', '--method', 'GET', 'repos/o/r']);
+  fails('gh: No commit found for SHA: x (HTTP 422)');
+  assert.deepEqual(await ask('x'), { status: 422 });
+  fails('gh: Validation Failed (HTTP 422)');
+  assert.match((await ask('x')).why!, /Validation Failed/);
+  fails('gh: Not Found (HTTP 404)');
+  assert.deepEqual(await ask('x'), { status: 404 });
+  fails('', true);
+  assert.match((await ask('x')).why!, /in time/);
+  next = { code: 0, stdout: '<html>', stderr: '', timedOut: false };
+  assert.match((await ask('x')).why!, /could not be read/);
+  fails('gh: API rate limit exceeded for user ID 1. (HTTP 403)');
+  assert.match((await ask('x')).why!, /limit of calls/);
+  next = { code: 0, stdout: '[]', stderr: '', timedOut: false };
+  const n = seen.length;
+  assert.match((await ask('x')).why!, /limit of calls/);
+  assert.equal(seen.length, n, 'not asked while it is paused');
+  now = 60 * 60_000;
+  for (let i = 0; i < 8; i++) assert.equal((await ask('x')).status, 200);
+  assert.match((await ask('x')).why!, /its own limit/);
+});
+
+test('w11250: only a github.com address names a repository to ask about', () => {
+  for (const u of ['https://github.com/O/r.git', 'https://x:tok@github.com/O/r', 'https://github.com/O/r/', 'git@github.com:O/r.git', 'ssh://git@github.com/O/r.git', 'ssh://git@github.com:22/O/r']) assert.equal(githubSlug(u), 'O/r', u);
+  for (const u of ['https://github.com.evil.io/O/r', 'https://gitlab.com/O/r', 'https://github.com/O', 'https://github.com/O/r/tree/x', 'https://evil.io/github.com/O/r', '/srv/github.com/O/r', 'https://github.com/../r', 'https://github.com/O/r?x', '']) assert.equal(githubSlug(u), undefined, u);
+});
