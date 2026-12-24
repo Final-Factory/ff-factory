@@ -34,6 +34,8 @@ on:
       - 'scripts/instance-staged.test.ts'
       - 'scripts/instance-self-update.test.ts'
       - 'scripts/instance/staged.ts'
+      - 'scripts/instance-start-tree.test.ts'
+      - 'scripts/instance/startTree.ts'
       - 'scripts/instance/update-all.ts'
       - 'scripts/instance/register-updater.ps1'
       - 'scripts/join.test.ts'

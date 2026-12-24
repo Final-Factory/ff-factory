@@ -1421,3 +1421,105 @@ test('w10801 (d): existing update-all.json migrates legacy bare-sha failed keys 
   assert.equal(w.head['lens-scout'], B);
   assert.equal(w.head['light-tree'], A);
 });
+
+// ---------------------------------------------------------------- w11104: a slow start, a failed stop, a rollback that does not come up
+
+/** A world whose portal answers `min(commit, start)` minutes after its n-th start; the clock moves only in sleep(). */
+function slowWorld(min: (sha: string, start: number) => number, look?: (sha: string, start: number, ranMs: number) => { count: number; portal?: string; work: number }) {
+  const w = world(['demo']);
+  let at = -Infinity;
+  let n = 0;
+  const start = w.d.start;
+  w.d.start = (i) => {
+    start(i);
+    n++;
+    at = w.d.now();
+  };
+  const health = w.d.health;
+  w.d.health = async (url) => (url === LEAD || !n || w.d.now() - at >= min(w.head.demo, n) * 60_000 ? health(url) : undefined);
+  w.d.look = () => (w.up.demo ? (look ?? ((_s, k, ran) => ({ count: 2, portal: `${k}`, work: ran })))(w.head.demo, n, w.d.now() - at) : { count: 0, work: 0 });
+  return w;
+}
+const rollCalls = (w: ReturnType<typeof world>) => w.calls.filter((c) => /: (stop|start|git checkout .*)$/.test(c)).map((c) => c.replace(A, 'A').replace(B, 'B'));
+
+test('w11104: a start that is still loading past healthMinutes is waited for, and verified when it answers', async () => {
+  const w = slowWorld(() => 14); // healthMinutes is 1 here
+  const s = stableState(w.root);
+  const r = await tick(w.list, s, w.d);
+  assert.deepEqual(r.rolled, ['demo']);
+  assert.deepEqual(rollCalls(w), ['demo: stop', 'demo: git checkout B', 'demo: start']);
+  assert.match(w.log.join('\n'), /does not answer after 1 min, but its start is still working; waiting on, at most 20 min in all/);
+  assert.match(w.log.join('\n'), /verified by its \/api\/health; .*; it was offline 14/);
+});
+
+test('w11104: a start that hangs, one that ended, and one that is gone get healthMinutes only', async () => {
+  for (const [what, look] of [
+    ['its start is running but has done nothing', () => ({ count: 2, portal: 'p', work: 5 })],
+    ['its portal ended', (_s: string, _n: number, ran: number) => ({ count: 2, portal: `p${Math.floor(ran / 25_000)}`, work: ran })],
+    ['none of its start is running', () => ({ count: 0, work: 0 })],
+  ] as const) {
+    const w = slowWorld((sha) => (sha === B ? 1e6 : 0), look);
+    const s = stableState(w.root);
+    const t0 = w.d.now();
+    const r = await tick(w.list, s, w.d);
+    assert.equal(r.failed, 'demo', what);
+    assert.match(s.last.demo.note, new RegExp(what));
+    assert.match(s.last.demo.note, /rolled back/);
+    assert.equal(w.head.demo, A);
+    assert.ok(w.d.now() - t0 < 5 * 60_000, `${what}: ${(w.d.now() - t0) / 1000} s`);
+    assert.deepEqual(rollCalls(w), ['demo: stop', 'demo: git checkout B', 'demo: start', 'demo: stop', 'demo: git checkout A', 'demo: start'], what);
+  }
+});
+
+test('w11104: a start still loading at startMinutes is rolled back, and its commit is not marked failed', async () => {
+  const w = slowWorld((sha) => (sha === B ? 1e6 : 0));
+  w.list.startMinutes = 10;
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.equal(w.head.demo, A);
+  assert.deepEqual(s.failed, {});
+  assert.equal(s.deferred?.demo.to, B);
+  assert.match(w.log.join('\n'), /did not report bbbbbbbbb within 10 min, though its start was still loading/);
+  assert.match(w.log.join('\n'), /back on aaaaaaaaa; it was offline 10/);
+});
+
+test('w11104: a rollback that does not answer is started again, at most three times, each in the log', async () => {
+  const dead = (_s: string, n: number) => ({ count: 0, work: n });
+  // B never answers; the rollback's start (the 2nd) and its first restart do not either, the 4th start does.
+  const w = slowWorld((sha, n) => (sha === B || n < 4 ? 1e6 : 0), dead);
+  const s = stableState(w.root);
+  await tick(w.list, s, w.d);
+  assert.deepEqual(rollCalls(w).slice(3), ['demo: stop', 'demo: git checkout A', 'demo: start', 'demo: stop', 'demo: start', 'demo: stop', 'demo: start']);
+  assert.match(w.log.join('\n'), /starting it again \(restart 1 of 3\)[\s\S]*starting it again \(restart 2 of 3\)[\s\S]*back on aaaaaaaaa/);
+  assert.equal(s.alerts, undefined);
+
+  const never = slowWorld(() => 1e6, dead);
+  const s2 = stableState(never.root);
+  await tick(never.list, s2, never.d);
+  assert.equal(never.calls.filter((c) => c === 'demo: start').length, 5, 'the roll, the rollback and three more');
+  assert.match(never.log.join('\n'), /NOT answering after the rollback and 3 more starts/);
+  assert.match(s2.alerts?.demo ?? '', /rollback did not come up/);
+  assert.equal(s2.rolling, undefined);
+});
+
+test('w11104: no file is swapped while the failed start cannot be ended; the next pass puts the old commit back', async () => {
+  const w = slowWorld((sha) => (sha === B ? 1e6 : 0), () => ({ count: 1, work: 0 }));
+  const s = stableState(w.root);
+  const stop = w.d.stop;
+  let stops = 0;
+  w.d.stop = async (i) => {
+    if (++stops > 1 && stops <= 4) throw new Error('cannot tell whose portal node.exe 400 is');
+    return stop(i);
+  };
+  const r = await tick(w.list, s, w.d);
+  assert.equal(r.failed, 'demo');
+  assert.equal(stops, 4, 'three tries before the rollback');
+  assert.deepEqual(rollCalls(w), ['demo: stop', 'demo: git checkout B', 'demo: start', 'demo: start']);
+  assert.deepEqual([...w.off], [], 'its task is enabled');
+  assert.equal(s.rolling?.demo.step, 'rollback');
+  assert.match(s.alerts?.demo ?? '', /could not be ended \(cannot tell whose portal node\.exe 400 is\).*was not put back/);
+  w.advance(5);
+  await tick(w.list, s, w.d);
+  assert.equal(w.head.demo, A);
+  assert.equal(s.rolling, undefined);
+});
