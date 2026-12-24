@@ -12827,7 +12827,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   // ---------------------------------------------------------------- capacity
 
   /** What woke the capacity ping that is waiting for its quiet spell (w1089): each event and when it happened, newest last. */
-  private capacityEvents: { what: string; at: number }[] = [];
+  private capacityEvents: { what: string; at: number; still?: () => boolean }[] = [];
 
   /**
    * A worker finished a turn or ended, or a sandbox was released: when requests are queued, the dispatcher is told (after a
@@ -12839,13 +12839,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * fires, from the room at that moment (`roomNow`): no queued request that a computer with room could take, no ping; and the
    * ping says how old each event is and where there is room now, so a stale "released" is never read as current.
    */
-  capacityMayHaveFreed(what: string) {
+  capacityMayHaveFreed(what: string, still?: () => boolean) {
     // w2956: the same events (a worker's turn ended, it stopped, a sandbox was released, a daemon connected) are when a
     // request with a standing target may have fallen under it; it is not queued, so the ping below never names it.
     this.fanOutSoon();
     if (![...this.store.work.values()].some(waitsForRoom)) return;
     const at = this.now().getTime();
-    this.capacityEvents = [...this.capacityEvents, { what, at }].slice(-5);
+    this.capacityEvents = [...this.capacityEvents, { what, at, ...(still ? { still } : {}) }].slice(-5);
     this.capacityFirstAt ??= at;
     clearTimeout(this.capacityTimer);
     const fire = async () => {
@@ -12856,8 +12856,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         this.capacityTimer.unref?.();
         return;
       }
+      // w10898: an event that no longer holds (a build slot taken again, its disk short) is dropped, not told.
+      this.capacityEvents = this.capacityEvents.filter((e) => e.still?.() !== false);
       const events = this.capacityEvents;
-      if (!events.length) return;
+      if (!events.length) {
+        this.capacityFirstAt = undefined;
+        return;
+      }
       const now = this.now().getTime();
       while (this.capacityWakes.length && now - this.capacityWakes[0] > 3_600_000) this.capacityWakes.shift();
       // By priority, then started work that runs only on named computers (w2049), then oldest (capacityOrder): the order the
@@ -12933,7 +12938,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           const legText = w.status !== 'queued' && w.legs?.length ? `; a leg, its own worker elsewhere: ${clip(w.legs.map((l) => l.what).join('; '), 120)}` : '';
           return `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${rn?.length ? `; needs ${rn.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${legText}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
         };
-        const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`)].filter(Boolean).join('; ');
+        // w10898: a computer with an agent slot may take no FFU build (its disk, its build slots): said beside its room.
+        const noFfu = queued.some((w) => isFfuCargoWork(w)) ? [...new Set([...facts.game, ...facts.agent])].filter((id) => facts.fit?.[id]?.cargoShort || facts.fit?.[id]?.ffuSlotsFull) : [];
+        const room = [facts.game.length ? `game work: ${facts.game.join(', ')}` : '', facts.agent.length ? `agent-slot work: ${facts.agent.join(', ')}` : '', facts.held.length ? heldText(facts.held) : '', ...(facts.reserved ?? []).map((r) => `${r.id} has room for ${minPriorityText(r.min)} (placement.minPriority)`), noFfu.length ? `no new FFU build on: ${noFfu.join(', ')}` : ''].filter(Boolean).join('; ');
         const usableIds = new Set(liveUsable.map((w) => w.id));
         const rest = queued
           .map((w) => this.store.work.get(w.id))
