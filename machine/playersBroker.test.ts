@@ -348,10 +348,18 @@ test("w6286: install takes a build from a ready entry of the machine's player ca
   assert.ok(b.log.some((l) => l.includes(`installed ${path.dirname(ok)} into slot3-0`)), b.log.join("\n"));
   // w11176: the fill is a use of the cached build, and so is a launch of the slot already filled from it
   const lastUsed = path.join(cache, `${sha}-win`, "last-used");
+  assert.ok(fs.existsSync(lastUsed), b.log.join("\n"));
   assert.ok(Date.parse(fs.readFileSync(lastUsed, "utf8").trim()) > 0);
   fs.rmSync(lastUsed);
   assert.equal(((await b.h["players/install"](ME, { player: ok, sha })) as { filled: boolean }).filled, false);
   assert.ok(fs.existsSync(lastUsed), "last-used is written when the slot was filled already");
+  // a junction planted at the name leads nowhere: nothing is written behind it, and the launch goes on
+  const elsewhere = path.join(b.root, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.rmSync(lastUsed);
+  fs.symlinkSync(elsewhere, lastUsed, "junction");
+  assert.equal(((await b.h["players/install"](ME, { player: ok, sha })) as { filled: boolean }).filled, false);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
   // a build of the sandbox's own gets no such file
   const own = winBuild(path.join(b.sandbox, "OwnBuild"));
   await b.h["players/install"](ME, { player: own });

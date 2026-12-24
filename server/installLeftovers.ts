@@ -18,6 +18,7 @@ import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine
 import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from './playerCacheRule.ts';
+import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
@@ -345,6 +346,9 @@ export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: 
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTempMode)' : ` (daemon.json runnerTempMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `FFU runners' old _work/_temp entries predating the current job: ${mode}${said} (w10361)`;
 }
+
+/** What `ff-leftovers` is told of playerCacheMode: 'on' only while the stale step, which runs the rule, is on itself (as workerSceneArchives). */
+export const playerCacheModeSaid = (mode: InstallLeftoverSettings['playerCacheMode'], stale: 'off' | 'dry-run' | 'on'): InstallLeftoverSettings['playerCacheMode'] => (mode === 'on' && stale !== 'on' ? 'warn' : mode);
 
 /** The daemon's start line for playerCacheMode (w11176), so a person sees a daemon.json switch took. */
 export function playerCacheModeLine(cfg: { playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
@@ -1011,7 +1015,7 @@ const expandedLines = (procs: (ProcLite & { expanded?: string })[]): Promise<str
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): Promise<string | undefined> {
+export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: readonly ProcPlace[] | undefined): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
   const [realTarget, realCwdRoot] = await Promise.all([realAsync(target), realAsync(cwdRoot)]);
   const lines = await expandedLines(procs);
@@ -1652,8 +1656,15 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
  * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item (and since w8623 an ffu-slot-target one) again right before its removal, by linkOnPath: the
  * whole target walked, or each member (a folder member walked). A link or junction made since the plan keeps the item whole.
  */
-export function runnerTargetLinksNow(root: string | undefined): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
+export function runnerTargetLinksNow(root: string | undefined, o: { playerCache?: boolean; platform?: NodeJS.Platform } = {}): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
   return async (it) => {
+    // w11176: a cached player under playerCacheMode on. On Windows whatever is under it too; elsewhere only the way to it: a Mac
+    // player may ship links of its own, and rm removes a link without following it.
+    if (o.playerCache && it.rule === PLAYER_CACHE_RULE_NAME) {
+      if (!root) return 'no install folder to check the cached player against';
+      const why = await linkOnPath(root, it.path, (o.platform ?? process.platform) === 'win32');
+      return why && `a link or junction is on the cached player's path (w11176): ${why}`;
+    }
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
@@ -2943,12 +2954,19 @@ export async function planInstallLeftovers(o: {
   const sharedWould = new Map<string, string>();
   if (s.playerCacheMode !== 'off') {
     const playerCache = path.join(root, 'player-cache');
-    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
+    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
     for (const v of ask ? await judgePlayerCache(ask) : []) {
       if (v.verdict !== 'delete') continue;
       const why = `cached player ${v.key}: ${v.why} (w11176)`;
       if (s.playerCacheMode === 'warn') sharedWould.set(v.path, `warn-only (playerCacheMode warn, w11176): would take ${why}`);
       else await take(v.path, playerCache, PLAYER_CACHE_RULE_NAME, why, undefined);
+    }
+    // A removal cut short leaves the player renamed; the older rule below, off under 'on', took such a name by its age.
+    if (ask && s.playerCacheMode === 'on') {
+      for (const e of await children(playerCache)) {
+        const key = e.name.replace(/\.ffclean-\d+$/, '');
+        if (key !== e.name && e.isDirectory() && PLAYER_CACHE_ENTRY.test(key)) await take(path.join(playerCache, e.name), playerCache, 'leftover', `cached player ${key}, left over from an interrupted removal (w11176)`, settleMs);
+      }
     }
   }
   if (s.playerCacheMode !== 'on' && s.playerCacheKeep > 0) {

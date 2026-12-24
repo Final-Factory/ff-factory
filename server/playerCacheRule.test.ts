@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { planFolders, SLOT_CACHES_WHY, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
-import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers, playerCacheModeLine, runnerFirstSettings, type InstallLeftoverSettings } from './installLeftovers.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers, playerCacheModeLine, playerCacheModeSaid, runnerFirstSettings, runnerTargetLinksNow, type InstallLeftoverSettings } from './installLeftovers.ts';
+import { runCleanup } from './cleanup.ts';
+import type { ProcPlace } from './procPlaces.ts';
 import { judgePlayerCache, PLAYER_CACHE_RULE_NAME, playerCacheBusyNow, type PlayerCacheAsk } from './playerCacheRule.ts';
-import { slotFenceWhy, slotMoveWhy } from '../machine/leftovers.ts';
+import { cachedCommits, censusLine, slotFenceWhy, slotMoveWhy } from '../machine/leftovers.ts';
 
 /** w11176: one rule for cached players, asked by `ff-leftovers` and by the daemon's hourly pass. */
 const HOUR = 3_600_000;
@@ -31,7 +33,7 @@ function world(t: { after: (fn: () => void) => void }) {
     put(root, `${e}/last-used`, usedH, '');
     return path.join(root, 'player-cache', key);
   };
-  const ask = (o: Partial<PlayerCacheAsk> = {}): PlayerCacheAsk => ({ root, now: NOW, low: false, naming: async () => undefined, alive: () => false, sessions: [], slotUse: () => undefined, ...o });
+  const ask = (o: Partial<PlayerCacheAsk> = {}): PlayerCacheAsk => ({ root, now: NOW, low: false, naming: async () => undefined, places: async () => [], alive: () => false, sessions: [], slotUse: () => undefined, ...o });
   const gone = async (o: Partial<PlayerCacheAsk> = {}) => (await judgePlayerCache(ask(o))).filter((v) => v.verdict === 'delete').map((v) => v.key.slice(0, 1)).sort().join('');
   const why = async (key: string, o: Partial<PlayerCacheAsk> = {}) => (await judgePlayerCache(ask(o), key))[0]!.why;
   return { root, player, ask, gone, why };
@@ -80,7 +82,7 @@ test('w11176: a link in the cache, a lock, a staging folder and an unknown name 
   assert.deepEqual(await judgePlayerCache(w.ask()), []);
 });
 
-const plan = (root: string, mode: InstallLeftoverSettings['playerCacheMode'], o: { procs?: { pid: number; ppid: number; cmd: string }[]; sessions?: () => string[] | undefined } = {}) =>
+const plan = (root: string, mode: InstallLeftoverSettings['playerCacheMode'], o: { procs?: { pid: number; ppid: number; cmd: string }[]; sessions?: () => string[] | undefined; places?: ProcPlace[] | (() => Promise<undefined>) } = {}) =>
   planInstallLeftovers({
     root,
     sandboxes: [],
@@ -90,6 +92,7 @@ const plan = (root: string, mode: InstallLeftoverSettings['playerCacheMode'], o:
     now: NOW,
     procs: 'procs' in o ? o.procs : [{ pid: 1, ppid: 0, cmd: 'init' }],
     sessions: o.sessions ?? (() => []),
+    places: o.places ?? [],
   });
 
 test('w11176: warn lists what on would take and takes nothing; off is silent; on takes it; unread processes or sessions take nothing', async (t) => {
@@ -116,7 +119,7 @@ test('w11176: warn does not list a player the older rule takes in the same pass'
   assert.ok(!p.listed.some((l) => taken.includes(l.path)));
 });
 
-test('w11176: ff-leftovers and the hourly pass give the same DELETE set under on, and the tool no DELETE under warn or off', async (t) => {
+test('w11176: ff-leftovers and the daemon pass give the same DELETE set under on, and the tool no DELETE under warn or off', async (t) => {
   const w = world(t);
   for (const [c, h] of [['a', 2], ['b', 3], ['c', 4], ['d', 30], ['e', 90], ['f', 23]] as const) w.player(`${sha(c)}-win`, h);
   put(w.root, 'player-cache/cache.log', 1, `t built-ok ${sha('e')}-win ff_session_id=b2b2b2b2\n`);
@@ -130,6 +133,8 @@ test('w11176: ff-leftovers and the hourly pass give the same DELETE set under on
   assert.deepEqual(pass, [path.join(w.root, 'player-cache', `${sha('d')}-win`)]);
   assert.deepEqual(await tool('on'), pass);
   for (const m of ['warn', 'off', undefined] as const) assert.deepEqual(await tool(m), [], String(m));
+  ctx.procs = [];
+  assert.deepEqual(await tool('on'), [], 'an empty process list is an unread one, as in the pass');
 });
 
 test('w11176: the look right before a removal keeps a player taken since the plan, before and after its rename; other rules pass by', async (t) => {
@@ -142,10 +147,96 @@ test('w11176: the look right before a removal keeps a player taken since the pla
   put(w.root, `player-cache/${sha('d')}-win/last-used`, 0);
   assert.match((await playerCacheBusyNow(async () => w.ask({ low: true }))(it)) ?? '', /used 0 min ago/);
   const movedTo = `${at}.ffclean-1`;
+  put(w.root, `player-cache/${sha('d')}-win/last-used`, 100);
   fs.renameSync(at, movedTo);
   assert.equal(await playerCacheBusyNow(async () => w.ask({ low: true }))({ ...it, movedTo }), undefined);
   put(w.root, `player-cache/${sha('d')}-win.pins/4242`, 0);
   assert.match((await playerCacheBusyNow(async () => w.ask({ low: true, alive: () => true }))({ ...it, movedTo })) ?? '', /pinned/);
+});
+
+/** A player renamed by the clean-up, with what the look after the rename says of it. */
+function renamed(t: { after: (fn: () => void) => void }) {
+  const w = world(t);
+  const at = w.player(`${sha('d')}-win`, 100);
+  const movedTo = `${at}.ffclean-1`;
+  fs.renameSync(at, movedTo);
+  return { w, at, movedTo, look: (o: Partial<PlayerCacheAsk> = {}) => playerCacheBusyNow(async () => w.ask({ low: true, ...o }))({ path: at, rule: PLAYER_CACHE_RULE_NAME, movedTo }) };
+}
+
+test('w11176: a use or a slot fill between the look and the rename is seen after it, and the player stays', async (t) => {
+  const { w, at, movedTo, look } = renamed(t);
+  assert.equal(await look(), undefined);
+  put(w.root, 'players/slot1-0/slot.json', 0, JSON.stringify({ state: 'filling', source: path.join(at, 'player') }));
+  assert.match((await look({ slotUse: () => 'being filled' })) ?? '', /player slot slot1-0 was filled from it and is in use \(being filled\)/);
+  assert.equal(await look(), undefined, 'an idle slot holds nothing');
+  put(w.root, `player-cache/${path.basename(movedTo)}/last-used`, 0);
+  assert.match((await look()) ?? '', /used 0 min ago/);
+});
+
+test('w11176: a player started by a relative path is in use by its program or its working folder, in the plan and after the rename; unread places keep it', async (t) => {
+  const w = world(t);
+  const at = w.player(`${sha('d')}-win`, 100);
+  const exe: ProcPlace[] = [{ pid: 7, exe: path.join(at, 'player', 'game.bin') }];
+  const cwd: ProcPlace[] = [{ pid: 8, cwd: path.join(at, 'player') }];
+  for (const p of [exe, cwd]) assert.equal((await plan(w.root, 'on', { places: p })).items.length, 0);
+  assert.equal((await plan(w.root, 'on', { places: async () => undefined })).items.length, 0);
+  assert.equal((await plan(w.root, 'on')).items.length, 1);
+  const r = renamed(t);
+  assert.match((await r.look({ places: async () => [{ pid: 7, exe: path.join(r.at, 'player', 'game.bin') }] })) ?? '', /a program runs from it/);
+  assert.match((await r.look({ places: async () => [{ pid: 8, cwd: path.join(r.movedTo, 'player') }] })) ?? '', /a process works in it/);
+  assert.match((await r.look({ places: async () => undefined })) ?? '', /could not be read/);
+});
+
+test('w11176: under on, what an interrupted removal left of a player goes as a leftover; other renamed names stay', async (t) => {
+  const w = world(t);
+  const key = `${sha('d')}-mac-burst2`;
+  put(w.root, `player-cache/${key}.ffclean-3/player/game.bin`, 5);
+  put(w.root, 'player-cache/notes.ffclean-3/a', 5);
+  const items = (await plan(w.root, 'on')).items;
+  assert.deepEqual(items.map((i) => [path.basename(i.path), i.rule]), [[`${key}.ffclean-3`, 'leftover']]);
+});
+
+test('w11176: end to end under on: the pass removes the old player and keeps one used while it ran', async (t) => {
+  const w = world(t);
+  const [d, e] = [w.player(`${sha('d')}-win`, 100), w.player(`${sha('e')}-win`, 100)];
+  const { items } = await plan(w.root, 'on');
+  assert.equal(items.length, 2);
+  put(w.root, `player-cache/${sha('e')}-win/last-used`, 0);
+  const r = await runCleanup(items, { home: w.root, keep: [], inUse: [] }, playerCacheBusyNow(async () => w.ask({ low: true })));
+  assert.deepEqual(r.removed.map((x) => x.path), [d]);
+  assert.equal(fs.existsSync(d), false);
+  assert.ok(fs.existsSync(path.join(e, 'player', 'game.bin')));
+  assert.match(r.failed[0]?.why ?? '', /used 0 min ago/);
+});
+
+test('w11176: a cached player with a link on its path is kept right before its removal, on Windows one inside it too, and only under on', async (t) => {
+  const w = world(t);
+  const at = w.player(`${sha('d')}-win`, 100);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w11176-out-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const it = { path: at, rule: PLAYER_CACHE_RULE_NAME };
+  const look = (platform: NodeJS.Platform, playerCache = true) => runnerTargetLinksNow(w.root, { playerCache, platform })(it);
+  assert.equal(await look('win32'), undefined);
+  fs.symlinkSync(outside, path.join(at, 'player', 'link'), 'junction');
+  assert.match((await look('win32')) ?? '', /a link or junction/);
+  for (const p of ['darwin', 'linux'] as const) assert.equal(await look(p), undefined, p);
+  assert.equal(await look('win32', false), undefined);
+  fs.renameSync(path.join(w.root, 'player-cache'), path.join(outside, 'pc'));
+  fs.symlinkSync(path.join(outside, 'pc'), path.join(w.root, 'player-cache'), 'junction');
+  for (const p of ['win32', 'darwin', 'linux'] as const) assert.match((await look(p)) ?? '', /a link or junction/, p);
+});
+
+test('w11176: the tool is told on only while the stale step is on, and a fenced census shows a build that names only a cached commit', async (t) => {
+  assert.equal(playerCacheModeSaid('on', 'on'), 'on');
+  for (const stale of ['off', 'dry-run'] as const) assert.equal(playerCacheModeSaid('on', stale), 'warn');
+  assert.equal(playerCacheModeSaid('off', 'on'), 'off');
+  const w = world(t);
+  w.player(`${sha('d')}-mac`, 1);
+  const commits = cachedCommits(w.root);
+  assert.deepEqual(commits, [sha('d')]);
+  assert.ok(censusLine(`bash build_player.sh ${sha('D')}`, w.root, commits));
+  assert.equal(censusLine(`curl -H ${sha('e')}`, w.root, commits), false, 'another 40 characters may be a secret');
+  assert.deepEqual(cachedCommits(undefined), []);
 });
 
 test('w11176: playerCacheMode warns until daemon.json says on; a mistyped value warns, and the start line says so', () => {

@@ -825,11 +825,18 @@ export async function judgeRunnerWorkPath(p: string, f: CleanupFacts, now: numbe
   return row('delete', `${inside}${what}, ${idle}, and the disk is critically low (${gb(free)} GB free, below the critical line of ${line} GB); the next job checks out and builds again (rule ffu-runner-work, w3502, w8691)${(ctx.platform ?? process.platform) === 'win32' ? `. A fenced worker cannot delete it on Windows (the runners' Medium integrity label): ${runnerWorkRoute()}` : ''}`);
 }
 
+/** Why a player past its wait is KEEP while the daemon's own pass does not take it, by the mode the daemon says (w11176). */
+const PLAYER_CACHE_NOT_ON = {
+  none: "This computer's daemon does not say whether its own pass takes such a player, so it is not yours to delete",
+  off: "The daemon's own pass does not judge players by this rule (daemon.json playerCacheMode off): only its older one, beyond the newest 8, takes any",
+  warn: "The daemon's own pass only lists such a player so far (daemon.json playerCacheMode or staleOutput is not on); its older rule still takes what is beyond the newest 8",
+} as const;
+
 /**
  * A cached player (<root>/player-cache/<40 hex>-<os>[-burstN], the game repo's scripts/nightly/player_cache.py), or undefined
  * for a path outside the cache. Before w5235 every entry was "not a place with an owner in the ledger": biscuit's 11 GB of
  * eight Linux players (w5233) could only go through player_cache.py's own eviction, which runs after a build and stops at its
- * 8-entry cap. w11176: the verdict is playerCacheRule.ts's, the same one the daemon's hourly pass takes (installLeftovers.ts,
+ * 8-entry cap. w11176: the verdict is playerCacheRule.ts's, the same one the daemon's pass takes (installLeftovers.ts,
  * player-cache-old), with the same waits; DELETE only where that pass takes it too (daemon.json playerCacheMode "on").
  */
 export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: number, ctx?: SlotContext): Promise<FolderRow | undefined> {
@@ -843,13 +850,15 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
   if (rel.length > 1) return row('keep', `inside cached player ${key}: remove the entry itself (${path.join(base, key)}), never part of a player`);
   const what = `cached player ${key}`;
   const procs = ctx?.procs;
-  if (!procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds or plays it`);
+  // An empty list too, as the daemon's side: a Mac where `ps` may not run gives none.
+  if (!ctx || !procs?.length) return row('keep', `${what}: the running processes could not be read to see that nothing builds or plays it`);
   const [v] = await judgePlayerCache(
     {
       root: f.root,
       now,
       low: !!f.low,
       naming: async (at, text) => procs.find((c) => (text ? c.toLowerCase().includes(text) : mentions(c, at))),
+      places: ctx.allPlaces ?? ctx.places ?? (async () => []),
       alive: ctx.alive,
       sessions: [...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx.hosts ?? []), ...(ctx.self ? [ctx.self] : [])],
       slotUse: (slot) => {
@@ -861,7 +870,7 @@ export async function judgePlayerCachePath(p: string, f: CleanupFacts, now: numb
   );
   if (!v) return row('keep', `${what}: not a folder of its own (a link, or gone)`);
   if (v.verdict === 'keep') return row('keep', `${what}: ${v.why}`);
-  if (f.playerCacheMode !== 'on') return row('keep', `${what}: ${v.why}. The daemon's hourly pass only lists such a player so far (daemon.json playerCacheMode "${f.playerCacheMode ?? 'not said'}", w11176), so it stays`);
+  if (f.playerCacheMode !== 'on') return row('keep', `${what}: ${v.why}. ${PLAYER_CACHE_NOT_ON[f.playerCacheMode ?? 'none']} (w11176)`);
   return row('delete', `${what}: ${v.why}. An idle player slot filled from it keeps its hard-linked files until that slot is emptied too`);
 }
 

@@ -47,6 +47,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PLAYER_CACHE_ENTRY } from './playerCache.ts';
 import { run } from '../server/proc.ts';
 import { factsProblem, finishedRows, finishedSession, judgePath, judgeWithGit, planFolders, renderFolders, runningIn, StepWatch, type CleanupFacts, type FolderRow, type PlanClock, type SlotContext } from '../server/cleanupFolders.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
@@ -1474,9 +1475,22 @@ export async function sessionScope(
   return { procs: all.filter((p) => shown.has(p.pid)), env: new Map([...env].filter(([pid]) => own.has(pid))), all };
 }
 
-/** A command line the census shows (w5558): one that names the install folder `root` (either slash, any case) or an agent's host. */
-export function censusLine(cmd: string, root: string | undefined): boolean {
+/** The commits of the cached players in the install folder: a build names its player by commit alone (w11176). */
+export function cachedCommits(root: string | undefined): string[] {
+  try {
+    return root ? [...new Set(fs.readdirSync(path.join(root, 'player-cache')).filter((n) => PLAYER_CACHE_ENTRY.test(n)).map((n) => n.slice(0, 40).toLowerCase()))] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A command line the census shows (w5558): one that names the install folder `root` (either slash, any case), one of its cached players' `commits`, or an agent's host. */
+export function censusLine(cmd: string, root: string | undefined, commits: readonly string[] = []): boolean {
   if (AGENT_HOST.test(cmd)) return true;
+  if (commits.length) {
+    const low = cmd.toLowerCase();
+    if (commits.some((c) => low.includes(c))) return true;
+  }
   const n = (s: string) => s.replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
   const r = root ? n(root).replace(/\/+$/, '') : '';
   return r.length > 1 && n(cmd).includes(`${r}/`);
@@ -1497,7 +1511,8 @@ export function answerProcsAsk(
     const scope = await sessionScope(a.who, readers, o.groups, o.verify);
     // Without the install folder the census would miss what uses it, and the clean-up would take that for idle: no answer.
     if (a.op === 'census' && !o.root) throw new Error('the daemon knows no install folder to take a census of');
-    if (a.op === 'census') return scope.all.filter((p) => censusLine(p.cmd, o.root)).map((p) => ({ pid: p.pid, ppid: p.ppid, cmd: p.cmd, ...(p.pgid !== undefined ? { pgid: p.pgid } : {}) }));
+    const commits = a.op === 'census' ? cachedCommits(o.root) : [];
+    if (a.op === 'census') return scope.all.filter((p) => censusLine(p.cmd, o.root, commits)).map((p) => ({ pid: p.pid, ppid: p.ppid, cmd: p.cmd, ...(p.pgid !== undefined ? { pgid: p.pgid } : {}) }));
     if (a.op === 'procs') return scope.procs;
     if (a.op === 'env') return (a.pids ?? []).filter((pid) => scope.env.has(pid)).map((pid) => [pid, scope.env.get(pid)!]);
     const shown = new Set(scope.procs.map((p) => p.pid));

@@ -22,6 +22,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { RpcRefused, type Caller } from "./daemonRpc.ts";
+import { pinnedOps } from "../server/fsLink.ts";
 import { run } from "../server/proc.ts";
 import { startCheck } from "../server/startChecks.ts";
 import { parseStartTimes, startTimePids, startTimesQuery } from "./processStart.ts";
@@ -455,17 +456,19 @@ export function playersBroker(d: PlayersBrokerDeps): {
   /**
    * w11176: a slot filled from a cached player is a use of that player, so its last-used is written as player_cache.py's touch
    * writes it; without it the build a slot runs looked as old as its last cache hit, to the clean-up's rule and to the cache's
-   * own eviction. Nothing outside a ready entry is written, a link at the entry or the file is never followed, and a failure
+   * own eviction. Nothing outside a ready entry is written (pinnedOps: the folder checked is the one written, whatever a worker
+   * swaps in meanwhile), a link at the entry or the file is never followed, and a failure
    * only leaves the older time.
    */
-  const touchCacheEntry = (src: string): void => {
+  const touchCacheEntry = async (src: string): Promise<void> => {
     try {
       const s = real(src);
       if (!cacheEntryPlayer(s)) return;
       const cache = real(d.playerCache!);
       const entry = path.join(cache, path.relative(cache, s).split(/[\\/]/)[0]!);
       if (isLinkAt(entry)) return;
-      writeFileSafe(path.join(entry, "last-used"), `${new Date(now()).toISOString()}\n`);
+      const text = `${new Date(now()).toISOString()}\n`;
+      await pinnedOps(cache, entry, {}, [{ op: "write", name: "last-used", text, rename: true }]);
     } catch (e) {
       d.log(`players broker: the last use of the cached player ${src} was not written: ${(e as Error).message} (w11176)`);
     }
@@ -550,7 +553,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
         ) {
           m.used = now();
           writeJson(path.join(slot.dir, "slot.json"), m);
-          touchCacheEntry(src);
+          await touchCacheEntry(src);
           return {
             slot: slot.name,
             slotDir: slot.dir,
@@ -630,7 +633,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
         marker.state = "ready";
         plainSlot(slot, false);
         writeJson(path.join(slot.dir, "slot.json"), marker);
-        touchCacheEntry(src);
+        await touchCacheEntry(src);
         d.log(
           `players broker: ${c.session} installed ${src} into ${slot.name} in ${((now() - t0) / 1000).toFixed(1)} s (w5615)`,
         );

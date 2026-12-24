@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { EMPTY_SLOT_WHY, judgePlayerSlot } from './cleanupFolders.ts';
-import { newestTopWrite } from './installLeftovers.ts';
+import { newestTopWrite, runsFromDir } from './installLeftovers.ts';
 import { expandShortNamesAsync, mentionsKnown, realAsync } from './ownLeftovers.ts';
+import type { ProcPlace } from './procPlaces.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 
 /**
  * w11176: the one rule for the cached players (<root>/player-cache/<40 hex>-<os>[-burstN], the game repo's
  * scripts/nightly/player_cache.py), asked by `ff-leftovers` (cleanupFolders.ts judgePlayerCachePath) and by the daemon's
- * hourly pass (installLeftovers.ts, rule player-cache-old). Before it, the tool kept the 2 newest builds and called the rest
+ * stale step (installLeftovers.ts, rule player-cache-old; daily, on a low disk or when asked). Before it, the tool kept the 2 newest builds and called the rest
  * DELETE after an hour, while the pass kept 8 and had no age limit on them, so a row the tool called DELETE stayed for ever.
  *
  * The numbers come from LothDesktop's cache.log (2026-11-17 to 12-24: 307 builds, 98 hits, on 4 commits). Every hit came
@@ -41,6 +42,8 @@ export interface PlayerCacheAsk {
   low: boolean;
   /** The command line of a running process that names `p`, or (with `text`) that holds this text; undefined: none. */
   naming: (p: string, text?: string) => Promise<string | undefined>;
+  /** The running processes' programs and working folders (procPlaces.ts): a player started by a relative path names no folder; undefined: not read, and the player stays. */
+  places: () => Promise<readonly ProcPlace[] | undefined>;
   alive: (pid: number) => boolean;
   /** The sessions that run or have a request not closed. */
   sessions: readonly string[];
@@ -111,6 +114,30 @@ function pinsOf(entry: string, alive: (pid: number) => boolean): number[] | 'unr
   }
 }
 
+const inside = (p: string, dir: string) => {
+  const rel = path.relative(dir, p);
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+/** The player slots under `root` with the cached player each was filled from. */
+function filledSlots(root: string): { name: string; dir: string; source?: string }[] {
+  const players = path.join(root, 'players');
+  return dirs(players).map((name) => {
+    const marker = readJson(path.join(players, name, 'slot.json')) as { source?: unknown } | undefined;
+    return { name, dir: path.join(players, name), ...(typeof marker?.source === 'string' ? { source: marker.source } : {}) };
+  });
+}
+
+/** The slot in use that was filled from the entry at `at`, as a sentence. */
+async function slotOf(o: PlayerCacheAsk, filled: ReturnType<typeof filledSlots>, at: string): Promise<string | undefined> {
+  for (const s of filled) {
+    if (!s.source || !inside(s.source, at)) continue;
+    const use = await o.slotUse(s.dir);
+    if (use) return `player slot ${s.name} was filled from it and is in use (${use})`;
+  }
+  return undefined;
+}
+
 /** The verdict on every cached player (or on `only`), most recently used first. */
 export async function judgePlayerCache(o: PlayerCacheAsk, only?: string): Promise<PlayerCacheVerdict[]> {
   const R = PLAYER_CACHE_RULE;
@@ -133,15 +160,7 @@ export async function judgePlayerCache(o: PlayerCacheAsk, only?: string): Promis
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') logUnread = (e as Error).message;
   }
   const up = new Set(o.sessions.map((s) => s.toLowerCase()));
-  const players = path.join(o.root, 'players');
-  const filled = dirs(players).map((name) => {
-    const marker = readJson(path.join(players, name, 'slot.json')) as { source?: unknown } | undefined;
-    return { name, dir: path.join(players, name), source: typeof marker?.source === 'string' ? marker.source : undefined };
-  });
-  const inside = (p: string, dir: string) => {
-    const rel = path.relative(dir, p);
-    return !rel.startsWith('..') && !path.isAbsolute(rel);
-  };
+  const filled = filledSlots(o.root);
 
   const keepWhy = async (e: (typeof all)[number]): Promise<string | undefined> => {
     const idle = o.now - e.used;
@@ -152,17 +171,15 @@ export async function judgePlayerCache(o: PlayerCacheAsk, only?: string): Promis
     if (pins.length) return `pinned by live pid ${pins.join(', ')} (player_cache.py pin)`;
     if (idle < R.lowIdleMinutes * 60_000) return `used ${ago(idle)} ago, within ${R.lowIdleMinutes} min (player_cache.py's FF_PLAYER_CACHE_RECENT_MIN)`;
     if (!e.ready && idle < R.buildHours * HOUR) return `not ready (no build-manifest.json with "status": "ok") and written ${ago(idle)} ago: a build may still run`;
-    for (const s of filled) {
-      if (!s.source || !inside(s.source, e.at)) continue;
-      const use = await o.slotUse(s.dir);
-      if (use) return `player slot ${s.name} was filled from it and is in use (${use})`;
-    }
+    const slot = await slotOf(o, filled, e.at);
+    if (slot) return slot;
     if (logUnread) return `cache.log, which names who built and used it, could not be read (${logUnread})`;
     const owner = cacheLogSessions(log, e.key).find((s) => up.has(s.toLowerCase()));
     if (owner) return `worker ${owner} built or used it (cache.log) and runs or has a request not closed`;
     if (newest.has(e.key) && idle < R.maxIdleHours * HOUR) return `one of the ${R.keepLastUsed} players used last (${ago(idle)} ago): it stays until unused for ${R.maxIdleHours} h`;
     if (!o.low && idle < R.idleHours * HOUR) return `last used ${ago(idle)} ago: it goes once unused for ${R.idleHours} h (${R.lowIdleMinutes} min when the disk is low)`;
-    return undefined;
+    // Last, as the only look that resolves every process's paths.
+    return runsFromDir(e.at, e.at, [], await o.places());
   };
 
   const out: PlayerCacheVerdict[] = [];
@@ -191,6 +208,7 @@ export async function daemonPlayerCacheAsk(o: {
   /** The running command lines; undefined or empty (a Mac where `ps` may not run gives none): not read. */
   cmds?: readonly string[];
   sessions?: readonly string[];
+  places: () => Promise<readonly ProcPlace[] | undefined>;
   host: string;
   alive: (pid: number) => boolean;
 }): Promise<PlayerCacheAsk | undefined> {
@@ -203,11 +221,14 @@ export async function daemonPlayerCacheAsk(o: {
     const i = expanded.findIndex((x) => mentionsKnown(x, p, real));
     return i < 0 ? undefined : cmds[i];
   };
+  let read: Promise<readonly ProcPlace[] | undefined> | undefined;
+  const places = () => (read ??= o.places().catch(() => undefined));
   return {
     root,
     now: o.now,
     low: o.low,
     naming,
+    places,
     alive: o.alive,
     sessions,
     slotUse: async (slot) => {
@@ -232,7 +253,16 @@ export function playerCacheBusyNow(ask: () => Promise<PlayerCacheAsk | undefined
       const user = (await o.naming(it.path)) ?? (await o.naming(it.path, key.slice(0, 40)));
       if (user) return 'a running process names it or its commit';
       const pins = pinsOf(it.path, o.alive);
-      return pins === 'unread' ? 'its pins could not be read' : pins.length ? 'a live process pinned it' : undefined;
+      if (pins === 'unread') return 'its pins could not be read';
+      if (pins.length) return 'a live process pinned it';
+      // A slot filled, or a use written, between the look before the rename and the rename itself.
+      const idle = o.now - mtime(path.join(it.movedTo, 'last-used'));
+      if (idle < PLAYER_CACHE_RULE.lowIdleMinutes * 60_000) return `used ${ago(idle)} ago`;
+      const slot = await slotOf(o, filledSlots(o.root), it.path);
+      if (slot) return slot;
+      // A process started in it follows the folder to its new name on some systems, and keeps the old one on others.
+      const places = await o.places();
+      return (await runsFromDir(it.path, it.path, [], places)) ?? (await runsFromDir(it.movedTo, it.movedTo, [], places));
     }
     const [v] = await judgePlayerCache(o, key);
     return v?.verdict === 'delete' ? undefined : (v?.why ?? 'it is no cached player any more');
