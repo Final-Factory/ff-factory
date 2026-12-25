@@ -22,6 +22,8 @@ export interface SlotWait {
   since: string;
   rank: number;
   granted?: true;
+  /** With `granted`: when it was resumed (ISO). */
+  grantedAt?: string;
 }
 
 export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {
@@ -36,7 +38,7 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] 
       }
     }
     for (const g of w.slotGrants ?? []) {
-      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true });
+      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
     }
   }
   return out;

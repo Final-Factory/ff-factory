@@ -1268,6 +1268,8 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   // w10337: what the builds started here still have to write, for placement; only where takes wait for the disk (mode on).
   const released = releasedNow(d, st).map((x) => x.session);
   const waits = (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on';
+  // Sized once a report: freeSlotWaits walked the holders' targets already.
+  for (const s of st.slots) s.sized = st0.slots.find((x) => x.id === s.id)?.sized ?? s.sized;
   const measured = waits ? (measuredBuildGB(st.growth, d.now()) ?? 0) : 0;
   const pending = waits ? buildsPending(d, st, admissionSizer(d, d.admission)).reduce((a, x) => a + x.gb, 0) : 0;
   const report: FfuSlotsReport = {
@@ -2327,7 +2329,7 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   const now = d.now();
   let left = [...open];
   const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
-  const granted = (w: FfuWaiter) => grantedSlot(d.facts, w.session, now);
+  const granted = (w: FfuWaiter) => grantedSlot(d.facts, st, w.session, now);
   for (const w of [...line.filter(granted), ...line.filter((x) => !granted(x))]) {
     const s = left[0];
     if (!s) return out;
@@ -2339,6 +2341,8 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   if (freeGB === undefined) return out;
   const size = admissionSizer(d, d.admission);
   const measuredGB = measuredBuildGB(st.growth, now);
+  // Room for a whole cold build beside the others': every hand-over fits, and no free slot's target is walked.
+  if (judgeHandOver(d, st, { size, freeGB, measuredGB }).fits) return out;
   for (const s of left) {
     const v = judgeHandOver(d, st, { slot: s, size, freeGB, measuredGB });
     if (!v.fits) out.set(s.id, { waits: 'disk', why: `a build on another branch waits for disk: ${v.text}` });
@@ -2702,21 +2706,29 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 /**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
  * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
- * w10337: for a session resumed for a free slot, never a worker still asleep: it cannot take the slot, and each held it from the
- * other until the grant ran out (m3, 2026-12-25: two slots free for an hour, five workers in line).
+ * w10337: a worker asleep in line cannot take a slot, so it holds one back only until the portal resumes a worker for it. On m3
+ * (2026-12-25) the resumed worker and the sleepers each held the slots from the other, and two stayed free for an hour. So:
+ * - one resumed for a slot goes past every sleeper, and past an asking worker of its own priority that is itself behind one;
+ * - a sleeper holds nothing back from a worker more urgent than one resumed for a slot (it takes the slot by strict priority).
  */
 export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): FfuWaiter[] {
   const line = lineOf(d, st);
+  const now = d.now();
   const me = line.findIndex((w) => w.session === d.session);
+  const rank = (session: string) => sessionPriority(d.facts, session);
+  const mine = rank(d.session);
+  const granted = (session: string) => grantedSlot(d.facts, st, session, now);
+  // Asleep: it said so after its last look, or that look is old.
+  const asleep = (w: FfuWaiter) => !granted(w.session) && sleepsInLine(d.facts, w.session, now) && (now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (Date.parse(w.seen) || Infinity));
+  const resumed = granted(d.session);
+  const pastSleepers = resumed || line.some((w) => w.session !== d.session && granted(w.session) && rank(w.session) < mine);
+  const firstAsleep = line.findIndex(asleep);
+  const behindSleeper = (w: FfuWaiter) => resumed && firstAsleep >= 0 && line.indexOf(w) > firstAsleep && !granted(w.session) && rank(w.session) <= mine;
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
-  const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  const now = d.now();
-  const granted = grantedSlot(d.facts, d.session, now);
-  // Asleep: it said so after its last look, or that look is old.
-  const asleep = (w: FfuWaiter) => now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || (Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') || 0) >= (Date.parse(w.seen) || Infinity);
-  const waitsBehind = (w: FfuWaiter) => granted && !grantedSlot(d.facts, w.session, now) && asleep(w);
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && !waitsBehind(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  return (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter(
+    (w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && !(pastSleepers && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
+  );
 }
 
 /**

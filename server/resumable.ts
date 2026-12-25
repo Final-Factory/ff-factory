@@ -154,10 +154,10 @@ export interface SessionOwner {
    */
   slotWait?: string;
   /**
-   * w10337: it was just resumed for a free slot there (SLOT_GRANT_MS): the workers still asleep in line, before it or not, wait
-   * behind it, as they cannot take the slot. Absent from an older portal: they went first, and the slot stayed empty.
+   * w10337: when (ISO) it was resumed for a free slot there, for SLOT_GRANT_MS: the workers still asleep in line, before it or not,
+   * wait behind it, as they cannot take the slot. Absent from an older portal: they went first, and the slot stayed empty.
    */
-  slotGranted?: true;
+  slotGranted?: string;
 }
 
 /**
@@ -182,9 +182,9 @@ export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: strin
   return ownersIn(resumableIndex(work), sessions);
 }
 
-const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string; slotGranted?: true } => {
+const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string; slotGranted?: string } => {
   const w = slotWaitsOf(mine, Date.now()).find((x) => x.session === session);
-  return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: true as const } : {}) } : {};
+  return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: w.grantedAt } : {}) } : {};
 };
 
 /** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */

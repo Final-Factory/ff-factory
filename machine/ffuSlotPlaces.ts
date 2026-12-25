@@ -87,9 +87,16 @@ const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!
 export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
   sleepKnown(facts, now) && !!facts?.owners?.[session]?.slotWait;
 
-/** w10337: whether the portal resumed this session for a free slot minutes ago, so it goes before the workers still asleep in line. */
-export const grantedSlot = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
-  sleepsInLine(facts, session, now) && !!facts?.owners?.[session]?.slotGranted;
+/**
+ * w10337: whether the portal resumed this session for a free slot minutes ago and it has taken none since (held, or given back):
+ * it goes before the workers still asleep in line, once.
+ */
+export function grantedSlot(facts: CleanupFacts | undefined, st: FfuSlotState, session: string, now: number): boolean {
+  const at = sleepsInLine(facts, session, now) ? Date.parse(facts?.owners?.[session]?.slotGranted ?? '') : NaN;
+  if (!at) return false;
+  const since = (iso: string | undefined) => (Date.parse(iso ?? '') || 0) >= at;
+  return !st.slots.some((s) => s.freedFrom === session || (s.holder === session && since(s.takenAt))) && !st.released?.some((r) => r.session === session && since(r.at));
+}
 
 /** How long a waiter the portal's word is missing for is kept on file: it counts for nothing until that word is back. */
 const UNSURE_KEEP_MS = 24 * 3_600_000;
@@ -97,9 +104,10 @@ const UNSURE_KEEP_MS = 24 * 3_600_000;
 /**
  * w10337: the waiters to keep on file beside `line` while the link is lost or the facts are old: each may be asleep in line. Every
  * daemon restart wrote the line without them, so they came back behind workers that asked later (m3, 2026-12-25, 7b5541d5).
+ * Only one the portal last said sleeps there, or while it has not said yet: a worker that left keeps no place.
  */
 export const unsureWaiters = (facts: CleanupFacts | undefined, all: readonly FfuWaiter[], line: readonly FfuWaiter[], now: number): FfuWaiter[] =>
-  sleepKnown(facts, now) ? [] : all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && !line.some((x) => x.session === w.session));
+  sleepKnown(facts, now) ? [] : all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && (!facts?.owners || !!facts.owners[w.session]?.slotWait) && !line.some((x) => x.session === w.session));
 
 /** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
 export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {

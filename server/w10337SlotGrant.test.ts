@@ -21,7 +21,7 @@ const iso = (min: number) => new Date(NOW + min * MIN).toISOString();
 const sleeps = (since: number, granted = false, priority?: string): Owners[string] => ({
   requests: [{ id: 'w1', status: granted ? 'active' : 'blocked', with: true, ...(priority ? { priority } : {}) }] as Owners[string]['requests'],
   slotWait: iso(since),
-  ...(granted ? { slotGranted: true as const } : {}),
+  ...(granted ? { slotGranted: iso(40.5) } : {}),
 });
 const LIVE = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'];
 
@@ -54,6 +54,30 @@ test('w10337: a worker that asks now and is before it still goes first, and one 
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 41, asleep)), 4, 'a later normal worker');
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 42, granted)), 4, 'behind the resumed one too');
   assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, urgent)), 4, 'an urgent worker asking now keeps strict priority (w8597)');
+});
+
+test('w10337: a worker asking behind a sleeper does not hold the slot from the resumed one, and an urgent one is held by no sleeper', (t) => {
+  const { as, asleep, granted } = line(t, 'urgent');
+  const high = (o: Owners): Owners => ({ ...o, dddd4444: { requests: [{ id: 'w4', status: 'active', with: true, priority: 'high' }] } as Owners[string] });
+  assert.equal(ffuSlotMain(['take'], as('dddd4444', 41, high(asleep))), 4, 'nobody resumed: the urgent sleeper is next');
+  const d = as('dddd4444', 42, high(granted));
+  assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
+  releaseSlot(as('dddd4444', 43, high(granted)));
+  // Of the resumed worker's own priority and asking before it, but behind a sleeper.
+  const mid = line(t);
+  const later: Owners = { ...mid.asleep, dddd4444: sleeps(3, true) };
+  delete (later.cccc3333 as { slotWait?: string }).slotWait;
+  assert.equal(ffuSlotMain(['take'], mid.as('dddd4444', 41, mid.asleep)), 4);
+  assert.equal(ffuSlotMain(['take'], mid.as('cccc3333', 42, later)), 4, 'behind the sleeper');
+  const e = mid.as('dddd4444', 42.5, later);
+  assert.equal(ffuSlotMain(['take'], e), 0, e.said.join(''));
+});
+
+test('w10337: a resume is good for one slot: given back, the older sleeper is next again', (t) => {
+  const { as, granted } = line(t);
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 41, granted)), 0);
+  releaseSlot(as('cccc3333', 42, granted));
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, granted)), 4);
 });
 
 test('w10337: a lost link or old facts (a daemon restart) cost no sleeping worker its place', (t) => {
@@ -103,7 +127,9 @@ test('w10337: the slot list and the report say when a released slot would be ref
   const short = said(awake, { admission, freeGB: () => 20 });
   assert.equal(short.slot.waits, 'disk');
   assert.match(short.text, /WAITS FOR DISK .*needs 14(\.0)? GB/);
-  const free = said(awake, { admission, freeGB: () => 40 });
+  let walks = 0;
+  const free = said(awake, { admission: { ...admission, sizeOf: () => (walks++, { gb: 0, whole: true }) }, freeGB: () => 40 });
+  assert.equal(walks, 0, 'with room for a cold build no free slot is walked');
   assert.equal(free.slot.waits, undefined);
   assert.match(free.text, /FREE \(released\)/);
 });
@@ -112,7 +138,7 @@ test('w10337: the portal tells the daemon which sleeper it resumed for a slot', 
   const now = Date.now();
   const w = { id: 'w1', status: 'active', priority: 'normal', sessionIds: ['bbbb2222'], slotGrants: [{ session: 'bbbb2222', machine: 'm3', since: new Date(now - 30 * MIN).toISOString(), at: new Date(now - MIN).toISOString() }] } as unknown as WorkItem;
   const mark = () => ownersOf([{ id: 'bbbb2222' }], [w]).bbbb2222;
-  assert.equal(mark().slotGranted, true);
+  assert.equal(mark().slotGranted, w.slotGrants![0].at);
   w.slotGrants![0].at = new Date(now - 11 * MIN).toISOString();
   assert.equal(mark().slotGranted, undefined, 'the grant ran out');
 });
