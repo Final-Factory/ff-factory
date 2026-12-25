@@ -269,6 +269,20 @@ test('w11194: a clone whose config names its own path as core.worktree is not pu
   assert.match(w.log.join('\n'), /core\.worktree/);
 });
 
+test('w11194: a linked worktree, whose .git is a file, stays as the worktree it is and is judged like any other', async (t) => {
+  const w = world(t);
+  const main = path.join(w.root, 'elsewhere');
+  fs.renameSync(w.clone, main);
+  git(main, 'worktree', 'add', '-q', '-b', 'linked', w.clone);
+  put(path.join(w.clone, 'linked.txt'), 'only here\n');
+  assert.ok(fs.statSync(path.join(w.clone, '.git')).isFile());
+  assert.equal((await sweepClosedClones(w.d)).length, 0);
+  assert.equal(w.s.rescues, 0);
+  assert.doesNotMatch(w.log.join('\n'), /could not be judged|ENOTDIR/);
+  assert.match(w.log.join('\n'), /it is a worktree of another clone/);
+  assert.equal(fs.readFileSync(path.join(w.clone, 'linked.txt'), 'utf8'), 'only here\n');
+});
+
 test('w10337: the clones that need another one', async (t) => {
   const w = world(t);
   const all = ['shared', 'plain'].map((n) => path.join(w.root, n));

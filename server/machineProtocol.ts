@@ -254,6 +254,10 @@ export interface LinkUpdateFlags {
   ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. w8825: a low pass's prune (w8507) of a runner target that has no CACHEDIR.TAG goes by it too: warn lists, on prunes its stale units. Takes effect at the daemon's next start; unset: carried. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
+  /** w11366: daemon.json `smallLeavingsMode` (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
+  smallLeavings?: 'off' | 'warn' | 'on';
+  /** w11366: daemon.json `playerCacheMode` (w11176, server/playerCacheRule.ts: shared player cache entries by the rule ff-leftovers shares), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start; unset: carried. */
+  playerCache?: 'off' | 'warn' | 'on';
 }
 
 /**

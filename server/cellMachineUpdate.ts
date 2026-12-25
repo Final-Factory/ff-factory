@@ -72,6 +72,8 @@ const ALLOWED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'deadSlotCache',
   'ffuTakeAdmission',
   'runnerTargetCap',
+  'smallLeavings',
+  'playerCache',
   'helperHeal',
   'machineConfig',
   'machineConfigWriters',

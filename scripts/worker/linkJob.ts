@@ -356,6 +356,8 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
     ...(f.ffuTakeAdmission === 'off' || f.ffuTakeAdmission === 'warn' || f.ffuTakeAdmission === 'on' ? { ffuTakeAdmission: f.ffuTakeAdmission } : {}),
     ...(f.runnerTargetCap === 'off' || f.runnerTargetCap === 'warn' || f.runnerTargetCap === 'on' ? { runnerTargetCap: f.runnerTargetCap } : {}),
+    ...(f.smallLeavings === 'off' || f.smallLeavings === 'warn' || f.smallLeavings === 'on' ? { smallLeavings: f.smallLeavings } : {}),
+    ...(f.playerCache === 'off' || f.playerCache === 'warn' || f.playerCache === 'on' ? { playerCache: f.playerCache } : {}),
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
     ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),

@@ -4,7 +4,7 @@
 // (server/blockerWatch.ts) reads the verdicts and unblocks, stalls or asks; list_work, read_work and the Dispatcher page
 // name the blocker (docs/orchestrators.md, "Waiting, Queued, Blocked").
 import type { WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
-import { capacityBlockProblem } from './capacity.ts';
+import { capacityBlockProblem, pairDidNotRun } from './capacity.ts';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -533,7 +533,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const name = t.id === b.ref ? t.id : `${b.ref} (merged into ${t.id})`;
       // w2610: merged into the request it blocks (w2607 Blocked on w2608, its own copy): a wait on itself, gone.
       if (waiter && t.id.toLowerCase() === waiter.toLowerCase()) return { state: 'clear', why: `${b.ref} was merged into ${waiter} itself, so nothing is left to wait for (w2610)` };
-      if (t.status === 'done') return { state: 'clear', why: `${name} closed as done${t.outcome ? `: ${firstLine(t.outcome)}` : ''}` };
+      if (t.status === 'done') {
+        if (t.pair && pairDidNotRun(t)) return { state: 'clear', why: `${name} closed without running the check (nothing was compared; w11350)${t.outcome ? `: ${firstLine(t.outcome)}` : ''}` };
+        return { state: 'clear', why: `${name} closed as done${t.outcome ? `: ${firstLine(t.outcome)}` : ''}` };
+      }
       if (STATUS_DONE_WORDS[t.status]) return { state: 'decide', why: `${name} was ${STATUS_DONE_WORDS[t.status]} without delivering ${b.what}${t.outcome ? ` (${firstLine(t.outcome)})` : ''}` };
       if (t.status === 'stalled') return { state: 'stuck', why: `${name}, which it waits on, stalled${t.stalled ? `: ${firstLine(t.stalled.reason)}` : ''}` };
       if (b.on === 'report' && f.deliveredSince?.(t, at, waiter)) return { state: 'clear', why: `${name}'s worker reported (${b.what})` };

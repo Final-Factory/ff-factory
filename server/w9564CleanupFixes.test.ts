@@ -124,6 +124,13 @@ test('w9564: FailedLeftoverCache skips ENOTEMPTY .ffclean-* folders while unchan
   await cache1.noteFailure(stuck, 'EBUSY', now);
   assert.equal(await cache1.shouldSkip(stuck, now + 1000), false, 'non-ENOTEMPTY is not skipped');
 
+  for (const code of ['EPERM', 'EACCES']) {
+    const c = new FailedLeftoverCache();
+    await c.noteFailure(stuck, code, now);
+    assert.equal(await c.shouldSkip(stuck, now + 1000), true, `w11194: ${code}, a folder it may not delete in`);
+    assert.equal(await c.shouldSkip(stuck, now + 1000, true), false, 'tried again while the disk is short');
+  }
+
   await cache1.noteFailure(stuck, 'ENOTEMPTY', now);
   cache1.save(now);
 

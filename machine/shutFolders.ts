@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { looksSecret } from '../server/cleanup.ts';
 import { inside } from '../server/borrowers.ts';
+import { mountOps, mountsUnder, parseMountinfo } from '../server/deadMounts.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { csHelperAsync } from './csHelper.ts';
 import { reason } from './pausedClones.ts';
@@ -11,7 +14,7 @@ import { reason } from './pausedClones.ts';
  * with a repository stays (server/borrowers.ts). On LothDesktop and BEAST (2026-12-24) these were temp folders left by Python tests,
  * open to SYSTEM and the administrators only, not to their owner. Nothing can be read of what is in one, but the file system
  * itself removes only an empty folder: once it says it did, no clone was in it. That the folder is no longer there proves nothing:
- * somebody may have moved it with what it holds. Where the delete is refused every clone waits. No permission is changed. The same
+ * somebody may have moved it with what it holds. Where the delete is refused every clone waits, and openShut asks to look in. The same
  * on every OS; Windows needs a call of its own to ask, and only that one is used there: its rmdir removes a junction too.
  */
 
@@ -22,17 +25,26 @@ export const SHUT_MS = 3600_000;
 const REMOVED = '0x00000000';
 const NOT_EMPTY = '0xC0000101';
 
+/** Windows: the helper's answer for each path, in order (winShutFolder.cs). */
+export type ShutHelper = (paths: string[], mode?: 'read') => Promise<string[]>;
+
 export interface ShutFoldersDeps {
   root: string;
   tempRoots: string[];
   /** Why the folder must never be touched (server/cleanup.ts neverDelete). */
   guard: (dir: string) => string | undefined;
   /** Windows: removes those of the folders that are empty, by a call that asks for no more than the right to delete. The file system's own answer for each, in order. */
-  helper?: (dirs: string[]) => Promise<string[]>;
+  helper?: ShutHelper;
   log: (line: string) => void;
   /** What was found of each folder before: one that was not empty is asked again only once it changed, and each reason is logged once. */
   asked?: Map<string, string>;
   now?: () => number;
+}
+
+/** `p` with every link on the way to it resolved, itself not; undefined unless that very path is inside `root`. */
+async function realIn(p: string, root: string): Promise<string | undefined> {
+  const real = path.join(await fs.promises.realpath(path.dirname(p)), path.basename(p));
+  return inside(real, await fs.promises.realpath(root)) ? real : undefined;
 }
 
 /** Removes the empty ones of `dirs`, folders that could not be listed, and answers those. Never throws. */
@@ -57,9 +69,11 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
       }
       // Its own real path may be refused; its parent's is not, and it is no link itself.
       if (d.guard(dir) || !(await startCheck('sweep', 'trulyWithin', path.dirname(dir), d.root))) continue;
+      const real = await realIn(dir, d.root);
+      if (!real) continue;
       if (process.platform === 'win32') {
         // The helper refuses a path with a link in it, and the install folder may be reached by one.
-        if (d.helper) ask.push({ dir, real: path.join(await fs.promises.realpath(path.dirname(dir)), path.basename(dir)), mtime: st.mtimeMs });
+        if (d.helper) ask.push({ dir, real, mtime: st.mtimeMs });
         continue;
       }
       try {
@@ -93,14 +107,209 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
   return gone;
 }
 
+/** A folder of temporary files by its name, outside the workers' temp folders: another install's, a CI runner's, a test tool's. */
+const TEMP_NAME = /^(?:_?te?mp|\.pytest_cache|pytest-of-.+)$/i;
+/** No folder is begun past this in one call: the next pass goes on. One begun is finished. */
+export const OPEN_MS = 60_000;
+/** The files git keeps its lenders in (server/borrowers.ts `lenders`); of a locked folder's files only these are ever read. */
+const GIT_FILES = new Set(['commondir', 'config', 'gitdir', 'alternates']);
+const WHY: Record<string, string> = {
+  'not-owner': 'it belongs to another account',
+  'locked-on-purpose': 'its rights deny somebody something, so it may be locked on purpose',
+  linked: 'it is a file with a second name elsewhere',
+  'has-it': 'this account has the right to read it, and is refused all the same',
+};
+const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+const refused = (e: unknown) => /^(?:EACCES|EPERM)$/.test(code(e) ?? '');
+const readable = (p: string) =>
+  fs.promises.open(p, 'r').then(
+    (f) => f.close().then(() => true),
+    (e) => !refused(e),
+  );
+
+/**
+ * Whether a folder at a real path inside `root` is on the install folder's own disk, with nothing mounted between them: a person's own
+ * files may be mounted in a worker's temp folder. A bind mount has the device of what it shows, so Linux is asked for its mounts too;
+ * where it does not say, no is the answer. On Windows a mount is a link, which the helper refuses.
+ */
+async function ownDisk(root: string): Promise<(p: string, dev: number) => boolean> {
+  if (process.platform === 'win32') return () => true;
+  const real = await fs.promises.realpath(root);
+  const { dev } = await fs.promises.stat(real);
+  const all = parseMountinfo(await mountOps.mountinfo());
+  const points = mountsUnder(real, all).map((m) => m.point).filter((m) => m !== real);
+  if (process.platform === 'linux' && !all.length) return () => false;
+  return (p, its) => its === dev && !points.some((m) => p === m || inside(p, m));
+}
+
+const run = promisify(execFile);
+/** Linux's O_PATH, which Node does not name: a handle on the thing itself, for which no right to read it is needed. */
+const O_PATH = 0o10000000;
+
+/**
+ * As the Windows helper's `read`, where rights are mode bits: the owner's own read bit, and for a folder the one to pass through it.
+ * chmod follows links, and something may be put in the place of `p` or of a folder above it meanwhile. So Linux checks and changes
+ * one open handle, and macOS, which opens nothing it may not read, changes the name in a folder it stands in, whose path it checked.
+ */
+async function letRead(p: string): Promise<string> {
+  let h: fs.promises.FileHandle | undefined;
+  try {
+    if (process.platform === 'linux') {
+      h = await fs.promises.open(p, O_PATH | fs.constants.O_NOFOLLOW);
+      if ((await fs.promises.readlink(`/proc/self/fd/${h.fd}`)) !== p) return 'moved';
+    }
+    const st = h ? await h.stat() : await fs.promises.lstat(p);
+    if (st.uid !== process.getuid!()) return 'not-owner';
+    if (!st.isDirectory() && !(st.isFile() && st.nlink === 1)) return 'linked';
+    const bits = st.isDirectory() ? 0o500 : 0o400;
+    if ((st.mode & bits) === bits) return 'has-it'; // refused by something else, such as macOS's privacy settings
+    const mode = (st.mode & 0o7777) | bits;
+    if (h) await fs.promises.chmod(`/proc/self/fd/${h.fd}`, mode);
+    else await run('/bin/sh', ['-c', '[ "$(pwd -P)" = "$1" ] && exec /bin/chmod -h "$2" "./$3"', 'sh', path.dirname(p), mode.toString(8), path.basename(p)], { cwd: path.dirname(p), timeout: 10_000 });
+    return 'granted';
+  } catch (e) {
+    return reason(e);
+  } finally {
+    await h?.close().catch(() => {});
+  }
+}
+
+/**
+ * w11194, lothsahn 2026-12-25: "Yes, let it add read access to those folders, only inside the worker install folder." Gives this
+ * account the right to read those of `dirs`, folders it could not list and that are not empty, and what is locked in them: every
+ * folder, and of the files only those that say whose objects a clone borrows. Only temp folders whose real path is inside `root`,
+ * that this account owns, and that nothing guards; read access alone, for this account alone; links are never followed. Answers
+ * the folders that can be listed now. They are not known to be harmless: the next look for clones goes into them. Never throws.
+ */
+export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Promise<string[]> {
+  const now = d.now ?? Date.now;
+  const asked = d.asked ?? new Map<string, string>();
+  const until = now() + OPEN_MS;
+  const opened: string[] = [];
+  let own: Awaited<ReturnType<typeof ownDisk>> | undefined;
+  const stays = (p: string, why: string) => {
+    if (asked.get(`read ${p}`) !== why) d.log(`${p}, which cannot be read, stays so: ${why}`);
+    asked.set(`read ${p}`, why);
+  };
+  for (const dir of dirs) {
+    if (now() > until) break;
+    let given = 0;
+    let top = dir;
+    try {
+      // Off Windows a folder may be listed and not passed through: then what is in it cannot be asked about, and it is the locked one.
+      let st = await fs.promises.lstat(top).catch((e) => (refused(e) ? undefined : Promise.reject(e)));
+      while (!st && inside(path.dirname(top), d.root)) {
+        top = path.dirname(top);
+        st = await fs.promises.lstat(top).catch((e) => (refused(e) ? undefined : Promise.reject(e)));
+      }
+      if (!st) {
+        stays(dir, 'nothing can be asked about it');
+        continue;
+      }
+      if (!st.isDirectory() || now() - st.mtimeMs < SHUT_MS) continue;
+      // Refused for good, and unchanged since: else those at the front would take every call's time.
+      const refusal = `refused ${st.ctimeMs}`; // a change of its owner or rights counts
+      if (asked.get(`open ${top}`) === refusal) continue;
+      const temp = d.tempRoots.some((t) => inside(top, t) && !inside(t, top)) || path.relative(d.root, top).split(path.sep).some((n) => TEMP_NAME.test(n));
+      if (!inside(top, d.root) || !temp) {
+        stays(top, 'it is no temp folder inside the install folder');
+        continue;
+      }
+      if (!(await startCheck('sweep', 'trulyWithin', path.dirname(top), d.root))) {
+        stays(top, 'it is not truly inside the install folder');
+        continue;
+      }
+      // Links in the way to it are resolved here; from it down none is followed.
+      const at = await realIn(top, d.root);
+      if (!at) {
+        stays(top, 'it is not truly inside the install folder');
+        continue;
+      }
+      if (path.relative(d.root, top).split(path.sep).some(looksSecret)) {
+        stays(top, 'it is in a folder that looks like a secret');
+        continue;
+      }
+      own ??= await ownDisk(d.root);
+      if (!own(at, st.dev)) {
+        stays(top, 'it is on another disk, or on something mounted in the install folder');
+        continue;
+      }
+      const mine = own;
+      const guarded = (p: string) => {
+        const why = d.guard(path.join(top, path.relative(at, p)));
+        if (why) stays(p, why);
+        return !!why;
+      };
+      /** Those of `paths` that this account was just given the right to read. */
+      const give = async (paths: string[]): Promise<string[]> => {
+        const ask = paths.filter((p) => !guarded(p));
+        if (!ask.length) return [];
+        const said = process.platform === 'win32' ? ((await d.helper?.(ask, 'read')) ?? []) : await Promise.all(ask.map(letRead));
+        if (said.length !== ask.length) throw new Error(`its helper answered for ${said.length} of ${ask.length}`);
+        return ask.filter((p, i) => {
+          if (said[i] === 'granted') given++;
+          else if (p === at && WHY[said[i]!]) asked.set(`open ${top}`, refusal);
+          if (said[i] !== 'granted') stays(p, WHY[said[i]!] ?? `the right to read it could not be added (${said[i]})`);
+          return said[i] === 'granted';
+        });
+      };
+      let level: { p: string; git: boolean }[] = [{ p: at, git: false }];
+      while (level.length) {
+        const next: typeof level = [];
+        const shut: typeof level = [];
+        const files: string[] = [];
+        const list = async (x: (typeof level)[number], again: boolean): Promise<void> => {
+          let names: fs.Dirent[];
+          try {
+            names = await fs.promises.readdir(x.p, { withFileTypes: true });
+            if (process.platform !== 'win32') await fs.promises.access(x.p, fs.constants.X_OK);
+          } catch (e) {
+            if (code(e) === 'ENOENT') return;
+            if (!refused(e)) stays(x.p, `it could not be listed (${code(e)})`);
+            else if (again) stays(x.p, 'the right to read it was added, and it is refused all the same');
+            else shut.push(x);
+            return;
+          }
+          if (x.p === at) opened.push(top);
+          const git = x.git || path.basename(x.p) === '.git' || ['HEAD', 'objects', 'refs'].every((n) => names.some((y) => y.name === n));
+          for (const n of names) {
+            const p = path.join(x.p, n.name);
+            // Of git's own folders, those with nothing but commits and branch names in them tell nothing of a lender.
+            if (n.isDirectory()) {
+              if ((!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p).then((s) => mine(p, s.dev), () => false)))) next.push({ p, git });
+            } else if (n.isFile() && (n.name === '.git' || (git && GIT_FILES.has(n.name))) && !(await readable(p))) files.push(p);
+          }
+        };
+        for (const x of level) await list(x, false);
+        const can = new Set(await give(shut.map((x) => x.p)));
+        for (const x of [...shut]) if (can.has(x.p)) await list(x, true);
+        await give(files);
+        level = next;
+      }
+    } catch (e) {
+      if (code(e) !== 'ENOENT') stays(top, `the right to read all of it could not be added (${reason(e)})`);
+    } finally {
+      if (given) d.log(`gave this account the right to read ${given} locked folder${given === 1 ? '' : 's and git files'} at ${top}, so that clones in it can be looked for`);
+    }
+  }
+  return opened;
+}
+
+/** Removes the empty ones of `dirs`, answers those, and makes the others readable where that is allowed: they count as looked at only after another look. */
+export async function settleShut(dirs: readonly string[], d: ShutFoldersDeps, borrowers: { lookAgain(): void }): Promise<string[]> {
+  const gone = await clearShut(dirs, d);
+  if ((await openShut(dirs.filter((x) => !gone.includes(x)), d)).length) borrowers.lookAgain();
+  return gone;
+}
+
 /** The Windows helper (winShutFolder.cs), built at its first use; undefined on other systems, where rmdir needs no right on the folder itself. */
-export function shutHelper(appDir: string, log: (line: string) => void): ShutFoldersDeps['helper'] {
+export function shutHelper(appDir: string, log: (line: string) => void): ShutHelper | undefined {
   if (process.platform !== 'win32') return undefined;
-  return async (dirs) => {
+  return async (dirs, mode) => {
     const exe = await csHelperAsync(appDir, path.join(import.meta.dirname, 'winShutFolder.cs'), 'ffshutfolder', 'clean-up: the helper for folders that cannot be listed', log);
     if (!exe) throw new Error('its helper could not be built');
     return await new Promise<string[]>((resolve, reject) => {
-      const c = execFile(exe, [], { windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(out.split(/\r?\n/).filter(Boolean))));
+      const c = execFile(exe, mode ? [mode] : [], { windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(out.split(/\r?\n/).filter(Boolean))));
       c.stdin!.on('error', () => {}); // it ended early: execFile says so
       c.stdin!.end(dirs.map((p) => `${path.resolve(p)}\n`).join(''), 'utf8');
     });

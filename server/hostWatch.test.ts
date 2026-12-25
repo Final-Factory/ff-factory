@@ -15,10 +15,10 @@ import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs
 import type { FromDaemon } from './machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
 
-const until = async (what: string, cond: () => boolean, ms = 30_000) => {
+const until = async (what: string, cond: () => boolean, ms = 30_000, detail?: () => string) => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${detail ? `\n${detail()}` : ''}`);
     await new Promise((r) => setTimeout(r, 50));
   }
 };
@@ -164,12 +164,18 @@ test('w799: a host whose heartbeat is late while its process runs is kept and re
     h.s.detach();
     await cleanUp(root, pid, child);
   });
+  const diag = () =>
+    [
+      `pid=${pid} pidAlive=${pidAlive(pid)} child=${child} childAlive=${pidAlive(child)} dirExists=${fs.existsSync(dir)}`,
+      `logs:\n${h.logs.join('\n') || '(none)'}`,
+      `sessions:\n${JSON.stringify(h.out.filter((m) => m.type === 'session'))}`,
+    ].join('\n');
   assert.equal(h.s.adopt(), true);
   // Two liveness looks (one every 2 s): the old daemon dropped it at the first.
   await new Promise((r) => setTimeout(r, 4_500));
-  assert.ok(fs.existsSync(dir), 'its folder stays');
-  assert.equal(pidAlive(pid), true, 'its process runs on');
-  assert.ok(!h.out.some((m) => m.type === 'session' && !m.live), 'not reported ended');
+  assert.ok(fs.existsSync(dir), `its folder stays\n${diag()}`);
+  assert.equal(pidAlive(pid), true, `its process runs on\n${diag()}`);
+  assert.ok(!h.out.some((m) => m.type === 'session' && !m.live), `not reported ended\n${diag()}`);
   assert.ok(h.logs.some((l) => /no heartbeat for 30 s, but its process \(pid \d+\) still runs: kept/.test(l)), h.logs.join('\n'));
   // Still read: its tool calls are answered, one whose handler throws at once included.
   const f = hostFiles(dir);
@@ -182,7 +188,7 @@ test('w799: a host whose heartbeat is late while its process runs is kept and re
       .filter(Boolean)
       .map((l) => JSON.parse(l) as { op: string; id?: string; ok?: boolean; text?: string })
       .filter((c) => c.op === 'rpc_result');
-  await until('both calls answered', () => results().length === 2);
+  await until('both calls answered', () => results().length === 2, 30_000, diag);
   const byId = Object.fromEntries(results().map((r) => [r.id, r]));
   assert.equal(byId.r1.ok, false, 'a handler that threw: answered with its failure');
   assert.match(byId.r1.text!, /boom: no such file/);
@@ -190,7 +196,7 @@ test('w799: a host whose heartbeat is late while its process runs is kept and re
   assert.deepEqual(answered, ['read_work']);
   // Its heartbeat comes back: noted, and nothing else happens.
   beat(dir, 0);
-  await until('the heartbeat noticed', () => h.logs.some((l) => /its heartbeat is back after \d+ s/.test(l)), 10_000);
+  await until('the heartbeat noticed', () => h.logs.some((l) => /its heartbeat is back after \d+ s/.test(l)), 10_000, diag);
   assert.ok(fs.existsSync(dir));
 });
 

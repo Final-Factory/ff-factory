@@ -42,6 +42,8 @@ export const NODE_ORPHAN_DEFAULTS: Readonly<Record<string, NodeOrphanMode>> = { 
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const NODE_TOOL = `(?:(?:bin/)?(?:node|npm|npx|corepack)(?:\\.exe|\\.cmd)?|(?:lib/)?node_modules/(?:npm|corepack)/[^\\s"']+)`;
+
 /**
  * A command line without the node of the protected folders `keys`: `<folder>/node-v<version>/bin/node` (Windows:
  * `<folder>/node-v<version>/node.exe`), and the npm, npx and corepack that come in the same folder. `cmd` and `keys` are
@@ -51,16 +53,91 @@ export function withoutDaemonNode(cmd: string, keys: string[]): string {
   let out = cmd;
   for (const k of keys) {
     const dir = `${esc(k)}/node-v[^/\\s"']+/`;
-    const tool = `(?:(?:bin/)?(?:node|npm|npx|corepack)(?:\\.exe|\\.cmd)?|(?:lib/)?node_modules/(?:npm|corepack)/[^\\s"']+)`;
-    out = out.replace(new RegExp(`(^|[\\s"'=])${dir}${tool}(?=$|[\\s"'])`, 'g'), '$1node');
+    out = out.replace(new RegExp(`(^|[\\s"'=])${dir}${NODE_TOOL}(?=$|[\\s"'])`, 'g'), '$1node');
   }
   return out;
+}
+
+/**
+ * Whether `cmd` (in the sweep's form: forward slashes and lower case on Windows) starts with the Windows agents' own
+ * node under `<root>/tools/node/` (server/agentNode.ts, w11355). That folder lies outside `protectedPaths`, so the
+ * sweep's protected-path rule does not collect it into `byNode`.
+ */
+export function isAgentNodeCmd(cmd: string, rootKey: string | undefined): boolean {
+  if (!rootKey) return false;
+  const dir = `${esc(rootKey)}/tools/node/`;
+  return new RegExp(`^("?)${dir}${NODE_TOOL}\\1(?=$|[\\s"'])`).test(cmd);
 }
 
 /** A CI runner by its command line (forward slashes): GitHub's own programs and services, and the folders runners live in. */
 export const CI_RUNNER_CMD = /Runner\.(Listener|Worker|Service)|RunnerService\.js|run-helper|runsvc|actions-runner|ffu-runners/i;
 /** A daemon or an agent host, whichever folder it runs from (another daemon on this computer, a worker's test copy). */
 export const DAEMON_CMD = /(?:^|[\s"'/])machine\/(daemon|agentHost)\.ts(?=$|[\s"'])/i;
+
+/**
+ * Exact `server/hostWatch.test.ts` `fakeHost()` stand-in scripts (w11355). Before PR #2645 added `FF_TEST_OWNER`,
+ * `hostWatch.test.ts` runs under a macOS worker seatbelt (where `ps` returns EPERM, so `cleanUp` skipped killing them)
+ * left 84 of these running on `m3` with no worker session in their environment. Only these two exact scripts, run with
+ * the daemon's own node, are eligible for the age-gated unowned-test rule.
+ */
+const HOSTWATCH_PARENT_SCRIPT =
+  "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('fs').writeFileSync('child.pid',String(c.pid));setInterval(()=>{},1000)";
+const HOSTWATCH_CHILD_SCRIPT = 'setInterval(()=>{},1000)';
+
+/**
+ * Whether `cmd` is the daemon's own node (or on Windows `<root>/tools/node/node.exe`) running one of the two exact
+ * `hostWatch.test.ts` stand-in scripts (w11355). `keys`: the daemon's protected path keys (already lowercased on
+ * win32). `rootKey`: the install root key (lowercased on win32), optional. Returns `'parent'`, `'child'`, or `undefined`.
+ */
+export function hostWatchTestKind(cmd: string, keys: string[], platform: UnityPlatform, rootKey?: string): 'parent' | 'child' | undefined {
+  const raw = platform === 'win32' ? cmd.replace(/\\/g, '/') : cmd;
+  const dirs = keys.map((k) => `${esc(k)}/node-v[^/\\s"']+/`);
+  if (platform === 'win32' && rootKey) dirs.push(`${esc(rootKey)}/tools/node/`);
+  const tool = `(?:bin/)?node(?:\\.exe)?`;
+  let stripped: string | undefined;
+  for (const dir of dirs) {
+    const re = new RegExp(`^("?)${dir}${tool}\\1\\s+-e\\s+([\\s\\S]+)$`, platform === 'win32' ? 'i' : '');
+    const m = re.exec(raw);
+    if (m) {
+      stripped = m[2];
+      break;
+    }
+  }
+  if (!stripped) return undefined;
+  const unquoted = stripped.length >= 2 && stripped[0] === '"' && stripped.at(-1) === '"' ? stripped.slice(1, -1) : stripped;
+  if (unquoted === HOSTWATCH_PARENT_SCRIPT) return 'parent';
+  if (unquoted === HOSTWATCH_CHILD_SCRIPT) return 'child';
+  return undefined;
+}
+
+/**
+ * A test-run `machine/agentHost.ts` whose host folder lies inside a worker's temp folder `<root>/tmp/ffa-<owner>/...`
+ * (w11355). Real agent hosts live under `<daemon>/hosts/<session>` (spared in `hard` by the daemon folder rule); only
+ * a test running inside worker `<owner>`'s `$TMPDIR` puts a host folder under `<root>/tmp/ffa-<owner>/`.
+ * Returns `{ owner, hostSession }` when the command line matches this exact shape and has no `..` path traversal.
+ */
+export function testAgentHostOwner(cmd: string, root: string | undefined, platform: UnityPlatform): { owner: string; hostSession: string } | undefined {
+  if (!root) return undefined;
+  const norm = (s: string) => {
+    const p = s.replace(/\\/g, '/').replace(/\/+$/, '');
+    return platform === 'win32' ? p.toLowerCase() : p;
+  };
+  const r = norm(root);
+  if (!r) return undefined;
+  const c = cmd.replace(/\\/g, '/');
+  const m = /(?:^|[\s"'/])machine\/agentHost\.ts["']?\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/i.exec(c);
+  if (!m) return undefined;
+  const hostDir = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\/+$/, '');
+  if (!hostDir || /(?:^|\/)\.\.(?:\/|$)/.test(hostDir)) return undefined;
+  const prefix = `${r}/tmp/ffa-`;
+  const hNorm = norm(hostDir);
+  if (!hNorm.startsWith(prefix)) return undefined;
+  const seg = /^([0-9a-f]{8})\/(.+)$/.exec(hNorm.slice(prefix.length));
+  if (!seg) return undefined;
+  const hm = /(?:^|\/)hosts\/([^/]+)$/.exec(seg[2]);
+  if (!hm) return undefined;
+  return { owner: seg[1], hostSession: hm[1] };
+}
 
 /** The pids of `roots` and everything below them. */
 export function treesOf(roots: Iterable<number>, procs: Proc[]): Set<number> {

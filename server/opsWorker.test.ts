@@ -1486,8 +1486,8 @@ test('w1596: machine_update of a machine whose daemon updates over its own link:
   assert.deepEqual(machineUpdateSshFlags('win32', { ffuCacheShare: 'on' }), ['-FfuCacheShare on']);
   assert.deepEqual(machineUpdateSshFlags('darwin', { ffuCacheShare: 'off' }), ['--ffu-cache-share off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { ffuCacheShare: 'on' }), ['--ffu-cache-share on'], 'every OS');
-  // w8623: the four delete-and-cap switches and the take admission's, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
-  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache'], ['ffuTakeAdmission', 'ffu_take_admission', '-FfuTakeAdmission', '--ffu-take-admission'], ['runnerTargetCap', 'runner_target_cap', '-RunnerTargetCap', '--runner-target-cap']] as const) {
+  // w8623, w11366: the delete-and-cap switches and the take admission's, each alone a valid update over the link on every OS (off, warn or on and nothing else), and the ssh route carries it too.
+  for (const [key, snake, win, sh] of [['ffuTakeSweep', 'ffu_take_sweep', '-FfuTakeSweep', '--ffu-take-sweep'], ['ffuFirstSweep', 'ffu_first_sweep', '-FfuFirstSweep', '--ffu-first-sweep'], ['deadSlotCache', 'dead_slot_cache', '-DeadSlotCache', '--dead-slot-cache'], ['ffuTakeAdmission', 'ffu_take_admission', '-FfuTakeAdmission', '--ffu-take-admission'], ['runnerTargetCap', 'runner_target_cap', '-RunnerTargetCap', '--runner-target-cap'], ['smallLeavings', 'small_leavings', '-SmallLeavings', '--small-leavings'], ['playerCache', 'player_cache', '-PlayerCache', '--player-cache']] as const) {
     for (const m of ['off', 'warn', 'on'] as const) {
       ops.machineInstall(ben, { machine: 'penguin', workId: 'w847', [key]: m });
       assert.deepEqual(asked.at(-1), { id: 'penguin', flags: { [key]: m } }, `${key} ${m}`);

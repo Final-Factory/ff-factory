@@ -3105,6 +3105,10 @@ export interface UpdateFlags {
   ffuTakeAdmission?: 'off' | 'warn' | 'on';
   /** w8741: daemon.json `runnerTargetMode` (w6291, rule ffu-runner-target: an idle FFU CI runner's cargo target, its stale units then the 24 GB cap), every OS: off (the daemon's default), warn (lists what on would take, ffu-runner-sweep-warn.json counts misses) or on, which deletes. Takes effect at the daemon's next start. */
   runnerTargetCap?: 'off' | 'warn' | 'on';
+  /** w11366: daemon.json `smallLeavingsMode` (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
+  smallLeavings?: 'off' | 'warn' | 'on';
+  /** w11366: daemon.json `playerCacheMode` (w11176, server/playerCacheRule.ts: shared player cache entries by the rule ff-leftovers shares), every OS: off, warn (the daemon's default) or on, which deletes. Takes effect at the daemon's next start. */
+  playerCache?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json helperHeal: on (unset) is the heal, an unattended update that finds the machine off the installer's helper baseline (firewall rules, slot config, the portal's key) makes them again in one administrator prompt, asked again after a decline only when something new is missing; warn only reports, on every update and tools run; off says nothing. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json machineConfig: warn (unset) reports where daemon.json is off the machine config; enforce has every update take the file's chosen keys (docs/machine-config.md). */
@@ -3443,8 +3447,8 @@ export function ffuCacheShareFlag(v: string | undefined): 'off' | 'cargo' | 'on'
   return v;
 }
 
-/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623), `--ffu-take-admission` (w8726) and `--runner-target-cap` (w8741): anything else is refused, never guessed at. Exported for tests. */
-export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'ffu-take-admission' | 'runner-target-cap', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+/** `--ffu-take-sweep off|warn|on`, `--ffu-first-sweep`, `--dead-slot-cache` (w8623), `--ffu-take-admission` (w8726), `--runner-target-cap` (w8741), `--small-leavings` and `--player-cache` (w11366): anything else is refused, never guessed at. Exported for tests. */
+export function sweepModeFlag(flag: 'ffu-take-sweep' | 'ffu-first-sweep' | 'dead-slot-cache' | 'ffu-take-admission' | 'runner-target-cap' | 'small-leavings' | 'player-cache', v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
   if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--${flag} is off, warn or on, not "${v}"`);
   return v;
@@ -3571,11 +3575,10 @@ export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'o
 }
 
 /**
- * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8726: ffuTakeAdmissionMode; w8741: runnerTargetMode), every
- * platform; one named stays as daemon.json has it otherwise. All are HEAL keys (shared/machineStandard.ts), so a
- * flag that lowers one is kept in machineStandardKeep (healKeep), and later updates leave it there. Exported for tests.
+ * daemon.json with the delete rules' switches set (w8623: ffuTakeSweepMode, ffuFirstSweepMode, deadSlotCacheMode; w8726: ffuTakeAdmissionMode; w8741: runnerTargetMode; w11366: smallLeavingsMode, playerCacheMode), every
+ * platform; one named stays as daemon.json has it otherwise. Exported for tests.
  */
-export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'ffuTakeAdmission' | 'runnerTargetCap'>): Record<string, unknown> {
+export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateFlags, 'ffuTakeSweep' | 'ffuFirstSweep' | 'deadSlotCache' | 'ffuTakeAdmission' | 'runnerTargetCap' | 'smallLeavings' | 'playerCache'>): Record<string, unknown> {
   return {
     ...config,
     ...(f.ffuTakeSweep ? { ffuTakeSweepMode: f.ffuTakeSweep } : {}),
@@ -3583,6 +3586,8 @@ export function applySweepModes(config: Record<string, unknown>, f: Pick<UpdateF
     ...(f.deadSlotCache ? { deadSlotCacheMode: f.deadSlotCache } : {}),
     ...(f.ffuTakeAdmission ? { ffuTakeAdmissionMode: f.ffuTakeAdmission } : {}),
     ...(f.runnerTargetCap ? { runnerTargetMode: f.runnerTargetCap } : {}),
+    ...(f.smallLeavings ? { smallLeavingsMode: f.smallLeavings } : {}),
+    ...(f.playerCache ? { playerCacheMode: f.playerCache } : {}),
   };
 }
 
@@ -4153,6 +4158,8 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.deadSlotCache) say(`dead slot cache: ${f.deadSlotCache}`);
   if (f.ffuTakeAdmission) say(`ffu take admission: ${f.ffuTakeAdmission}`);
   if (f.runnerTargetCap) say(`runner target cap: ${f.runnerTargetCap}`);
+  if (f.smallLeavings) say(`small leavings: ${f.smallLeavings}`);
+  if (f.playerCache) say(`player cache: ${f.playerCache}`);
   if (f.helperHeal) say(`helper heal: ${f.helperHeal}`);
   if (f.machineConfig) say(`machine config: ${f.machineConfig}`);
   if (f.machineConfigWriters) say(`machine config writers: ${f.machineConfigWriters}`);
@@ -5737,6 +5744,10 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--runner-target-cap off|warn|on] (w8741, every OS: daemon.json runnerTargetMode (w6291, an idle FFU CI runner's cargo
              target: stale units, then the 24 GB cap); warn only logs what would go, on deletes, off is the way back; takes effect at
              the daemon's next start; default: as daemon.json has it, off if it has none)
+            [--small-leavings off|warn|on] [--player-cache off|warn|on] (w11366, every OS: daemon.json smallLeavingsMode (w11175,
+             small leavings of gone sandboxes, tools and runs) and playerCacheMode (w11176, shared player cache entries by the rule
+             ff-leftovers shares); warn only logs what would go, on deletes, off is the way back; takes effect at the daemon's next
+             start; default: as daemon.json has it, warn if it has none)
             [--helper-heal off|warn|on] (w6913, Windows: warn reports where the machine is off the installer's helper baseline
              (firewall rules with the agent node tailnet only, the slot config, the portal's key where an sshd runs) and changes nothing;
              on (the default) is the heal: an unattended update that finds it off makes them again in one administrator prompt on
@@ -5930,6 +5941,8 @@ export async function main(argv = process.argv.slice(2)) {
     const deadSlotCache = flags.has('dead-slot-cache') ? sweepModeFlag('dead-slot-cache', '') : sweepModeFlag('dead-slot-cache', opts['dead-slot-cache']);
     const ffuTakeAdmission = flags.has('ffu-take-admission') ? sweepModeFlag('ffu-take-admission', '') : sweepModeFlag('ffu-take-admission', opts['ffu-take-admission']);
     const runnerTargetCap = flags.has('runner-target-cap') ? sweepModeFlag('runner-target-cap', '') : sweepModeFlag('runner-target-cap', opts['runner-target-cap']);
+    const smallLeavings = flags.has('small-leavings') ? sweepModeFlag('small-leavings', '') : sweepModeFlag('small-leavings', opts['small-leavings']);
+    const playerCache = flags.has('player-cache') ? sweepModeFlag('player-cache', '') : sweepModeFlag('player-cache', opts['player-cache']);
     const helperHeal = flags.has('helper-heal') ? helperHealFlag('') : helperHealFlag(opts['helper-heal']);
     const machineConfig = flags.has('machine-config') ? machineConfigFlag('') : machineConfigFlag(opts['machine-config']);
     const machineConfigWriters = flags.has('machine-config-writers') ? machineConfigWritersFlag('') : machineConfigWritersFlag(opts['machine-config-writers']);
@@ -5983,6 +5996,8 @@ export async function main(argv = process.argv.slice(2)) {
       ...(deadSlotCache ? { deadSlotCache } : {}),
       ...(ffuTakeAdmission ? { ffuTakeAdmission } : {}),
       ...(runnerTargetCap ? { runnerTargetCap } : {}),
+      ...(smallLeavings ? { smallLeavings } : {}),
+      ...(playerCache ? { playerCache } : {}),
       ...(helperHeal ? { helperHeal } : {}),
       ...(machineConfig ? { machineConfig } : {}),
       ...(machineConfigWriters ? { machineConfigWriters } : {}),

@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { startCheck } from '../server/startChecks.ts';
 import { PROMPT_RULES_MAX } from '../shared/machineBaseline.ts';
 import { type PromptRule, agentNodeExe, firewallCheckScript, parseFirewallCheck, parsePromptRules } from '../server/agentNode.ts';
 import { ffuServerExes } from './ffuSlots.ts';
@@ -570,10 +571,24 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
  * Reads this Windows computer's helper baseline: the install.* flags (helperFlags). `ps` runs a PowerShell script and
  * answers its output (throws when it fails). A Mac or Linux PC is read by readUnixHelpers.
  */
-export async function readHelperBaseline(o: { root: string; pairs: number; key: boolean; ps: (script: string) => Promise<string>; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string; devDriveLetter?: string; defenderRecord?: DevDriveDefenderRecord }): Promise<Record<string, string>> {
+export async function readHelperBaseline(o: BaselineAsk & { ps: (script: string) => Promise<string> }): Promise<Record<string, string>> {
   if ((o.platform ?? process.platform) !== 'win32') return {};
-  const p = helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(path.join(o.root, 'daemon'), o.read)));
-  const out = await o.ps(helperBaselineScript(p, path.join(o.root, 'tmp'), o.root)).catch(() => '');
+  const { ps, read, ...asked } = o;
+  // w11127: its file reads on the daemon's thread, on both sides of the PowerShell run; here only for a test's own `read`.
+  const p = read ? winHelperPrograms(o) : await startCheck('sweep', 'winHelperPrograms', asked);
+  const out = await ps(helperBaselineScript(p, path.join(o.root, 'tmp'), o.root)).catch(() => '');
+  return read ? winHelperFlags(o, p, out) : startCheck('sweep', 'winHelperFlags', asked, p, out);
+}
+
+type BaselineAsk = { root: string; pairs: number; key: boolean; platform?: NodeJS.Platform; suffix?: string; unity?: string[]; where?: EditorWhere; env?: NodeJS.ProcessEnv; read?: (f: string) => string; devDriveLetter?: string; defenderRecord?: DevDriveDefenderRecord };
+
+/** The programs readHelperBaseline asks Windows about. */
+export function winHelperPrograms(o: BaselineAsk): HelperPrograms {
+  return helperPrograms(o.root, o.pairs, o.unity ?? unityEditors(undefined, 'win32', o.env, o.where ?? editorWhere(path.join(o.root, 'daemon'), o.read)));
+}
+
+/** The flags for what PowerShell answered (`out`), with the files beside it. */
+export function winHelperFlags(o: BaselineAsk, p: HelperPrograms, out: string): Record<string, string> {
   const parsed = parseHelperBaseline(out);
   let devDriveLetter = o.devDriveLetter;
   let defenderRecord = o.defenderRecord;

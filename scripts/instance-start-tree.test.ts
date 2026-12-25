@@ -40,14 +40,35 @@ const alive = (pid: number) => {
 
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fftree-')));
 const started: ChildProcess[] = [];
-const pids: number[] = [];
+const pids: { pid: number; from: number; to: number }[] = [];
+
+/**
+ * Filter a process listing to only the tracked stand-in processes of this test file, never a reused pid (w11353).
+ * Calling process.kill(pid, 'SIGKILL') on already-exited pids in after() killed concurrent shard-4/4 tests on Windows
+ * when the kernel reused a freed pid (same mechanism as w7071 in hostWatch.test.ts and w7382 in machineDeployWin.test.ts).
+ */
+function ownTracked(procs: Proc[], tracked: { pid: number; from: number; to: number }[], baseDir: string, isWin = win): Proc[] {
+  const rootForm = samePathForm(baseDir, isWin);
+  return procs.filter((p) => {
+    if (!tracked.some((t) => t.pid === p.pid && p.born >= t.from - 2_000 && p.born <= t.to + 2_000)) return false;
+    const cmd = samePathForm(p.cmd, isWin);
+    const cwd = p.cwd ? samePathForm(p.cwd, isWin) : '';
+    return cmd.includes(rootForm) || cwd.includes(rootForm);
+  });
+}
+
 after(async () => {
-  for (const p of [...pids, ...started.map((c) => c.pid!)]) {
+  for (const c of started) {
+    if (c.exitCode !== null || c.signalCode !== null) continue;
     try {
-      process.kill(p, 'SIGKILL');
+      c.kill('SIGKILL');
     } catch {
       /* gone */
     }
+  }
+  if (pids.some((t) => alive(t.pid))) {
+    const ours = ownTracked(listProcs(), pids, base);
+    if (ours.length) endProcs(ours);
   }
   await pause(500);
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
@@ -90,10 +111,12 @@ const t = setInterval(async () => {
 }
 
 async function startCell(c: ReturnType<typeof cell>) {
+  const from = Date.now();
   const p = spawn(bash, [fwd(path.join(c.dir, 'start-portal.sh'))], { stdio: 'ignore', windowsHide: true });
   started.push(p);
   await until(`${c.name} to load`, () => c.log().includes('loading'));
-  pids.push(c.pid('host.pid'), c.pid('portal.pid'));
+  const to = Date.now();
+  pids.push({ pid: c.pid('host.pid'), from, to }, { pid: c.pid('portal.pid'), from, to });
   return p;
 }
 
@@ -253,4 +276,22 @@ test('paths and command lines', () => {
   assert.equal(samePathForm('/f/FFW//x/', true), 'f:/ffw/x');
   assert.equal(samePathForm('F:\\ffw\\X', true), 'f:/ffw/x');
   assert.deepEqual(words('"C:\\Program Files\\bash.exe" "F:\\a b\\s.sh" -x'), ['C:\\Program Files\\bash.exe', 'F:\\a b\\s.sh', '-x']);
+});
+
+test('w11353: after() cleanup selects only tracked stand-ins of this test file, never a reused pid of another test', () => {
+  const baseDir = 'D:\\tmp\\fftree-abc123';
+  const tracked = [
+    { pid: 4000, from: 10_000, to: 10_500 },
+    { pid: 4004, from: 10_000, to: 10_500 },
+    { pid: 4008, from: 10_000, to: 10_500 },
+  ];
+  const procs: Proc[] = [
+    // Still our stand-in agentHost (cmd under baseDir, born in window)
+    P(4000, 1, 'node.exe', `node "${baseDir}\\one cell\\daemon\\machine\\agentHost.ts"`, { born: 10_200 }),
+    // Reused pid: another test's stand-in host (e.g. hostWatch.test.ts fakeHost) started later, outside baseDir
+    P(4004, 1, 'node.exe', 'node -e "setInterval(()=>{},1000)"', { born: 15_000 }),
+    // Reused pid started within the 2 s window, but outside baseDir
+    P(4008, 1, 'node.exe', 'node -e "setInterval(()=>{},1000)"', { born: 11_000 }),
+  ];
+  assert.deepEqual(ownTracked(procs, tracked, baseDir, true).map((p) => p.pid), [4000]);
 });

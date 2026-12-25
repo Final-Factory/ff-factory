@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { LeftoverReaper, envFrom, localReaders, macEnvLine, personEnv, readEnvs, winEnvScript, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
-import { above, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
+import { above, hostWatchTestKind, isAgentNodeCmd, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, testAgentHostOwner, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
 import { scopeUnit } from '../machine/linuxScope.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
@@ -15,6 +15,8 @@ import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './
 const MIN = 60_000;
 interface P extends Proc {
   env?: ProcEnv;
+  /** Returned only by strictEnvOf (like FF_TEST_OWNER, which ordinary envOf drops). */
+  testEnv?: ProcEnv;
   ci?: boolean;
   /** Its environment cannot be read. */
   unread?: boolean;
@@ -52,6 +54,23 @@ function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: strin
     machineId: 'biscuit',
     procs: async () => st.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, ...(name ? { name } : {}) })),
     envOf: async (pids) => new Map(st.procs.filter((p) => pids.includes(p.pid) && p.env && !p.unread).map((p) => [p.pid, p.env!])),
+    ...(extra.some((p) => p.testEnv)
+      ? {
+          strictEnvOf: async (pids, unread) => {
+            const out = new Map<number, ProcEnv>();
+            for (const p of st.procs) {
+              if (!pids.includes(p.pid)) continue;
+              if (p.unread) {
+                unread.add(p.pid);
+                continue;
+              }
+              if (p.testEnv) out.set(p.pid, p.testEnv);
+              else if (p.env) out.set(p.pid, p.env);
+            }
+            return out;
+          },
+        }
+      : {}),
     inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born ?? 1, cpuMs: ((p.busy ?? 0) * st.now) / MIN })),
     sessionLive: (id) => st.live.has(id),
     sessionKnown: (id) => id !== 'stranger',
@@ -729,4 +748,263 @@ test('w11174: on Linux the agent scope names the worker of a process that names 
   const live = machine(LINUX, both(), { ...o, live: ['gone1'] });
   await live.looks(30);
   assert.deepEqual(live.st.signals, []);
+});
+
+test('w11355: an idle helper beside a busy sibling or of the same busy closed worker is kept while it works, and ended once idle', async () => {
+  // Case 1: idle supervisor (500) with a busy child (501) and an idle helper sibling (502).
+  const tree = machine(
+    LINUX,
+    [
+      lone(LINUX, { pid: 500 }),
+      { pid: 501, ppid: 500, cmd: `${NODE} worker.ts`, env: env('gone1'), busy: 5_000 },
+      { pid: 502, ppid: 500, cmd: `${NODE} helper.ts`, env: env('gone1') },
+    ],
+    { mode: 'end', grace: 20 * MIN },
+  );
+  await tree.looks(50);
+  assert.deepEqual(tree.st.signals, [], 'busy sibling keeps idle helper');
+  assert.ok(tree.st.logs.some((x) => /kept pid 502 .*pid 501 \(in its tree\) is still at work/.test(x)), tree.st.logs.join('\n'));
+  // Once the sibling stops working, the whole tree ends after BUSY_HOLD_MS.
+  for (const p of tree.st.procs) if (p.pid === 501) p.busy = 0;
+  await tree.looks(10);
+  assert.deepEqual(tree.st.signals.sort(), ['SIGTERM 500', 'SIGTERM 501', 'SIGTERM 502']);
+
+  // Case 2: detached busy program (600) and detached idle helper (601) of the same closed worker.
+  const detached = machine(
+    LINUX,
+    [
+      lone(LINUX, { pid: 600, cmd: `${NODE} main.ts`, busy: 5_000 }),
+      lone(LINUX, { pid: 601, cmd: `${NODE} helper.ts` }),
+    ],
+    { mode: 'end', grace: 20 * MIN },
+  );
+  await detached.looks(50);
+  assert.deepEqual(detached.st.signals, [], 'busy program of the same closed worker keeps detached idle helper');
+  assert.ok(detached.st.logs.some((x) => /kept pid 601 .*pid 600 \(of the same worker gone1\) is still at work/.test(x)), detached.st.logs.join('\n'));
+  // Once the busy program finishes and goes idle, both end.
+  for (const p of detached.st.procs) if (p.pid === 600) p.busy = 0;
+  await detached.looks(10);
+  assert.deepEqual(detached.st.signals.sort(), ['SIGTERM 600', 'SIGTERM 601']);
+});
+
+test('w11355: hostWatchTestKind and testAgentHostOwner match only exact narrow pre-#2645 shapes', () => {
+  const macKeys = ['/Users/u/ffw/repo', '/Users/u/ffw/daemon'];
+  const winKeys = ['d:/work/ffw/repo', 'd:/work/ffw/daemon'];
+  const parentScript =
+    "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('fs').writeFileSync('child.pid',String(c.pid));setInterval(()=>{},1000)";
+  const childScript = 'setInterval(()=>{},1000)';
+
+  assert.equal(hostWatchTestKind(`${MAC.node} -e ${parentScript}`, macKeys, 'darwin'), 'parent');
+  assert.equal(hostWatchTestKind(`${MAC.node} -e ${childScript}`, macKeys, 'darwin'), 'child');
+  assert.equal(hostWatchTestKind(`${WIN.node} -e "${parentScript}"`, winKeys, 'win32'), 'parent');
+  assert.equal(hostWatchTestKind(`${WIN.node} -e "${childScript}"`, winKeys, 'win32'), 'child');
+  // Rejects other scripts, extra flags, and non-daemon node.
+  assert.equal(hostWatchTestKind(`${MAC.node} -e setInterval(()=>{},2000)`, macKeys, 'darwin'), undefined);
+  assert.equal(hostWatchTestKind(`${MAC.node} --inspect -e ${childScript}`, macKeys, 'darwin'), undefined);
+  assert.equal(hostWatchTestKind(`/usr/local/bin/node -e ${childScript}`, macKeys, 'darwin'), undefined);
+
+  // testAgentHostOwner
+  assert.deepEqual(
+    testAgentHostOwner(
+      `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/sandboxes/agent-work/agent6/ff-factory/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/ffsb-hosts-Sa7yfQ/app/hosts/73377115`,
+      MAC.root,
+      'darwin',
+    ),
+    { owner: '287b525f', hostSession: '73377115' },
+  );
+  assert.deepEqual(
+    testAgentHostOwner(
+      `${WIN.node} D:\\work\\ffw\\sandboxes\\agent1\\ff-factory\\machine\\agentHost.ts D:\\work\\ffw\\tmp\\ffa-287b525f\\ffsb-hosts-x\\app\\hosts\\73377115`,
+      WIN.root,
+      'win32',
+    ),
+    { owner: '287b525f', hostSession: '73377115' },
+  );
+  // Rejects real daemon hosts folder, path traversal, wrong root, missing hosts/<id>.
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/daemon/app/machine/agentHost.ts /Users/u/ffw/daemon/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/../../daemon/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /other/tmp/ffa-287b525f/app/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/app/not-hosts`, MAC.root, 'darwin'), undefined);
+});
+
+test('w11355: pre-#2645 hostWatch.test.ts leftovers end only when parent is gone, exact cmd, and old enough', async () => {
+  const parentCmd = `${MAC.node} -e const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('fs').writeFileSync('child.pid',String(c.pid));setInterval(()=>{},1000)`;
+  const childCmd = `${MAC.node} -e setInterval(()=>{},1000)`;
+  const oldBorn = 1; // > 4 hours before st.now (1000 * 60 MIN)
+
+  // Log mode logs would end for orphaned parent (700), its child (701), and orphaned child (702).
+  const logged = machine(
+    MAC,
+    [
+      { pid: 700, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 701, ppid: 700, cmd: childCmd, born: oldBorn },
+      { pid: 702, ppid: 1, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'log', root: MAC.root },
+  );
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, []);
+  for (const pid of [700, 701, 702]) {
+    assert.ok(logged.st.logs.some((x) => x.includes(`would end pid ${pid} `) && x.includes('hostWatch.test.ts')), `missing would end for ${pid}:\n${logged.st.logs.join('\n')}`);
+  }
+
+  // End mode ends child before parent and orphaned child.
+  const ended = machine(
+    MAC,
+    [
+      { pid: 700, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 701, ppid: 700, cmd: childCmd, born: oldBorn },
+      { pid: 702, ppid: 1, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await ended.looks(9);
+  assert.deepEqual([...ended.st.signals].sort(), ['SIGTERM 700', 'SIGTERM 701', 'SIGTERM 702']);
+  assert.ok(ended.st.signals.indexOf('SIGTERM 701') < ended.st.signals.indexOf('SIGTERM 700'), 'child ended before parent');
+
+  // Young (< 4h) is kept.
+  const young = machine(
+    MAC,
+    [{ pid: 710, ppid: 1, cmd: parentCmd, born: 1_000 * 60 * MIN - 30 * MIN }],
+    { mode: 'end', root: MAC.root },
+  );
+  await young.looks(10);
+  assert.deepEqual(young.st.signals, [], 'young hostWatch process kept');
+
+  // Live parent keeps both parent and child.
+  const withParent = machine(
+    MAC,
+    [
+      { pid: 720, ppid: 1, cmd: '/bin/zsh -c test', born: oldBorn },
+      { pid: 721, ppid: 720, cmd: parentCmd, born: oldBorn },
+      { pid: 722, ppid: 721, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await withParent.looks(10);
+  assert.deepEqual(withParent.st.signals, [], 'live parent keeps hostWatch tree');
+
+  // Unexpected child keeps whole tree; CI mark or person mark keeps it.
+  const badChild = machine(
+    MAC,
+    [
+      { pid: 730, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 731, ppid: 730, cmd: `${MAC.node} -e console.log(1)`, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await badChild.looks(10);
+  assert.deepEqual(badChild.st.signals, [], 'unexpected child keeps hostWatch parent');
+
+  const ciOrPerson = machine(
+    MAC,
+    [
+      { pid: 740, ppid: 1, cmd: childCmd, born: oldBorn, ci: true },
+      { pid: 741, ppid: 1, cmd: childCmd, born: oldBorn, env: { person: 'ben' } },
+      { pid: 742, ppid: 1, cmd: childCmd, born: oldBorn, unread: true },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await ciOrPerson.looks(10);
+  assert.deepEqual(ciOrPerson.st.signals, [], 'ci/person/unread kept');
+});
+
+test('w11355: test agentHost.ts in a closed worker temp folder ends only when parent is gone and no live session uses it', async () => {
+  const testHostCmd = `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/sandboxes/agent-work/agent6/ff-factory/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/ffsb-hosts-Sa7yfQ/app/hosts/73377115`;
+  const realHostCmd = `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/daemon/app/machine/agentHost.ts /Users/u/ffw/daemon/hosts/73377115`;
+
+  // Closed owner (287b525f), unused fake hostSession (73377115), parent gone: logged in log mode, ended in end mode.
+  const logged = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'log', root: MAC.root });
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, []);
+  assert.ok(logged.st.logs.some((x) => x.includes('would end pid 37405 ') && x.includes("test agentHost.ts in worker 287b525f's temp folder")), logged.st.logs.join('\n'));
+
+  const ended = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }, { pid: 37406, ppid: 1, cmd: realHostCmd }], { mode: 'end', root: MAC.root });
+  await ended.looks(9);
+  assert.deepEqual(ended.st.signals, ['SIGTERM 37405'], 'ends test agentHost.ts and spares real daemon agentHost.ts');
+
+  // Kept when owner is live, or owner is waiting (resumable), or hostSession is live, or parent is still alive.
+  const ownerLive = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, live: ['287b525f'] });
+  await ownerLive.looks(10);
+  assert.deepEqual(ownerLive.st.signals, [], 'live owner keeps test agentHost.ts');
+
+  const ownerWaiting = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, resumable: ['287b525f'] });
+  await ownerWaiting.looks(10);
+  assert.deepEqual(ownerWaiting.st.signals, [], 'waiting owner keeps test agentHost.ts');
+
+  const hostLive = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, live: ['73377115'] });
+  await hostLive.looks(10);
+  assert.deepEqual(hostLive.st.signals, [], 'live hostSession keeps test agentHost.ts');
+
+  const hasParent = machine(
+    MAC,
+    [
+      { pid: 37400, ppid: 1, cmd: '/bin/zsh -c test' },
+      { pid: 37405, ppid: 37400, cmd: testHostCmd },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await hasParent.looks(10);
+  assert.deepEqual(hasParent.st.signals, [], 'live parent keeps test agentHost.ts');
+});
+
+test('w11355: Windows <root>/tools/node/node.exe is judged by nodePass without sparing normal FF_SESSION_ID processes', async () => {
+  assert.equal(isAgentNodeCmd('"v:/ffw/tools/node/node.exe" --import ./scripts/testenv.ts', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/node.exe -e "setTimeout(()=>{},1000)"', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/npm.cmd test', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('powershell -c "ls v:/ffw/tools/node/node.exe"', 'v:/ffw'), false, 'argument only, not the executable');
+  assert.equal(isAgentNodeCmd('c:/other/tools/node/node.exe -v', 'v:/ffw'), false, 'wrong root');
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/node.exe', undefined), false);
+
+  const childScript = 'setInterval(()=>{},1000)';
+  assert.equal(hostWatchTestKind(`"V:\\ffw\\tools\\node\\node.exe" -e "${childScript}"`, ['d:/work/ffw/daemon'], 'win32', 'v:/ffw'), 'child');
+  assert.equal(hostWatchTestKind(`/v/ffw/tools/node/node -e "${childScript}"`, ['/d/work/ffw/daemon'], 'darwin', '/v/ffw'), undefined, 'tools/node is Windows-only');
+
+  // Mirrors lothdesktop: daemon at D:\work\ffw\daemon, worker root & tools/node at V:\ffw.
+  const winRoot = 'V:\\ffw';
+  const agentNode = '"V:\\ffw\\tools\\node\\node.exe"';
+  const testOwnerEnv = withOwner({
+    owner: testOwner({ FF_SESSION_ID: '932bcd50', FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: winRoot, FF_DAEMON_SCOPE: 'hub' }),
+  });
+  const testProc: P = {
+    pid: 549356,
+    ppid: 777_777,
+    cmd: `${agentNode} --import ./scripts/testEnv.ts -e "setTimeout(()=>{},5400000)"`,
+    name: 'node.exe',
+    testEnv: testOwnerEnv,
+  };
+  const normalProc: P = {
+    pid: 549357,
+    ppid: 777_777,
+    cmd: `${agentNode} -e "setInterval(()=>{},1000)"`,
+    name: 'node.exe',
+    env: { session: '8d8cbd98', machine: 'biscuit', root: winRoot, scope: 'hub' },
+  };
+  const protProc: P = {
+    pid: 549358,
+    ppid: 777_777,
+    cmd: `${agentNode} D:\\work\\ffw\\daemon\\app\\machine\\daemon.ts`,
+    name: 'node.exe',
+    testEnv: testOwnerEnv,
+  };
+  const personProc: P = {
+    pid: 549359,
+    ppid: 777_777,
+    cmd: `${agentNode} app.js`,
+    name: 'node.exe',
+    env: { person: '8d8cbd98' },
+  };
+
+  // In log mode: ordinary sweep still ends normalProc (FF_SESSION_ID); nodePass logs would end for testProc (FF_TEST_OWNER); protProc and personProc are spared.
+  const logged = machine(WIN, [testProc, normalProc, protProc, personProc], { mode: 'log', root: winRoot, scope: 'hub' });
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, ['SIGTERM 549357'], 'ordinary sweep still ends FF_SESSION_ID process in log mode');
+  assert.ok(logged.st.logs.some((x) => x.includes('would end pid 549356 ') && x.includes('named by its test run')), logged.st.logs.join('\n'));
+  assert.ok(!logged.st.logs.some((x) => x.includes('would end pid 549358 ')), 'protected-path process spared');
+  assert.ok(!logged.st.logs.some((x) => x.includes('would end pid 549359 ')), 'person process spared');
+
+  // In end mode: nodePass ends testProc too, while protProc and personProc stay spared.
+  const ended = machine(WIN, [testProc, protProc, personProc], { mode: 'end', root: winRoot, scope: 'hub' });
+  await ended.looks(9);
+  assert.deepEqual(ended.st.signals, ['SIGTERM 549356'], 'nodePass ends Windows tools/node testEnv process in end mode');
 });

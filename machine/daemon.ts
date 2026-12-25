@@ -94,7 +94,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { clearShut, shutHelper } from './shutFolders.ts';
+import { settleShut, shutHelper } from './shutFolders.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -189,7 +189,8 @@ import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
-import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, refreshSessionTokens, sessionTokensDir, writeGhAppTokens, type GhAppSetup } from './ghApp.ts';
+import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, sessionTokensDir, type GhAppSetup } from './ghApp.ts';
+import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { fetchAttachment, fetchAttachments, publishAttachmentFromMachine } from './attachments.ts';
 import { prepareInbox } from '../server/attachments.ts';
 import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.ts';
@@ -1405,6 +1406,8 @@ export class Daemon {
   }
   /** The GitHub App shims and tokens' file (w1519, machine/ghApp.ts), once written. */
   private ghApp?: GhAppSetup;
+  /** The portal's last tokens (w11127): a run that starts while the thread still writes them gets these, not the file's older ones. */
+  private ghAppTokens?: readonly GhAppToken[];
   private lastSlotTick = 0;
   private lastStats?: { stats: HostStats; at: number };
   /** w6411: CI jobs running on this machine's runners, as the Unity slots' last process listing counted them. */
@@ -3852,11 +3855,11 @@ export class Daemon {
   /** What was found of the folders that cannot be listed (machine/shutFolders.ts). */
   private readonly shutAsked = new Map<string, string>();
 
-  /** Removes the empty ones of folders that cannot be listed: one holds back every folder with a repository, a light agent folder too (w11194). */
+  /** Removes the empty ones of folders that cannot be listed, answers those, and has the others looked into: one holds back every folder with a repository, a light agent folder too (w11194). */
   private async clearShutFolders(dirs: readonly string[]): Promise<string[]> {
     const root = this.cfg.root;
     if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
-    return clearShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked });
+    return settleShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
   }
 
   private readonly testRepoSeen: TestRepoMemo = new Map();
@@ -6951,6 +6954,16 @@ export class Daemon {
     this.preparedRuns.set(id, run);
   }
 
+  /** w5547: the run's own tokens file, with only the apps its spec (the portal) named; never the machine's tokens.json. */
+  private ghAppOwnFile(id: string, specEnv: LaunchSpec['env'] | undefined): string | undefined {
+    try {
+      return ghAppSessionSetup({ setup: this.ghApp, sessions: ghAppPaths(appDirOfConfig(this.cfg)).sessions, sessionId: id, specEnv, tokens: this.ghAppTokens });
+    } catch (e) {
+      log(`github apps: could not write ${id}'s tokens file: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
   /**
    * The spec as this machine runs it: its Unity MCP server, its own claude, and in the environment the session's temp
    * folder (TMP, TEMP and TMPDIR, removed once the session is gone), FF_MAX_EVENTS (where the ffdiscord CLI reports what
@@ -6975,13 +6988,7 @@ export class Daemon {
     const slot = this.slotEnv(spec, process.env, look ? '' : prep?.ports);
     // GitHub Apps (w1519): the gh shim's folder goes before the unity-slot one, on the same PATH key.
     const pathKey = Object.keys(slot).find((k) => k.toUpperCase() === 'PATH') ?? Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
-    // w5547: the run's own tokens file, with only the apps its spec (the portal) named; never the machine's tokens.json.
-    let own: string | undefined;
-    try {
-      own = ghAppSessionSetup({ setup: this.ghApp, sessions: ghAppPaths(appDirOfConfig(this.cfg)).sessions, sessionId: info.id, specEnv: spec.env });
-    } catch (e) {
-      log(`github apps: could not write ${info.id}'s tokens file: ${(e as Error).message}`);
-    }
+    const own = this.ghAppOwnFile(info.id, spec.env);
     const app = ghAppRunEnv(spec.env, this.ghApp, pathKey, slot[pathKey] ?? process.env[pathKey], own);
     // w5546: the fences close the daemon's folder, secrets and root.json to reads; the run's own tokens file is given back.
     // w5702: a transcript move held back for running agents is tried again once they have ended.
@@ -10062,13 +10069,15 @@ export class Daemon {
         // GitHub App installation tokens (w1519): learnt by redaction first, then the file the runs' helper and gh shim read.
         if (!this.ghApp || !Array.isArray(msg.tokens)) break;
         addSecretValues(msg.tokens.map((t) => t.token), { recent: true });
-        try {
-          writeGhAppTokens(this.ghApp.file, msg.tokens);
-        } catch (e) {
-          log(`github apps: could not write the tokens' file: ${(e as Error).message}`);
-        }
-        // w5547: and each live run's own file, with its own apps' tokens only.
-        refreshSessionTokens(ghAppPaths(appDirOfConfig(this.cfg)).sessions, msg.tokens, (id) => this.entries.has(id), (line) => log(line));
+        this.ghAppTokens = msg.tokens;
+        // w5547: and each live run's own file, with its own apps' tokens only. w11127: on the thread, whose lane keeps the order.
+        void startCheck('notes', 'saveGhAppTokens', appDirOfConfig(this.cfg), msg.tokens, [...this.entries.keys()]).then(
+          ({ said, removed }) => {
+            for (const l of said) log(l);
+            for (const id of removed) this.ghAppOwnFile(id, this.entries.get(id)?.spec?.env);
+          },
+          (e: Error) => log(`github apps: could not write the tokens' files: ${e.message}`),
+        );
         break;
       }
       case 'save_work': {
