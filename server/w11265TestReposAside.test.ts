@@ -538,11 +538,19 @@ test('a delete cut short is finished, and one stopped before it was decided gets
   fs.rmSync(path.join(a, 'repo', '.git', 'HEAD'));
   git(b, ['clone', '-q', '--shared', path.join(c, 'repo'), 'mine']);
   fs.renameSync(b, `${b}.ffclean-1798000000000`);
+  // Something is at its name again: it gets another one, and does not stop the passes for good.
+  put(path.join(b, 'log.txt'), 'x');
   w.s.now += ASIDE_KEEP_MS + 1000;
+  // A look made before it had its name back does not see the clone in it.
+  await w.pass({ borrowers: { repos: async () => ({ dirs: [] }) } as unknown as Borrowers });
+  assert.ok(fs.existsSync(path.join(c, 'repo')), w.log.join('\n'));
+  const b2 = fs.readdirSync(path.dirname(b)).filter((n) => n.startsWith(`${path.basename(b)}-`));
+  assert.equal(b2.length, 1);
   await w.pass();
   assert.ok(!fs.existsSync(a), w.log.join('\n'));
-  assert.equal(git(path.join(b, 'mine'), ['log', '--format=%s']), 'one');
+  assert.equal(git(path.join(path.dirname(b), b2[0]!, 'mine'), ['log', '--format=%s']), 'one');
   assert.ok(fs.existsSync(path.join(c, 'repo')));
+  assert.equal(fs.readFileSync(path.join(b, 'log.txt'), 'utf8'), 'x');
 });
 
 test('one copied back while the install is walked stays set aside, and a file named like the old mark deletes nothing', async (t) => {

@@ -613,19 +613,24 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
   };
   // First of all: one renamed for its delete by a daemon that stopped, or that could not be put back, gets its name again. The look
   // for clones passes over such names, so a clone made in it would not keep the repository it takes its objects from.
-  if (d.act)
+  // The look may be one made before that, so nothing else is removed in such a pass.
+  if (d.act) {
+    let again = 0;
     for (const e of list) {
       const name = withoutCleanSuffix(e.dir);
       if (name === e.dir || fs.existsSync(path.join(e.dir, GOING))) continue;
       try {
-        if (d.guard(e.dir) || !(await startCheck('sweep', 'trulyWithin', e.dir, d.root))) continue;
-        if (fs.existsSync(name)) throw new Error(`${name} exists`);
-        await fs.promises.rename(e.dir, name);
-        e.dir = name;
+        const no = d.guard(e.dir) ?? ((await startCheck('sweep', 'trulyWithin', e.dir, d.root)) ? undefined : 'a link is on its way');
+        if (no) throw new Error(no);
+        // Something may be at that name again; the name itself says nothing, the note does.
+        await fs.promises.rename(e.dir, fs.existsSync(name) ? `${name}-${now()}` : name);
+        again++;
       } catch (x) {
         return d.log(`nothing set aside is removed in this pass: ${e.dir} could not get its name back (${reason(x)})`);
       }
     }
+    if (again) return d.log(`${again} set aside got the name back that a delete cut short had changed; the next pass goes on`);
+  }
   for (const { dir, note } of list) {
     if (late()) return d.log('the removal of old test repositories ran out of time; the next pass goes on');
     try {
