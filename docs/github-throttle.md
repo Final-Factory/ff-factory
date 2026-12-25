@@ -20,8 +20,8 @@ searches on 12-17.
 
 ```mermaid
 flowchart LR
-  W[worker: gh / ff-pr / ff-runs] -->|gh shim: gh/permit, gh/done, gh/merge| D[machine daemon]
-  D -->|rpc gh_permit / gh_done / gh_merge / gh_runs / gh_jobs| P[portal: GhThrottle per account]
+  W[worker: gh / ff-pr / ff-runs] -->|gh shim: gh/permit, gh/done| D[machine daemon]
+  D -->|rpc gh_permit / gh_done / gh_runs / gh_jobs| P[portal: GhThrottle per account]
   P2[portal's own gh: CI waits, CI queue, merges] -->|throttledRun| P
   P -->|cached run history| W
 ```

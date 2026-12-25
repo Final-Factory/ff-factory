@@ -6,8 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { BatchReverts, type RevertGh } from './batchRevert.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
-import { setGithubTokens, type GithubTokens, type Runner } from './githubTokens.ts';
-import type { GroupedRecheck } from './groupedRecheck.ts';
 import { mergeOnGreenArm, putRequests, setup } from './orchestratorsTestKit.ts';
 
 const REF = 'Final-Factory/ffu#3107';
@@ -69,9 +67,6 @@ function watchOf(t: T, over: Partial<BlockerWatchDeps> = {}, o2: { rechecks?: nu
   return { look, merges };
 }
 
-const grouped = (status: string, why?: string) =>
-  ({ enabled: () => true, tick: async () => {}, status: () => status, verifyReadyToMerge: async () => ({ action: 'merge', why }), noteMerged: () => {}, noteFailedMerge: () => {} }) as unknown as GroupedRecheck;
-
 const line = (reason: string, used: string) => `blocker watch: w9001: merged ${REF} at ${HEAD.slice(0, 10)} ${SAYS}: ${reason}; rechecks used ${used}`;
 
 const EXITS: [string, Parameters<typeof watchOf>[1], Parameters<typeof watchOf>[2], string][] = [
@@ -79,7 +74,6 @@ const EXITS: [string, Parameters<typeof watchOf>[1], Parameters<typeof watchOf>[
   ['it fixes a red trunk', {}, { trunkFix: true }, line('it fixes a red trunk', '0/2')],
   ['the recheck cap is reached', {}, { rechecks: 2 }, line('the recheck cap is reached', '2/2')],
   ['rechecks are switched off', { freshRecheckMax: () => 0 }, {}, line('automatic rechecks are off (ciFreshRecheckMax 0)', '0/0')],
-  ['its grouped recheck passed', { groupedRecheck: grouped('ready', 'main moved only by grouped recheck partner') }, {}, line('its grouped recheck passed (main moved only by grouped recheck partner)', '0/2')],
   ['the solo check finds nothing stale', { freshCheck: async () => ({ action: 'merge', why: 'main has not moved since gate started' }) }, { rechecks: 1 }, line('main has not moved since gate started', '1/2')],
   ['stale, with no way to move its CI wait', {}, { noMove: true }, line('stale (main moved in ffu-sim), but its CI wait cannot be moved to the new head', '0/2')],
 ];
@@ -94,20 +88,6 @@ for (const [name, over, o2, want] of EXITS) {
   });
 }
 
-test('w11156: the assessment before pairing says why it merges', async (t) => {
-  const lines = journal(t);
-  const gh: Runner = async (_cmd, args) =>
-    args.some((a) => a.includes('/actions/workflows/'))
-      ? { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 1, head_sha: HEAD, created_at: '2026-12-24T11:00:00Z' }] }), stderr: '' }
-      : { code: 0, stdout: '[]', stderr: '' };
-  setGithubTokens({ runner: () => gh } as unknown as GithubTokens);
-  t.after(() => setGithubTokens(undefined));
-  const s = watchOf(t, { groupedRecheck: grouped('none') });
-  await s.look();
-  assert.deepEqual(s.merges, [HEAD]);
-  assert.deepEqual(lines.filter((l) => l.includes(SAYS)), [line('main has not moved since gate started', '0/2')]);
-});
-
 test("w11156: a merge while another worker's gate still holds the request logs its reason too", async (t) => {
   const lines = journal(t);
   const s = watchOf(t, {}, { otherGate: true, rechecks: 2 });
@@ -116,13 +96,11 @@ test("w11156: a merge while another worker's gate still holds the request logs i
   assert.deepEqual(lines.filter((l) => l.includes(SAYS)), [line('the recheck cap is reached', '2/2')]);
 });
 
-test('w11156: a pull request that waits for its pair or its recheck logs no merge reason, however many looks it waits', async (t) => {
+test('w11156: a pull request that waits for its recheck logs no merge reason', async (t) => {
   const lines = journal(t);
-  const s = watchOf(t, { groupedRecheck: grouped('running') });
-  for (let i = 0; i < 10; i++) await s.look();
   const solo = watchOf(t);
   await solo.look();
-  assert.deepEqual([...s.merges, ...solo.merges], []);
+  assert.deepEqual(solo.merges, []);
   assert.deepEqual(lines.filter((l) => l.includes(SAYS)), []);
 });
 

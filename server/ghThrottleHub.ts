@@ -98,12 +98,10 @@ export interface GhRpcDeps {
   accountOf: (fingerprint: string) => string;
   /** A runner for the run history reads, on the token of the person the session works for. */
   runner: (what: string) => Runner;
-  /** w10758: why this merge by hand must not run now (server/groupedRecheck.ts mergeRefusal); undefined lets it run. */
-  mergeRefusal?: (q: { repo?: string; pr?: number; head?: string; graphql?: boolean }) => string | undefined;
   now?: () => number;
 }
 
-export const GH_RPC_METHODS = ['gh_permit', 'gh_done', 'gh_merge', 'gh_runs', 'gh_jobs'] as const;
+export const GH_RPC_METHODS = ['gh_permit', 'gh_done', 'gh_runs', 'gh_jobs'] as const;
 export type GhRpcMethod = (typeof GH_RPC_METHODS)[number];
 export const isGhRpcMethod = (m: string): m is GhRpcMethod => (GH_RPC_METHODS as readonly string[]).includes(m);
 
@@ -141,12 +139,6 @@ export async function ghRpc(method: GhRpcMethod, session: string, args: Record<s
         : undefined;
     hub.release(account, lease, outcome, now());
     return '{}';
-  }
-  if (method === 'gh_merge') {
-    const pr = Number(args.pr);
-    const refuse = d.mergeRefusal?.({ repo: str(args.repo, 140), ...(Number.isInteger(pr) && pr > 0 ? { pr } : {}), head: str(args.head, 64), graphql: args.graphql === true });
-    if (refuse) console.log(`pair merge block (w10758): refused session ${session}'s merge of ${str(args.repo, 140) ?? 'a pull request'}${pr ? `#${pr}` : ''}`);
-    return JSON.stringify(refuse ? { refuse } : {});
   }
   const repo = str(args.repo, 140);
   if (!repo || !new RegExp(`^${GITHUB_ORG}/[\\w.-]+$`, 'i').test(repo)) throw new Error(`${method}: repo must be ${GITHUB_ORG}/<name>`);

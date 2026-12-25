@@ -20,7 +20,6 @@ import path from 'node:path';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import { appNamesOf, appTokenFor, ghRepoOf, gitRemoteRepo, repoKey, type GhAppToken } from '../shared/githubAppRoute.ts';
 import { isMainModule } from './isMain.ts';
-import { mergeRefusal, realMergeCheckDeps } from './ghMergeCheck.ts';
 import { realThrottleDeps, spawnGh, withGhThrottle } from './ghThrottleClient.ts';
 
 export const GH_APP_DIR = 'gh-app';
@@ -297,12 +296,6 @@ async function main(argv: string[]): Promise<number> {
       return 127;
     }
     const env = { ...ghEnvFor(args, process.env, tokens, remotesOf(process.cwd()), Date.now()), FF_GH_APP_DEPTH: String(depth + 1) } as NodeJS.ProcessEnv;
-    // w10758: no merge by hand of a pull request FF Factory holds for a pair test.
-    const refused = await mergeRefusal(args, env, realMergeCheckDeps(gh, { ...env, FF_GH_THROTTLED: '1' }, remotesOf(process.cwd())));
-    if (refused) {
-      process.stderr.write(`gh: not merged: ${refused}\n`);
-      return 1;
-    }
     // w9813: through the fleet's GitHub throttle (a lease from the portal before it runs); the child is marked so a gh alias
     // or extension that runs gh again is not counted twice. w9686: its console stays hidden on Windows (spawnGh).
     const r = await withGhThrottle(args, env, spawnGh(gh, { ...env, FF_GH_THROTTLED: '1' }), realThrottleDeps(env, gh));

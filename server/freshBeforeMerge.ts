@@ -14,7 +14,7 @@
 // - Never blocks people's mass merges: merge-on-green only runs on automated worker PRs, and this check is skipped
 //   while a mass-merge hold is active or after MAX_FRESH_RECHECKS automatic updates. Fails open on GitHub API errors.
 import type { Runner } from './githubTokens.ts';
-import { changedFiles, commitFiles, listRuns, prFacts, prHead, updateBranch, type RepoCi } from './repoCi.ts';
+import { changedFiles, listRuns, prFacts, prHead, updateBranch, type RepoCi } from './repoCi.ts';
 
 /** Default cap on automatic pre-merge branch updates per (request, PR) so busy traffic can never livelock a merge. */
 export const MAX_FRESH_RECHECKS = 2;
@@ -97,7 +97,7 @@ export type FreshCheckResult =
   | { action: 'recheck'; newHead: string; crates: string[]; why: string }
   | { action: 'conflict'; why: string };
 
-/** w10758: read-only freshness assessment (does not call updateBranch) so grouped recheck can pair stale PRs. */
+/** Read-only freshness assessment (does not call updateBranch). */
 export type FreshAssessResult =
   | { action: 'merge'; why?: string }
   | { action: 'stale'; baseMain: string; tipMain: string; crates: string[]; files: string[]; full: boolean; why: string };
@@ -193,75 +193,6 @@ export async function assessPreMergeFreshness(
   } catch (e) {
     console.warn(`fresh before merge (assess): ${c.repo}#${pr}: ${(e as Error).message} (fail open)`);
     return { action: 'merge', why: 'freshness check errored (fail open)' };
-  }
-}
-
-/**
- * w10758: post-grouped-recheck freshness check. Verifies that `c.trunk` has not moved in overlapping `src/` crates
- * since `baseMain` (the trunk commit the grouped batch tested on top of), EXCLUDING any merge commits in
- * `ignoreMergeShas` (e.g. the partner PR from the same grouped batch that already passed together in `baseMain + A + B`).
- * Fails open (`{ action: 'merge' }`) on API errors.
- */
-export async function checkPostBatchFreshness(
-  gh: Runner,
-  c: RepoCi,
-  prFiles: readonly string[],
-  baseMain: string,
-  ignoreMergeShas: ReadonlySet<string> = new Set(),
-): Promise<{ action: 'merge'; why?: string } | { action: 'stale'; crates: string[]; full: boolean; why: string }> {
-  try {
-    const cmpRes = await gh('gh', ['api', `repos/${c.repo}/compare/${encodeURIComponent(baseMain)}...${encodeURIComponent(c.trunk)}`]);
-    if (cmpRes.code !== 0) return { action: 'merge', why: 'compare unreadable (fail open)' };
-    const cmp = JSON.parse(cmpRes.stdout) as {
-      status?: string;
-      ahead_by?: number;
-      commits?: GhCommitLite[];
-      files?: { filename?: string }[];
-    };
-    if (!cmp.ahead_by || cmp.status === 'identical' || !cmp.commits?.length) {
-      return { action: 'merge', why: `${c.trunk} has not moved since grouped recheck base` };
-    }
-    // Walk first-parent commits from tip (newest) back to baseMain.
-    const reversed = [...cmp.commits].reverse();
-    const bySha = new Map<string, GhCommitLite>();
-    for (const cm of reversed) if (cm.sha) bySha.set(cm.sha.toLowerCase(), cm);
-    const ignoreLower = new Set([...ignoreMergeShas].map((s) => s.toLowerCase()));
-    const baseLower = baseMain.toLowerCase();
-    const otherShas: string[] = [];
-    let cur: GhCommitLite | undefined = reversed[0];
-    const seen = new Set<string>();
-    while (cur?.sha && !seen.has(cur.sha.toLowerCase())) {
-      const shaLow = cur.sha.toLowerCase();
-      if (shaLow === baseLower) break;
-      seen.add(shaLow);
-      if (!ignoreLower.has(shaLow)) otherShas.push(cur.sha);
-      const p0 = cur.parents?.[0]?.sha?.toLowerCase();
-      if (!p0 || p0 === baseLower) break;
-      cur = bySha.get(p0);
-    }
-    if (!otherShas.length) {
-      return { action: 'merge', why: `${c.trunk} moved only by grouped recheck partner` };
-    }
-    let mainFiles: string[];
-    if (ignoreLower.size > 0 && otherShas.length <= 8) {
-      const perCommit = await Promise.all(otherShas.map((sha) => commitFiles(gh, c, sha)));
-      mainFiles = [...new Set(perCommit.flat())];
-    } else {
-      mainFiles = (cmp.files ?? []).map((f) => f.filename ?? '').filter(Boolean);
-    }
-    const { overlap, crates, full } = hasCrateOverlap(prFiles, mainFiles);
-    if (!overlap) {
-      return { action: 'merge', why: `${c.trunk} moved (${otherShas.length} other commit(s)) only in unrelated crates` };
-    }
-    return {
-      action: 'stale',
-      crates,
-      full,
-      why: `${c.trunk} moved in ${full ? 'workspace/CI files' : crates.join(', ')} (${otherShas.length} other commit(s) since grouped recheck base)`,
-    };
-  } catch (e) {
-    console.warn(`fresh before merge (post-batch): ${c.repo}: ${(e as Error).message} (fail open)`);
-    return { action: 'merge', why: 'post-batch freshness check errored (fail open)' };
   }
 }
 

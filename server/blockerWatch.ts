@@ -36,8 +36,7 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
-import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
-import type { GroupedRecheck } from './groupedRecheck.ts';
+import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
 import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
@@ -169,8 +168,6 @@ export interface BlockerWatchDeps {
   scaleMode?: () => unknown;
   /** w10758: live config ciFreshRecheckMax (integer 0..5; unset = MAX_FRESH_RECHECKS (2)). */
   freshRecheckMax?: () => number;
-  /** w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks. */
-  groupedRecheck?: GroupedRecheck;
   /** w8934: why FF Factory may not merge this request's PR (an owner-only repo, and not every person of it an owner of Final Factory), else undefined. Absent: not checked. */
   ownerOnlyMerge?: (w: WorkItem, ref: string) => string | undefined;
   /**
@@ -201,10 +198,6 @@ const STOPPED: ReadonlySet<string> = new Set(['idle', 'stopped', 'error']);
 /** w2457: how long a waited-on request's worker sits idle with nothing to wake it before the wait is flagged. */
 const DEAD_WAIT_MS = 30 * 60_000;
 
-/** w10758: what a green CI wait says in the ledger while its pull request waits for a grouped recheck. */
-const PAIR_HOLD_TEXT =
-  'its own checks are green, but main has moved since: FF Factory is testing it again together with another pull request, then merges it or tells its worker; do not merge it by hand';
-
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
   private busy = false;
@@ -212,8 +205,6 @@ export class BlockerWatch {
   private readonly ciSeen = new Map<string, { at: number; state?: CiState; quiet?: number }>();
   /** w1094: since when this portal has read each pull request's checks as finished. */
   private readonly ciDoneAt = new Map<string, number>();
-  /** w10758: the finished checks (ciKey) the last look found held for a grouped recheck. */
-  private readonly pairHeld = new Set<string>();
   /**
    * w7945 (reviews 8, 9): when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head and the
    * cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel set
@@ -536,8 +527,6 @@ export class BlockerWatch {
       await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
       // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
       await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
-      // w10758: advance any in-flight grouped recheck batches before judging gates so passed pairs merge on this tick.
-      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
       // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated
       // so BlockerWatch reads their completion and merges on green immediately on this tick.
@@ -668,20 +657,11 @@ export class BlockerWatch {
         const r = ci.get(ciKey(ref, head));
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
-      // w10758: a green wait held for a grouped recheck says so: a worker resumed for another reason (an update's restart) read
-      // green checks and an open pull request, and merged ffu#3453 by hand on 2026-12-24 23:34Z while its pair still ran.
-      const pairTexts = new Map<string, string>();
-      for (const w of blocked) {
-        for (const g of gatesOf(w)) {
-          const st = g.kind === 'ci' && g.ref && g.mergeOnGreen ? this.d.groupedRecheck?.status(g.ref, g.mergeOnGreen.head) : undefined;
-          if (st === 'pending' || st === 'running') pairTexts.set(ciKey(g.ref!, g.head), PAIR_HOLD_TEXT);
-        }
-      }
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
       for (const [key, state] of ci) {
         if (!state) continue;
         await breathe();
-        this.d.orchestrators.noteCiRead?.(key.split('@')[0], pairTexts.get(key) ?? state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
+        this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
       }
       // w3758: a read GitHub's rate limit refused pauses the gate (it never clears it), once in each waiting request's log.
       for (const ref of new Set([...ci.keys(), ...pr.keys()])) {
@@ -755,8 +735,6 @@ export class BlockerWatch {
           await judge(w);
         }
       }
-      // w10758: pair and dispatch any stale green PRs enqueued during this tick's judge loop immediately.
-      await this.d.groupedRecheck?.tick().catch((e: Error) => console.log(`grouped recheck: ${e.message}`));
       // w2357: a wait cycle (A Blocked on B, B Blocked on A) clears by itself never: the side that can act is resumed, and it
       // is logged. w2335 and its timed leg w2338 waited on each other until the 4-hourly unjam sweep found them.
       await breathe();
@@ -784,28 +762,9 @@ export class BlockerWatch {
       // more, so its new wait at 98b6c01 was swept at once at 04:24Z and 04:26Z ("finished 16 min ago (1 of 1 workflow runs
       // ... still running)").
       for (const key of this.ciDoneAt.keys()) if (!ci.has(key)) this.ciDoneAt.delete(key);
-      for (const key of this.pairHeld) if (!ci.get(key)?.done) this.pairHeld.delete(key);
       for (const [key, state] of ci) {
         if (!state?.done) this.ciDoneAt.delete(key);
         else if (!this.ciDoneAt.has(key)) this.ciDoneAt.set(key, now);
-      }
-      // w10758: a green PR held for a grouped recheck waits on that pair's run (about 20 min), not on a clear that threw: the
-      // sweep's clock starts when the pair lets go (GroupedRecheck ends every pair itself: 3 min unpaired, 90 min running).
-      // On 2026-12-24 04:21Z the sweep woke w10421 from the first live pair, whose worker then merged ffu#3191 by hand.
-      // The look that finds the pair over restarts the clock once more: looks are 3 to 9 min apart and the tick above ends a
-      // pair after this look's judging, so the sweep took the clear before the merge step had seen it. On 2026-12-24 21:09Z
-      // and 21:28Z it woke four workers so, and three merged with no freshness check (ffu#3208, #3362, #3465).
-      for (const w of this.d.store.work.values()) {
-        if (w.status !== 'blocked' || !this.d.groupedRecheck) continue;
-        for (const g of gatesOf(w)) {
-          if (g.kind !== 'ci' || !g.ref || !g.mergeOnGreen || !this.ciDoneAt.has(ciKey(g.ref, g.head))) continue;
-          const st = this.d.groupedRecheck.status(g.ref, g.mergeOnGreen.head);
-          const key = ciKey(g.ref, g.head);
-          const held = st === 'pending' || st === 'running';
-          if (held || this.pairHeld.has(key)) this.ciDoneAt.set(key, now);
-          if (held) this.pairHeld.add(key);
-          else this.pairHeld.delete(key);
-        }
       }
       for (const { id, status } of this.d.store.work.values()) {
         if (status !== 'blocked') continue;
@@ -960,7 +919,6 @@ export class BlockerWatch {
       const said = clipLine((e as Error).message, 1200);
       if (this.retryMerge(w, g.ref!, said, unchecked)) return;
       console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed${unchecked ? ` (${unchecked})` : ''}: ${said}`);
-      this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
       return this.d.orchestrators.unblock(w.id, `${why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g as WorkBlocker, said)}`);
     }
     this.logUnchecked(w, g, unchecked);
@@ -968,13 +926,12 @@ export class BlockerWatch {
     this.mergeTries.delete(`${w.id} ${g.ref}`);
     this.freshRechecks.delete(`${w.id} ${g.ref}`);
     this.d.orchestrators.mergedOnGreen(w.id, why);
-    const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
-    this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
+    await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
   }
 
   /**
    * w10154: before merge-on-green merges a PR, check whether the trunk moved in overlapping src/ crates since its green
-   * gate started. `defer`: the merge waits (the branch was updated for the fast recheck, or its pair runs). Else merge now;
+   * gate started. `defer`: the merge waits (the branch was updated for the fast recheck). Else merge now;
    * `why` (w11156) says why without a further recheck and how many it used, for the one journal line of the merge
    * (logUnchecked), and is absent for a repo without the check.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
@@ -992,37 +949,6 @@ export class BlockerWatch {
     // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
     if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return mergeNow('it fixes a red trunk');
     if (n >= maxRechecks) return mergeNow(maxRechecks ? 'the recheck cap is reached' : 'automatic rechecks are off (ciFreshRecheckMax 0)');
-    // w10758: grouped repeat check (K=2) for already-green PRs when ciGroupedRecheck is 'on'.
-    const gr = this.d.groupedRecheck;
-    if (gr && gr.enabled()) {
-      const st = gr.status(g.ref!, g.mergeOnGreen.head);
-      if (st === 'pending' || st === 'running') return { defer: true };
-      if (st === 'ready') {
-        const post = await gr.verifyReadyToMerge(g.ref!, g.mergeOnGreen.head);
-        if (post.action === 'merge') return mergeNow(`its grouped recheck passed (${post.why ?? 'no reason given'})`);
-        // The batch's run does not cover this merge, so it is no recheck of this PR: counted as one, it took a PR at 1/2 to
-        // its cap and merged it on a tree no run had tested (ffu#3251, 2026-12-24 08:08Z). The solo check below decides.
-      } else if (st === 'none') {
-        const assessed = await assessPreMergeFreshness(
-          ghRunner(this.d.githubPerson?.(w), `freshness assess of ${g.ref}`),
-          c!,
-          Number(m[2]),
-          g.mergeOnGreen.head,
-        );
-        if (assessed.action === 'merge') return mergeNow(assessed.why ?? 'the freshness check found nothing stale');
-        gr.enqueue({
-          workId: w.id,
-          repo: c!.repo,
-          ref: g.ref!,
-          pr: Number(m[2]),
-          head: g.mergeOnGreen.head,
-          person: this.d.githubPerson?.(w),
-          files: assessed.files,
-        });
-        return { defer: true };
-      }
-      // st === 'solo' falls through to normal solo checkPreMergeFreshness below.
-    }
     const res = this.d.freshCheck
       ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
       : await checkPreMergeFreshness(ghRunner(this.d.githubPerson?.(w), `freshness check of ${g.ref}`), c!, Number(m[2]), g.mergeOnGreen.head);
@@ -1115,7 +1041,6 @@ export class BlockerWatch {
         const said = clipLine((e as Error).message, 1200);
         if (this.retryMerge(w, g.ref!, said, unchecked)) continue;
         console.warn(`blocker watch: ${w.id}: merge on green of ${g.ref} failed${unchecked ? ` (${unchecked})` : ''}: ${said}`);
-        this.d.groupedRecheck?.noteFailedMerge(g.ref!, g.mergeOnGreen!.head);
         rest.push({ g, v: { why: `${x.v.why}; FF Factory tried to merge it: ${said}. ${this.afterRefusal(w, g, said)}` } });
         continue;
       }
@@ -1123,8 +1048,7 @@ export class BlockerWatch {
       this.mergeTries.delete(`${w.id} ${g.ref}`);
       this.freshRechecks.delete(`${w.id} ${g.ref}`);
       this.d.orchestrators.mergedOnGreen!(w.id, x.v.why, g);
-      const mergeSha = await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
-      this.d.groupedRecheck?.noteMerged(g.ref!, g.mergeOnGreen!.head, mergeSha);
+      await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
     }
     if (rest.length) this.d.orchestrators.gatesCleared(w.id, rest.map((x) => x.g), rest.map((x) => x.v.why).join('; '));
   }

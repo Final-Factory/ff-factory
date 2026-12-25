@@ -122,7 +122,6 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } fr
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { GroupedRecheck } from './groupedRecheck.ts';
 import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
 import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
@@ -1853,19 +1852,6 @@ const ciQueue = new CiQueueWatch({
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
-const groupedRecheck = new GroupedRecheck({
-  gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
-  mode: () => cfg.ciGroupedRecheck,
-  mergeBlock: () => cfg.ciPairMergeBlock,
-  file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
-  hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
-  isStillWaiting: (workId, ref, head) => {
-    const w = store.work.get(workId.toLowerCase());
-    if (!w || w.status !== 'blocked') return false;
-    return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
-  },
-});
-agents.mergeRefusal = (q) => groupedRecheck.mergeRefusal(q);
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1881,7 +1867,6 @@ const blockerWatch = new BlockerWatch({
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
   freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
-  groupedRecheck,
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

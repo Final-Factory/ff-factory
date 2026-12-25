@@ -286,8 +286,6 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9813 (no bump): `gh_permit`, `gh_done`, `gh_runs` and `gh_jobs` (daemon to portal, new rpc methods for the GitHub throttle
 // and ff-runs). An older portal answers them as unknown and the gh shim runs gh unthrottled (it fails open); an older daemon
 // never sends them.
-// w10758 (no bump): `gh_merge` (daemon to portal, a new rpc method: may this worker merge this pull request by hand). An older
-// portal answers it as unknown and the merge runs as before; an older daemon never sends it.
 // w10137 (no bump): `claudeSmoke` in the hello (optional: an older portal ignores it), `claude_smoke`, sent only to a
 // daemon that offered `claudeSmoke`, answered by `claude_smoke_result`, which an older portal never asks for and drops.
 // w10073 (no bump): `ffuQueued?: number[]` on `welcome` and `resumable` (portal to daemon, optional): priority ranks of
@@ -329,9 +327,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
 // w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
-// w10758 (no bump): `gh/merge` (daemon to portal, new, asked by the gh shim): may this worker merge this pull request now. An older
-// daemon or portal does not know the question and the merge goes through, as before.
-const DECIDED = { protocol: 9, fingerprint: '4e292b15f954fc53' };
+// w11336 (no bump): `gh_merge` removed (pair testing retired). An older daemon still sending `gh_merge` gets "not available to
+// this session" and fails open so merges proceed as before; an older portal never receives it from a new daemon.
+const DECIDED = { protocol: 9, fingerprint: '54182efb559f8347' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
