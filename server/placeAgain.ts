@@ -1728,13 +1728,21 @@ export class PlaceAgain {
     return here.some((s) => !s.placeReleased) ? undefined : { why: 'no worker waits in it' };
   }
 
+  /** w10337: an idle worker's process says how long it has been idle and what keeps the early release (w10897) from it. */
+  private idleWhy(s: SessionInfo, sb: MachineSandbox, now: number): string {
+    const early = this.busyWhy(s, sb, now, true);
+    const moved = now - Date.parse(s.lightRetiredAt ?? '') < LIGHT_AGAIN_MS ? 'it lost a folder in the last hours' : undefined;
+    const why = [early === 'its process runs' ? undefined : early, moved].filter(Boolean).join('; ');
+    return `its process runs, idle for ${Math.max(0, Math.round((now - workedAt(s)) / 60_000))} min${why ? `: ${why}` : ''}`;
+  }
+
   /**
    * w10659: why a worker's light folder may not go, or undefined: its work is over, it left, or it is stopped with nothing about to start.
    * `early` (w10897): judged as if its idle process were stopped, and past a message that has waited long for anything but its computer to come back.
    */
   private busyWhy(s: SessionInfo, sb: MachineSandbox, now: number, early = false): string | undefined {
     const live = this.d.isLive(s.id);
-    if ((live || s.status !== 'stopped') && !(early && live && s.status === 'idle' && !s.queuedSend && !s.placeReleased && !this.d.workOver(s) && !this.d.keepLive(s.id))) return 'its process runs';
+    if ((live || s.status !== 'stopped') && !(early && live && s.status === 'idle' && !s.queuedSend && !s.placeReleased && !this.d.workOver(s) && !this.d.keepLive(s.id))) return !early && live && s.status === 'idle' ? this.idleWhy(s, sb, now) : 'its process runs';
     if (s.pendingPermissions.length) return 'it waits for a permission answer';
     if (this.placing.has(s.id)) return 'it is being placed';
     if (s.placeReleased && madeAfter(sb, s.placeReleased.at)) return undefined;

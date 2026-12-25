@@ -2465,7 +2465,8 @@ takes such work".
     ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists
     (measured, w10653), so the limit is worth the folders' clones and a stop to growth, not the caches' listed sizes.
   - Why a folder over the limit, or numbered above it, stays is in `list_machines` ("not deleted: ...", `PlaceAgain.lightKept`,
-    `unsaved` when it holds what is nowhere else) and in the journal when it changes ("these stay for now"). A refused one is
+    `unsaved` when it holds what is nowhere else) and in the journal when it changes ("these stay for now"); an idle
+    worker's says how long it is idle and what keeps it (worked in the last 30 min, a check-in, a job, a folder lost in the last 4 h; w10337). A refused one is
     asked again after 6 h, once its worker worked again, or at once after `PlaceAgain.retryLight`. One whose work waits for room to be seen to (w10896) is asked again after 1 h.
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way

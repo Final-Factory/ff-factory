@@ -2657,7 +2657,7 @@ export async function planInstallLeftovers(o: {
       const left = bytes - swept.bytes;
       const incLeft = Math.max(0, inc - swept.incrementalBytes);
       if (recent) {
-        if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
+        if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${[holding, running, recent].filter(Boolean).join(', ')}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
         else if (trimMode && (await warmest(countUntagged)) === e.name) {
