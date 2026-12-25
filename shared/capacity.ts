@@ -389,6 +389,8 @@ export interface RoomFit {
   ffuSlotsFull?: string;
   /** w7548 (ffuSlotFreeOf): its daemon reports an ffu build slot to take, or room to make one. */
   ffuSlotFree?: boolean;
+  /** w11318: ffu build slots still free to take (ffuSlotsToTake - ffuPlaced), or 0 while awaiting first slot report after daemon link. */
+  ffuSlotsFree?: number;
   /** w10898: its memory alone keeps new agents off it ("RAM 96% used"); such a computer is in no list of room. */
   memShort?: string;
   /** w4601: the ready players its shared player cache holds (machine/playerCache.ts); a pair leg prefers the computer with its commit's. */
@@ -564,8 +566,11 @@ function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: num
 /** Whether a computer was ruled out by startedBuildsShortOf, that is for disk kept for builds already started (w10337). */
 export const isStartedBuildsWhy = (why: string): boolean => /\bGB for the FFU builds already started there\b/.test(why);
 
-export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): string | undefined {
-  if (!r) return undefined;
+/** w11318: reason used when a daemon that reports ffu build slots has just linked and has not sent its first slot report yet. */
+export const FFU_SLOTS_UNKNOWN_WHY = 'its daemon has not reported its ffu build slots since it linked, so they count as held until the first report arrives (w11318)';
+
+export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number, unknownAsFull = false): string | undefined {
+  if (!r) return unknownAsFull ? FFU_SLOTS_UNKNOWN_WHY : undefined;
   // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
   if (diskWaiterAsking(r)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r, freeBytes);
