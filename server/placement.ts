@@ -606,8 +606,7 @@ export function pairCanFinish(places: readonly Computer[], prefs: PlacementPrefs
   const want = needs?.map((n) => n.toLowerCase());
   const up = places.filter((p) => p.online && !hold.has(p.id) && (!want?.length || want.includes(p.id.toLowerCase())));
   const fit = Object.fromEntries(up.map((p) => [p.id, fitOf(p)]));
-  const one = { ...w, pair: { ...w.pair!, legs: 1 } };
-  return !pairRoom(w, up.map((p) => p.id).filter((id) => !unfitWhy(one, id, fit, needs)), fit).short;
+  return !pairRoom(w, up.map((p) => p.id).filter((id) => !unfitWhy(w, id, fit, needs)), fit).short;
 }
 
 /**
@@ -644,12 +643,11 @@ export function pairNoPlacement(places: readonly Computer[], prefs: PlacementPre
   if (!w.pair || w.pair.started || w.pair.steam) return undefined;
   const hold = holdOnly(prefs);
   const fit = Object.fromEntries(places.map((p) => [p.id, fitOf(p)]));
-  const one = { ...w, pair: { ...w.pair, legs: 1 } };
   const ok: string[] = [];
   const out: string[] = [];
   for (const p of places) {
     const held = hold.get(p.id);
-    const why = !p.online ? 'offline' : held !== undefined && !holdLetsThrough(exceptOf(prefs, p.id), w.id) ? `held (${held})` : unfitWhy(one, p.id, fit, undefined);
+    const why = !p.online ? 'offline' : held !== undefined && !holdLetsThrough(exceptOf(prefs, p.id), w.id) ? `held (${held})` : unfitWhy(w, p.id, fit, undefined);
     if (why) out.push(`${p.id}: ${why}`);
     else ok.push(p.id);
   }
@@ -1244,7 +1242,7 @@ export const roomIds = (r: RoomNow, kind: NeedKind, priority?: WorkPriority, wor
 ];
 
 /** The computers with room that `w` can take (w1944): roomIds for its kind and priority, within `needs`, less those it cannot run on, each with why. */
-export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & Partial<Pick<WorkItem, 'repo'>> & { id?: string }, needs?: readonly string[], share?: { ffuPassed?: readonly { id: string; why: string }[] }): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
+export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> & Partial<Pick<WorkItem, 'repo'>> & { id?: string }, needs?: readonly string[], share?: { ffuPassed?: readonly { id: string; why: string }[]; eachLeg?: boolean }): { ids: string[]; unfit: { id: string; why: string }[]; short?: string } {
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
@@ -1264,7 +1262,9 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
     ids.splice(0, ids.length, ...ffu.ids);
   }
   // w1945: a pair run has room only where enough computers it fits have room at once, one per leg; fewer are no room for it.
-  const short = w.pair ? pairRoom(w, ids, r.fit).short : undefined;
+  // w11350: eachLeg returns every individual computer that fits a leg of w without mutating w.pair.legs to 1 (which would
+  // trigger the 1-leg no-Mac rule on a 2-leg pair).
+  const short = w.pair && !share?.eachLeg ? pairRoom(w, ids, r.fit).short : undefined;
   return short ? { ids: [], unfit, short } : { ids, unfit };
 }
 
