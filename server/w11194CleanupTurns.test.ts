@@ -70,7 +70,7 @@ function plantShut(dir: string, held?: string): boolean {
     if (held) fs.mkdirSync(path.join(dir, held));
   } else {
     fs.mkdirSync(held ? path.join(dir, held) : dir, { recursive: true });
-    fs.chmodSync(dir, 0);
+    fs.chmodSync(dir, held ? 0o300 : 0); // with something in it, all but the right to list
   }
   try {
     fs.readdirSync(dir);
