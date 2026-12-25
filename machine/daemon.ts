@@ -1943,7 +1943,7 @@ export class Daemon {
       onEvent: (text) => this.send({ type: 'sandbox_event', text: `Leftover processes: ${text}` }),
       afterKill: () => this.slots.tick(),
       personPlay: () => this.personSettings.enabled,
-      nodeOrphans: () => nodeOrphanMode(),
+      nodeOrphans: () => nodeOrphanMode(process.env.FF_NODE_ORPHANS, cfg.id),
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
@@ -10304,7 +10304,7 @@ if (isMainModule(import.meta.filename)) {
   useHomeWalkLog((line) => log(line));
   // w6784: a probe kind whose last one is stuck past its kill (a WMI hang) is not piled up on; FF_PROBE_GUARD=off|warn|enforce.
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
-  log(`node orphans: ${nodeOrphanMode()} (w11174)`);
+  log(`node orphans: ${nodeOrphanMode(process.env.FF_NODE_ORPHANS, cfg.id)} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end (server/gitTree.ts).
   markDaemonGit(cfg.root);
