@@ -240,6 +240,8 @@ export interface RunJob {
   conclusion: string | null;
   /** The runner it ran on; empty for a job that never started (cancelled before a runner took it). */
   runnerName: string;
+  /** w11392: when the job started on its runner, to tell a timeout-minutes hang from a manual cancel. */
+  startedAt?: string | null;
   completedAt: string | null;
   runAttempt?: number;
   steps?: { name: string; status?: string; conclusion: string | null }[];
@@ -251,6 +253,7 @@ export function parseJobs(body: unknown): RunJob[] {
   for (const raw of Array.isArray(obj(body)?.jobs) ? (obj(body)!.jobs as unknown[]).slice(0, 100) : []) {
     const j = obj(raw);
     if (!j || typeof j.name !== 'string' || typeof j.status !== 'string') continue;
+    const started = typeof j.started_at === 'string' && Number.isFinite(Date.parse(j.started_at)) ? new Date(Date.parse(j.started_at)).toISOString() : undefined;
     const done = typeof j.completed_at === 'string' && Number.isFinite(Date.parse(j.completed_at)) ? new Date(Date.parse(j.completed_at)).toISOString() : null;
     const steps = Array.isArray(j.steps)
       ? (j.steps as unknown[])
@@ -268,6 +271,7 @@ export function parseJobs(body: unknown): RunJob[] {
       status: j.status,
       conclusion: typeof j.conclusion === 'string' ? j.conclusion : null,
       runnerName: typeof j.runner_name === 'string' ? j.runner_name : '',
+      ...(started ? { startedAt: started } : {}),
       completedAt: done,
       ...(typeof j.run_attempt === 'number' && Number.isInteger(j.run_attempt) && j.run_attempt > 0 ? { runAttempt: j.run_attempt } : {}),
       ...(steps !== undefined ? { steps } : {}),
