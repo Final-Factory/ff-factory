@@ -271,12 +271,12 @@ test('a test repository with a worktree beside it goes as the folder that holds 
   assert.ok(fs.existsSync(path.join(g.sup, '.git', 'worktrees', 'wt', 'modules', 'sub', 'HEAD')));
   const before = files(g.all);
   // Only named while groups are off, once, and nothing in it goes alone.
-  assert.deepEqual(await w.pass(), []);
-  await w.pass();
+  assert.deepEqual(await w.pass({ groups: false }), []);
+  await w.pass({ groups: false });
   assert.equal(w.log.filter((l) => /would set aside .*19 \(/.test(l)).length, 1, w.log.join('\n'));
   assert.deepEqual(files(g.all), before);
   w.s.now += NEEDED_MS + 1000;
-  const [moved, ...rest] = await w.pass({ groups: true });
+  const [moved, ...rest] = await w.pass(); // groups are on by default
   assert.deepEqual([moved?.dir, rest], [g.all, []], w.log.join('\n'));
   assert.deepEqual(files(moved!.to!), before);
   fs.renameSync(moved!.to!, g.all);
@@ -353,9 +353,9 @@ test('one that goes alone from a folder of worktrees is not taken for one put ba
   const w = world(t);
   const g = sideBySide(w);
   const lone = w.repo('p/19/lone');
-  assert.deepEqual(await w.pass(), []); // the folder is named, and lone with it
+  assert.deepEqual(await w.pass({ groups: false }), []); // the folder is named, and lone with it
   w.s.now += NEEDED_MS + 1000;
-  assert.deepEqual((await w.pass()).map((x) => x.dir), [lone], w.log.join('\n'));
+  assert.deepEqual((await w.pass({ groups: false })).map((x) => x.dir), [lone], w.log.join('\n'));
   w.s.now += NEEDED_MS + 1000;
   await w.pass({ act: false, groups: true });
   const users = w.s.users;

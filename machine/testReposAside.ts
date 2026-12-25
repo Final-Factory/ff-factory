@@ -80,9 +80,9 @@ const REPO = 'repo';
 
 /**
  * Whether a folder that holds a test repository and its worktrees side by side is moved whole, or only named in the log. One rename, so
- * the way back is one move as well. Off until the log of real passes has shown what it finds.
+ * the way back is one move as well. On since the log of three passes on BEAST named six such folders, all a test's (w11400).
  */
-export const GROUPS_DEFAULT = false;
+export const GROUPS_DEFAULT = true;
 
 /** Every object of one git folder, byte for byte (latin1). */
 export type ReadObjects = (gitDir: string) => Promise<string>;
