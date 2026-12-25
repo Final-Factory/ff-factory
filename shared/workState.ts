@@ -46,7 +46,7 @@ import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Reque
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
-import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
+import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 
@@ -1068,14 +1068,21 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
   if (extra) queue.push({ key: extra.w.id, w: extra.w, wanted: extra.wanted });
   queue.sort((a, b) => PRIORITY_RANK[asWorkPriority(a.w.priority) ?? 'normal'] - PRIORITY_RANK[asWorkPriority(b.w.priority) ?? 'normal'] || a.w.createdAt.localeCompare(b.w.createdAt) || a.key.localeCompare(b.key));
   const left = new Map(Object.entries(f.roomSlots));
+  // w11318: track free ffu build slots per machine across the pass so one free slot is not handed to several queued FFU requests.
+  const ffuLeft = new Map<string, number>();
+  for (const [id, fit] of Object.entries(f.roomFit ?? {})) {
+    if (fit.ffuSlotsFree !== undefined) ffuLeft.set(id, fit.ffuSlotsFree);
+  }
   const takers = new Map<string, string[]>();
   const out = new Map<string, RoomShare>();
   for (const e of queue) {
     const { kind, fits } = roomFor(e.w, f, e.wanted, false);
     // A computer without a count (a room list a test or an older reader gave) takes every one.
     const n = (id: string) => left.get(`${kind}:${id}`) ?? Infinity;
-    // w7548: FFU work takes room left on a computer with an ffu slot to take before room on one whose slots are all held.
-    const left0 = fits.filter((id) => n(id) > 0);
+    const isFfu = !e.w.pair && isFfuCargoWork(e.w);
+    // w7548/w11318: FFU work takes room left on a computer with an ffu slot to take before room on one whose slots are all held,
+    // and respects remaining ffu build slots handed out earlier in this pass.
+    const left0 = fits.filter((id) => n(id) > 0 && (!isFfu || (ffuLeft.get(id) ?? Infinity) > 0));
     const ffu = e.w.pair ? { ids: left0, passed: [] } : ffuSlotsPass(e.w, left0, f.roomFit);
     const open = ffu.ids.sort((a, b) => n(b) - n(a));
     const passed = ffu.passed.length ? { ffuPassed: ffu.passed } : {};
@@ -1085,6 +1092,7 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
       for (const id of pick) {
         const k = `${kind}:${id}`;
         if (left.has(k)) left.set(k, left.get(k)! - 1);
+        if (isFfu && ffuLeft.has(id)) ffuLeft.set(id, ffuLeft.get(id)! - 1);
         takers.set(k, [...(takers.get(k) ?? []), e.w.id]);
       }
       out.set(e.key, { gets: pick[0], ahead: [], ...passed });

@@ -7703,6 +7703,58 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * restart, which ends the start itself, drops it too.
    */
   private readonly agentStarting = new Map<string, string>();
+  /**
+   * w11318: in-flight FFU build starts per machine (claim key -> lowercase machine id), held from the FFU slot check
+   * before the first await (createLightFolder / ffuShared / sandbox prep) until startWorker + linkWorker finish or fail.
+   * Prevents concurrent or same-pass starts from all claiming one free FFU build slot before a session exists.
+   */
+  private readonly ffuStarting = new Map<string, string>();
+  private ffuClaimSeq = 0;
+
+  /** w11318: how many in-flight FFU starts are currently claiming a build slot on `machineId`. */
+  private ffuStartingOn(machineId: string, excludeKey?: string): number {
+    const mid = placeId(machineId);
+    let n = 0;
+    for (const [k, m] of this.ffuStarting) if (m === mid && k !== excludeKey) n++;
+    return n;
+  }
+
+  /** w11318: synchronously reserve an in-flight FFU build slot on `machineId`; answer releases it once. */
+  private claimFfuStart(key: string, machineId: string): () => void {
+    this.ffuStarting.set(key, placeId(machineId));
+    let held = true;
+    return () => {
+      if (held) this.ffuStarting.delete(key);
+      held = false;
+    };
+  }
+
+  /**
+   * w11318: unified FFU build-slot admission check shared by automatic start (assessAutoDispatchNow),
+   * dispatcher start_agent (startAgentHeld), and post-await re-checks. Returns a refusal reason if
+   * `machineId` cannot accept a new FFU build worker right now (slots full, disk short, or awaiting
+   * first slot report after daemon link), or undefined when it can.
+   */
+  private ffuSlotProblem(
+    machineId: string,
+    w: Partial<Pick<WorkItem, 'id' | 'repo' | 'needs' | 'title' | 'brief' | 'pair' | 'diskCleanup'>> | undefined,
+    prompt: string | undefined,
+    places: readonly Computer[],
+    excludeFfuStart?: string,
+  ): string | undefined {
+    if (!w || w.pair || w.diskCleanup || !isFfuCargoWork(w, prompt)) return undefined;
+    const mid = placeId(machineId);
+    const p = places.find((x) => placeId(x.id) === mid);
+    if (p?.cargoShort) return p.cargoShort;
+    if (!excludeFfuStart) return p?.ffuSlotsFull;
+    const st = this.machines.statsOf(machineId);
+    const dr = this.machines.diskRoom(machineId);
+    const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
+    if (cs) return cs;
+    const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(machineId) && this.machines.expectsFfuSlots(machineId);
+    const placed = Math.max(0, (p?.ffuPlaced ?? 0) - (this.ffuStarting.get(excludeFfuStart) === mid ? 1 : 0));
+    return ffuSlotsFullOf(st?.ffuSlots, placed, dr?.freeBytes, dr?.warnGB, awaitingFfu);
+  }
 
   /**
    * w10922: takes request `id`'s one start, or throws when one is under way. Synchronous, so of two crossing starts exactly
@@ -10253,7 +10305,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
       if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.work.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
-      const ffuPlaced = ffuNext.length;
+      const ffuPlaced = ffuNext.length + this.ffuStartingOn(m.id);
       // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
       const freeSbs = new Set<string>();
       for (const s of sbs) if (this.free(s, m.id)) freeSbs.add(s.id);
@@ -10318,16 +10370,18 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(() => {
           const dr = this.machines.diskRoom(m.id);
           const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
-          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
+          // w11318: after a daemon that reports ffuSlots links, unknown slots count as held until its first report arrives.
+          const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(m.id) && this.machines.expectsFfuSlots(m.id);
+          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, awaitingFfu);
           if (full && isStartedBuildsWhy(full)) this.machines.ffuDiskHeld?.(m.id, `${full}${ffuNext.length ? `; no slot yet: ${ffuNext.join(', ')}` : ''}`);
           const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
-          const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : undefined;
+          const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),
             ...(full ? { ffuSlotsFull: full } : {}),
             ...(free ? { ffuSlotFree: true } : {}),
             ...(ffuPlaced ? { ffuPlaced } : {}),
-            ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : {}),
+            ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : awaitingFfu ? { ffuSlotsFree: 0 } : {}),
           };
         })(),
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
@@ -14158,11 +14212,26 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
       if (why) throw new AtAgentLimit(`${w?.id ?? 'this work'}: ${why}. Leave it Queued: it starts there, or on another computer, once an agent slot frees (w11131).`);
     };
     noSeat();
-    if (cargoOn && !w!.pair) {
-      const ffuPlace = computers.once(() => this.places()).find((p) => placeId(p.id) === placeId(cargoOn));
-      if (ffuPlace?.ffuSlotsFull) {
-        throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${ffuPlace.ffuSlotsFull}. Leave it Queued: it starts once an ffu build slot frees (w10073).`);
+    // w10073/w11318: unified FFU build-slot admission check + synchronous in-flight slot claim before any await.
+    let ffuClaimKey: string | undefined;
+    const noFfuSlot = (recheck = false) => {
+      if (!cargoOn || w!.pair) return;
+      const places = computers.once(() => this.places());
+      const why = this.ffuSlotProblem(cargoOn, { ...w!, needs }, a.prompt, places, recheck ? ffuClaimKey : undefined);
+      if (why) {
+        throw new FfuSlotsFull(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${why}. Leave it Queued: it starts once an ffu build slot frees (w10073).`);
       }
+    };
+    if (cargoOn && !w!.pair) {
+      noFfuSlot(false);
+      ffuClaimKey = `${w!.id}#${++this.ffuClaimSeq}`;
+      const releaseFfu = this.claimFfuStart(ffuClaimKey, cargoOn);
+      const prevRelease = claim.release;
+      claim.release = () => {
+        releaseFfu();
+        prevRelease();
+      };
+      computers.again();
     }
     // w4553, w5197: an ffu row that would edit files other ffu work in flight edits starts all the same, told so.
     let ffuShared: FfuClash[] = [];
@@ -14247,6 +14316,7 @@ ${w.repo ?? ''}
         if (pinErr) throw new Error(pinErr);
       }
       noSeat(); // again: other starts may have taken the seat while this one waited for its folder or sandbox
+      noFfuSlot(true); // w11318: again: a slot report or other start may have filled ffu build slots while waiting for folder/sandbox
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
@@ -14286,7 +14356,11 @@ ${w.repo ?? ''}
       await null;
       return finish(plan);
     }
-    if (role !== 'dispatcher') return finish(await plan.pending);
+    if (role !== 'dispatcher') {
+      const handed = await plan.pending;
+      computers.again();
+      return finish(handed);
+    }
     // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
     // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
     const label = w?.id ?? 'the agent';
@@ -14302,13 +14376,15 @@ ${w.repo ?? ''}
     claim.later = true;
     this.track(plan.pending).then(
       (h) => {
-        claim.release();
+        computers.again();
         try {
           const text = finish(h);
           console.log(`start_agent (w5278): ${text}`);
           if (text.startsWith('Created agent')) failed(new Error(text));
         } catch (e) {
           failed(e);
+        } finally {
+          claim.release();
         }
       },
       (e) => {
@@ -14403,11 +14479,12 @@ ${w.repo ?? ''}
         const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
         if (fitting.short) unfitReasons.push(fitting.short);
 
+        const allPlaces = workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places();
         for (const id of fitting.ids) {
           if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt, id)) continue;
           if (this.awayProblem(id, fresh)) continue;
           if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-          if (isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.diskCleanup && (() => { const dr = this.machines.diskRoom(id); return cargoShortOf(dr?.freeBytes, dr?.warnGB); })()) continue;
+          if (this.ffuSlotProblem(id, { ...fresh, needs: kind }, prompt, allPlaces)) continue;
           if (this.reservedProblem(id, fresh)) continue;
           if (this.timedPinProblem(id, timed)) continue;
           if (pinRefusal(fresh.id, pin, id)) continue;
@@ -14463,8 +14540,8 @@ ${w.repo ?? ''}
         this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
         return 'handled';
       } catch (e) {
-        // w11131: the starts planned with it took the seats: a request already Queued stays so until the next slot frees.
-        if (e instanceof AtAgentLimit && trigger === 'capacity_freed') {
+        // w11131/w11318: starts planned with it took the seats or ffu build slots: a request already Queued stays so until the next frees.
+        if ((e instanceof AtAgentLimit || e instanceof FfuSlotsFull) && trigger === 'capacity_freed') {
           this.autoDispatch.recordLiveOutcome(fresh.id, 'queued', e.message);
           return 'handled';
         }
@@ -14493,6 +14570,8 @@ ${w.repo ?? ''}
 
 /** w11131: start_agent's refusal on a computer at its agent limit. */
 class AtAgentLimit extends Error {}
+/** w11318: start_agent's refusal on a computer whose ffu build slots are full or not yet reported after linking. */
+class FfuSlotsFull extends Error {}
 
 /** w10922: a start's hold on its request; `later`: the start goes on after its answer and releases it itself. */
 interface StartClaim {

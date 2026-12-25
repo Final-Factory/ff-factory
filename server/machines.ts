@@ -1711,6 +1711,18 @@ export class MachineManager {
 
   /** w10899: each machine's last slot report as its daemon sent it, before its count is applied. */
   private readonly ffuReports = new Map<string, FfuSlotsReport>();
+  /** w11318: machines that have sent at least one ffuSlots report in this portal lifetime. */
+  private readonly seenFfuReport = new Set<string>();
+
+  /**
+   * w11318: whether machine `id` is expected to send ffu build slot reports after linking (worker-root installs,
+   * machines with a configured ffu slot count, or any machine that has reported ffuSlots before). Until its first
+   * slot report arrives after linking, unknown slots on such a machine count as held.
+   */
+  expectsFfuSlots(id: string): boolean {
+    const m = this.store.machines.get(id);
+    return !!m && (!!m.root || !!m.ffuSlotCount || this.seenFfuReport.has(id));
+  }
   private limitedFfu(id: string, r: FfuSlotsReport): FfuSlotsReport {
     return limitFfuReport(r, ffuSlotCountOf(this.store.machines.get(id)));
   }
@@ -3909,6 +3921,8 @@ export class MachineManager {
       c.reject(new Error(`${id} went offline before it answered the Claude smoke check`));
     }
     this.ffuReports.delete(id);
+    // w11318: on reconnect its first slot report may show free slots after unknown-counted-as-held; mark false so noteFfuTakes wakes queued FFU work.
+    if (this.ffuTakes.has(id)) this.ffuTakes.set(id, false);
     this.pageCaps.delete(id);
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
@@ -4527,8 +4541,10 @@ export class MachineManager {
       case 'stats': {
         // w10397: a listing that failed (or a daemon that just restarted) sends no slot report. That read as "not known, so not
         // full", and FFU work went to a computer whose slots were all held: the last report stands meanwhile.
+        if (msg.ffuSlots) this.seenFfuReport.add(id);
         const raw = keptFfuReport(msg.ffuSlots, this.ffuReports.get(id), Date.now());
         if (raw) this.ffuReports.set(id, raw);
+        else if (this.expectsFfuSlots(id)) this.ffuTakes.set(id, false);
         const ffuSlots = raw && this.limitedFfu(id, raw); // w10899: under its count, also from a daemon that does not know it
         const stats: MachineStats = { ...msg.stats, ...(msg.unity ? { unity: msg.unity } : {}), ...(msg.benchLock ? { benchLock: msg.benchLock } : {}), ...(msg.benchQueue ? { benchQueue: msg.benchQueue } : {}), ...(msg.bench ? { bench: msg.bench } : {}), ...(msg.personPlay ? { personPlay: msg.personPlay } : {}), ...(msg.playerCache ? { playerCache: msg.playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(msg.ciMemory ? { ciMemory: msg.ciMemory } : {}), at: new Date().toISOString() };
         // w1894: a person's game starting or ending there is logged once (portal_logs shows it)
