@@ -65,10 +65,11 @@ export function isOpenConsoleEmbedding(p: Pick<Proc, 'name' | 'cmd'>): boolean {
 
 /**
  * True when `parent` is the DCOM launcher `svchost.exe -k DcomLaunch`.
- * Non-elevated `ffprocs` / WMI cannot read a `SYSTEM`-owned `svchost.exe`'s command line (`cmd === ""`),
- * so when `cmd` is blank we accept `name === 'svchost.exe'` (DCOM is the only `svchost.exe` that spawns
- * `OpenConsole.exe -Embedding`, and the kernel probe still proves 0 ConDrv handles and 0 visible windows).
- * Whenever `cmd` is readable, it must carry `-k DcomLaunch`.
+ * Non-elevated `ffprocs` / WMI cannot read a `SYSTEM`-owned `svchost.exe`'s command line (raw `cmd === ""`),
+ * and `procsOf` in `machine/unity.ts` falls back empty `cmd` to `r.name` (`"svchost.exe"`).
+ * So when `cmd` is blank or just `"svchost.exe"` we accept `name === 'svchost.exe'` (DCOM is the only
+ * `svchost.exe` that spawns `OpenConsole.exe -Embedding`, and the kernel probe still proves 0 ConDrv
+ * handles and 0 visible windows). Whenever a full command line is readable, it must carry `-k DcomLaunch`.
  */
 export function isDcomLaunchParent(parent: Pick<Proc, 'name' | 'cmd'> | undefined): boolean {
   if (!parent) return false;
@@ -76,7 +77,7 @@ export function isDcomLaunchParent(parent: Pick<Proc, 'name' | 'cmd'> | undefine
   const cmd = (parent.cmd ?? '').trim();
   const isSvc = name === 'svchost.exe' || /(?:^|[\s"'\\/])svchost\.exe(?:["'\s]|$)/i.test(cmd);
   if (!isSvc) return false;
-  return cmd === '' || /-k\s+dcomlaunch\b/i.test(cmd);
+  return cmd === '' || cmd.toLowerCase() === 'svchost.exe' || /-k\s+dcomlaunch\b/i.test(cmd);
 }
 
 /**
