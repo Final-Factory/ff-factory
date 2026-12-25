@@ -265,7 +265,8 @@ async function needs(repo: string): Promise<string[]> {
   const config = await text(path.join(repo, '.git', 'config')).catch((e) => {
     if (!absent(e)) throw e;
     return text(path.join(repo, 'config')).catch((x) => {
-      if (!absent(x)) throw x;
+      // No bare repository's file: a worktree or a submodule (its .git is a file) with a folder of its own named `config`.
+      if (!absent(x) && (x as NodeJS.ErrnoException).code !== 'EISDIR') throw x;
       return '';
     });
   });
