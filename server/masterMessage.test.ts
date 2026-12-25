@@ -323,7 +323,7 @@ test('w10694: cellInternal serves /internal/master-outbox and /internal/master-r
       lastBody = body;
     },
     masterOutbox: (body) => outbox.answer(body),
-    masterReply: (body) => {
+    masterReply: async (body) => {
       const b = checkMasterReplyBody(body);
       return typeof b === 'string' ? { status: 400, body: { error: b } } : outbox.receiveReply(b);
     },

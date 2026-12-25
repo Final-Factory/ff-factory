@@ -63,6 +63,7 @@ on:
       - 'server/cleanup.test.ts'
       - 'server/w11008RareClones.test.ts'
       - 'server/w11022LocalRemotes.test.ts'
+      - 'server/w11039GitFailsOnce.test.ts'
       - 'server/w11039GitNotRun.test.ts'
       - 'server/w10337PausedClones.test.ts'
       - 'machine/pausedClones.ts'

@@ -337,7 +337,7 @@ daemon.json `"env"`.
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
 what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
 `off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
-header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
+header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
 commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
@@ -782,20 +782,27 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
-  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+  - **A closed worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
     `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
     worker's orphaned `node --test` was spared for its binary. That sweep
     still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
     what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
-    ancestry. A stopped worker's leftover is one whose own environment names that worker's session, this install root,
+    ancestry. A closed worker's leftover is one whose own environment names that worker's session, this install root,
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
-    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    or while a living process above or below it is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
     environment read judges nothing. Whose a process is: its `FF_SESSION_ID`; in a test run, which
     drops that one, `FF_TEST_OWNER` (`scripts/testEnv.ts`); with neither, on Linux, the agent scope it runs in, if this
-    daemon knows that worker. Only this pass reads the last two. Just before ending, a fresh listing must show the same tree, or it waits for the
-    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    daemon knows that worker. Only this pass reads the last two. **Closed, not only stopped**:
+    the worker must have been closed for 20 minutes without a break (`LEFTOVER.CLOSED_GRACE_MS`), which the daemon says
+    (`sessionNotClosed`) only while the portal is connected and has told it which workers may come back: none on an open or
+    waiting request, with a check-in, or in `mayReturn` (`server/machines.ts` `mayReturnOf`: a standing agent, a queued
+    message, a cut-off turn, a build's pause), and no agent host that may still run. Before SIGTERM, and again before
+    SIGKILL, a fresh listing must show the same tree (command and start time) and the worker still closed, or it waits for
+    the next look; `log` makes the first of these checks too. Limits: work is seen by CPU time only, so a program that only waits
+    counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
+    says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
     on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
     `end`, or `off`. The mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { AbandonedGitFinder, FIRST_SUMMARY_MS, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import type { Proc } from '../machine/unity.ts';
@@ -126,6 +126,29 @@ test('w11147: log (the default) names each once after the grace, and ends nothin
   s.now += SUMMARY_EVERY_MS;
   await f.tick();
   assert.match(s.lines.at(-1)!, /5 look\(s\), 3 found/);
+});
+
+test('w11147: the first summary comes soon after a start, none found included, and says when the files were looked for', async () => {
+  const { s, f } = finder('log');
+  await f.tick();
+  s.now += FIRST_SUMMARY_MS - 1;
+  s.procs = [LEFT[0]!];
+  await f.tick();
+  assert.deepEqual(s.lines, []);
+  s.now += 1;
+  await f.tick();
+  assert.deepEqual(s.lines, [`abandoned git: 3 look(s), 0 found since the last such line; 0 left-over file(s) in 0 clone(s) at ${new Date(s.now - 1).toISOString()} (log, w11147)`]);
+  s.now += SUMMARY_EVERY_MS - 1;
+  await f.tick();
+  assert.equal(s.lines.length, 1);
+  s.now += 1;
+  await f.tick();
+  assert.equal(s.lines.length, 2);
+  const busy = finder('log');
+  await busy.f.tick();
+  busy.s.now += FIRST_SUMMARY_MS;
+  await busy.f.tick();
+  assert.match(busy.s.lines.at(-1)!, /3 found since the last such line; left-over files not looked for yet \(log/);
 });
 
 test('w11147: off looks at nothing', async () => {
