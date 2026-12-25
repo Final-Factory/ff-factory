@@ -83,7 +83,7 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
 tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
 
-The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`): So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`).
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
@@ -798,7 +798,13 @@ it running, mid-turn or idle. The next daemon takes it back.
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
-    or while a living process above or below it is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    or while a living process above, below or beside it in its tree is of no worker, or while any program of the same closed
+    worker is still at work (so a busy program's idle helper is not ended every 20 minutes, w11355). Two narrow pre-`#2645`
+    cases are also handled (w11355): (1) the daemon's own node running the exact `server/hostWatch.test.ts` stand-in
+    scripts (`fakeHost` parent or orphaned `setInterval` child with no live parent, or a `setInterval` child whose only
+    live parent is a matched `fakeHost` parent), idle and older than 4 hours (`LEFTOVER.UNOWNED_TEST_AGE_MS`); and (2) a test `machine/agentHost.ts` (not in the
+    daemon folder) whose parent is gone, whose host folder lies under `<root>/tmp/ffa-<owner>/.../hosts/<id>` of a known
+    closed worker of this daemon, and whose host session is not live. A child seen for the first time counts as work for 5 minutes, and a failed
     environment read judges nothing. Whose a process is: its `FF_SESSION_ID`; in a test run, which
     drops that one, `FF_TEST_OWNER` (`scripts/testEnv.ts`); with neither, on Linux, the agent scope it runs in, if this
     daemon knows that worker. Only this pass reads the last two. **Closed, not only stopped**:

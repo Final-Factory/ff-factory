@@ -2,7 +2,9 @@
 import fs from 'node:fs';
 import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
+import { saveGhAppTokens } from '../machine/ghApp.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
+import { winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { looseState } from '../machine/looseCopy.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
@@ -56,6 +58,9 @@ const CHECKS = {
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),
   looseState,
+  saveGhAppTokens,
+  winHelperPrograms,
+  winHelperFlags,
   savePassMarker: (dir: string, m: PassMarker) => void (fs.existsSync(dir) && passMarkerFile(dir).save(m)),
   clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
   saveStaleAt: (dir: string, at: number) => void (fs.existsSync(dir) && staleAtFile(dir).save(at)),

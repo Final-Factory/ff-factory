@@ -334,6 +334,50 @@ export function macRefusedScenario(w: Pick<WorkItem, 'needs' | 'title' | 'brief'
 }
 
 /**
+ * w11350: whether a 1-leg pair run is refused on a Mac. A 1-leg pair run runs both the host and the multiplayer client on
+ * the same computer, and a Mac refuses a multiplayer client (the game repo's scripts/nightly/player_slots.py
+ * require_mac_client_ok, w665). On 2026-12-25 w11348 (a 1-leg MP pair run whose brief named no literal MP-* scenario id)
+ * was placed on m5/slot1, refused at preflight, and closed without running. Only FF_MAC_GPU_HANG_OK=<request> lifts it.
+ */
+export function macRefusedOneLeg(w: Pick<WorkItem, 'title' | 'brief' | 'notes'> & { pair?: Pick<WorkPair, 'legs'> }): boolean {
+  if (w.pair?.legs !== 1) return false;
+  return !MAC_CLIENT_OK_WORDS.test(macRuleWords(w));
+}
+
+/**
+ * w11350: phrases in a pair run's report saying the check itself did not run (platform blocker, preflight refusal, wrong
+ * computer, 0 scenarios run). Deliberately excludes a skipped build step during a real run ("build did not run",
+ * "did not run build_player.sh").
+ */
+const PAIR_NO_RUN_PATTERNS: readonly RegExp[] = [
+  /\bnot\s+run\s*\/\s*failed\b/i,
+  /\b(?:as|status|verdict)\s*:?\s*(?:\*\*)?not\s+run\b/i,
+  /(?:^|\n)\s*(?:[*_>-]\s*)*For\s+w\d+\s*:\s*(?:\*\*)?not\s+run\b/i,
+  /\b0\s+(?:scenarios?|runs?|checks?|pair\s+runs?)\s+(?:run|ran)\b/i,
+  /\bno\s+(?:scenarios?|checks?|pair\s+runs?)\s+(?:ran|were\s+run)\b/i,
+  /\bnothing\s+(?:ran|was\s+run|was\s+compared)\b/i,
+  /\b(?:the\s+)?(?:check|scenario|pair\s+run|mp\s+scenario|multiplayer\s+(?:check|scenario|run))\s+(?:did\s+not|didn['’]t|could\s+not|couldn['’]t|never)\s+run\b/i,
+  /\b(?:could\s+not|couldn['’]t|unable\s+to)\s+run\s+(?:the\s+|any\s+|a\s+)?(?:check|scenario|pair\s+run|mp\s+scenario|host|client|single-machine)\b/i,
+  /\bpreflight\s+refused\b|\brefused\s+launching\s+a\s+multiplayer\s+client\b|\bplatform\s+blocker\b/i,
+  /\bthis\s+computer\s+was\s+the\s+wrong\s+one\b/i,
+];
+
+/** Whether a pair run's report text says the check did not run (w11350). */
+export function pairReportDidNotRun(text: string | undefined): boolean {
+  const t = (text ?? '').trim();
+  if (!t) return false;
+  return PAIR_NO_RUN_PATTERNS.some((re) => re.test(t));
+}
+
+/** Whether pair run `w` closed without having run the check (w11350), so it must not count as a pair-run result. */
+export function pairDidNotRun(w: Pick<WorkItem, 'pair' | 'outcome' | 'done'> | undefined): boolean {
+  if (!w?.pair) return false;
+  if (w.pair.didNotRun) return true;
+  const texts = [w.outcome, ...Object.values(w.done ?? {}).map((d) => d.text ?? d.report)];
+  return texts.some((t) => pairReportDidNotRun(t));
+}
+
+/**
  * How long a computer must have had room before a request still Queued beside it is WRONG (w1944; a judgment): the capacity
  * ping waits a 30 s quiet spell and up to its 2-minute gap, then the dispatcher needs a turn. At 22:13:31 UTC on 2026-10-23
  * three sandboxes freed and list_work flagged 21 requests WRONG within seconds; the dispatcher had started three by 22:15.
@@ -1018,9 +1062,11 @@ export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'
   const pinned = !!named?.some((n) => n.toLowerCase() === id.toLowerCase()) && w.timedLeg?.platform !== timed;
   if ((timed === 'win32' || timed === 'darwin') && !pinned && f.platform && f.platform !== timed) return `${id} is not on ${timed === 'win32' ? 'Windows' : 'macOS'}, which its timed work names`;
   // w2282: a Mac fits a pair run, as its host only; pairRoom keeps the clients off Macs. w3697: unless every leg starts the
-  // MP scenario's host and its client on its own computer (macRefusedScenario), as w3669's legs did.
+  // MP scenario's host and its client on its own computer (macRefusedScenario), as w3669's legs did. w11350: a 1-leg pair
+  // run always runs both host and client on one computer, so it fits Windows and Linux only (never a Mac).
   const mp = f.platform === 'darwin' ? macRefusedScenario(w) : undefined;
   if (mp) return w.pair ? `${id} is a Mac, and each leg of this pair run starts ${mp}'s host and its client on its own computer: ${MAC_REFUSES_SCENARIO}` : `${id} is a Mac, which refuses the multiplayer client its MP scenario starts (w665)`;
+  if (f.platform === 'darwin' && macRefusedOneLeg(w)) return `${id} is a Mac, and a 1-leg pair run runs both the host and the client on one computer: a Mac refuses a multiplayer client (the game repo's scripts/nightly/player_slots.py require_mac_client_ok, w665; w11350): run it on Windows or Linux (or split into 2 legs with a non-Mac client)`;
   return undefined;
 }
 
@@ -1059,7 +1105,7 @@ export const PAIR_MAX_LEGS = 4;
  * its legs on at least two operating systems; a computer whose platform nobody reported counts toward the legs but not
  * toward a second operating system. Work that is no pair run fits on any one of them.
  */
-export function pairRoom(w: { pair?: WorkPair }, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined): { pick: string[]; short?: undefined } | { pick?: undefined; short: string } {
+export function pairRoom(w: { pair?: WorkPair; title?: string; brief?: string; notes?: WorkItem['notes'] }, ids: readonly string[], fit: Readonly<Record<string, RoomFit>> | undefined): { pick: string[]; short?: undefined } | { pick?: undefined; short: string } {
   const p = w.pair;
   if (!p) return ids.length ? { pick: [ids[0]] } : { short: 'no computer it fits has room' };
   // w2459: a pair that clicks the game's menus never takes a computer whose screen is locked (unfitWhy says why).
@@ -1094,9 +1140,10 @@ export function pairRoom(w: { pair?: WorkPair }, ids: readonly string[], fit: Re
   const macs = ids.filter((id) => os(id) === 'darwin');
   const rest = ids.filter((id) => os(id) !== 'darwin');
   const have = ids.length ? `only ${ids.join(', ')} ${ids.length > 1 ? 'have' : 'has'} room it fits` : 'no computer it fits has room';
+  const oneLegNoMac = p.legs === 1 && !MAC_CLIENT_OK_WORDS.test(macRuleWords({ title: w.title ?? '', brief: w.brief ?? '', notes: w.notes }));
   if (!p.crossOs) {
-    const pick = [...macs.slice(0, 1), ...rest].slice(0, p.legs);
-    if (pick.length < p.legs) return { short: p.legs === 1 ? `a pair run of 1 leg needs 1 computer with room, and ${have}` : `a pair run of ${p.legs} legs needs ${p.legs} computers with room at once, at most one of them a Mac (the host), and ${have}` };
+    const pick = (oneLegNoMac ? rest : [...macs.slice(0, 1), ...rest]).slice(0, p.legs);
+    if (pick.length < p.legs) return { short: p.legs === 1 ? `a pair run of 1 leg needs 1 Windows or Linux computer with room (not a Mac: runs both host and client on one computer, w11350), and ${have}` : `a pair run of ${p.legs} legs needs ${p.legs} computers with room at once, at most one of them a Mac (the host), and ${have}` };
     return { pick };
   }
   // Cross-OS: a Mac host when one has room, else one computer of each operating system first.
@@ -1139,8 +1186,8 @@ export function steamPairShort(p: WorkPair, machines: readonly { id: string; pla
       lacks.push(`${m.id} is signed in to ${steamAccountText(m.steam)}, the account ${seen.get(m.steam.accountId)} takes`);
       continue;
     }
-    if (m.platform === 'darwin' && macs >= 1) {
-      lacks.push(`${m.id} is a second Mac (a Mac only hosts, w665)`);
+    if (m.platform === 'darwin' && (p.legs === 1 || macs >= 1)) {
+      lacks.push(p.legs === 1 ? `${m.id} is a Mac (a 1-leg pair run runs host and client on one computer and a Mac refuses a multiplayer client, w665/w11350)` : `${m.id} is a second Mac (a Mac only hosts, w665)`);
       continue;
     }
     seen.set(m.steam.accountId, m.id);
@@ -1159,8 +1206,10 @@ export function steamFleetOf(machines: Iterable<{ id: string; platform?: string;
 /** Why a Steam pair run's fleet is short now (steamPairShort over steamFleetOf), or undefined. */
 export const steamShortIn = (machines: Iterable<Parameters<typeof steamFleetOf>[0] extends Iterable<infer M> ? M : never>) => (p: WorkPair) => steamPairShort(p, steamFleetOf(machines));
 
-/** Where a pair run that needs no cross-OS pair goes (w2282): any computers, a Mac only as the host. */
+/** Where a multi-leg pair run that needs no cross-OS pair goes (w2282): any computers, a Mac only as the host. */
 export const PAIR_ANY_OS = 'on any computers, any OS (a Mac only as the host, leg 1)';
+/** Where a 1-leg pair run goes (w11350): Windows or Linux only, since its one computer runs both host and client (a Mac refuses a multiplayer client, w665). */
+export const PAIR_ONE_LEG_OS = 'on Windows or Linux only (not a Mac: runs both host and client on one computer)';
 /**
  * The computers a not-yet-started pair run avoids only because a w2304 re-queue put them there before w4468: a leg's computer
  * where a person played (w1894), that was paused (w2443) or offline. Each keeps its computer out only while it lasts (the play
@@ -1189,7 +1238,7 @@ const PAIR_NOT_MACS = 'on computers that are not Macs';
  */
 export function repairText(w: Pick<WorkItem, 'constraints' | 'brief'> & { pair?: WorkPair }): boolean {
   if (!w.pair || w.pair.crossOs) return false;
-  const fix = (s: string | undefined) => s?.split(PAIR_NOT_MACS).join(PAIR_ANY_OS);
+  const fix = (s: string | undefined) => s?.split(PAIR_NOT_MACS).join(w.pair?.legs === 1 ? PAIR_ONE_LEG_OS : PAIR_ANY_OS);
   const c = fix(w.constraints), b = fix(w.brief) ?? w.brief;
   if (c === w.constraints && b === w.brief) return false;
   if (c !== undefined) w.constraints = c;
@@ -1227,7 +1276,7 @@ export const warmText = (warm: NonNullable<WorkPair['warm']>): string =>
 /** The computer of a sandbox ref ("machine/slotN"). */
 const refMachine = (ref: string): string => ref.split('/')[0];
 
-export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.legacyData ? `, ${PAIR_LEGACY} (${p.legacyData})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
+export const pairText = (p: WorkPair): string => `a pair run of ${p.legs} ${p.legs === 1 ? 'leg' : 'legs'}${p.crossOs ? `, cross-OS (${p.crossOs})` : `, ${p.legs === 1 ? PAIR_ONE_LEG_OS : PAIR_ANY_OS}`}${p.steam ? `, ${PAIR_STEAM} (${p.steam})` : ''}${p.menus && !p.steam ? `, only on computers whose screen is unlocked (it clicks the game's menus: ${p.menus})` : ''}${p.timed ? ', timed (exclusive tickets: not on a computer that takes no timed runs)' : ''}${p.split ? `, its peers spread (a Mac may host: ${p.split})` : ''}${p.legacyData ? `, ${PAIR_LEGACY} (${p.legacyData})` : ''}${p.avoid?.length ? `, not on ${p.avoid.join(' or ')}` : ''}`;
 
 /**
  * w6931: a requester's note that says outright the work needs a game sandbox ("needs game", "re-mark it needs game",

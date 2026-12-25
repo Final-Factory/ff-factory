@@ -70,7 +70,7 @@ import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, handUpWaitIn, holdsOf, lastOpenLine, orchestratorAskIn, standingTargetOf, personWaitIn, personWaitOn, questionShareKey, reportAt, reportWaitKey, requestWaitOf, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
-import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
+import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairDidNotRun, pairReportDidNotRun, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
 import { mentionsSteam, saysNoSteam, STEAM_NONE, STEAM_READ } from '../shared/steam.ts';
 import { mentionsMenus, MENUS_NONE, MENUS_READ, needsWindow, saysNone } from '../shared/desktop.ts';
 import type { HandBack } from './machinePause.ts';
@@ -6451,9 +6451,24 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const toldAfterHold = new Set(gates.filter((g) => g.afterHold && g.ref && cleared.includes(`${g.afterHold.text}. CI on ${g.ref} finished`)).map((g) => g.ref!));
     const cancelNote = cancelled ? this.cancelNotes(w, cancelRefs.filter((r) => !toldAfterHold.has(r))) : '';
     // w2057: a pair run's result travels with the resume (d558ba14 was told nothing of w1936's pass), and the run is marked
-    // told, so its close (pairFinished) does not send it again.
+    // told, so its close (pairFinished) does not send it again. w11350: a pair run that closed without running the check
+    // does not count as a result: tell the worker plainly that nothing was compared and to file the run again.
     const pairs = gates.filter((g) => g.kind === 'request' && g.on === 'report' && g.ref).map((g) => this.store.work.get(g.ref!.toLowerCase())).filter((p): p is WorkItem => !!p?.pair);
-    const results = pairs.map((p) => ({ p, r: this.pairResult(p, w.id) })).filter(({ r }) => !cleared.includes(r.split('\n')[0].slice(0, 80))).map(({ p, r }) => ` Pair run ${p.id}'s result: "${r}"`).join('');
+    const noRunPairs = new Set<string>([...pairs.filter((p) => pairDidNotRun(p)).map((p) => p.id), ...gates.flatMap((g) => g.pairDidNotRunBeside ?? [])]);
+    const results = pairs
+      .map((p) => ({ p, r: this.pairResult(p, w.id), noRun: pairDidNotRun(p) }))
+      .map(({ p, r, noRun }) =>
+        noRun
+          ? ` Pair run ${p.id} closed WITHOUT running the check (nothing was compared; it does NOT count as a pair-run result, w11350): "${r}". Do NOT treat this as a pass or fail or merge on it — call request_pair again to file a fresh pair run.`
+          : cleared.includes(r.split('\n')[0].slice(0, 80))
+            ? ''
+            : ` Pair run ${p.id}'s result: "${r}"`,
+      )
+      .join('');
+    const noRunBeside = [...noRunPairs].filter((id) => !pairs.some((p) => p.id === id));
+    const noRunNote = noRunBeside.length
+      ? ` Before that, pair run${noRunBeside.length > 1 ? 's' : ''} ${noRunBeside.join(', ')} closed WITHOUT running the check (nothing was compared; does NOT count as a pair-run result, w11350): do NOT merge on ${noRunBeside.length > 1 ? 'them' : 'it'} — call request_pair again to file a fresh pair run.`
+      : '';
     for (const p of pairs) {
       p.pair = { ...p.pair!, told: [...new Set([...(p.pair!.told ?? []), w.id])] };
       this.store.putWork(p);
@@ -6492,7 +6507,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const files = this.gatePublished(gates);
     // w5328: a deploy gate on another computer than the worker's own names where its check runs: the resume goes there.
     const on = deployResumeOn(gates, this.store.sessions.get(sid)?.machineId, [...this.store.machines.keys()]);
-    const note = `${lead}${back}${results}${legs}${reported}${siblings}${files}${yours}${ci ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${cancelNote}${earlier ? ` Before that, another of its CI waits failed: ${earlier}.` : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
+    const note = `${lead}${back}${results}${noRunNote}${legs}${reported}${siblings}${files}${yours}${ci && !noRunPairs.size ? ` Run ff-pr merge now${prs ? ` (${prs})` : ''}: it merges on green, or names the red run to read (gh run view <run> --log-failed) and fix.` : ''}${cancelNote}${earlier ? ` Before that, another of its CI waits failed: ${earlier}.` : ''}${deploy ? ' The deploy you waited for has happened: do the check that comes after it now (the live read, the health check), then report.' : ''}${on ? deployResumeNote(on) : ''} Carry on from where you left it.${held ? ` Your own check-in, which the block cancelled, is folded into this message; its note was: ${held.note}` : ''}`;
     w.resumeOn = on ? { machines: on, session: sid, why: `its blocked_on waited for ${on.join(', ')}'s daemon update`, at: this.now().toISOString() } : undefined;
     if (!this.wakeNow(sid, note, w.id)) {
       w.resumeOn = undefined;
@@ -7827,7 +7842,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (open) this.supersedePair(open, p, spent!);
       head = open
         ? `${open.id} (${spent}) is cancelled, and its legs no longer count for ${w.id}: filed ${p.id}, a retry, ${pairText(p.pair!)}, with fresh legs. Only ${p.id}'s report resumes you, never one from ${open.id}'s legs. The dispatcher starts its legs together, one new worker on each computer, as soon as that many computers have room at once.`
-        : `Filed ${p.id}, ${pairText(p.pair!)}${macRefusedScenario(p) ? `, no leg on a Mac (each leg starts ${macRefusedScenario(p)}'s host and client on its own computer; w3697)` : ''}, for ${w.id}. ${p.pair!.legs === 1 ? 'The dispatcher starts its one leg, a new worker that runs the host and the client on its own computer, as soon as one computer has room.' : "The dispatcher starts its legs together, one new worker on each computer, as soon as that many computers have room at once; each leg's first message says which leg it is and where the others are."}`;
+        : `Filed ${p.id}, ${pairText(p.pair!)}${macRefusedScenario(p) ? `, no leg on a Mac (each leg starts ${macRefusedScenario(p)}'s host and client on its own computer; w3697)` : ''}, for ${w.id}. ${p.pair!.legs === 1 ? 'The dispatcher starts its one leg, a new worker on Windows or Linux that runs the host and the client on its own computer, as soon as a Windows or Linux computer has room.' : "The dispatcher starts its legs together, one new worker on each computer, as soon as that many computers have room at once; each leg's first message says which leg it is and where the others are."}`;
     }
     if (named.length && p.pair && !p.pair.started) {
       citeAvoid(p, named, a.avoid_why);
@@ -8516,7 +8531,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const brief = clip(
       [
         // w6458: PAIR_FILED_BY joins the worker's brief to FF Factory's words, so pairAskWords can take the worker's part back.
-        `${x.brief}${PAIR_FILED_BY}${sessionId} on ${w.id} (w1945, request_pair): ${pairText(pair)}. ${pair.legs === 1 ? 'Its one leg starts alone, a worker in a game sandbox that runs the host and the client on its own computer (start_agent with sandbox alone);' : 'Its legs start together, one worker in a game sandbox on each computer (start_agent with pair_sandboxes);'} ${PLAYERS_IN_SANDBOX} each leg's first message says which leg it is and where the others are, and message_pair reaches them. ${w.id}'s worker is Blocked on this request's report: the host leg (leg 1) reports the result with a line "For ${w.id}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), and every leg ends with DONE once the run is over. Do not merge ${w.id}'s pull request: its own worker does.${pair.legacyData ? ` ${LEGACY_INTEGRITY_CHECK}` : ''}${x.retryOf ? ` This is a retry of ${x.retryOf}, whose legs did not deliver the result (w2041)${x.avoid?.length ? `: no leg goes on ${x.avoid.join(' or ')}, where one failed` : ''}; start it fresh, nothing of ${x.retryOf}'s legs carries over.` : ''}${warm ? ` ${warmText(warm)}` : ''}`,
+        `${x.brief}${PAIR_FILED_BY}${sessionId} on ${w.id} (w1945, request_pair): ${pairText(pair)}. ${pair.legs === 1 ? 'Its one leg starts alone, a worker in a game sandbox on Windows or Linux (never a Mac: a Mac refuses a multiplayer client, w665/w11350) that runs the host and the client on its own computer (start_agent with sandbox alone);' : 'Its legs start together, one worker in a game sandbox on each computer (start_agent with pair_sandboxes);'} ${PLAYERS_IN_SANDBOX} each leg's first message says which leg it is and where the others are, and message_pair reaches them. ${w.id}'s worker is Blocked on this request's report: the host leg (leg 1) reports the result with a line "For ${w.id}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), and every leg ends with DONE once the run is over. Do not merge ${w.id}'s pull request: its own worker does.${pair.legacyData ? ` ${LEGACY_INTEGRITY_CHECK}` : ''}${x.retryOf ? ` This is a retry of ${x.retryOf}, whose legs did not deliver the result (w2041)${x.avoid?.length ? `: no leg goes on ${x.avoid.join(' or ')}, where one failed` : ''}; start it fresh, nothing of ${x.retryOf}'s legs carries over.` : ''}${warm ? ` ${warmText(warm)}` : ''}`,
       ].join('\n'),
       8000,
     );
@@ -8569,9 +8584,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return open.find((x) => !commit || !x.pair?.commit || sameCommit(x.pair.commit, commit)) ?? open[0];
   }
 
-  /** The finished (done) pair runs of pull request `pr`, newest first (w2057). */
+  /** The finished (done) pair runs of pull request `pr` that actually ran (w2057, w11350), newest first. */
   private finishedPairsOf(pr: string): WorkItem[] {
-    return [...this.store.work.values()].filter((x) => x.pair && x.status === 'done' && samePr(pairPrOf(x), pr)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return [...this.store.work.values()].filter((x) => x.pair && x.status === 'done' && !pairDidNotRun(x) && samePr(pairPrOf(x), pr)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   /**
@@ -8693,6 +8708,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   private pairFinished(p: WorkItem): string[] {
     if (!p.pair) return [];
     const pr = pairPrOf(p);
+    const noRun = pairDidNotRun(p);
     const told = new Set(p.pair.told ?? []);
     const out: string[] = [];
     for (const { w: r, why } of this.pairServes(p)) {
@@ -8700,17 +8716,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       told.add(r.id);
       if (gatesOf(r).some((g) => g.kind === 'request' && g.ref === p.id)) continue;
       const sid = newestFirst(r).find((s) => this.store.sessions.get(s)?.kind === 'worker');
-      const note = `[ledger] Pair run ${p.id} "${clip(p.title, 100)}"${pr ? ` of ${pr}` : ''} has finished (w2057; ${why}). Its result: "${this.pairResult(p, r.id)}". Carry on with ${r.id} from it now (merge on its pass, fix on its fail): nothing else runs it, and a request_pair for the same pull request and commit answers with this result.${this.gatePublished([{ kind: 'request', ref: p.id, what: '', at: '', by: '' }])}`;
+      const note = noRun
+        ? `[ledger] Pair run ${p.id} "${clip(p.title, 100)}"${pr ? ` of ${pr}` : ''} closed WITHOUT running the check (w11350; ${why}; nothing was compared, so it does NOT count as a pair-run result). Report: "${this.pairResult(p, r.id)}". Do NOT treat this as a pass or fail or merge ${r.id} on it — call request_pair again to file a fresh pair run.`
+        : `[ledger] Pair run ${p.id} "${clip(p.title, 100)}"${pr ? ` of ${pr}` : ''} has finished (w2057; ${why}). Its result: "${this.pairResult(p, r.id)}". Carry on with ${r.id} from it now (merge on its pass, fix on its fail): nothing else runs it, and a request_pair for the same pull request and commit answers with this result.${this.gatePublished([{ kind: 'request', ref: p.id, what: '', at: '', by: '' }])}`;
       const woke = !!sid && this.wakeNow(sid, note, r.id);
       if (woke) this.noteResume(r, sid!, note);
-      else this.toDispatcher(`[ledger] Pair run ${p.id}${pr ? ` of ${pr}` : ''} finished, and ${r.id} "${clip(r.title, 80)}" (${why}) has no worker to tell: start it (start_agent with work_id "${r.id}") with the result: "${clip(this.pairResult(p, r.id), 600)}" (w2057).${this.gatePublished([{ kind: 'request', ref: p.id, what: '', at: '', by: '' }])}`);
-      this.stamp(r, `ledger: pair run ${p.id}${pr ? ` of ${pr}` : ''} finished (${why}); ${woke ? `its worker ${sid} was resumed with the result` : 'no worker of it could be resumed: the dispatcher was told'} (w2057)`);
+      else this.toDispatcher(noRun ? `[ledger] Pair run ${p.id}${pr ? ` of ${pr}` : ''} closed WITHOUT running the check (w11350; nothing was compared), and ${r.id} "${clip(r.title, 80)}" (${why}) has no worker to tell: start it (start_agent with work_id "${r.id}") to re-file request_pair (report: "${clip(this.pairResult(p, r.id), 600)}").` : `[ledger] Pair run ${p.id}${pr ? ` of ${pr}` : ''} finished, and ${r.id} "${clip(r.title, 80)}" (${why}) has no worker to tell: start it (start_agent with work_id "${r.id}") with the result: "${clip(this.pairResult(p, r.id), 600)}" (w2057).${this.gatePublished([{ kind: 'request', ref: p.id, what: '', at: '', by: '' }])}`);
+      this.stamp(r, `ledger: pair run ${p.id}${pr ? ` of ${pr}` : ''} ${noRun ? 'closed without running (nothing was compared; w11350)' : 'finished'} (${why}); ${woke ? `its worker ${sid} was resumed${noRun ? ' to file the run again' : ' with the result'}` : 'no worker of it could be resumed: the dispatcher was told'} (${noRun ? 'w11350' : 'w2057'})`);
       this.store.putWork(r);
       out.push(r.id);
     }
     p.pair = { ...p.pair, told: [...told] };
     this.store.putWork(p);
-    if (out.length) console.log(`pair run (w2057): ${p.id} finished; told ${out.join(', ')}`);
+    if (out.length) console.log(`pair run (${noRun ? 'w11350 no-run' : 'w2057'}): ${p.id} finished; told ${out.join(', ')}`);
     return out;
   }
 
@@ -10265,9 +10283,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.status = 'done';
     w.stalled = undefined;
     w.outcome = report || `done (its worker ${sid} said DONE)`;
+    const noRunPair = !!w.pair && (pairReportDidNotRun(report) || pairReportDidNotRun(w.handoff?.text) || pairDidNotRun(w));
+    if (noRunPair) w.pair = { ...w.pair!, didNotRun: true };
     const said = Object.keys(doneOf(w));
     const parts = said.length > 1 ? ` (its workers ${said.join(', ')} each said DONE)` : '';
-    this.stamp(w, `closed as done: ${how}${parts}. Its report: ${report}`);
+    this.stamp(w, `closed as done${noRunPair ? ' without running (nothing was compared; does not count as a pair-run result, w11350)' : ''}: ${how}${parts}. Its report: ${report}`);
     this.store.putWork(w);
     const audience = [...w.requesters, ...also.filter((r) => !isFor(w, r.userId))];
     this.toPeople(audience, `[ledger] ${w.id} "${clip(w.title, 100)}" (${names(w.requesters)}'s) closed as done: ${how}. Its report: "${clip(report, 200)}"`);
@@ -12597,7 +12617,22 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const ranLongRefs = [...why.matchAll(RAN_LONG_RE)].map((m) => m[1]);
     const resultBy = new Set(gone.filter((g) => g.kind === 'ci' && (!g.ref || !cRefs.includes(g.ref) || ranLongRefs.includes(g.ref))).map(gateSetter));
     const failedFor = (refs: readonly string[]) => anyFailed && (!failRefs.length || failRefs.some((r) => refs.includes(r)));
+    const noRunBy = new Map<string | undefined, string[]>();
+    for (const g of gone) {
+      if (g.kind === 'request' && g.ref) {
+        const p = this.store.work.get(g.ref.toLowerCase());
+        if (p?.pair && pairDidNotRun(p)) noRunBy.set(gateSetter(g), [...(noRunBy.get(gateSetter(g)) ?? []), p.id]);
+      }
+    }
     for (const g of left) {
+      const noRuns = noRunBy.get(gateSetter(g));
+      if (noRuns?.length) {
+        g.pairDidNotRunBeside = [...new Set([...(g.pairDidNotRunBeside ?? []), ...noRuns])];
+        if (g.kind === 'ci' && g.mergeOnGreen) {
+          g.mergeOnGreen = undefined;
+          this.stamp(w, `merge on green disarmed on ${g.ref}: pair run ${noRuns.join(', ')} closed without running (w11350)`);
+        }
+      }
       const refs = goneBy.get(gateSetter(g));
       if (!refs) continue;
       if (failedFor(refs)) {
@@ -12901,7 +12936,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const r = remarkPair(p, { legs: 1 });
       if (w.constraints === r.was) w.constraints = pairText(r.pair);
       w.pair = r.pair;
-      w.brief = clip(`${w.brief}\n\nFF Factory cut this to one leg (w4618): it was ${r.was}, and it names no reason to need computers at once (cross_os, steam, timed, split, a pair lab or the relay). Its one leg runs the host and the client on its own computer (ffnightly.py's default lab), started with sandbox alone.`, 8000);
+      w.brief = clip(`${w.brief}\n\nFF Factory cut this to one leg (w4618): it was ${r.was}, and it names no reason to need computers at once (cross_os, steam, timed, split, a pair lab or the relay). Its one leg runs the host and the client on its own computer (Windows or Linux only, not a Mac; ffnightly.py's default lab), started with sandbox alone.`, 8000);
       this.roomFlags.delete(w.id);
       this.stamp(w, `cut to one leg (w4618): it was ${r.was}, and it names no reason to need computers at once (cross_os, steam, timed, split, a pair lab or the relay in its words); one computer runs an ffnightly.py MP scenario's host and client on the default lab. decide_work pair_legs sets its legs again if it needs more`);
       this.store.putWork(w);

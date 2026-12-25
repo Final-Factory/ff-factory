@@ -352,7 +352,7 @@ test('w4596: request_pair legs 1 files a pair run of 1 leg that no Mac takes, an
   putRequests(store, [{ id: 'w665', by: BEN, status: 'active' }]);
   const a = await startedFor(env, 'w665');
   const out = String(await a.h.request_pair!({ what: 'MP-lowore-pin-pair on PR #2340', brief: 'Run MP-lowore-pin-pair on branch w665-lowore-pin-no-collider with ffnightly.py on the default lab; pass: 400 heartbeats compared, none diverged.', legs: 1 }));
-  assert.match(out, /^Filed (w\d+), a pair run of 1 leg, on any computers, any OS \(a Mac only as the host, leg 1\), no leg on a Mac \(each leg starts MP-lowore-pin-pair's host and client on its own computer; w3697\), for w665\. The dispatcher starts its one leg, a new worker that runs the host and the client on its own computer, as soon as one computer has room\./);
+  assert.match(out, /^Filed (w\d+), a pair run of 1 leg, on Windows or Linux only \(not a Mac: runs both host and client on one computer\), no leg on a Mac \(each leg starts MP-lowore-pin-pair's host and client on its own computer; w3697\), for w665\. The dispatcher starts its one leg, a new worker on Windows or Linux that runs the host and the client on its own computer, as soon as a Windows or Linux computer has room\./);
   const id = /^Filed (w\d+)/.exec(out)![1];
   assert.equal(store.work.get(id)!.pair!.legs, 1);
   const start = (extra: Record<string, unknown>) => call(dispatcher().info, 'start_agent', { work_id: id, prompt: 'Run MP-lowore-pin-pair.', title: 'MP-lowore-pin-pair', sandbox: 'beast/slot1', ...extra });
@@ -438,7 +438,7 @@ test('w4618: a Queued pair run shaped like w4595 (two legs of ffnightly MP scena
   const w = store.work.get('w4595')!;
   assert.equal(w.pair!.legs, 1);
   assert.equal(w.status, 'queued', 'still Queued, now for one computer');
-  assert.equal(w.constraints, 'a pair run of 1 leg, on any computers, any OS (a Mac only as the host, leg 1)');
+  assert.equal(w.constraints, 'a pair run of 1 leg, on Windows or Linux only (not a Mac: runs both host and client on one computer)');
   assert.match(w.log.join('\n'), /cut to one leg \(w4618\): it was a pair run of 2 legs, on any computers, any OS \(a Mac only as the host, leg 1\), and it names no reason to need computers at once/);
   assert.match(w.brief, /FF Factory cut this to one leg \(w4618\)/);
   for (const id of ['w4801', 'w4802', 'w4803', 'w4804', 'w4805', 'w4806', 'w4807', 'w4808', 'w4809']) {
