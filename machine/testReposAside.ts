@@ -144,8 +144,9 @@ const UNDER_WAY = /^(?:.*\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_L
  * state from the files' bytes, for the note kept a month: `git submodule add` of a local path hard-links the objects of the two
  * repositories, and removing the one changes the other's file times. `group`: `dir` holds repositories and their worktrees; each must
  * be there with all it needs. `was`: where `dir` was before it was set aside, for a worktree and its repository name each other's place whole.
+ * `guard`: a folder of worktrees may hold no protected name at any depth, for all of it goes; around one repository `fit` looks at the names.
  */
-async function lookAt(dir: string, { content = false, group = false, was = dir } = {}): Promise<Look | string> {
+async function lookAt(dir: string, { content = false, group = false, was = dir, guard }: { content?: boolean; group?: boolean; was?: string; guard?: TestReposDeps['guard'] } = {}): Promise<Look | string> {
   const sum = createHash('sha256');
   const out: Look = { state: '', newest: 0, bytes: 0, gitDirs: [], files: [] };
   let entries = 0;
@@ -172,6 +173,7 @@ async function lookAt(dir: string, { content = false, group = false, was = dir }
       sum.update(content ? `${rel}\0${st.isFile() ? st.size : 'folder'}\n` : `${rel}\0${st.size}\0${st.mtimeMs}\0${st.ctimeMs}\0${st.ino}\n`);
       out.newest = Math.max(out.newest, st.mtimeMs);
       if (links.has(n) || (!st.isDirectory() && !st.isFile())) return `${rel} is a link or a special file`;
+      if (group && !git && n !== '.git' && (NEVER_SEGMENT.test(n) || guard?.(p))) return `something protected is in it (${rel})`;
       if (git && UNDER_WAY.test(n)) return `a git operation is under way in it (${rel})`;
       if (st.isDirectory()) {
         if (!git && n === '.git') dots.push(p);
@@ -407,7 +409,7 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
           if (grouped.has(norm(dir))) continue;
           grouped.add(norm(dir));
         }
-        const look = await lookAt(dir, { group });
+        const look = await lookAt(dir, { group, guard: d.guard });
         if (typeof look === 'string') {
           say(dir, `a closed worker's repository with no remote ${dir} stays: ${look}`);
           continue;
@@ -654,7 +656,7 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
       };
       // The note first: a daemon stopped between the two leaves a note with no repository, never the other way round.
       await fs.promises.writeFile(path.join(to, NOTE), JSON.stringify(note, null, 2), { flag: 'wx' });
-      const last = await lookAt(f.dir, { group: f.group }).catch((e) => reason(e));
+      const last = await lookAt(f.dir, { group: f.group, guard: d.guard }).catch((e) => reason(e));
       const why = typeof last === 'string' ? last : last.state !== f.state ? 'it was used meanwhile' : d.still(f.session) ? undefined : 'its worker was resumed';
       if (why) {
         await undo();

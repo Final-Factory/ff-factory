@@ -331,7 +331,11 @@ test('work in or beside a worktree, a worktree elsewhere, a remote and a protect
   await stays(/19 stays: a worktree of it is not where git says/, () => fs.renameSync(back, away), () => fs.renameSync(away, back));
   await stays(/19 stays: notes.md is an edit or a new file/, ...file(path.join(g.all, 'notes.md'), 'a plan\n'));
   await stays(/19 stays: its git folder holds something .*worktrees\/wt\/plan.md/, ...file(path.join(g.sup, '.git', 'worktrees', 'wt', 'plan.md'), 'a plan\n'));
-  await stays(/19 stays: something protected is beside it/, () => put(path.join(g.all, 'Packages', 'x'), ''), () => fs.rmSync(path.join(g.all, 'Packages'), { recursive: true }));
+  // At any depth: with the folder, all that is in it goes. Empty, so nothing but its name can keep it.
+  await stays(/19 stays: something protected is in it \(Packages\)/, () => put(path.join(g.all, 'Packages', 'x'), ''), () => fs.rmSync(path.join(g.all, 'Packages'), { recursive: true }));
+  await stays(/19 stays: something protected is in it \(b\/c\/Assets\)/, () => put(path.join(g.all, 'b', 'c', 'Assets', 'x'), ''), () => fs.rmSync(path.join(g.all, 'b'), { recursive: true }));
+  w.d.guard = (p) => (path.basename(p) === '.env' ? 'a protected name' : undefined);
+  await stays(/19 stays: something protected is in it \(b\/.env\)/, () => put(path.join(g.all, 'b', '.env'), ''), () => fs.rmSync(path.join(g.all, 'b'), { recursive: true }));
   await stays(
     /19 stays: a worktree of it is elsewhere/,
     () => git(g.sup, ['worktree', 'add', '-q', '-b', 'far', path.join(w.root, 'far')]),
