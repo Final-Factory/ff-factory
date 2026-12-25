@@ -96,6 +96,15 @@ function append(file: string, data: string, redo: boolean) {
   fs.appendFileSync(file, last === undefined || last === 0x0a ? data : `\n${data}`);
 }
 
+/** `force` passes over ENOENT only: below a path that is a file, POSIX says ENOTDIR where Windows says ENOENT (w11315). */
+function removeFile(file: string) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e;
+  }
+}
+
 export const FILE_WRITES = {
   write: (file: string, data: string | Uint8Array, o: DurableOptions) => replaceDurable(file, data, o),
   /**
@@ -110,7 +119,7 @@ export const FILE_WRITES = {
     fs.rmSync(`${file}.gz.tail`, { force: true });
   },
   /** Files that go; one already gone is fine. */
-  remove: (files: string[]) => files.forEach((f) => fs.rmSync(f, { force: true })),
+  remove: (files: string[]) => files.forEach(removeFile),
   removeTree: (dir: string) => fs.rmSync(dir, { recursive: true, force: true }),
   /**
    * A file written whole beside itself and renamed, its folder made first (`root`, which must exist, and what is below it): one a
