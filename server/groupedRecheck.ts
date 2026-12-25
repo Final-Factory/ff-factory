@@ -59,6 +59,8 @@ export interface GroupedRecheckBatch {
   createdAt: number;
   state: 'running' | 'passed';
   runId?: number;
+  /** The run was asked for a second time: GitHub had started the first one on the branch before its second merge. */
+  redispatched?: boolean;
   /** Merge commit SHAs of members in this batch that have already merged into trunk. */
   mergedPartnerShas: Set<string>;
   /** PR numbers of members that left this batch without merging: the run tested them, so the rest must not merge on it. */
@@ -467,6 +469,18 @@ export class GroupedRecheck {
 
     const run = runs.find((r) => r.head_sha?.toLowerCase() === batch.batchSha.toLowerCase());
     if (!run) {
+      // GitHub can resolve the branch to its tip from before the second merge (seen 2026-12-24 on #3267 + #3503): that
+      // run tests one pull request alone, so it is cancelled and the run is asked for once more.
+      const early = runs.filter((r) => r.head_branch === batch.branch && r.status !== 'completed');
+      for (const r of early) await cancel(gh, c, r.id).catch(() => false);
+      if (early.length && !batch.redispatched) {
+        batch.redispatched = true;
+        this.log(`${batch.branch}: run ${early.map((r) => r.id).join(', ')} started on ${early[0]!.head_sha?.slice(0, 10)}, not on the pair's ${batch.batchSha.slice(0, 10)}; cancelled, asking for the run again`);
+        await (this.d.ops?.dispatch ?? ((g, ci, wf, ref) => dispatch(g, ci, wf, ref)))(gh, c, c.gateWorkflow, batch.branch).catch((e) =>
+          this.log(`${batch.branch}: could not ask for the run again (${(e as Error).message})`),
+        );
+        return;
+      }
       if (now - batch.createdAt >= GROUP_RECHECK_NO_RUN_MS) {
         this.log(`${batch.branch}: no workflow run appeared within ${GROUP_RECHECK_NO_RUN_MS / 60_000} min; both -> solo`);
         await delBranch(gh, c, batch.branch).catch(() => false);

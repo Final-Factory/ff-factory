@@ -548,3 +548,46 @@ test('w10758: a damaged state file starts with no pairs', (t) => {
   const gr = new GroupedRecheck({ gh: () => noopGh, mode: () => 'on', log: () => {}, file });
   assert.equal(gr.activeBatches().length, 0);
 });
+
+test('w10758: a pair run GitHub started before the second merge is cancelled and asked for once more', async () => {
+  let clock = 1_000_000;
+  let runs: any[] = [];
+  const cancelled: number[] = [];
+  const dispatched: string[] = [];
+  const gr = new GroupedRecheck({
+    gh: () => async () => ({ code: 0, stdout: '', stderr: '' }),
+    mode: () => 'on',
+    now: () => clock,
+    ops: {
+      trunkTip: async () => 'main',
+      createBranch: async () => {},
+      mergeIntoBranch: async (_gh, _c, _b, head) => ({ ok: true, sha: `m-${head}` }),
+      deleteBranch: async () => true,
+      dispatch: async (_gh, _c, _wf, ref) => void dispatched.push(ref),
+      listRuns: async () => runs,
+      cancelRun: async (_gh, _c, id) => {
+        cancelled.push(id);
+        return true;
+      },
+    },
+  });
+  gr.enqueue({ workId: 'w1', repo: REPO, ref: `${REPO}#701`, pr: 701, head: 'h701', files: [] });
+  gr.enqueue({ workId: 'w2', repo: REPO, ref: `${REPO}#702`, pr: 702, head: 'h702', files: [] });
+  await gr.tick();
+  assert.equal(dispatched.length, 1);
+
+  const head_branch = dispatched[0];
+  runs = [{ id: 1, head_branch, head_sha: 'm-h701', status: 'queued', conclusion: null }];
+  clock += 60_000;
+  await gr.tick();
+  assert.deepEqual(cancelled, [1]);
+  assert.deepEqual(dispatched, [head_branch, head_branch]);
+
+  runs = [{ id: 1, head_branch, head_sha: 'm-h701', status: 'completed', conclusion: 'success' }, { id: 2, head_branch, head_sha: 'm-h702', status: 'completed', conclusion: 'success' }];
+  clock += 60_000;
+  await gr.tick();
+  assert.deepEqual(cancelled, [1]);
+  assert.equal(dispatched.length, 2);
+  assert.equal(gr.status(`${REPO}#701`, 'h701'), 'ready');
+  assert.equal(gr.status(`${REPO}#702`, 'h702'), 'ready');
+});
