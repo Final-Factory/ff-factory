@@ -1265,11 +1265,11 @@ administrators only. A pass asks the file system to remove those unchanged for a
 nothing: it may have been moved. One that holds something stays and goes on holding the others back: each is still judged, so the log says what else keeps it, but none
 is removed, and those only it kept are judged again once every folder can be looked at.
 So the daemon also gives its own account the right to read a locked folder that is not empty (lothsahn, 2026-12-25: "Yes, let it add read access to those
-folders, only inside the worker install folder"), and the next look for clones goes into it. It adds that one right and nothing else, on the folder, the locked
+folders, only inside the worker install folder"), and the next look for clones goes into it. It adds the right to list and pass through a folder, or to read a file, for that account alone, on the folder, the locked
 folders in it and those of git's files that say whose objects a clone borrows. Only on temp folders whose real path is inside the install folder: in the workers'
 temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or `pytest-of-…`. Never where another account is the owner, where an entry denies
-somebody something (a lock set on purpose), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
-opened, and each that stays with the reason. It may read them then, not delete in them. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
+somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
+was asked about, with how many were opened in it, and each that stays with the reason. On Windows it may read them then, not delete in them: what is left of such a delete is tried again once it changed or a day later. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
 rights than the parent folder gives.
 
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no

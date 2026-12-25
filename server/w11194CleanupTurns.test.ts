@@ -607,6 +607,21 @@ test('w11194: only a temp folder truly inside the install folder, that nothing g
   [at, kept, runner, out].forEach(shut);
   assert.match(l.log.join('\n'), /link.locked, which cannot be read, stays so: it is not truly inside the install folder/);
   assert.match(l.log.join('\n'), /work.locked, which cannot be read, stays so: it is no temp folder inside the install folder/);
+  // Refused for good: not asked again until it changes.
+  let calls = 0;
+  const asked = new Map<string, string>();
+  if (process.platform === 'win32') {
+    const helper = async (p: string[]) => (calls++, p.map(() => 'not-owner'));
+    for (let i = 0; i < 2; i++) assert.deepEqual(await openShut([at], { ...l.deps, asked, helper }), []);
+    assert.equal(calls, 1);
+  }
+  // Nothing under a name that looks like a secret.
+  const secret = path.join(w.install, 'tmp', 'secrets', 'locked');
+  fs.mkdirSync(path.dirname(secret));
+  plantShut(secret, 'inner');
+  assert.deepEqual(await openShut([secret], l.deps), []);
+  shut(secret);
+  unplant(secret, 'inner');
   // A guard on something deeper holds there too, and a link in it is not followed.
   const deep = path.join(at, 'deep');
   plantShut(deep, 'inner');
@@ -654,6 +669,7 @@ test('w11194: the right that is added is to read, for this account alone, and a 
   const after = aces(rights('open'));
   assert.deepEqual(after.filter((x) => !aces(before).includes(x)), [`(A;;0x1200a9;;;${me})`]);
   assert.equal(after.length, aces(before).length + 1, 'every other entry is as it was');
+  assert.match(rights('open'), /^D:P/, 'and nothing comes in from the folder above');
   assert.deepEqual([rights('deny'), rights(path.join('open', 'child'))], [denied, child]);
   fs.rmdirSync(at('deny'));
   assert.deepEqual(fs.readdirSync(at('open')), ['child']);
@@ -662,6 +678,7 @@ test('w11194: the right that is added is to read, for this account alone, and a 
   assert.throws(() => fs.readdirSync(at('private')));
   assert.deepEqual(await l.deps.helper!([at('private')], 'read'), ['granted']);
   assert.deepEqual(fs.readdirSync(at('private')), []);
+  assert.match(rights('private'), /^D:P/);
   // One whose entries came from the folder above it: its own goes first, and the others are still known to be from above.
   assert.match(child, /ID;/);
   assert.deepEqual(await l.deps.helper!([at(path.join('open', 'child'))], 'read'), ['granted']);

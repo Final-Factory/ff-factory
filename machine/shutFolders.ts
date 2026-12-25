@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { looksSecret } from '../server/cleanup.ts';
 import { inside } from '../server/borrowers.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { csHelperAsync } from './csHelper.ts';
@@ -38,6 +40,12 @@ export interface ShutFoldersDeps {
   now?: () => number;
 }
 
+/** `p` with every link on the way to it resolved, itself not; undefined unless that very path is inside `root`. */
+async function realIn(p: string, root: string): Promise<string | undefined> {
+  const real = path.join(await fs.promises.realpath(path.dirname(p)), path.basename(p));
+  return inside(real, await fs.promises.realpath(root)) ? real : undefined;
+}
+
 /** Removes the empty ones of `dirs`, folders that could not be listed, and answers those. Never throws. */
 export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Promise<string[]> {
   const now = d.now ?? Date.now;
@@ -60,9 +68,11 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
       }
       // Its own real path may be refused; its parent's is not, and it is no link itself.
       if (d.guard(dir) || !(await startCheck('sweep', 'trulyWithin', path.dirname(dir), d.root))) continue;
+      const real = await realIn(dir, d.root);
+      if (!real) continue;
       if (process.platform === 'win32') {
         // The helper refuses a path with a link in it, and the install folder may be reached by one.
-        if (d.helper) ask.push({ dir, real: path.join(await fs.promises.realpath(path.dirname(dir)), path.basename(dir)), mtime: st.mtimeMs });
+        if (d.helper) ask.push({ dir, real, mtime: st.mtimeMs });
         continue;
       }
       try {
@@ -116,18 +126,35 @@ const readable = (p: string) =>
     (e) => !refused(e),
   );
 
-/** As the Windows helper's `read`, where rights are mode bits: the owner's own read bit, and for a folder the one to pass through it. */
+const run = promisify(execFile);
+/** Linux's O_PATH, which Node does not name: a handle on the thing itself, for which no right to read it is needed. */
+const O_PATH = 0o10000000;
+
+/**
+ * As the Windows helper's `read`, where rights are mode bits: the owner's own read bit, and for a folder the one to pass through it.
+ * chmod follows links, and something may be put in the place of `p` or of a folder above it meanwhile. So Linux checks and changes
+ * one open handle, and macOS, which opens nothing it may not read, changes the name in a folder it stands in, whose path it checked.
+ */
 async function letRead(p: string): Promise<string> {
+  let h: fs.promises.FileHandle | undefined;
   try {
-    const st = await fs.promises.lstat(p);
+    if (process.platform === 'linux') {
+      h = await fs.promises.open(p, O_PATH | fs.constants.O_NOFOLLOW);
+      if ((await fs.promises.readlink(`/proc/self/fd/${h.fd}`)) !== p) return 'moved';
+    }
+    const st = h ? await h.stat() : await fs.promises.lstat(p);
     if (st.uid !== process.getuid!()) return 'not-owner';
     if (!st.isDirectory() && !(st.isFile() && st.nlink === 1)) return 'linked';
     const bits = st.isDirectory() ? 0o500 : 0o400;
     if ((st.mode & bits) === bits) return 'has-it'; // refused by something else, such as macOS's privacy settings
-    await fs.promises.chmod(p, (st.mode & 0o7777) | bits);
+    const mode = (st.mode & 0o7777) | bits;
+    if (h) await fs.promises.chmod(`/proc/self/fd/${h.fd}`, mode);
+    else await run('/bin/sh', ['-c', '[ "$(pwd -P)" = "$1" ] && exec /bin/chmod -h "$2" "./$3"', 'sh', path.dirname(p), mode.toString(8), path.basename(p)], { cwd: path.dirname(p), timeout: 10_000 });
     return 'granted';
   } catch (e) {
     return reason(e);
+  } finally {
+    await h?.close().catch(() => {});
   }
 }
 
@@ -149,9 +176,13 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
   };
   for (const top of dirs) {
     if (now() > until) break;
+    let given = 0;
     try {
       const st = await fs.promises.lstat(top);
       if (!st.isDirectory() || now() - st.mtimeMs < SHUT_MS) continue;
+      // Refused for good, and unchanged since: else those at the front would take every call's time.
+      const refusal = `refused ${st.mtimeMs}`;
+      if (asked.get(`open ${top}`) === refusal) continue;
       const temp = d.tempRoots.some((t) => inside(top, t) && !inside(t, top)) || path.relative(d.root, top).split(path.sep).some((n) => TEMP_NAME.test(n));
       if (!inside(top, d.root) || !temp) {
         stays(top, 'it is no temp folder inside the install folder');
@@ -162,21 +193,30 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
         continue;
       }
       // Links in the way to it are resolved here; from it down none is followed.
-      const at = path.join(await fs.promises.realpath(path.dirname(top)), path.basename(top));
-      let given = 0;
+      const at = await realIn(top, d.root);
+      if (!at) {
+        stays(top, 'it is not truly inside the install folder');
+        continue;
+      }
+      if (path.relative(d.root, top).split(path.sep).some(looksSecret)) {
+        stays(top, 'it is in a folder that looks like a secret');
+        continue;
+      }
+      const guarded = (p: string) => {
+        const why = d.guard(path.join(top, path.relative(at, p)));
+        if (why) stays(p, why);
+        return !!why;
+      };
       /** Those of `paths` that this account was just given the right to read. */
       const give = async (paths: string[]): Promise<string[]> => {
-        const ask = paths.filter((p) => {
-          const why = d.guard(path.join(top, path.relative(at, p)));
-          if (why) stays(p, why);
-          return !why;
-        });
+        const ask = paths.filter((p) => !guarded(p));
         if (!ask.length) return [];
         const said = process.platform === 'win32' ? ((await d.helper?.(ask, 'read')) ?? []) : await Promise.all(ask.map(letRead));
         if (said.length !== ask.length) throw new Error(`its helper answered for ${said.length} of ${ask.length}`);
         return ask.filter((p, i) => {
           if (said[i] === 'granted') given++;
-          else stays(p, WHY[said[i]!] ?? `the right to read it could not be added (${said[i]})`);
+          else if (p === at && WHY[said[i]!]) asked.set(`open ${top}`, refusal);
+          if (said[i] !== 'granted') stays(p, WHY[said[i]!] ?? `the right to read it could not be added (${said[i]})`);
           return said[i] === 'granted';
         });
       };
@@ -202,7 +242,7 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
             const p = path.join(x.p, n.name);
             // Of git's own folders, those with nothing but commits and branch names in them tell nothing of a lender.
             if (n.isDirectory()) {
-              if (!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) next.push({ p, git });
+              if ((!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p)).dev === st.dev)) next.push({ p, git }); // no other disk mounted in it
             } else if (n.isFile() && (n.name === '.git' || (git && GIT_FILES.has(n.name))) && !(await readable(p))) files.push(p);
           }
         };
@@ -212,9 +252,10 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
         await give(files);
         level = next;
       }
-      if (given) d.log(`gave this account the right to read ${top}${given > 1 ? ` and ${given - 1} more in it` : ''}, so that clones in it can be looked for`);
     } catch (e) {
-      if (code(e) !== 'ENOENT') stays(top, `the right to read it could not be added (${reason(e)})`);
+      if (code(e) !== 'ENOENT') stays(top, `the right to read all of it could not be added (${reason(e)})`);
+    } finally {
+      if (given) d.log(`gave this account the right to read ${given} locked folder${given === 1 ? '' : 's and git files'} at ${top}, so that clones in it can be looked for`);
     }
   }
   return opened;

@@ -247,6 +247,8 @@ const PROTECTED_SEGMENTS: [RegExp, string][] = [
   [/^(steam|steamapps|steamlibrary)$/, 'a Steam install'],
   [/^(unity ?hub(\.app)?|unity\.app)$|^\d{4}\.\d+\.\d+[abfp]\d+$/, 'a Unity install'],
 ];
+/** Whether a file or folder's name says that it holds a secret. */
+export const looksSecret = (name: string) => SECRET_NAME.test(name.toLowerCase());
 const SECRET_NAME = /secret|credential|password|\.pem$|\.key$|\.p12$|\.pfx$|^id_(rsa|dsa|ecdsa|ed25519)|^\.env(\.|$)|\.keychain/;
 const SYSTEM_TOP_WIN = new Set(['windows', 'program files', 'program files (x86)', 'programdata', 'recovery', 'system volume information', '$recycle.bin']);
 const SYSTEM_TOP_POSIX = new Set(['applications', 'system', 'library', 'usr', 'bin', 'sbin', 'etc', 'opt', 'cores', 'volumes']);
@@ -293,7 +295,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if (seg) return seg;
   const base = parts[parts.length - 1];
   if (/\.(vhdx?|avhdx)$/.test(base)) return 'a virtual disk';
-  if (SECRET_NAME.test(base)) return 'looks like a secret';
+  if (looksSecret(base)) return 'looks like a secret';
   return undefined;
 }
 
@@ -1353,7 +1355,7 @@ export class RepoVerdictCache {
 }
 
 /**
- * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY while their mtime is unchanged (up to
+ * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY, EPERM or EACCES while their mtime is unchanged (up to
  * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
  */
 export class FailedLeftoverCache {
@@ -1403,7 +1405,8 @@ export class FailedLeftoverCache {
   }
 
   async noteFailure(p: string, code: string | undefined, now = Date.now()): Promise<void> {
-    if (code !== 'ENOTEMPTY') return;
+    // w11194: a folder this account may read and not delete in answers EPERM or EACCES on every pass.
+    if (!/^(?:ENOTEMPTY|EPERM|EACCES)$/.test(code ?? '')) return;
     this.load();
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!st) return;
@@ -2259,8 +2262,9 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     let st: fs.Stats;
     try {
       st = await fs.promises.lstat(cur);
-    } catch {
-      continue;
+    } catch (e) {
+      if (/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) continue; // gone since it was listed
+      return 'unreadable'; // w11194: a folder that may be listed and not passed through, off Windows
     }
     if (st.mtimeMs > cutoffMs) return 'changed';
     if (++seen > budget) return 'too-big';
