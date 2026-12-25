@@ -13,6 +13,8 @@
 // batch builds that would hold a slot for hours are ended by machine/unityReaper.ts (w791).
 import fs from 'node:fs';
 import os from 'node:os';
+import { heavyBarReader } from './heavyBar.ts';
+import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -335,6 +337,8 @@ export interface Place {
 }
 
 export interface AssessInput {
+  /** w11267: why a session takes no new Unity slot here (machine/heavyBar.ts). */
+  heavyBarOf?: (session?: string) => string | undefined;
   platform: UnityPlatform;
   procs: Proc[];
   requests: SlotRequest[];
@@ -644,7 +648,10 @@ export function assess(input: AssessInput): Assessment {
     if (r.id.startsWith(`${EDITOR_ID}:`)) return true; // w10901: it holds nothing and starts by itself once it can
     const h = kept(r);
     let why: string | undefined;
-    if (!Number.isInteger(r.count) || r.count < 1) why = `asks for ${r.count} slots; ask for 1 or more`;
+    // w11267: a new slot only; a worker whose editor is up or whose run holds one goes on
+    const off = holding(r.holder) ? undefined : input.heavyBarOf?.(r.session);
+    if (off) why = `this computer takes no new heavy work (${off}). ${HEAVY_WORK_CARRY_ON}`;
+    else if (!Number.isInteger(r.count) || r.count < 1) why = `asks for ${r.count} slots; ask for 1 or more`;
     else if (limit !== undefined && r.count > limit) why = `needs ${r.count} Unity editors at once; this machine allows ${limit} (max_unity)`;
     else if (limit !== undefined && h > 0 && h + r.count > limit) why = `it holds ${h} (its own process${placeKeys.some((x) => x.holder === r.holder) ? ` or the editor of ${r.holder}` : ''}) and asks for ${r.count} more, more than the ${limit} this machine allows at once: release yours (stop the editor, end the other run) and ask for all ${h + r.count} at once`;
     else if (h > 0 && now - r.createdAt > (input.holderWaitMs ?? HOLDER_WAIT_MS)) why = `waited ${Math.round((now - r.createdAt) / 60_000)} min while holding ${h} slot(s); refused so the slots it holds stop stalling everyone: release them and ask again for all you need at once`;
@@ -1292,9 +1299,9 @@ export class UnitySlots {
   }
 
   /** Each session's priority and requests: the deps' (tests) or priorities.json read now. */
-  private work(): Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf'> {
+  private work(): Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf' | 'heavyBarOf'> {
     const read = this.d.priorityOf && this.d.requestsOf && this.d.pairOf ? undefined : readSlotWork(this.d.root);
-    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf };
+    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf, heavyBarOf: heavyBarReader(this.d.root, this.d.now()) };
   }
 
   /**

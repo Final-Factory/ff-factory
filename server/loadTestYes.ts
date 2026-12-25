@@ -7,6 +7,8 @@
  * FF Factory's own notes only say what the owner was answering. The owner's whole message must be a yes and nothing more
  * (one of the few sentence shapes below: word lists let "Ok, let it go" and "can w1 run it" through), and a yes that does not itself say what it lets run counts only when the question asked
  * exactly that. A doubt is a refusal that says what would pass.
+ *
+ * w11267: the same yes, in the same few shapes, lets one request's heavy work past one computer's noNewHeavyWork (`kind`).
  */
 import { questionOf } from '../shared/ask.ts';
 import { beforeNote } from '../shared/conditional.ts';
@@ -74,40 +76,53 @@ const norm = (s: string) =>
     .toLowerCase()
     .replace(/^["'\s]+|["'\s.,;!]+$/g, '');
 
+/** What a yes may let run: a load test (noLoadTests) or heavy work (noNewHeavyWork). */
+export type YesKind = 'load' | 'heavy';
 const LOAD_TEST = /\bload[- ]?tests?\b|\bnoLoadTests\b|\b(?:stress|soak|saturation|burn-?in)\b|\bbenchmarks?\b/i;
 /** "@id" and "@pc" stand for the request and the computer (`marked`). */
 const ID = "(?:@id|(?:this|the) request)";
-const TEST = "(?:its |the |this |that |one |a )?(?:one |single )?load[- ]?test(?: run)?";
-const ITS_TEST = `(?:@id's|its|the @id) (?:one |single )?load[- ]?test`;
 const LEAD = "(?:yes|yep|yeah|yup|y|ok|okay|sure|fine|approved?|absolutely|of course|sounds good|please do|go ahead|go for it|go)";
-/** What may stand beside a yes, and changes nothing about it. */
-const BESIDE = [
-  "(?:(?:just|only) )?(?:for )?(?:this|that|the)(?: (?:one|single))?(?: (?:load[- ]?test|test|check|run|request|time|once))?",
-  "(?:just|only) once",
-  "(?:run|start|do|allow) (?:it|this|that)",
-  "let it run",
-  "you (?:may|can)",
-  "(?:that's|it's|that is|it is) (?:fine|ok|okay)",
-  "no problem|please|thanks|thank you|now|here|there",
-  "(?:on|for) (?:@pc|@id)",
-].join('|');
-/** A yes that says itself what it lets run where. */
-const GRANT = [
-  `${ID} (?:can|may) (?:run|start) ${TEST} on @pc`,
-  `(?:let|allow|permit) ${ID} (?:to )?(?:run|start) ${TEST} on @pc`,
-  `${ITS_TEST} (?:can|may) (?:run|start) on @pc`,
-  `(?:let|allow|permit) ${ITS_TEST} (?:to )?(?:run|start) on @pc`,
-  `(?:i )?(?:allow|approve|permit) ${ITS_TEST} on @pc`,
-  `(?:run|start) ${ITS_TEST} on @pc`,
-].join('|');
-const SEP = "[\\s,.!;:-]+(?:and )?";
-const END = "[\\s.!]*$";
-const BARE_YES = new RegExp(`^(?:${LEAD}|run it|start it|do it|allow it|let it run|you (?:may|can))(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`);
-const WHOLE_YES = new RegExp(`^(?:${LEAD}${SEP})*(?:${GRANT})(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`);
 /** Longer than any plain yes; it also bounds the matching. */
 const YES_CHARS = 200;
-/** The question a bare yes must answer: whether the request, its load test or the asker may run. */
-const ASKS_LEAVE = new RegExp(`^(?:@id: *)?(?:(?:ok|okay|so|and|then),? )?(?:(?:may|can|could|shall|should) (?:i|we|it|${ID}|${ITS_TEST}|${TEST}|(?:this|one|the)(?: one| single)? (?:check|test))|(?:is it )?ok(?:ay)? (?:for ${ID} )?to|do you (?:allow|approve|permit) ${ID} to) (?:run|start)\\b`);
+
+/** The sentence shapes for one kind: `noun` is what runs, `verb` how it is said to. */
+function shapes(noun: string, verb: string) {
+  const TEST = `(?:its |the |this |that |one |a )?(?:one |single )?${noun}(?: run)?`;
+  const ITS_TEST = `(?:@id's|its|the @id) (?:one |single )?${noun}`;
+  /** What may stand beside a yes, and changes nothing about it. */
+  const BESIDE = [
+    `(?:(?:just|only) )?(?:for )?(?:this|that|the)(?: (?:one|single))?(?: (?:${noun}|test|check|run|request|time|once))?`,
+    '(?:just|only) once',
+    '(?:run|start|do|allow) (?:it|this|that)',
+    'let it run',
+    'you (?:may|can)',
+    "(?:that's|it's|that is|it is) (?:fine|ok|okay)",
+    'no problem|please|thanks|thank you|now|here|there',
+    '(?:on|for) (?:@pc|@id)',
+  ].join('|');
+  /** A yes that says itself what it lets run where. */
+  const GRANT = [
+    `${ID} (?:can|may) (?:${verb}) ${TEST} on @pc`,
+    `(?:let|allow|permit) ${ID} (?:to )?(?:${verb}) ${TEST} on @pc`,
+    `${ITS_TEST} (?:can|may) (?:run|start) on @pc`,
+    `(?:let|allow|permit) ${ITS_TEST} (?:to )?(?:run|start) on @pc`,
+    `(?:i )?(?:allow|approve|permit) ${ITS_TEST} on @pc`,
+    `(?:${verb}) ${ITS_TEST} on @pc`,
+  ].join('|');
+  const SEP = '[\\s,.!;:-]+(?:and )?';
+  const END = '[\\s.!]*$';
+  return {
+    bare: new RegExp(`^(?:${LEAD}|run it|start it|do it|allow it|let it run|you (?:may|can))(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`),
+    whole: new RegExp(`^(?:${LEAD}${SEP})*(?:${GRANT})(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`),
+    /** The question a bare yes must answer: whether the request, its load test (or heavy work) or the asker may run. */
+    asksLeave: new RegExp(`^(?:@id: *)?(?:(?:ok|okay|so|and|then),? )?(?:(?:may|can|could|shall|should) (?:i|we|it|${ID}|${ITS_TEST}|${TEST}|(?:this|one|the)(?: one| single)? (?:check|test))|(?:is it )?ok(?:ay)? (?:for ${ID} )?to|do you (?:allow|approve|permit) ${ID} to) (?:${verb})\\b`),
+  };
+}
+const KINDS = {
+  load: { topic: LOAD_TEST, says: 'a load test', its: 'its load test', the: 'the load test', field: 'load_test_yes', ...shapes('load[- ]?test', 'run|start') },
+  heavy: { topic: /\bheavy (?:work|builds?)\b|\bnoNewHeavyWork\b/i, says: 'heavy work', its: 'its heavy work', the: 'the heavy work', field: 'heavy_work_yes', ...shapes('heavy (?:work|builds?)', 'run|start|do') },
+} as const;
+const kindOf = (a: { kind?: YesKind }) => KINDS[a.kind ?? 'load'];
 /** What makes a yes to it something else than leave to run. */
 const ASKS_OTHER = /\b(?:or|no|never|off|except|everything|anything|anywhere|leave|leaving|move|cancel|skip(?:ped|ping)?|stop|refused?|forbid|keep|avoid|drop|don'?t|instead|without|another|elsewhere|later|late|after|until|unless|if|ask|tell|report|file|close|delete|remove)\b|(?<!\b(?:does|did) )\bnot\b/;
 const NO = /\b(?:no|not|never|nope|don'?t|can'?t|won'?t|shouldn'?t|mustn'?t|refuse|deny|denied|decline|stop|cancel|take back|revoke|withdraw|wait|hold|skip|leave|avoid|scrap|drop|forget|keep|instead|off|never ?mind|changed my mind)\b/i;
@@ -123,6 +138,8 @@ const machinesIn = (s: string, machines: readonly string[]) => machines.filter((
 const named = (sources: readonly string[][]) => sources.find((x) => x.length) ?? [];
 
 export interface YesAsk {
+  /** Default: a load test. */
+  kind?: YesKind;
   request: string;
   machine: string;
   /** Every computer's id, so a yes that names another one is seen. */
@@ -137,7 +154,7 @@ export interface YesAsk {
 
 export type YesFound = { words: string; at: string } | { refused: string };
 
-/** Whether `quoted` is an owner's own plain yes to a load test of `request` on `machine`. */
+/** Whether `quoted` is an owner's own plain yes to a load test (or, by `kind`, the heavy work) of `request` on `machine`. */
 export function findLoadTestYes(a: YesAsk): YesFound {
   const q = norm(a.quoted);
   if (!q) return { refused: 'words is empty: quote their yes verbatim' };
@@ -171,11 +188,12 @@ function problemOf(r: ReadMessage, a: YesAsk): string | undefined {
   if (ids.length !== 1 || ids[0] !== id) return `their message${r.asked ? ', with what it answers,' : ''} names ${ids.length ? ids.join(', ') : 'no request'}, and a yes counts for the one request it names (${a.request})`;
   const at = named([machinesIn(own, a.machines), machinesIn(asked, a.machines)]);
   if (at.length !== 1 || at[0]!.toLowerCase() !== a.machine.toLowerCase()) return `their message names ${at.length ? at.join(', ') : 'no computer'}, and a yes counts for the one computer it names (${a.machine})`;
-  if (!LOAD_TEST.test(own) && !LOAD_TEST.test(asked)) return 'neither their words nor the question they answered says it is about a load test';
+  const k = kindOf(a);
+  if (!k.topic.test(own) && !k.topic.test(asked)) return `neither their words nor the question they answered says it is about ${k.says}`;
   const words = marked(own, a);
-  if (words.length <= YES_CHARS && WHOLE_YES.test(words)) return undefined;
-  if (words.length > YES_CHARS || !BARE_YES.test(words)) return 'their words are not a plain yes and nothing more (a condition, a question, a no or another subject beside it is not one)';
-  return asksLeave(asked, a) ? undefined : 'the question they answered does not plainly ask to let the load test run there, in one question';
+  if (words.length <= YES_CHARS && k.whole.test(words)) return undefined;
+  if (words.length > YES_CHARS || !k.bare.test(words)) return 'their words are not a plain yes and nothing more (a condition, a question, a no or another subject beside it is not one)';
+  return asksLeave(asked, a) ? undefined : `the question they answered does not plainly ask to let ${k.the} run there, in one question`;
 }
 
 /** A text with the request's id and the computer's as "@id" and "@pc", in lower case. */
@@ -202,7 +220,7 @@ function asksLeave(asked: string, a: YesAsk): boolean {
   const [before, after] = asked.split('?') as [string, string];
   if (NO.test(after) || ASKS_OTHER.test(after.toLowerCase())) return false;
   const question = marked(before.split(/[.!;]\s+|\n+/).at(-1)!, a);
-  return [question, question.split(/: +/).at(-1)!].some((q) => ASKS_LEAVE.test(q) && !ASKS_OTHER.test(q) && LOAD_TEST.test(q) && q.includes('@pc'));
+  return [question, question.split(/: +/).at(-1)!].some((q) => kindOf(a).asksLeave.test(q) && !ASKS_OTHER.test(q) && kindOf(a).topic.test(q) && q.includes('@pc'));
 }
 
 /** Whether a later message speaks against the yes. The one right after it does so without naming anything ("Actually, don't"). */
@@ -211,9 +229,9 @@ function takesBack(x: ReadMessage, a: YesAsk, next: boolean): boolean {
   if (!NO.test(own)) return false;
   const all = `${x.card ?? ''} ${own} ${x.asked}`;
   const ids = requestIds(all);
-  return ids.includes(a.request.toLowerCase()) || machinesIn(own, [a.machine]).length > 0 || (machinesIn(all, [a.machine]).length > 0 && LOAD_TEST.test(all)) || (!ids.length && (next || LOAD_TEST.test(own)));
+  return ids.includes(a.request.toLowerCase()) || machinesIn(own, [a.machine]).length > 0 || (machinesIn(all, [a.machine]).length > 0 && kindOf(a).topic.test(all)) || (!ids.length && (next || kindOf(a).topic.test(own)));
 }
 
 /** What passes, for a refusal. */
-export const yesNeeds = (request: string, machine: string, who: string) =>
-  `What passes: ${who}'s own plain yes, to a card or in a message of theirs here, that names ${request}, ${machine} and the load test (ask on a card: "May ${request} (what it is) run its load test on ${machine}?"), then update_work load_test_yes "${machine}" with those words, verbatim, within ${YES_HOURS} hours`;
+export const yesNeeds = (request: string, machine: string, who: string, kind: YesKind = 'load') =>
+  `What passes: ${who}'s own plain yes, to a card or in a message of theirs here, that names ${request}, ${machine} and ${KINDS[kind].the} (ask on a card: "May ${request} (what it is) run ${KINDS[kind].its} on ${machine}?"), then update_work ${KINDS[kind].field} "${machine}" with those words, verbatim, within ${YES_HOURS} hours`;

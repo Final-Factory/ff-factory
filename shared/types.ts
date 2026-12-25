@@ -2982,6 +2982,9 @@ export interface WorkItem {
   loadTestYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
   /** When its last load-test yes ended (the request closed, or it was taken back): words from before it count no more. */
   loadTestYesEndedAt?: string;
+  /** w11267: the same yes for its heavy work on a computer whose noNewHeavyWork is on (update_work heavy_work_yes). */
+  heavyWorkYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  heavyWorkYesEndedAt?: string;
   /**
    * w3328: its work is freeing disk space on `machine` (a clean-up request): its workers there start past the machine's low-disk
    * gate, down to DISK_CLEANUP_FLOOR_GB free (machine/daemon.ts startRefusal, docs/self-recovery.md "A clean-up request starts
