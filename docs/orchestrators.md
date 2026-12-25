@@ -2045,6 +2045,16 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   Any other refusal (no permission, the run or PR gone, someone else pushed) ends the hold and wakes the worker with the
   reason. Log lines: `a temporary GitHub error (try N), still held back`, `GitHub had started it although it answered`,
   `let go, woke`. (On 2026-12-24 at 00:47Z one HTTP 502 from update-branch let ffu#3258 go and woke its worker.)
+- **Runs FF Factory cancelled itself stay open (w11352):** a trunk-red or mass-merge hold records every PR gate run it
+  cancels in the repo's CI queue (`recordCiCancel`, before GitHub is asked, keeping the PR's earliest queue `since`), and
+  holding back in the CI queue records it in `cancelled` immediately. A wait whose only finished run is one FF Factory
+  cancelled stays open, keeps `merge_on_green` and its queue place, and does not wake its worker—both during a trunk hold
+  (including in-progress runs that had run 5 min or more) and after the hold clears, and when a PR moves to another
+  grouped request (even if the new wait was set without `head`, resolved from the CI read's `head` and `prHead`). Once
+  unpaused, the queue starts a fresh run on today's trunk in the normal order. A cancel by a person, a time limit, or a
+  different run ID on the same head (`matchesCancelledRun`) still clears the wait and wakes its worker. (On 2026-12-25,
+  9 waits cleared under `ffu-trunk-5` during and after the hold, and 2 cleared when grouped PRs `#3562`/`#3563` moved
+  from `m5` to `beast`.)
 
 **The order GitHub uses (measured, w10518):** it leans to the oldest job and promises nothing. In 26 h of ffu's PR `gate`
 jobs (2026-12-22 10:09Z to 12-23 12:21Z: 465 gates, 326 of them started, all asking only for `ffu`), at the 119 starts with

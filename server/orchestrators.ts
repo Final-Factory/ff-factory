@@ -7277,6 +7277,39 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putSettings({ ciQueue: { ...this.store.settings.ciQueue, [repo.toLowerCase()]: q } });
   }
 
+  /**
+   * w11352: remember a pull request gate run FF Factory itself cancelled (e.g. a trunk-red or mass-merge hold),
+   * before GitHub is asked to cancel it, so the CI wait stays open (keeping merge_on_green and its original queue place)
+   * during the hold and after it ends, until the CI queue starts a fresh run in the normal order.
+   */
+  recordCiCancel(repo: string, cancel: { ref: string; head: string; run: number; since: string; why?: string }): void {
+    const prev = this.getCiQueue(repo);
+    const k = cancel.ref.toLowerCase();
+    const existingEntry = prev?.entries.find((e) => e.ref.toLowerCase() === k);
+    const existingCancel = prev?.cancelled?.find((x) => x.ref.toLowerCase() === k);
+    const wait = this.ciQueueWaits(repo).find((w) => w.ref.toLowerCase() === k);
+    const times = [existingEntry?.since, existingCancel?.since, wait?.at, cancel.since]
+      .map((t) => Date.parse(t ?? ''))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const since = times.length ? new Date(Math.min(...times)).toISOString() : cancel.since;
+    const s: CiQueueState = {
+      ...prev,
+      entries: prev?.entries ?? [],
+      cancelled: [
+        ...(prev?.cancelled ?? []).filter((x) => x.ref.toLowerCase() !== k),
+        {
+          ref: cancel.ref,
+          head: cancel.head,
+          run: cancel.run,
+          since,
+          at: this.now().toISOString(),
+          ...(cancel.why ? { why: cancel.why } : {}),
+        },
+      ],
+    };
+    this.putCiQueue(repo, s);
+  }
+
   /** w9702 / w10234: FF Factory merged the trunk into `ref`'s branch: its CI waits at `from` wait on `to` now. */
   moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void {
     const same = (a: string | undefined, b: string) => !!a && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));

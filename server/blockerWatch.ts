@@ -602,7 +602,8 @@ export class BlockerWatch {
         for (const [key, r] of ci) {
           const at = key.lastIndexOf('@');
           const ref = at < 0 ? key : key.slice(0, at);
-          const text = this.d.ciQueue.hold(ref, at < 0 ? undefined : key.slice(at + 1), r);
+          const head = (at < 0 ? undefined : key.slice(at + 1)) || r?.head;
+          const text = this.d.ciQueue.hold(ref, head, r);
           if (text) ci.set(key, { done: false, text, ...(isHeldBackText(text) ? { queued: true as const } : {}), ...(r?.head ? { head: r.head } : {}) });
         }
       }
