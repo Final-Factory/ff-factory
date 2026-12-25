@@ -195,6 +195,43 @@ test('compileErrorIn finds a compile error in a coloured job log, and no other f
   assert.equal(compileErrorIn(`${t}Assets/A.cs(3,4): error CS0246: The type 'B' could not be found\n${t}Error: Scripts have compiler errors.`), "error CS0246: The type 'B' could not be found");
 });
 
+/** What cargo printed on ffu main run 51794822593 when Windows ran out of memory under rustc (w11455). */
+const OOM_LOG = [
+  'memory allocation of 2097152 bytes failed',
+  'memory allocation of 34603024 bytes failed',
+  'error: could not compile `ffu-sim` (lib test)',
+  'memory allocation of 2097152 bytes failed',
+  'error: could not compile `ffu-render` (lib)',
+  'error: only metadata stub found for `rlib` dependency `core`',
+  'error: could not compile `ffu-sim` (lib) due to 1 previous error',
+];
+const REAL_ERROR = 'error[E0063]: missing field `minimap` in initializer of `View`';
+const REAL_ERROR_END = 'error: could not compile `ffu-ui` (lib) due to 1 previous error';
+
+test('w11455: compileErrorIn does not count a compiler killed by lack of memory, nor the crates that then miss its output', () => {
+  assert.equal(compileErrorIn(OOM_LOG.join('\n')), null);
+});
+
+test('w11455: compileErrorIn still finds a real compile error in a log where another compiler was killed', () => {
+  assert.equal(compileErrorIn([...OOM_LOG, REAL_ERROR, REAL_ERROR_END].join('\n')), REAL_ERROR);
+  assert.equal(compileErrorIn([REAL_ERROR, REAL_ERROR_END, ...OOM_LOG].join('\n')), REAL_ERROR);
+  // Cargo builds crates side by side: the real error can come between the stub error and its crate's last line.
+  assert.equal(compileErrorIn([...OOM_LOG.slice(0, -1), REAL_ERROR, OOM_LOG.at(-1), REAL_ERROR_END].join('\n')), REAL_ERROR);
+});
+
+test('w11455: a killed compiler stored as a compile error is forgotten when the database opens, so its run is read again', () =>
+  withFixture(async (f) => {
+    const stored = ['error: could not compile `ffu-sim` (lib test)', REAL_ERROR, ''];
+    stored.forEach((compile, i) => f.batch(i + 1, SINCE, i + 1, 'failure', { compile }));
+    const again = new TestHistory({ dataDir: path.dirname(f.h.file) });
+    try {
+      assert.deepEqual(again.all('SELECT compile_error AS e FROM ci_runs ORDER BY run_id').map((r) => r.e), [null, REAL_ERROR, '']);
+      assert.ok(again.unreadRedMainRuns(FFU_REPO, SINCE, 10).some((r) => r.runId === 1));
+    } finally {
+      again.close();
+    }
+  }));
+
 test('the collector reads each red main run\'s logs once, tries a failed read again, and reads old pull requests once more for their blames', () =>
   withFixture(async (f) => {
     const log = 'error[E0308]: mismatched types\nerror: could not compile `ffu-sim` (lib test) due to 2 previous errors';
