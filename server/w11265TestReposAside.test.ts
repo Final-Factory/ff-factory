@@ -501,6 +501,14 @@ test('a file or a clone put beside the repository, and a process started, while 
   await w.pass({ borrowers: during(0, () => git(entry, ['clone', '-q', '--shared', old, 'mine'])) });
   assert.equal(git(path.join(entry, 'mine'), ['log', '--format=%s']), 'one');
   fs.rmSync(path.join(entry, 'mine'), { recursive: true, force: true });
+  // The last look for clones is made after the rename, and takes time too.
+  const last = (fn: (at: string) => void) => ({ repos: async () => ({ dirs: [] }), of: async (at: string) => void fn(at) }) as unknown as Borrowers;
+  await w.pass({ borrowers: last((at) => put(path.join(at, 'notes.txt'), 'late')) });
+  assert.equal(fs.readFileSync(path.join(entry, 'notes.txt'), 'utf8'), 'late');
+  fs.rmSync(path.join(entry, 'notes.txt'));
+  await w.pass({ borrowers: last((at) => put(path.join(at, 'repo', 'late.txt'), 'late')) });
+  assert.equal(fs.readFileSync(path.join(old, 'late.txt'), 'utf8'), 'late');
+  fs.rmSync(path.join(old, 'late.txt'));
   // Shorter than the half minute a process list is otherwise good for.
   await w.pass({ borrowers: during(20_000, () => (w.s.user = 'node work')) });
   assert.ok(fs.existsSync(old));

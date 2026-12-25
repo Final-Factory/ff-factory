@@ -692,16 +692,17 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       }
       const doomed = await renameAway(dir);
       // Looked at again under its new name, where nobody who knew the old one still writes or clones from it (w11307).
+      const lent = !names.includes(REPO) ? undefined : await d.borrowers?.of(doomed, dir).then((b) => b?.why, reason);
+      // Last, for that look can take a minute: what is in it.
       // All of the entry: a file or a clone put beside the repository during the walk goes back with it.
       const more = await fs.promises.readdir(doomed).then((l) => l.find((n) => !names.includes(n)), reason);
       const edited = more
         ? `something was put beside it meanwhile (${more})`
         : ((await changed(doomed).catch((e) => reason(e))) ?? (!back && fs.existsSync(note.from) ? `something is at ${note.from} again` : undefined));
-      const lent = edited || !names.includes(REPO) ? undefined : await d.borrowers?.of(doomed, dir).then((b) => b?.why, reason);
-      const last = edited ?? lent;
+      const last = lent ?? edited;
       if (last) {
         if (doomed !== dir) await fs.promises.rename(doomed, dir);
-        if (lent) memo.set(dir, { state: '', ...memo.get(dir), later: now() + NEEDED_MS });
+        if (lent) memo.set(dir, { state: '', ...memo.get(dir), later: nextLook(now()) });
         say(dir, `the test repository set aside in ${dir} stays: ${last}`);
         continue;
       }
