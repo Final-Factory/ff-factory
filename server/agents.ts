@@ -132,7 +132,7 @@ import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
-import { runWhole } from './slices.ts';
+import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
@@ -13512,12 +13512,28 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * (pairStuck); every other state waitOn reads is the same without it.
    */
   workLiveForWaits(also?: (w: WorkItem) => boolean): Map<string, WorkLive> {
-    return this.withPlacesOnce(() => {
-      const live = this.workLiveNow(undefined, 'none');
-      const full = [...this.store.work.values()].filter((w) => live.has(w.id) && (!!w.legs?.length || (live.get(w.id)!.state === 'queued' && (isDecision(w) || !!also?.(w)))));
-      if (full.length) for (const [id, l] of this.workLiveNow(full, 'asked')) live.set(id, l);
-      return live;
+    return this.withPlacesOnce(() => runWhole(this.workLiveForWaitsSteps(also)));
+  }
+
+  /**
+   * w11141: the same states, others served between the two reads: a page that connects after a restart asks before any are kept,
+   * and both reads in one run held the portal 0.6 to 0.8 s (2026-12-25). Each read has its own reading of the computers.
+   */
+  workLiveForWaitsSliced(): Promise<Map<string, WorkLive>> {
+    return runSliced(this.workLiveForWaitsSteps(), PLACES_SLICE.ms, (fn) => this.withPlacesOnce(fn));
+  }
+
+  private *workLiveForWaitsSteps(also?: (w: WorkItem) => boolean): Steps<Map<string, WorkLive>> {
+    const live = this.workLiveNow(undefined, 'none');
+    yield LET_GO;
+    // Read again after others ran: a request filed meanwhile has no state yet, so it is asked in full too.
+    const full = [...this.store.work.values()].filter((w) => {
+      const l = live.get(w.id);
+      if (!l) return isOpen(w);
+      return !!w.legs?.length || (l.state === 'queued' && (isDecision(w) || !!also?.(w)));
     });
+    if (full.length) for (const [id, l] of this.workLiveNow(full, 'asked')) live.set(id, l);
+    return live;
   }
 
   /**

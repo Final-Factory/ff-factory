@@ -83,9 +83,27 @@ export class WaitingRead {
   private readonly read: () => WaitingInputs;
   private readonly now: () => number;
 
-  constructor(read: () => WaitingInputs, now: () => number = Date.now) {
+  private readonly readSliced: (() => Promise<WaitingInputs>) | undefined;
+  private reading: Promise<void> | undefined;
+
+  constructor(read: () => WaitingInputs, now: () => number = Date.now, readSliced?: () => Promise<WaitingInputs>) {
     this.read = read;
     this.now = now;
+    this.readSliced = readSliced;
+  }
+
+  /**
+   * w11141: the inputs read in steps, others served in between, for a caller that can wait; what it asks next answers from
+   * them. One read for all who wait at once. They count as read when the read began, so none is kept longer than before.
+   */
+  ready(): Promise<void> {
+    if (!this.readSliced || (this.kept && this.now() - this.kept.at <= WAITING_KEEP_MS)) return Promise.resolve();
+    const at = this.now();
+    return (this.reading ??= this.readSliced()
+      .then((v) => {
+        if (!this.kept || this.kept.at < at) this.kept = { at, v };
+      })
+      .finally(() => (this.reading = undefined)));
   }
 
   inputs(): WaitingInputs {

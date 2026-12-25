@@ -1,6 +1,6 @@
 // w11141: the waiting counts and an agent's read_work work out which computers have room only for a request that waits for
 // one, and answer as with the whole reading. Counts, never times.
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { putRequests, setupOnMachine } from './orchestratorsTestKit.ts';
 import { onYou } from '../shared/waiting.ts';
@@ -55,6 +55,22 @@ test('w11141: the waiting counts and read_work ask the computers\' places only f
   const after = agents.workLive();
   assert.deepEqual([...waits.got].map(([id, l]) => [id, l.state]), [...after].map(([id, l]) => [id, l.state]));
   assert.deepEqual(card(waits.got), card(after));
+
+  // In steps: others run between the two reads, and the second reads the requests again as they are by then.
+  const passes = mock.method(agents as unknown as { workLiveNow: (...a: unknown[]) => unknown }, 'workLiveNow');
+  let between = -1;
+  setImmediate(() => {
+    between = passes.mock.callCount();
+    putRequests(store, [{ id: 'w8', status: 'question', question: { text: 'Which?', at: AT } as WorkItem['question'] }]);
+  });
+  const sliced = await agents.workLiveForWaitsSliced();
+  assert.equal(between, 1, 'the loop was free after the first read');
+  assert.equal(passes.mock.callCount(), 2);
+  passes.mock.restore();
+  assert.equal(sliced.get('w8')?.state, 'waiting', 'a request filed between the reads has its state');
+  assert.deepEqual(card(sliced), card(agents.workLive()));
+  assert.deepEqual(card(sliced), card(agents.workLiveForWaits()));
+  store.work.delete('w8');
 
   // Its own request: no computer is asked. One it names that is queued: once, and the line is the ledger's.
   const mine = reads(() => agents.readWorkFor(worker, { id: 'w1' }));
