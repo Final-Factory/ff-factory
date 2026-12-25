@@ -23,6 +23,8 @@ import { probeBaseline } from './baseline.ts';
 import { sweepClosedClones } from './closedCloneRescue.ts';
 import { daemonOwnSccache } from './compileCacheBreaker.ts';
 import { Daemon } from './daemon.ts';
+import { healRecordFile, readHelperBaseline } from './helperBaseline.ts';
+import { ghAppPaths, readGhAppTokens, writeSessionTokens } from './ghApp.ts';
 import { useDaemonGh } from './evidenceGate.ts';
 import { listRealFolder, renameInRealFolder, unlinkLfsObjects } from './lfsUnlink.ts';
 import { labelLow, LowCopies, type ExecSync } from './lowIntegrity.ts';
@@ -570,4 +572,48 @@ test('w11127: the plan usage request runs on a thread, and its answer or its fai
   assert.ok(turns >= 5, `the event loop ran on meanwhile (${turns} turns)`);
   await assert.rejects(planUsageOffLoop({}, { cwd: dir }, file('ends.mjs', '')), /ended without an answer/);
   await assert.rejects(planUsageOffLoop({}, { cwd: dir, claudeExecutable: path.join(dir, 'no-claude') }), (e: Error) => !/without an answer/.test(e.message));
+});
+
+test("w11127: new GitHub App tokens reach every live run's file without a file call on the event loop, and a run that starts meanwhile gets them too", async (t) => {
+  const root = tmp(t);
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-tokens', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => d.shutdown());
+  const env = { FF_GH_APP_NAMES: 'an-app', GH_TOKEN: 'the-run-s-own' };
+  const dd = d as unknown as { onMessage(m: unknown): void; ghApp: unknown; entries: Map<string, unknown>; ghAppOwnFile(id: string, env: unknown): string | undefined };
+  const p = ghAppPaths(root);
+  dd.ghApp = { bin: p.bin, file: p.file, helper: 'x' };
+  const entry = { s: { info: { id: 'x' }, stop: () => {}, dispose: () => {} }, spec: { env } };
+  const token = (v: string) => ({ app: 'an-app', token: v, repos: [], owners: ['o'], expiresAt: '2099-01-01T00:00:00Z' });
+  const file = (id: string) => path.join(p.sessions, id, 'tokens.json');
+  for (const id of ['live', 'back', 'dead']) writeSessionTokens(file(id), ['an-app'], [token('old')] as never);
+  const old = Date.now() / 1000 - 2 * 24 * 3600;
+  for (const id of ['back', 'dead']) fs.utimesSync(path.dirname(file(id)), old, old);
+  dd.entries.set('live', entry);
+  t.after(() => dd.entries.clear());
+  const { made } = await fileCallsOnLoop(t, p.dir, async () => {
+    dd.onMessage({ type: 'gh_app_tokens', tokens: [token('one')] });
+    dd.onMessage({ type: 'gh_app_tokens', tokens: [token('two')] });
+    await startCheck('notes', 'benchTickets', root);
+  });
+  assert.deepEqual(made, []);
+  assert.deepEqual([p.file, file('live')].map((f) => readGhAppTokens(f).map((x) => x.token)), [['two'], ['two']], 'the last ones sent');
+  assert.equal(fs.existsSync(path.dirname(file('dead'))), false);
+
+  writeSessionTokens(file('back'), ['an-app'], [token('old')] as never);
+  fs.utimesSync(path.dirname(file('back')), old, old);
+  dd.onMessage({ type: 'gh_app_tokens', tokens: [token('three')] });
+  dd.entries.set('back', entry);
+  dd.ghAppOwnFile('new', env);
+  assert.deepEqual(readGhAppTokens(file('new')).map((x) => x.token), ['three'], 'not the ones still in the file');
+  await startCheck('notes', 'benchTickets', root);
+  await until("the file of a run that came back while its old folder went", () => readGhAppTokens(file('back')).some((x) => x.token === 'three'));
+});
+
+test("w11127: the Windows helper baseline reads its files on the thread, and still sees them", async (t) => {
+  const root = tmp(t);
+  fs.writeFileSync(path.join(root, 'root.json'), '{}');
+  fs.writeFileSync(healRecordFile(root), JSON.stringify({ at: '2026-12-24T01:02:03Z', why: 'declined', items: [] }));
+  const { value, made } = await fileCallsOnLoop(t, root, () => readHelperBaseline({ root, pairs: 1, key: false, platform: 'win32', ps: async () => '' }));
+  assert.deepEqual(made, []);
+  assert.equal(value['install.healDeclined'], '2026-12-24');
 });
