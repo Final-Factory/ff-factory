@@ -378,15 +378,18 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
   return fits.length ? moveAll(d, await free(d, fits, say), phase(), say) : [];
 }
 
-/** Those of `found` nothing else needs: a repository that only others going with it, or set aside before it, fetch from may go. */
-async function free<T extends { dir: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void): Promise<T[]> {
+/**
+ * Those of `found` nothing else needs: a repository that only others going with it, or set aside before it, fetch from may go.
+ * `forGood`: they are deleted, not moved, so a clone somebody made beside them in the aside folder counts too.
+ */
+async function free<T extends { dir: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void, forGood = false): Promise<T[]> {
   const every = await (d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots] })).repos();
   let cut = every.cut;
   const needed: { by: string; at: string[] }[] = [];
   const aside = asideRoot(d.root);
   if (!cut)
     for (const o of every.dirs) {
-      if (needsNothing(o) || inside(o, aside)) continue;
+      if (needsNothing(o) || (!forGood && inside(o, aside))) continue;
       try {
         needed.push({ by: o, at: await needs(o) });
       } catch (e) {
@@ -507,7 +510,11 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
       break;
     }
     const what = `a closed worker's test repository ${f.dir} (${Math.ceil(f.bytes / 1024)} KB, no remote)`;
-    const stays = (why: string) => say(f.dir, `${what} stays: ${why}`);
+    // Whatever the reason, not tried again for NEEDED_MS: each try costs a walk of the whole install (free).
+    const stays = (why: string) => {
+      say(f.dir, `${what} stays: ${why}`);
+      remember(d, f.dir, { later: now() + NEEDED_MS });
+    };
     try {
       const no = d.guard(f.dir);
       const user = no ? undefined : await userOf(f.session);
@@ -517,7 +524,6 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
         ((await startCheck('sweep', 'trulyWithin', f.dir, d.root)) ? undefined : 'a link is on its way');
       if (odd) {
         stays(odd);
-        remember(d, f.dir, { later: now() + NEEDED_MS });
         continue;
       }
       if (!d.act) {
@@ -579,7 +585,7 @@ const GOING = 'going';
 async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, late: () => boolean): Promise<void> {
   const say = (dir: string, line: string) => {
     if (memo.get(dir)?.said !== line) d.log(line);
-    memo.set(dir, { state: '', said: line });
+    memo.set(dir, { state: '', ...memo.get(dir), said: line });
   };
   const list = await entries(d.root).catch((e) => (d.log(`${asideRoot(d.root)} could not be read: ${reason(e)}`), []));
   // Listed once for all that is set aside: a process that names any of it keeps all of it.
@@ -628,7 +634,13 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
         continue;
       }
       // A `git clone --shared` somebody made of it takes its objects from here. The walk is shared by all of a pass.
-      if (names.includes(REPO) && !(await free(d, [{ dir }], say)).length) continue;
+      if (names.includes(REPO) && !(await free(d, [{ dir }], say, true)).length) continue;
+      // The walk can take minutes: somebody may have started to use it since.
+      const using = await userNow();
+      if (using) {
+        say(dir, `the test repository set aside in ${dir} stays: ${using}`);
+        continue;
+      }
       const doomed = await renameAway(dir);
       // Looked at again under its new name, where nobody who knew the old one still writes.
       const last = await changed(doomed).catch((e) => reason(e));
@@ -643,6 +655,7 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       d.log(`removed the test repository set aside in ${dir} (from ${note.from}), kept for ${ASIDE_KEEP_MS / 24 / 3600_000} days`);
     } catch (e) {
       say(dir, `the test repository set aside in ${dir} stays: ${reason(e)}`);
+      memo.set(dir, { state: '', ...memo.get(dir), later: now() + NEEDED_MS });
     }
   }
 }

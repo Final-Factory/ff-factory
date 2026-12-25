@@ -201,6 +201,7 @@ test('in use, guarded, resumed, touched lately or changed meanwhile: it stays', 
   assert.match(w.log.at(-1)!, /used meanwhile/);
   assert.ok(fs.existsSync(path.join(dir, 'late.txt')));
   fs.rmSync(path.join(dir, 'late.txt'));
+  w.s.now += NEEDED_MS + 1000; // what could not be moved is not tried again for hours
   assert.deepEqual(await w.pass({ user: async () => ((w.s.closed = false), undefined) }), []);
   assert.match(w.log.at(-1)!, /resumed/);
   w.s.closed = true;
@@ -415,4 +416,47 @@ test('one that stays does not cost a walk of the install on every pass', async (
   w.s.now += NEEDED_MS + 1000;
   for (let i = 0; i < 3; i++) assert.deepEqual((await w.pass({ act: false, borrowers })).map((x) => x.dir), [dir]);
   assert.equal(walks, 1);
+});
+
+test('a move that cannot be made does not cost a walk of the install on every pass', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  let walks = 0;
+  const borrowers = { repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
+  const user = async () => { throw new Error('no process list'); };
+  for (let i = 0; i < 3; i++) assert.deepEqual(await w.pass({ act: i > 0, borrowers, user }), []);
+  assert.equal(walks, 1);
+  assert.match(w.log.join('\n'), /could not be moved \(.*no process list/);
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual((await w.pass({ borrowers })).map((x) => x.dir), [dir]);
+  assert.equal(walks, 2);
+});
+
+test('before an old one is deleted: a clone made beside it, a walk cut short and a process started during the walk keep it', async (t) => {
+  const w = world(t);
+  w.repo('r');
+  const lender = (await w.pass())[0]!.to!;
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  const mine = path.join(path.dirname(path.dirname(lender)), 'mine');
+  git(w.root, ['clone', '-q', '--shared', lender, mine]);
+  await w.pass();
+  assert.equal(git(mine, ['log', '--format=%s']), 'one');
+  assert.match(w.log.join('\n'), /stays: another clone needs it/);
+  fs.rmSync(mine, { recursive: true, force: true });
+
+  let walks = 0;
+  w.s.now += NEEDED_MS + 1000;
+  const cut = { repos: async () => (walks++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
+  for (let i = 0; i < 3; i++) await w.pass({ borrowers: cut });
+  assert.equal(walks, 1);
+  assert.ok(fs.existsSync(lender));
+
+  w.s.now += NEEDED_MS + 1000;
+  // The walk takes a minute, and a process starts in it meanwhile.
+  await w.pass({ borrowers: { repos: async () => ((w.s.now += 60_000), (w.s.user = 'node work'), { dirs: [] }) } as unknown as Borrowers });
+  assert.ok(fs.existsSync(lender));
+  assert.match(w.log.join('\n'), /stays: node work/);
+  w.s.user = undefined;
+  await w.pass();
+  assert.ok(!fs.existsSync(lender), w.log.join('\n'));
 });
