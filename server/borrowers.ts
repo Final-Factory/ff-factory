@@ -364,13 +364,12 @@ export async function borrowedBySaid(p: string, said: BorrowedSaid | undefined):
 
 /** Who borrows from whom in the install folder, looked up once for all that a pass removes. */
 export class Borrowers {
-  private look?: { at: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string; shut: string[]; other?: string }> };
-  private last?: { shut: string[] };
+  private look?: { at: number; began: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string; shut: string[]; other?: string }> };
   /** The last look that ended, undefined before the first. */
   said?: BorrowedSaid;
-  private readonly d: { roots: () => (string | undefined)[]; install?: () => string | undefined; now?: () => number; walk?: typeof gitWalk; readdir?: (dir: string) => Promise<fs.Dirent[]>; log?: (line: string) => void };
-  /** `install`: the install folder itself among `roots`, whose own folders that hold no clone are known (NO_CLONE_IN). */
-  constructor(d: { roots: () => (string | undefined)[]; install?: () => string | undefined; now?: () => number; walk?: typeof gitWalk; readdir?: (dir: string) => Promise<fs.Dirent[]>; log?: (line: string) => void }) {
+  private readonly d: { roots: () => (string | undefined)[]; install?: () => string | undefined; now?: () => number; walk?: typeof gitWalk; readdir?: (dir: string) => Promise<fs.Dirent[]>; onShut?: (shut: string[]) => void; log?: (line: string) => void };
+  /** `install`: the install folder itself among `roots`, whose own folders that hold no clone are known (NO_CLONE_IN). `onShut`: told after each look of the folders it could not list, if any. */
+  constructor(d: { roots: () => (string | undefined)[]; install?: () => string | undefined; now?: () => number; walk?: typeof gitWalk; readdir?: (dir: string) => Promise<fs.Dirent[]>; onShut?: (shut: string[]) => void; log?: (line: string) => void }) {
     this.d = d;
   }
 
@@ -382,21 +381,15 @@ export class Borrowers {
     return { dirs, ...(cut ? { cut } : {}), ...(shut.length ? { shut: [...shut] } : {}), ...(other ? { other } : {}) };
   }
 
-  /** The folders the last look could not list, however long ago that was. Looks for nothing. */
-  shut(): string[] {
-    return [...(this.last?.shut ?? [])];
-  }
-
   /** The folder `from` is at `to` now: what the last look said of the clones in it goes with it (w11194). */
   moved(from: string, to: string): void {
     for (const pair of this.said?.pairs ?? []) if (inside(pair[0], from)) pair[0] = path.join(to, path.relative(from, pair[0]));
   }
 
   /** `gone`: folders that could not be listed and were empty, since the file system let them be removed (machine/shutFolders.ts). No clone was in them. */
-  async cleared(gone: readonly string[]): Promise<void> {
-    if (!gone.length) return;
-    if (this.last) this.last.shut = this.last.shut.filter((s) => !gone.includes(s));
-    if (!this.look) return;
+  async cleared(gone: readonly string[], before = Infinity): Promise<void> {
+    // `before`: when their removal began. A look begun since says itself what is there now.
+    if (!gone.length || !this.look || this.look.began > before) return;
     const f = await this.look.found;
     f.shut = f.shut.filter((s) => !gone.includes(s));
     f.cut = cutOf(f.shut, f.other);
@@ -411,11 +404,14 @@ export class Borrowers {
   private found() {
     const now = this.d.now ?? Date.now;
     if (!this.look || now() - this.look.at > LOOK_MS) {
-      const look = { at: now(), found: this.lookNow() };
+      const look = { at: now(), began: Date.now(), found: this.lookNow() };
       this.look = look;
       // Its age counts from its end: a look that took longer than LOOK_MS still serves the items after it.
       void look.found.then(
-        (f) => ((look.at = now()), (this.last = f)),
+        (f) => {
+          look.at = now();
+          if (f.shut.length) this.d.onShut?.([...f.shut]);
+        },
         () => (this.look = undefined),
       );
     }

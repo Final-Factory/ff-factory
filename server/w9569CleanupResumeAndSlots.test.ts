@@ -75,6 +75,44 @@ test('w9569: CleanupRunner resumes a recent cut-off pass after restart, preservi
   assert.deepEqual(seenOpts?.resume?.soFar, { removed: 3, bytes: 2 * GB });
 });
 
+test('w11194: a chain of cut-off passes still does the daemon\'s own steps again, and keeps what the later ones had done', async (t) => {
+  const dir = tmpDir('ffw-resume-own-', t);
+  let now = Date.parse('2026-12-17T10:00:00Z');
+  const own: number[] = [];
+  const seen: (Record<string, number> | undefined)[] = [];
+  // Each daemon does the own steps when they are due, then sits in one long step until an update ends it.
+  const life = async (minutes: number) => {
+    const r = new CleanupRunner({
+      settings: () => ({ everyMinutes: 60, softFreeGB: 30, staleOutput: staleOutputSettings({ mode: 'on', everyHours: 24 }) }),
+      diskPaths: () => ['V:/'],
+      statfs: async () => ({ free: 200 * GB, total: 320 * GB }),
+      consumers: async () => [],
+      log: () => undefined,
+      done: () => undefined,
+      now: () => now,
+      marker: passMarkerFile(dir),
+      pass: (_low, opts) => {
+        seen.push(opts.resume?.done);
+        const done = opts.resume?.done ?? {};
+        if (!Object.keys(done).length || opts.resume?.own) {
+          opts.ownBegun?.();
+          opts.step?.('stray temp', done);
+          own.push(now);
+        }
+        opts.step?.('stale', { regular: 60_000 });
+        return new Promise<CleanupRun>(() => undefined);
+      },
+    });
+    void r.run('hourly');
+    await new Promise((x) => setTimeout(x, 20));
+    now += minutes * 60_000;
+  };
+  const t0 = now;
+  for (const m of [20, 20, 20, 20, 20]) await life(m);
+  assert.deepEqual(own.map((x) => (x - t0) / 60_000), [0, 40, 80]);
+  assert.deepEqual(seen, [undefined, ...Array(4).fill({ regular: 60_000 })]);
+});
+
 test('w9569: CleanupRunner ignores a cut-off marker older than RESUME_MAX_AGE_MS', async (t) => {
   const dir = tmpDir('ffw-resume-old-', t);
   let now = Date.parse('2026-12-17T10:00:00Z');

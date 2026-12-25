@@ -69,7 +69,7 @@ test('w11194: the known folders hold back no clone, both looks pass them over, a
   for (const rel of KNOWN) assert.equal(w.listed.filter((d) => d === w.at(rel)).length, 2, 'the look, and the fresh one before a delete');
   assert.match(w.log[0]!, /2 folders that cannot be listed were passed over unopened/);
   for (const rel of KNOWN) assert.ok(w.log[0]!.includes(w.at(rel)));
-  assert.deepEqual(b.shut(), [], 'so nothing asks to open or remove them');
+  assert.deepEqual((await b.repos()).shut, undefined, 'so nothing asks to open or remove them');
   assert.deepEqual(b.said?.cut, undefined);
   assert.equal((await b.repos()).cut, undefined);
   assert.match((await w.look({}).of(w.clone))!.why, /could not be read/, 'without a known install folder each holds');
@@ -82,7 +82,7 @@ test('w11194: any other locked folder beside them still holds every clone', asyn
     w.lock(rel);
     const b = w.look();
     assert.match((await b.of(w.clone))!.why, /cannot be told whether another clone borrows/, rel);
-    assert.deepEqual(b.shut(), [w.at(rel)]);
+    assert.deepEqual((await b.repos()).shut, [w.at(rel)]);
     w.shut.delete(w.at(rel));
   }
 });

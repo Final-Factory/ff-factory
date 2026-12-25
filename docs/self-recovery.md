@@ -984,6 +984,9 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
   58 min and removed nothing. The last one named its steps: `quick 21 min, regular 3 min, stale 28 min, own 0 min,
   listed 0 min`, then cut off 3 min into `remove`. The marker also carries what the pass had removed so far (`soFar`),
   and a cut-off pass says it: `... before it finished: it had removed 12 items (40.0 GB) by then; ...`.
+- **A resumed pass does the daemon's own first steps again when they last began more than 30 min ago** (`OWN_STEPS_MS`,
+  `ownAt` in the marker, w11194): the temp folder, the stopped and closed workers' clones and the test repositories. On BEAST
+  updates cut pass after pass off in one long later step (2026-12-25), and each resumed pass skipped the clones.
 - **Before that, a pass removed nothing until its whole plan was made, so a pass that a restart cut off was lost** (w5795). On
   LothDesktop on 2026-11-25 the daemon started 14 times in 13 hours, and its low passes finished 67 and 78 minutes after
   a start (cleanup-log.jsonl against the supervisor log). No pass finished from 10:35 to 14:49 UTC or after 14:49, while V:
@@ -1268,12 +1271,12 @@ of another version, counts as empty. Each pass logs `clean-up: closed workers' u
 
 **A folder that cannot be listed (w11194).** A clone in it might borrow another's git objects, so while there is one no folder with a
 repository goes (w11049), and the log names it. The Python tests of a worker leave such folders in Windows temp folders, open to SYSTEM and the
-administrators only. A pass asks the file system to remove those unchanged for an hour, of no running or resumable worker, inside the workers' temp folders
-(`machine/shutFolders.ts`), whichever rule's look met them: they hold back light agent folders too. It removes only an empty folder and says so, and then no clone was in it. That a folder is no longer there proves
+administrators only. Right after any look for clones, a light folder's delete included, the daemon asks the file system to remove those it could not list, unchanged for an hour, of no running or resumable worker, inside the workers' temp folders
+(`machine/shutFolders.ts`): they hold back light agent folders too. A dry run's look changes nothing. It removes only an empty folder and says so, and then no clone was in it. That a folder is no longer there proves
 nothing: it may have been moved. One that holds something stays and goes on holding the others back: each is still judged, so the log says what else keeps it, but none
 is removed, and those only it kept are judged again once every folder can be looked at.
 So the daemon also gives its own account the right to read a locked folder that is not empty (lothsahn, 2026-12-25: "Yes, let it add read access to those
-folders, only inside the worker install folder"), and the next look for clones goes into it. It adds the right to list and pass through a folder, or to read a file, for that account alone, on the folder, the locked
+folders, only inside the worker install folder"), and the next look for clones goes into it. It adds the right to list and pass through a folder, or to read a file, for that account alone, for about a minute at a time, the next time a minute later or with the next look, until each folder a look met was asked about (`ShutRounds`), on the folder, the locked
 folders in it and those of git's files that say whose objects a clone borrows. Only on temp folders whose real path is inside the install folder: in the workers'
 temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or `pytest-of-…`. Never where another account is the owner, where an entry denies
 somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
