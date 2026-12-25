@@ -14219,7 +14219,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\
     let ffuClaimKey: string | undefined;
     const noFfuSlot = (recheck = false) => {
       if (!cargoOn || w!.pair) return;
-      const places = recheck ? this.places() : computers.once(() => this.places());
+      const places = computers.once(() => this.places());
       const why = this.ffuSlotProblem(cargoOn, { ...w!, needs }, a.prompt, places, recheck ? ffuClaimKey : undefined);
       if (why) {
         throw new FfuSlotsFull(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${why}. Leave it Queued: it starts once an ffu build slot frees (w10073).`);
@@ -14359,7 +14359,11 @@ ${w.repo ?? ''}
       await null;
       return finish(plan);
     }
-    if (role !== 'dispatcher') return finish(await plan.pending);
+    if (role !== 'dispatcher') {
+      const handed = await plan.pending;
+      computers.again();
+      return finish(handed);
+    }
     // w5278: the dispatcher does not wait for the switch (20 to 43 s on BEAST, measured in w5222): the worker starts
     // when it is done, and a start that fails says so in a message. The request and the sandbox stay held meanwhile.
     const label = w?.id ?? 'the agent';
@@ -14375,6 +14379,7 @@ ${w.repo ?? ''}
     claim.later = true;
     this.track(plan.pending).then(
       (h) => {
+        computers.again();
         try {
           const text = finish(h);
           console.log(`start_agent (w5278): ${text}`);
