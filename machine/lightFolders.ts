@@ -470,7 +470,28 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
   if (!mine.length) return undefined;
   // Why there may be less missing than was found.
   let doubt: string | undefined;
-  const known = [...new Set([...trunks.map((t) => t.at), ...commits, ...lines(tracked.stdout)])].filter((sha) => listed.has(sha)).slice(0, SHAS_AT_ONCE);
+  let known = [...new Set([...trunks.map((t) => t.at), ...commits, ...lines(tracked.stdout)])].filter((sha) => listed.has(sha));
+  // More than one call takes (a clone that fetched every pull request, w10897): git tells which of them are about each of `mine`.
+  if (known.length > SHAS_AT_ONCE && mine.length <= SHAS_AT_ONCE) {
+    const those = async (how: '--contains' | '--merged', sha: string): Promise<string[]> => {
+      const r = await git(repo, ['for-each-ref', how, sha, '--format=%(objectname)'], { GIT_NO_LAZY_FETCH: '1' });
+      return r.code === 0 ? lines(r.stdout).filter((x) => listed.has(x)) : [];
+    };
+    const left: string[] = [];
+    const below = new Set<string>();
+    for (const sha of mine) {
+      const holds = (await those('--contains', sha))[0];
+      if (holds) git.relied?.(repo, holds);
+      else {
+        left.push(sha);
+        for (const x of await those('--merged', sha)) below.add(x);
+      }
+    }
+    mine = left;
+    if (!mine.length) return undefined;
+    known = [...new Set([...trunks.map((t) => t.at).filter((sha) => listed.has(sha)), ...below, ...known])];
+  }
+  known = known.slice(0, SHAS_AT_ONCE);
   for (const sha of known) git.relied?.(repo, sha);
   const accounted = async (by: string[], g = git): Promise<boolean> => {
     const more = by.length ? await g(repo, ['rev-list', '--count', ...mine, '--not', ...by.slice(0, SHAS_AT_ONCE)]) : undefined;

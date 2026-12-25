@@ -249,3 +249,28 @@ test('w11285: a file a program put beside a cut-off copy stays, one named like a
   assert.equal(fs.readFileSync(keep, 'utf8'), 'findings', 'never through a link');
   assert.equal(fs.readdirSync(at).length, 1);
 });
+
+test('w10897: every pull request fetched to refs of the clone\'s own counts as saved, however many there are', async (t) => {
+  const c = cloned(t);
+  const main = sh(c.repo, 'rev-parse', 'HEAD');
+  // 700 pull requests of two commits each, as `git fetch origin +refs/pull/*/head:refs/pr/*` leaves them.
+  const one = (n: number, i: number, from: string) => `commit refs/pull/${n}/head\nmark :${n * 2 + i}\ncommitter t <t@users.noreply.github.com> ${1700000000 + n * 10 + i} +0000\ndata 1\nx\nfrom ${from}\nM 100644 inline p${n}-${i}\ndata 1\nx\n`;
+  const all = Array.from({ length: 700 }, (_, k) => k + 1);
+  execFileSync('git', ['-C', c.bare, 'fast-import', '--quiet'], { input: all.map((n) => one(n, 0, main) + one(n, 1, `:${n * 2}`)).join('') });
+  sh(c.repo, 'fetch', '-q', 'origin', '+refs/pull/*/head:refs/pr/*');
+  for (const n of [1, 350, 700]) {
+    // On a commit below a pull request's newest: no ref on the remote is this one.
+    sh(c.repo, 'checkout', '-q', '-B', `on-${n}`, `refs/pr/${n}~1`);
+    assert.deepEqual(await onlyHere(c.dir, c.git), [], `pull request ${n}`);
+  }
+  // A commit of its own on top of one is counted alone, not with those of the pull request below it.
+  sh(c.repo, 'checkout', '-q', '-B', 'mine', 'refs/pr/1');
+  commit(c.repo, 'mine');
+  await assert.rejects(c.remove(), /r: 1 commit\(s\) its remotes do not have now/);
+  sh(c.repo, 'reset', '-q', '--hard', 'refs/pr/1');
+  // One dropped from the remote is work again, beside all those it lists.
+  sh(c.bare, 'update-ref', '-d', 'refs/pull/350/head');
+  await assert.rejects(c.remove(), /r: 2 commit\(s\) its remotes do not have now/);
+  sh(c.repo, 'push', '-q', 'origin', 'refs/pr/350:refs/pull/350/head');
+  assert.match(await c.remove(), /^Deleted/);
+});
