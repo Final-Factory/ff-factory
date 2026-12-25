@@ -6,6 +6,7 @@
 // editor's start queued in the bench queue (its ticket carries the sandbox and no session). The ledger shows the request
 // Blocked on it (shared/workState.ts) and Working again once the ticket or the slot is granted, by the next report.
 import type { BenchState, BenchTicketGlance, MachineStats, UnitySlotsReport } from './types.ts';
+import { unityMemShort } from './unityMemory.ts';
 
 export interface QueueWait {
   /**
@@ -109,9 +110,71 @@ export function editorSlotRefusal(message: string): string | undefined {
   return /^not started: /.test(message) && /Try again once one ends/.test(message) ? message.slice('not started: '.length, 213) : undefined;
 }
 
+/**
+ * w11487: a Unity start that has waited this long for memory is over its limit: its request's row and the dispatcher say so.
+ * By then new builds (10 min) and new CI jobs (20 min) wait behind it (machine/editorTurn.ts), and that was not enough.
+ */
+export const MEMORY_WAIT_LIMIT_MS = 30 * 60_000;
+/** A computer whose last report is this much older than the newest is not named as one with room. */
+const ROOM_FRESH_MS = 3 * 60_000;
+
+export interface LongMemoryWait {
+  machine: string;
+  label: string;
+  /** The sandbox whose editor waits, or the worker session whose launch does. */
+  sandbox?: string;
+  session?: string;
+  since: string;
+  waitedMs: number;
+  /** What holds it, as its daemon says it: the memory free there, the memory it needs, and who takes the rest. */
+  why: string;
+}
+
+/** The Unity starts on this machine whose wait for memory is over the limit. */
+export function longMemoryWaits(machine: string, u: UnitySlotsReport | undefined): LongMemoryWait[] {
+  return (u?.waiting ?? []).flatMap((w) => {
+    const editor = w.session?.startsWith('editor:');
+    const waitedMs = Date.parse(u!.at) - Date.parse(w.since);
+    if (!(waitedMs >= MEMORY_WAIT_LIMIT_MS) || !(editor || /GB needed|\bRAM\b/.test(w.why))) return [];
+    const who = editor ? { sandbox: w.session!.slice('editor:'.length) } : w.session ? { session: w.session } : {};
+    return [{ machine, label: w.label, ...who, since: w.since, waitedMs, why: w.why }];
+  });
+}
+
+export const waitedWords = (ms: number) => {
+  const min = Math.floor(ms / 60_000);
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
+};
+
+type RoomStats = Pick<MachineStats, 'bench' | 'unity'> & Partial<Pick<MachineStats, 'memTotalBytes' | 'memUsedBytes' | 'memFreeBytes'>>;
+
+/** The computers with a Unity slot and the memory for one more editor now, by their own reports. */
+function unityRoomOn(stats: Readonly<Record<string, RoomStats>>): string[] {
+  const newest = Math.max(...Object.values(stats).map((s) => Date.parse(s.unity?.at ?? '') || 0));
+  return Object.entries(stats).flatMap(([id, s]) => {
+    const u = s.unity;
+    if (!u?.limit || u.used >= u.limit || u.waiting.length || !s.memTotalBytes || newest - Date.parse(u.at) > ROOM_FRESH_MS) return [];
+    if (u.ramPct !== undefined && u.ramPct >= u.ramLimitPct) return [];
+    const used = s.memUsedBytes ?? s.memTotalBytes - (s.memFreeBytes ?? 0);
+    const totalGB = s.memTotalBytes / 1024 ** 3;
+    return unityMemShort({ freeGB: totalGB - used / 1024 ** 3, totalGB, ciJobs: u.ciGrow?.jobs, ciClaimGB: u.ciClaimGB, ciGrow: u.ciGrow, otherClaimGB: u.claimedGB }) ? [] : [id];
+  });
+}
+
 /** Every machine's queue waits (the portal's machine stats, by machine id). */
-export function queueWaitsAll(stats: Readonly<Record<string, Pick<MachineStats, 'bench' | 'unity'>>> | undefined): QueueWait[] {
-  return Object.entries(stats ?? {}).flatMap(([id, st]) => queueWaitsOf(id, st));
+export function queueWaitsAll(stats: Readonly<Record<string, RoomStats>> | undefined): QueueWait[] {
+  const waits = Object.entries(stats ?? {}).flatMap(([id, st]) => queueWaitsOf(id, st));
+  const long = Object.entries(stats ?? {}).flatMap(([id, st]) => longMemoryWaits(id, st.unity));
+  if (!long.length) return waits;
+  const room = unityRoomOn(stats!);
+  return waits.map((q) => {
+    const l = q.kind === 'memory' ? long.find((x) => x.machine === q.machine && x.sandbox === q.sandbox) : undefined;
+    if (!l) return q;
+    const to = room.filter((id) => id !== q.machine);
+    // in steps of 10 minutes: the page works its rows out again whenever this text changes
+    const waited = waitedWords(Math.floor(l.waitedMs / 600_000) * 600_000);
+    return { ...q, what: `${q.what}; over the ${MEMORY_WAIT_LIMIT_MS / 60_000} min limit (${waited} so far); ${to.length ? `a Unity slot and memory are free now on ${to.join(', ')}` : 'no other computer has a Unity slot and memory free now'}` };
+  });
 }
 
 /** A bench ticket a worker holds now (w1968): "the exclusive bench lock on beast (t00001009 for w1891, since 02:10 UTC)". */
@@ -140,7 +203,7 @@ export interface AgentQueue {
   holds: readonly BenchHold[];
 }
 
-export const agentQueueAll = (stats: Readonly<Record<string, Pick<MachineStats, 'bench' | 'unity'>>> | undefined): AgentQueue => ({ waits: queueWaitsAll(stats), holds: benchHoldsAll(stats) });
+export const agentQueueAll = (stats: Readonly<Record<string, RoomStats>> | undefined): AgentQueue => ({ waits: queueWaitsAll(stats), holds: benchHoldsAll(stats) });
 
 /**
  * w1968 (lothsahn, 2026-10-24: "Why does Beast show an exclusive lock but a bunch of working runners? Shouldn't some of

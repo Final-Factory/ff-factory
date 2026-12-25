@@ -763,6 +763,8 @@ export interface UnitySlotsReport {
   claimedGB?: number;
   ciClaimGB?: number;
   ciParked?: number;
+  /** w11487: what its `jobs` CI jobs may still grow by, GB (machine/ciJobMemory.ts). Absent: none, or an older daemon. */
+  ciGrow?: { gb: number; jobs: number };
   at: string;
 }
 

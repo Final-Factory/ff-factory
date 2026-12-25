@@ -1,4 +1,4 @@
-import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
+import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type UnitySlotsReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
@@ -114,6 +114,8 @@ export interface Computer {
    */
   ciClaimGB?: number;
   claimedGB?: number;
+  /** w11487: what its CI jobs may still grow by, as its daemon measured it. */
+  ciGrow?: UnitySlotsReport['ciGrow'];
   /**
    * The legs requests hold for it in the ledger (w1863, WorkItem.legs), by priority then oldest: work already promised the
    * next place there, so they count as its queued timed work and the Capacity block names them.
@@ -442,11 +444,11 @@ export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents'>
  * `least`, only what no start there goes under however long it waits: a computer short of that has no room for game work.
  * One short of the whole need only comes last (pickComputer): its daemon queues the editor until it fits.
  */
-export function editorMemShort(p: Pick<Computer, 'memTotalBytes' | 'memUsedBytes' | 'ciBusy' | 'ciClaimGB' | 'claimedGB' | 'idleEditors'>, least = false): string | undefined {
+export function editorMemShort(p: Pick<Computer, 'memTotalBytes' | 'memUsedBytes' | 'ciBusy' | 'ciClaimGB' | 'ciGrow' | 'claimedGB' | 'idleEditors'>, least = false): string | undefined {
   if (!p.memTotalBytes || p.memUsedBytes === undefined) return undefined;
   if (!least && (p.idleEditors ?? 0) > 0) return undefined;
   const totalGB = p.memTotalBytes / 1024 ** 3;
-  return unityMemShort({ freeGB: totalGB - p.memUsedBytes / 1024 ** 3, totalGB, ciJobs: p.ciBusy, ciClaimGB: p.ciClaimGB, otherClaimGB: p.claimedGB, waitedLong: least });
+  return unityMemShort({ freeGB: totalGB - p.memUsedBytes / 1024 ** 3, totalGB, ciJobs: p.ciBusy, ciClaimGB: p.ciClaimGB, ciGrow: p.ciGrow, otherClaimGB: p.claimedGB, waitedLong: least });
 }
 
 export function busyReasons(p: Computer): string[] {

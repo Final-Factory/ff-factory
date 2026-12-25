@@ -17,7 +17,7 @@ export const UNITY_PEAK_GB = { interactive: 18, batch: 15 } as const;
 export type UnityMemKind = keyof typeof UNITY_PEAK_GB;
 /** The room w10285 asked for a Unity start beside a CI job; the peaks above replace it but for the least. */
 export const UNITY_LAUNCH_MEM_GB = 10;
-/** What a CI job may take (w10285). */
+/** What a CI job may take whole (w10285): one whose kind has not been measured yet (machine/ciJobMemory.ts, w11487). */
 export const CI_JOB_MEM_GB = 10;
 /** Left free for everything else (w10285). */
 export const MEM_RESERVE_GB = 4;
@@ -34,6 +34,11 @@ export interface UnityMemInput {
   totalGB?: number;
   /** CI jobs on this computer, one held at its first step for a timed run included: it runs as soon as that ends. */
   ciJobs?: number;
+  /**
+   * w11487: what `jobs` of those CI jobs may still grow by, from the peaks measured of their kind: what they hold is already
+   * missing from freeGB. A job started since that count, or every job without one, counts whole.
+   */
+  ciGrow?: { gb: number; jobs: number };
   /** Memory CI's steps claimed in the build gate and do not hold yet (machine/memClaims.ts). */
   ciClaimGB?: number;
   /** The same for everything else: workers' builds, and Unity started a short while ago. */
@@ -49,10 +54,11 @@ export function unityMemNeed(i: Omit<UnityMemInput, 'freeGB'>, kind: UnityMemKin
   // Beside a CI job never less than w10285's figure, however small the computer.
   const least = jobs ? UNITY_LAUNCH_MEM_GB + MEM_RESERVE_GB : 0;
   const unity = Math.max(least, i.waitedLong ? 0 : Math.min(whole, i.totalGB ? UNITY_MEM_SHARE * i.totalGB : Infinity));
-  const ci = Math.max(jobs * CI_JOB_MEM_GB, i.ciClaimGB ?? 0);
+  const grow = jobs ? i.ciGrow : undefined;
+  const ci = Math.max((grow?.gb ?? 0) + Math.max(0, jobs - (grow?.jobs ?? 0)) * CI_JOB_MEM_GB, i.ciClaimGB ?? 0);
   const other = i.otherClaimGB ?? 0;
   const parts = [`${unity.toFixed(0)} GB for Unity and a reserve`];
-  if (ci > 0) parts.push(`${ci.toFixed(0)} GB for ${jobs ? `${jobs} CI job${jobs === 1 ? '' : 's'}` : 'CI'}`);
+  if (ci >= 0.5) parts.push(`${ci.toFixed(0)} GB ${grow ? 'more ' : ''}for ${jobs ? `${jobs} CI job${jobs === 1 ? '' : 's'}` : 'CI'}`);
   if (other >= 0.5) parts.push(`${other.toFixed(0)} GB for builds and editors still growing`);
   return { needGB: unity + ci + other, words: parts.join(' + ') };
 }

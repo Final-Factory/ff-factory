@@ -380,6 +380,16 @@ export interface AssessInput {
   pairOf?(session?: string): PairRaise | undefined;
 }
 
+/** w11487: a Unity start that waits for memory at the head of the queue (machine/editorTurn.ts gives it its turn). */
+export interface MemHead {
+  id: string;
+  label: string;
+  since: number;
+  why: string;
+  /** It would fit with the CI jobs here and the growing builds ended: holding those back brings its turn. */
+  ciHoldsIt: boolean;
+}
+
 /** w5324: an idle editor of a strictly lower priority whose slot the head of the queue may take (closed cleanly first). */
 export interface Preempt {
   /** The place: "sandbox:<id>". */
@@ -411,6 +421,8 @@ export interface Assessment {
   memShort: Map<string, string>;
   /** w10901: what Unity here still grows into, this look's grants included (GB): the daemon's claim in the build gate. */
   unityClaimGB: number;
+  /** w11487: the first in the queue, when a slot is free for it and only memory is short. */
+  memHead?: MemHead;
   /** Slots each holder uses now. */
   holders: Map<string, number>;
   grant: string[];
@@ -508,7 +520,7 @@ function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ra
  * the CI jobs here and the memory builds and other Unity claimed (shared/unityMemory.ts, the portal's placement rule too).
  */
 export function unityMemBlockReason(
-  input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'memTotalGB' | 'swapFreeGB' | 'swapTotalGB' | 'ciJobs'> & Pick<UnityMemInput, 'ciClaimGB' | 'otherClaimGB' | 'waitedLong'>,
+  input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'memTotalGB' | 'swapFreeGB' | 'swapTotalGB' | 'ciJobs'> & Pick<UnityMemInput, 'ciClaimGB' | 'ciGrow' | 'otherClaimGB' | 'waitedLong'>,
   kind: UnityMemKind = 'interactive',
   count = 1,
 ): string | undefined {
@@ -623,6 +635,7 @@ export function assess(input: AssessInput): Assessment {
   }
   const isTimed = (r: SlotRequest) => !!input.timed && ((!!r.session && r.session === input.timed.session) || input.timed.holders.includes(r.holder));
   const kindOf = (r: SlotRequest): UnityMemKind => (isEditor(r) ? 'interactive' : 'batch');
+  const ci = input.claimed?.ci;
   const memWhy = (r: SlotRequest): string | undefined => {
     if (limit === undefined) return undefined;
     const min = isEditor(r) ? input.editorMinFreeGB : undefined;
@@ -632,6 +645,7 @@ export function assess(input: AssessInput): Assessment {
         ...input,
         ciJobs: (input.ciJobs ?? 0) + (isTimed(r) ? 0 : (input.ciParked ?? 0)),
         ciClaimGB: input.claimed?.ciClaimGB,
+        ...(ci ? { ciGrow: isTimed(r) ? { gb: ci.growGB, jobs: input.ciJobs ?? 0 } : { gb: ci.growGB + ci.parkedGB, jobs: ci.jobs } } : {}),
         otherClaimGB: (input.claimed?.buildsGB ?? 0) + (input.claimed?.unityGB ?? 0) + promisedGB,
         waitedLong: now - r.createdAt > UNITY_MEM_WAIT_MS,
       },
@@ -707,6 +721,22 @@ export function assess(input: AssessInput): Assessment {
   const head = rest[0];
   const headShort = head && head.count <= free ? memWhy(head) : undefined;
   const ramBlocked = allBlocked || !!headShort;
+  const ciHoldsIt = (r: SlotRequest): boolean => {
+    if (!(input.ciJobs || input.ciParked) || input.memFreeGB === undefined) return false;
+    const held = ci?.heldGB ?? 0;
+    return !unityMemBlockReason(
+      {
+        ...input,
+        ciJobs: 0,
+        memFreeGB: input.memFreeGB + held,
+        ...(input.ramPct !== undefined && input.memTotalGB ? { ramPct: input.ramPct - (100 * held) / input.memTotalGB } : {}),
+        otherClaimGB: (input.claimed?.unityGB ?? 0) + promisedGB,
+        waitedLong: now - r.createdAt > UNITY_MEM_WAIT_MS,
+      },
+      kindOf(r),
+      r.count,
+    );
+  };
   // w4620: whom priority put ahead of an older waiter (the oldest such one per request), for the log.
   const jumps: Assessment['jumps'] = [];
   for (const c of queue) {
@@ -780,6 +810,7 @@ export function assess(input: AssessInput): Assessment {
     ramBlocked,
     memShort,
     unityClaimGB,
+    ...(head && headShort ? { memHead: { id: head.id, label: head.label, since: head.createdAt, why: headShort, ciHoldsIt: ciHoldsIt(head) } } : {}),
     holders,
     grant,
     deny,
@@ -1024,6 +1055,9 @@ const TRY_AGAIN = '. Try again once one ends (wake_me), or stop an editor you no
 /** build_gate.py reads the claims and writes its own within this: of two starts at one moment, each then sees the other's. */
 const CLAIM_SETTLE_MS = 250;
 
+/** A look older than this says nothing of who waits now (w11487). */
+const MEM_TURN_FRESH_MS = 2 * 60_000;
+
 export class UnitySlots {
   private readonly d: ArbiterDeps;
   /** This arbiter's own mark in arbiter.json: another one writing the same mailbox is told apart by it. */
@@ -1172,7 +1206,7 @@ export class UnitySlots {
   private async decide(make: (claimed: MemClaimed | undefined) => AssessInput, procs: Proc[]): Promise<Assessment> {
     const m = this.d.memory;
     if (!m) return assess(make(undefined));
-    const claimed = await m.look(procs, unityProcesses(procs, this.d.platform)).catch((e: Error) => void this.d.log?.(`unity memory: look failed, nothing claimed: ${e.message}`));
+    const claimed = await m.look(procs, unityProcesses(procs, this.d.platform), !!this.last?.a.memHead).catch((e: Error) => void this.d.log?.(`unity memory: look failed, nothing claimed: ${e.message}`));
     let a = assess(make(claimed ?? undefined));
     if (this.closed) return a;
     if (a.grant.length && claimed && a.limit !== undefined) {
@@ -1480,6 +1514,13 @@ export class UnitySlots {
     return r && unitySlotsLine(r);
   }
 
+  /** w11487: who waits for memory at the head of the queue, and what Unity here still grows into (GB), from the last look. */
+  memTurn(): { head?: MemHead; unityGrowGB: number } | undefined {
+    const l = this.last;
+    if (!l || this.d.now() - l.at > MEM_TURN_FRESH_MS) return undefined;
+    return { ...(l.a.memHead ? { head: l.a.memHead } : {}), unityGrowGB: l.a.unityClaimGB };
+  }
+
   /** For the portal (list_sandboxes, system_status, the dashboard), from the last look. */
   report(): UnitySlotsReport | undefined {
     const l = this.last;
@@ -1504,6 +1545,7 @@ export class UnitySlots {
       granted: l.reqs.filter((r) => r.grantedAt !== undefined && !r.denied).map((r) => ({ label: r.label, count: r.count, holder: r.holder, since: iso(r.grantedAt!) })),
       ...(l.a.unityClaimGB || l.claimed ? { claimedGB: Math.round(10 * ((l.claimed?.buildsGB ?? 0) + l.a.unityClaimGB)) / 10, ciClaimGB: Math.round(10 * (l.claimed?.ciClaimGB ?? 0)) / 10 } : {}),
       ...(l.ciParked ? { ciParked: l.ciParked } : {}),
+      ...(l.claimed?.ci?.jobs ? { ciGrow: { gb: Math.round(10 * (l.claimed.ci.growGB + l.claimed.ci.parkedGB)) / 10, jobs: l.claimed.ci.jobs } } : {}),
       at: iso(l.at),
     };
   }

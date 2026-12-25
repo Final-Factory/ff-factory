@@ -172,6 +172,11 @@ export interface LoadGateDeps {
   scaledOff?(root: string): boolean;
   /** w9551: whether the setting scales any runner here down now (the look then suspends idle ones even with no hold). */
   scaledAny?(): boolean;
+  /**
+   * w11487: a Unity start here has waited so long for memory CI holds that the runners take no next job until it has it
+   * (machine/editorTurn.ts): they drain as for a hold. Never an operations runner.
+   */
+  editorTurn?(): { why: string } | undefined;
   read(): LoadGateState | undefined;
   write(s: LoadGateState): void;
   log(text: string): void;
@@ -207,6 +212,8 @@ export class LoadGate {
   private reconnect = new Map<number, number>();
   /** w5916: the hold was lifted (or lapsed) since the last look: what a resume then says. */
   private lifted = false;
+  /** w11487: whether the last look held the runners for a waiting editor. */
+  private wasTurn = false;
   /** w7060: listeners whose resume failed (pid: when to try again, and the wait after that). */
   private retry = new Map<number, { at: number; wait: number }>();
   /** w9235: the runners that are to stop once their job ends, their listener's log followed (by listener pid). */
@@ -366,9 +373,13 @@ export class LoadGate {
     const cpuClosed = !!g && this.st.closed;
     const memClosed = !!mg && !!this.st.memClosed;
     const scaled = (root: string) => !!this.d.scaledOff?.(root) && !this.d.opsRunner?.(root);
+    const turn = this.d.editorTurn?.();
+    const turns = (root: string) => !!turn && !this.d.opsRunner?.(root);
+    if (!turn && this.wasTurn && !this.hold() && !this.lifted) why = 'no Unity start here waits for the memory CI holds any more (w11487)';
+    this.wasTurn = !!turn;
     // The hold drains every runner but an operations runner; the CPU/mem gates only their own (w3305, w10285); the ci_runners setting the
     // runners it scaled down (w9551).
-    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || (memClosed && !!mg && mg.runners.test(base(root))) || scaled(root);
+    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || (memClosed && !!mg && mg.runners.test(base(root))) || scaled(root) || turns(root);
     // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
     // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
     // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)
@@ -384,7 +395,7 @@ export class LoadGate {
     }
     for (const [pid, until] of this.reconnect) if (until <= now) this.reconnect.delete(pid);
     if (!held && this.st.startOnLift?.length) await this.startLifted();
-    if (held || cpuClosed || memClosed || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled);
+    if (held || cpuClosed || memClosed || turn || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled, turn);
     else {
       this.report = undefined;
       this.watch([]);
@@ -435,7 +446,7 @@ export class LoadGate {
 
   /** w9235: whether this runner is to take no further job now: a hold, a pause, or the ci_runners setting. */
   private drains(root: string): boolean {
-    return !this.d.opsRunner?.(root) && (!!this.hold() || !!this.d.scaledOff?.(root));
+    return !this.d.opsRunner?.(root) && (!!this.hold() || !!this.d.scaledOff?.(root) || !!this.d.editorTurn?.());
   }
 
   /**
@@ -454,7 +465,8 @@ export class LoadGate {
           if (listenerLog(tail).state === 'idle') this.nextLook = 0;
           return;
         }
-        const scaled = !this.hold();
+        const scaled = !this.hold() && !!this.d.scaledOff?.(w.root);
+        const turn = this.hold() || scaled ? undefined : this.d.editorTurn?.();
         this.st.suspended.push({ pid, root: w.root, at: new Date(this.d.now()).toISOString(), ...(scaled ? { scaled: true as const } : {}) });
         this.d.write(this.st);
         const err = await this.d.suspend(pid, false);
@@ -468,7 +480,7 @@ export class LoadGate {
         const after = listenerLog(w.log.tail());
         const lifted = !this.st.suspended.some((p) => p.pid === pid);
         if (!lifted && after.state === 'idle' && after.line === ended) {
-          this.d.log(`ci drain: runner ${w.root} (listener pid ${pid}) suspended as its job ended: it takes no further CI job until ${scaled ? 'the ci_runners setting scales its kind up' : this.st.hold ? 'the hold is lifted' : 'this machine is unpaused'} (w9235)`);
+          this.d.log(`ci drain: runner ${w.root} (listener pid ${pid}) suspended as its job ended: it takes no further CI job until ${scaled ? 'the ci_runners setting scales its kind up' : turn ? `the editor here has started (${turn.why}; w11487)` : this.st.hold ? 'the hold is lifted' : 'this machine is unpaused'} (w9235)`);
           return;
         }
         await this.undo(pid, w.root, lifted ? 'was to run again as it was suspended' : 'took its next job as it was suspended');
@@ -558,7 +570,7 @@ export class LoadGate {
     this.d.write(this.st);
   }
 
-  private async suspendIdle(wants: (root: string) => boolean, scaled: (root: string) => boolean = () => false) {
+  private async suspendIdle(wants: (root: string) => boolean, scaled: (root: string) => boolean = () => false, turn?: { why: string }) {
     let c = runnerCensus(await this.d.procs());
     const live = new Set(c.listeners.map((l) => `${l.pid} ${l.root}`));
     const kept = this.st.suspended.filter((p) => live.has(`${p.pid} ${p.root}`));
@@ -571,6 +583,7 @@ export class LoadGate {
     const waits: string[] = [];
     const heldBy = this.hold();
     const hold = heldBy ? (root: string) => !this.d.opsRunner?.(root) : () => false;
+    const drains = (root: string) => hold(root) || scaled(root) || (!!turn && !this.d.opsRunner?.(root));
     const at = () => new Date(this.d.now()).toISOString();
     const drop = (pid: number) => {
       this.st.suspended = this.st.suspended.filter((p) => p.pid !== pid);
@@ -587,7 +600,7 @@ export class LoadGate {
       }
       if (busy(c, l)) {
         if (hold(l.root)) waits.push(l.root);
-        if (hold(l.root) || scaled(l.root)) running.push({ pid: l.pid, root: l.root });
+        if (drains(l.root)) running.push({ pid: l.pid, root: l.root });
         continue;
       }
       const log = listenerLog(this.d.diag(l.root));
@@ -596,7 +609,7 @@ export class LoadGate {
         soon = true;
         if (hold(l.root)) waits.push(l.root);
         // handed a job, its worker not up yet: watched already, for a short job ends between two looks
-        if (log.state === 'job' && (hold(l.root) || scaled(l.root))) running.push({ pid: l.pid, root: l.root });
+        if (log.state === 'job' && drains(l.root)) running.push({ pid: l.pid, root: l.root });
         if (this.heldSaid.get(l.pid) !== why) this.d.log(`ci load gate: runner ${l.root} (listener pid ${l.pid}) not suspended yet: ${why}`);
         this.heldSaid.set(l.pid, why);
         continue;
@@ -633,7 +646,9 @@ export class LoadGate {
             ? `ci hold: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job until ${heldBy?.pause ? 'this machine is unpaused' : 'the hold on this machine is lifted'}`
             : scaled(l.root)
               ? `ci runners: runner ${l.root} (listener pid ${l.pid}) suspended: the ci_runners setting scaled its kind down; it takes no CI job until scaled up again (w9551)`
-              : `ci load gate: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job while this machine is loaded`,
+              : turn
+                ? `ci load gate: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job until the editor here has started (${turn.why}; w11487)`
+                : `ci load gate: runner ${l.root} (listener pid ${l.pid}) suspended: it takes no CI job while this machine is loaded`,
         );
         changed = true;
       }

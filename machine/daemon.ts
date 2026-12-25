@@ -199,6 +199,8 @@ import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
+import { CiJobMemory } from './ciJobMemory.ts';
+import { EditorTurn } from './editorTurn.ts';
 import { LOOK_MS, TicketLook } from './ticketLook.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
@@ -1732,6 +1734,9 @@ export class Daemon {
     const unityMemory =
       cfg.root && !poolDeps
         ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
+            // w11487: of a CI job only what it may still grow by is reserved, and a paused build is not growing
+            ciJobs: new CiJobMemory({ stateFile: path.join(appDirOfConfig(cfg), 'ci-job-memory.json'), now: () => Date.now(), memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) }),
+            paused: () => new Set(this.benchQuiet?.pausedNow().map((p) => p.pid)),
             files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
     if (unityMemory) setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
@@ -2135,9 +2140,17 @@ export class Daemon {
       availGB: () => ciMemoryAvailGB(platform, this.memSnapshot(), commitNow()),
       now: () => Date.now(),
     });
+    // w11487: a Unity start that waits long for memory: new builds, then new CI jobs, wait behind it
+    const editorTurn = new EditorTurn({
+      turn: () => (machineReal ? this.slots.memTurn() : undefined),
+      availGB: () => this.memSnapshot()?.availGB,
+      now: () => Date.now(),
+      log: (line) => log(line),
+      onEvent: (text) => this.send({ type: 'sandbox_event', text }),
+    });
     this.benchQuiet = new BenchQuiet({
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
-      holder: () => this.timedHolderHere() ?? this.nightlyQuietHolderHere() ?? ciMemory.holder(),
+      holder: () => this.timedHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
@@ -2217,6 +2230,7 @@ export class Daemon {
       // w9551: the runners the ci_runners setting scaled down drain like a hold's
       scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
       scaledAny: () => !!this.ciRunnerScale?.scaledAny(),
+      editorTurn: () => editorTurn.ciHold(),
       ...(winStart
         ? {
             start: async (root: string) => {
