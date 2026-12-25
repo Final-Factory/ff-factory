@@ -844,9 +844,11 @@ export class Auth {
   async login(req: http.IncomingMessage, username: string, password: string): Promise<LoginResult> {
     // A cell's logins are the hub's (§3.3); index.ts refuses the route too.
     if (this.signedUser) return { ok: false, status: 404, error: 'sign in on the hub' };
-    const started = performance.now();
+    let started = performance.now();
     try {
-      const { result, hashed } = await this.loginUnpadded(req, username, password);
+      // The wait for a new look at the files is left out of the fixed time (it is over before the name is looked up): counted
+      // in, one hang of the disk would hold the next 32 sign-ins as long.
+      const { result, hashed } = await this.loginUnpadded(req, username, password, (ms) => (started += ms));
       if (hashed) this.loginTimer.observe(performance.now() - started, result.ok || result.status === 202);
       return result;
     } finally {
@@ -854,7 +856,7 @@ export class Auth {
     }
   }
 
-  private async loginUnpadded(req: http.IncomingMessage, username: string, password: string): Promise<{ result: LoginResult; hashed: boolean }> {
+  private async loginUnpadded(req: http.IncomingMessage, username: string, password: string, waited: (ms: number) => void): Promise<{ result: LoginResult; hashed: boolean }> {
     const ip = this.clientIp(req);
     const addr = addressKey(ip);
     // The address first: one address or /64 trying many names is stopped here, before any name's record is touched.
@@ -868,7 +870,9 @@ export class Auth {
     let valid = false;
     try {
       // A login, password or device fffctl changed a moment ago counts at once.
+      const t0 = performance.now();
       await fileStamps.fresh();
+      waited(performance.now() - t0);
       user = this.users().find((u) => u.username === username);
       // Before the dummy hash is ready, wait for it: a made-up hash would answer faster (or throw).
       valid = await verifyPassword(password, user?.hash ?? (await this.dummyHash));
@@ -1154,8 +1158,8 @@ export class Auth {
       console.warn(`set-password link refused from ${quoteForLog(ip)}`);
       return { ok: false, status: 401, error: 'This link is used, expired or mistyped. Ask for a new one.' };
     }
-    this.addressFailures.clear(addressKey(ip));
     if (password.length < 12) return { ok: false, status: 400, error: 'The password must be at least 12 characters.' };
+    this.addressFailures.clear(addressKey(ip));
     writeJsonDurable(this.linksFile, all.filter((l) => l !== hit));
     await this.setUser(hit.username, password);
     // The owner minted the link for this person: the browser that redeems it is approved for them (device approval).
