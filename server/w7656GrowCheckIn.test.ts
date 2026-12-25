@@ -43,6 +43,7 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
   const d = new Daemon({ portalUrl: url, id: 'lothlaptop', token, repoPath: tmp, appDir: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: path.join(tmp, 'max-events.jsonl') }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
   d.start();
   const waker = new Waker(sessions, store);
+  waker.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   t.after(async () => {
     for (const id of [...sessions.sessions.keys()]) waker.cancel(id);
     d.shutdown();

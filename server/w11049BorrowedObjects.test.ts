@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Borrowers, gitWalk, lenders } from './borrowers.ts';
+import { borrowedBySaid, Borrowers, gitWalk, lenders } from './borrowers.ts';
+import { judgeWithGit, type CleanupFacts } from './cleanupFolders.ts';
 import { runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
 import { runOwnLeftovers } from './ownLeftovers.ts';
@@ -485,3 +486,32 @@ for (const [name, make] of [
     assert.deepEqual(run.removed, []);
     assert.match(git(b, 'cat-file', '-t', 'HEAD^{tree}'), /tree/);
   });
+
+test("w11176: ff-leftovers says KEEP, with the pass's reason, for what the pass keeps for a borrowing clone", async (t) => {
+  const w = place(t);
+  const plain = path.join(w.install, 'tmp', 'ffa-1b2c3d4e');
+  fs.mkdirSync(plain);
+  const facts = (over: Partial<CleanupFacts>): CleanupFacts => ({ at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.install, tempRoot: path.join(w.install, 'tmp'), sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], ...over });
+  const ctx = { host: 'x', alive: () => false, procs: [] as string[] };
+  const ask = (p: string, borrowed?: CleanupFacts['borrowed']) => judgeWithGit(p, facts({ borrowed }), Date.now(), ctx);
+  assert.equal((await ask(w.session)).verdict, 'delete', 'before the first look since the daemon started: as before');
+
+  const b = borrow(w.lender, path.join(w.other, 'borrower'));
+  assert.equal(w.borrowers.said, undefined);
+  const pass = (await w.borrowers.of(w.session))!.why;
+  // As the facts file carries it.
+  const said = JSON.parse(JSON.stringify(w.borrowers.said));
+  const row = await ask(w.session, said);
+  assert.equal(row.verdict, 'keep');
+  assert.ok(row.why.startsWith(pass), `${row.why} / ${pass}`);
+  assert.equal(await borrowedBySaid(w.other, said), undefined, 'the clone that borrows lends to none');
+
+  // The look could not read everything: whatever holds a repository stays, as in the pass, and nothing else does.
+  const cut = { pairs: [], cut: 'X could not be read (EPERM)' };
+  assert.match((await ask(w.session, cut)).why, /^it cannot be told whether another clone borrows its git objects: X could not be read/);
+  assert.equal((await ask(plain, cut)).verdict, 'delete');
+
+  // The clone that borrowed is gone since the look.
+  fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
+  assert.equal((await ask(w.session, said)).verdict, 'delete');
+});

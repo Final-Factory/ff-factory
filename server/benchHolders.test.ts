@@ -146,6 +146,7 @@ test('w3715: Waker.fireEarly sends a pending wake now, saying why, and is false 
   const sent: string[] = [];
   const sessions = { sessions: new Map([['w1', {}]]), get: () => ({}), send: (_id: string, text: string) => (sent.push(text), 'u') } as unknown as SessionManager;
   const w = new Waker(sessions, store);
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   let now = 1_000_000;
   w.now = () => now;
   t.after(() => {
