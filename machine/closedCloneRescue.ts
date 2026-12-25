@@ -176,14 +176,58 @@ async function linkedTo(dir: string, session: string): Promise<LinkedTo | string
   if (norm(path.resolve(admin, text('gitdir'))) !== norm(dot)) return `its record names another folder (${text('gitdir')})`;
   const link = linkWhy(main) ?? linkWhy(dir, admin);
   if (link) return link;
+  if (st(path.join(common, 'modules'))) return 'it has submodules';
+  return recordWhy(admin) ?? { admin, common, main };
+}
+
+/** What in a worktree's own record the rescue would not save, or forbids to touch it. */
+function recordWhy(admin: string): string | undefined {
+  const st = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
   if (st(path.join(admin, 'locked'))) return 'it is a locked worktree';
-  if (st(path.join(admin, 'modules')) || st(path.join(common, 'modules'))) return 'it has submodules';
+  if (st(path.join(admin, 'modules'))) return 'it has submodules';
   const busy = UNDER_WAY.find((f) => st(path.join(admin, f)));
   if (busy) return `a git operation is under way in it (${busy})`;
   // refs/bisect, refs/worktree and refs/rewritten are a worktree's own, and may be all that holds a commit.
   const refs = path.join(admin, 'refs');
   if (st(refs) && fs.readdirSync(refs, { recursive: true, withFileTypes: true }).some((e) => !e.isDirectory())) return 'it has refs of its own, which the rescue does not push';
-  return { admin, common, main };
+  return undefined;
+}
+
+/**
+ * w11194: why the worktrees the clone at `dir` has on record keep it, or undefined when it has none, or only records of ones whose
+ * folder is gone from this worker's folder and which hold nothing themselves (biscuit's `dt-strike`: deleted with no `git worktree
+ * prune`). A commit of theirs on no remote is wouldMiss()'s to find: git counts their HEADs as the clone's refs. In doubt it stays.
+ */
+async function lostTreesWhy(dir: string, session: string): Promise<string | undefined> {
+  const common = path.join(dir, '.git');
+  const st = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
+  const all = path.join(common, 'worktrees');
+  if (!st(all)) return undefined;
+  for (const name of fs.readdirSync(all)) {
+    const admin = path.join(all, name);
+    const its = (why: string) => `the record of its worktree ${name} keeps it: ${why}`;
+    try {
+      const text = (f: string) => fs.readFileSync(path.join(admin, f), 'utf8').trim();
+      if (!st(admin)?.isDirectory() || norm(path.resolve(admin, text('commondir'))) !== norm(common)) return its('it is no record of this clone');
+      const dot = path.resolve(admin, text('gitdir'));
+      const at = path.dirname(dot);
+      if (path.basename(dot) !== '.git' || !inside(at, session) || norm(at) === norm(session)) return its(`its folder is not in this worker's folder (${at})`);
+      // Gone, and not only out of reach: what is left of its path is plain folders of the worker's, down from the worker's own.
+      let up = at;
+      let next = up;
+      while (!st(up)) up = path.dirname((next = up));
+      if (norm(up) === norm(at)) return 'it has worktrees of its own';
+      // On Windows a junction whose target is missing is not there to lstat, and only the listing shows it (w7023).
+      const listed = (p: string) => fs.readdirSync(path.dirname(p)).some((n) => n.toLowerCase() === path.basename(p).toLowerCase());
+      if (!inside(up, session) || !st(up)!.isDirectory() || listed(next) || !(await startCheck('sweep', 'trulyWithin', up, session))) return its(`whether its folder is gone cannot be told (${at})`);
+      const why = linkWhy(dir, admin) ?? recordWhy(admin);
+      if (why) return its(why);
+      if (st(path.join(admin, 'index')) && (await cloneGit(dir, ['--git-dir', admin, 'diff-index', '--cached', '--name-only', '--ignore-submodules', 'HEAD', '--']))) return its('it holds staged changes');
+    } catch (e) {
+      return its(`it could not be read: ${reason(e)}`);
+    }
+  }
+  return undefined;
 }
 
 /** Another folder that names the same record: a plain copy of the worktree, which would be no checkout any more once that is gone. */
@@ -506,7 +550,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const user0 = await dependents(dir, every.dirs, needs).then((u) => (u.length ? dependents(dir, u) : u)).then((u) => u[0], (e) => ((unread = reason(e)), undefined));
     const odd =
       d.guard(dir) ??
-      (typeof linked0 === 'string' ? linked0 : tree ? copyOf(dir, tree, every.dirs) : structureWhy(dir)) ??
+      (typeof linked0 === 'string' ? linked0 : tree ? copyOf(dir, tree, every.dirs) : (structureWhy(dir, false) ?? (await lostTreesWhy(dir, session)))) ??
       (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
       (emptied ? undefined : await lookWhy(dir)) ??
       (await wouldMiss(dir, session, d.lfs ?? hasLfs, tree));
@@ -598,7 +642,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
     // Locked, copied or linked elsewhere since the first look.
     const tree1 = tree && (await linkedTo(dir, session).catch(reason));
-    const relinked = tree && (typeof tree1 === 'string' ? tree1 : tree1?.admin !== tree.admin ? 'it is linked elsewhere now' : copyOf(dir, tree, [...(await borrowers.repos()).dirs, ...(await clonesIn(session))]));
+    const relinked = !tree ? await lostTreesWhy(dir, session) : (typeof tree1 === 'string' ? tree1 : tree1?.admin !== tree.admin ? 'it is linked elsewhere now' : copyOf(dir, tree, [...(await borrowers.repos()).dirs, ...(await clonesIn(session))]));
     const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
     const user = await d.user(session);
     const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : relinked ? relinked : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';

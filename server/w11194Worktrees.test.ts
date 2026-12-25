@@ -90,17 +90,43 @@ function world(t: TestContext, dirty = true) {
 test("w11194: a worktree's edits are saved and it goes, then its clone, each with edits of its own", async (t) => {
   const w = world(t);
   put(path.join(w.main, 'a.txt'), 'edited in the clone\n');
+  // And, as there, the record of a second worktree that was deleted without git.
+  const strike = path.join(w.session, 'dt-strike');
+  git(w.main, 'worktree', 'add', '-q', '--detach', strike, 'origin/main');
+  fs.rmSync(strike, { recursive: true });
   // One pass has both here, for its clock is ahead of the files. On a computer the clone counts as used when its worktree goes.
   const seen: unknown[] = [];
   w.s.during = () => void (w.s.rescues === 2 && seen.push(fs.existsSync(w.tree), git(w.main, 'worktree', 'list').split('\n').length, w.saved('a.txt').includes('debug')));
   assert.deepEqual((await sweepClosedClones(w.d)).map((x) => x.dir), [w.tree, w.main], w.log.join('\n'));
-  assert.deepEqual(seen, [false, 1, true], 'its record went with it');
+  assert.deepEqual(seen, [false, 2, true], 'its record went with it');
   assert.deepEqual([w.saved('a.txt').sort(), w.saved('note.txt')], [['debug', 'edited in the clone'], ['note']]);
   assert.ok(w.saved('b.txt').every((x) => x === 'two') && w.saved('b.txt').length);
   // Its commit was on the remote by then, and an edit alone is no work to the closed workers' own rule: the mark kept the clone for this one.
   assert.ok(w.log[1].includes(RESCUE_UNFINISHED), w.log[1]);
   assert.deepEqual(fs.readdirSync(w.session), []);
 });
+
+const admin = (w: ReturnType<typeof world>) => path.join(w.main, '.git', 'worktrees', 'dt-strike');
+for (const [name, change, stays] of [
+  ['on a commit its remote has (biscuit)', () => {}, undefined],
+  ['on a commit no remote has', (_w, old) => (put(path.join(old, 'c.txt'), 'three\n'), git(old, 'add', '.'), git(old, 'commit', '-qm', 'three')), /1 commit only a note or a ref of its own holds/],
+  ['with staged changes', (_w, old) => (put(path.join(old, 'c.txt'), 'three\n'), git(old, 'add', '.')), /holds staged changes/],
+  ['that is locked', (w, old) => git(w.main, 'worktree', 'lock', old), /it is a locked worktree/],
+  ['with a merge under way', (w) => put(path.join(admin(w), 'MERGE_HEAD')), /a git operation is under way/],
+  ['that was outside its worker\'s folder', (w) => put(path.join(admin(w), 'gitdir'), path.join(w.root, 'elsewhere', '.git')), /not in this worker's folder/],
+  ['behind a link that leads nowhere', (w) => (fs.mkdirSync(path.join(w.root, 'unplugged')), fs.symlinkSync(path.join(w.root, 'unplugged'), path.join(w.session, 'link'), 'junction'), fs.rmdirSync(path.join(w.root, 'unplugged')), put(path.join(admin(w), 'gitdir'), path.join(w.session, 'link', 'x', '.git'))), /cannot be told/],
+] as [string, (w: ReturnType<typeof world>, old: string) => void, RegExp | undefined][])
+  test(`w11194: a clone with the record of a worktree whose folder is gone, ${name}, ${stays ? 'stays' : 'goes too'}`, async (t) => {
+    const w = world(t, false);
+    git(w.main, 'worktree', 'remove', '--force', w.tree);
+    const old = path.join(w.session, 'dt-strike');
+    git(w.main, 'worktree', 'add', '-q', '--detach', old, 'origin/main');
+    change(w, old);
+    fs.rmSync(old, { recursive: true });
+    assert.deepEqual((await sweepClosedClones(w.d)).map((x) => x.dir), stays ? [] : [w.main], w.log.join('\n'));
+    if (stays) assert.match(w.log.join('\n'), stays);
+    else assert.ok(w.saved('b.txt').includes('two'));
+  });
 
 test('w11194: a worktree with nothing to save goes when its clone has work, and stays to the other rule when it has none', async (t) => {
   const w = world(t, false);

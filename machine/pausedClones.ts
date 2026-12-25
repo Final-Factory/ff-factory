@@ -86,13 +86,16 @@ export function linkWhy(dir: string, g = path.join(dir, '.git')): string | undef
   return undefined;
 }
 
-/** What about the clone's own make-up keeps it, whatever is in it: a linked git folder, worktrees, submodules, an operation under way. */
-export function structureWhy(dir: string): string | undefined {
+/**
+ * What about the clone's own make-up keeps it, whatever is in it: a linked git folder, worktrees, submodules, an operation under way.
+ * `trees` false: its worktrees are judged by the caller (closedCloneRescue.ts lostTreesWhy).
+ */
+export function structureWhy(dir: string, trees = true): string | undefined {
   const g = path.join(dir, '.git');
   if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory()) return 'it is a worktree of another clone, or its git folder is a link';
   const link = linkWhy(dir);
   if (link) return link;
-  if (fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return 'it has worktrees of its own';
+  if (trees && fs.existsSync(path.join(g, 'worktrees')) && fs.readdirSync(path.join(g, 'worktrees')).length) return 'it has worktrees of its own';
   if (fs.existsSync(path.join(g, 'modules'))) return 'it has submodules';
   const busy = UNDER_WAY.find((f) => fs.existsSync(path.join(g, f)));
   return busy ? `a git operation is under way in it (${busy})` : undefined;
