@@ -42,6 +42,8 @@ export const NODE_ORPHAN_DEFAULTS: Readonly<Record<string, NodeOrphanMode>> = { 
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const NODE_TOOL = `(?:(?:bin/)?(?:node|npm|npx|corepack)(?:\\.exe|\\.cmd)?|(?:lib/)?node_modules/(?:npm|corepack)/[^\\s"']+)`;
+
 /**
  * A command line without the node of the protected folders `keys`: `<folder>/node-v<version>/bin/node` (Windows:
  * `<folder>/node-v<version>/node.exe`), and the npm, npx and corepack that come in the same folder. `cmd` and `keys` are
@@ -51,10 +53,20 @@ export function withoutDaemonNode(cmd: string, keys: string[]): string {
   let out = cmd;
   for (const k of keys) {
     const dir = `${esc(k)}/node-v[^/\\s"']+/`;
-    const tool = `(?:(?:bin/)?(?:node|npm|npx|corepack)(?:\\.exe|\\.cmd)?|(?:lib/)?node_modules/(?:npm|corepack)/[^\\s"']+)`;
-    out = out.replace(new RegExp(`(^|[\\s"'=])${dir}${tool}(?=$|[\\s"'])`, 'g'), '$1node');
+    out = out.replace(new RegExp(`(^|[\\s"'=])${dir}${NODE_TOOL}(?=$|[\\s"'])`, 'g'), '$1node');
   }
   return out;
+}
+
+/**
+ * Whether `cmd` (in the sweep's form: forward slashes and lower case on Windows) starts with the Windows agents' own
+ * node under `<root>/tools/node/` (server/agentNode.ts, w11355). That folder lies outside `protectedPaths`, so the
+ * sweep's protected-path rule does not collect it into `byNode`.
+ */
+export function isAgentNodeCmd(cmd: string, rootKey: string | undefined): boolean {
+  if (!rootKey) return false;
+  const dir = `${esc(rootKey)}/tools/node/`;
+  return new RegExp(`^("?)${dir}${NODE_TOOL}\\1(?=$|[\\s"'])`).test(cmd);
 }
 
 /** A CI runner by its command line (forward slashes): GitHub's own programs and services, and the folders runners live in. */
@@ -73,15 +85,17 @@ const HOSTWATCH_PARENT_SCRIPT =
 const HOSTWATCH_CHILD_SCRIPT = 'setInterval(()=>{},1000)';
 
 /**
- * Whether `cmd` is the daemon's own node running one of the two exact `hostWatch.test.ts` stand-in scripts (w11355).
- * `keys`: the daemon's protected path keys (already lowercased on win32). Returns `'parent'`, `'child'`, or `undefined`.
+ * Whether `cmd` is the daemon's own node (or on Windows `<root>/tools/node/node.exe`) running one of the two exact
+ * `hostWatch.test.ts` stand-in scripts (w11355). `keys`: the daemon's protected path keys (already lowercased on
+ * win32). `rootKey`: the install root key (lowercased on win32), optional. Returns `'parent'`, `'child'`, or `undefined`.
  */
-export function hostWatchTestKind(cmd: string, keys: string[], platform: UnityPlatform): 'parent' | 'child' | undefined {
+export function hostWatchTestKind(cmd: string, keys: string[], platform: UnityPlatform, rootKey?: string): 'parent' | 'child' | undefined {
   const raw = platform === 'win32' ? cmd.replace(/\\/g, '/') : cmd;
+  const dirs = keys.map((k) => `${esc(k)}/node-v[^/\\s"']+/`);
+  if (platform === 'win32' && rootKey) dirs.push(`${esc(rootKey)}/tools/node/`);
+  const tool = `(?:bin/)?node(?:\\.exe)?`;
   let stripped: string | undefined;
-  for (const k of keys) {
-    const dir = `${esc(k)}/node-v[^/\\s"']+/`;
-    const tool = `(?:bin/)?node(?:\\.exe)?`;
+  for (const dir of dirs) {
     const re = new RegExp(`^("?)${dir}${tool}\\1\\s+-e\\s+([\\s\\S]+)$`, platform === 'win32' ? 'i' : '');
     const m = re.exec(raw);
     if (m) {

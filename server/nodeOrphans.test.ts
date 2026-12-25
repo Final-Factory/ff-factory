@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { LeftoverReaper, envFrom, localReaders, macEnvLine, personEnv, readEnvs, winEnvScript, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
-import { above, hostWatchTestKind, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, testAgentHostOwner, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
+import { above, hostWatchTestKind, isAgentNodeCmd, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, testAgentHostOwner, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
 import { scopeUnit } from '../machine/linuxScope.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
@@ -15,6 +15,8 @@ import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './
 const MIN = 60_000;
 interface P extends Proc {
   env?: ProcEnv;
+  /** Returned only by strictEnvOf (like FF_TEST_OWNER, which ordinary envOf drops). */
+  testEnv?: ProcEnv;
   ci?: boolean;
   /** Its environment cannot be read. */
   unread?: boolean;
@@ -52,6 +54,23 @@ function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: strin
     machineId: 'biscuit',
     procs: async () => st.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, ...(name ? { name } : {}) })),
     envOf: async (pids) => new Map(st.procs.filter((p) => pids.includes(p.pid) && p.env && !p.unread).map((p) => [p.pid, p.env!])),
+    ...(extra.some((p) => p.testEnv)
+      ? {
+          strictEnvOf: async (pids, unread) => {
+            const out = new Map<number, ProcEnv>();
+            for (const p of st.procs) {
+              if (!pids.includes(p.pid)) continue;
+              if (p.unread) {
+                unread.add(p.pid);
+                continue;
+              }
+              if (p.testEnv) out.set(p.pid, p.testEnv);
+              else if (p.env) out.set(p.pid, p.env);
+            }
+            return out;
+          },
+        }
+      : {}),
     inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born ?? 1, cpuMs: ((p.busy ?? 0) * st.now) / MIN })),
     sessionLive: (id) => st.live.has(id),
     sessionKnown: (id) => id !== 'stranger',
@@ -927,4 +946,65 @@ test('w11355: test agentHost.ts in a closed worker temp folder ends only when pa
   );
   await hasParent.looks(10);
   assert.deepEqual(hasParent.st.signals, [], 'live parent keeps test agentHost.ts');
+});
+
+test('w11355: Windows <root>/tools/node/node.exe is judged by nodePass without sparing normal FF_SESSION_ID processes', async () => {
+  assert.equal(isAgentNodeCmd('"v:/ffw/tools/node/node.exe" --import ./scripts/testenv.ts', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/node.exe -e "setTimeout(()=>{},1000)"', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/npm.cmd test', 'v:/ffw'), true);
+  assert.equal(isAgentNodeCmd('powershell -c "ls v:/ffw/tools/node/node.exe"', 'v:/ffw'), false, 'argument only, not the executable');
+  assert.equal(isAgentNodeCmd('c:/other/tools/node/node.exe -v', 'v:/ffw'), false, 'wrong root');
+  assert.equal(isAgentNodeCmd('v:/ffw/tools/node/node.exe', undefined), false);
+
+  const childScript = 'setInterval(()=>{},1000)';
+  assert.equal(hostWatchTestKind(`"V:\\ffw\\tools\\node\\node.exe" -e "${childScript}"`, ['d:/work/ffw/daemon'], 'win32', 'v:/ffw'), 'child');
+  assert.equal(hostWatchTestKind(`/v/ffw/tools/node/node -e "${childScript}"`, ['/d/work/ffw/daemon'], 'darwin', '/v/ffw'), undefined, 'tools/node is Windows-only');
+
+  // Mirrors lothdesktop: daemon at D:\work\ffw\daemon, worker root & tools/node at V:\ffw.
+  const winRoot = 'V:\\ffw';
+  const agentNode = '"V:\\ffw\\tools\\node\\node.exe"';
+  const testOwnerEnv = withOwner({
+    owner: testOwner({ FF_SESSION_ID: '932bcd50', FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: winRoot, FF_DAEMON_SCOPE: 'hub' }),
+  });
+  const testProc: P = {
+    pid: 549356,
+    ppid: 777_777,
+    cmd: `${agentNode} --import ./scripts/testEnv.ts -e "setTimeout(()=>{},5400000)"`,
+    name: 'node.exe',
+    testEnv: testOwnerEnv,
+  };
+  const normalProc: P = {
+    pid: 549357,
+    ppid: 777_777,
+    cmd: `${agentNode} -e "setInterval(()=>{},1000)"`,
+    name: 'node.exe',
+    env: { session: '8d8cbd98', machine: 'biscuit', root: winRoot, scope: 'hub' },
+  };
+  const protProc: P = {
+    pid: 549358,
+    ppid: 777_777,
+    cmd: `${agentNode} D:\\work\\ffw\\daemon\\app\\machine\\daemon.ts`,
+    name: 'node.exe',
+    testEnv: testOwnerEnv,
+  };
+  const personProc: P = {
+    pid: 549359,
+    ppid: 777_777,
+    cmd: `${agentNode} app.js`,
+    name: 'node.exe',
+    env: { person: '8d8cbd98' },
+  };
+
+  // In log mode: ordinary sweep still ends normalProc (FF_SESSION_ID); nodePass logs would end for testProc (FF_TEST_OWNER); protProc and personProc are spared.
+  const logged = machine(WIN, [testProc, normalProc, protProc, personProc], { mode: 'log', root: winRoot, scope: 'hub' });
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, ['SIGTERM 549357'], 'ordinary sweep still ends FF_SESSION_ID process in log mode');
+  assert.ok(logged.st.logs.some((x) => x.includes('would end pid 549356 ') && x.includes('named by its test run')), logged.st.logs.join('\n'));
+  assert.ok(!logged.st.logs.some((x) => x.includes('would end pid 549358 ')), 'protected-path process spared');
+  assert.ok(!logged.st.logs.some((x) => x.includes('would end pid 549359 ')), 'person process spared');
+
+  // In end mode: nodePass ends testProc too, while protProc and personProc stay spared.
+  const ended = machine(WIN, [testProc, protProc, personProc], { mode: 'end', root: winRoot, scope: 'hub' });
+  await ended.looks(9);
+  assert.deepEqual(ended.st.signals, ['SIGTERM 549356'], 'nodePass ends Windows tools/node testEnv process in end mode');
 });

@@ -62,7 +62,7 @@ import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../serve
 import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
-import { above, CI_RUNNER_CMD, DAEMON_CMD, hostWatchTestKind, testAgentHostOwner, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
+import { above, CI_RUNNER_CMD, DAEMON_CMD, hostWatchTestKind, isAgentNodeCmd, testAgentHostOwner, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import {
   formatOpenConsoleProbe,
   inspectOpenConsoleHandles,
@@ -805,15 +805,27 @@ export class LeftoverReaper {
     // the protected-path rule below (its command line names its folder).
     for (const pid of self) spared.add(pid);
     const byNode: Proc[] = [];
+    const byProtNode: Proc[] = [];
+    const rootKey = d.root ? key(d.root, d.platform) : undefined;
     for (const p of procs) {
       const c = d.platform === 'win32' ? posix(p.cmd).toLowerCase() : p.cmd;
-      if (INIT.test(c) || WORKER_CLI.test(c) || !prot.some((re) => re.test(c))) continue;
-      // w11174: named only by the daemon's node it runs, which workers run too: spared here as well, and judged by nodePass.
-      if (prot.some((re) => re.test(withoutDaemonNode(c, protKeys)))) spare(p.pid);
-      else byNode.push(p);
+      if (INIT.test(c) || WORKER_CLI.test(c)) continue;
+      if (prot.some((re) => re.test(c))) {
+        // w11174: named only by the daemon's node it runs, which workers run too: spared here as well, and judged by nodePass.
+        if (prot.some((re) => re.test(withoutDaemonNode(c, protKeys)))) spare(p.pid);
+        else {
+          byNode.push(p);
+          byProtNode.push(p);
+        }
+      } else if (d.platform === 'win32' && isAgentNodeCmd(c, rootKey)) {
+        // w11355: Windows Low-integrity workers run `<root>/tools/node/node.exe` (outside protectedPaths).
+        // Keep it in the ordinary sweep (which already ends normal FF_SESSION_ID processes), and also judge it in
+        // nodePass so `scripts/testEnv.ts` (FF_TEST_OWNER, no FF_SESSION_ID) and pre-#2645 orphans are caught.
+        byNode.push(p);
+      }
     }
     const hard = new Set(spared);
-    for (const p of byNode) spare(p.pid);
+    for (const p of byProtNode) spare(p.pid);
     // w5401: on a Mac an Apple program's environment reads empty; the worker shells' records name its session.
     // w9136: verify each record's leader against the full process list (including spared agent hosts) before accepting it.
     const env = await withShellGroups(
@@ -1140,12 +1152,13 @@ export class LeftoverReaper {
     const hostWatchTop = new Map<number, 'parent' | 'child'>();
     const hostWatchChild = new Map<number, number>();
     const testAgentHosts = new Map<number, { owner: string; hostSession: string }>();
+    const rootKey = d.root ? key(d.root, d.platform) : undefined;
     for (const pid of roots) {
       if (!judged.includes(pid)) continue;
       const p = byPid.get(pid)!;
       const e = env.get(pid);
       if (unread.has(pid) || e?.person || e?.session) continue;
-      const hw = hostWatchTestKind(p.cmd, protKeys, d.platform);
+      const hw = hostWatchTestKind(p.cmd, protKeys, d.platform, rootKey);
       if (hw && above(pid, procs, isInit).length === 0) hostWatchTop.set(pid, hw);
     }
     for (const pid of roots) {
@@ -1153,7 +1166,7 @@ export class LeftoverReaper {
       const p = byPid.get(pid)!;
       const e = env.get(pid);
       if (unread.has(pid) || e?.person || e?.session) continue;
-      if (hostWatchTestKind(p.cmd, protKeys, d.platform) !== 'child') continue;
+      if (hostWatchTestKind(p.cmd, protKeys, d.platform, rootKey) !== 'child') continue;
       const up = above(pid, procs, isInit);
       if (up.length === 1 && hostWatchTop.get(up[0]!) === 'parent') hostWatchChild.set(pid, up[0]!);
     }
