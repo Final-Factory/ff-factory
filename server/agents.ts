@@ -6252,7 +6252,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!m) return `${id}: no such machine.`;
     const prefs = this.placement();
     const hold = Object.entries(prefs.hold ?? {}).find(([k]) => placeId(k) === m.id)?.[1];
-    return holdReadback(displayName(m), hold, exceptOf(prefs, m.id), drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id));
+    return holdReadback(displayName(m), hold, exceptOf(prefs, m.id), drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id), this.personHeld(m.id).config);
   }
 
   /**

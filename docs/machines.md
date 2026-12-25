@@ -1692,7 +1692,8 @@ said them, and optionally `hours` (it lifts by itself) and `except` (requests th
   an agents-only drain sends the daemon no `runner_hold`, so it works on every OS and daemon version, and at each connect.
   A config `placement.hold` is always everything and stops the runners even beside an agents-only drain; a pause, a timed
   run and the CPU and memory gates stop them as before. The scope shows in the hold's words, its read-back,
-  `list_machines` and `ci_runners`. Tests: `server/w11510HoldScope.test.ts`.
+  `list_machines` and `ci_runners`. A pause or a coming build shows first and the read-back then adds the person's hold
+  under it, which outlives it. Tests: `server/w11510HoldScope.test.ts`.
 - Recovery needs nobody at the computer: `hold_machine lift`, or `hours`. Before it, such a hold lived only in the
   dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
   (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.

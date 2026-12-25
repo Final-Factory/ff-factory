@@ -104,11 +104,14 @@ export function drainWouldHold(d: MachineDrain | undefined, s: Pick<HeldWorker, 
  * request with no worker running there (w5475, w5586, w5656, w5796 were stopped and resumed during the 03:47 hold), and
  * every worker a drain lets resume. `hold`: placement()'s hold of it (undefined: none); `except`: the requests let through.
  */
-export function holdReadback(name: string, hold: string | undefined, except: readonly string[], drain: MachineDrain | undefined, workers: readonly HeldWorker[]): string {
+export function holdReadback(name: string, hold: string | undefined, except: readonly string[], drain: MachineDrain | undefined, workers: readonly HeldWorker[], /** config placement.hold holds it. */ config = false): string {
   if (!hold) return `${name}: NOT held (no hold or drain in force there: new work and resumes go there as usual).`;
   const lines = [`${name}: HELD (${hold})${except.length ? `, except ${except.join(', ')}` : ''}.`];
-  // w11510: a drain says its scope; config placement.hold is always everything
-  lines.push(drain && scopeOf(drain) === 'agents' && hold.startsWith('drained: ') ? '  scope: agents only: no agent starts there; its CI runners go on at the ci_runners counts (w11510).' : '  scope: everything: its CI runners stop too, each once its job ends (w5916).');
+  // w11510: a pause, a coming build or a config hold shows in place of the drain in `hold`, and the drain outlives it: say both
+  // (LothLaptop, 2026-12-25, held and then paused from its tray, read as only paused).
+  if (drain && hold !== drainHold(drain)) lines.push(`  also HELD by a person's own hold, which stays when that one ends: ${drainHold(drain)}.`);
+  // w11510: a drain says its scope; config placement.hold is always everything; a pause or a coming build has none
+  if (drain || config) lines.push(drain && scopeOf(drain) === 'agents' && !config ? '  scope: agents only: no agent starts there; its CI runners go on at the ci_runners counts (w11510).' : '  scope: everything: its CI runners stop too, each once its job ends (w5916).');
   const live = workers.filter((s) => !s.stopped);
   for (const id of except) {
     const mine = workers.filter((s) => s.works.includes(id));

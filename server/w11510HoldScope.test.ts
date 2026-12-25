@@ -42,7 +42,7 @@ test('w11510: a hold set again keeps its scope with none named, and changes the 
 test('w11510: the read-back says the scope', () => {
   assert.match(holdReadback('L', drainHold(drain({ scope: 'agents' })), [], drain({ scope: 'agents' }), []), /HELD .*scope: agents only.*\n {2}scope: agents only: no agent starts there; its CI runners go on/);
   assert.match(holdReadback('L', drainHold(drain()), [], drain(), []), /\n {2}scope: everything: its CI runners stop too/);
-  assert.match(holdReadback('L', 'lothsahn: hold it', [], drain({ scope: 'agents' }), []), /scope: everything/, 'the config hold is the one in force');
+  assert.match(holdReadback('L', 'lothsahn: hold it', [], drain({ scope: 'agents' }), [], true), /also HELD by a person's own hold.*\n {2}scope: everything/, 'the config hold is the one in force');
 });
 
 const R = '/ffw/ffu-runners';
@@ -219,4 +219,20 @@ test('w11510: a scope asked with update_work on a machine already held is not ta
   const own = await env.call(loth.info, 'update_work', { id: 'w2', hold: { machine: 'pc', action: 'hold', scope: 'everything' }, words: WORDS });
   assert.match(own.text, /HOLD SET on pc/);
   assert.equal(env.store.machines.get('pc')!.drain!.scope, 'everything');
+});
+
+test('w11510: a hold under a tray pause: it stays, reads HELD with its scope beside the pause, takes a new scope then, and holds agents alone after the unpause', async (t) => {
+  const { env, machines, hold } = await scene(t);
+  machines.update('pc', { pause: { paused: true, reason: 'manual', detail: 'paused by hand', since: NOW.toISOString() } } as never);
+  assert.match(env.agents.holdReadbackOf('pc'), /HELD \(paused from its tray app.*\n {2}also HELD by a person's own hold, which stays when that one ends: drained: .*\n {2}scope: everything/);
+  const r = await hold({ scope: 'agents' });
+  assert.ok(!r.isError, r.text);
+  assert.match(r.text, /HELD \(paused from its tray app.*\n {2}also HELD .*scope: agents only.*\n {2}scope: agents only: no agent starts there/);
+  machines.update('pc', { pause: { paused: false } } as never); // the tray's Unpause
+  assert.match(env.agents.placement().hold!.pc, /^drained: .*scope: agents only/, 'no agent goes there');
+  assert.equal(machines.runnerHoldFor!('pc'), undefined, 'its runners start');
+});
+
+test('w11510: a paused machine nobody holds says no scope', () => {
+  assert.doesNotMatch(holdReadback('L', 'paused from its tray app: x', [], undefined, []), /scope|also HELD/);
 });
