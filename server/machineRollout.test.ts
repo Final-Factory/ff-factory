@@ -7,6 +7,7 @@ import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
+import { fileStamps } from './fileStamps.ts';
 import { UpdateNotReached, UpdateScanTimedOut } from './machineLink.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -195,6 +196,21 @@ test('the kill switch and a dry run: nothing runs, and the marker waits', async 
   await w.make().tick();
   assert.equal(w.calls.length, 0);
   assert.ok(fs.existsSync(path.join(w.dir, VERIFIED_FILE)), 'taken when it is on again');
+});
+
+test('w11167: a tick asks for the marker from the last look, not of the disk, and takes one the next look finds', async (t) => {
+  const w = world([mac('m5')]);
+  const r = w.make();
+  fileStamps.watch(3_600_000); // the looks are the test's own
+  t.after(() => fileStamps.stopForTests());
+  await r.tick();
+  w.verify();
+  await r.tick();
+  assert.equal(r.state.sha, undefined, 'the tick made no file call of its own');
+  await fileStamps.look();
+  await r.tick();
+  assert.equal(r.state.sha, NEW);
+  assert.ok(!fs.existsSync(path.join(w.dir, VERIFIED_FILE)));
 });
 
 test('a stale marker is retired without a rollout', async () => {

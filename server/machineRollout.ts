@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchState, Requester } from '../shared/types.ts';
 import { SnapshotFile, readJsonDurable } from './durable.ts';
+import { fileKey } from './fileStamps.ts';
 import { daemonBehind } from './machines.ts';
 import { SAFE_ROOT, SAFE_TARGET, workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import { AGENT_PLUGINS, EXIT, LINE, parseVersions, type Versions } from './agentTools.ts';
@@ -453,7 +454,8 @@ export class MachineRollout {
 
   /** A verified deploy's marker, taken once: a new rollout for its commit. */
   private takeVerified() {
-    if (!fs.existsSync(this.marker)) return;
+    // On every tick: from the last look, so a hung disk holds no event loop here (w11167: this took 1.0 s on BEAST).
+    if (fileKey(this.marker) === 'missing') return;
     let v: { sha?: string; previous?: string; at?: string } | undefined;
     try {
       v = JSON.parse(fs.readFileSync(this.marker, 'utf8').replace(/^﻿/, ''));
