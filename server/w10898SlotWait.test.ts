@@ -153,8 +153,17 @@ test('w10898: blocked_on ffu_slot sleeps until the slot is the worker\'s, then r
   slots = [view(1)];
   online = false;
   assert.equal((await watch.tick()).has('w1'), false, 'its computer is offline');
+  assert.equal(watch.slotLook().has('w1'), false, 'nor does the slot look wake it there');
   online = true;
-  assert.match((await watch.tick()).get('w1') ?? '', /^clear: a build slot on \S+ is set aside for you for 10 minutes: run `eval/);
+  // A tick that hangs on a read of GitHub holds no slot back: the slot look runs beside it.
+  let read = () => {};
+  Object.assign((watch as unknown as { d: object }).d, { legacyPairs: () => new Promise<string[]>((r) => (read = () => r([]))) });
+  const hung = watch.tick();
+  const woken = watch.slotLook();
+  assert.equal(watch.slotLook().size, 0, 'once');
+  read();
+  assert.equal((await hung).has('w1'), false, 'the tick finds it awake already');
+  assert.match(woken.get('w1') ?? '', /^clear: a build slot on \S+ is set aside for you for 10 minutes: run `eval/);
   assert.equal(w.status, 'active');
   assert.ok(agents.waker.pending(id), 'its worker is resumed');
   assert.deepEqual(w.slotGrants?.map((g) => [g.session, g.machine]), [[id, m]]);

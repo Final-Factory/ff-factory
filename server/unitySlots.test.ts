@@ -16,6 +16,7 @@ import {
   jobFile,
   countsLine,
   denyFile,
+  detachedSpawnOpts,
   gamePlayers,
   grantFile,
   isUnityBinary,
@@ -848,4 +849,40 @@ test('w6414: a grant hook that throws or would refuse changes nothing: the grant
     if (hook === 'throws') assert.ok(logs.some((l) => /the grant hook failed, ignored: commit check broke/.test(l)));
     slots.close();
   }
+});
+
+test('w11317: detachedSpawnOpts omits detached on win32 (CREATE_NO_WINDOW instead of DETACHED_PROCESS) and keeps it on POSIX', () => {
+  assert.deepEqual(detachedSpawnOpts('win32'), { windowsHide: true });
+  assert.deepEqual(detachedSpawnOpts('linux'), { detached: true, windowsHide: true });
+  assert.deepEqual(detachedSpawnOpts('darwin'), { detached: true, windowsHide: true });
+});
+
+test('w11317: run --detach + wait completes cleanly with detachedSpawnOpts (real processes)', { timeout: 30_000 }, async (t) => {
+  const dir = tmpDir('ff-slots-w11317-', t);
+  const own = path.join(dir, 'temp', 'ffa-11317000');
+  fs.mkdirSync(own, { recursive: true });
+  const env = jobsEnv(own);
+  const log = path.join(dir, 'run.log');
+  let id = '';
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    id += String(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  try {
+    assert.equal(
+      await unitySlotMain(['run', '--detach', '--log', log, '--dir', dir, '--', process.execPath, '-e', 'console.log("w11317-ok"); process.exit(7)'], env),
+      0,
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  id = id.trim();
+  assert.match(id, JOB_ID);
+  const waitCode = await unitySlotMain(['wait', id, '--dir', dir], env);
+  assert.equal(waitCode, 7);
+  assert.match(fs.readFileSync(log, 'utf8'), /w11317-ok/);
 });

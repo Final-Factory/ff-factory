@@ -83,7 +83,7 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
 tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
 
-The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`): So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`).
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
@@ -102,6 +102,7 @@ is a `file checks:` line in daemon.log with its number of file calls and its lon
 a program, has a thread of its own too (`server/planUsage.ts`; it held the loop 12.7 s, 2026-12-25 03:34Z). New start-up or timer code that
 calls `realpath` goes through one of them. Code that `ff-leftovers` runs as well (`unpushedWorkWhy` and what it calls) uses
 `fs.promises` instead: that command ends when it is done, and a check thread would keep it.
+So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`). The folder checks of the sandboxes' cache clones and the machine config's look each minute run there as well; the daemon's other small files (the ffu slot count, an agent host's `daemon.signalled`, `saved-on-github.txt`, Max's events, the Unity slot mailbox) are read and written with `fs.promises`.
 
 **Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
 `server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program
@@ -818,10 +819,8 @@ it running, mid-turn or idle. The next daemon takes it back.
     (command and start time) and its worker still closed. One that fails gets no further signal and is judged anew at a later
     look (after an hour if it had its SIGTERM; 20 minutes closed again if its worker was open); `log` makes the first check too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
-    says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
-    on every OS: `log` (`leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
-    `end`, or `off`. Not set, it is `end` on biscuit and `log` elsewhere (`NODE_ORPHAN_DEFAULTS` in `machine/nodeOrphans.ts`:
-    a machine is added once its own log lines named the right programs and nothing else). The mode is logged when the daemon starts.
+    says each reason once, plus a one-line hourly summary (`leftovers: daemon's node (FF_NODE_ORPHANS=...): summary: ...`) so silence never hides whether the check ran. daemon.json `env` `FF_NODE_ORPHANS`: `end` (default on macOS and Linux, w11355), `log` (default on Windows pending a real Windows `would end` verification; `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    or `off`. Any other non-empty value falls back to `log`. Set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back; the mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
     program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
     working folder).

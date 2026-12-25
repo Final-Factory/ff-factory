@@ -34,6 +34,10 @@ import { sweepPausedClones } from './pausedClones.ts';
 import { playersBroker } from './playersBroker.ts';
 import { pinnedToolLookup } from './sharedCaches.ts';
 import { TestHistorySpool } from './testHistorySpool.ts';
+import { SlotCaches, slotCachesRoot } from './slotCaches.ts';
+import { liveFfuSlotMaxLater, writeFfuSlotCount } from './ffuSlots.ts';
+import { ancestorsKept, forgetAncestors, keepAncestorsIn, onGithub } from './onGithub.ts';
+import { reqFile, slotRpcHandlers } from './unitySlots.ts';
 import { SlotLeavings, type LeavingsOptions } from './slotLeavings.ts';
 
 /**
@@ -616,4 +620,120 @@ test("w11127: the Windows helper baseline reads its files on the thread, and sti
   const { value, made } = await fileCallsOnLoop(t, root, () => readHelperBaseline({ root, pairs: 1, key: false, platform: 'win32', ps: async () => '' }));
   assert.deepEqual(made, []);
   assert.equal(value['install.healDeclined'], '2026-12-24');
+});
+
+test('w11127: a sandbox\'s cache folder is made and looked at without a file check on the event loop, and a link is still refused', async (t) => {
+  const root = tmp(t);
+  const logs: string[] = [];
+  const caches = new SlotCaches({ root, setting: 'on', sandboxes: async () => [], copy: copyTree, removeTree: async () => {}, log: (l: string) => void logs.push(l), seeds: [] } as never);
+  const outside = tmp(t);
+  const top = slotCachesRoot(root);
+  assert.deepEqual(await caches.eachUvClone(async () => 'filled'), [], 'no cache/slots yet');
+  const { asked } = await realpathsOnLoop(t, async () => {
+    await caches.make('slot1', false);
+    fs.mkdirSync(path.join(top, 'slot1', 'uv'), { recursive: true });
+    assert.deepEqual(await caches.eachUvClone(async (_d, id) => `${id} filled`), ['slot1 filled']);
+  });
+  assert.deepEqual(asked, []);
+  fs.symlinkSync(outside, path.join(top, 'slot2'), 'junction');
+  await assert.rejects(caches.make('slot2', false), /is a link or junction, or lies below one/);
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing is written through the link');
+  fs.rmSync(path.join(top, 'slot1', 'uv'), { recursive: true });
+  fs.symlinkSync(outside, path.join(top, 'slot1', 'uv'), 'junction');
+  assert.match((await caches.eachUvClone(async () => 'filled')).join(), /is a link or not a plain folder/);
+});
+
+test('w11127: the Unity slot calls touch no file on the event loop, and an id filed by two sessions at once is the first one\'s', async (t) => {
+  const dir = path.join(tmp(t), 'queue');
+  const h = slotRpcHandlers(dir);
+  const call = async (name: string, session: string, b: object = {}) => h[name]!({ session } as never, b as Record<string, unknown>);
+  const id = 'r-1234-abcd';
+  const { made } = await fileCallsOnLoop(t, dir, async () => {
+    const both = await Promise.allSettled(['a', 'b'].map((s) => call('slots/request', s, { id, pid: 7, count: 1 })));
+    assert.deepEqual(both.map((r) => r.status), ['fulfilled', 'rejected']);
+    assert.match(String((both[1] as PromiseRejectedResult).reason), /another session's/);
+    assert.deepEqual(await call('slots/status', 'a'), { arbiter: undefined });
+    assert.deepEqual(await call('slots/look', 'a', { id }), { look: { state: 'waiting' } });
+    await assert.rejects(call('slots/release', 'b', { id }), /another session's/);
+    assert.deepEqual(await call('slots/touch', 'a', { id }), { held: true });
+    assert.deepEqual(await call('slots/release', 'a', { id }), { had: true });
+    assert.deepEqual(await call('slots/look', 'a', { id }), { look: { state: 'gone' } });
+  });
+  assert.deepEqual(made, []);
+  assert.equal(fs.existsSync(reqFile(dir, id)), false);
+});
+
+test('w11127: the place of a forwarded signal is saved without a file call on the event loop, the newest last, never into a later start', async (t) => {
+  const root = tmp(t);
+  const s = new HostedSession({ id: 'sess', title: 't', kind: 'worker', status: 'idle', pendingPermissions: [], turns: 0 } as never, 0, {
+    root, out: () => {}, events: new EventEmitter(), handlers: () => ({}), editorUp: () => undefined, changed: () => {}, log: () => {},
+    spec: () => ({ cwd: root }), launch: () => process.pid, scopeEndCause: async () => undefined,
+    procs: { alive: () => true, startedAt: async () => undefined, killTree: async () => {}, sleep: async () => {} },
+  } as never);
+  t.after(async () => {
+    s.detach();
+    await s.settled();
+  });
+  s.send('first');
+  await s.flushed();
+  const own = s as unknown as { tail: { lineEnd: number }; onLine(l: string): void; offsetGen: number; signalledAt: number };
+  const { signalled } = hostFiles(path.join(root, 'sess'));
+  const signalAt = (at: number) => {
+    own.tail = { lineEnd: at, close: () => {}, poll: () => {}, position: 0 } as never;
+    own.onLine(JSON.stringify({ op: 'signal', name: 'turn_end', arg: 1 }));
+  };
+  const saved = () => Number(fs.readFileSync(signalled, 'utf8'));
+  const { asked } = await filesOnLoop(t, (f) => f === signalled, async () => {
+    for (const at of [100, 250, 900]) signalAt(at);
+    await s.flushed();
+  });
+  assert.deepEqual(asked, []);
+  assert.equal(saved(), 900);
+  // The host starts anew while a write is under way: its place is the new start's.
+  signalAt(1200);
+  own.offsetGen++;
+  own.signalledAt = 0;
+  signalAt(40);
+  await s.flushed();
+  assert.equal(saved(), 40);
+});
+
+test('w11127: what GitHub proved, the ffu slot count and the machine config are read and kept without a file call on the event loop', async (t) => {
+  const root = tmp(t);
+  const file = path.join(root, 'saved.txt');
+  t.after(forgetAncestors);
+  keepAncestorsIn(file);
+  writeFfuSlotCount(root, 3);
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-small', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
+  t.after(() => d.shutdown());
+  const [sha, tip] = ['a'.repeat(40), 'b'.repeat(40)];
+  const { made } = await fileCallsOnLoop(t, root, async () => {
+    const ask = async (p: string) => ({ status: 200, body: p.includes('/pulls') ? [] : { status: 'behind', ahead_by: 0, merge_base_commit: { sha } } });
+    assert.equal((await onGithub(ask, 'o/r', sha, new Map([['refs/heads/b', tip]]), ['refs/heads/b'])).saved, true);
+    await ancestorsKept();
+    assert.equal(await liveFfuSlotMaxLater(root), 3);
+    assert.equal(await (d as unknown as { diskPath(): Promise<string> }).diskPath(), root);
+  });
+  assert.deepEqual(made, []);
+  assert.match(fs.readFileSync(file, 'utf8'), new RegExp(`${sha} ${tip}`));
+  const { asked } = await filesOnLoop(t, (f) => /machine\.json$/.test(f), async () => {
+    const r = await d.mcIo.look({ home: root, file: path.join(root, 'machine.json') });
+    assert.equal(r.state, 'missing');
+  });
+  assert.deepEqual(asked, []);
+});
+
+test('w11127: the stats probe is asked in the same step as the report, so no file call holds back the room the portal places work by', async (t) => {
+  const root = tmp(t);
+  let asked = 0;
+  const stats = async () => (asked++, { hostname: 'pc', platform: 'linux', cpuModel: 'x', cpuCount: 1, loadPct: 0, memTotalBytes: 1, memFreeBytes: 1 });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-stats', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null }, undefined, { stats, usage: async () => ({ account: {}, reply: {} }) } as unknown as ConstructorParameters<typeof Daemon>[2]);
+  t.after(() => d.shutdown());
+  const own = d as unknown as { voice?: { onStats(): void }; reportStats(): Promise<void> };
+  const voice = own.voice;
+  own.voice = { onStats: () => undefined };
+  const report = own.reportStats();
+  assert.equal(asked, 1, 'asked before anything is awaited');
+  await report;
+  own.voice = voice;
 });

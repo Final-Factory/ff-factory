@@ -1,7 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pinnedOps, type PinnedCopy, type PinnedOp } from '../server/fsLink.ts';
+import type { LooseFileHash } from '../server/machineProtocol.ts';
 
 /**
  * Files a waiting worker left in its light agent folder outside every repository (w10897): notes, stills, small scripts. They
@@ -55,6 +56,70 @@ export function looseState(dir: string, files: string[]): LooseState | string {
   }
   if (bytes > LOOSE_BYTES_MAX) return `${Math.round(bytes / 1e6)} MB, more than ${LOOSE_BYTES_MAX / 1e6}`;
   return { files, bytes, mark: marks.join('\n') };
+}
+
+/**
+ * w11377: hash plain loose files in `dir` off the daemon's main loop (called through `startCheck('sweep', 'hashLoose', ...)`).
+ * Uses LOOSE_FILES_MAX and LOOSE_BYTES_MAX: if the folder exceeds either bound, returns [] so nothing is skipped.
+ * Links, junctions, non-files, escaping paths and unreadable files are left out so they can never match `savedLoose` and
+ * always keep the folder.
+ */
+export function hashLoose(dir: string, files: string[]): LooseFileHash[] {
+  if (!files.length || files.length > LOOSE_FILES_MAX) return [];
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync.native(dir);
+  } catch {
+    return [];
+  }
+  const key = (s: string) => (process.platform === 'linux' ? s : s.normalize('NFC').toLowerCase());
+  const buf = Buffer.allocUnsafe(65_536);
+  let totalBytes = 0;
+  const out: LooseFileHash[] = [];
+  for (const f of [...files].sort()) {
+    const rel = f.split(path.sep).join('/');
+    if (!rel || path.isAbsolute(f) || rel === '..' || rel.startsWith('../') || rel.endsWith('/..') || rel.includes('/../')) continue;
+    const full = path.join(dir, f);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(full);
+      if (!st.isFile()) continue;
+      if (key(fs.realpathSync.native(full)) !== key(path.join(realDir, f))) continue;
+    } catch {
+      continue;
+    }
+    totalBytes += st.size;
+    if (totalBytes > LOOSE_BYTES_MAX) return [];
+    const openFlags = (fs.constants.O_RDONLY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(full, openFlags);
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile() || fst.size !== st.size) continue;
+      const h = createHash('sha256');
+      let read = 0;
+      while (true) {
+        const n = fs.readSync(fd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        h.update(n === buf.length ? buf : buf.subarray(0, n));
+        read += n;
+        if (read > st.size) break;
+      }
+      if (read !== st.size) continue;
+      out.push({ path: rel, size: st.size, sha256: h.digest('hex') });
+    } catch {
+      continue;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**

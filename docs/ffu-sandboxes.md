@@ -222,6 +222,8 @@ now ends its turn on that wait and pushes when it has built, linted and tested.
 - **Its turn** (`slotTurn`, `server/ffuSlotWait.ts`): free slots go to those just resumed for one, then by priority, then by who
   asked first, over sleeping and asking workers alike. Low disk, a computer offline or paused, or a report older than the
   wait never clears it. A day without a slot marks it stuck.
+- **Looked at every 15 s** (`BlockerWatch.slotLook`), apart from the look that reads GitHub for the CI waits: on 2026-12-25 that one
+  took 195 to 274 s a round, and freed slots on biscuit lay empty for up to 15 min beside sleeping workers.
 - **The slot is set aside** for 10 min (`SLOT_GRANT_MS`) from the resume, and counts as taken for a new FFU worker placed there.
 - **The daemon keeps the place**: the clean-up facts name who sleeps (`SessionOwner.slotWait`), so its place outlives the 30 min
   and a freed slot is held back from those behind it. With the portal's link down, or its word over 15 min old, it holds nothing

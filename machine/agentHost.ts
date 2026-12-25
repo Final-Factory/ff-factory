@@ -1016,9 +1016,10 @@ export class HostedSession implements SessionHandle {
     }
   }
 
-  /** w6695: resolves once every command given so far is in in.jsonl (tests read it then). */
-  flushed(): Promise<void> {
-    return this.commandsWritten();
+  /** w6695: resolves once every command given so far is in in.jsonl (tests read it then), and the last signal's place is saved. */
+  async flushed(): Promise<void> {
+    await this.commandsWritten();
+    while (this.signalWrite) await this.signalWrite;
   }
 
   private noteActivity() {
@@ -1280,18 +1281,7 @@ export class HostedSession implements SessionHandle {
     const at = this.tail?.position ?? 0;
     if (at === this.savedOffset || this.offsetWrite) return;
     const gen = this.offsetGen;
-    const text = offsetText(at);
-    const write = async () => {
-      const file = await fs.promises.open(this.files.offset, fs.constants.O_RDWR | fs.constants.O_CREAT);
-      try {
-        if (gen !== this.offsetGen) return false;
-        await file.write(text, 0);
-        return true;
-      } finally {
-        await file.close();
-      }
-    };
-    this.offsetWrite = write()
+    this.offsetWrite = this.writeOffset(this.files.offset, at, gen)
       .then(
         (wrote) => {
           this.savedOffset = wrote && gen === this.offsetGen ? at : -1;
@@ -1301,6 +1291,54 @@ export class HostedSession implements SessionHandle {
         },
       )
       .finally(() => (this.offsetWrite = undefined));
+  }
+
+  /** One offset over `to`, off the event loop; false, with nothing written, once a new start of the host has come. */
+  private async writeOffset(to: string, at: number, gen: number): Promise<boolean> {
+    const file = await fs.promises.open(to, fs.constants.O_RDWR | fs.constants.O_CREAT);
+    try {
+      if (gen !== this.offsetGen) return false;
+      await file.write(offsetText(at), 0);
+      return true;
+    } finally {
+      await file.close();
+    }
+  }
+
+  private signalWrite?: Promise<void>;
+
+  /**
+   * How far the forwarded signals go, saved off the event loop (w11127: this write held BEAST's daemon for 23.3 s), one write
+   * at a time and the newest last. A daemon killed before it lands leaves the next one to read the signal again, which the
+   * portal drops by its key and end (w7104); one that goes in order waits for it (flushed). As in saveOffset, a write for an
+   * earlier start of the host writes nothing.
+   */
+  private saveSignalled() {
+    if (this.signalWrite) return;
+    const gen = this.offsetGen;
+    const write = async () => {
+      let saved = -1;
+      try {
+        while (gen === this.offsetGen && saved !== this.signalledAt) {
+          const at = this.signalledAt;
+          if (await this.writeOffset(this.files.signalled, at, gen)) saved = at;
+        }
+      } catch (e) {
+        await this.signalNotSaved(e as Error);
+      }
+      this.signalWrite = undefined;
+      if (gen !== this.offsetGen && this.signalledAt) this.saveSignalled();
+    };
+    this.signalWrite = write();
+  }
+
+  /**
+   * Its folder is gone (the host is done): no daemon reads it again. Anything else is logged (w7104's review): the next daemon
+   * would read this signal again, and the portal drops it as a repeat.
+   */
+  private async signalNotSaved(e: Error) {
+    const there = await fs.promises.access(this.files.dir).then(() => true, () => false);
+    if (there) this.deps.log(`agent host ${this.info.id}: could not save ${this.files.signalled}: ${e.message}`);
   }
 
   /**
@@ -1360,13 +1398,15 @@ export class HostedSession implements SessionHandle {
         }
         if (at) {
           this.signalledAt = at;
-          // Synchronous, as it is once a turn or so: the next daemon must never read it short of a signal sent.
-          try {
-            fs.writeFileSync(this.files.signalled, offsetText(at));
-          } catch (e) {
-            // Its folder is gone (the host is done): no daemon reads it again. Anything else is logged (w7104's review): the
-            // next daemon would read this signal again, and the portal drops it as a repeat.
-            if (fs.existsSync(this.files.dir)) this.deps.log(`agent host ${id}: could not save ${this.files.signalled}: ${(e as Error).message}`);
+          if (this.hostKey) this.saveSignalled();
+          else {
+            // A host an older daemon started has no key for the portal to drop a repeat by: the next daemon must never read
+            // this short of a signal sent, so it is written before anything else happens.
+            try {
+              fs.writeFileSync(this.files.signalled, offsetText(at));
+            } catch (e) {
+              void this.signalNotSaved(e as Error);
+            }
           }
         }
         return;
@@ -1535,7 +1575,7 @@ export class HostedSession implements SessionHandle {
       // The poll's offset write ends first (w6486): its open file would keep the folder on Windows.
       await this.offsetWrite;
       // So are its last commands (w6695): an append still under way would keep the folder on Windows.
-      await this.commandsWritten();
+      await this.flushed();
       // Its caps' mode, peaks and hits outlast the folder, in daemon.log (w5768).
       keepCapsLines(this.files.dir, (line) => this.deps.log(line));
       const err = await removeHostDir(this.files.dir);

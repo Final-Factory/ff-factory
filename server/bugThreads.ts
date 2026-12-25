@@ -22,7 +22,8 @@ import { deliveredThread, type Orchestrators } from './orchestrators.ts';
 import { threadsOf, discordThreadsIn } from './mergedIntake.ts';
 import { bugBrief, bugSource, bugTitle, classifyBug, cleanBlock, intakeSettings, parseBugThread, quoteUntrusted, type DiscordMessage } from './intakeRules.ts';
 import { isOpen, textKeys } from './work.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { poolRunEnv } from './secrets.ts';
@@ -389,13 +390,10 @@ export class BugThreadWatch {
     }
   }
 
-  private save() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      this.log(`bug threads: could not save ${this.file}: ${(e as Error).message}`);
-    }
+  private save(): Promise<void> {
+    return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
+      this.log(`bug threads: could not save ${this.file}: ${e.message}`);
+    });
   }
 
   /** Discord id -> login of the owners: ben and lothsahn (and the reviewers) as trusted or FFBox operators, plus `owners`. */
@@ -431,7 +429,7 @@ export class BugThreadWatch {
       this.log(`bug threads: ${this.data.error}`);
     } finally {
       this.running = false;
-      this.save();
+      await this.save();
     }
   }
 

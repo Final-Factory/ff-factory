@@ -36,13 +36,14 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import type { Identity } from './identity.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
-import { classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
+import { REAL_FAILURE, classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
@@ -212,11 +213,41 @@ export interface FfuPostMergeDeps {
 }
 
 const short = (sha: string) => sha.slice(0, 10);
+/** w11392: minimum job runtime to count a cancelled job on a cancelled run as a timeout-minutes hang (shortest ci.yml job timeout is 55 min). */
+const MIN_JOB_TIMEOUT_MS = 50 * 60_000;
+/** w11392: a cancelled job that ended at least this long before its cancelled run ended timed out before the later cancel (e.g. run 51665150440). */
+const BEFORE_CANCEL_MS = 3 * 60_000;
+const OPERATION_CANCELED = /##\[error\]The operation was canceled\./i;
+const TIMEOUT_NOTE = /exceeded the maximum execution time/i;
+
+const jobDurationMs = (j: RunJob) => (j.startedAt && j.completedAt ? Date.parse(j.completedAt) - Date.parse(j.startedAt) : NaN);
+
 /**
- * A red leg, as ffu's postmerge_plan.py counts it: failed, timed out, or cancelled after it started on a runner (a
- * timeout-minutes hang, w7754). A leg cancelled before it started (the run replaced or cancelled) is no red.
+ * w11392: whether a job with conclusion === 'cancelled' that started on a runner hit its time limit rather than being
+ * cancelled with its run. While the run is still in_progress we wait for it to finish (a manual cancel winds jobs down
+ * over ~1 min while the run still reads in_progress, e.g. run 51757091977). On a completed run that was not itself
+ * cancelled (run.conclusion !== 'cancelled'), a cancelled job on a runner timed out. On a completed cancelled run, it
+ * timed out when its log says so, or it ran >= MIN_JOB_TIMEOUT_MS and either ended well before the run was cancelled
+ * or no other job in the run was cancelled short of a timeout.
  */
-const isRedJob = (j: RunJob) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && !!j.runnerName);
+function isTimedOutCancelledJob(j: RunJob, run: BatchRun, jobs: RunJob[], log?: string | { missing: true }): boolean {
+  if (j.conclusion !== 'cancelled' || !j.runnerName) return false;
+  if (typeof log === 'string' && TIMEOUT_NOTE.test(log)) return true;
+  if (run.status !== 'completed') return false;
+  if (run.conclusion !== 'cancelled') return true;
+  const dur = jobDurationMs(j);
+  if (!Number.isFinite(dur) || dur < MIN_JOB_TIMEOUT_MS) return false;
+  if (j.completedAt && Date.parse(run.updatedAt) - Date.parse(j.completedAt) >= BEFORE_CANCEL_MS) return true;
+  return jobs.every((o) => o === j || o.conclusion !== 'cancelled' || (!!o.runnerName && jobDurationMs(o) >= MIN_JOB_TIMEOUT_MS));
+}
+
+/** w11392: a job on a cancelled run whose conclusion is 'failure' only because GitHub cancelled it mid-step (no real failure in its log). */
+function isCancelArtifactFailure(j: RunJob, run: BatchRun, log?: string | { missing: true }): boolean {
+  return run.conclusion === 'cancelled' && j.conclusion === 'failure' && typeof log === 'string' && OPERATION_CANCELED.test(log) && !REAL_FAILURE.test(log);
+}
+
+/** Candidate red legs: failed, timed out, or cancelled after starting on a runner (settled by isTimedOutCancelledJob). */
+const isCandidateRedJob = (j: RunJob) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && !!j.runnerName);
 
 export class FfuPostMergeWatch {
   private timer?: NodeJS.Timeout;
@@ -273,16 +304,15 @@ export class FfuPostMergeWatch {
     setImmediate(() => void this.tick());
   }
 
-  private save() {
-    this.data.seen = this.data.seen.slice(-KEEP_SEEN);
-    this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
-    this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('ffu post-merge: could not save its state:', (e as Error).message);
-    }
+  private save(): Promise<void> {
+    if (this.data.seen.length > KEEP_SEEN) this.data.seen.splice(0, this.data.seen.length - KEEP_SEEN);
+    const noticed = (this.data.noticed ??= []);
+    if (noticed.length > KEEP_NOTICED) noticed.splice(0, noticed.length - KEEP_NOTICED);
+    const rerunJobs = (this.data.rerunJobs ??= []);
+    if (rerunJobs.length > KEEP_SEEN) rerunJobs.splice(0, rerunJobs.length - KEEP_SEEN);
+    return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
+      console.warn('ffu post-merge: could not save its state:', e.message);
+    });
   }
 
   /** What one look did, a line each (for the tests and the log). */
@@ -363,13 +393,22 @@ export class FfuPostMergeWatch {
         this.readOk(`log ${run.id}`);
         this.logMissingAt.delete(run.id);
       } catch (e) {
-        // Read again at the next look, or in an hour when the run is long over and GitHub has no such log.
-        if (now - Date.parse(run.updatedAt) > MISSING_LOG_MS && /\bHTTP (?:404|410)\b/.test((e as Error).message)) {
-          this.logMissingAt.set(run.id, now);
-          if (this.logMissingAt.size > KEEP_SEEN) this.logMissingAt.delete(this.logMissingAt.keys().next().value as number);
+        // w11392: a culprit run cancelled while queued has no job log on GitHub (HTTP 404/410); after a brief grace window
+        // for log upload, route it as a cancelled run with no verdict instead of retrying HTTP 404 for 48 hours.
+        const isMissing = /\bHTTP (?:404|410)\b/.test((e as Error).message);
+        if (run.conclusion === 'cancelled' && isMissing && now - Date.parse(run.updatedAt) >= 60_000) {
+          this.readOk(`log ${run.id}`);
+          this.logMissingAt.delete(run.id);
+          log = '';
+        } else {
+          // Read again at the next look, or in an hour when the run is long over and GitHub has no such log.
+          if (now - Date.parse(run.updatedAt) > MISSING_LOG_MS && isMissing) {
+            this.logMissingAt.set(run.id, now);
+            if (this.logMissingAt.size > KEEP_SEEN) this.logMissingAt.delete(this.logMissingAt.keys().next().value as number);
+          }
+          this.readFailed(`log ${run.id}`, `the ${CULPRIT_JOB} job log of run ${run.id}`, e);
+          continue;
         }
-        this.readFailed(`log ${run.id}`, `the ${CULPRIT_JOB} job log of run ${run.id}`, e);
-        continue;
       }
       // No culprit job (a run from before it, a tag) or one skipped (the post-merge checks were green): nothing to read.
       if (log === undefined || log === JOB_SKIPPED) {
@@ -389,16 +428,21 @@ export class FfuPostMergeWatch {
       }
       if (!(await this.route(s, run, verdict, did))) continue;
       this.markSeen(run);
-      this.save();
+      await this.save();
     }
-    this.save();
+    await this.save();
   }
 
   /** Tells whoever the verdict needs; false when that could not be settled yet (a pull request read failed). */
   private async route(s: FfuPostMergeSettings, run: BatchRun, v: PostMergeVerdict | undefined, did: string[]): Promise<boolean> {
     const where = run.url ? ` Run: ${run.url}` : '';
     if (!v) {
-      this.toOps(run, `its ${CULPRIT_JOB} job ran but printed no POSTMERGE_VERDICT line (it failed, timed out or was cancelled before it finished), so nobody knows whether main is still red.`, did);
+      if (run.conclusion === 'cancelled') {
+        console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): ${CULPRIT_JOB} run was cancelled before printing a verdict${where}`);
+        did.push(`run ${run.id}: cancelled, nobody told`);
+        return true;
+      }
+      this.toOps(run, `its ${CULPRIT_JOB} job ran but printed no POSTMERGE_VERDICT line (it failed or timed out before it finished), so nobody knows whether main is still red.`, did);
       return true;
     }
     const what = `${v.culprit ? short(v.culprit) : 'the culprit'}${v.pr ? ` (PR #${v.pr})` : ''}`;
@@ -564,9 +608,19 @@ export class FfuPostMergeWatch {
         this.readFailed(`jobs ${run.id}`, `the jobs of run ${run.id}`, e);
         continue;
       }
-      const red = jobs.filter(isRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
-      if (!red.length) continue;
-      // w10285: classify each red leg with the shared rerun-guard machine-kill list before alarming or bisecting.
+      const red = jobs.filter(isCandidateRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
+      if (!red.length) {
+        if (run.status === 'completed' && run.conclusion === 'cancelled') {
+          console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
+          noticed.push(key);
+          did.push(`run ${run.id}: cancelled, nobody told`);
+          await this.save();
+        }
+        continue;
+      }
+      // w11392: while a run is still in_progress, cancelled-only legs may be a manual cancel winding down; wait until completed.
+      if (run.status !== 'completed' && red.every((j) => j.conclusion === 'cancelled')) continue;
+      // w10285, w11392: classify each candidate leg (real red vs manual cancel vs timeout vs machine kill) before alarming.
       const realRed: RunJob[] = [];
       const infraKills: { job: RunJob; fault: MachineFailure }[] = [];
       for (const j of red) {
@@ -578,9 +632,23 @@ export class FfuPostMergeWatch {
             this.readFailed(`jobLog ${j.id}`, `the log of job ${j.id} of run ${run.id}`, e);
           }
         }
+        if (j.conclusion === 'cancelled') {
+          if (isTimedOutCancelledJob(j, run, jobs, log)) realRed.push(j);
+          continue;
+        }
+        if (isCancelArtifactFailure(j, run, log)) continue;
         const fault = classifyMachineFailure(j, log);
         if (fault) infraKills.push({ job: j, fault });
         else realRed.push(j);
+      }
+      if (!realRed.length && !infraKills.length) {
+        if (run.status === 'completed' && run.conclusion === 'cancelled') {
+          console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
+          noticed.push(key);
+          did.push(`run ${run.id}: cancelled, nobody told`);
+          await this.save();
+        }
+        continue;
       }
       if (!realRed.length && infraKills.length) {
         // w10322: GitHub refuses to rerun a job while its run still goes ("already running", HTTP 403), and a leg that goes red
@@ -592,11 +660,16 @@ export class FfuPostMergeWatch {
         for (const { job: j } of infraKills) {
           const attempt = j.runAttempt ?? run.attempt;
           if (j.id && attempt === 1 && !rerunJobs.includes(j.id) && this.gh.rerunJob) {
+            // Wait until the rerun guard is on disk before asking GitHub to rerun the job (w11383).
+            rerunJobs.push(j.id);
+            await this.save();
             try {
               await this.gh.rerunJob(s.repo, j.id);
-              rerunJobs.push(j.id);
               rerunIds.push(j.id);
             } catch (e) {
+              const idx = rerunJobs.lastIndexOf(j.id);
+              if (idx >= 0) rerunJobs.splice(idx, 1);
+              await this.save();
               refused = true;
               console.warn(`ffu post-merge: run ${run.id} job ${j.id}: automatic infra rerun failed: ${(e as Error).message}`);
             }
@@ -626,7 +699,7 @@ export class FfuPostMergeWatch {
         console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): infrastructure failure (${summary}); no red-main alarm, no bisect${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
         noticed.push(key);
         did.push(`run ${run.id}: infrastructure failure (${infraKills.map((x) => cleanLine(x.job.name, 60)).join(', ')}), no red alarm${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
-        this.save();
+        await this.save();
         continue;
       }
       const first = realRed[0]!;
@@ -643,7 +716,7 @@ export class FfuPostMergeWatch {
       noticed.push(key);
       this.dueFrom(run);
       did.push(`run ${run.id}: red notice to ${to.map((r) => r.userId).join(', ')}`);
-      this.save();
+      await this.save();
     }
   }
 
@@ -658,7 +731,7 @@ export class FfuPostMergeWatch {
     if (ciRuns) {
       const noticed = this.data.noticed ?? [];
       for (const r of ciRuns) {
-        if (noticed.includes(`${r.id}#${r.attempt}`) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))) this.dueFrom(r);
+        if ((r.conclusion !== 'cancelled' && noticed.includes(`${r.id}#${r.attempt}`)) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))) this.dueFrom(r);
       }
     }
     return !ciRuns || this.culpritOpen || now < (this.data.culpritDueUntil ?? 0) || now - this.culpritListedAt >= CULPRIT_SWEEP_MS;
@@ -669,7 +742,7 @@ export class FfuPostMergeWatch {
     const until = Math.max(Date.parse(r.createdAt) + CULPRIT_DUE_MS, Date.parse(r.updatedAt) + CULPRIT_LATE_MS);
     if (!Number.isFinite(until) || until <= (this.data.culpritDueUntil ?? 0)) return;
     this.data.culpritDueUntil = until;
-    this.save();
+    void this.save();
   }
 
   /** The ops people (OPS_PEOPLE, else the system payer): their orchestrators hear that a person must look. */

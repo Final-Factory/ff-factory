@@ -1,0 +1,2 @@
+- Report large unsampled `timeDeltas` gaps in `server/stallProfile.ts` explicitly instead of charging them to whichever function was sampled before the gap, and keep profiles of stalls >= 10 s separate from the last-6 rotation (w11383).
+- Log process user/system CPU, major page faults, context switches, and Linux host PSI deltas in `server/loopWatch.ts` whenever an event-loop block is 5 s or longer (w11383).

@@ -442,3 +442,166 @@ test('w11167: a read adds what is on its way, however much of it the file alread
   assert.equal(withPending('old\n', { whole: 'new\n', landing: '', waiting: 'x\n' }), 'new\nx\n');
   assert.equal(withPending('a\n', undefined), 'a\n');
 });
+
+test('w11383: normal shutdown (SIGTERM) and deploy restart flush all waiting store writes to disk before exit', { timeout: 120_000 }, async (t) => {
+  const d = folder(t);
+  const runCase = async (mode: 'sigterm' | 'deploy') => {
+    const dir = path.join(d, mode);
+    fs.mkdirSync(dir);
+    const script = path.join(dir, 'run.mjs');
+    fs.writeFileSync(
+      script,
+      `
+import fs from 'node:fs';
+import path from 'node:path';
+const { fileWrites, saveJsonSoon } = await import(${here('writeLane.ts')});
+const { DeployNotice } = await import(${here('deployNotice.ts')});
+fileWrites.offLoop();
+const dir = ${JSON.stringify(dir)};
+const notice = new DeployNotice({ dataDir: dir, orchestrators: () => [], note: () => {}, log: () => {} });
+notice.started({ reason: 'update to abcdef123', update: true });
+
+function stopServer(isDeploy) {
+  notice.stopping();
+  if (isDeploy) fs.writeFileSync(path.join(dir, 'update.request'), new Date().toISOString());
+  saveJsonSoon(path.join(dir, 'intake.json'), { flushed: true, mode: ${JSON.stringify(mode)} }, { ensureDir: true });
+  saveJsonSoon(path.join(dir, 'max.json'), { flushed: true, mode: ${JSON.stringify(mode)} }, { ensureDir: true });
+  fileWrites.settleSync();
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => stopServer(false));
+
+// Queue a burst of store writes so the off-loop write thread is busy when shutdown starts.
+for (let i = 1; i <= 40; i++) {
+  saveJsonSoon(path.join(dir, 'bug-threads.json'), { pass: i, pad: 'x'.repeat(2000) }, { ensureDir: true });
+  saveJsonSoon(path.join(dir, 'timed-runs.json'), { seq: i }, { ensureDir: true });
+}
+if (${JSON.stringify(mode)} === 'deploy') {
+  stopServer(true);
+} else {
+  console.log('ready');
+  setInterval(() => {}, 1000);
+}
+`,
+    );
+    const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const exited = new Promise<[number | null, NodeJS.Signals | null]>((r) => child.once('exit', (code, sig) => r([code, sig])));
+    if (mode === 'sigterm') {
+      await new Promise((r) => child.stdout!.once('data', r));
+      child.kill('SIGTERM');
+    }
+    const [code, sig] = await exited;
+    assert.deepEqual([code, sig], [0, null], mode);
+    assert.equal((JSON.parse(text(path.join(dir, 'bug-threads.json'))) as { pass: number }).pass, 40, mode);
+    assert.equal((JSON.parse(text(path.join(dir, 'timed-runs.json'))) as { seq: number }).seq, 40, mode);
+    assert.equal((JSON.parse(text(path.join(dir, 'intake.json'))) as { flushed: boolean }).flushed, true, mode);
+    assert.equal((JSON.parse(text(path.join(dir, 'max.json'))) as { flushed: boolean }).flushed, true, mode);
+    const dn = JSON.parse(text(path.join(dir, 'deploy-notice.json'))) as { stoppedAt?: string; pending?: { update: boolean } };
+    assert.ok(dn.stoppedAt, `${mode}: deploy-notice.json stoppedAt flushed`);
+    assert.equal(dn.pending?.update, true, `${mode}: deploy-notice.json pending preserved`);
+    if (mode === 'deploy') assert.ok(fs.existsSync(path.join(dir, 'update.request')), 'deploy wrote update.request');
+  };
+  await Promise.all([runCase('sigterm'), runCase('deploy')]);
+
+  // Verify server/index.ts stopServer wires SIGTERM/deploy shutdown through close/flush + fileWrites.settleSync() before process.exit(0).
+  const idx = fs.readFileSync(path.join(import.meta.dirname, 'index.ts'), 'utf8');
+  const stopMatch = /function stopServer\([\s\S]*?process\.exit\(0\);/.exec(idx);
+  assert.ok(stopMatch, 'stopServer found in server/index.ts');
+  for (const call of ['deployNotice.stopping()', 'max.close()', 'intake.close()', 'fileWrites.settleSync()']) {
+    assert.ok(stopMatch[0].includes(call), `stopServer calls ${call} before process.exit(0)`);
+  }
+});
+
+test('w11383: off-loop external-action guards wait for the store write to land on disk before acting', { timeout: 120_000 }, async (t) => {
+  const d = folder(t);
+  const script = path.join(d, 'guards.mjs');
+  fs.writeFileSync(
+    script,
+    `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+const { fileWrites } = await import(${here('writeLane.ts')});
+const { BatchReverts } = await import(${here('batchRevert.ts')});
+const { AttachmentStore } = await import(${here('attachments.ts')});
+const { FfuPostMergeWatch } = await import(${here('ffuPostMerge.ts')});
+fileWrites.offLoop();
+const dir = ${JSON.stringify(d)};
+
+// 1. BatchReverts.open(): batch-reverts.json must record opened[] on disk BEFORE gh.open() runs.
+let sawOpenedOnDisk = false;
+const reverts = new BatchReverts({
+  dataDir: dir,
+  toOps: () => {},
+  gh: {
+    async open(repo, pr) {
+      const disk = JSON.parse(fs.readFileSync(path.join(dir, 'batch-reverts.json'), 'utf8'));
+      sawOpenedOnDisk = Array.isArray(disk.opened) && disk.opened.includes((repo + '#' + pr).toLowerCase());
+      return { number: 77, url: 'https://github.com/' + repo + '/pull/77' };
+    },
+    async view() { return { state: 'OPEN', head: 'a'.repeat(40) }; },
+    async contains() { return false; },
+    async checks() { return { done: false, green: false, text: 'pending' }; },
+    async merge() {},
+  },
+});
+const opened = await reverts.open({ repo: 'Final-Factory/ffu', pr: 42, body: 'revert', by: 'test' });
+assert.equal(opened.ok, true);
+assert.equal(sawOpenedOnDisk, true, 'batch-reverts.json must be on disk before gh.open runs');
+const afterOpen = JSON.parse(fs.readFileSync(path.join(dir, 'batch-reverts.json'), 'utf8'));
+assert.equal(afterOpen.reverts['final-factory/ffu#42'], 77);
+
+// 2. AttachmentStore.finish() and pruneSoon(): index.json must be on disk when finish() returns and before blobs are deleted.
+let now = Date.parse('2026-12-25T00:00:00Z');
+const attDir = path.join(dir, 'att');
+const store = new AttachmentStore(attDir, () => ({ retentionDays: 1, maxMB: 1, maxPerMessage: 5 }), () => now);
+const src = path.join(dir, 'a.txt');
+fs.writeFileSync(src, 'hello');
+const rec = await store.addFile(src);
+assert.ok(rec, 'finish returned record');
+const indexAfterFinish = JSON.parse(fs.readFileSync(path.join(attDir, 'attachments', 'index.json'), 'utf8'));
+assert.ok(indexAfterFinish.records.some((r) => r.id === rec.id), 'index.json must carry new record when finish() resolves');
+const blob = store.blobPath(rec.sha256);
+assert.ok(fs.existsSync(blob));
+now += 2 * 86_400_000;
+const pruned = await store.pruneSoon();
+assert.equal(pruned.records, 1);
+assert.equal(pruned.blobs, 1);
+assert.ok(!fs.existsSync(blob));
+const indexAfterPrune = JSON.parse(fs.readFileSync(path.join(attDir, 'attachments', 'index.json'), 'utf8'));
+assert.equal(indexAfterPrune.records.length, 0, 'index.json must drop expired record on disk');
+
+// 3. FfuPostMergeWatch.redNotice(): ffu-postmerge.json must record rerunJobs[] on disk BEFORE gh.rerunJob() runs.
+let sawRerunGuardOnDisk = false;
+const ffu = new FfuPostMergeWatch({
+  cfg: { dataDir: dir, ffuPostMerge: { enabled: true } },
+  store: { work: new Map() },
+  identity: { requester: () => undefined, systemPayer: () => ({ userId: 'sys', displayName: 'Sys' }) },
+  orchestrators: { toPeople: () => {}, tellPostMergeRevert: () => undefined },
+  now: () => Date.parse('2026-12-25T01:00:00Z'),
+  gh: {
+    async runs(_repo, wf) {
+      if (wf !== 'ci.yml') return [];
+      return [{ id: 1001, attempt: 1, sha: 'b'.repeat(40), status: 'completed', conclusion: 'failure', createdAt: '2026-12-25T00:50:00Z', updatedAt: '2026-12-25T00:55:00Z', url: 'https://example/run/1001' }];
+    },
+    async jobLog() { return undefined; },
+    async pr() { return undefined; },
+    async jobs() {
+      return [{ id: 999, name: 'check (Linux)', status: 'completed', conclusion: 'failure', runAttempt: 1, completedAt: '2026-12-25T00:55:00Z', steps: [] }];
+    },
+    async jobLogById() { return 'The runner has received a shutdown signal.'; },
+    async rerunJob(_repo, jobId) {
+      const disk = JSON.parse(fs.readFileSync(path.join(dir, 'ffu-postmerge.json'), 'utf8'));
+      sawRerunGuardOnDisk = Array.isArray(disk.rerunJobs) && disk.rerunJobs.includes(jobId);
+    },
+  },
+});
+await ffu.tick();
+assert.equal(sawRerunGuardOnDisk, true, 'ffu-postmerge.json must record rerunJobs on disk before gh.rerunJob runs');
+`,
+  );
+  const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const code = await new Promise<number | null>((r) => child.once('exit', r));
+  assert.equal(code, 0);
+});

@@ -75,6 +75,32 @@ export class WinProcsHelper {
     return undefined;
   }
 
+  /**
+   * w11403: set ProcessIoPriority (0 very low, 1 low, 2 normal) on these pids via ffprocs. Best-effort: returns the
+   * pids that succeeded (or [] when the helper is not ready or fails), without disabling WMI fallback for procs/commit.
+   */
+  async setIoPriority(pids: number[], ioPriority: number, runIt = this.d.run): Promise<number[]> {
+    const clean = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 4))];
+    if (!clean.length || !Number.isInteger(ioPriority) || ioPriority < 0 || ioPriority > 2) return [];
+    const now = this.d.now ?? Date.now;
+    if (now() < this.offUntil) return [];
+    if (!this.exe) {
+      void this.build();
+      return [];
+    }
+    try {
+      const r = await runIt(this.exe, ['ioprio', String(ioPriority), ...clean.map(String)], TIMEOUT_MS.commit);
+      if (r.code !== 0) return [];
+      return r.stdout
+        .trim()
+        .split(/\s+/)
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 4);
+    } catch {
+      return [];
+    }
+  }
+
   private tellSlow(ms: number, now: number): void {
     if (ms < SLOW_MS) return;
     this.slow.count++;

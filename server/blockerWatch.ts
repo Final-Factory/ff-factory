@@ -42,6 +42,8 @@ import { repoCi } from './repoCi.ts';
 import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
 
 const EVERY_MS = 60_000;
+/** How often the workers asleep for an ffu build slot are looked at, apart from the look at GitHub (w10898, slotLook). */
+export const SLOT_LOOK_MS = 15_000;
 /**
  * A pull request's checks are read at most this often each (gh; GitHub's rate limit is 5000 calls an hour, and a read is
  * 1 call, 3 where the checks are refused: 10 gates cost at most 900 an hour). Two minutes (w846, was 5): a worker waiting
@@ -203,6 +205,7 @@ export const BLOCKER_STUCK_MS = 10 * 60_000;
 
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
+  private slotTimer?: NodeJS.Timeout;
   private busy = false;
   private busySince = 0;
   private phase = '';
@@ -213,11 +216,11 @@ export class BlockerWatch {
   /** w1094: since when this portal has read each pull request's checks as finished. */
   private readonly ciDoneAt = new Map<string, number>();
   /**
-   * w7945 (reviews 8, 9): when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head and the
-   * cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel set
-   * after that by the same setter (the worker read the log and blocked again, as its note says) is held like any cancel.
-   * A re-run (a new attempt, or the reading seen running) is a new cancel, and wakes again. In memory: after a portal
-   * restart such a re-blocked wait wakes its worker once more.
+   * w7945 (reviews 8, 9) / w11371: when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head
+   * and the cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel
+   * set after that by the same setter (the worker read the log and blocked again, as its note says) is held like any cancel.
+   * A re-run (a new attempt, or the reading seen running) is a new cancel, and wakes again. Persisted in store.settings.ranLongSeen
+   * so a portal restart during a hold never re-wakes already-held or re-blocked waits.
    */
   private readonly ranLongSeen = new Map<string, number>();
   /** w1094: requests the sweep has said are still Blocked on finished CI ("<id>@<ref>"), so it says each once. */
@@ -258,6 +261,12 @@ export class BlockerWatch {
 
   constructor(d: BlockerWatchDeps) {
     this.d = d;
+    const saved = d.store.settings?.ranLongSeen;
+    if (saved) {
+      for (const [k, v] of Object.entries(saved)) {
+        if (typeof v === 'number' && Number.isFinite(v)) this.ranLongSeen.set(k, v);
+      }
+    }
   }
 
   private now() {
@@ -270,11 +279,14 @@ export class BlockerWatch {
     this.kick();
     this.timer = setInterval(() => void this.tick(), EVERY_MS);
     this.timer.unref?.();
+    this.slotTimer = setInterval(() => this.slotLook(), SLOT_LOOK_MS);
+    this.slotTimer.unref?.();
     return this;
   }
 
   close() {
     clearInterval(this.timer);
+    clearInterval(this.slotTimer);
   }
 
   /**
@@ -484,6 +496,38 @@ export class BlockerWatch {
     setImmediate(() => void this.tick());
   }
 
+  /**
+   * w10898: the workers asleep for an ffu build slot, looked at apart from tick(): their wait is judged on what the portal
+   * holds in memory, while a tick reads GitHub for every CI and pull request wait first. On 2026-12-25 those ticks took 195
+   * to 274 s each, and slots freed on biscuit at 07:24Z and 07:28Z woke nobody until 07:39Z. It only clears a wait that is
+   * for a slot alone; tick() still judges the rest of it (a day without one). Returns what it did, for the tests.
+   */
+  slotLook(): Map<string, string> {
+    const did = new Map<string, string>();
+    if (!this.d.ffuSlot) return did;
+    const asleep = [...(this.d.store.openWork ?? this.d.store.work).values()].filter((w) => {
+      const gates = w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup' ? gatesOf(w) : [];
+      return gates.length > 0 && gates.every((g) => g.kind === 'ffuslot');
+    });
+    if (!asleep.length) return did;
+    const facts = this.facts(new Map(), new Map(), new Map());
+    for (const { id } of asleep) {
+      try {
+        // Read again: resuming the one before it may have changed it, and the slot it was given is counted as taken.
+        const w = this.d.store.work.get(id);
+        if (w?.status !== 'blocked') continue;
+        const verdicts = gatesOf(w).map((g) => blockerVerdict(g, facts, w.id));
+        if (!verdicts.length || verdicts.some((v) => v.state !== 'clear')) continue;
+        const why = verdicts.map((v) => ('why' in v ? v.why : '')).join('; ');
+        this.d.orchestrators.unblock(id, why);
+        did.set(id, `clear: ${why}`);
+      } catch (e) {
+        console.warn(`blocker watch: slot look: ${id}: ${(e as Error).message}`);
+      }
+    }
+    return did;
+  }
+
   /** One look at every blocked request; returns what it did, by request id (for the tests). */
   async tick(): Promise<Map<string, string>> {
     const did = new Map<string, string>();
@@ -667,20 +711,49 @@ export class BlockerWatch {
       const heldFacts = this.facts(ci, pr, health);
       const tickNow = this.now();
       const seenKey = (g: WorkBlocker, r: CiState) => `${g.by}|${ciKey(g.ref!, g.head)}|${r.cancelId ?? r.text}`;
+      let ranLongDirty = false;
       for (const w of blocked) {
-        for (const g of [...gatesOf(w), ...(w.ciHeld?.gates ?? [])]) {
+        for (const g of w.ciHeld?.gates ?? []) {
           const r = g.kind === 'ci' && g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
-          if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(seenKey(g, r))) this.ranLongSeen.set(seenKey(g, r), tickNow);
+          if (!r?.done || !r.cancelled || !r.ranLong) continue;
+          const k = seenKey(g, r);
+          const cid = r.cancelId ?? r.text;
+          // w11371: a gate already held as heldCancelled for this cancelId (or legacy heldCancelled with no heldCancelId yet)
+          // was already caught before a restart: seed ranLongSeen strictly before g.at so it stays held across restarts.
+          if (g.heldCancelled && (!g.heldCancelId || g.heldCancelId === cid)) {
+            const beforeAt = Math.min(tickNow, (Date.parse(g.at) || tickNow) - 1);
+            const cur = this.ranLongSeen.get(k);
+            if (cur === undefined || cur > beforeAt) {
+              this.ranLongSeen.set(k, beforeAt);
+              ranLongDirty = true;
+            }
+          } else if (!this.ranLongSeen.has(k)) {
+            this.ranLongSeen.set(k, tickNow);
+            ranLongDirty = true;
+          }
+        }
+        for (const g of gatesOf(w)) {
+          const r = g.kind === 'ci' && g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+          if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(seenKey(g, r))) {
+            this.ranLongSeen.set(seenKey(g, r), tickNow);
+            ranLongDirty = true;
+          }
         }
       }
       for (const [key, t] of this.ranLongSeen) {
         const r = ci.get(key.split('|')[1]);
-        if (tickNow - t > 86_400_000 || (r && !r.done)) this.ranLongSeen.delete(key);
+        if (tickNow - t > 86_400_000 || (r && !r.done)) {
+          this.ranLongSeen.delete(key);
+          ranLongDirty = true;
+        }
       }
-      // A ranLong cancel is held only for a wait its setter set after it was first read on one of theirs (woken once already).
+      if (ranLongDirty) this.d.store.putSettings?.({ ranLongSeen: Object.fromEntries(this.ranLongSeen) });
+      // A ranLong cancel is held only for a wait its setter set after it was first read on one of theirs (woken once already),
+      // or a wait already held in w.ciHeld as heldCancelled for the same cancelId (w11371: survives portal restarts).
       const heldCancel = (r: CiState | undefined, g: WorkBlocker) => {
         if (!r?.done || !r.cancelled) return false;
         if (!r.ranLong) return true;
+        if (g.heldCancelled && (!g.heldCancelId || g.heldCancelId === (r.cancelId ?? r.text))) return true;
         const seen = g.ref ? this.ranLongSeen.get(seenKey(g, r)) : undefined;
         // Strictly after: a wait given back in this look (its `at` is now) is not caught again in it.
         return seen !== undefined && (Date.parse(g.at) || 0) > seen;
@@ -703,9 +776,13 @@ export class BlockerWatch {
         if (isMergedCi(r, hl)) return 'merged';
         return heldCancel(r, g) ? 'cancelled' : r && !r.done && !r.none ? 'running' : undefined;
       };
+      const cancelIdOf = (g: WorkBlocker): string | undefined => {
+        const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+        return r?.done && r.cancelled ? (r.cancelId ?? r.text) : undefined;
+      };
       // This look's clock (review 10): a wait given back now is stamped tickNow, never a later millisecond that heldCancel
       // would take for a re-block after the cancel was seen.
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow) ?? []) did.set(id, why);
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow, cancelIdOf) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
       // A pull request that conflicts or closed unmerged is not caught: its verdict wakes its worker with what to do.
       // w11362: a PR merged during an active mass-merge hold is passed as `{ done: true, merged: true }` so ciHoldCatch holds it on the trunk check.

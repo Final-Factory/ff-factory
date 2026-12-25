@@ -7,7 +7,8 @@ import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
-import { isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { isObject, readJsonDurable, type Check } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -115,6 +116,8 @@ export class AttachmentStore {
   private readonly writing = new Set<string>();
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
   private readonly grants = new Map<string, Map<string, number>>();
+  /** w11377: attachment ids temporarily pinned while an in-flight clean-up delete relies on them (prune skips them). */
+  private readonly pinned = new Map<string, number>();
   private readonly config: () => Partial<AttachmentConfig> | undefined;
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
@@ -281,7 +284,8 @@ export class AttachmentStore {
     const { kind, mediaType } = meta.publishedPlayer ? PLAYER_KIND : attachmentKind(meta.name);
     const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), ...(meta.publishedPlayer ? { publishedPlayer: true as const } : {}), createdAt: now, lastUsedAt: now };
     this.records.set(rec.id, rec);
-    this.save();
+    // Wait until index.json carries the new record on disk before returning its attachment id (w11383).
+    await this.save();
     return rec;
   }
 
@@ -305,6 +309,44 @@ export class AttachmentStore {
     let best: AttachmentRecord | undefined;
     for (const r of this.records.values()) if (r.sha256 === sha && (!best || r.createdAt >= best.createdAt)) best = r;
     return best;
+  }
+
+  /**
+   * w11377: the newest non-player record whose content has this SHA-256 and size, AND whose stored blob exists on disk
+   * with that exact size, or undefined. Packed game players expire sooner (PLAYER_RETENTION_DAYS), so they never count.
+   */
+  savedBySha(sha256: string, size: number): AttachmentRecord | undefined {
+    const sha = String(sha256 ?? '').toLowerCase();
+    if (!SHA256.test(sha) || !Number.isInteger(size) || size < 0) return undefined;
+    let best: AttachmentRecord | undefined;
+    for (const r of this.records.values()) {
+      if (r.sha256 !== sha || r.size !== size) continue;
+      if (r.publishedPlayer || playerAttachmentOf(r.name)) continue;
+      if (!best || r.createdAt >= best.createdAt) best = r;
+    }
+    if (!best) return undefined;
+    try {
+      const st = fs.statSync(this.blobPath(sha), { throwIfNoEntry: false });
+      return st?.isFile() && st.size === size ? best : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** w11377: pin attachment ids against prune() while an in-flight delete relies on them; call the returned function in finally. */
+  pin(ids: string[]): () => void {
+    const uniq = [...new Set(ids)];
+    for (const id of uniq) this.pinned.set(id, (this.pinned.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of uniq) {
+        const n = (this.pinned.get(id) ?? 0) - 1;
+        if (n <= 0) this.pinned.delete(id);
+        else this.pinned.set(id, n);
+      }
+    };
   }
 
   /**
@@ -365,7 +407,7 @@ export class AttachmentStore {
         changed = true;
       }
     }
-    if (changed) this.save();
+    if (changed) void this.save();
   }
 
   // ---------------------------------------------------------------- handing out
@@ -408,6 +450,12 @@ export class AttachmentStore {
    */
   prune(listed = this.listNow()): { records: number; blobs: number; partials: number } {
     const now = this.now();
+    const records = this.pruneRecords(now);
+    if (records) void this.save();
+    return { records, ...this.pruneFiles(listed, now) };
+  }
+
+  private pruneRecords(now: number): number {
     const days = this.settings.retentionDays;
     let records = 0;
     if (days > 0) {
@@ -415,13 +463,16 @@ export class AttachmentStore {
       for (const r of [...this.records.values()]) {
         // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
         const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
-        if (!kept.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
+        if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
           this.records.delete(r.id);
           records++;
         }
       }
-      if (records) this.save();
     }
+    return records;
+  }
+
+  private pruneFiles(listed: Listed, now: number): { blobs: number; partials: number } {
     const wanted = new Set([...this.records.values()].map((r) => r.sha256));
     let blobs = 0;
     for (const [sub, names] of listed.blobs) {
@@ -447,7 +498,7 @@ export class AttachmentStore {
       for (const [id, until] of g) if (until <= now) g.delete(id);
       if (!g.size) this.grants.delete(m);
     }
-    return { records, blobs, partials };
+    return { blobs, partials };
   }
 
   private listNow(): Listed {
@@ -459,14 +510,19 @@ export class AttachmentStore {
     const names = (dir: string) => fs.promises.readdir(dir).catch((): string[] => []);
     const blobs: Listed['blobs'] = [];
     for (const sub of await names(this.blobDir)) blobs.push([sub, await names(path.join(this.blobDir, sub))]);
-    return this.prune({ blobs, partials: await names(this.partialDir) });
+    const listed: Listed = { blobs, partials: await names(this.partialDir) };
+    const now = this.now();
+    const records = this.pruneRecords(now);
+    // Wait until index.json drops expired records on disk before deleting unreferenced blobs (w11383).
+    if (records) await this.save();
+    return { records, ...this.pruneFiles(listed, now) };
   }
 
   /** Drop these records now (w1946: a timed run's pieces after a few days unused); their files go at the next prune. */
   forget(ids: string[]) {
     let gone = 0;
     for (const id of ids) if (this.records.delete(id)) gone++;
-    if (gone) this.save();
+    if (gone) void this.save();
   }
 
   /** Everything stored: the count and the bytes on disk (system_status). */
@@ -506,8 +562,10 @@ export class AttachmentStore {
     return path.join(this.partialDir, `${uploadId}.json`);
   }
 
-  private save() {
-    writeJsonDurable(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+  private save(): Promise<void> {
+    return fileWrites.writeJson(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 }).catch((e: Error) => {
+      console.warn('attachments: could not save index:', e.message);
+    });
   }
 }
 

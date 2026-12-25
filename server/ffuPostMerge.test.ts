@@ -74,6 +74,7 @@ class FakeGh implements MasterBatchGh {
   /** w8162: runs of a workflow other than ci.yml (culprit.yml); `list` is ci.yml's. */
   lists = new Map<string, BatchRun[] | Error>();
   jobsOf = new Map<number, RunJob[] | Error>();
+  jobLogById?: (repo: string, jobId: number) => Promise<string | { missing: true }>;
   calls: string[] = [];
   async runs(repo: string, workflow: string) {
     this.calls.push(`runs ${repo} ${workflow}`);
@@ -532,13 +533,107 @@ test('w8162: the first red leg of a ci.yml run on main tells the ops people at o
   await make().tick();
   assert.equal(people.length, 2);
   assert.match(people[1].text, /run 82 .*failed test \(Windows\)/);
-  // A leg cancelled after it started on a runner is a hang (w7754): red. A run that ended long ago is not told.
-  gh.list = [run(83, { status: 'in_progress', conclusion: null }), run(84, { updatedAt: new Date(NOW - 2 * 3_600_000).toISOString() })];
+  // A leg cancelled after it started on a runner is a hang (w7754) when the run itself was not cancelled;
+  // a run that ended long ago is not told.
+  gh.list = [run(83, { status: 'completed', conclusion: 'failure' }), run(84, { updatedAt: new Date(NOW - 2 * 3_600_000).toISOString() })];
   gh.jobsOf.set(83, [job('check-release', 'cancelled')]);
   gh.jobsOf.set(84, [job('check-release', 'failure')]);
   await make().tick();
   assert.equal(people.length, 3);
   assert.match(people[2].text, /run 83 .*failed check-release/);
+});
+
+test('w11392: a ci.yml run cancelled by hand does not alert [ffu main RED], during wind-down or after completion', async (t) => {
+  const { people, gh, make } = setup(t);
+  const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  // 1. Mid-cancel wind-down (like run 51757091977 at 09:12Z): run still in_progress while three jobs already ended cancelled.
+  gh.list = [run(170, { status: 'in_progress', conclusion: null, updatedAt: ago(5) })];
+  gh.jobsOf.set(170, [
+    job('check-release', 'cancelled', { id: 1701, startedAt: ago(34), completedAt: ago(5) }),
+    job('check-oracle', 'cancelled', { id: 1702, startedAt: ago(27), completedAt: ago(5) }),
+    job('test (Windows)', 'cancelled', { id: 1703, startedAt: ago(34), completedAt: ago(5) }),
+    job('check (Windows)', null),
+  ]);
+  const w = make();
+  await w.tick();
+  assert.equal(people.length, 0, 'mid-cancel in_progress run must not send [ffu main RED]');
+
+  // 2. Run finishes cancelled, including a job whose step/conclusion shows failure only because the run was being cancelled.
+  gh.list = [run(170, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(4) })];
+  gh.jobsOf.set(170, [
+    job('check-release', 'cancelled', { id: 1701, startedAt: ago(34), completedAt: ago(5), steps: [{ name: 'test', conclusion: 'failure' }] }),
+    job('check-oracle', 'failure', { id: 1702, startedAt: ago(27), completedAt: ago(5), steps: [{ name: 'test', conclusion: 'failure' }] }),
+    job('test (Windows)', 'cancelled', { id: 1703, startedAt: ago(34), completedAt: ago(5) }),
+    job('culprit-early', 'cancelled', { id: 1704, runnerName: '', completedAt: ago(4) }),
+  ]);
+  gh.jobLogById = async (_repo, jobId) =>
+    jobId === 1702
+      ? '2026-12-04T04:12:22Z ##[error]The operation was canceled.\n2026-12-04T04:12:23Z ##[error]Process completed with exit code 143.\n'
+      : '2026-12-04T04:12:20Z ##[error]The operation was canceled.\n';
+  const did = await w.tick();
+  assert.equal(people.length, 0, `cancelled run must not send [ffu main RED]: ${people.map((p) => p.text).join('\n')}`);
+  assert.ok(did.some((d) => d.includes('run 170: cancelled, nobody told')), `expected cancelled line, got: ${did.join('; ')}`);
+});
+
+test('w11392: a cancelled ci.yml run where a job really failed before the cancel still sends [ffu main RED] naming only the failed job', async (t) => {
+  const { people, gh, make } = setup(t);
+  const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  gh.list = [run(171, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(4) })];
+  gh.jobsOf.set(171, [
+    job('check-oracle', 'failure', { id: 1711, startedAt: ago(34), completedAt: ago(12) }),
+    job('check-release', 'cancelled', { id: 1712, startedAt: ago(34), completedAt: ago(4) }),
+    job('culprit-early', 'cancelled', { id: 1713, runnerName: '', completedAt: ago(4) }),
+  ]);
+  gh.jobLogById = async () => 'test result: FAILED. 1 passed; 1 failed;\n';
+  await make().tick();
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /^\[ffu main RED\] .*run 171 \([0-9a-f]+\) failed check-oracle, the first/);
+});
+
+test('w11392: a job that hit its time limit (ending cancelled on GitHub) still sends [ffu main RED]', async (t) => {
+  const { people, gh, make } = setup(t);
+  const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  // Case A: lone job hit timeout-minutes (70 min), all other jobs succeeded -> run.conclusion is 'cancelled'.
+  gh.list = [run(172, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(5) })];
+  gh.jobsOf.set(172, [
+    job('check (Linux)', 'success', { id: 1721, startedAt: ago(75), completedAt: ago(50) }),
+    job('check-oracle', 'cancelled', { id: 1722, startedAt: ago(75), completedAt: ago(5) }),
+    job('check-release', 'success', { id: 1723, startedAt: ago(75), completedAt: ago(35) }),
+  ]);
+  // Case B: job hit timeout-minutes (70 min) and the run was later cancelled by hand (like run 51665150440).
+  gh.list.push(run(173, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(5) }));
+  gh.jobsOf.set(173, [
+    job('check-oracle', 'cancelled', { id: 1731, startedAt: ago(137), completedAt: ago(67) }),
+    job('check (Linux)', 'cancelled', { id: 1732, runnerName: '', completedAt: ago(5) }),
+  ]);
+  await make().tick();
+  assert.equal(people.length, 2, people.map((p) => p.text).join('\n'));
+  assert.match(people[0].text, /^\[ffu main RED\] .*run 172 .*failed check-oracle,/);
+  assert.match(people[1].text, /^\[ffu main RED\] .*run 173 .*failed check-oracle,/);
+});
+
+test('w11392: a cancelled culprit.yml run gets a plain log line without "A person must look"', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.lists.set('culprit.yml', [run(174, { status: 'completed', conclusion: 'cancelled' })]);
+  gh.logs.set(174, `${ts} ##[error]The operation was canceled.\n`);
+  const did = await make().tick();
+  assert.equal(people.length, 0, `cancelled culprit run must not alert ops: ${people.map((p) => p.text).join('\n')}`);
+  assert.ok(did.some((d) => d.includes('run 174: cancelled, nobody told')), `expected cancelled line, got: ${did.join('; ')}`);
+});
+
+test('w11392: a culprit.yml run cancelled while queued (HTTP 404 job log) settles as cancelled without retrying', async (t) => {
+  const { people, gh, make } = setup(t);
+  const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  gh.lists.set('culprit.yml', [run(175, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(2) })]);
+  gh.logs.set(175, new Error('gh api --allow-escape-sequences: gh: HTTP 404'));
+  const w = make();
+  const did = await w.tick();
+  assert.equal(people.length, 0, `cancelled queued culprit run must not alert ops: ${people.map((p) => p.text).join('\n')}`);
+  assert.ok(did.some((d) => d.includes('run 175: cancelled, nobody told')), `expected cancelled line, got: ${did.join('; ')}`);
+  // Marked seen so subsequent polls do not retry the 404 job log.
+  const callsBefore = gh.calls.filter((c) => c.startsWith('log ')).length;
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c.startsWith('log ')).length, callsBefore);
 });
 
 test('w8162 review: the jobs of a ci.yml run are read once per change of the run, and culprit.yml only while a culprit may be due', async (t) => {

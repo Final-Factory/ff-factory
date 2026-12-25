@@ -2573,6 +2573,11 @@ export interface AppSettings {
    */
   ciQueue?: Record<string, CiQueueState>;
   /**
+   * w11371: persisted BlockerWatch.ranLongSeen map (`<setter>|<ref@head>|<cancelId>` -> first-seen epoch ms, 24h TTL),
+   * so a portal restart in the middle of a CI hold does not re-wake workers already woken or held on a ranLong cancel.
+   */
+  ranLongSeen?: Record<string, number>;
+  /**
    * w10234: ISO timestamp when the broken-test trunk hold rule first went live on this portal (persisted on first boot so
    * test failures from before the rule was deployed are never counted).
    */
@@ -3667,6 +3672,8 @@ export interface WorkBlocker {
   resultBeside?: true;
   /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
   heldCancelled?: true;
+  /** w11371: the cancelId (or reading text) this held CI wait was already held for, so a portal restart never re-wakes it while a new attempt still wakes. */
+  heldCancelId?: string;
   /**
    * ci (w11362): a CI wait held by a mass-merge hold whose PR merged during the batch without its own CI; waits on the
    * hold's full trunk check instead of waking at merge time.

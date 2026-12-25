@@ -29,7 +29,8 @@ import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { autoApproveProblem, capProblem, cleanBlock, cleanLine, intakeSettings } from './intakeRules.ts';
@@ -240,6 +241,8 @@ export interface RunJob {
   conclusion: string | null;
   /** The runner it ran on; empty for a job that never started (cancelled before a runner took it). */
   runnerName: string;
+  /** w11392: when the job started on its runner, to tell a timeout-minutes hang from a manual cancel. */
+  startedAt?: string | null;
   completedAt: string | null;
   runAttempt?: number;
   steps?: { name: string; status?: string; conclusion: string | null }[];
@@ -251,6 +254,7 @@ export function parseJobs(body: unknown): RunJob[] {
   for (const raw of Array.isArray(obj(body)?.jobs) ? (obj(body)!.jobs as unknown[]).slice(0, 100) : []) {
     const j = obj(raw);
     if (!j || typeof j.name !== 'string' || typeof j.status !== 'string') continue;
+    const started = typeof j.started_at === 'string' && Number.isFinite(Date.parse(j.started_at)) ? new Date(Date.parse(j.started_at)).toISOString() : undefined;
     const done = typeof j.completed_at === 'string' && Number.isFinite(Date.parse(j.completed_at)) ? new Date(Date.parse(j.completed_at)).toISOString() : null;
     const steps = Array.isArray(j.steps)
       ? (j.steps as unknown[])
@@ -268,6 +272,7 @@ export function parseJobs(body: unknown): RunJob[] {
       status: j.status,
       conclusion: typeof j.conclusion === 'string' ? j.conclusion : null,
       runnerName: typeof j.runner_name === 'string' ? j.runner_name : '',
+      ...(started ? { startedAt: started } : {}),
       completedAt: done,
       ...(typeof j.run_attempt === 'number' && Number.isInteger(j.run_attempt) && j.run_attempt > 0 ? { runAttempt: j.run_attempt } : {}),
       ...(steps !== undefined ? { steps } : {}),
@@ -660,12 +665,9 @@ export class MasterBatchWatch {
     this.data.baselined = this.data.baselinedOn.includes(BRANCH);
     const keys = Object.keys(this.data.filed);
     if (keys.length > KEEP_FILED) for (const k of keys.sort((a, b) => this.data.filed[a].at.localeCompare(this.data.filed[b].at)).slice(0, keys.length - KEEP_FILED)) delete this.data.filed[k];
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('master batch: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('master batch: could not save its state:', e.message);
+    });
   }
 
   /** What one look did, a line each (for the tests and the log). */

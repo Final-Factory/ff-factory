@@ -728,37 +728,45 @@ crosscheck of 1 to 4 min took 56 min and was cancelled at its timeout, clippy's 
 guard covered it: the CI load gate (w3305) only stops an idle runner from taking a job, and the biscuit section above is
 Linux only. Windows has no scopes or nice; it has priority classes, which a child process inherits.
 
-`machine/ciFirstWin.ts` (`WIN_CI_FIRST`: lothdesktop only, ticked once a minute from `machine/daemon.ts`) finds, while a
-CI job runs, each agent host's processes by walking down from the host's own process. The walk never enters the host
-(its heartbeat), another host, the daemon or a runner's tree, and keeps a child only when its parent started before it
+`machine/ciFirstWin.ts` (every Windows machine via `winCiFirstSettings`, ticked once a minute from `machine/daemon.ts`,
+controlled by daemon.json `winCiFirst`: `off`, `warn` or `enforce`, w11403) finds, while a
+CI job runs, each agent host's processes by walking down from the host's own process, plus daemon-managed sandbox Unity
+editors (`-projectPath` under `sandboxRoot`) and their Burst/build children (`bcl.exe`, `bee_backend.exe`,
+`UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`). The walk never enters the host
+(its heartbeat), another host, the daemon, a runner's tree, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, or an owner's
+own Unity editor or game process outside agent trees/sandboxes, and keeps a child only when its parent started before it
 (Windows reuses pids and does not reparent orphans). With daemon.json `winCiFirst` unset or `warn` it sets nothing. It logs a `ci first:` line when a job
 starts or ends, and at most every 5 min while the agents' processes use 4 cores or more: the cores the machine, the jobs,
 each agent and the rest (editors, orphans, processes that ended) used over the last tick, and how many of the agents'
-tools' processes run above Idle. Editors the daemon starts are not under a host and count as the rest (the pool's
-`belowNormal` setting runs them BelowNormal where it is on); batch builds go to Idle.
+tools' processes run above the target priority.
 
 With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
-start) the same tick lowers those tools' processes to `BelowNormal` while a job runs (w9269; originally `Idle` before
-`machine/runnerPriority.ts` raised LothDesktop's runners to `Normal` in w6163 — `Idle` starved agents' `ffu.exe` to
-fake hangs beside CI builds, w9252), and what they start inherits it. Lower/raise events (and `bench quiet`
+start; unset stays `warn`) the same tick lowers general agent tools (`bash`, `python`, `node`, `cargo`, worker
+`ffu-server.exe` / `ffu-bots.exe`, etc.) and daemon-managed sandbox `Unity.exe` to `BelowNormal` CPU (keeping `Normal`
+I/O so shared locks such as cargo's cache lock and Unity's sandbox lock do not stall), and lowers heavy worker compilers,
+linkers and Burst (`rustc`, `clippy-driver`, `tsc`, `MSBuild`, linkers, `bcl.exe`, `bee_backend.exe`,
+`UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`) to `BelowNormal` CPU + `Low` I/O priority
+(`ffprocs ioprio`, `NtSetInformationProcess(ProcessIoPriority)`), restoring both CPU and I/O priority when the CI job
+ends or a timed bench / person turn starts (w9269, w11403). `BelowNormal` CPU (not `Idle`) is used so worker builds
+still make progress beside all-day CI (at `Idle`, w9252 measured 0.1 s CPU in 150 s), while `Low` I/O stops disk
+saturation. Shared cache servers (`sccache.exe`) and `Unity.Licensing.Client.exe` / `Unity Hub.exe` stay at `Normal`. Lower/raise events (and `bench quiet`
 suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
 and recorded in `portal_logs` under `source: "process_throttle"`. A notice counts every process, names at most 12 with
 game servers first, and a raise or resume says how long the longest was lowered or stopped (w10355):
-- **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python), apart from live
-  game processes (below). The host and
-  its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved. No Unity
-  editor or what it started is lowered (one a lowered tool starts later inherits Idle), nor the daemon, another
-  host or a runner's tree. Windows reuses pids, so each tick reads every candidate's start time: a process started after
+- **What is lowered**: an agent's tools (what its claude starts: shells, cargo, rustc, python, worker `ffu-server.exe` and
+  `ffu-bots.exe`), plus daemon-managed sandbox `Unity.exe` editors and their Burst/build children (`bcl.exe`, etc.).
+  The host and its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved.
+  Owners' own Unity editors and game processes, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, the daemon, other hosts
+  and runners' trees are never lowered. Windows reuses pids, so each tick reads every candidate's start time: a process started after
   the listing could have been taken is left alone, and a host whose pid started after the host wrote its own record is no
-  host (a job's process that got it stays the job's). Between that read and the lowering a pid could still change hands
-  (milliseconds, against a listing at most 6 s old); that gap is accepted: the worst case is one process at Idle
-  until the job ends.
-- **Live game processes keep their priority** (w6596, w10355): a Final Factory player and an FFU process that keeps
-  real time, with what they start. For FFU (`isLiveFfu`) that is `ffu-server` and its variants, `ffu-bots`, and `ffu`
-  as a server, a window or a client with `--connect` or `--gateway`. At `BelowNormal` beside a job on a full machine
-  they stalled: w10166's five-player playtest had 4.4 s server stalls, and a shard of w10167's soak ran 13 ticks in
-  74 s (0.17 a second, of 20). Still tools: offline renders (`--still`, `--clip`, `--offscreen`), `ffu --headless`,
-  `ffu --audio`, `ffu-headless`, and any FFU process below a cargo test binary (`target/.../deps/<name>-<hash>`).
+  host (a job's process that got it stays the job's).
+- **Live game processes keep their priority** (w6596, w10355, w11403): a Final Factory player (`FinalFactory.exe`) and an
+  interactive FFU client window (`ffu` as a window or a connected client, not `--server`). Worker test servers
+  (`ffu-server*`, `ffu --server`) and bot fleets (`ffu-bots*`) are NOT raised back to Normal beside CI jobs (w11403:
+  raising them starved `check (Windows)` to a 2,700 s timeout); owners' own game processes are outside agent trees and
+  never lowered, and timed runs holding a bench lock keep Normal priority. Still tools: offline renders (`--still`,
+  `--clip`, `--offscreen`), `ffu --headless`, `ffu --audio`, `ffu-headless`, and any FFU process below a cargo test
+  binary (`target/.../deps/<name>-<hash>`).
   One that inherited a lowered shell's class is raised to `Normal`, and its worker is told; while a job runs, a 5 s
   check of the process listing (`sawNewLive`) finds new ones, so that takes about 15 s and not the next minute's tick.
 - **CI's share** (w10355): the live FFU processes together may use `liveCores` (6 of LothDesktop's 16 threads), judged
