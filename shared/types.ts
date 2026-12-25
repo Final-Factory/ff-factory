@@ -763,6 +763,10 @@ export interface UnitySlotsReport {
   claimedGB?: number;
   ciClaimGB?: number;
   ciParked?: number;
+  /** w11487: what its `jobs` CI jobs may still grow by, GB (machine/ciJobMemory.ts). Absent: none, or an older daemon. */
+  ciGrow?: { gb: number; jobs: number };
+  /** w11487: the Unity start at the head of the queue that only CI's memory keeps waiting, for the portal's log. */
+  ciHolds?: { label: string; since: string };
   at: string;
 }
 
