@@ -1255,8 +1255,8 @@ a prototype under one was a worker's only copy), so its contents must be trivial
 in it, on a branch, in a stash or lost, submodules' too, by an identity whose address reaches nobody (`t@x`, `t@example.com`,
 `x@y.test`); every file in its history at most 256 bytes, 4 KB together; at most 50 commits; nothing in its git folder that git did
 not write or does not list (a pack without its index); every checked-out file, ignored ones included, already
-one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name
-beside it in the worker's folder, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
+one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name (`Assets`, `.env`)
+beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
 `<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
 restores every byte (one put back, moved or copied, is not taken again). After 30 days it is deleted if nothing in it changed. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
 git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `warn` (the default)
