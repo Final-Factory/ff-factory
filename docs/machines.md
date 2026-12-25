@@ -789,12 +789,13 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
-  - **A closed worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
-    `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
-    worker's orphaned `node --test` was spared for its binary. That sweep
-    still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
-    what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
-    ancestry. A closed worker's leftover is one whose own environment names that worker's session, this install root,
+  - **A closed worker's programs on the daemon's or agents' node** (w11174, `machine/nodeOrphans.ts`): workers run
+    `<daemon folder>/node-v<version>`'s node (and on Windows `<root>/tools/node/node.exe`, w11355). The leftovers reaper
+    spares whatever names the daemon's folder, so a worker's orphaned `node --test` was spared for its binary. That sweep
+    still spares `<daemon folder>/node-v<version>`; a pass of its own after it (`nodePass`, own clocks, so it changes
+    nothing the sweep decides) judges what is spared only for that node (or the npm, npx and corepack beside it), Windows
+    `<root>/tools/node` processes left after the ordinary sweep (such as `scripts/testEnv.ts` children whose `FF_SESSION_ID`
+    was replaced by `FF_TEST_OWNER`), and what runs below them, by session and ancestry. A closed worker's leftover is one whose own environment names that worker's session, this install root,
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
