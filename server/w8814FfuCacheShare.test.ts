@@ -116,6 +116,20 @@ test('a target that will not move or will not go stays, and the next release del
   assert.deepEqual(fs.readdirSync(slotDir(root, 'slot1')), []);
 });
 
+test('w10337: a released target with a git repository in it is left to the clean-up, which asks git', async () => {
+  const root = tmpDir('w8814-root-');
+  const repo = path.join(slotDir(root, 'slot1'), 'target', 'compat-base', 'wt');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, '.git'), 'gitdir: /elsewhere');
+  assert.equal(setTargetAside(root, 'slot1', 1), true);
+  const gone = path.join(slotDir(root, 'slot1'), `${GONE_TARGET_PREFIX}1`);
+  assert.deepEqual(await dropTargets(root, ['slot1']), [gone]);
+  assert.deepEqual(dropTargetsSync(root, ['slot1']), [gone]);
+  assert.ok(fs.existsSync(path.join(gone, 'compat-base', 'wt', '.git')));
+  fs.rmSync(path.join(gone, 'compat-base'), { recursive: true });
+  assert.deepEqual(await dropTargets(root, ['slot1']), []);
+});
+
 /** The daemon's ffu/slot handler with a run that answers what `ffu-slot release` says. */
 function handler(shareOn: boolean | undefined, say: string, code = 0) {
   const seen = { dropped: [] as string[][], share: [] as (boolean | undefined)[], logs: [] as string[], folders: [] as string[][] };
