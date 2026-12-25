@@ -155,6 +155,14 @@
   With -Update (w8741): set daemon.json's runnerTargetMode (w6291, an idle FFU CI runner's cargo target: stale units, then
   the 24 GB cap), as ops_worker machine_update runner_target_cap does, every OS. off (the daemon's default) leaves it, warn
   only logs what would go, on deletes. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER SmallLeavings
+  With -Update (w11366): set daemon.json's smallLeavingsMode (w11175, small leavings of gone sandboxes, tools and runs), as
+  ops_worker machine_update small_leavings does, every OS. warn (the daemon's default) only logs what would go, on deletes,
+  off is the way back. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER PlayerCache
+  With -Update (w11366): set daemon.json's playerCacheMode (w11176, shared player cache entries by the rule ff-leftovers
+  shares), as ops_worker machine_update player_cache does, every OS. warn (the daemon's default) only logs what would go, on
+  deletes, off is the way back. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -297,6 +305,8 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
     [ValidateSet('off', 'warn', 'on')][string]$RunnerTargetCap,
+    [ValidateSet('off', 'warn', 'on')][string]$SmallLeavings,
+    [ValidateSet('off', 'warn', 'on')][string]$PlayerCache,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -605,6 +615,8 @@ if ($Update) {
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
     if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
     if ($RunnerTargetCap) { $argv += @('--runner-target-cap', $RunnerTargetCap) }
+    if ($SmallLeavings) { $argv += @('--small-leavings', $SmallLeavings) }
+    if ($PlayerCache) { $argv += @('--player-cache', $PlayerCache) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

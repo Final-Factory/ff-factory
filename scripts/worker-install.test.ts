@@ -1606,12 +1606,12 @@ test('w8814/w9593: worker update --ffu-cache-share writes ffuCacheShare to daemo
   for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off, cargo or on/);
 });
 
-test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache and --ffu-take-admission write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {
+test('w8623, w11366: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache, --ffu-take-admission, --runner-target-cap, --small-leavings and --player-cache write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-sweep-${process.pid}`);
   const l = layoutOf(root);
-  type Sweep = { ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on' };
+  type Sweep = { ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on' };
   const written = (config: Record<string, unknown>, f: Sweep, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
-  const keys = [['ffuTakeSweep', 'ffuTakeSweepMode', 'ffu-take-sweep'], ['ffuFirstSweep', 'ffuFirstSweepMode', 'ffu-first-sweep'], ['deadSlotCache', 'deadSlotCacheMode', 'dead-slot-cache'], ['ffuTakeAdmission', 'ffuTakeAdmissionMode', 'ffu-take-admission'], ['runnerTargetCap', 'runnerTargetMode', 'runner-target-cap']] as const;
+  const keys = [['ffuTakeSweep', 'ffuTakeSweepMode', 'ffu-take-sweep'], ['ffuFirstSweep', 'ffuFirstSweepMode', 'ffu-first-sweep'], ['deadSlotCache', 'deadSlotCacheMode', 'dead-slot-cache'], ['ffuTakeAdmission', 'ffuTakeAdmissionMode', 'ffu-take-admission'], ['runnerTargetCap', 'runnerTargetMode', 'runner-target-cap'], ['smallLeavings', 'smallLeavingsMode', 'small-leavings'], ['playerCache', 'playerCacheMode', 'player-cache']] as const;
   for (const [flag, key, opt] of keys) {
     assert.equal(key in written(BEAST_CONFIG, {}), false, `${key}: no key unless asked (absent: the daemon's warn)`);
     for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { [flag]: m }, p)[key], m, `${p} ${key} ${m}`);
@@ -1625,7 +1625,7 @@ test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cach
   }
   const cfg = { a: 1 };
   assert.deepEqual(applySweepModes(cfg, {}), cfg, 'unset: the same content');
-  assert.deepEqual(applySweepModes(cfg, { ffuTakeSweep: 'on', ffuFirstSweep: 'warn', deadSlotCache: 'off', ffuTakeAdmission: 'on', runnerTargetCap: 'warn' }), { a: 1, ffuTakeSweepMode: 'on', ffuFirstSweepMode: 'warn', deadSlotCacheMode: 'off', ffuTakeAdmissionMode: 'on', runnerTargetMode: 'warn' });
+  assert.deepEqual(applySweepModes(cfg, { ffuTakeSweep: 'on', ffuFirstSweep: 'warn', deadSlotCache: 'off', ffuTakeAdmission: 'on', runnerTargetCap: 'warn', smallLeavings: 'on', playerCache: 'on' }), { a: 1, ffuTakeSweepMode: 'on', ffuFirstSweepMode: 'warn', deadSlotCacheMode: 'off', ffuTakeAdmissionMode: 'on', runnerTargetMode: 'warn', smallLeavingsMode: 'on', playerCacheMode: 'on' });
 });
 
 test('w6913: worker update --helper-heal writes helperHeal to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {

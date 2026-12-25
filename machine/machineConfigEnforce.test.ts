@@ -829,3 +829,29 @@ test('w7745 review 11 (P2): a value the heal wrote never overwrites one the port
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w11366: smallLeavingsMode and playerCacheMode are taken from machine.json when enforce is active, overridden by update flags, and written back', () => {
+  assert.ok(CONFIG_DAEMON_KEYS.includes('smallLeavingsMode'));
+  assert.ok(CONFIG_DAEMON_KEYS.includes('playerCacheMode'));
+  const dir = tmp('w11366');
+  try {
+    const root = path.join(dir, 'root');
+    const l = layoutOf(root);
+    const file = config({ smallLeavingsMode: 'on', playerCacheMode: 'on' });
+    const c = convergeDaemonConfig({ daemon: { ...fenced, smallLeavingsMode: 'warn' }, id: 'm5', platform: 'linux', read: read(file) });
+    assert.equal(c.held, undefined);
+    assert.equal(c.daemon.smallLeavingsMode, 'on', 'machine.json value taken when flag is unset');
+    assert.equal(c.daemon.playerCacheMode, 'on', 'machine.json value taken when flag is unset');
+    // Explicit update flags override machine.json and write back to machine.json.
+    const o = installOpts(dir, { workerFence: 'on', machineConfig: 'enforce', service: 'ffw-w11366', repoUrl: 'https://example.invalid/game.git', token: 'ffm_x' });
+    const manifest = manifestFor(undefined, o, 'm5', root, '2026-12-25T00:00:00.000Z', 'linux');
+    const after = daemonJson(planUpdate(root, manifest, c.daemon, 'ffm_x', { smallLeavings: 'warn', playerCache: 'off' }, 'linux'), l, 'm5', undefined);
+    assert.equal(after.smallLeavingsMode, 'warn');
+    assert.equal(after.playerCacheMode, 'off');
+    const written = machineConfigAfter(c.base!, after).config;
+    assert.equal(written.daemon.smallLeavingsMode, 'warn');
+    assert.equal(written.daemon.playerCacheMode, 'off');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
