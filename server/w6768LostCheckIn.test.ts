@@ -38,6 +38,7 @@ function wakerSetup(t: { after: (fn: () => void) => void }, send: (id: string) =
     send: (id: string, text: string) => (send(id), sent.push(text), 'u'),
   } as unknown as SessionManager;
   const w = new Waker(sessions, store, path.join(dir, 'wakes.json'));
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   let now = Date.parse('2026-11-28T09:00:00Z');
   w.now = () => now;
   const lost: { id: string; at: number; note: string; why: string }[] = [];
@@ -73,6 +74,7 @@ test('w6768: after a restart, a saved check-in whose worker is gone is kept and 
   // A new server: w1 no longer exists.
   const sessions = { sessions: { has: () => false }, get: () => { throw new Error('gone'); }, send: () => 'u' } as unknown as SessionManager;
   const b = new Waker(sessions, a.store, path.join(a.dir, 'wakes.json'));
+  b.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   b.now = a.w.now;
   const lost: string[] = [];
   b.onLost = (id, _w, why) => lost.push(`${id} ${why}`);
