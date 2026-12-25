@@ -83,7 +83,7 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
 tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
 
-The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`): So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`).
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
