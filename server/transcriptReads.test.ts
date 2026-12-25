@@ -63,7 +63,6 @@ test('w2026: a tail read of a compressed transcript comes from its tail file, no
     (zlib as { gunzipSync: unknown }).gunzipSync = orig;
   }
   // written to again: the plain file comes back and the tail file goes
-  store.noteCompressed('s1');
   store.append('s1', { kind: 'system', text: 'again' });
   assert.ok(!fs.existsSync(`${f}.gz.tail`));
 });

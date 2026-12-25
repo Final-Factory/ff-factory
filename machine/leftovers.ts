@@ -75,6 +75,8 @@ const MIN = 60_000;
 
 /**
  * The limits. Where each comes from:
+ * - CLOSED_GRACE_MS (w11174): a guess: how long a worker must have been closed before nodePass ends its programs. It is
+ *   long because CPU time does not show an upload or a remote wait.
  * - DONE_GRACE_MS: a guess with a margin. The portal stops a worker whose requests are all closed at once (Agents.reapIdle,
  *   every 5 min); nothing comes back for what it left. Two looks a minute apart fit inside it.
  * - STOPPED_GRACE_MS: sourced. The session sweep empties a stopped worker's temp folder after the same 10 min
@@ -95,6 +97,7 @@ const MIN = 60_000;
  */
 export const LEFTOVER = {
   DONE_GRACE_MS: 2 * MIN,
+  CLOSED_GRACE_MS: 20 * MIN,
   STOPPED_GRACE_MS: 10 * MIN,
   WAKE_GRACE_MS: 10 * MIN,
   ORPHAN_GRACE_MS: 10 * MIN,
@@ -152,6 +155,8 @@ export interface ProcEnv {
   owner?: string;
   /** w11174: how `session` was found when its own FF_SESSION_ID did not say it; only in a read with `owner`. */
   by?: 'test' | 'scope';
+  /** w11174: the session its agent scope names (Linux), when it is another than `session`. */
+  inScope?: string;
 }
 
 /** w4047: a program a worker started for a person (`ff-leftovers launch`): the marker, and no session of its own. */
@@ -267,6 +272,14 @@ export interface LeftoverDeps {
   freshProcs?(): Promise<Proc[]>;
   /** w11174: the daemon's own FF_SESSION_ID (started from a worker's shell): its helpers inherit it, so it attributes nothing. */
   ownSession?(): string | undefined;
+  /**
+   * w11174: why worker `id`'s work may still go on (a request, a check-in, a queued message, a standing agent, no link to
+   * the portal), or undefined once it is closed for good. nodePass ends nothing of a worker that is only stopped, and
+   * without this nothing at all.
+   */
+  notClosed?(id: string): string | undefined;
+  /** w11174: for tests; default LEFTOVER.CLOSED_GRACE_MS. */
+  closedGraceMs?: number;
 }
 
 // ---------------------------------------------------------------- the pure decisions
@@ -577,8 +590,8 @@ export class LeftoverReaper {
   private readonly forPersonSeen = new Set<string>();
   /** w11174: what was already said of a process judged by machine/nodeOrphans.ts (pid, command line and what was said). */
   private readonly nodeOrphanSaid = new Set<string>();
-  /** w11174: nodePass's own clocks, apart from the look's: when each session was seen stopped, each process's looks and CPU time, and what SIGKILL did not end. */
-  private readonly nodeStopped = new Map<string, number>();
+  /** w11174: nodePass's own clocks, apart from the look's: when each session was first seen closed, each process's looks and CPU time, and what SIGKILL did not end. */
+  private readonly nodeClosed = new Map<string, number>();
   private nodeLooks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
   private readonly nodeStuck = new Map<string, number>();
   /** w11174: the ones of the last look that no worker of this daemon started, and the last failure said. */
@@ -963,7 +976,7 @@ export class LeftoverReaper {
   private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>): Promise<Ended[]> {
     const d = this.d;
     if (!byNode.length) {
-      this.nodeStopped.clear();
+      this.nodeClosed.clear();
       this.nodeLooks.clear();
       this.nodeForeign.clear();
       this.nodeStuck.clear();
@@ -974,6 +987,8 @@ export class LeftoverReaper {
     const now = d.now();
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     const isInit = (c: string) => INIT.test(c);
+    // Closed, not only stopped: a worker that waits (CI, a person, a check-in, a queued message) comes back to its programs.
+    const notClosed = (id: string) => (d.sessionLive(id) ? 'it runs' : d.notClosed ? d.notClosed(id) : 'nothing here says so');
     const daemonPid = d.self()[0]!;
     const say = (p: Proc, tag: string, why: string) => this.sayNodeOrphan(mode, p, tag, why);
     const roots = new Set(byNode.filter((p) => byPid.get(p.pid)?.cmd === p.cmd).map((p) => p.pid));
@@ -987,9 +1002,11 @@ export class LeftoverReaper {
       if (!e.session) return 'no worker session';
       if (e.session === d.ownSession?.()) return `the daemon's own session ${e.session}`;
       if (d.sparedSessions?.().has(e.session)) return `session ${e.session}, which is spared`;
-      // Its scope names the worker alone, not the root or the daemon: the portal must count that worker as this daemon's.
-      if (e.by === 'scope') return d.sessionKnown(e.session) ? undefined : `session ${e.session}, which this daemon does not know`;
-      const ours = (!d.root || !!e.root) && sameRoot(e.root, d.root, d.platform) && (!d.scope || e.scope === d.scope) && (e.machine ? e.machine.toLowerCase() === d.machineId.toLowerCase() : d.sessionKnown(e.session));
+      // The portal must count that worker as this daemon's. An agent scope names the worker alone, not the root or the daemon.
+      if (!d.sessionKnown(e.session)) return `session ${e.session}, which this daemon does not know`;
+      if (e.by === 'scope') return undefined;
+      if (e.inScope && e.inScope !== e.session) return `session ${e.session}, but it runs in the agent scope of ${e.inScope}`;
+      const ours = (!d.root || !!e.root) && sameRoot(e.root, d.root, d.platform) && (!d.scope || e.scope === d.scope) && (!e.machine || e.machine.toLowerCase() === d.machineId.toLowerCase());
       return ours ? undefined : `session ${e.session} of another daemon`;
     };
     const stopped: Candidate[] = [];
@@ -1016,10 +1033,10 @@ export class LeftoverReaper {
     }
     this.nodeForeign = foreignNow;
     for (const s of sessions) {
-      if (d.sessionLive(s)) this.nodeStopped.delete(s);
-      else if (!this.nodeStopped.has(s)) this.nodeStopped.set(s, now);
+      if (notClosed(s)) this.nodeClosed.delete(s);
+      else if (!this.nodeClosed.has(s)) this.nodeClosed.set(s, now);
     }
-    for (const s of [...this.nodeStopped.keys()]) if (!sessions.has(s)) this.nodeStopped.delete(s);
+    for (const s of [...this.nodeClosed.keys()]) if (!sessions.has(s)) this.nodeClosed.delete(s);
 
     // What is above and below each one: any of it can keep it.
     const wide = new Set(stopped.flatMap((c) => [...above(c.p.pid, procs, isInit), ...treesOf([c.p.pid], procs)]));
@@ -1047,10 +1064,15 @@ export class LeftoverReaper {
       if (born === undefined || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS) continue;
       if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
       // Not before the process itself is as old as the grace: its worker may have run again between two looks and started it.
-      const v = sessionVerdict({ live: false, resumable: d.resumable(s), moved: d.movedRequests?.(s), wakeAt: d.wakeAt(s), holdsTicket: d.holdsTicket?.(s), stoppedSince: Math.max(this.nodeStopped.get(s) ?? now, Math.min(born, now)), now });
-      if (!v.end) continue;
+      const open = notClosed(s);
+      if (open) {
+        say(c.p, 'open', `its worker ${s} is stopped, not closed: ${open}`);
+        continue;
+      }
+      const closedAt = this.nodeClosed.get(s) ?? now;
+      if (now - Math.max(closedAt, Math.min(born, now)) < (d.closedGraceMs ?? LEFTOVER.CLOSED_GRACE_MS)) continue;
       const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
-      if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) due.push({ c, why: v.why });
+      if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) due.push({ c, why: `its worker was seen closed ${ago(now - closedAt)} ago and nothing waits for it` });
     }
     if (!due.length) return [];
 
@@ -1075,7 +1097,7 @@ export class LeftoverReaper {
         const not = foreign(e);
         if (not) return ['foreign', `is of ${not}`];
         if (d.sessionLive(e.session)) return ['live', `is of the running worker ${e.session}`];
-      } else if (isAbove) return ['parent', 'started it and is of no worker'];
+      } else return ['unowned', isAbove ? 'started it and is of no worker' : 'was started by it and names no worker'];
       const l = lookOf(pid);
       if (!l || l.cpuMs === undefined || l.n < LEFTOVER.LOOKS) return ['new', 'was not yet measured'];
       if (l.busyAt !== undefined && now - l.busyAt < LEFTOVER.BUSY_HOLD_MS) return ['busy', 'is still at work'];
@@ -1083,7 +1105,7 @@ export class LeftoverReaper {
     };
     const toEnd = new Map<string, { c: Candidate; why: string }[]>();
     for (const x of due) {
-      const { p, session, sandbox } = x.c;
+      const { p, session } = x.c;
       let kept: [string, string] | undefined;
       let by = 0;
       // Work, and not measured yet, pass by themselves: said only when nothing else keeps it.
@@ -1097,29 +1119,45 @@ export class LeftoverReaper {
         if (!passes) break;
       }
       if (kept) say(p, kept[0], `${by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above' : 'below'} it)`} ${kept[1]}`);
-      else if (mode !== 'end') say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}${found.get(p.pid) ?? ''}: ${x.why}`);
       else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
     }
     const out: Ended[] = [];
     for (const [session, items] of toEnd) {
-      // The listing again just before: a pid may have gone to another program, and a worker may have come back.
-      // Whatever runs above or below it now must be what was judged, and of no worker that runs.
-      const fresh = await (d.freshProcs ?? d.procs)();
-      const cmdNow = new Map(fresh.map((p) => [p.pid, p.cmd]));
-      const bornNow = new Map((await d.inspect(items.map(({ c }) => c.p.pid))).map((f) => [f.pid, f.startedAt]));
-      const still = items.filter(({ c }) => {
-        const { pid, cmd, ppid } = c.p;
-        if (!fresh.some((p) => p.pid === pid && p.cmd === cmd && p.ppid === ppid)) return false;
-        const at = bornNow.get(pid);
-        // Start times read from ps's elapsed seconds move by a second or two.
-        if (at === undefined || Math.abs(at - facts.get(pid)!.startedAt!) > 3_000) return false;
-        return [...above(pid, fresh, isInit, facts), ...treesOf([pid], fresh)].every((x) => {
-          const s = kinEnv.get(x)?.session;
-          return kin.get(pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && d.sessionLive(s));
+      // The listing again just before each signal: a pid may have gone to another program, and a worker may have come back
+      // or have been given work.
+      const same = async (list: typeof items) => {
+        const rows = await (d.freshProcs ?? d.procs)();
+        const born = new Map((await d.inspect(list.map(({ c }) => c.p.pid))).map((f) => [f.pid, f.startedAt]));
+        const left = list.filter(({ c }) => {
+          const { pid, cmd } = c.p;
+          const at = born.get(pid);
+          // Start times read from ps's elapsed seconds move by a second or two.
+          return rows.some((p) => p.pid === pid && p.cmd === cmd) && at !== undefined && Math.abs(at - facts.get(pid)!.startedAt!) <= 3_000;
         });
-      });
-      if (!still.length || d.sessionLive(session)) continue;
-      const e = await this.end(session, still, fresh);
+        return { rows, left: notClosed(session) ? [] : left };
+      };
+      const { rows: fresh, left } = await same(items);
+      const cmdNow = new Map(fresh.map((p) => [p.pid, p.cmd]));
+      // Whatever runs above or below it now must be what was judged, and of no worker that runs.
+      const still = left.filter(
+        ({ c: { p } }) =>
+          fresh.some((x) => x.pid === p.pid && x.ppid === p.ppid) &&
+          [...above(p.pid, fresh, isInit, facts), ...treesOf([p.pid], fresh)].every((x) => {
+            const s = kinEnv.get(x)?.session;
+            return kin.get(p.pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && d.sessionLive(s));
+          }),
+      );
+      // Mode log runs this check too and says what it found, so its lines tell what mode end would do.
+      if (mode !== 'end') {
+        for (const x of items) {
+          const { p, sandbox } = x.c;
+          if (still.includes(x)) say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}${found.get(p.pid) ?? ''}: ${x.why}`);
+          else say(p, 'changed', 'it, its worker or what runs around it changed while it was looked at');
+        }
+        continue;
+      }
+      if (!still.length) continue;
+      const e = await this.end(session, still, fresh, async (l) => (await same(l)).left);
       for (const pid of e.stuck ?? []) this.nodeStuck.set(`${pid}|${byPid.get(pid)?.cmd}`, d.now());
       out.push(e);
     }
@@ -1134,8 +1172,8 @@ export class LeftoverReaper {
     this.d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): ${tag === 'end' ? 'would end' : 'kept'} pid ${p.pid} (parent ${p.ppid}): ${why}. Command line: ${p.cmd.slice(0, 300)} (w11174)`);
   }
 
-  /** End one session's leftovers (or one orphan): SIGTERM, then SIGKILL what still runs; log and tell the portal. */
-  private async end(group: string, items: { c: Candidate; why: string }[], procs: Proc[]): Promise<Ended> {
+  /** End one session's leftovers (or one orphan): SIGTERM, then SIGKILL what still runs (and what `recheck` leaves of it, w11174); log and tell the portal. */
+  private async end(group: string, items: { c: Candidate; why: string }[], procs: Proc[], recheck?: (left: { c: Candidate; why: string }[]) => Promise<{ c: Candidate; why: string }[]>): Promise<Ended> {
     const d = this.d;
     // Children before their parents, so a supervisor (xvfb-run, a script) does not start them again.
     const depth = (pid: number) => {
@@ -1153,7 +1191,9 @@ export class LeftoverReaper {
     const after = await d.procs().catch(() => [] as Proc[]);
     const left = order.filter(({ c }) => after.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd));
     const refused = new Map<number, string>();
-    for (const { c } of left) {
+    const force = recheck && left.length ? await recheck(left).catch(() => []) : left;
+    for (const { c } of left.filter((x) => !force.includes(x))) refused.set(c.p.pid, 'not forced: it or its worker changed');
+    for (const { c } of force) {
       const why = await d.kill(c.p.pid, 'SIGKILL');
       if (why) refused.set(c.p.pid, why);
     }

@@ -1097,6 +1097,9 @@ test('w5938: an update sent while an overdue job holds the lock is taken: the st
   s.d.selfUpdate.deps.launch = finishing(s, {});
   s.d.selfUpdate.deps.remove = async () => undefined;
   const f = updateFiles(s.appDir);
+  // The tick the daemon runs as it connects ends first: a look of its own that found no job yet would be the one the first
+  // endOverdue() below waits for, so the watch would start a look late and end 10 s short of its 5 min (w11301).
+  await s.d.selfUpdate.settled();
   writeJson(f.job, { id: '977d56f7-1030-442b-bcad-bd6ac62ab798', form: 'tools', root: s.root, appDir: s.appDir, service: 'com.fffactory.linktest', createdAt: ago(JOB_LIMIT.stagedMs + 60_000), phase: 'staged' } satisfies UpdateJob);
   // The daemon has watched it 5 min: a clock of its own, a look every 10 s.
   const clock = { now: Date.now() };

@@ -32,6 +32,8 @@ export function splitFolderState(text: string): { why: string; state?: FolderSta
   return { why: text.slice(0, m.index), state: { mark: m[1]!, items: made ? items.slice(1) : items, ...(made ? { made: { from: Number(made[1]), to: Number(made[2]) } } : {}) } };
 }
 
+/** In a refusal: GitHub was not asked for a limit of calls, which ends by itself (machine/onGithub.ts). */
+export const GITHUB_LATER = 'asked again later';
 /** How a refusal ends when something in the folder could not be checked now (a remote that did not answer): it carries no mark. */
 export const UNCHECKED = 'part of it could not be checked now; nothing was deleted';
 

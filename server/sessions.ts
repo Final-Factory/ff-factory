@@ -12,7 +12,8 @@ import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
 import { senderOf, type SessionSnapshot, type Unanswered } from './restart.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun, dryRunStartRefusal } from './dryRun.ts';
 import { selfAnswer, type SelfAnswer } from './selfAnswer.ts';
 import { MESSAGE_WHILE_WAITING, SHELL_TOOLS, TURN_ENDED_WHILE_WAITING, commandOf, insistedReason, noRouteReason, nudgeKey, nudgeMessage, nudges, routeKey } from './bashNudge.ts';
@@ -2413,11 +2414,7 @@ export class SessionManager {
 
   private writeQueue() {
     if (!this.queueFile) return;
-    try {
-      writeJsonDurable(this.queueFile, { queue: this.queue }, { indent: 1 });
-    } catch (e) {
-      console.warn('send queue: could not save it:', (e as Error).message);
-    }
+    saveJsonSoon(this.queueFile, { queue: this.queue }, { indent: 1 }, (e) => console.warn('send queue: could not save it:', e.message));
   }
 
   private enqueue(q: QueuedSend) {
@@ -2507,9 +2504,21 @@ export class SessionManager {
     console.log(`sessions: did not deliver a resume to ${id}: ${why}`);
   }
 
-  private drainSoon() {
-    setImmediate(() => this.drainSliced());
+  /**
+   * drainSliced once the event loop has run what it is on, however often it is asked before then. w11141: a computer's
+   * dropped link ends each of its agents in one go, and an immediate for each ran the whole queue again for each, one after
+   * the other with no turn between (5.1 s on 2026-12-24 at 23:12Z, beast's link; a drain that fits one stretch never yields).
+   */
+  drainSoon(): void {
+    if (this.drainDue) return;
+    this.drainDue = true;
+    setImmediate(() => {
+      // Cleared first: what is asked during the drain may come after the queue was read, so it gets one of its own.
+      this.drainDue = false;
+      this.drainSliced();
+    });
   }
+  private drainDue = false;
 
   /**
    * Deliver the queued messages that may go now, in order, before this returns (and first the rest of a sliced drain under

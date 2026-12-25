@@ -323,7 +323,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
 // w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
 // there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
-const DECIDED = { protocol: 9, fingerprint: 'c6f1801c9c856e72' };
+// w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
+// portal omits it, and this daemon then ends no program of a closed worker by nodePass.
+const DECIDED = { protocol: 9, fingerprint: '' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

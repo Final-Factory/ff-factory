@@ -6,6 +6,7 @@
 // project, one they hold no role in included (w10948), and the admin may restrict a project (ProjectRecord.pool).
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
+import { forgetKey } from './fileStamps.ts';
 import type { ProjectPoolPolicy } from './projects.ts';
 import { AGY_BUNDLE_MAX, LENT_KINDS, VAULT_ROLES, type LentClaude, type LentKind } from './vault.ts';
 
@@ -75,6 +76,7 @@ export class ClaudeLending {
   /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (on, w10805). */
   set(person: string, project: string, on: boolean | undefined): void {
     if (!ID.test(person) || !ID.test(project)) throw new Error('a malformed person or project');
+    forgetKey(this.file); // a change starts from the file as it is now
     const f = this.read();
     const mine = { ...(f.choices[person] ?? {}) };
     if (on === undefined) delete mine[project];

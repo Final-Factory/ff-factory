@@ -9,6 +9,7 @@
 // cellMode. Nothing here runs on the hub unless it has a cell.
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import { fileKey } from './fileStamps.ts';
 import type http from 'node:http';
 import { NOT_FROM_HUB } from './machineProtocol.ts';
 
@@ -113,7 +114,7 @@ export class CellIdentity {
   private readonly now: () => number;
   private readonly nonces = new Map<string, number>();
   private lastSweep = 0;
-  private secret?: { key: string; mtimeMs: number; size: number };
+  private secret?: { key: string; of: string };
   private readonly verified = new WeakMap<http.IncomingMessage, { user: string; reach: Reach; kind: 'internal' | 'machine' | 'person'; peer?: string }>();
 
   /** isPerson: whether a login is in the people list the hub wrote for this cell. */
@@ -128,15 +129,15 @@ export class CellIdentity {
   /** The secret, read again only when the file changes; undefined when it is missing or malformed. */
   private key(): string | undefined {
     try {
-      const st = fs.statSync(this.secretFile);
-      if (this.secret && this.secret.mtimeMs === st.mtimeMs && this.secret.size === st.size) return this.secret.key;
+      const of = fileKey(this.secretFile);
+      if (this.secret && this.secret.of === of) return this.secret.key;
       const key = fs.readFileSync(this.secretFile, 'utf8').trim();
       if (!/^[0-9a-f]{64}$/.test(key)) {
         console.warn(`cell mode: ${this.secretFile} is not a cell secret (64 hex digits); every request is refused`);
         this.secret = undefined;
         return undefined;
       }
-      this.secret = { key, mtimeMs: st.mtimeMs, size: st.size };
+      this.secret = { key, of };
       return key;
     } catch {
       this.secret = undefined;
@@ -328,7 +329,7 @@ export interface CellInternalDeps {
    * orchestrator here to their All projects (master) orchestrator at the hub; POST /internal/master-reply, its reply back.
    */
   masterOutbox?: (body: unknown) => unknown;
-  masterReply?: (body: unknown) => { status: number; body: unknown };
+  masterReply?: (body: unknown) => Promise<{ status: number; body: unknown }>;
   /** w10805: hub-authoritative account broker: PUT /internal/account-state, POST /internal/account-events, PUT /internal/user-prefs. */
   accountState?: (body: unknown) => { status: number; body: unknown };
   accountEvents?: (body: unknown) => unknown;
@@ -416,7 +417,7 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     return d.send(res, 200, d.masterOutbox(await d.readJson(req)));
   }
   if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
-    const r = d.masterReply(await d.readJson(req));
+    const r = await d.masterReply(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/account-state' && req.method === 'PUT' && d.accountState) {

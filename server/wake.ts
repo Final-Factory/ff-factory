@@ -1,7 +1,8 @@
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 import type { Sandbox, SessionInfo } from '../shared/types.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 
 const BUSY: SessionInfo['status'][] = ['running', 'starting', 'waiting_permission'];
@@ -186,11 +187,7 @@ export class Waker {
     if (!this.file) return;
     const out: Record<string, WakeRecord> = {};
     for (const [id, t] of this.timers) out[id] = { at: t.at, note: t.note, ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}) };
-    try {
-      writeJsonDurable(this.file, out, { indent: 2 });
-    } catch (e) {
-      console.warn('wake_me: could not save the pending wakes:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, out, { indent: 2 }, (e) => console.warn('wake_me: could not save the pending wakes:', e.message));
   }
 
   private fire(sessionId: string, tries: number) {

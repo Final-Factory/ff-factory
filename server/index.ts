@@ -98,9 +98,9 @@ import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, Snapsho
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
-import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
+import { deleteLogin, LOGIN_DELETE_DIR, serveLoginDeletes } from './loginDelete.ts';
 import { goneProbeChats } from './probeChat.ts';
-import { serveProbeStills } from './probeStills.ts';
+import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
 import { describeMemoryGit, versionMemory } from './memoryGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
@@ -136,8 +136,8 @@ import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
-import { appendThrottleLog } from './throttleLog.ts';
-import { appendUsageSample } from './usageHistoryStore.ts';
+import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
+import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
@@ -318,6 +318,12 @@ if (host.elevated) {
 // When the last server was last alive (its heartbeat), read before this one beats: after an unclean stop it
 // dates the outage and tells a power cut (the machine booted since) from a server crash.
 const lastAlive = readAlive(cfg.dataDir);
+// w11167: from here on what the portal saves, and what it asks of its small files with every request, goes through threads of their
+// own: a disk that hangs no longer holds its event loop. FF_WRITE_THREAD=off in its environment does both here again, as before.
+if (process.env.FF_WRITE_THREAD !== 'off') {
+  fileWrites.offLoop();
+  fileStamps.watch();
+}
 writeAlive(cfg.dataDir);
 setInterval(() => writeAlive(cfg.dataDir), 30_000);
 // w10867: gh, git and the rest start from a helper process (a thread off Linux), not from this one: a fork of a process this big
@@ -547,9 +553,9 @@ if (!dryRun()) machines.pinHostKeys();
 // Files people attach to messages (docs/attachments.md): stored by SHA-256, never opened; old ones go by retention.
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
-const pruneAttachments = () => {
+const pruneAttachments = async () => {
   try {
-    const r = attachments.prune();
+    const r = await attachments.pruneSoon();
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -739,8 +745,14 @@ machines.onActivitySet = (id, a) => {
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
 machines.cleanupLog = (machineId, entry) => appendCleanupLog(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry });
-machines.processThrottle = (machineId, event) => appendThrottleLog(path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_')), event);
-machines.usageSample = (machineId, sample) => appendUsageSample(path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_')), sample);
+machines.processThrottle = (machineId, event) => {
+  const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
+  void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
+};
+machines.usageSample = (machineId, sample) => {
+  const dir = path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+  void fileWrites.run(dir, 'usageSample', dir, sample).catch(() => {});
+};
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
@@ -2523,7 +2535,7 @@ route('POST', '/api/admin/people', async (req) => {
   const by = adminOf(req);
   const body = (await readJson(req)) as Record<string, unknown>;
   const username = String(body.username ?? '');
-  if (auth.account(username)) throw new HttpError(409, `the login "${username}" exists already`);
+  if (auth.accountsNow().some((a) => a.userId === username)) throw new HttpError(409, `the login "${username}" exists already`);
   const grants = grantsFrom(body);
   // A new login gets a password nobody knows; its person sets their own through the one-time link (docs/identity.md). Its
   // grants go in the same write (review F5): it never holds Final Factory, even for a moment, unless it was given it.
@@ -3275,6 +3287,8 @@ route('GET', '/api/search', async (_r, _p, url) => {
  */
 const SENDS_KEPT_MS = 10 * 60_000;
 const takenSends = new Map<string, number>();
+/** A taken message is on disk when the page hears so, as before its writes left the event loop (w11167); a disk that hangs holds no answer. */
+const savedSoon = () => fileWrites.allWithin(2000);
 
 route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   // The page has no input here; a direct POST gets this error.
@@ -3321,7 +3335,9 @@ route('POST', '/api/sessions/([\\w-]+)/message', async (req, [id]) => {
   const spoken = voice === true ? voiceText(words) : words;
   const said = spoken + (s.info.kind === 'orchestrator' ? agents.orchestrators.heldOffer(id, words) : '');
   await agents.sendWithAttachments(id, said, 'human', { images: imgs, attachments: files, requestedBy: requesterOf(req) });
-  return taken({});
+  const done = taken({});
+  await savedSoon();
+  return done;
 });
 
 // An emoji reaction on a message of the person's own orchestrator chat (w866): a short answer the orchestrator reads with the
@@ -3357,6 +3373,7 @@ route('POST', '/api/sessions/([\\w-]+)/answer', async (req, [id]) => {
   agents.orchestrators.personWrote(id);
   await agents.sendWithAttachments(id, words + agents.orchestrators.heldOffer(id), 'human', { images: [], attachments: files, requestedBy: requesterOf(req) });
   if (sendKey) takenSends.set(sendKey, Date.now());
+  await savedSoon();
   return {};
 });
 
@@ -3520,7 +3537,8 @@ route('GET', '/api/uploads/([\\w-]+)/([\\w-]+)', async (_r, [sessionId, imageId]
     if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
     throw new HttpError(404, 'no such image');
   }
-  return new FileReply(MEDIA_TYPE[f.split('.').pop()!] ?? 'application/octet-stream', fs.readFileSync(f));
+  await fileWrites.landed(f);
+  return new FileReply(MEDIA_TYPE[f.split('.').pop()!] ?? 'application/octet-stream', await fs.promises.readFile(f));
 });
 
 /**
@@ -4410,10 +4428,13 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         },
         // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
-        masterReply: (body) => {
+        masterReply: async (body) => {
           const b = checkMasterReplyBody(body);
           if (typeof b === 'string') return { status: 400, body: { error: b } };
-          return masterOutbox ? masterOutbox.receiveReply(b) : { status: 404, body: { error: 'master outbox not active' } };
+          if (!masterOutbox) return { status: 404, body: { error: 'master outbox not active' } };
+          const r = masterOutbox.receiveReply(b);
+          await savedSoon(); // the hub does not send it again once it hears 200
+          return r;
         },
         census: (body) => {
           const c = checkCensus(body);
@@ -4459,17 +4480,18 @@ function closeCellUser(user: string) {
 }
 
 /** A cell: the hub's settings for it (§4.5 PUT /internal/project), kept in <dataDir>/cell-project.json and applied. */
+/** The settings on file, as this process read or last wrote them. */
+let cellSettingsKept: string | undefined;
 function applyCellSettings(s: CellSettings) {
   const file = path.join(cfg.dataDir, CELL_SETTINGS_FILE);
   const text = `${JSON.stringify(s, null, 2)}\n`;
-  let old = '';
-  try {
-    old = fs.readFileSync(file, 'utf8');
-  } catch {
-    // none yet
-  }
-  if (old !== text) {
-    writeFileDurable(file, text);
+  if (cellSettingsKept !== text) {
+    cellSettingsKept = text;
+    // Off the event loop (w11167); one that failed is saved when the hub sends them next.
+    fileWrites.write(file, text).catch((e: Error) => {
+      cellSettingsKept = undefined;
+      console.warn(`cell mode: could not save this project's settings: ${e.message}`);
+    });
     console.log(`cell mode: the hub set this project's settings (${s.publicUrl ?? 'no publicUrl'})`);
   }
   if (s.publicUrl) cfg.publicUrl = s.publicUrl;
@@ -4477,6 +4499,7 @@ function applyCellSettings(s: CellSettings) {
 if (cellIdentity) {
   // The settings the hub sent last, until it sends them again.
   const kept = readJsonDurable<unknown>(path.join(cfg.dataDir, CELL_SETTINGS_FILE), { check: checkObject });
+  if (kept !== undefined) cellSettingsKept = `${JSON.stringify(kept, null, 2)}\n`;
   const s = kept === undefined ? undefined : checkCellSettings(cellIdentity.project, kept);
   if (s && typeof s !== 'string' && s.publicUrl) cfg.publicUrl = s.publicUrl;
 }
@@ -5269,9 +5292,9 @@ const usage = new UsageTracker(cfg, () => {
       console.error(`pool change (w8685): the pass at start failed: ${(e as Error).message}`);
     }
   }
-  // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once.
+  // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once (w11141: once for readings that come together).
   blockerWatch.kick();
-  sessions.drainSliced();
+  sessions.drainSoon();
   // w10805: hub pushes updated usage/marks/refusals to all cells immediately so changes propagate in < 15 s.
   if (cellProxy) void cellProxy.pushAll();
 });
@@ -6430,9 +6453,13 @@ process.on('SIGTERM', () => stopServer(plainStop('terminated (SIGTERM)')));
 // now. JSON: drain first (scripts/restart.ps1; see server/restart.ts parseRestartRequest).
 const restartFlag = path.join(cfg.dataDir, 'restart.request');
 fs.rmSync(restartFlag, { force: true });
+// The first look at each file asked about all the time is made here, not by a request or a timer while the disk hangs (w11167).
+fileKey(restartFlag);
+auth.users();
+projects.list();
 fs.rmSync(path.join(cfg.dataDir, 'drain.done'), { force: true });
 setInterval(() => {
-  if (!fs.existsSync(restartFlag)) return;
+  if (fileKey(restartFlag) === 'missing') return;
   let text = '';
   try {
     text = fs.readFileSync(restartFlag, 'utf8');
@@ -6441,16 +6468,23 @@ setInterval(() => {
     return;
   }
   fs.rmSync(restartFlag, { force: true });
+  forgetKey(restartFlag);
   const req = parseRestartRequest(text);
   if (req === 'now') drainer.stopNow(plainStop('restart'));
   else agents.requestRestart!(req);
 }, 1000);
 
+/** Whether a CLI left a request file in this folder of the data folder; looked for off the event loop (w11167). */
+const requestWaits = async (dir: string) => (await fileStamps.names(path.join(cfg.dataDir, dir))).some((n) => n.endsWith('.json') && !n.endsWith('.result.json'));
+
 // `fffctl user delete` (w1864, server/userCli.ts) hands a login's delete to the running portal, which holds its sessions, its
 // settings and its orchestrator in memory: data/login-delete/<id>.json in, <id>.result.json out (server/loginDelete.ts).
-setInterval(() => {
-  if (isDryRun) return;
+let loginDeletesBusy = false;
+setInterval(async () => {
+  if (isDryRun || loginDeletesBusy) return;
+  loginDeletesBusy = true;
   try {
+    if (!(await requestWaits(LOGIN_DELETE_DIR))) return;
     serveLoginDeletes(cfg.dataDir, (r) =>
       deleteLogin(
         {
@@ -6477,6 +6511,8 @@ setInterval(() => {
     );
   } catch (e) {
     console.warn('login delete:', (e as Error).message);
+  } finally {
+    loginDeletesBusy = false;
   }
 }, 1000);
 
@@ -6486,7 +6522,8 @@ let probeStillsBusy = false;
 setInterval(() => {
   if (isDryRun || probeStillsBusy) return;
   probeStillsBusy = true;
-  serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' }))
+  requestWaits(PROBE_STILLS_DIR)
+    .then((some) => (some ? serveProbeStills(cfg.dataDir, (file, by) => attachments.addFile(file, { uploadedBy: by, source: 'probe' })) : 0))
     .catch((e) => console.warn('probe stills:', (e as Error).message))
     .finally(() => (probeStillsBusy = false));
 }, 1000);
@@ -6526,26 +6563,41 @@ if (!cfg.cellMode)
 // Local scripts that outlive a restart (scripts/republish-public.ps1) report to the orchestrator by dropping a
 // text file in data/orchestrator-inbox; each is sent once as a system message, then renamed *.sent.
 const inbox = path.join(cfg.dataDir, 'orchestrator-inbox');
-setInterval(() => {
-  const id = store.orchestratorId;
+// While one is being delivered it is *.sending: one left so by a crash is sent again.
+let inboxBusy = false;
+const inboxSent = new Set<string>();
+setInterval(async () => {
   // A dry run leaves the copied inbox alone: those notes are the real portal's.
-  if (!id || isDryRun || !fs.existsSync(inbox)) return;
-  for (const name of fs.readdirSync(inbox).filter((n) => n.endsWith('.txt')).sort()) {
-    const file = path.join(inbox, name);
-    let text = '';
-    try {
-      text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
-      fs.renameSync(file, file.replace(/\.txt$/, '.sent'));
-    } catch {
-      continue; // being written; next tick
-    }
-    if (text) {
+  if (!store.orchestratorId || isDryRun || inboxBusy) return;
+  inboxBusy = true;
+  try {
+    const names = await fileStamps.names(inbox).catch(() => []);
+    for (const name of names.filter((n) => /\.(txt|sending)$/.test(n) && !inboxSent.has(n)).sort()) {
+      const file = path.join(inbox, name);
+      const sending = file.replace(/\.txt$/, '.sending');
+      let text = '';
       try {
-        sessions.send(id, text.slice(0, 8000), 'system');
-      } catch (e) {
-        console.warn(`orchestrator inbox: could not deliver ${name}: ${(e as Error).message}`);
+        text = (await fs.promises.readFile(file, 'utf8')).replace(/^\uFEFF/, '').trim();
+        if (file !== sending) await fs.promises.rename(file, sending);
+      } catch {
+        continue; // being written; next tick
       }
+      const id = store.orchestratorId;
+      if (!id) return;
+      if (text) {
+        try {
+          sessions.send(id, text.slice(0, 8000), 'system');
+        } catch (e) {
+          console.warn(`orchestrator inbox: could not deliver ${name}: ${(e as Error).message}`);
+        }
+        await fileWrites.allWithin(10 * 60_000);
+      }
+      const left = path.basename(sending);
+      inboxSent.add(left);
+      await fs.promises.rename(sending, sending.replace(/\.sending$/, '.sent')).then(() => inboxSent.delete(left), (e: Error) => console.warn(`orchestrator inbox: ${left} stays: ${e.message}`));
     }
+  } finally {
+    inboxBusy = false;
   }
 }, 5000);
 

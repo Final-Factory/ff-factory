@@ -1248,6 +1248,20 @@ A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the cl
 Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. A throwaway clone one of our tests left (w10985) is no work and goes with its folder: it has a remote, every remote is a path inside the same `ffa-…` folder with links followed, and every commit in it, stashes and reflogs included, is by a test's identity such as `t@t` (`server/cleanup.ts` `isTestsOwnClone`). A repository known by its config (`user.email = test@example.com`) or its folder name needs no remote, but the same commits (w10991): any commit by someone else keeps it. Clones and bare repositories in any of a clone's folders, ignored ones too, are judged as well, at any depth. One that git cannot read, a git stopped at its time limit, and a search that reaches 1,000,000 files and folders keep the clone. Unpushed work includes a commit only a linked worktree's detached HEAD names, whether or not that worktree's folder still exists, and submodules more than 4 levels down, which nobody looks at, keep the clone (w11008). Claude Code's own bare snapshots (`claude*/bash-edit-diff/<id>`, every commit by its `bash-edit-diff` identity) are no work. daemon.json `closedCloneRescueMode`: `warn`
 logs `clean-up: would save to a rescue branch and remove …`, `on` (the default) does it, `off` does neither.
 
+**A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
+remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's
+temp folder that nothing wrote to for 24 hours (`machine/testReposAside.ts`, every OS). Test identities alone prove nothing (w10991:
+a prototype under one was a worker's only copy), so its contents must be trivial as well: no remote; every commit and tag git stores
+in it, on a branch, in a stash or lost, submodules' too, by an identity whose address reaches nobody (`t@x`, `t@example.com`,
+`x@y.test`); every file in its history at most 256 bytes, 4 KB together; at most 50 commits; nothing in its git folder that git did
+not write or does not list (a pack without its index); every checked-out file, ignored ones included, already
+one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name (`Assets`, `.env`)
+beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
+`<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
+restores every byte (one put back, moved or copied, is not taken again). After 30 days it is deleted if nothing in it changed. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
+git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `warn` (the default)
+logs `clean-up: would set aside …`, `on` does it, `off` does neither.
+
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
 leg's copied Unity caches, a w2093 pair leg's checkout, w1851's revert clone), and the hold kept them whole while the
@@ -2048,6 +2062,24 @@ one, never a torn or zeroed file. The earlier versions stay beside it:
 | `state.json.3` | takes the old `.2` at most every 10 minutes | 1 to 11 minutes |
 
 So a failure that damaged every recent write still leaves an older good one.
+
+**Off the event loop** (w11167, `server/writeLane.ts`, `server/fileStamps.ts`). On 2026-12-24 one `close()` of a cell's
+account snapshot took 90.3 s on BEAST, and the cell answered nothing for as long. So a running portal (the hub or a cell)
+hands its regular writes to one write thread: the JSON files it saves, transcript lines, the meter, spend and usage records.
+Writes of one file run in the order they were made (there is no promise between files); a whole-file write that still waits takes the newer content, and transcript lines
+that wait go as one append. A read in the portal sees what is still waiting. Transcript lines and chat images the disk refuses are tried
+again until they land; lines whose folder is gone are given up and logged. A stop waits up to 5 minutes for all of it (whoever
+stops the portal may end it sooner: the restart script after 60 s, systemd after 75 s), says which files it waits for, and writes them itself when the thread is dead or never started; files the disk still refuses after
+10 s are named in the log and lost. A process killed during a stall loses what was waiting, as a crash always lost the newest
+second, never a line from the middle. The questions
+"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`) are answered from a look a second
+thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
+about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
+A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an
+edit of logins, keys, devices or account sharing starts from the file as it is now, so it never writes over what `fffctl` just wrote.
+Command-line tools and tests write in place; `FF_WRITE_THREAD=off` in the portal's environment makes the portal do so too.
+Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
+reports and timed runs; reading a changed file once, and a chat's transcript when it is first opened; starting an agent. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.
 
 **Loads** (`readJsonDurable`). A file is good when it is not empty, not zero bytes, parses, and passes its schema check
 (`state.json`: its lists, and an id on every entry). A damaged file is moved aside as `<name>.damaged-<time>` (never

@@ -41,6 +41,7 @@ import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
 import { collectUsageSample } from './usageHistory.ts';
+import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
@@ -92,6 +93,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
+import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
@@ -266,7 +268,7 @@ import type { HeavyBar } from '../shared/workSettings.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { nodeOrphanMode, readCiMarks } from './nodeOrphans.ts';
+import { cgroupOf, nodeOrphanMode, readCiMarks, scopeSession } from './nodeOrphans.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
@@ -706,6 +708,12 @@ export interface DaemonConfig {
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
+   * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). warn (the default): log it; on: move it
+   * whole to <root>/backups/closed-test-repos, where it goes after 30 days; off: neither. Takes effect at the next start.
+   */
+  testReposAsideMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -1450,6 +1458,8 @@ export class Daemon {
   private resumable = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
   private owners?: Record<string, SessionOwner>;
+  /** w11174: sessions that may start again though no request or check-in names them; undefined: this portal does not say. */
+  private mayReturn?: Set<string>;
   /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
@@ -1937,7 +1947,9 @@ export class Daemon {
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
-      ownSession: () => process.env.FF_SESSION_ID,
+      // A daemon someone started from an agent's shell sits in that agent's scope, and so does what it starts.
+      ownSession: () => (platform === 'linux' ? scopeSession(cgroupOf(process.pid)) : undefined) ?? process.env.FF_SESSION_ID,
+      notClosed: (id) => this.sessionNotClosed(id),
       pauseEnds: () => this.pauseStop.endsNow(),
       ...leftoverDeps,
     });
@@ -2028,6 +2040,7 @@ export class Daemon {
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     log(pausedClonesModeLine(cfg.pausedClonesMode));
     log(closedCloneModeLine(cfg.closedCloneRescueMode));
+    log(testReposModeLine(cfg.testReposAsideMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -2926,6 +2939,8 @@ export class Daemon {
           before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
           passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
           before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
+          passOpts.step?.('closed workers\' test repositories', {}, soFar());
+          await this.sweepTestRepos(opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3745,6 +3760,25 @@ export class Daemon {
     this.closedKeptLog.note('failed', perWorkerFolder(closed, temps), "a closed worker's folder, not removed:", false);
   }
 
+  /**
+   * w11174: why worker `id` may still come back to what it left running, or undefined once its work is closed. Stricter than
+   * sessionClosed, for ending programs: only on the portal's word over a link that is up now, and with no check-in, queued
+   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run.
+   */
+  private sessionNotClosed(id: string): string | undefined {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
+    if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
+    if (this.sessionLive(id)) return 'it runs';
+    if (this.owners[id]) return 'it is on a request that is not closed';
+    if (this.resumable.has(id)) return 'a request still waits for it';
+    if (this.wakes.has(id)) return 'it has a check-in set';
+    if (this.mayReturn.has(id)) return 'it may be started again (a queued message, a standing agent, a cut-off turn or a build that paused it)';
+    const host = path.join(this.hostsRoot, id);
+    if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
+    if (this.hosted && fs.existsSync(host) && hostLook(host) !== 'gone') return 'its agent host may still run';
+    return undefined;
+  }
+
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
     return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id);
@@ -3781,6 +3815,28 @@ export class Daemon {
   }
 
   private readonly closedCloneSeen: CloneMemo = new Map();
+
+  private readonly testRepoSeen: TestRepoMemo = new Map();
+
+  /** w11265: a closed worker's throwaway test repository with no remote is set aside, then goes (machine/testReposAside.ts has the rule). A move frees nothing, so the pass counts none. */
+  private async sweepTestRepos(dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = testReposMode(this.cfg.testReposAsideMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    await sweepTestRepos({
+      root,
+      tempRoots: this.agentTempRoots(),
+      closed: this.closedSessionDirs(),
+      still: (dir) => this.sessionClosed(path.basename(dir).replace(/^ffa-/i, '')),
+      user: (dir) => this.folderUser(dir),
+      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      log: (line) => log(`clean-up: ${line} (w11265)`),
+      act: mode === 'on' && !dryRun,
+      borrowers: this.borrowers,
+      seen: this.testRepoSeen,
+      phaseMs: 2 * 60_000,
+    }).catch((e) => log(`clean-up: closed workers' test repositories could not be judged: ${(e as Error).message}`));
+  }
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
   private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
@@ -4033,6 +4089,8 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w11176: a DELETE row this daemon's pass would keep for a clone that borrows from it is KEEP there too.
+      ...(this.borrowers.said ? { borrowed: this.borrowers.said } : {}),
       // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too: the stale step, so its mode counts.
       playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
@@ -9682,6 +9740,7 @@ export class Daemon {
         this.resumable = new Set(msg.sessionIds);
         this.lightLimit = msg.lightLimit;
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
+        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
@@ -9696,6 +9755,7 @@ export class Daemon {
         this.lightLimit = msg.lightLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
+        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
@@ -10232,6 +10292,9 @@ if (isMainModule(import.meta.filename)) {
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
   for (const [k, v] of Object.entries(cfg.env ?? {})) if (typeof v === 'string') process.env[k] = v;
+  // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
+  const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
+  log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
