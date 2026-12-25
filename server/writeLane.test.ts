@@ -224,7 +224,8 @@ test('w11167: files that stay refused, each try slow, keep no other write from t
   assert.equal(lane.settleSync(50_000), false);
   assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
   assert.equal(text(good), '{}');
-  void lane.remove(path.join(d, '1.png', 'x', 'none')); // the lane still takes work
+  // The lane still takes work. Not a path below 1.png: its image is tried again and lands as a file once the folder is gone (ENOTDIR).
+  void lane.remove(path.join(d, 'none'));
   for (const name of ['1.png', '2.png']) fs.rmSync(path.join(d, name), { recursive: true });
   return lane.idle();
 });

@@ -159,13 +159,14 @@ test('w9785: parrelsync-clone relaxes the sandboxes parent guard while keeping s
   assert.match(p2.listed?.find((l) => l.path === c2.lib)?.why ?? '', /kept: the guard keeps it/);
 });
 
+// No background maintenance after the commit: its lock vanished while the test set the files' dates (w11175).
 function initLocalRepo(dir: string, email = 't@example.com') {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
   const env = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: email };
   execFileSync('git', ['init', '-q'], { cwd: dir, env });
   execFileSync('git', ['add', 'a.txt'], { cwd: dir, env });
-  execFileSync('git', ['commit', '-q', '-m', 'a'], { cwd: dir, env });
+  execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'commit', '-q', '-m', 'a'], { cwd: dir, env });
 }
 
 test('w9785: closed temp folders holding agent-tools-* or ffw-w1379-* fixture repos are planned for removal', async (t) => {
