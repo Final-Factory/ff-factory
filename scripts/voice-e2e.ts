@@ -70,7 +70,7 @@ process.env.FF_REAL_PROCS = 'off';
 const d = new Daemon(
   { portalUrl: url, id: 'beast', token, repoPath: tmp, appDir: tmp, tempDir: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, unitySlotsDir: path.join(tmp, 'slots'), cleanup: { everyMinutes: 0, softFreeGB: 0 }, voice: { enabled: true, toolsDir: values['gpu-tools'], autoInstall: false } },
   undefined,
-  { stats: hostStats, usage: async () => ({ account: {}, reply: { subscription_type: 'max', rate_limits_available: true, rate_limits: { limits: [] } } }) },
+  { stats: async (diskPath) => hostStats(await diskPath()), usage: async () => ({ account: {}, reply: { subscription_type: 'max', rate_limits_available: true, rate_limits: { limits: [] } } }) },
 );
 d.start();
 await until('the model loaded on the daemon', () => service.status().remote?.state === 'ready', 120_000);

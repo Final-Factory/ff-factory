@@ -722,3 +722,18 @@ test('w11127: what GitHub proved, the ffu slot count and the machine config are 
   });
   assert.deepEqual(asked, []);
 });
+
+test('w11127: the stats probe is asked in the same step as the report, so no file call holds back the room the portal places work by', async (t) => {
+  const root = tmp(t);
+  let asked = 0;
+  const stats = async () => (asked++, { hostname: 'pc', platform: 'linux', cpuModel: 'x', cpuCount: 1, loadPct: 0, memTotalBytes: 1, memFreeBytes: 1 });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11127-stats', token: 't', repoPath: root, appDir: root, root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null }, undefined, { stats, usage: async () => ({ account: {}, reply: {} }) } as unknown as ConstructorParameters<typeof Daemon>[2]);
+  t.after(() => d.shutdown());
+  const own = d as unknown as { voice?: { onStats(): void }; reportStats(): Promise<void> };
+  const voice = own.voice;
+  own.voice = { onStats: () => undefined };
+  const report = own.reportStats();
+  assert.equal(asked, 1, 'asked before anything is awaited');
+  await report;
+  own.voice = voice;
+});

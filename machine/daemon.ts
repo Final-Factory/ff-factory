@@ -1037,7 +1037,8 @@ export const cleanupFactsFile = (appDir: string) => path.join(appDir, 'cleanup-f
 
 /** How the daemon measures its Mac and reads its login's plan usage; tests pass fakes (no CLI, no tools). */
 export interface Probes {
-  stats: (diskPath: string) => Promise<HostStats>;
+  /** `diskPath` is asked inside the probe, so a file call before it never holds back the first report after the hello, which placement waits for (w11127). */
+  stats: (diskPath: () => Promise<string>) => Promise<HostStats>;
   usage: (claude: string | undefined) => Promise<{ reply: UsageReply; account: AccountIdentity }>;
   /** Git Bash's /tmp, made when missing (Windows; server/gitBashTmp.ts). Tests leave it out: the host's is not theirs. */
   bashTmp?: () => Promise<{ dir?: string; made: boolean; error?: string }>;
@@ -1050,7 +1051,7 @@ export interface Probes {
 }
 
 const REAL_PROBES: Probes = {
-  stats: hostStats,
+  stats: async (diskPath) => hostStats(await diskPath()),
   // the machine's own login stays in the legacy folder (w5305: the Keychain entry's name follows CLAUDE_CONFIG_DIR on macOS)
   usage: (claude) => planUsageOffLoop(usageEnv(loginClaudeEnv(process.env)), { cwd: HOME, claudeExecutable: claude }),
   bashTmp: () => ensureGitBashTmp(),
@@ -5803,7 +5804,7 @@ export class Daemon {
         // w9700: each process's CPU time at the last sample, so a Windows sample's CPU is the 10-minute average
         winCpuStatePath: path.join(appDirOfConfig(this.cfg), 'logs', 'usage-cpu-state.txt'),
         getHostStats: async () =>
-          this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.diskPath().then((p) => this.probes.stats(p)),
+          this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(() => this.diskPath()),
         getProcs: () => procs,
         getDaemon: (other) => this.daemonMeter.take(other),
         getUnity: () => this.slots.report(),
@@ -5846,7 +5847,7 @@ export class Daemon {
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
-      const stats = await this.probes.stats(await this.diskPath());
+      const stats = await this.probes.stats(() => this.diskPath());
       this.lastStats = { stats, at: Date.now() };
       this.voice?.onStats();
       if (this.ws?.readyState !== WebSocket.OPEN) return;
