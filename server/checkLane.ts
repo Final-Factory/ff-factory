@@ -8,7 +8,7 @@
 // same drive stayed quick, and off the event loop no stall profile names them any more. So the thread times its own realpath,
 // lstat and open calls, and an ask that takes SLOW_ASK_MS or more is told with its call count and its longest call.
 import fs from 'node:fs';
-import { parentPort, SHARE_ENV, Worker } from 'node:worker_threads';
+import { MessageChannel, parentPort, receiveMessageOnPort, SHARE_ENV, Worker, workerData, type MessagePort } from 'node:worker_threads';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Table = Record<string, (...args: any[]) => unknown>;
@@ -25,6 +25,15 @@ interface Took {
 /** A thrown error keeps its message and its system code (callers tell ENOENT from the rest). */
 type Answer = { id: number; took?: Took } & ({ value: unknown } | { error: string; code?: string });
 type Waiting = { op: string; resolve: (v: unknown) => void; reject: (e: Error) => void };
+/** What the thread writes for a lane that waits without its event loop (take): how many asks it finished, and whether it runs. */
+const FINISHED = 0;
+const RUNS = 1; // 0: starting
+const SERVING = 1;
+/** Never served in time, and must not begin. */
+const GIVEN_UP = 3;
+const ENDED = 2;
+/** A thread that has not begun to serve after this long, while take() waits for it, is given up: its file may be gone. */
+const START_MS = 10_000;
 
 export const SLOW_ASK_MS = 2000;
 
@@ -43,60 +52,112 @@ export function slowCheckLine(name: string, op: string, t: Took): string {
 export interface CheckLane<T extends Table> {
   /** Runs one of the thread's checks: its answer, or a rejection with the check's own error (message and code). */
   ask<K extends keyof T & string>(op: K, ...args: Parameters<T[K]>): Promise<ReturnType<T[K]>>;
+  /** ask, whose answer goes to a callback in the turn it arrives in, or inside take(). */
+  post<K extends keyof T & string>(op: K, args: Parameters<T[K]>, resolve: (v: ReturnType<T[K]>) => void, reject: (e: Error) => void): void;
+  /**
+   * w11167: hold this thread, at most `maxMs`, until the next answer arrived or the thread was found lost, and hand it to its asker
+   * before returning. For a process about to exit, whose event loop will not turn again. False: neither happened.
+   */
+  take(maxMs: number): boolean;
   /** Tests: stop the thread as a crash would. */
   stopForTests(): Promise<void>;
 }
 
+/** w11167: a rejection because the thread was lost, not because the check failed: the check may have run, in part or whole. */
+export class LaneLost extends Error {
+  /** It never began to serve: none of its asks ran. */
+  unstarted = false;
+}
+
 /** A lane running `file` (a module that calls serveChecks). `name` and `tag` word its errors. */
 export function checkLane<T extends Table>(file: URL, name: string, tag: string): CheckLane<T> {
-  let worker: Worker | undefined;
+  let worker: { w: Worker; port: MessagePort; state: Int32Array; since: number; lost: (why: string) => void } | undefined;
   let nextId = 1;
   const pending = new Map<number, Waiting>();
 
-  const start = (): Worker => {
+  const answered = (m: Answer) => {
+    const p = pending.get(m.id);
+    if (!p) return;
+    pending.delete(m.id);
+    if (!pending.size) worker?.w.unref();
+    if (m.took) tellSlow(slowCheckLine(name, p.op, m.took));
+    if ('error' in m) p.reject(Object.assign(new Error(m.error), m.code ? { code: m.code } : {}));
+    else p.resolve(m.value);
+  };
+
+  const start = () => {
+    // Its own channel, not the worker's: receiveMessageOnPort reads that one without the event loop (take).
+    const { port1: port, port2 } = new MessageChannel();
+    const state = new Int32Array(new SharedArrayBuffer(8));
     // SHARE_ENV: a copied process.env is case-sensitive on Windows, where PATH is spelled Path.
-    const w = new Worker(file, { env: SHARE_ENV });
+    const w = new Worker(file, { env: SHARE_ENV, workerData: { lane: { port: port2, state } }, transferList: [port2] });
     w.unref();
-    w.on('message', (m: Answer) => {
-      const p = pending.get(m.id);
-      if (!p) return;
-      pending.delete(m.id);
-      if (!pending.size) w.unref();
-      if (m.took) tellSlow(slowCheckLine(name, p.op, m.took));
-      if ('error' in m) p.reject(Object.assign(new Error(m.error), m.code ? { code: m.code } : {}));
-      else p.resolve(m.value);
-    });
     let gone = false;
     const lost = (why: string) => {
       if (gone) return;
+      // Answers it gave before it went.
+      for (let m = receiveMessageOnPort(port); m; m = receiveMessageOnPort(port)) answered(m.message as Answer);
       gone = true;
-      if (worker === w) worker = undefined;
+      port.close();
+      if (worker?.w === w) worker = undefined;
       const left = [...pending.values()];
       pending.clear();
-      for (const p of left) p.reject(new Error(`${name} ${why} (${tag})`));
+      const e = new LaneLost(`${name} ${why} (${tag})`);
+      e.unstarted = [0, GIVEN_UP].includes(Atomics.load(state, RUNS));
+      for (const p of left) p.reject(e);
     };
+    port.on('message', answered);
+    port.unref();
     w.on('error', (e: Error) => lost(`failed: ${e?.message ?? e}`));
     w.on('exit', (code) => lost(`stopped (exit ${code})`));
-    worker = w;
-    return w;
+    return (worker = { w, port, state, since: performance.now(), lost });
+  };
+
+  const post: CheckLane<T>['post'] = (op, args, resolve, reject) => {
+    const id = nextId++;
+    try {
+      const t = worker ?? start();
+      pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject });
+      t.port.postMessage({ id, op, args } satisfies Ask);
+      t.w.ref();
+    } catch (e) {
+      pending.delete(id);
+      reject(Object.assign(new LaneLost(`${name} took no ask: ${(e as Error).message} (${tag})`), { unstarted: !worker }));
+    }
   };
 
   return {
-    ask: (op, ...args) =>
-      new Promise((resolve, reject) => {
-        const id = nextId++;
-        try {
-          const w = worker ?? start();
-          pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject });
-          w.postMessage({ id, op, args } satisfies Ask);
-          w.ref();
-        } catch (e) {
-          pending.delete(id);
-          reject(new Error(`${name} took no ask: ${(e as Error).message} (${tag})`));
+    ask: (op, ...args) => new Promise((resolve, reject) => post(op, args, resolve, reject)),
+    post,
+    take(maxMs) {
+      const until = performance.now() + maxMs;
+      while (worker && pending.size) {
+        const { w, port, state, since, lost } = worker;
+        const n = Atomics.load(state, FINISHED);
+        const runs = Atomics.load(state, RUNS);
+        const m = receiveMessageOnPort(port);
+        if (m) {
+          answered(m.message as Answer);
+          return true;
         }
-      }),
+        const now = performance.now();
+        // A thread that died untold (out of memory, terminated): its port is closed, and postMessage then does not answer true
+        // (Node's own answer, undocumented: writeLane.test.ts holds it).
+        const ended = runs === ENDED || (runs === SERVING && (port.postMessage(null) as unknown) !== true);
+        // One that begins to serve in this moment is not given up: it may have a step under way.
+        if (ended || (runs === 0 && now - since >= START_MS && Atomics.compareExchange(state, RUNS, 0, GIVEN_UP) === 0)) {
+          void w.terminate(); // one still starting must not run later what its asker now does itself
+          lost(ended ? 'stopped' : `did not start in ${START_MS / 1000} s`);
+          return true;
+        }
+        if (now >= until) return false;
+        // Short: the thread's own end may go untold (terminated, out of memory).
+        Atomics.wait(state, FINISHED, n, Math.min(until - now, 250));
+      }
+      return false;
+    },
     async stopForTests() {
-      if (worker) await worker.terminate();
+      if (worker) await worker.w.terminate();
       await new Promise((r) => setImmediate(r));
     },
   };
@@ -120,6 +181,12 @@ function timedCalls() {
   fs.realpathSync.native = timed('realpath', fs.realpathSync.native);
   fs.lstatSync = timed('lstat', fs.lstatSync as never) as typeof fs.lstatSync;
   fs.openSync = timed('open', fs.openSync);
+  // w11167: the calls a stalled write sat in on BEAST (a close of 90 s, an existsSync of 24 s).
+  fs.closeSync = timed('close', fs.closeSync);
+  fs.fsyncSync = timed('fsync', fs.fsyncSync);
+  fs.existsSync = timed('exists', fs.existsSync);
+  fs.renameSync = timed('rename', fs.renameSync);
+  fs.appendFileSync = timed('append', fs.appendFileSync);
   return {
     reset: () => ((calls = 0), (longest = undefined)),
     took: (ms: number): Took => ({ ms, calls, ...(longest ? { longest } : {}) }),
@@ -128,10 +195,19 @@ function timedCalls() {
 
 /** The thread's side: answers each ask from `checks`. */
 export function serveChecks(checks: Table): void {
-  const port = parentPort;
-  if (!port) return;
+  const lane = (workerData as { lane?: { port: MessagePort; state: Int32Array } } | null)?.lane;
+  if (!parentPort || !lane) return;
+  const { port, state } = lane;
   const timing = timedCalls();
-  port.on('message', (m: Ask) => {
+  const told = (at: number, v: number) => {
+    Atomics.store(state, at, v);
+    Atomics.notify(state, FINISHED);
+  };
+  if (Atomics.compareExchange(state, RUNS, 0, SERVING) !== 0) return; // given up: its asker does the work itself
+  Atomics.notify(state, FINISHED);
+  process.on('exit', () => told(RUNS, ENDED));
+  port.on('message', (m: Ask | null) => {
+    if (!m) return; // take() asks whether this thread is there
     timing.reset();
     const t0 = performance.now();
     let answer: Answer;
@@ -143,5 +219,6 @@ export function serveChecks(checks: Table): void {
     }
     const ms = performance.now() - t0;
     port.postMessage(ms >= SLOW_ASK_MS ? { ...answer, took: timing.took(ms) } : answer);
+    told(FINISHED, Atomics.load(state, FINISHED) + 1); // after the answer, which take() then finds
   });
 }

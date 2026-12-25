@@ -29,7 +29,7 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
-import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
+import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf, type WorkLive } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
@@ -107,6 +107,8 @@ export interface BlockerWatchDeps {
   queued?: (sessionId: string) => boolean;
   /** Whether a session's wake_me check-in is pending (w2422: a worker that will come back by itself is left be). */
   checkInPending?: (sessionId: string) => boolean;
+  /** The live state list_work shows for these requests (Agents.workLive, w11288). */
+  workLive?: (of: readonly WorkItem[]) => ReadonlyMap<string, WorkLive>;
   /** The commit the portal runs. */
   portalSha?: () => string | undefined;
   /** The commit a machine's daemon runs. */
@@ -198,6 +200,10 @@ export const REPORTED_WAIT_MS = 3 * 24 * 3600_000;
 const STOPPED: ReadonlySet<string> = new Set(['idle', 'stopped', 'error']);
 /** w2457: how long a waited-on request's worker sits idle with nothing to wake it before the wait is flagged. */
 const DEAD_WAIT_MS = 30 * 60_000;
+
+/** w10758: what a green CI wait says in the ledger while its pull request waits for a grouped recheck. */
+const PAIR_HOLD_TEXT =
+  'its own checks are green, but main has moved since: FF Factory is testing it again together with another pull request, then merges it or tells its worker; do not merge it by hand';
 
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
@@ -407,7 +413,8 @@ export class BlockerWatch {
   /**
    * w2457: a request Blocked on another request (its finishing or its report) whose worker is stopped with nothing to wake
    * it for DEAD_WAIT_MS: no gate of its own, no check-in, no message on its way, no person asked (personWakes), and no
-   * background task still running (w7861: comesBackByItself, the ledger's own Working between turns). w2446 waited on
+   * background task still running (w7861: comesBackByItself, the ledger's own Working between turns), and not Queued for
+   * capacity (w11288: list_work's own live state). w2446 waited on
    * w2434's report while w2434's worker sat idle waiting on w2446's fix, which no gate named. Flagged once per state of the
    * blocker (its worker and that worker's last report, w8226), kept on the waiting request (deadWaitFlagged) so a portal
    * restart does not say it again (Orchestrators.flagDeadWait), never cleared here: a person or the dispatcher decides
@@ -447,9 +454,13 @@ export class BlockerWatch {
         // and the end of that worker's last turn.
         const key = `${t.id}:${s.id}@${reportAt(s)}`;
         if (w.deadWaitFlagged?.[t.id] === key) continue;
+        // w11288: nor while it is Queued: a leg of it waits for capacity on another computer, and the queue starts a worker
+        // there (w11228 for w11004, w10776 for w11266). Asked last: working out the computers' room is the costly part.
+        const live = this.d.workLive?.([t]).get(t.id)?.state;
+        if (live === 'queued') continue;
         w.deadWaitFlagged = { ...w.deadWaitFlagged, [t.id]: key };
         const why = `${t.id}, which it waits on, has nothing to wake it: its worker ${s.id} stopped ${Math.round((now - since) / 60_000)} min ago with no wait of its own, no check-in and no message on its way. Resume ${t.id}'s worker, or unblock ${w.id}`;
-        flag(w.id, why);
+        flag(w.id, why, `${t.id} is ${live ?? 'unknown'}, ${t.legs?.length ?? 0} legs queued`);
         out.push([w.id, `flagged: ${why}`]);
       }
     }
@@ -657,11 +668,20 @@ export class BlockerWatch {
         const r = ci.get(ciKey(ref, head));
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
+      // w10758: a green wait held for a grouped recheck says so: a worker resumed for another reason (an update's restart) read
+      // green checks and an open pull request, and merged ffu#3453 by hand on 2026-12-24 23:34Z while its pair still ran.
+      const pairTexts = new Map<string, string>();
+      for (const w of blocked) {
+        for (const g of gatesOf(w)) {
+          const st = g.kind === 'ci' && g.ref && g.mergeOnGreen ? this.d.groupedRecheck?.status(g.ref, g.mergeOnGreen.head) : undefined;
+          if (st === 'pending' || st === 'running') pairTexts.set(ciKey(g.ref!, g.head), PAIR_HOLD_TEXT);
+        }
+      }
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
       for (const [key, state] of ci) {
         if (!state) continue;
         await breathe();
-        this.d.orchestrators.noteCiRead?.(key.split('@')[0], state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
+        this.d.orchestrators.noteCiRead?.(key.split('@')[0], pairTexts.get(key) ?? state.text, { head: key.split('@')[1], ...(state.queued ? { queued: true } : {}) });
       }
       // w3758: a read GitHub's rate limit refused pauses the gate (it never clears it), once in each waiting request's log.
       for (const ref of new Set([...ci.keys(), ...pr.keys()])) {

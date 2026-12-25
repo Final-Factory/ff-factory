@@ -1,4 +1,4 @@
-// w8509: the per-machine work settings (noBuildWork, noLoadTests, noGpuWork). No imports: light modules
+// w8509, w11267: the per-machine work settings (noBuildWork, noLoadTests, noGpuWork, noNewHeavyWork). No imports: light modules
 // (server/machinePin.ts, on CI's identity check without node_modules) read it.
 
 /**
@@ -11,8 +11,12 @@
  * - noGpuWork: nothing that runs on its GPU: no Unity editor (game-repo work, Live view), no game player or pair-run leg, no
  *   player build, no window or GPU capture, no timed run (a timed leg runs built players). CPU builds and tests, FFU cargo
  *   work and headless agent work still go there.
+ * - noNewHeavyWork (w11267): nothing new that builds or tests FFU or Unity, opens an editor, plays or takes timings
+ *   (shared/capacity.ts heavyWorkOf); agents whose work needs only an agent slot still start there, by themselves too. Off
+ *   everywhere by default. It holds only this portal's own project's work: each project's portal keeps its own machine
+ *   records, so another project's work on the same computer never reads it.
  */
-export const WORK_SETTINGS = ['noBuildWork', 'noLoadTests', 'noGpuWork'] as const;
+export const WORK_SETTINGS = ['noBuildWork', 'noLoadTests', 'noGpuWork', 'noNewHeavyWork'] as const;
 export type WorkSettingKey = (typeof WORK_SETTINGS)[number];
 
 /** One setting as a person's orchestrator or the dispatcher set it (machine_settings): on or off, why, who, when. */
@@ -24,7 +28,7 @@ export interface WorkSettingEntry {
 }
 export type WorkSettingsRecord = Partial<Record<WorkSettingKey, WorkSettingEntry>>;
 
-/** The three reasons in force on a machine, each undefined when that setting is off. */
+/** The reasons in force on a machine, each undefined when that setting is off. */
 export type WorkBars = Partial<Record<WorkSettingKey, string>>;
 
 /**
@@ -58,7 +62,7 @@ export function workSettingOf(m: { id: string } | string | undefined, key: WorkS
   const id = idOf(m);
   if (!id) return undefined;
   const e = source?.(id)?.[key];
-  if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}; w8509)` : undefined;
+  if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}; ${key === 'noNewHeavyWork' ? 'w11267' : 'w8509'})` : undefined;
   return Object.hasOwn(WORK_SETTING_DEFAULTS, id) ? WORK_SETTING_DEFAULTS[id]![key] : undefined;
 }
 
@@ -79,6 +83,7 @@ export const noLoadTestsOf = (m: { id: string } | string | undefined) => workSet
 /** Why a machine takes no GPU work (w8509), or undefined. */
 export const noGpuWorkOf = (m: { id: string } | string | undefined) => workSettingOf(m, 'noGpuWork');
 
+
 /** What a kind of work is, for the checks that have no request to read (an editor start, a pair leg, a timed run, an ffu slot). */
 export type WorkKind = 'game' | 'editor' | 'players' | 'timed' | 'ffu';
 const KIND_WHAT: Record<WorkKind, string> = {
@@ -90,12 +95,13 @@ const KIND_WHAT: Record<WorkKind, string> = {
 };
 /** The settings that bar each kind. */
 const KIND_BARRED_BY: Record<WorkKind, readonly WorkSettingKey[]> = {
-  game: ['noBuildWork', 'noGpuWork'],
+  game: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
+  // w11267: noNewHeavyWork is not here: an editor start is asked for by a worker already there, which goes on
   editor: ['noBuildWork', 'noGpuWork'],
-  players: ['noBuildWork', 'noGpuWork'],
+  players: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
   // w8509 review: a timed run times one game player (GPU work); it is no load test, so BEAST (noLoadTests) keeps them.
-  timed: ['noBuildWork', 'noGpuWork'],
-  ffu: ['noBuildWork'],
+  timed: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
+  ffu: ['noBuildWork', 'noNewHeavyWork'],
 };
 
 /** A setting that bars some work on a machine: which, why it is on, and what the work is. */
@@ -118,11 +124,13 @@ const SETTING_SAYS: Record<WorkSettingKey, string> = {
   noBuildWork: 'takes no build or test work',
   noLoadTests: 'takes no load tests',
   noGpuWork: 'takes no GPU work',
+  noNewHeavyWork: 'takes no new heavy work',
 };
 const SETTING_ALLOWS: Record<WorkSettingKey, string> = {
   noBuildWork: 'only read-only agent work goes there',
   noLoadTests: 'CPU builds and tests still go there',
   noGpuWork: 'CPU builds and tests, FFU cargo work and headless agent work still go there',
+  noNewHeavyWork: 'work that needs only an agent slot still goes there',
 };
 
 /** What a setting says in a line ("takes no GPU work"). */
@@ -132,4 +140,4 @@ export const settingSays = (key: WorkSettingKey) => SETTING_SAYS[key];
 export const LOAD_TEST_YES_HOW = "An owner can let one request's load test onto it with their own yes, which their orchestrator records (update_work load_test_yes with their words; w11163)";
 
 /** The one refusal line for work a machine's setting bars (w8420, w8509). */
-export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : ''}`;
+export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : b.key === 'noNewHeavyWork' ? '. It waits for another computer, or until an owner turns the setting off (machine_settings)' : ''}`;

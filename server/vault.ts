@@ -2,6 +2,8 @@ import { createCipheriv, createDecipheriv, createHash, createPrivateKey, randomB
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkObject, readJsonDurable } from './durable.ts';
+import { fileKey, forgetKey } from './fileStamps.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { withFileLock, writeJsonOwned } from './machineTokens.ts';
 import type { AgyQuotaGroup, PlanUsage, VaultEntryMeta, VaultKind, VaultRole, VaultShare, VaultStatus, WorkItem } from '../shared/types.ts';
 import { isCargoRepo } from '../shared/capacity.ts';
@@ -826,7 +828,8 @@ export class Vault {
   private readonly o: VaultOptions;
   private readonly picksFile: string;
   private data: VaultFile = { version: 1, entries: [] };
-  private mtime = -1;
+  /** The file's fileKey when it was read; '' to read it again. */
+  private readOf = '';
   /** session id → the Claude entry it ran on last (pickClaude's sticky), persisted to vault-picks.json (w10138). */
   private readonly lastPick = new Map<string, string>();
   /** token fingerprint → session id → when it was picked: a process not yet in the live counts (PENDING_MS). */
@@ -856,20 +859,17 @@ export class Vault {
   /** w10138: atomically persist per-session Claude account picks to vault-picks.json. */
   private savePicks() {
     const payload: VaultPicksFile = { version: 1, picks: Object.fromEntries(this.lastPick) };
-    writeJsonOwned(this.picksFile, payload, this.o.chownLike, 1);
+    // fffctl as root gives the file to the portal's user, which only writeJsonOwned does; the portal saves off its event loop.
+    if (this.o.chownLike && process.getuid?.() === 0) writeJsonOwned(this.picksFile, payload, this.o.chownLike, 1);
+    else saveJsonSoon(this.picksFile, payload, { indent: 2, mode: 0o600, generations: 1 }, (e) => console.warn(`vault: could not save the account picks: ${e.message}`));
   }
 
   /** Read the file again if it changed on disk (fffctl edits it while the portal runs). */
   private reload() {
-    let m = 0;
-    try {
-      m = fs.statSync(this.o.file).mtimeMs;
-    } catch {
-      m = 0;
-    }
-    if (m === this.mtime) return;
-    this.mtime = m;
-    this.data = (m ? readJsonDurable<VaultFile>(this.o.file, { check: checkVault, generations: 0, mode: 0o600 }) : undefined) ?? { version: 1, entries: [] };
+    const now = fileKey(this.o.file);
+    if (now === this.readOf) return;
+    this.readOf = now;
+    this.data = (now !== 'missing' ? readJsonDurable<VaultFile>(this.o.file, { check: checkVault, generations: 0, mode: 0o600 }) : undefined) ?? { version: 1, entries: [] };
     if (this.lastPick.size) {
       let pruned = false;
       for (const [s, id] of this.lastPick) {
@@ -883,12 +883,23 @@ export class Vault {
     this.publishValues();
   }
 
+  private keyRead?: { file: string; of: string; key: Buffer };
+
   private key(): { key?: Buffer; status: Omit<VaultStatus, 'entries'> } {
     const src = this.o.key();
     if (!src.file) return { status: { key: 'missing', why: src.why } };
     let key: Buffer;
     try {
-      key = src.key ?? readKey(src.file, { credentialsDir: src.credentialsDir });
+      if (src.key) key = src.key;
+      else {
+        // Read and checked again only when the file changed (w11167: a status ask read it each time, and that read held a portal 8 s).
+        const of = fileKey(src.file);
+        if (this.keyRead?.file !== src.file || this.keyRead.of !== of || of === 'missing') {
+          this.keyRead = undefined;
+          this.keyRead = { file: src.file, of, key: readKey(src.file, { credentialsDir: src.credentialsDir }) };
+        }
+        key = this.keyRead.key;
+      }
     } catch (e) {
       return { status: { key: 'unreadable', why: (e as Error).message, keyFile: src.file } };
     }
@@ -934,14 +945,15 @@ export class Vault {
   /** Lock, re-read, change, write: fffctl and the portal may both write. */
   private change<T>(fn: (key: Buffer | undefined) => T, needKey: boolean): T {
     return withFileLock(this.o.file, () => {
-      this.mtime = -1;
+      forgetKey(this.o.file);
+      this.readOf = '';
       this.reload();
       const k = this.key();
       if (needKey && !k.key) throw new Error(`the vault cannot seal values: ${k.status.why}`);
       const out = fn(k.key);
       // No old generations: a removed or rotated value leaves no copy behind.
       writeJsonOwned(this.o.file, this.data, this.o.chownLike, 0);
-      this.mtime = fs.statSync(this.o.file).mtimeMs;
+      this.readOf = fileKey(this.o.file);
       this.publishValues();
       return out;
     });

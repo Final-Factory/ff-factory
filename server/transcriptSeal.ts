@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileWrites, readTextNow } from './writeLane.ts';
 import { HASH_CHECKPOINT_BYTES, feedHash } from './transcriptHash.ts';
 import { ThreadGone, askThread, freeInThread, threadOff } from './transcriptThreadClient.ts';
 
@@ -69,7 +70,7 @@ export function sealStore(dir: string, now: () => number = Date.now): SealStore 
     load(c) {
       if (!SAFE.test(c)) return undefined;
       try {
-        const s: unknown = JSON.parse(fs.readFileSync(file(c), 'utf8'));
+        const s: unknown = JSON.parse(readTextNow(file(c)));
         return isSeal(s) ? s : undefined;
       } catch {
         return undefined;
@@ -77,15 +78,8 @@ export function sealStore(dir: string, now: () => number = Date.now): SealStore 
     },
     save(c, seal) {
       if (!SAFE.test(c)) return;
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        // written beside and renamed: a process that dies mid-write leaves the last whole one
-        const tmp = `${file(c)}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(seal));
-        fs.renameSync(tmp, file(c));
-      } catch {
-        // an unsaved seal leaves the last one: the next resume finds the file longer than it, which a live process explains
-      }
+      // an unsaved seal leaves the last one: the next resume finds the file longer than it, which a live process explains
+      fileWrites.put(path.dirname(dir), file(c), JSON.stringify(seal)).catch(() => {});
       if (!pruned) prune();
     },
   };

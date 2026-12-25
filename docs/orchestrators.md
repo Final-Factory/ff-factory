@@ -782,8 +782,11 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
      `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
-     who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
+     who and why, steers only new work and never ends a running worker; `list_machines` shows them for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
+     **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
+     agents still start there. Set it, never a note on a request, when an owner asks for that: automatic placement reads no
+     notes. The dispatcher passes the owner's open request as `work_id`; turn it `off` when the reason is gone.
      An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
      ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`
      `load_test_yes` and `words` (w11163; machines.md, "An owner's yes for one load test"). The dispatcher cannot record one.

@@ -18,7 +18,8 @@
 
 import fs from 'node:fs';
 import { LIMIT_END, authRefused } from './ledgerRules.ts';
-import { readJsonDurable, writeJsonDurable, checkObject } from './durable.ts';
+import { readJsonDurable, checkObject } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import type { TokenOutMark, TokenRefusal } from './usage.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
 
@@ -538,10 +539,7 @@ export class TokenSwitch {
 
   private save() {
     if (!this.d.file) return;
-    try {
-      writeJsonDurable(this.d.file, { recent: this.recent, pending: Object.fromEntries(this.pending) }, { indent: 1, generations: 0 });
-    } catch {
-      // not fatal: the journal and the request logs keep the switches
-    }
+    // not fatal: the journal and the request logs keep the switches
+    saveJsonSoon(this.d.file, { recent: this.recent, pending: Object.fromEntries(this.pending) }, { indent: 1, generations: 0 });
   }
 }

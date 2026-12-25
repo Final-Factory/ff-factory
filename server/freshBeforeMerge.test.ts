@@ -324,6 +324,7 @@ test('w10758: the finished-CI sweep leaves a PR held for a grouped recheck block
   for (let min = 0; min <= 40; min += 2) {
     await watch.tick();
     assert.equal(store.work.get('w9003')!.status, 'blocked', `still held ${min} min after its CI finished`);
+    assert.match(store.work.get('w9003')!.blocked!.read!.text, /together with another pull request.*do not merge it by hand/);
     clock += 2 * 60_000;
   }
 });

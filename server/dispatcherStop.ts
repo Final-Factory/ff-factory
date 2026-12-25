@@ -15,7 +15,7 @@
 
 import fs from 'node:fs';
 import { metersOf, clock, type PoolLimits } from './tokenPool.ts';
-import { writeJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
 
 /**
@@ -121,11 +121,7 @@ export class DispatcherStop {
 
   private save() {
     if (!this.d.file) return;
-    try {
-      writeJsonDurable(this.d.file, { crossing: this.crossing ?? null }, { indent: 1, generations: 0 });
-    } catch (e) {
-      this.d.log(`token stop: could not save ${this.d.file}: ${(e as Error).message}`);
-    }
+    saveJsonSoon(this.d.file, { crossing: this.crossing ?? null }, { indent: 1, generations: 0 }, (e) => this.d.log(`token stop: could not save ${this.d.file}: ${e.message}`));
   }
 
   /** One look at the meters and the workers (every 30 seconds from server/index.ts). Returns what it did, one line each. */

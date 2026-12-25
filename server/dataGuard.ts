@@ -18,6 +18,7 @@
 // The thresholds rest on docs/spend.md "Data guard": the numbers measured there (size, growth, gzip ratio).
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileWrites } from './writeLane.ts';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import type { SpendStore } from './spend.ts';
@@ -152,6 +153,8 @@ export interface GuardRun {
 /** Compress one transcript: written beside it, checked by reading it back, then the plain file goes. Returns its bytes before and after. */
 export async function gzipFile(file: string): Promise<{ from: number; to: number } | undefined> {
   let raw: Buffer;
+  // Lines on their way to it (w11167): it is written to, so not idle. Checked again below, in the same turn as the swap.
+  if (fileWrites.busy(file)) return undefined;
   try {
     raw = fs.readFileSync(file);
   } catch {
@@ -163,7 +166,8 @@ export async function gzipFile(file: string): Promise<{ from: number; to: number
   const tmp = `${out}.tmp`;
   fs.writeFileSync(tmp, gz);
   // Only if nothing was appended meanwhile (a session resumed mid-pass) and the copy reads back whole.
-  if (fs.statSync(file).size !== raw.length || !(await gunzipAsync(fs.readFileSync(tmp))).equals(raw)) {
+  const whole = (await gunzipAsync(fs.readFileSync(tmp))).equals(raw);
+  if (!whole || fileWrites.busy(file) || fs.statSync(file).size !== raw.length) {
     fs.rmSync(tmp, { force: true });
     return undefined;
   }
@@ -173,8 +177,10 @@ export async function gzipFile(file: string): Promise<{ from: number; to: number
   return { from: raw.length, to: gz.length };
 }
 
+const removeTranscript = (dir: string, id: string) => fileWrites.remove(path.join(dir, `${id}.jsonl`), path.join(dir, `${id}.jsonl.gz.tail`), path.join(dir, `${id}.jsonl.gz`));
+
 /** One pass: measure, plan, compress, prune, record in the spend record which transcripts are which. */
-export async function runDataGuard(o: { dir: string; spend: SpendStore; store: Pick<Store, 'sessions'> & { noteCompressed?: (sessionId: string) => void; deleteUploads?: (sessionId: string) => void }; config: DataGuardConfig; now?: number; disk?: () => { usedBytes: number; totalBytes: number } | undefined }): Promise<GuardRun> {
+export async function runDataGuard(o: { dir: string; spend: SpendStore; store: Pick<Store, 'sessions'> & { deleteUploads?: (sessionId: string) => void }; config: DataGuardConfig; now?: number; disk?: () => { usedBytes: number; totalBytes: number } | undefined }): Promise<GuardRun> {
   const now = o.now ?? Date.now();
   const c = o.config;
   const run: GuardRun = { at: new Date(now).toISOString(), level: 'ok', gzipped: 0, gzippedFrom: 0, gzippedTo: 0, pruned: 0, prunedBytes: 0 };
@@ -194,9 +200,7 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
     const until = o.spend.protectedUntil(f.id, c.retainDays);
     if (until === undefined || until > now) continue;
     try {
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz.tail'), { force: true });
+      await removeTranscript(o.dir, f.id);
       o.store.deleteUploads?.(f.id);
       run.pruned++;
       run.prunedBytes += f.bytes;
@@ -216,7 +220,6 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
       run.gzippedFrom += r.from;
       run.gzippedTo += r.to;
       o.spend.setTranscript(id, { state: 'gz', bytes: r.to });
-      o.store.noteCompressed?.(id);
     } catch (e) {
       run.error = (e as Error).message;
     }
@@ -224,9 +227,8 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
   for (const id of plan.prune) {
     const f = files.find((x) => x.id === id);
     try {
-      fs.rmSync(path.join(o.dir, `${id}.jsonl`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz.tail`), { force: true });
+      if (fileWrites.busy(path.join(o.dir, `${id}.jsonl`))) continue; // written to again since the plan (w11167)
+      await removeTranscript(o.dir, id);
       o.store.deleteUploads?.(id);
       run.pruned++;
       run.prunedBytes += f?.bytes ?? 0;
