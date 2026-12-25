@@ -2091,7 +2091,7 @@ again until they land; lines whose folder is gone are given up and logged. A sto
 stops the portal may end it sooner: the restart script after 60 s, systemd after 75 s), says which files it waits for, and writes them itself when the thread is dead or never started; files the disk still refuses after
 10 s are named in the log and lost. A process killed during a stall loses what was waiting, as a crash always lost the newest
 second, never a line from the middle. The questions
-"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`) are answered from a look a second
+"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`, the machine rollout's marker) are answered from a look a second
 thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
 about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
 A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an
