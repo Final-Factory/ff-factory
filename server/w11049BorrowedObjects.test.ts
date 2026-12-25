@@ -15,7 +15,8 @@ import { dependents } from '../machine/closedCloneRescue.ts';
 import { dropRetiredSlots, readSlotState, releaseSlot, slotCheckout, slotDir, slotsReport, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
 import { retiringSlotsOf } from '../machine/ffuSlotAutoSweep.ts';
 import { deps as slotDeps, world } from './ffuSlotsTestKit.ts';
-import { LightFolders } from '../machine/lightFolders.ts';
+import { LightFolders, type GitRun } from '../machine/lightFolders.ts';
+import { run as runProgram } from './proc.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const id = { GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com' };
@@ -207,7 +208,9 @@ test('w11049: FF Factory\'s own leftovers and a light folder keep a lender too',
   assert.match(run.failed[0]!.why, /borrows its git objects/);
 
   const boxes = path.join(w.install, 'sandboxes');
-  const light = new LightFolders({ root: () => boxes, places: async () => [], borrowers: w.borrowers });
+  // Its remote answers under a network address: one on this computer saves nothing (w11285).
+  const asNetwork: GitRun = async (cwd, a, env) => (a[0] === 'remote' && a[1] === 'get-url' ? { code: 0, stdout: 'https://example.com/o/r.git\n', stderr: '' } : runProgram('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } }));
+  const light = new LightFolders({ root: () => boxes, git: asNetwork, places: async () => [], borrowers: w.borrowers });
   fs.mkdirSync(boxes);
   light.create('agent1');
   const mine = path.join(boxes, 'agent-work', 'agent1', 'mine');

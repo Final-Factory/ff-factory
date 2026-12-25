@@ -22,6 +22,19 @@ export interface SlotWait {
   since: string;
   rank: number;
   granted?: true;
+  /** With `granted`: when it was resumed (ISO). */
+  grantedAt?: string;
+}
+
+/**
+ * w10337: a session's priority in the slot line, by the daemon's own rule (machine/ffuSlots.ts sessionPriority): the highest of the
+ * open requests it is on. By the blocked request alone, a worker with another, urgent request was first in the daemon's line and not
+ * in the portal's, so a free slot went to nobody while a worker between the two kept asking.
+ */
+export function slotLineRank(items: Iterable<WorkItem>, session: string): number {
+  const open = [...items].filter((w) => WORK_OPEN.includes(w.status) || w.status === 'stalled');
+  const mine = open.some((w) => isWith(w, session)) ? open.filter((w) => isWith(w, session)) : open;
+  return mine.length ? Math.max(...mine.map((w) => priorityRank(w.priority ?? 'normal'))) : priorityRank('normal');
 }
 
 export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {
@@ -40,7 +53,7 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] 
       }
     }
     for (const g of w.slotGrants ?? []) {
-      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true });
+      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
     }
   }
   return out;

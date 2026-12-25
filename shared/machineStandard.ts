@@ -100,6 +100,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   oldToolsMode: '"on"',
   // w11176: unset reads warn (runnerFirstSettings, server/installLeftovers.ts).
   playerCacheMode: '"warn"',
+  // w11175: the same.
+  smallLeavingsMode: '"warn"',
   machineStandard: '"heal"',
 };
 

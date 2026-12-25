@@ -39,6 +39,26 @@ test('w10938: a cell at either depth finds the list above it, without asking the
   }
 });
 
+test('w11167: the lookup makes no file call on the event loop, whichever way it finds the updater', async (t) => {
+  const c = computer(t);
+  const far = tmpDir('w11167-task-', t);
+  const args = `"${process.execPath}" "${c.script}" --list "${c.listFile}"`;
+  const calls: string[] = [];
+  for (const call of ['readFileSync', 'existsSync', 'statSync', 'openSync', 'realpathSync'] as const) {
+    const real = fs[call] as (...a: unknown[]) => unknown;
+    t.mock.method(fs, call, (...a: unknown[]) => {
+      calls.push(`${call} ${String(a[0])}`);
+      return real(...a);
+    });
+  }
+  // the mock above has no .native, so a call of it would fail the lookup
+  const above = await discoverUpdater({ project: 'audiology-demo', appDir: c.app('audiology-demo'), platform: 'win32' }, neverAsked);
+  const byTask = await discoverUpdater({ project: 'light-tree', appDir: path.join(far, 'app'), platform: 'win32' }, async () => ({ args }));
+  t.mock.restoreAll();
+  assert.ok('listFile' in above && 'listFile' in byTask);
+  assert.deepEqual(calls, []);
+});
+
 test('w10938: a nearer list that does not name the cell is passed over, even when a name in it matches', async (t) => {
   const c = computer(t);
   writeList(path.join(c.root, 'demos', 'instances', 'instances.json'), [{ name: 'audiology-demo', dir: path.join(c.root, 'elsewhere') }]);
@@ -51,7 +71,7 @@ test('w10938: a nearer list that does not name the cell is passed over, even whe
 test('w10938: no list names the cell and the task lookup times out: 503 with both reasons, logged in the cell, nothing started', async (t) => {
   const c = computer(t, ['light-tree']);
   const hint = { project: 'audiology-demo', appDir: c.app('audiology-demo'), platform: 'win32' as const };
-  const above = findListAbove(hint);
+  const above = await findListAbove(hint);
   assert.ok('passed' in above && above.passed.some((p) => p.startsWith(c.listFile)));
   const logs: string[] = [];
   const u = new CellUpdater({ ...hint, log: (l) => logs.push(l), discover: () => discoverUpdater(hint, timedOut), spawnDetached: () => assert.fail('started an updater') });

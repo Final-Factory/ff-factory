@@ -38,7 +38,8 @@ import { SlotLeavings, type LeavingsOptions } from './slotLeavings.ts';
 
 function tmp(t: TestContext): string {
   const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11127-')));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  // A daemon a test started may still have a file write under way here: one more try instead of ENOTEMPTY.
+  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }));
   return d;
 }
 

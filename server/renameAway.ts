@@ -24,6 +24,14 @@ export function hasCleanSuffix(p: string): boolean {
   return SUFFIXES.test(path.basename(p));
 }
 
+/** In a clone's git folder from right before that rename until its delete (machine/closedCloneRescue.ts): one that keeps it gets its own name back. */
+export const SAVED_MARK = 'ff-renamed-for-delete';
+
+/** Whether `p` was renamed for its delete and will not come back. */
+export function goesAway(p: string): boolean {
+  return hasCleanSuffix(p) && !fs.existsSync(path.join(p, '.git', SAVED_MARK));
+}
+
 /** The name `p` is renamed to before its delete: one `.ffclean-<now>` suffix, never more. */
 export function doomedName(p: string, now = Date.now()): string {
   return `${withoutCleanSuffix(p)}.ffclean-${now}`;

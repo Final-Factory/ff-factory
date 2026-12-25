@@ -49,6 +49,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, on Windows only (w11194)',
   'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
   'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
   'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",

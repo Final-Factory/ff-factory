@@ -210,7 +210,7 @@ test('w11167: a reader of lines that wait behind refused ones goes on, and a sto
   assert.equal(text(log), '1\n2\n');
 });
 
-test('w11167: files that stay refused, each try slow, keep no other write from the disk at a stop', { timeout: 60_000 }, (t) => {
+test('w11167: files that stay refused, each try slow, keep no other write from the disk at a stop', { timeout: 60_000 }, async (t) => {
   const d = folder(t);
   const lane = laneOn(t, d);
   for (const name of ['1.png', '2.png']) {
@@ -224,9 +224,23 @@ test('w11167: files that stay refused, each try slow, keep no other write from t
   assert.equal(lane.settleSync(50_000), false);
   assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
   assert.equal(text(good), '{}');
-  void lane.remove(path.join(d, '1.png', 'x', 'none')); // the lane still takes work
+  // The lane still takes work. Not a path below 1.png: its image is tried again and lands as a file once the folder is gone (ENOTDIR).
+  await lane.remove(good);
+  assert.ok(!fs.existsSync(good));
   for (const name of ['1.png', '2.png']) fs.rmSync(path.join(d, name), { recursive: true });
-  return lane.idle();
+  await lane.idle();
+});
+
+test('w11315: a file to remove whose folder is a file by now is gone already, and the files beside it still go', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const image = path.join(d, '1.png');
+  const beside = path.join(d, 'beside.json');
+  fs.writeFileSync(image, 'image');
+  fs.writeFileSync(beside, '{}');
+  await lane.remove(path.join(image, 'x', 'none'), beside); // POSIX: ENOTDIR; Windows: ENOENT
+  assert.ok(!fs.existsSync(beside));
+  assert.equal(text(image), 'image');
 });
 
 test('w11167: a line refused, then held for long and refused again still lands at a stop: held is not refused', { timeout: 60_000 }, async (t) => {
