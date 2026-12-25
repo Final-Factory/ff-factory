@@ -588,10 +588,13 @@ w1832), the daemon:
   pauses the cargo, cargo-nextest, rustc, clippy-driver, rustdoc, rustfmt, linker, build-script, `ffu*` and cargo test
   binary (`target/.../deps/<name>-<hash>`) processes another agent session started (FF_SESSION_ID set and not the
   holder's, read with `readEnvs` on every OS): SIGSTOP, or NtSuspendProcess on Windows, as the runner listeners are. It
-  resumes them when the turn ends, and any process paused 15 minutes even while the turn goes on (lothsahn's go,
-  2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); a process
-  the cap resumed is not paused again in that turn. It logs "bench quiet: <ticket>: paused N build tool process(es)"
-  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". Other agents' FFU servers and bots stop too: a
+  resumes them when the turn ends, or at a cap even while the turn goes on (lothsahn's go,
+  2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); what
+  the cap resumed is not paused again in that turn. Since w11514 a timed turn's cap is 35 minutes, counted per session (a
+  turn is 30 and its warning 5; at 15, every longer turn was timed beside builds in its second half), and a session is held
+  back at most 90 minutes over turns less than 10 minutes apart; the nightly, a CI job's memory and an editor's start keep
+  15 per process. While the grant still waits for running CI jobs to end (`ci_wait`), builds run. It logs "bench quiet:
+  <ticket>: paused N build tool process(es)" and "resumed N process(es) (the turn ended | paused 35 min, the cap)". Other agents' FFU servers and bots stop too: a
   soak beside several tickets loses the sum of their turns (w10167's lost 15 minutes to four), and each resume notice
   tells its worker how long, to leave out of its numbers (w10355). What it paused is in
   `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. Nothing stays paused for good
@@ -604,6 +607,14 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
+- **writes down what ran beside a timed turn (w11514)**: `machine/benchOverlap.ts` keeps
+  `<root>/daemon/bench.queue/<ticket>/overlap.json`: the builds that ran (past the cap, or a person's, which is never
+  paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart). The
+  game repo's `bench_queue.py` prints it in the turn's result ("quiet to its end", "NOT QUIET: ...", "NOT RECORDED ..."), and
+  a `timed_run` has it in its summary, `contention.txt` and `run.json` (`beside`). In a turn's last 5 minutes the daemon also
+  tells the queue what the turn holds back (`bench_queue.py limits --held`, `machine/benchHeldBack.ts`), so paused builds and
+  parked CI jobs end a turn at its limit as a waiting ticket does. Why: on 2026-12-24 ticket t00000787 on biscuit held builds
+  15 minutes and a CI job 45 minutes, went on for 62, and its result said nothing of what ran from then on.
 - **lets a build start beside a CI job only when there is memory for it (w10817, w10898)**: not a turn, but the same pause.
   On a computer with memory marks (`machine_settings` `ciMemoryGB`, [machines.md](machines.md); biscuit has 8/12 by default,
   the numbers used here, the others none), while a CI job runs and no timed ticket is granted, sessions' builds (cargo, rustc, clippy-driver, rustdoc, linkers) queue in the order they came. The next one goes

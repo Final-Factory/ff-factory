@@ -206,7 +206,7 @@ import type { BenchTicketGlance, PairPlayer, BuildHold, HostHealth, TimedVerdict
 import { workerTickets } from './benchHolders.ts';
 import { BenchStops } from './benchStop.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
+import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
 import { excludedMachinesFromText, notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
@@ -2792,6 +2792,9 @@ export class Agents {
     const what = String(a.what ?? '').replace(/\s+/g, ' ').trim();
     if (!what) throw new Error('give what: the timed leg in one line ("RoundRobin belt output A/B on PR #2347")');
     if (typeof a.cancel === 'string' && a.cancel) return this.timedCancel(info, a.cancel, what);
+    // a timed_run gives its ticket back between legs by itself
+    const tooLong = a.via === 'timed_run' || this.benchPriorities(machineId)[info.id]?.exempt ? undefined : timedTooLong(typeof a.minutes === 'number' ? a.minutes : undefined, what);
+    if (tooLong) throw new Error(tooLong);
     // w3425: a worker asking from its own machine runs there: an away move that never happened leaves no mark on it
     this.awayMoveUndone(info, machineId, `it asked timed_place from ${machineId}`);
     const platform = a.platform === 'windows' ? 'win32' : a.platform === 'mac' ? 'darwin' : undefined;

@@ -94,6 +94,8 @@ export interface UsageDaemon {
 
 export interface UsageSample {
   at: string;
+  /** w11514: why nothing was measured at this time (a timed turn holds the machine): the numbers are then 0 and mean nothing. */
+  skipped?: string;
   cpuPct: number;
   loadAvg?: [number, number, number];
   memTotalBytes: number;
@@ -248,11 +250,16 @@ function sanitizeDaemon(raw: unknown): UsageDaemon | undefined {
   };
 }
 
+/** w11514: the line a sampling time leaves when it measures nothing, so a gap in the history says why. */
+export const skippedUsageSample = (at: string, skipped: string): UsageSample => ({ at, skipped, cpuPct: 0, memTotalBytes: 0, memUsedBytes: 0, memFreeBytes: 0 });
+
 /** Validate and bound a usage sample from a daemon or JSONL file; returns undefined on malformed input. */
 export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const o = raw as Record<string, unknown>;
   if (typeof o.at !== 'string' || Number.isNaN(Date.parse(o.at))) return undefined;
+  const skipped = cleanStr(o.skipped, 200);
+  if (skipped) return skippedUsageSample(new Date(Date.parse(o.at)).toISOString(), skipped);
   const cpuPct = fin(o.cpuPct, 0, 100);
   const memTotalBytes = fin(o.memTotalBytes, 0);
   const memUsedBytes = fin(o.memUsedBytes, 0);
@@ -351,6 +358,7 @@ const fmtMiBs = (bps: number) => `${(bps / 2 ** 20).toFixed(1)}M/s`;
 
 /** Format one usage sample as a compact, readable single line for portal_logs and system_status. */
 export function formatUsageSampleLine(machine: string, s: UsageSample): string {
+  if (s.skipped) return `${s.at.replace(/\.\d{3}Z$/, 'Z')} ${machine}: not sampled: ${s.skipped}`;
   const parts: string[] = [
     `CPU ${s.cpuPct}%${s.loadAvg ? ` (load ${s.loadAvg.join('/')})` : ''}`,
     `RAM ${fmtGiB(s.memUsedBytes)}/${fmtGiB(s.memTotalBytes)} (${fmtGiB(s.memFreeBytes)} free${s.memPressure ? `, ${s.memPressure}` : ''})`,
