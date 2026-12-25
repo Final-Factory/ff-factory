@@ -34,8 +34,8 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   const root = fs.mkdtempSync(path.join(path.parse(process.cwd()).root, 'ffprobe-'));
   const tmp = path.join(root, 'tmp'), own = path.join(tmp, 'ffa-own'), sib = path.join(tmp, 'ffa-sib'), shared = path.join(root, 'shared'), prof = path.join(root, 'prof');
   for (const d of [own, sib, shared, prof, path.join(prof, 'Local'), path.join(prof, 'Roaming')]) fs.mkdirSync(d, { recursive: true });
-  const user = sh('whoami', ['/user', '/fo', 'csv', '/nh']).out.trim().split('","')[1].replace(/"/g, '');
-  const logon = /S-1-5-5-\d+-\d+/.exec(sh('whoami', ['/groups', '/fo', 'csv', '/nh']).out)?.[0];
+  const user = sh(`${process.env.SystemRoot}\\System32\\whoami.exe`, ['/user', '/fo', 'csv', '/nh']).out.trim().split('","')[1].replace(/"/g, '');
+  const logon = /S-1-5-5-\d+-\d+/.exec(sh(`${process.env.SystemRoot}\\System32\\whoami.exe`, ['/groups', '/fo', 'csv', '/nh']).out)?.[0];
   rows.push(`user ${user} logon ${logon} ${os.release()}`);
   const ic = (...a: string[]) => { const r = sh('icacls', a); if (r.status) rows.push(`icacls ${a.join(' ')} -> ${r.out.trim()}`); };
   ic(root, '/inheritance:r', '/grant:r', `*${user}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F');
@@ -108,7 +108,7 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('a worker of today (no restriction) writes own', 'ok', null, `echo x> ${own}\\t.txt`);
   t('a worker of today writes sibling (the gap)', 'ok', null, `echo x> ${sib}\\t.txt`);
   t('sibling still writes its own', 'ok', SIB, `echo x> ${sib}\\s.txt`);
-  t('whoami /all', '?', OWN, `whoami /groups /fo csv /nh`);
+  t('whoami /all', '?', OWN, `C:\\Windows\\System32\\whoami.exe /groups /fo csv /nh`);
   rows.push(`victim now: ${fs.readFileSync(path.join(sib, 'victim.txt'), 'utf8')}`);
   rows.push(sh('icacls', [own, path.join(own, 'm.rs'), path.join(sib, 'priv')]).out);
   // the daemon's own reach: write in, then erase, both folders
