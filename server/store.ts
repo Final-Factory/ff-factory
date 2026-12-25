@@ -228,6 +228,28 @@ export function isDormantSession(s: SessionInfo): boolean {
   );
 }
 
+/**
+ * w11384: whether a stopped worker session holds no placement state on its own (not mid-turn/idle/error, no pending
+ * permissions, no queuedSend/wakeAt/wakeNote/queuedOn, no heldSince/releaseDue/preempted, and past its first turn).
+ * Unlike isDormantSession, this includes normal finished workers that never had placeReleased set (~10k+ in production);
+ * callers union in liveSessionIds, queuedSessionIds, and openWork.sessionIds when needed.
+ */
+export function isPlaceIdleSession(s: SessionInfo): boolean {
+  return (
+    s.kind === 'worker' &&
+    s.status === 'stopped' &&
+    !s.pendingPermissions?.length &&
+    !s.queuedSend &&
+    !s.queuedOn &&
+    !s.wakeAt &&
+    !s.wakeNote &&
+    !s.heldSince &&
+    !s.releaseDue &&
+    !s.preempted &&
+    (s.turns > 0 || !!s.sdkSessionId)
+  );
+}
+
 const BUF_OPEN_ARR_ITEM = Buffer.from('[\n    ', 'utf8');
 const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
 const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
@@ -244,6 +266,12 @@ export class Store {
   readonly leftoverSandboxes: Sandbox[] = [];
   /** w10825: non-dormant sessions (all orchestrators/standing/ops plus workers that may occupy/resume/hold a sandbox). */
   readonly activeSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions currently mid-turn (running, starting, waiting_permission) for O(live) countLive and placesWork. */
+  readonly midTurnSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions whose status is neither stopped nor error, for O(live) account live counts. */
+  readonly nonStoppedSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions that are not isPlaceIdleSession (excludes normal finished stopped workers without placeReleased). */
+  readonly placeHoldSessions = new Map<string, SessionInfo>();
   /** w10825: sessions with openAsks (for BlockerWatch.personWakes without scanning all historical sessions). */
   readonly openAskSessions = new Map<string, SessionInfo>();
   /** w11384: sessions with movedAway or followUpOn (for benchPrioritiesNow without scanning ~15k dormant sessions). */
@@ -303,6 +331,12 @@ export class Store {
         this.sessionBufCache.delete(id);
         if (isDormantSession(s)) this.activeSessions.delete(id);
         else this.activeSessions.set(id, s);
+        if (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission') this.midTurnSessions.set(id, s);
+        else this.midTurnSessions.delete(id);
+        if (s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+        else this.nonStoppedSessions.delete(id);
+        if (isPlaceIdleSession(s)) this.placeHoldSessions.delete(id);
+        else this.placeHoldSessions.set(id, s);
         if (s.openAsks?.length) this.openAskSessions.set(id, s);
         else this.openAskSessions.delete(id);
         if (s.movedAway || s.followUpOn) this.benchMarkSessions.set(id, s);
@@ -311,12 +345,18 @@ export class Store {
       (id) => {
         this.sessionBufCache.delete(id);
         this.activeSessions.delete(id);
+        this.midTurnSessions.delete(id);
+        this.nonStoppedSessions.delete(id);
+        this.placeHoldSessions.delete(id);
         this.openAskSessions.delete(id);
         this.benchMarkSessions.delete(id);
       },
       () => {
         this.sessionBufCache.clear();
         this.activeSessions.clear();
+        this.midTurnSessions.clear();
+        this.nonStoppedSessions.clear();
+        this.placeHoldSessions.clear();
         this.openAskSessions.clear();
         this.benchMarkSessions.clear();
       },

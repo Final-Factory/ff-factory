@@ -543,7 +543,15 @@ export const LINK_UPDATE_MS = 90 * 60_000;
 export class RemoteSession implements SessionHandle {
   readonly info: SessionInfo;
   lastFrom: 'human' | 'orchestrator' | 'system' = 'human';
-  liveFlag = false;
+  private _liveFlag = false;
+  get liveFlag(): boolean {
+    return this._liveFlag;
+  }
+  set liveFlag(v: boolean) {
+    if (this._liveFlag === v) return;
+    this._liveFlag = v;
+    this.link.noteLiveRemote?.(this.info.id, v);
+  }
   /** Its daemon reported its process live on the current link (hello or a session report); reset when the link drops. */
   seenLive = false;
   /** w11146: when the portal last stopped its process on purpose (epoch ms): an update meanwhile did not end it. */
@@ -2563,6 +2571,24 @@ export class MachineManager {
   /** The last agent host signal taken per session (w7104): a repeat of it from the next daemon is dropped. */
   private readonly signalPos = new Map<string, SignalPos>();
   private starting = new Map<string, { at: number; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images: ImageInput[]; requestedBy?: Requester; attachments: DeliveredAttachment[] }>();
+  /** w11384: remote sessions whose daemon currently reports their process live (updated by RemoteSession.liveFlag). */
+  private readonly liveRemoteIds = new Set<string>();
+
+  /** w11384: called by RemoteSession.liveFlag setter to keep liveRemoteIds in sync. */
+  noteLiveRemote(id: string, live: boolean): void {
+    if (live) this.liveRemoteIds.add(id);
+    else this.liveRemoteIds.delete(id);
+  }
+
+  /** w11384: ids of remote sessions whose process is currently reported live. */
+  liveSessionIds(): Iterable<string> {
+    return this.liveRemoteIds;
+  }
+
+  /** w11384: ids of sessions with a turn sent and not yet reported by their daemon. */
+  startingSessionIds(): Iterable<string> {
+    return this.starting.keys();
+  }
 
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
   private isStarting(s: SessionHandle) {
@@ -2755,7 +2781,7 @@ export class MachineManager {
         c.heldBySandbox.set(sb, (c.heldBySandbox.get(sb) ?? 0) + 1);
       }
     };
-    // w11384: in large stores (~15k sessions), only active, starting, or queued sessions can be mid-turn, starting, or heldStart.
+    // w11384: in large stores (~15k sessions), only mid-turn, starting, or queued sessions can be mid-turn, starting, or heldStart.
     if (this.sessions.sessions.size <= 500) {
       for (const s of this.sessions.sessions.values()) check(s);
     } else {
@@ -2766,7 +2792,7 @@ export class MachineManager {
         const s = this.sessions.sessions.get(id);
         if (s) check(s);
       };
-      for (const id of this.store.activeSessions.keys()) visit(id);
+      for (const id of this.store.midTurnSessions.keys()) visit(id);
       for (const id of this.starting.keys()) visit(id);
       for (const id of this.sessions.queuedSessionIds()) visit(id);
     }

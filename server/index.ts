@@ -832,8 +832,8 @@ const claudeLending = new ClaudeLending(cfg.dataDir);
 function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Record<string, number> } {
   const liveClaude: Record<string, number> = {};
   const liveAgy: Record<string, number> = {};
-  // w11384: every non-stopped/non-error session is in store.activeSessions (isDormantSession requires stopped|error).
-  const active = [...store.activeSessions.values()];
+  // w11384: liveCounter skips stopped/error sessions, so iterate nonStoppedSessions (~50–150) instead of activeSessions (~10k+).
+  const active = [...store.nonStoppedSessions.values()];
   const counter = liveCounter(active);
   const seen = new Set<string>();
   for (const s of active) {
@@ -5304,12 +5304,12 @@ if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
-const liveOnKey = (key: string, except?: string) => liveOnAccount(store.activeSessions.values(), key, except);
+const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except);
 /** w6381, w10805: liveOn by fingerprint including cross-cell occupancy from hub broker. */
 const liveOnNow = () => {
   let count: ((key: string, except?: string) => number) | undefined;
   return (fp: string, except?: string) =>
-    (count ??= liveCounter(store.activeSessions.values()))(`token:${fp}`, except) +
+    (count ??= liveCounter(store.nonStoppedSessions.values()))(`token:${fp}`, except) +
     (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0);
 };
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */

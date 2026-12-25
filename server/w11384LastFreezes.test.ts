@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, setupOnMachine, putRequests, LOTH } from './orchestratorsTestKit.ts';
+import { RemoteSession } from './machines.ts';
 import { liveCounter, liveOnAccount } from './secrets.ts';
 import type { BenchPriority, SessionInfo, WorkItem } from '../shared/types.ts';
 
@@ -275,11 +276,29 @@ test('w11384: pushBenchPrioritiesSliced yields between machines, runs each in be
   assert.ok(trace.slice(trace.indexOf('post:pc'), trace.indexOf('read:m2')).includes('yield'), 'yielded between pc and m2');
 });
 
-test('w11384: liveCounter and liveOnAccount over store.activeSessions match full store.sessions', (t) => {
+test('w11384: liveCounter and liveOnAccount over store.nonStoppedSessions match full store.sessions', (t) => {
   const { store } = setup(t);
+  const baseNonStopped = store.nonStoppedSessions.size;
+  const basePlaceHold = store.placeHoldSessions.size;
   const now = new Date().toISOString();
   for (let i = 0; i < 550; i++) {
-    store.putSession(dormantWorker(`dormant-${i}`, 'pc', 'alpha', { account: 'token:fp1' }));
+    // Finished stopped workers WITHOUT placeReleased (~10k+ in production): still in activeSessions, excluded from nonStoppedSessions.
+    store.putSession({
+      id: `stopped-${i}`,
+      title: `Stopped ${i}`,
+      kind: 'worker',
+      status: 'stopped',
+      account: 'token:fp1',
+      machineId: 'pc',
+      machineSandbox: 'alpha',
+      turns: 2,
+      sdkSessionId: `sdk-stopped-${i}`,
+      permissionMode: 'bypassPermissions',
+      pendingPermissions: [],
+      costUsd: 0,
+      createdAt: now,
+      lastActivityAt: now,
+    });
   }
   store.putSession({
     id: 'live-1',
@@ -308,11 +327,87 @@ test('w11384: liveCounter and liveOnAccount over store.activeSessions match full
     lastActivityAt: now,
   });
 
-  const fromActive = liveCounter(store.activeSessions.values());
+  assert.equal(store.nonStoppedSessions.size, baseNonStopped + 2);
+  assert.equal(store.midTurnSessions.size, 1);
+  assert.equal(store.placeHoldSessions.size, basePlaceHold + 2);
+
+  const fromNarrow = liveCounter(store.nonStoppedSessions.values());
   const fromAll = liveCounter(store.sessions.values());
-  assert.equal(fromActive('token:fp1'), fromAll('token:fp1'));
-  assert.equal(fromActive('token:fp1'), 1);
-  assert.equal(fromActive('agy:ben'), fromAll('agy:ben'));
-  assert.equal(fromActive('agy:ben'), 1);
-  assert.equal(liveOnAccount(store.activeSessions.values(), 'token:fp1'), liveOnAccount(store.sessions.values(), 'token:fp1'));
+  assert.equal(fromNarrow('token:fp1'), fromAll('token:fp1'));
+  assert.equal(fromNarrow('token:fp1'), 1);
+  assert.equal(fromNarrow('agy:ben'), fromAll('agy:ben'));
+  assert.equal(fromNarrow('agy:ben'), 1);
+  assert.equal(liveOnAccount(store.nonStoppedSessions.values(), 'token:fp1'), liveOnAccount(store.sessions.values(), 'token:fp1'));
+});
+
+test('w11384: countLive, placesWork, and relevantPlaceSessions skip finished stopped workers without placeReleased', async (t) => {
+  const { store, sessions, machines, agents } = await setupOnMachine(t, {}, { sandboxes: ['alpha'] });
+  const basePlaceHold = store.placeHoldSessions.size;
+  const now = new Date().toISOString();
+  // 550 finished stopped workers WITHOUT placeReleased (the production shape that stayed in activeSessions).
+  for (let i = 0; i < 550; i++) {
+    const info: SessionInfo = {
+      id: `fin-${i}`,
+      title: `Finished ${i}`,
+      kind: 'worker',
+      status: 'stopped',
+      machineId: 'pc',
+      machineSandbox: 'alpha',
+      turns: 2,
+      sdkSessionId: `sdk-fin-${i}`,
+      permissionMode: 'bypassPermissions',
+      pendingPermissions: [],
+      costUsd: 0,
+      createdAt: now,
+      lastActivityAt: now,
+    };
+    store.putSession(info);
+    sessions.adopt(new RemoteSession(info, machines));
+  }
+  const runningInfo: SessionInfo = {
+    id: 'run-narrow',
+    title: 'Running',
+    kind: 'worker',
+    status: 'running',
+    machineId: 'pc',
+    machineSandbox: 'alpha',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  };
+  store.putSession(runningInfo);
+  const runHandle = new RemoteSession(runningInfo, machines);
+  runHandle.liveFlag = true;
+  sessions.adopt(runHandle);
+
+  assert.equal(store.midTurnSessions.size, 1);
+  assert.equal(store.placeHoldSessions.size, basePlaceHold + 1);
+  assert.deepEqual([...machines.liveSessionIds()], ['run-narrow']);
+
+  // Count Map.get lookups on sessions.sessions during countLive (seatsOn) and placesWork (pageCapacity).
+  let sessionGets = 0;
+  const origGet = sessions.sessions.get.bind(sessions.sessions);
+  sessions.sessions.get = ((id: string) => {
+    sessionGets++;
+    return origGet(id);
+  }) as typeof sessions.sessions.get;
+
+  const seats = machines.seatsOn('pc');
+  assert.equal(seats.total, 1);
+  assert.ok(sessionGets <= 10, `countLive should only visit midTurn/starting/queued sessions, got ${sessionGets} lookups`);
+
+  sessionGets = 0;
+  const cap = agents.pageCapacity('pc');
+  assert.equal(cap?.agents.used, 1);
+  assert.ok(sessionGets <= 25, `pageCapacity should skip 550 finished stopped workers, got ${sessionGets} lookups`);
+
+  // Clearing liveFlag removes from liveSessionIds, and stopping removes from midTurnSessions & placeHoldSessions.
+  runHandle.liveFlag = false;
+  assert.deepEqual([...machines.liveSessionIds()], []);
+  store.putSession({ ...runningInfo, status: 'stopped', sdkSessionId: 'sdk-run' });
+  assert.equal(store.midTurnSessions.size, 0);
+  assert.equal(store.placeHoldSessions.size, basePlaceHold);
 });
