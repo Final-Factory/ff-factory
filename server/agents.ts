@@ -1808,9 +1808,9 @@ export class Agents {
     // w3843: each session's first queued message, in one pass (a find over the queue for every session before: O(sessions x queue)).
     const queued = new Map<string, QueuedSend>();
     for (const x of this.sessions.queued()) if (!queued.has(x.id)) queued.set(x.id, x);
-    // w10866: a session outside activeSessions carries none of these fields (isDormantSession), so only the active ones and
-    // those that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
-    const look = new Set(this.store.activeSessions.values());
+    // w10866, w11384: a session outside placeHoldSessions carries none of these fields (isPlaceIdleSession), so only those
+    // and sessions that wait now can change. Every one of ~15k sessions was looked at on each queue change before.
+    const look = new Set(this.store.placeHoldSessions.values());
     for (const id of [...queued.keys(), ...this.waker.all().map((x) => x.sessionId)]) {
       const s = this.store.sessions.get(id);
       if (s) look.add(s);
@@ -2235,7 +2235,10 @@ export class Agents {
       const workedAt = s.info.lastActivityAt;
       this.store.append(s.info.id, { kind: 'system', text: `Stopped by FF Factory while idle: ${why}. Its history is kept: a message resumes it.` });
       // Its sandbox stays its until the release pass releases it, its worktree clean, and places it again (w656).
-      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
+      if (s.info.machineSandbox) {
+        s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
+        this.store.putSession(s.info);
+      }
       s.stop(true);
       out.push(s.info.id);
       console.log(`agents: stopped idle worker ${s.info.id} (${why})`);
@@ -4890,7 +4893,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       try {
         if (!this.sessions.sessions.has(info.id)) return;
         const s = this.sessions.get(info.id);
-        if (s.info.sdkSessionId === lost.id) delete s.info.sdkSessionId;
+        if (s.info.sdkSessionId === lost.id) {
+          delete s.info.sdkSessionId;
+          this.store.putSession(s.info);
+        }
         const events = this.store.readTranscript(info.id, 2000);
         const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
         const sends = healMessages(handOffText(s.info, lost.id, events, requests), unansweredMessages(events));
@@ -5758,9 +5764,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!i.machineId || isMidTurn(i)) return undefined;
     // w1863: a hold that names requests it lets through resumes their workers (lothsahn: "stop all work on LothDesktop
     // except w1785 until it's done"; at 15:15 the hold kept for w1785 queued a message to w1785's own worker).
-    // w6513: the requests that can name it (workOf: within the drain's pass, indexed by worker once per ledger change, in
-    // ledger order); onRequest needs it in sessionIds, so none is missed. A scan of the ledger per held message before.
-    const mine = [...this.workOf(i.id)].filter((w) => isOpen(w) && onRequest(w, i.id)).map((w) => w.id);
+    // w6513, w11384: the requests that can name it (workOfIndexed: indexed by worker once per ledger change, in or out of a
+    // placement pass — blockerWatch calls machineHold outside a pass); onRequest needs it in sessionIds, so none is missed.
+    const mine = [...this.workOfIndexed(i.id)].filter((w) => isOpen(w) && onRequest(w, i.id)).map((w) => w.id);
     // w6876: a new worker's first prompt goes before start_agent links it (startWorker sends, then linkWorker), so read the
     // request it was started for (startingFor) too: at 01:11Z an excepted w6342's new worker had its brief held by the drain.
     const starting = mine.length ? undefined : this.store.work.get(this.startingFor.get(i.id) ?? '');
@@ -8784,7 +8790,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return;
       }
     };
-    // w11384: in large stores (~15k sessions), only active sessions, sessions on open work, or sessions with movedAway/followUpOn
+    // w11384: in large stores (~15k sessions), only sessions on open work or sessions with movedAway/followUpOn
     // can produce a bench priority entry; small stores (tests) scan all sessions directly.
     let candidates: Iterable<SessionInfo>;
     if (this.store.sessions.size <= 500) {
@@ -8797,7 +8803,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         seen.add(info.id);
         list.push(info);
       };
-      for (const info of this.store.activeSessions.values()) add(info);
+      for (const info of this.store.nonStoppedSessions.values()) add(info);
       for (const info of this.store.benchMarkSessions.values()) add(info);
       for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(this.store.sessions.get(id));
       candidates = list;
@@ -10379,21 +10385,24 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   private holdsKept?: { rev: number } & ReturnType<typeof holdsIndex>;
 
   /**
-   * w10825: non-dormant sessions plus any queued-to-resume session, so PlaceAgain.sessionsOn skips ~15k permanently-dormant
-   * historical workers while staying 100% exact for occupies/claims/waiting.
+   * w10825, w11384: sessions that may occupy, hold, or wait for a sandbox (placeHoldSessions + live + queued + openWork),
+   * so PlaceAgain.sessionsOn skips ~15k finished stopped workers while staying 100% exact for occupies/claims/waiting/release.
    */
   private relevantPlaceSessions(): SessionInfo[] {
     if (this.store.sessions.size <= 500) return [...this.store.sessions.values()];
-    const out = [...this.store.activeSessions.values()];
-    const seen = new Set(this.store.activeSessions.keys());
-    for (const id of this.sessions.queuedSessionIds()) {
-      if (seen.has(id)) continue;
+    const out = [...this.store.placeHoldSessions.values()];
+    const seen = new Set(this.store.placeHoldSessions.keys());
+    const add = (id: string) => {
+      if (seen.has(id)) return;
       const s = this.store.sessions.get(id);
       if (s) {
         seen.add(id);
         out.push(s);
       }
-    }
+    };
+    for (const id of this.machines.liveSessionIds()) add(id);
+    for (const id of this.sessions.queuedSessionIds()) add(id);
+    for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(id);
     return out;
   }
 
@@ -10478,8 +10487,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   private placesWork(only?: string): Computer[] {
     const out: Computer[] = [];
     let slotWaits: SlotWait[] | undefined;
-    // w10825: in large production stores (~15k sessions), only non-dormant + open-work sessions can be live, mid-turn, or
-    // recently placed on an open FFU request; small stores (tests) scan all handles directly.
+    // w10825, w11384: in large production stores (~15k sessions), placesWork only reads isMidTurn, turnComing (mid-turn,
+    // starting, or heldStart/queued), and s.live on placed workers; small stores (tests) scan all handles directly.
     let all: SessionHandle[];
     if (this.sessions.sessions.size <= 500) {
       all = [...this.sessions.sessions.values()].filter((s) => s.info.kind !== 'orchestrator' && (only === undefined || s.info.machineId === only));
@@ -10494,9 +10503,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           all.push(h);
         }
       };
-      for (const id of this.store.activeSessions.keys()) add(id);
+      for (const id of this.store.midTurnSessions.keys()) add(id);
+      for (const id of this.machines.startingSessionIds()) add(id);
       for (const id of this.sessions.queuedSessionIds()) add(id);
-      for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(id);
+      for (const id of this.machines.liveSessionIds()) add(id);
     }
     const mem = this.hostMem();
     // w1863: the legs requests hold for named computers (decide_work queue with needs beside the request's own worker).
@@ -14147,6 +14157,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     info.otherRuntimeSession = leaving;
     info.runtime = agy ? 'agy' : undefined;
     if (!agy && info.model && /^gemini/.test(info.model)) info.model = undefined;
+    this.store.putSession(info);
   }
 
   orchestratorEnv(owner: Requester | undefined, sessionId?: string): Record<string, string | undefined> {
