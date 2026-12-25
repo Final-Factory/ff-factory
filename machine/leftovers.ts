@@ -995,7 +995,6 @@ export class LeftoverReaper {
       this.nodeClosed.clear();
       this.nodeLooks.clear();
     }
-    this.nodeLookAt = now;
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     const isInit = (c: string) => INIT.test(c);
     // Closed, not only stopped: a worker that waits (CI, a person, a check-in, a queued message) comes back to its programs.
@@ -1050,6 +1049,8 @@ export class LeftoverReaper {
       else if (!this.nodeClosed.has(s)) this.nodeClosed.set(s, now);
     }
     for (const s of [...this.nodeClosed.keys()]) if (!sessions.has(s)) this.nodeClosed.delete(s);
+    // Only now: a look that failed before this asked nobody whether the workers are closed.
+    this.nodeLookAt = now;
 
     // What is above and below each one: any of it can keep it.
     const wide = new Set(stopped.flatMap((c) => [...above(c.p.pid, procs, isInit), ...treesOf([c.p.pid], procs)]));
@@ -1112,6 +1113,8 @@ export class LeftoverReaper {
         const not = foreign(e);
         if (not) return ['foreign', `is of ${not}`];
         if (d.sessionLive(e.session)) return ['live', `is of the running worker ${e.session}`];
+        const open = notClosed(e.session);
+        if (open) return ['waits', `is of worker ${e.session}, stopped, not closed: ${open}`];
       } else return ['unowned', isAbove ? 'started it and is of no worker' : 'was started by it and names no worker'];
       const l = lookOf(pid);
       if (!l || l.cpuMs === undefined || l.n < LEFTOVER.LOOKS) return ['new', 'was not yet measured'];
@@ -1159,7 +1162,7 @@ export class LeftoverReaper {
           fresh.some((x) => x.pid === p.pid && x.ppid === p.ppid) &&
           [...above(p.pid, fresh, isInit, facts), ...treesOf([p.pid], fresh)].every((x) => {
             const s = kinEnv.get(x)?.session;
-            return kin.get(p.pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && d.sessionLive(s));
+            return kin.get(p.pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && notClosed(s));
           }),
       );
       // Mode log runs this check too and says what it found, so its lines tell what mode end would do.
@@ -1171,6 +1174,7 @@ export class LeftoverReaper {
         }
         continue;
       }
+      for (const { c } of items.filter((x) => !still.includes(x))) say(c.p, 'changed', 'it, its worker or what runs around it changed while it was looked at');
       if (!still.length) continue;
       const e = await this.end(session, still, fresh, async (l) => (await same(l)).left);
       for (const pid of e.stuck ?? []) this.nodeStuck.set(`${pid}|${byPid.get(pid)?.cmd}`, d.now());
@@ -1204,14 +1208,26 @@ export class LeftoverReaper {
     // One at a time with `recheck`: ending a child can end its parent, whose pid Windows may give to another program while
     // the next kill waits its turn. The caller looked just before the first.
     const mine = async (x: (typeof order)[number]) => !recheck || (await recheck([x]).catch(() => [] as typeof order)).includes(x);
-    for (const [i, x] of order.entries()) if (i === 0 || (await mine(x))) await d.kill(x.c.p.pid, 'SIGTERM');
+    // What `recheck` no longer left: no signal from then on, and the next look judges it anew.
+    const letBe = new Set<(typeof order)[number]>();
+    for (const [i, x] of order.entries()) {
+      if (i === 0 || (await mine(x))) await d.kill(x.c.p.pid, 'SIGTERM');
+      else letBe.add(x);
+    }
     await d.sleep(LEFTOVER.TERM_WAIT_MS);
     const after = await d.procs().catch(() => [] as Proc[]);
-    const left = order.filter(({ c }) => after.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd));
+    const runsIn = (rows: Proc[]) => (x: (typeof order)[number]) => rows.some((p) => p.pid === x.c.p.pid && p.cmd === x.c.p.cmd);
+    // One that is gone went with its child, or by itself.
+    for (const x of [...letBe]) if (!runsIn(after)(x)) letBe.delete(x);
+    const left = order.filter((x) => !letBe.has(x) && runsIn(after)(x));
     const refused = new Map<number, string>();
     for (const x of left) {
       const { c } = x;
-      const why = (await mine(x)) ? await d.kill(c.p.pid, 'SIGKILL') : 'not forced: it or its worker changed';
+      if (!(await mine(x))) {
+        letBe.add(x);
+        continue;
+      }
+      const why = await d.kill(c.p.pid, 'SIGKILL');
       if (why) refused.set(c.p.pid, why);
     }
     // w1983: what SIGKILL did not end is said so, once, and left for an hour: LothDesktop's watch said "ended" gh pid 24280
@@ -1220,7 +1236,9 @@ export class LeftoverReaper {
     if (left.length) {
       await d.sleep(LEFTOVER.TERM_WAIT_MS);
       const last = await d.procs().catch(() => after);
-      stuck = left.filter(({ c }) => last.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd));
+      // Gone since its last look: ended after all.
+      for (const x of [...letBe]) if (!runsIn(last)(x)) letBe.delete(x);
+      stuck = left.filter((x) => !letBe.has(x) && runsIn(last)(x));
       for (const { c } of stuck) this.stuck.set(`${c.p.pid}|${c.p.cmd}`, d.now());
     }
     // A killed batch build's stale lock, once no Unity has its project open (as unityReaper.ts does).
@@ -1242,12 +1260,14 @@ export class LeftoverReaper {
     const what = (c: Candidate) => `${c.kind === 'player' ? `game player${c.slot ? ` ${c.slot}` : ''}` : c.kind === 'display' ? programOf(c.p, d.platform) : c.kind === 'unity-batch' ? 'batch Unity' : c.kind === 'unity-worker' ? 'Unity import worker' : programOf(c.p, d.platform) || 'process'} pid ${c.p.pid}`;
     const first = order[0].c;
     const whose = first.session ? `worker ${first.session}${first.sandbox ? ` (sandbox ${first.sandbox})` : ''}` : 'no worker';
-    const gone = order.filter((x) => !stuck.includes(x));
+    const gone = order.filter((x) => !stuck.includes(x) && !letBe.has(x));
+    const forced = left.filter((x) => gone.includes(x)).length;
     const list = gone.map(({ c }) => what(c));
     const notEnded = stuck.map(({ c }) => `${what(c)}${refused.get(c.p.pid) ? ` (${refused.get(c.p.pid)!.slice(0, 160)})` : ''}`);
     const endedText = gone.length ? `ended ${gone.length} process(es) left by ${whose}: ${list.slice(0, 8).join(', ')}${list.length > 8 ? `, and ${list.length - 8} more` : ''}` : '';
     const stuckText = stuck.length ? `could not end ${stuck.length} process(es) left by ${whose}, still running after SIGKILL: ${notEnded.slice(0, 8).join(', ')}; tried again in ${LEFTOVER.STUCK_RETRY_MS / MIN} min` : '';
-    const text = `${[endedText, stuckText].filter(Boolean).join('; ')}. Why: ${order[0].why}${left.length - stuck.length ? `; ${left.length - stuck.length} needed SIGKILL` : ''}.`;
+    const letText = letBe.size ? `let be ${letBe.size} process(es) of ${whose}, still running: ${[...letBe].map(({ c }) => what(c)).slice(0, 8).join(', ')}; it or its worker changed, or could not be looked at again, so the next look judges it` : '';
+    const text = `${[endedText, stuckText, letText].filter(Boolean).join('; ')}. Why: ${order[0].why}${forced ? `; ${forced} needed SIGKILL` : ''}.`;
     d.log(`leftovers: ${text} Command lines: ${order.map(({ c }) => `[${c.p.pid}] ${c.p.cmd.slice(0, 160)}`).join(' | ')}`);
     d.onEvent(text);
     await d.afterKill?.().catch(() => undefined);

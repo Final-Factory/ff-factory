@@ -233,12 +233,57 @@ test('w11174: a real process\'s CI marker is read, and a gone one is neither', {
   }
 });
 
+test('w11174: a worker that comes back between two signals: its other program is let be, not called stuck, and ended once closed again', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
+  const kill = m.reaper['d'].kill;
+  m.reaper['d'].kill = async (pid, sig) => {
+    m.st.open.set('8d8cbd98', 'it is on a request that is not closed');
+    return kill(pid, sig);
+  };
+  await m.looks(6);
+  assert.deepEqual(m.st.signals, ['SIGTERM 3745231'], 'the parent gets no signal at all');
+  assert.match(m.st.events[0]!, /^ended 1 process.*3745231; let be 1 process.*3745131/);
+  assert.doesNotMatch(m.st.events.join(), /could not end|SIGKILL/);
+  m.reaper['d'].kill = kill;
+  m.st.open.clear();
+  await m.looks(5);
+  assert.deepEqual(m.st.signals, ['SIGTERM 3745231', 'SIGTERM 3745131'], 'not shelved for an hour, and SIGTERM first');
+});
+
+test('w11174: one that fails its check before SIGTERM is not SIGKILLed when the check passes again', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
+  const kill = m.reaper['d'].kill;
+  m.reaper['d'].kill = async (pid, sig) => {
+    if (pid === 3745231) m.st.open.set('8d8cbd98', 'the portal is not connected');
+    return kill(pid, sig);
+  };
+  m.reaper['d'].sleep = async () => void m.st.open.clear();
+  await m.looks(6);
+  assert.equal(m.st.signals[0], 'SIGTERM 3745231');
+  assert.ok(!m.st.signals.some((x) => x.startsWith('SIGKILL')), m.st.signals.join());
+});
+
+test('w11174: a look that fails to read environments counts for no time closed', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end', grace: 20 * MIN });
+  await m.looks(15);
+  m.reaper['d'].strictEnvOf = async () => {
+    throw new Error('ps failed');
+  };
+  await m.looks(10);
+  m.reaper['d'].strictEnvOf = undefined;
+  await m.looks(15);
+  assert.deepEqual(m.st.signals, [], 'the clock began again after the failed looks');
+  await m.looks(10);
+  assert.equal(m.st.signals.length, 2);
+});
+
 /** A finished worker's lone test run, and what else is on the machine: it must be kept in mode end. */
 const lone = (l: Layout, o: Partial<P> = {}): P => ({ pid: 500, ppid: l.init.pid, cmd: `${l.node} --test q.test.ts`, name: 'node.exe', env: env('gone1'), ...o });
 const NODE = LINUX.node;
 const keptCases: [string, P[], Parameters<typeof machine>[2]?][] = [
   ['a live worker above it', [{ pid: 400, ppid: 9212, cmd: 'bash run.sh', env: env('live1') }, lone(LINUX, { ppid: 400 })]],
   ['a live worker below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'python3 x', env: env('live1') }]],
+  ['a waiting worker below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'python3 x', env: env('wait1') }], { resumable: ['wait1'] }],
   ['a living parent of no worker', [{ pid: 400, ppid: 9212, cmd: 'tmux' }, lone(LINUX, { ppid: 400 })]],
   ['a daemon started below it with a worker of its own', [lone(LINUX), { pid: 501, ppid: 500, cmd: `node /tmp/clone/machine/daemon.ts /tmp/x.json`, env: env('gone1') }]],
   ['an idle CI runner below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: '/home/u/r1/bin/Runner.Listener run', env: env('gone1') }]],
@@ -264,6 +309,10 @@ test('w11174: kept in mode end by any one of its kin, its scope or its work', as
     assert.deepEqual(m.st.signals.filter((x) => x.endsWith(' 500')), [], what);
     assert.equal(m.st.logs.filter((x) => x.includes('kept pid 500 ')).length, 1, `${what}\n${m.st.logs.join('\n')}`);
   }
+  // A waiting worker above it; the sweep's own grace for that worker's shell is not reached in 10 looks.
+  const w = machine(LINUX, [{ pid: 400, ppid: 9212, cmd: 'bash run.sh', env: env('wait1') }, lone(LINUX, { ppid: 400 })], { mode: 'end', resumable: ['wait1'] });
+  await w.looks(10);
+  assert.deepEqual(w.st.signals, []);
   // The same process with nothing to keep it, its scope and root said, is ended.
   const m = machine(LINUX, [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw', scope: 'hub' } })], { mode: 'end', scope: 'hub', root: '/home/u/ffw' });
   await m.looks(9);

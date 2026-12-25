@@ -1,0 +1,1 @@
+- **Leftover test programs: clearer and gentler ending** (w11174, asked by lothsahn): a program whose worker comes back between two signals is let be and judged again, not reported as "could not end" and left for an hour; none gets a SIGKILL without a SIGTERM first; and a program above or below one of a worker that only waits is kept.
