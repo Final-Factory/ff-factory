@@ -130,9 +130,10 @@ const silent = (t: { after: (f: () => void) => void }) => {
   return lines;
 };
 
-function github(pr: Change, main: Change, fail?: string) {
+function github(pr: Change, main: Change, fail?: string, isTruncated = false) {
   const calls: string[] = [];
   let updated = false;
+  const textAt = (ref: string, p: string) => (ref === HEAD || ref === FORK ? pr : main)[p][ref === HEAD || ref === MAIN ? 1 : 0];
   const gh: Runner = async (_cmd, args) => {
     const line = args.join(' ');
     calls.push(line);
@@ -143,8 +144,12 @@ function github(pr: Change, main: Change, fail?: string) {
     if (line.includes('.merge_base_commit.sha')) return ok(`${FORK}\n`);
     if (line.includes(`compare/${BASE}...${MAIN}`)) return ok(diffOf(main));
     if (line.includes(`compare/${FORK}...${HEAD}`)) return ok(diffOf(pr));
-    const m = /contents\/(\S+)\?ref=(\w+)/.exec(line);
-    if (m) return ok((m[2] === HEAD || m[2] === FORK ? pr : main)[m[1]][m[2] === HEAD || m[2] === MAIN ? 1 : 0]);
+    if (line.includes('graphql')) {
+      const blobs = [...line.matchAll(/(f\d+): object\(expression: "(\w+):([^"]+)"\)/g)].map(([, f, ref, p]) => [f, { text: isTruncated ? '' : textAt(ref, p), isTruncated }]);
+      return ok({ data: { repository: Object.fromEntries(blobs) } });
+    }
+    const raw = /contents\/(\S+)\?ref=(\w+)/.exec(line);
+    if (raw) return ok(textAt(raw[2], raw[1]));
     if (line.includes('update-branch')) {
       updated = true;
       return ok({});
@@ -163,9 +168,10 @@ test('w11479: at the cap a clash read from GitHub updates the branch; none, or a
   assert.equal(hit.res.action === 'recheck' && hit.res.newHead, NEXT);
   assert.deepEqual(clashTypes(hit.res.clashes!), ['Shown']);
   assert.equal(hit.updates, 1);
+  assert.equal((await run(github(VARIANT, MATCH, undefined, true))).res.action, 'recheck', 'a file GraphQL cuts short is read raw');
   assert.deepEqual(await run(github(MATCH, MATCH)), { res: { action: 'merge' }, updates: 0 });
   assert.equal(lines.length, 0);
-  for (const at of ['/runs', '/commits?', 'compare/', 'contents/']) assert.deepEqual(await run(github(VARIANT, MATCH, at)), { res: { action: 'merge' }, updates: 0 }, at);
+  for (const at of ['/runs', '/commits?', 'compare/', 'graphql']) assert.deepEqual(await run(github(VARIANT, MATCH, at)), { res: { action: 'merge' }, updates: 0 }, at);
   assert.equal(lines.filter((l) => l.startsWith('clash check: not checked route=merge-on-green pr=Final-Factory/ffu#7 (fail open)')).length, 4);
 });
 

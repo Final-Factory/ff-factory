@@ -302,7 +302,35 @@ export function clashRpc(args: Record<string, unknown>, d: ClashRpcDeps): string
 // ---------------------------------------------------------------- merge on green at its recheck cap (server/blockerWatch.ts)
 
 /** More files than this to read from GitHub for one check: not checked (fail open). */
-const MAX_READS = 60;
+const MAX_READS = 400;
+/** Files read per GraphQL call. */
+const READ_BATCH = 40;
+
+/** The text of each `<commit>:<path>` of `repo`, READ_BATCH to a call; one GraphQL cuts short (over 512 kB) by itself. */
+async function readBlobs(gh: Runner, repo: string, exprs: readonly string[]): Promise<Map<string, string>> {
+  const [owner, name] = repo.split('/');
+  const texts = new Map<string, string>();
+  for (let i = 0; i < exprs.length; i += READ_BATCH) {
+    const batch = exprs.slice(i, i + READ_BATCH);
+    const fields = batch.map((e, n) => `f${n}: object(expression: ${JSON.stringify(e)}) { ... on Blob { text isTruncated } }`).join(' ');
+    const r = await gh('gh', ['api', 'graphql', '-f', `query={ repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${fields} } }`]);
+    if (r.code !== 0) throw new Error(`gh api graphql: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+    const got = (JSON.parse(r.stdout) as { data?: { repository?: Record<string, { text?: string | null; isTruncated?: boolean } | null> } }).data?.repository;
+    for (const [n, e] of batch.entries()) {
+      const b = got?.[`f${n}`];
+      if (typeof b?.text !== 'string') throw new Error(`${e} not read`);
+      if (!b.isTruncated) {
+        texts.set(e, b.text);
+        continue;
+      }
+      const at = e.indexOf(':');
+      const raw = await gh('gh', ['api', '-H', 'Accept: application/vnd.github.raw', `repos/${repo}/contents/${encodeURI(e.slice(at + 1))}?ref=${e.slice(0, at)}`]);
+      if (raw.code !== 0) throw new Error(`${e} not read: ${(raw.stderr || raw.stdout).trim().slice(0, 200)}`);
+      texts.set(e, raw.stdout);
+    }
+  }
+  return texts;
+}
 
 /**
  * The clashes of pull request `pr` at `head` with the trunk since its green gate run, read from GitHub one call after another
@@ -325,15 +353,11 @@ export async function clashesOnGithub(gh: Runner, c: RepoCi, pr: number, head: s
   if (!/^[0-9a-f]{40}$/.test(forkPoint)) throw new Error(`no merge base of #${pr} and ${c.trunk}`);
   const prFiles = await diff(forkPoint, head);
   const wants = [
-    ...filesToRead(prFiles).map((w) => ({ path: w.path, ref: w.side === 'new' ? head : forkPoint })),
-    ...filesToRead(trunkFiles).map((w) => ({ path: w.path, ref: w.side === 'new' ? tip : base })),
+    ...filesToRead(prFiles).map((w) => `${w.side === 'new' ? head : forkPoint}:${w.path}`),
+    ...filesToRead(trunkFiles).map((w) => `${w.side === 'new' ? tip : base}:${w.path}`),
   ];
   if (wants.length > MAX_READS) throw new Error(`${wants.length} files to read, more than ${MAX_READS}`);
-  const texts = new Map<string, string>();
-  for (const { path, ref } of wants) {
-    const at = `${ref}:${path}`;
-    if (!texts.has(at)) texts.set(at, await api('-H', 'Accept: application/vnd.github.raw', `repos/${c.repo}/contents/${encodeURI(path)}?ref=${ref}`));
-  }
+  const texts = await readBlobs(gh, c.repo, wants);
   const side = (files: DiffFile[], oldRef: string, newRef: string) => sideOf(files, (s, p) => texts.get(`${s === 'new' ? newRef : oldRef}:${p}`) ?? '');
   return clashesOf(side(prFiles, forkPoint, head), side(trunkFiles, base, tip), c.trunk);
 }
