@@ -136,7 +136,7 @@ async function putBack(doomed: string, dir: string): Promise<boolean> {
   return true;
 }
 
-/** Renamed for its delete, but the daemon stopped before the end of it: somebody may have worked in it under that name since. */
+/** Renamed for its delete, but the daemon stopped before that began: somebody may have worked in it under that name since. */
 const cutShort = (dir: string) => hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK));
 
 /** Gives such a clone its own name again. Answers what stopped it: a clone made from it under the name it has now would lose its objects. */
@@ -151,9 +151,10 @@ const settling = new Map<string, Promise<void>>();
 
 /** Gives the clones in a worker's folder `temp` their names back when a pass stopped in the middle of their delete. */
 export async function putBackClones(temp: string, borrowers: Borrowers, log: (line: string) => void): Promise<void> {
+  // A pass is at one now: it puts the clone back itself, or has begun its delete. Listed after that, or one it has just renamed would be missed.
+  for (const [dir, settled] of settling) if (inside(dir, norm(temp))) await settled;
   for (const dir of await clonesIn(temp)) {
     if (!cutShort(dir)) continue;
-    // A pass is at it now: it puts the clone back itself, or has begun its delete, and half of one is not given back.
     await settling.get(norm(withoutCleanSuffix(dir)));
     if (!cutShort(dir)) continue;
     const why = await undoRename(dir, borrowers);
@@ -300,7 +301,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         }
         if (norm(dir) === norm(session)) continue;
         if (hasCleanSuffix(dir)) {
-          d.log(`the closed worker's clone ${dir}, what is left of a delete, is not judged here: the closed workers' own rule takes it`);
+          d.log(`the closed worker's clone ${dir}, what is left of a delete the daemon stopped in, is not judged here: the closed workers' own rule keeps or removes it`);
           continue;
         }
         p.clones++;
@@ -507,9 +508,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       }
       // A clone made from it since the look above wrote nothing here. Under its new name none can be made any more, so this answer holds.
       const late = await borrowers.of(doomed, dir);
-      // An edit deep in the clone while the processes were listed shows only here.
+      // An edit deep in the clone while the processes were listed shows only here: its state is read last.
       // One git at a time: one still running in the clone would refuse the rename back.
-      const edited = late ? undefined : await cloneState(doomed).then((s) => (s === state ? ignoredWhy(doomed) : 'it was used while its work was saved')).catch(reason);
+      const edited = late ? undefined : await ignoredWhy(doomed).then(async (w) => w ?? ((await cloneState(doomed)) === state ? undefined : 'it was used while its work was saved')).catch(reason);
       const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
       if (back) {
         // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
@@ -518,6 +519,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       }
       const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
       d.log(`removing ${what}; its work is on ${refs}`);
+      // Gone before the first file is: half a clone, should the daemon stop now, is never given its name back.
+      fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
       await removeTree(doomed);
       done.push({ dir, bytes });
     } finally {

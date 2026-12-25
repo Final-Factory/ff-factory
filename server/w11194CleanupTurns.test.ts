@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Borrowers, gitWalk } from './borrowers.ts';
 import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
-import { SAVED_MARK } from './renameAway.ts';
+import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
 import { SHUT_MS, clearShut, shutHelper } from '../machine/shutFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
@@ -358,6 +358,27 @@ test('w11194: a lender stays for a borrower that waits under the name of a cut-s
   assert.equal(p.removed, 1, w.log.join('\n'));
   assert.deepEqual(order, ['looked', 'started']);
   assert.ok(!fs.existsSync(a));
+});
+
+test('w11194: what is left of a delete that stopped halfway never gets its name back', async (t: TestContext) => {
+  const w = world(t, ['a']);
+  const a = w.clones[0]!;
+  fs.writeFileSync(path.join(a, 'one.txt'), '1');
+  const push = { isPrivate: async () => true, lfs: async () => true, rescue: async (dir: string) => pushed(dir) };
+  const rm = fs.promises.rm;
+  const m = t.mock.method(fs.promises, 'rm', (async (p: string, o: object) => {
+    if (!hasCleanSuffix(p)) return rm(p, o);
+    fs.rmSync(path.join(p, 'one.txt'));
+    throw Object.assign(new Error('EIO: stopped'), { code: 'EIO' });
+  }) as typeof fs.promises.rm);
+  await w.pass(push);
+  m.mock.restore();
+  const left = fs.readdirSync(w.session).filter(hasCleanSuffix);
+  assert.equal(left.length, 1, w.log.join('\n'));
+  await putBackClones(w.session, new Borrowers({ roots: () => [w.install] }), () => {});
+  await w.pass(push);
+  assert.ok(!fs.existsSync(a), 'its worker is not given half a clone');
+  assert.match(w.log.join('\n'), /what is left of a delete/);
 });
 
 test('w11194: a refused push is not tried again on every pass, and a lender goes once its borrower went', async (t) => {
