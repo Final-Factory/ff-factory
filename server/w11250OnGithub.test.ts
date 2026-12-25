@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LIGHT_DIR, LightFolders, onlyHere, type GitRun } from '../machine/lightFolders.ts';
+import { LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { forgetAncestors, githubAsker, githubSlug, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
 import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
 import { run } from './proc.ts';
@@ -338,4 +338,32 @@ test('w11250: a clean clone behind its default branch goes in every mode, though
     assert.deepEqual(c.files(), before);
     assert.match(await c.remove(down, o), /^Deleted/);
   }
+});
+
+test('w10897: a clone of every branch is judged by commands that fit a Windows command line', async (t) => {
+  const c = shallow(t);
+  const base = sh(c.full, 'rev-parse', 'main');
+  // 900 branches with a commit each: named one by one they are 36,900 characters, and Windows takes 32,767.
+  const input = Array.from({ length: 900 }, (_, i) => `commit refs/heads/b${i}\ncommitter t <t@users.noreply.github.com> 1700000000 +0000\ndata 2\nb\nfrom ${base}\nM 100644 inline b${i}\ndata 2\nb\n\n`).join('');
+  execFileSync('git', ['-C', c.bare, 'fast-import', '--quiet'], { input, stdio: ['pipe', 'ignore', 'ignore'] });
+  // Every branch of the remote as one of its own, and no copy of the remote's: as `git clone --bare` leaves it.
+  sh(c.repo, 'checkout', '-q', '--detach', 'origin/main');
+  sh(c.repo, 'branch', '-q', '-D', 'w770-work');
+  sh(c.repo, 'fetch', '-q', 'origin', 'refs/heads/*:refs/heads/*');
+  sh(c.repo, 'remote', 'set-head', 'origin', '--delete');
+  sh(c.repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+  const git: GitRun = async (cwd, a, env) => {
+    assert.ok(a.join(' ').length < 30_000, `git ${a[0]}: ${a.join(' ').length} characters`);
+    return c.base(cwd, a, env);
+  };
+  const lacks = () => unsavedWork(c.dir, git, undefined, true);
+  assert.deepEqual(await lacks(), [], 'the remote lists them all');
+  sh(c.repo, 'checkout', '-q', '-b', 'mine', 'b7');
+  const kept = c.commit(c.repo, 'unpushed');
+  assert.match((await lacks()).join(), /1 commit\(s\) on no remote branch/);
+  sh(c.repo, 'checkout', '-q', '--detach');
+  sh(c.repo, 'branch', '-q', '-D', 'mine');
+  assert.match((await lacks()).join(), /1 commit\(s\) on no remote branch/, 'only a detached HEAD holds it');
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${kept}:refs/heads/kept`);
+  assert.deepEqual(await lacks(), [], 'and it is saved once pushed');
 });

@@ -189,10 +189,26 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<{ n: number; 
   const mine = [...new Set([head.stdout.trim(), ...own])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha));
   const known = mine.filter((sha) => listed.has(sha));
   for (const sha of known) git.relied?.(repo, sha);
-  const n = await count(known);
+  // w10897: a clone of every branch (a bare one with thousands) names too many commits for one command line, 32,767 characters on
+  // Windows. Then its refs at a listed commit are left out as a pattern that names only the others.
+  let missing = count;
+  if (known.length > SHAS_AT_ONCE) {
+    const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
+    if (refs.code !== 0) return { n: -1 };
+    const others = lines(refs.stdout).map((l) => l.split(' ') as [string, string]).filter(([sha]) => !listed.has(sha)).map(([, ref]) => ref);
+    const tips = mine.filter((sha) => !listed.has(sha));
+    if (others.length > SHAS_AT_ONCE || tips.length > SHAS_AT_ONCE) return { n: -1 };
+    if (!tips.length) return { n: 0 };
+    missing = async (saved) => {
+      // Not --all, which means HEAD too: a detached one may hold what is missing.
+      const r = await git(repo, ['rev-list', '--count', ...tips, '--not', '--remotes', ...others.map((ref) => `--exclude=${ref}`), '--glob=refs/*', ...saved]);
+      return r.code === 0 && /^\d+$/.test(r.stdout.trim()) ? Number(r.stdout.trim()) : -1;
+    };
+  }
+  const n = await missing(known.length > SHAS_AT_ONCE ? [] : known);
   if (n <= 0) return { n };
   const asked = await savedOnGithub(repo, git, mine.filter((sha) => !listed.has(sha)), known, there);
-  return { n: asked.saved.length ? await count([...known, ...asked.saved]) : n, ...(asked.why ? { why: asked.why } : {}) };
+  return { n: asked.saved.length ? await missing([...(known.length > SHAS_AT_ONCE ? [] : known), ...asked.saved]) : n, ...(asked.why ? { why: asked.why } : {}) };
 }
 
 /** What a remote lists now: each ref's commit, and its default branch. `slug`: it is on GitHub. */
