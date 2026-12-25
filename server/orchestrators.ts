@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
@@ -3724,36 +3725,73 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         '',
         'Find out why (a loop, polling, a retry) from the transcript (agent_transcript on the session, or the link) and fix the harness. Say whether the cap should move: the caps are 5x and 7x the largest turn measured on 2026-10-24 (sessions.ts COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ; docs/orchestrators.md, "A per-turn budget").',
       ].join('\n');
-      const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
-      const w: WorkItem = {
-        id: `w${++this.store.workSeq}`,
-        title,
-        brief: clip(brief, 8000),
-        priority: 'normal',
-        keys: textKeys(title, this.knownBranches()),
-        requestedBy: asRequester(owner),
-        requesters: [asRequester(owner)],
-        humanAsked: false,
-        status: 'new',
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-        sessionIds: [],
-        needs: placed.needs,
-        repo: INVESTIGATE_REPO,
-        overlaps: [],
-        asks: 0,
-        log: [],
-      };
-      w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
-      this.stamp(w, `filed by FF Factory for ${owner.displayName} (w2007): ${who} passed the per-turn budget (${numbers}); counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
-      this.store.putWork(w);
-      this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
+      const w = this.fileOwn(owner, title, brief, `(w2007): ${who} passed the per-turn budget (${numbers})`);
       // The dispatcher's: the owners; a personal orchestrator's: its person. The people the dispatcher's own errors go to (index.ts audience).
       const users = dispatcher ? this.d.identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : [owner.userId];
       this.onTurnBudget?.(info, users, `FF Factory stopped a turn of ${who}: it made ${hit.calls} model calls and read ${(hit.tokensRead / 1_000_000).toFixed(1)}M tokens, over the per-turn budget (${caps}). ${w.id} looks into why.`);
       this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     } catch (e) {
       console.warn(`orchestrators: the budget request for ${s.info.id} was not filed: ${(e as Error).message}`);
+    }
+  }
+
+  /** Put a request FF Factory files by itself on INVESTIGATE_REPO into the ledger, for `owner`; the caller tells the dispatcher. */
+  private fileOwn(owner: Requester, title: string, brief: string, why: string): WorkItem {
+    const now = this.now();
+    const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(brief, 8000),
+      priority: 'normal',
+      keys: textKeys(title, this.knownBranches()),
+      requestedBy: asRequester(owner),
+      requesters: [asRequester(owner)],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      needs: placed.needs,
+      repo: INVESTIGATE_REPO,
+      overlaps: [],
+      asks: 0,
+      log: [],
+    };
+    w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
+    this.stamp(w, `filed by FF Factory for ${owner.displayName} ${why}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
+    this.store.putWork(w);
+    this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
+    return w;
+  }
+
+  /**
+   * Leftover terminal windows are piling up on a machine (w11484, terminalRise.ts): files one request on INVESTIGATE_REPO for the
+   * system payer. While a request about that machine's terminal windows is open, whoever filed it, a further rise only adds a line to it;
+   * once it is closed, a new rise means the fix did not hold and files again.
+   */
+  terminalRise(hit: TerminalRiseHit) {
+    try {
+      const said = `${hit.count} ${hit.what} on ${hit.machine} at ${hit.at}, up from ${hit.lowest} at ${hit.lowestAt}`;
+      const earlier = [...this.store.work.values()].find((w) => w.repo === INVESTIGATE_REPO && /terminal windows/i.test(w.title) && w.title.toLowerCase().includes(hit.machine.toLowerCase()) && (isOpen(w) || w.status === 'stalled'));
+      if (earlier) {
+        this.stamp(earlier, `the count of leftover terminals is still rising (w11484): ${said}`);
+        this.store.putWork(earlier);
+        return;
+      }
+      const owner = this.d.identity.systemPayer();
+      const title = `Investigate: leftover terminal windows are piling up on ${hit.machine} (${hit.count} ${hit.what}, was ${hit.lowest})`;
+      const brief = [
+        'FF Factory filed this by itself (w11484: a rising count of leftover terminals on any Windows machine raises its own bug).',
+        `${said}. The last two 10-minute usage samples are both at least ${TERMINAL_RISE} above the lowest of the last 24 h.`,
+        '',
+        `Find the program that opens them: read the count over time (portal_logs, source usage_history, grep "${hit.machine}:", the "terms" part: wt = Windows Terminal windows, con = console windows, oc = OpenConsole.exe) and match each jump with what ran then (CI jobs, above all cancelled ones; daemon updates; worker sessions). In w11484 it was the GitHub runner, which loses its hidden console when a job is cancelled (docs/self-recovery.md). Fix it where the program is started.`,
+        "Some windows may be the owner's own: never end WindowsTerminal.exe (one process holds every window) and close no window that is not proven ours.",
+      ].join('\n');
+      const w = this.fileOwn(owner, title, brief, `(w11484): ${said}`);
+      this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
+    } catch (e) {
+      console.warn(`orchestrators: the terminal windows request for ${hit.machine} was not filed: ${(e as Error).message}`);
     }
   }
 

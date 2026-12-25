@@ -52,6 +52,12 @@ When diagnosing a slow CI gate run or a machine contention incident, correlate G
 
 Each daemon collects a sample at normal integrity every 10 minutes (and backfills recent samples on reconnect). Sampling is completely skipped while a timing or exclusive bench lock is held on the machine so timed runs are never perturbed. Storage is bounded to 14 days and rotated in place at 4 MB per machine (keeping the file's inode and Windows `READ_BACK` label intact).
 
+**Leftover terminal windows file their own bug (w11484).** The portal reads each Windows sample as it comes (`server/terminalRise.ts`). When
+the visible Windows Terminal windows (`wt`), visible console windows (`con`) or `OpenConsole.exe` processes (`oc`) are at least 10
+above their lowest of the last 24 h in two samples in a row, it files one request on FF Factory's repo for the system payer. While a
+request about that machine's terminal windows is open, each further rise of 10 adds a line to it; after it closes, a new rise files again.
+`conhost.exe` (`ch`) is not read: 70 to 140 is normal.
+
 ### bench_hours: what the exclusive bench tickets cost (w1996)
 
 lothsahn, w1996: "We're wasting system resources like crazy locking beast down to a single timing job." A machine's bench
