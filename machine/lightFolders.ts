@@ -168,9 +168,18 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<{ n: number; 
   const own = await ownRefs(repo, git, NOT_PUSHED);
   if (!own) return { n: -1 };
   const range = [...NOT_PUSHED.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
+  // w10897: a clone of every branch (a bare one with thousands) names too many commits for one command line, 32,767 characters on
+  // Windows. So they are left out some at a time: what a remote lacks is what every answer still has.
   const count = async (onRemote: string[]) => {
-    const r = await git(repo, ['log', ...range, '--not', '--remotes', ...onRemote, '--oneline']);
-    return r.code === 0 ? lines(r.stdout).length : -1;
+    let left: Set<string> | undefined;
+    for (let i = 0; i === 0 || i < onRemote.length; i += SHAS_AT_ONCE) {
+      const r = await git(repo, ['log', ...range, '--not', '--remotes', ...onRemote.slice(i, i + SHAS_AT_ONCE), '--format=%H']);
+      if (r.code !== 0) return -1;
+      const has = lines(r.stdout);
+      left = new Set(left ? has.filter((sha) => left!.has(sha)) : has);
+      if (!left.size) return 0;
+    }
+    return left!.size;
   };
   const first = await count([]);
   if (first <= 0) return { n: first };
@@ -189,26 +198,10 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<{ n: number; 
   const mine = [...new Set([head.stdout.trim(), ...own])].filter((sha) => /^[0-9a-f]{40,64}$/.test(sha));
   const known = mine.filter((sha) => listed.has(sha));
   for (const sha of known) git.relied?.(repo, sha);
-  // w10897: a clone of every branch (a bare one with thousands) names too many commits for one command line, 32,767 characters on
-  // Windows. Then its refs at a listed commit are left out as a pattern that names only the others.
-  let missing = count;
-  if (known.length > SHAS_AT_ONCE) {
-    const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
-    if (refs.code !== 0) return { n: -1 };
-    const others = lines(refs.stdout).map((l) => l.split(' ') as [string, string]).filter(([sha]) => !listed.has(sha)).map(([, ref]) => ref);
-    const tips = mine.filter((sha) => !listed.has(sha));
-    if (others.length > SHAS_AT_ONCE || tips.length > SHAS_AT_ONCE) return { n: -1 };
-    if (!tips.length) return { n: 0 };
-    missing = async (saved) => {
-      // Not --all, which means HEAD too: a detached one may hold what is missing.
-      const r = await git(repo, ['rev-list', '--count', ...tips, '--not', '--remotes', ...others.map((ref) => `--exclude=${ref}`), '--glob=refs/*', ...saved]);
-      return r.code === 0 && /^\d+$/.test(r.stdout.trim()) ? Number(r.stdout.trim()) : -1;
-    };
-  }
-  const n = await missing(known.length > SHAS_AT_ONCE ? [] : known);
+  const n = await count(known);
   if (n <= 0) return { n };
   const asked = await savedOnGithub(repo, git, mine.filter((sha) => !listed.has(sha)), known, there);
-  return { n: asked.saved.length ? await missing([...(known.length > SHAS_AT_ONCE ? [] : known), ...asked.saved]) : n, ...(asked.why ? { why: asked.why } : {}) };
+  return { n: asked.saved.length ? await count([...known, ...asked.saved]) : n, ...(asked.why ? { why: asked.why } : {}) };
 }
 
 /** What a remote lists now: each ref's commit, and its default branch. `slug`: it is on GitHub. */
