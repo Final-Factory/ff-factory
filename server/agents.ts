@@ -12688,19 +12688,19 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               request_done: z.string().optional().describe('"w123": when that request closes as done. Declined or cancelled: dropped, and you are told.'),
             })
             .optional()
-            .describe("w830: record the action (approve, decline, or close with its note) as your person's decision that waits for this ONE checked fact, instead of doing it now. Only in a turn your person started with their own message, and only what they could do now. FF Factory carries it out by itself when the fact is met and tells you; never if it can no longer be met. Needs words."),
+            .describe("Record the action (approve, decline, or close with its note) as your person's decision that waits for this ONE checked fact, instead of doing it now. Only in a turn your person started with their own message, and only what they could do now. FF Factory carries it out by itself when the fact is met and tells you; never if it can no longer be met. Needs words."),
           words: z.string().max(500).optional().describe("With when: your person's own words for the decision, quoted verbatim from a message of theirs here (\"Close w811 as a duplicate once 1314 is merged\"). Kept with it and checked against their messages. Also after a relayed message joined their turn: their words for this change, verbatim."),
           expires_days: z.number().int().min(1).max(60).optional().describe('With when: dropped unmet after this many days, your person told (default 14).'),
           disk_cleanup: z.string().optional().describe('Machine id; "" clears (w3328).'),
-          main_clone: z.union([z.string(), z.literal(false)]).optional().describe("A machine id (\"m5\"): grant the request's workers on that machine work in its main clone (quit its editor cleanly, back up, fetch and checkout, reopen Unity; nothing else), as request_work main_clone does. Only your person's own request, never one from the intake, and only in a turn they started with their own words, when they asked for work in that clone. false takes it back. A running worker gets it with its next message (message_agent)."),
-          load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('w11163: a machine id: your owner\'s own yes lets this one request\'s load test onto it despite noLoadTests, until it closes. words: their whole message or card answer, verbatim: a plain yes naming (or answering a question that names) the request, computer and load test. false: takes it back, as soon as they say no.'),
-          heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('w11267: the same for its heavy work on a computer whose noNewHeavyWork is on ("May w5 run its heavy work on beast?").'),
+          main_clone: z.union([z.string(), z.literal(false)]).optional().describe("A machine id (\"m5\"): grant the request's workers on that machine work in its main clone (quit its editor cleanly, back up, fetch and checkout, reopen Unity; nothing else). Only your person's own request, never one from the intake, and only in a turn they started with their own words, when they asked for work in that clone. false takes it back. A running worker gets it with its next message (message_agent)."),
+          load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('A machine id: your owner\'s own yes lets its load test in despite noLoadTests until it closes. words: their whole message or card answer, verbatim, naming (or answering one naming) request, computer and load test. false: takes it back.'),
+          heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('The same for "heavy work" (noNewHeavyWork).'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
           ledger_read: z.boolean().optional().describe("true: the request's workers may list and read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only; never a request from the intake."),
           hold: z
             .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(10).optional() })
             .optional()
-            .describe("w5895: a machine hold (or lift) your person asked for, their words in words; say held only once its read-back says HELD."),
+            .describe("A machine hold (or lift) your person asked for, their words in words; say held only once its read-back says HELD."),
           report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541: its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one in this turn (w5223); false takes it back.'),
           subjects: z
             .array(z.string())
