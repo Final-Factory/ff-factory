@@ -621,6 +621,21 @@ test('w11392: a cancelled culprit.yml run gets a plain log line without "A perso
   assert.ok(did.some((d) => d.includes('run 174: cancelled, nobody told')), `expected cancelled line, got: ${did.join('; ')}`);
 });
 
+test('w11392: a culprit.yml run cancelled while queued (HTTP 404 job log) settles as cancelled without retrying', async (t) => {
+  const { people, gh, make } = setup(t);
+  const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  gh.lists.set('culprit.yml', [run(175, { status: 'completed', conclusion: 'cancelled', updatedAt: ago(2) })]);
+  gh.logs.set(175, new Error('gh api --allow-escape-sequences: gh: HTTP 404'));
+  const w = make();
+  const did = await w.tick();
+  assert.equal(people.length, 0, `cancelled queued culprit run must not alert ops: ${people.map((p) => p.text).join('\n')}`);
+  assert.ok(did.some((d) => d.includes('run 175: cancelled, nobody told')), `expected cancelled line, got: ${did.join('; ')}`);
+  // Marked seen so subsequent polls do not retry the 404 job log.
+  const callsBefore = gh.calls.filter((c) => c.startsWith('log ')).length;
+  await w.tick();
+  assert.equal(gh.calls.filter((c) => c.startsWith('log ')).length, callsBefore);
+});
+
 test('w8162 review: the jobs of a ci.yml run are read once per change of the run, and culprit.yml only while a culprit may be due', async (t) => {
   const { people, gh, make } = setup(t);
   const jobsReads = () => gh.calls.filter((c) => c.startsWith('jobs ')).length;

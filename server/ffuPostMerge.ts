@@ -393,13 +393,22 @@ export class FfuPostMergeWatch {
         this.readOk(`log ${run.id}`);
         this.logMissingAt.delete(run.id);
       } catch (e) {
-        // Read again at the next look, or in an hour when the run is long over and GitHub has no such log.
-        if (now - Date.parse(run.updatedAt) > MISSING_LOG_MS && /\bHTTP (?:404|410)\b/.test((e as Error).message)) {
-          this.logMissingAt.set(run.id, now);
-          if (this.logMissingAt.size > KEEP_SEEN) this.logMissingAt.delete(this.logMissingAt.keys().next().value as number);
+        // w11392: a culprit run cancelled while queued has no job log on GitHub (HTTP 404/410); after a brief grace window
+        // for log upload, route it as a cancelled run with no verdict instead of retrying HTTP 404 for 48 hours.
+        const isMissing = /\bHTTP (?:404|410)\b/.test((e as Error).message);
+        if (run.conclusion === 'cancelled' && isMissing && now - Date.parse(run.updatedAt) >= 60_000) {
+          this.readOk(`log ${run.id}`);
+          this.logMissingAt.delete(run.id);
+          log = '';
+        } else {
+          // Read again at the next look, or in an hour when the run is long over and GitHub has no such log.
+          if (now - Date.parse(run.updatedAt) > MISSING_LOG_MS && isMissing) {
+            this.logMissingAt.set(run.id, now);
+            if (this.logMissingAt.size > KEEP_SEEN) this.logMissingAt.delete(this.logMissingAt.keys().next().value as number);
+          }
+          this.readFailed(`log ${run.id}`, `the ${CULPRIT_JOB} job log of run ${run.id}`, e);
+          continue;
         }
-        this.readFailed(`log ${run.id}`, `the ${CULPRIT_JOB} job log of run ${run.id}`, e);
-        continue;
       }
       // No culprit job (a run from before it, a tag) or one skipped (the post-merge checks were green): nothing to read.
       if (log === undefined || log === JOB_SKIPPED) {
