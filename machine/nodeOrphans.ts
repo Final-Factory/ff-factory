@@ -155,16 +155,19 @@ export function cgroupOf(pid: number): string {
 
 /** `e`, and when it names no session or person, the session its test run or (Linux) its agent scope names, marked `by`. */
 export function withOwner({ owner, ...e }: ProcEnv, cgroup?: () => string): ProcEnv {
-  if (e.session || e.person) return e;
+  if (e.person) return e;
+  const inScope = cgroup && scopeSession(cgroup());
+  // A shared program (a tmux server) hands one worker's environment to what another starts: said, so it is kept.
+  const other = (x: ProcEnv): ProcEnv => (inScope && inScope !== x.session ? { ...x, inScope } : x);
+  if (e.session) return other(e);
   if (owner) {
     try {
       const [session, machine, root, scope, run, sandbox] = owner.split(',').map((x) => decodeURIComponent(x));
-      if (session) return { ...e, session, by: 'test', ...(machine ? { machine } : {}), ...(root ? { root } : {}), ...(scope ? { scope } : {}), ...(run ? { run } : {}), ...(sandbox ? { sandbox } : {}) };
+      if (session) return other({ ...e, session, by: 'test', ...(machine ? { machine } : {}), ...(root ? { root } : {}), ...(scope ? { scope } : {}), ...(run ? { run } : {}), ...(sandbox ? { sandbox } : {}) });
     } catch {
       // not one of ours
     }
     return e;
   }
-  const session = cgroup && scopeSession(cgroup());
-  return session ? { ...e, session, by: 'scope' } : e;
+  return inScope ? { ...e, session: inScope, by: 'scope' } : e;
 }

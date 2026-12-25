@@ -45,8 +45,8 @@ const orphans = (l: Layout, session = '8d8cbd98'): P[] => {
 };
 const daemon = (l: Layout): P => ({ pid: 100, ppid: l.init.pid, cmd: `${l.node} ${at(l, 'daemon', 'app', 'machine', 'daemon.ts')} ${at(l, 'daemon', 'daemon.json')}`, name: 'node.exe' });
 
-function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: string[]; resumable?: string[]; own?: string; ready?: boolean; pause?: string; ciFails?: boolean; scope?: string; root?: string; timedRun?: string } = {}) {
-  const st = { procs: [l.init, daemon(l), ...extra], now: 1_000 * 60 * MIN, live: new Set(o.live ?? []), signals: [] as string[], logs: [] as string[], events: [] as string[] };
+function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: string[]; resumable?: string[]; own?: string; ready?: boolean; pause?: string; ciFails?: boolean; scope?: string; root?: string; timedRun?: string; /** 0: the real one. */ grace?: number } = {}) {
+  const st = { procs: [l.init, daemon(l), ...extra], now: 1_000 * 60 * MIN, live: new Set(o.live ?? []), signals: [] as string[], logs: [] as string[], events: [] as string[], open: new Map((o.resumable ?? []).map((id) => [id, 'a request still waits for it'])) };
   const deps: LeftoverDeps = {
     platform: l.platform,
     machineId: 'biscuit',
@@ -54,7 +54,7 @@ function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: strin
     envOf: async (pids) => new Map(st.procs.filter((p) => pids.includes(p.pid) && p.env && !p.unread).map((p) => [p.pid, p.env!])),
     inspect: async (pids) => st.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.born ?? 1, cpuMs: ((p.busy ?? 0) * st.now) / MIN })),
     sessionLive: (id) => st.live.has(id),
-    sessionKnown: () => true,
+    sessionKnown: (id) => id !== 'stranger',
     resumable: (id) => (o.resumable ?? []).includes(id),
     wakeAt: () => undefined,
     liveSandboxes: () => new Set(),
@@ -84,6 +84,8 @@ function machine(l: Layout, extra: P[], o: { mode?: NodeOrphanMode; live?: strin
       return { ci: new Set(of.filter((p) => p.ci).map((p) => p.pid)), unread: new Set(of.filter((p) => p.unread).map((p) => p.pid)) };
     },
     ownSession: () => o.own,
+    notClosed: (id) => st.open.get(id),
+    ...(o.grace === undefined ? { closedGraceMs: 2 * MIN } : o.grace ? { closedGraceMs: o.grace } : {}),
     ...(o.scope ? { scope: o.scope } : {}),
     ...(o.root ? { root: o.root } : {}),
     timedRunLive: (id) => id === o.timedRun,
@@ -181,11 +183,15 @@ test('w11174: kept while CI marks cannot be read, before the welcome, for the da
     await m.looks(30);
     assert.deepEqual(m.st.signals, [], JSON.stringify(o));
   }
-  // A request still waits for the worker: ten minutes, not two.
-  const m = machine(LINUX, orphans(LINUX), { mode: 'end', resumable: ['8d8cbd98'] });
-  await m.looks(9);
+  // A request still waits for the worker: kept however long that takes, and its grace starts when it closes.
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end', resumable: ['8d8cbd98'], grace: 0 });
+  await m.looks(300);
   assert.deepEqual(m.st.signals, []);
-  await m.looks(3);
+  assert.equal(m.st.logs.filter((x) => /kept pid 3745131 .*is stopped, not closed: a request still waits for it/.test(x)).length, 1, m.st.logs.join('\n'));
+  m.st.open.clear();
+  await m.looks(20);
+  assert.deepEqual(m.st.signals, [], 'closed 19 minutes');
+  await m.looks(2);
   assert.equal(m.st.signals.length, 2);
 });
 
@@ -242,7 +248,10 @@ const keptCases: [string, P[], Parameters<typeof machine>[2]?][] = [
   ['no root in its environment', [lone(LINUX, { env: { ...env('gone1'), scope: 'hub' } })], { scope: 'hub', root: '/home/u/ffw' }],
   ['its own work', [lone(LINUX, { busy: 5_000 })]],
   ['a daemon by a relative path below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'node machine/daemon.ts cfg.json', env: env('gone1') }]],
-  ['work below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'cc1', busy: 5_000 }]],
+  ['work below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'cc1', env: env('gone1'), busy: 5_000 }]],
+  ['a helper of no session below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'helper' }]],
+  ['an agent scope of another worker', [lone(LINUX, { env: { ...env('gone1'), inScope: 'live1' } })]],
+  ['a session this daemon does not know', [lone(LINUX, { env: env('stranger') })]],
 ];
 test('w11174: kept in mode end by any one of its kin, its scope or its work', async () => {
   for (const [what, procs, o] of keptCases) {
@@ -251,8 +260,8 @@ test('w11174: kept in mode end by any one of its kin, its scope or its work', as
     assert.deepEqual(m.st.signals.filter((x) => x.endsWith(' 500')), [], what);
     assert.equal(m.st.logs.filter((x) => x.includes('kept pid 500 ')).length, 1, `${what}\n${m.st.logs.join('\n')}`);
   }
-  // The same process with nothing to keep it, its scope and root said, and a helper of no session below it, is ended.
-  const m = machine(LINUX, [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw', scope: 'hub' } }), { pid: 501, ppid: 500, cmd: 'helper' }], { mode: 'end', scope: 'hub', root: '/home/u/ffw' });
+  // The same process with nothing to keep it, its scope and root said, is ended.
+  const m = machine(LINUX, [lone(LINUX, { env: { ...env('gone1'), root: '/home/u/ffw', scope: 'hub' } })], { mode: 'end', scope: 'hub', root: '/home/u/ffw' });
   await m.looks(9);
   assert.deepEqual(m.st.signals, ['SIGTERM 500']);
 });
@@ -316,14 +325,44 @@ test('w11174: a waiting script with a new short child each minute is at work, an
     await m.looks(1);
   }
   assert.deepEqual(m.st.signals, []);
-  // A clock already run out, and a process started later under the same stopped session.
-  const r = machine(LINUX, [lone(LINUX)], { mode: 'log', resumable: ['gone1'] });
+  // A clock already run out, and a process started later under the same closed session.
+  const r = machine(LINUX, [lone(LINUX)], { mode: 'log', grace: 10 * MIN });
   await r.looks(20);
   r.st.procs.push(lone(LINUX, { pid: 502, cmd: `${NODE} --test later.ts`, born: r.st.now }));
   await r.looks(9);
   assert.ok(!r.st.logs.some((x) => x.includes('would end pid 502 ')));
   await r.looks(4);
   assert.ok(r.st.logs.some((x) => x.includes('would end pid 502 ')));
+});
+
+test('w11174: a worker given work again just before SIGTERM, or between it and SIGKILL, keeps what still runs', async () => {
+  const d = (m: ReturnType<typeof machine>) => (m.reaper as unknown as { d: LeftoverDeps }).d;
+  // Reopened while the last listing is taken; mode log says so and does not say "would end".
+  for (const mode of ['end', 'log'] as const) {
+    const a = machine(LINUX, [lone(LINUX)], { mode });
+    d(a).freshProcs = async () => {
+      a.st.open.set('gone1', 'it has a check-in set');
+      return d(a).procs();
+    };
+    await a.looks(30);
+    assert.deepEqual(a.st.signals, []);
+    assert.ok(!a.st.logs.some((x) => x.includes('would end')), a.st.logs.join('\n'));
+  }
+  // SIGTERM does not end it; the worker comes back, or nothing changes, in the seconds before SIGKILL.
+  for (const back of [true, false]) {
+    const b = machine(LINUX, [lone(LINUX)], { mode: 'end' });
+    d(b).kill = (pid, sig) => void b.st.signals.push(`${sig} ${pid}`);
+    d(b).sleep = async () => void (back && b.st.live.add('gone1'));
+    await b.looks(9);
+    assert.deepEqual(b.st.signals, back ? ['SIGTERM 500'] : ['SIGTERM 500', 'SIGKILL 500']);
+  }
+});
+
+test('w11174: with nothing that says a worker is closed, nothing is ended', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
+  delete (m.reaper as unknown as { d: LeftoverDeps }).d.notClosed;
+  await m.looks(60);
+  assert.deepEqual(m.st.signals, []);
 });
 
 test('w11174: programs of no worker that come and go leave no line each', async () => {
@@ -363,7 +402,7 @@ test('w11174: the look itself decides the same in every mode', async () => {
     ended += base.signals.length;
     assert.deepEqual(await play('log'), base, `table ${i}`);
   }
-  assert.ok(ended > 100 && judged > 50, `the tables exercise both: ${ended} signals, ${judged} would end`);
+  assert.ok(ended > 100 && judged > 30, `the tables exercise both: ${ended} signals, ${judged} would end`);
 });
 
 test('w11174: real processes: a planted orphan and its child are ended, one with a CI marker and one of a live worker stay', { skip: process.platform === 'win32' }, async () => {
@@ -501,7 +540,8 @@ test('w11174: on Linux the agent scope names the worker of a process that names 
   assert.equal(scopeSession(cg(scopeUnit('agent', '8d8cbd98'))), '8d8cbd98');
   assert.deepEqual(withOwner({}, () => cg('ffw-agent-8d8cbd98-mx1.scope')), { session: '8d8cbd98', by: 'scope' });
   assert.equal(withOwner({ person: 'p' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')).session, undefined);
-  assert.equal(withOwner({ session: 'own' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')).session, 'own');
+  assert.deepEqual(withOwner({ session: 'own' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')), { session: 'own', inScope: '8d8cbd98' });
+  assert.deepEqual(withOwner({ session: '8d8cbd98' }, () => cg('ffw-agent-8d8cbd98-mx1.scope')), { session: '8d8cbd98' });
 
   const byScope: ProcEnv = { session: 'gone1', by: 'scope' };
   const o = { mode: 'end' as const, scope: 'hub', root: '/home/u/ffw' };
