@@ -1,0 +1,1 @@
+- Clean-up: a closed worker's throwaway test repository with a git worktree beside it is now set aside too, as the folder that holds both, and deleted after 30 days like the others (w11265).
