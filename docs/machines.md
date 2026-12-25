@@ -2717,7 +2717,7 @@ A dictated message counts. The computer must be connected to the portal by that 
   it and every use of it are logged on the request, a use as `let onto <computer> (noLoadTests on) by <owner>'s own yes of ...`.
 - It lifts noLoadTests for placement only. noBuildWork and noGpuWork still hold, the setting stays on for all other work, and
   the shell guard on the computer still refuses to launch a load test, for this request's worker too.
-- A refused placement says how a yes is recorded (`LOAD_TEST_YES_HOW`). Tests: `server/w11163LoadTestYes.test.ts`.
+- A refused placement says how a yes is recorded (`LOAD_TEST_YES_HOW`). When an owner answers a `noLoadTests` `[needs you]` question about one request and one computer (such as `"Allow on BEAST"` on a card), the portal looks across all of that owner's chats (project and portal) and records `loadTestYes` for that exact request and computer (w11335). Briefs that forbid load tests (`"load-test nothing"`, `"no load tests"`, `"never run a load test"`) pass placement; unclear, double-negated, or mixed ban+request briefs stay refused. Tests: `server/w11163LoadTestYes.test.ts`, `server/w11335NoLoadTestsNegation.test.ts`.
 
 Where they apply (`barredWorkOf` checks noBuildWork, then noGpuWork, then noLoadTests; `kindBarOf` for a kind of work):
 game room (`busyReasons`: noBuildWork or noGpuWork), `unfitWhy` (the capacity lines and room fit), timed placement and the
