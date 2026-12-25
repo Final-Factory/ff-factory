@@ -17,7 +17,8 @@ import { redactSecrets } from './secrets.ts';
 import { readDiscordConfig, type DiscordConfig } from './discordConfig.ts';
 import { FileTail, cleanLine, eventsFileOf, parseEventLine, type CliEvent } from './maxEvents.ts';
 import type { MaxEvent, MaxInboundChannel, MaxInboundItem, MaxSummary, SessionInfo } from '../shared/types.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import type { RawThread } from './bugThreads.ts';
 
@@ -209,12 +210,9 @@ export class MaxManager {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
     if (this.tail) this.data.offset = this.tail.position;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('max: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('max: could not save its state:', e.message);
+    });
   }
 
   private changed() {

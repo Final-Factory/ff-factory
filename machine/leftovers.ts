@@ -123,6 +123,8 @@ export const LEFTOVER = {
   TERM_WAIT_MS: 5_000,
   STUCK_RETRY_MS: 60 * MIN,
   LOOK_EVERY_MS: MIN,
+  /** w11355: how often nodePass logs a one-line heartbeat summary so silence does not hide whether the check ran. */
+  NODE_SUMMARY_EVERY_MS: 60 * MIN,
   /**
    * w6737: on how many looks in a row a game must be no worker's before it counts as a person's (machine/personPlay.ts).
    * One look is not enough: a dying game (Windows shows an exiting process's name with no command line) and the first
@@ -622,6 +624,8 @@ export class LeftoverReaper {
   /** w11174: the ones of the last look that no worker of this daemon started, and the last failure said. */
   private nodeForeign = new Set<string>();
   private nodeFailure?: string;
+  /** w11355: when nodePass last logged its hourly summary line. */
+  private nodeSummaryAt?: number;
   private busy?: Promise<Ended[]>;
   private lastLook = 0;
   private players: PlayerLine[] = [];
@@ -1099,12 +1103,18 @@ export class LeftoverReaper {
    */
   private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>, protKeys: string[]): Promise<Ended[]> {
     const d = this.d;
+    const maybeSummarize = (at: number, candidates: number, stoppedCount: number, dueCount: number) => {
+      if (this.nodeSummaryAt !== undefined && at >= this.nodeSummaryAt && at - this.nodeSummaryAt < LEFTOVER.NODE_SUMMARY_EVERY_MS) return;
+      this.nodeSummaryAt = at;
+      d.log(`leftovers: daemon's node (FF_NODE_ORPHANS=${mode}): summary: ${candidates} candidate(s), ${stoppedCount} stopped-worker, ${dueCount} due (w11174)`);
+    };
     if (!byNode.length) {
       this.nodeClosed.clear();
       this.nodeLooks.clear();
       this.nodeForeign.clear();
       this.nodeStuck.clear();
       this.nodeOrphanSaid.clear();
+      maybeSummarize(d.now(), 0, 0, 0);
       return [];
     }
     const procs = await d.procs();
@@ -1311,6 +1321,7 @@ export class LeftoverReaper {
       const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
       if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) due.push({ c, why: `its worker was seen closed ${ago(now - closedAt)} ago and nothing waits for it` });
     }
+    maybeSummarize(now, byNode.length, stopped.length, due.length);
     if (!due.length) return [];
 
     const trees = new Map(due.map(({ c }) => [c.p.pid, treeOf(c.p.pid, procs, facts)]));

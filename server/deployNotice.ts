@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { prsInMessages, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { gitExecFileSync } from './safeGit.ts';
 import type { RestartRequest } from './restart.ts';
@@ -156,7 +157,9 @@ export class DeployNotice {
   }
 
   private save() {
-    writeJsonDurable(this.file, this.state, { indent: 2, generations: 0 });
+    saveJsonSoon(this.file, this.state, { indent: 2, generations: 0 }, (e) => {
+      this.log(`could not save its state: ${e.message}`);
+    });
   }
 
   private post(text: string): string[] {

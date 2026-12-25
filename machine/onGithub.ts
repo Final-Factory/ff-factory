@@ -88,6 +88,10 @@ export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, pe
 /** `<commit> <tip it is an ancestor of>`, oldest first. */
 const ancestors = new Set<string>();
 let kept: string | undefined;
+/** The appends to `kept`, one after the other, off the event loop: one of 42 characters held BEAST's daemon for 13 s (w11127). */
+let keeping: Promise<void> = Promise.resolve();
+/** Resolves once every pair remembered so far is in the file, or could not be written. */
+export const ancestorsKept = (): Promise<void> => keeping;
 const add = (pair: string): void => {
   ancestors.add(pair);
   for (const k of ancestors) {
@@ -97,12 +101,10 @@ const add = (pair: string): void => {
 };
 const remember = (sha: string, tip: string): void => {
   add(`${sha} ${tip}`);
-  try {
-    // Starts with a line end too, so a line that a crash cut off spoils no other.
-    if (kept) fs.appendFileSync(kept, `\n${sha} ${tip}\n`);
-  } catch {
-    // It is asked again after a restart.
-  }
+  const file = kept;
+  if (!file) return;
+  // Starts with a line end too, so a line that a crash cut off spoils no other. One not written is asked again after a restart.
+  keeping = keeping.then(() => fs.promises.appendFile(file, `\n${sha} ${tip}\n`)).catch(() => undefined);
 };
 /** Forgets all, and which file it was kept in. */
 export const forgetAncestors = (): void => {

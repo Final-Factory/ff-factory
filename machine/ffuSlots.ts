@@ -368,12 +368,20 @@ export function writeFfuSlotCount(root: string, count: number): void {
   if (liveCountFile(root) !== count) writeFresh(ffuSlotCountFile(root), `${JSON.stringify({ count })}\n`, true);
 }
 
+const countInFile = (text: string) => ffuSlotCountIn((JSON.parse(text) as { count?: unknown }).count);
+
 function liveCountFile(root: string): number | undefined {
   try {
-    return ffuSlotCountIn((JSON.parse(fs.readFileSync(ffuSlotCountFile(root), 'utf8')) as { count?: unknown }).count);
+    return countInFile(fs.readFileSync(ffuSlotCountFile(root), 'utf8'));
   } catch {
     return undefined;
   }
+}
+
+/** liveFfuSlotMax for the daemon, off its event loop (w11127): this small file's read took 28.5 s on BEAST. */
+export async function liveFfuSlotMaxLater(root: string): Promise<number> {
+  const count = await fs.promises.readFile(ffuSlotCountFile(root), 'utf8').then(countInFile).catch(() => undefined);
+  return count ?? FFU_SLOTS_DEFAULT_MAX;
 }
 
 /** w10899: how many slots this computer may have now: the file, else what the run was started with (FF_FFU_SLOTS_MAX), else the default. */

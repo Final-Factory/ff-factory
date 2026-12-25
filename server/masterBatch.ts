@@ -29,7 +29,8 @@ import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { autoApproveProblem, capProblem, cleanBlock, cleanLine, intakeSettings } from './intakeRules.ts';
@@ -664,12 +665,9 @@ export class MasterBatchWatch {
     this.data.baselined = this.data.baselinedOn.includes(BRANCH);
     const keys = Object.keys(this.data.filed);
     if (keys.length > KEEP_FILED) for (const k of keys.sort((a, b) => this.data.filed[a].at.localeCompare(this.data.filed[b].at)).slice(0, keys.length - KEEP_FILED)) delete this.data.filed[k];
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('master batch: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('master batch: could not save its state:', e.message);
+    });
   }
 
   /** What one look did, a line each (for the tests and the log). */

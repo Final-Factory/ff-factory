@@ -4,6 +4,7 @@ import { bus, emit, type Store } from './store.ts';
 import type { SessionHandle, SessionManager, TurnEndMeta } from './sessions.ts';
 import type { DelegationRequest, NotifyKind, NotifyPrefs, Requester, ServerEvent, SessionInfo, StandingAgent, StandingRun, WorkItem } from '../shared/types.ts';
 import { checkArray, isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { addSecretValues, redactValue } from './secrets.ts';
 
@@ -225,7 +226,9 @@ export class Notifier {
   }
 
   private save() {
-    writeJsonDurable(this.file, this.subs, { indent: 2, mode: 0o600 });
+    saveJsonSoon(this.file, this.subs, { indent: 2, mode: 0o600 }, (e) => {
+      console.warn('notify: could not save subscriptions:', e.message);
+    });
   }
 
   // ---------------------------------------------------------------- delivery
