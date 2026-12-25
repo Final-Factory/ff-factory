@@ -352,7 +352,22 @@ export function cancelOf(s: CiQueueState | undefined, ref: string, head: string 
 
 /** The held-back entry a remembered cancel stands for. */
 export function entryOf(x: CiQueueCancel): CiQueueEntry {
-  return { ref: x.ref, head: x.head, run: x.run, since: x.since, why: 'queue' };
+  return { ref: x.ref, head: x.head, run: x.run, since: x.since, why: x.why ?? 'queue' };
+}
+
+/**
+ * w11352: whether a cancelled CI reading (`cancelId`, e.g. `runs:5003/1`) matches the run FF Factory cancelled (`run`).
+ * Returns true when `run` is 0 (`lostHold`) or `cancelId` carries no run IDs (statusCheckRollup or tests); returns false
+ * when `cancelId` names specific run IDs and none of them is `run` (a different run on the same head cancelled by a person or time limit).
+ */
+export function matchesCancelledRun(run: number, cancelId: string | undefined): boolean {
+  if (!run || !cancelId?.startsWith('runs:')) return true;
+  const ids = cancelId
+    .slice(5)
+    .split(',')
+    .map((part) => Number(part.split('/')[0]))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return !ids.length || Math.max(...ids) === run;
 }
 
 export function sameSha(a: string, b: string): boolean {

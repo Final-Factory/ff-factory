@@ -4,7 +4,7 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, matchesCancelledRun, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
 import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, orgRunners, prFilePaths, prHead, prOfRun, prsMergeable, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
@@ -139,19 +139,23 @@ export class CiQueueWatch {
    * The text a CI wait on `ref` at `head` reads instead of its run's cancel (or its missing run, once admitted), or undefined:
    * not held back, or the queue's looks keep failing (fail open: the cancel then reads as a cancel and wakes its worker).
    */
-  hold(ref: string, head: string | undefined, read: { cancelled?: true; none?: boolean; done: boolean } | undefined): string | undefined {
+  hold(ref: string, head: string | undefined, read: { cancelled?: true; none?: boolean; done: boolean; head?: string; cancelId?: string } | undefined): string | undefined {
     const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
     if (!c || c.queue.mode !== 'on') return undefined;
     const s = this.d.ledger.getCiQueue(c.repo);
     if (!queueAlive(this.failing.get(c.repo))) return undefined;
+    const h = head || read?.head;
     const order = (this.orders.get(c.repo) ?? []).map((x) => x.ref);
-    const p = placeOf(s, ref, head, order.length ? order : undefined);
+    const p = placeOf(s, ref, h, order.length ? order : undefined);
     if (!p) {
-      // w10624: no entry, but the queue cancelled this very run (its wait went and was set again): the next look re-queues it.
-      const x = read?.cancelled && (cancelOf(s, ref, head) ?? this.lostHold(c, s, ref, head));
-      return x ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
+      // w10624 / w11352: no entry, but FF Factory (the queue or a trunk hold) cancelled this very run (its wait went and
+      // was set again, or moved to another grouped request): the next look re-queues it. A different run on the same head
+      // cancelled by a person or time limit does not match and wakes its worker.
+      const x = read?.cancelled ? (cancelOf(s, ref, h) ?? this.lostHold(c, s, ref, h)) : undefined;
+      return x && matchesCancelledRun(x.run, read?.cancelId) ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
     }
     if (p.entry.conflict) return undefined;
+    if (read?.cancelled && !matchesCancelledRun(p.entry.run, read.cancelId)) return undefined;
     // Held back: its run reads cancelled. Admitted: the re-run or the merged head's run may not be read yet. w10890: a read
     // that failed says nothing against the queue's own cancel, so a held-back wait stays one (two failed backstop reads 15
     // min apart read as "could not read CI for 15 min" and cleared it).
@@ -296,7 +300,7 @@ export class CiQueueWatch {
     for (const e of s.entries) {
       if (e.admittedAt || e.conflict) continue;
       forget(e.ref);
-      s.cancelled.push({ ref: e.ref, head: e.head, run: e.run, since: e.since, at: iso(now) });
+      s.cancelled.push({ ref: e.ref, head: e.head, run: e.run, since: e.since, at: iso(now), ...(e.why && e.why !== 'queue' ? { why: e.why } : {}) });
     }
     // 1. Admitted entries: the merged head is picked up, a run seen started ends the entry, one never seen is dropped.
     for (const e of [...s.entries]) {
@@ -314,21 +318,38 @@ export class CiQueueWatch {
       const run = runs.find((r) => r.head_sha && sameSha(r.head_sha, e.head) && workflowOf(r) === c.gateWorkflow);
       if ((run && run.status === 'in_progress') || (!run && age > ADMIT_DROP_MS) || (!run && age > ADMIT_GRACE_MS && !(e.how === 'merged' && e.from && sameSha(e.head, e.from)))) s.entries = s.entries.filter((x) => x !== e);
     }
+    // w11352: a wait set without `head` (e.g. after a grouped request moves between workers) still matches a queue entry or
+    // self-cancelled run if the pull request's current head on GitHub is the same commit.
+    const headOf = new Map<string, string>();
+    for (const w of waits) {
+      if (w.head) continue;
+      const k = w.ref.toLowerCase();
+      if (headOf.has(k)) continue;
+      const known = s.entries.some((e) => e.ref.toLowerCase() === k && !e.conflict) || s.cancelled.some((x) => x.ref.toLowerCase() === k);
+      if (!known) continue;
+      const h = (await prHead(gh, c, w.pr).catch(() => undefined))?.head;
+      if (h) headOf.set(k, h);
+    }
+    const waitHead = (w: CiQueueWait) => w.head ?? headOf.get(w.ref.toLowerCase());
     // 2. Entries whose wait is gone (unblocked, closed, a new push) end; a conflict's entry stays until its next wait, for its place.
-    s.entries = s.entries.filter((e) => e.admittedAt || waits.some((w) => w.ref.toLowerCase() === e.ref.toLowerCase() && (e.conflict || (w.head && (sameSha(w.head, e.head) || (e.from && sameSha(w.head, e.from)))))));
+    s.entries = s.entries.filter((e) => e.admittedAt || waits.some((w) => {
+      const wh = waitHead(w);
+      return w.ref.toLowerCase() === e.ref.toLowerCase() && (e.conflict || (wh && (sameSha(wh, e.head) || (e.from && sameSha(wh, e.from)))));
+    }));
     // 3. The candidates: each wait's queued gate run, or its held-back entry.
     const cands: QueueCand[] = [];
     for (const w of waits) {
+      const wh = waitHead(w);
       let e = s.entries.find((x) => x.ref.toLowerCase() === w.ref.toLowerCase());
-      // w10624: a wait set again on a head whose run the queue cancelled gets its entry back, at the place of its first wait.
-      const mine = !dry && !e && !running(w.head ?? '') ? cancelOf(s, w.ref, w.head) : undefined;
+      // w10624 / w11352: a wait set again (or moved to another grouped request) on a head whose run FF Factory cancelled gets its entry back, at the place of its first wait.
+      const mine = !dry && !e && !running(wh ?? '') ? cancelOf(s, w.ref, wh) : undefined;
       if (mine) {
         e = entryOf(mine);
         s.entries.push(e);
-        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (the queue cancelled run ${e.run})`);
+        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why} cancelled run ${e.run})`);
       }
       const since = Math.min(Date.parse(w.at) || now, e ? Date.parse(e.since) || now : now);
-      if (e && !e.conflict && w.head && (sameSha(w.head, e.head) || (e.from && sameSha(w.head, e.from)))) {
+      if (e && !e.conflict && wh && (sameSha(wh, e.head) || (e.from && sameSha(wh, e.from)))) {
         const queued = gate.find((r) => r.status !== 'in_progress' && r.head_sha && sameSha(r.head_sha, e.head));
         cands.push({
           ref: w.ref,
@@ -479,6 +500,8 @@ export class CiQueueWatch {
         ...(hist ? { earlyWakes: hist.wakes, ...(hist.lastAt ? { lastEarlyWakeAt: hist.lastAt } : {}) } : {}),
       };
       s.entries = [...s.entries.filter((y) => y.ref.toLowerCase() !== x.ref.toLowerCase()), e];
+      forget(x.ref);
+      s.cancelled.push({ ref: e.ref, head: e.head, run: e.run, since: e.since, at: iso(now) });
       save();
       if (await cancelRun(gh, c, x.run)) s.counts!.deferred++;
       // Refused, or only its answer lost: the entry stays, for the run may yet read cancelled; the next look tries again, or

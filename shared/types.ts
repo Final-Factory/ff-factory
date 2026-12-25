@@ -3766,6 +3766,8 @@ export interface CiQueueCancel {
   since: string;
   /** The last look that held it back (forgotten CANCEL_MEMORY_MS later). */
   at: string;
+  /** w11352: why FF Factory cancelled it: 'queue' (absent) or a CI hold's id (e.g. 'ffu-trunk-5'). */
+  why?: string;
 }
 
 /** w9702: a repo's CI queue state (AppSettings.ciQueue). */
