@@ -1,4 +1,5 @@
 import { redactInPlace, redactValue } from './secrets.ts';
+import { runSliced, type Steps } from './slices.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import { fileWrites, withPending } from './writeLane.ts';
@@ -228,6 +229,28 @@ export function isDormantSession(s: SessionInfo): boolean {
   );
 }
 
+/**
+ * w11384: whether a stopped worker session holds no placement state on its own (not mid-turn/idle/error, no pending
+ * permissions, no queuedSend/wakeAt/wakeNote/queuedOn, no heldSince/releaseDue/preempted, and past its first turn).
+ * Unlike isDormantSession, this includes normal finished workers that never had placeReleased set (~10k+ in production);
+ * callers union in liveSessionIds, queuedSessionIds, and openWork.sessionIds when needed.
+ */
+export function isPlaceIdleSession(s: SessionInfo): boolean {
+  return (
+    s.kind === 'worker' &&
+    s.status === 'stopped' &&
+    !s.pendingPermissions?.length &&
+    !s.queuedSend &&
+    !s.queuedOn &&
+    !s.wakeAt &&
+    !s.wakeNote &&
+    !s.heldSince &&
+    !s.releaseDue &&
+    !s.preempted &&
+    (s.turns > 0 || !!s.sdkSessionId)
+  );
+}
+
 const BUF_OPEN_ARR_ITEM = Buffer.from('[\n    ', 'utf8');
 const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
 const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
@@ -244,6 +267,12 @@ export class Store {
   readonly leftoverSandboxes: Sandbox[] = [];
   /** w10825: non-dormant sessions (all orchestrators/standing/ops plus workers that may occupy/resume/hold a sandbox). */
   readonly activeSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions currently mid-turn (running, starting, waiting_permission) for O(live) countLive and placesWork. */
+  readonly midTurnSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions whose status is neither stopped nor error, for O(live) account live counts. */
+  readonly nonStoppedSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions that are not isPlaceIdleSession (excludes normal finished stopped workers without placeReleased). */
+  readonly placeHoldSessions = new Map<string, SessionInfo>();
   /** w10825: sessions with openAsks (for BlockerWatch.personWakes without scanning all historical sessions). */
   readonly openAskSessions = new Map<string, SessionInfo>();
   /** w11384: sessions with movedAway or followUpOn (for benchPrioritiesNow without scanning ~15k dormant sessions). */
@@ -261,6 +290,8 @@ export class Store {
   assistantText?: (sessionId: string, text: string) => string;
   /** w10825: open and stalled (non-closed) work items, kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
   readonly openWork = new Map<string, WorkItem>();
+  /** w11384: work items carrying one or more ciHolds, kept in sync with `work` so allCiHolds avoids scanning ~11k work items. */
+  readonly ciHoldWork = new Map<string, WorkItem>();
   /** w10825: per-item revision counter bumped on every work.set, for page-connect hash caching. */
   readonly workItemRevs = new Map<string, number>();
   /** w10825: target workId -> Set of workIds merged into it, for O(1) Orchestrators.devLinksOf. */
@@ -303,6 +334,12 @@ export class Store {
         this.sessionBufCache.delete(id);
         if (isDormantSession(s)) this.activeSessions.delete(id);
         else this.activeSessions.set(id, s);
+        if (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission') this.midTurnSessions.set(id, s);
+        else this.midTurnSessions.delete(id);
+        if (s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+        else this.nonStoppedSessions.delete(id);
+        if (isPlaceIdleSession(s)) this.placeHoldSessions.delete(id);
+        else this.placeHoldSessions.set(id, s);
         if (s.openAsks?.length) this.openAskSessions.set(id, s);
         else this.openAskSessions.delete(id);
         if (s.movedAway || s.followUpOn) this.benchMarkSessions.set(id, s);
@@ -311,12 +348,18 @@ export class Store {
       (id) => {
         this.sessionBufCache.delete(id);
         this.activeSessions.delete(id);
+        this.midTurnSessions.delete(id);
+        this.nonStoppedSessions.delete(id);
+        this.placeHoldSessions.delete(id);
         this.openAskSessions.delete(id);
         this.benchMarkSessions.delete(id);
       },
       () => {
         this.sessionBufCache.clear();
         this.activeSessions.clear();
+        this.midTurnSessions.clear();
+        this.nonStoppedSessions.clear();
+        this.placeHoldSessions.clear();
         this.openAskSessions.clear();
         this.benchMarkSessions.clear();
       },
@@ -327,6 +370,8 @@ export class Store {
         this.workItemRevs.set(id, (this.workItemRevs.get(id) ?? 0) + 1);
         if (WORK_OPEN_SET.has(w.status) || w.status === 'stalled') this.openWork.set(id, w);
         else this.openWork.delete(id);
+        if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+        else this.ciHoldWork.delete(id);
         if (prev?.mergedInto && prev.mergedInto !== w.mergedInto) {
           const oldSet = this.mergedByTarget.get(prev.mergedInto);
           oldSet?.delete(id);
@@ -342,6 +387,7 @@ export class Store {
         this.workBufCache.delete(id);
         this.workItemRevs.delete(id);
         this.openWork.delete(id);
+        this.ciHoldWork.delete(id);
         if (prev.mergedInto) {
           const oldSet = this.mergedByTarget.get(prev.mergedInto);
           oldSet?.delete(id);
@@ -352,6 +398,7 @@ export class Store {
         this.workBufCache.clear();
         this.workItemRevs.clear();
         this.openWork.clear();
+        this.ciHoldWork.clear();
         this.mergedByTarget.clear();
       },
     );
@@ -1006,6 +1053,47 @@ export class Store {
     return fs.existsSync(f) || fs.existsSync(`${f}.gz`) || fs.existsSync(f); // again: see textOnDisk
   }
 
+  /** w11384: read the transcript folder's filenames once off the event loop (stems without .jsonl / .jsonl.gz). */
+  async transcriptIdsAsync(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(this.transcriptDir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+      throw e;
+    }
+    for (const n of names) {
+      if (n.endsWith('.jsonl')) ids.add(n.slice(0, -6));
+      else if (n.endsWith('.jsonl.gz')) ids.add(n.slice(0, -9));
+    }
+    return ids;
+  }
+
+  /** w11384: check whether `sessionId` has a transcript using a pre-fetched `transcriptIdsAsync()` set plus pending writes. */
+  hasTranscriptIn(onDisk: ReadonlySet<string>, sessionId: string): boolean {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    return onDisk.has(path.basename(f, '.jsonl'));
+  }
+
+  /** w11384: async check whether `sessionId` has a transcript on disk (plain or compressed), off the event loop. */
+  async hasTranscriptAsync(sessionId: string): Promise<boolean> {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    const exists = async (file: string) => {
+      try {
+        await fs.promises.access(file);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    return (await exists(f)) || (await exists(`${f}.gz`)) || (await exists(f));
+  }
+
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
   private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Set<string>; results: PrCreateResult[] }>();
 
@@ -1347,6 +1435,99 @@ export class Store {
     }
     out.push(n ? '\n}' : '{}');
     return out;
+  }
+
+  /**
+   * w11384: sliced self-check comparing kept indexes (midTurnSessions, nonStoppedSessions, placeHoldSessions,
+   * benchMarkSessions, ciHoldWork) against the authoritative maps. Each entry is checked atomically within one turn so
+   * yields between chunks never cause false positives; any drift logs a WARNING naming the session/work id and rebuilds
+   * the affected index from a full scan.
+   */
+  *auditIndexesSteps(chunkSize = 200): Steps<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    const diffs: { index: string; id: string; kind: 'missing' | 'extra' }[] = [];
+    const drifted = new Set<string>();
+    const check = (index: string, map: Map<string, unknown>, id: string, want: boolean) => {
+      const has = map.has(id);
+      if (want === has) return;
+      diffs.push({ index, id, kind: want ? 'missing' : 'extra' });
+      drifted.add(index);
+    };
+    const sids = [...this.sessions.keys()];
+    for (let i = 0; i < sids.length; i += chunkSize) {
+      const end = Math.min(sids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = sids[j];
+        const s = this.sessions.get(id);
+        if (!s) {
+          check('midTurnSessions', this.midTurnSessions, id, false);
+          check('nonStoppedSessions', this.nonStoppedSessions, id, false);
+          check('placeHoldSessions', this.placeHoldSessions, id, false);
+          check('benchMarkSessions', this.benchMarkSessions, id, false);
+          continue;
+        }
+        check('midTurnSessions', this.midTurnSessions, id, s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission');
+        check('nonStoppedSessions', this.nonStoppedSessions, id, s.status !== 'stopped' && s.status !== 'error');
+        check('placeHoldSessions', this.placeHoldSessions, id, !isPlaceIdleSession(s));
+        check('benchMarkSessions', this.benchMarkSessions, id, !!(s.movedAway || s.followUpOn));
+      }
+      if (end < sids.length) yield;
+    }
+    for (const [name, map] of [
+      ['midTurnSessions', this.midTurnSessions],
+      ['nonStoppedSessions', this.nonStoppedSessions],
+      ['placeHoldSessions', this.placeHoldSessions],
+      ['benchMarkSessions', this.benchMarkSessions],
+    ] as const) {
+      for (const id of map.keys()) {
+        if (!this.sessions.has(id)) {
+          diffs.push({ index: name, id, kind: 'extra' });
+          drifted.add(name);
+        }
+      }
+    }
+    yield;
+    const wids = [...this.work.keys()];
+    for (let i = 0; i < wids.length; i += chunkSize) {
+      const end = Math.min(wids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = wids[j];
+        const w = this.work.get(id);
+        check('ciHoldWork', this.ciHoldWork, id, !!(w && w.ciHolds?.length));
+      }
+      if (end < wids.length) yield;
+    }
+    for (const id of this.ciHoldWork.keys()) {
+      if (!this.work.has(id)) {
+        diffs.push({ index: 'ciHoldWork', id, kind: 'extra' });
+        drifted.add('ciHoldWork');
+      }
+    }
+    if (drifted.size) {
+      for (const d of diffs.slice(0, 20)) console.warn(`WARNING: index drift in Store.${d.index} for ${d.id} (${d.kind}); rebuilding from full scan (w11384)`);
+      if (diffs.length > 20) console.warn(`WARNING: Store index drift had ${diffs.length} total difference(s) across ${[...drifted].join(', ')} (w11384)`);
+      if (drifted.has('midTurnSessions') || drifted.has('nonStoppedSessions') || drifted.has('placeHoldSessions') || drifted.has('benchMarkSessions')) {
+        if (drifted.has('midTurnSessions')) this.midTurnSessions.clear();
+        if (drifted.has('nonStoppedSessions')) this.nonStoppedSessions.clear();
+        if (drifted.has('placeHoldSessions')) this.placeHoldSessions.clear();
+        if (drifted.has('benchMarkSessions')) this.benchMarkSessions.clear();
+        for (const [id, s] of this.sessions) {
+          if (drifted.has('midTurnSessions') && (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission')) this.midTurnSessions.set(id, s);
+          if (drifted.has('nonStoppedSessions') && s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+          if (drifted.has('placeHoldSessions') && !isPlaceIdleSession(s)) this.placeHoldSessions.set(id, s);
+          if (drifted.has('benchMarkSessions') && (s.movedAway || s.followUpOn)) this.benchMarkSessions.set(id, s);
+        }
+      }
+      if (drifted.has('ciHoldWork')) {
+        this.ciHoldWork.clear();
+        for (const [id, w] of this.work) if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+      }
+    }
+    return diffs;
+  }
+
+  /** w11384: run auditIndexesSteps in short slices (default 20 ms budget per stretch). */
+  auditIndexesSliced(ms = 20): Promise<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    return runSliced(this.auditIndexesSteps(), ms);
   }
 
   private persisted(): Persisted {

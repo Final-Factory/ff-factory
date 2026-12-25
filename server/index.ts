@@ -832,8 +832,8 @@ const claudeLending = new ClaudeLending(cfg.dataDir);
 function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Record<string, number> } {
   const liveClaude: Record<string, number> = {};
   const liveAgy: Record<string, number> = {};
-  // w11384: every non-stopped/non-error session is in store.activeSessions (isDormantSession requires stopped|error).
-  const active = [...store.activeSessions.values()];
+  // w11384: liveCounter skips stopped/error sessions, so iterate nonStoppedSessions (~50–150) instead of activeSessions (~10k+).
+  const active = [...store.nonStoppedSessions.values()];
   const counter = liveCounter(active);
   const seen = new Set<string>();
   for (const s of active) {
@@ -1185,6 +1185,22 @@ machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
 setInterval(() => void machines.pushBenchPrioritiesSliced(), 60_000).unref();
 setInterval(() => agents.liftEndedSettings(), 60_000).unref(); // w11267: a "no new heavy work" whose end has come
+// w11384: every 10 min, compare kept session/work/live indexes against a sliced full scan; warn and rebuild on any drift.
+let auditingIndexes = false;
+setInterval(() => {
+  if (auditingIndexes) return;
+  auditingIndexes = true;
+  void (async () => {
+    try {
+      await store.auditIndexesSliced();
+      await machines.auditLiveRemoteIdsSliced();
+    } catch (e) {
+      console.warn(`w11384: index audit failed: ${(e as Error).message}`);
+    } finally {
+      auditingIndexes = false;
+    }
+  })();
+}, 10 * 60_000).unref();
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
 const benchWarner = new BenchWarner({ session: (id) => store.sessions.get(id), send: (id, text) => void sessions.send(id, text, 'system'), log: (line) => console.log(`[bench] ${line}`) });
 machines.onBenchWarnings = (id, warnings) => benchWarner.handle(id, warnings);
@@ -5304,12 +5320,12 @@ if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
-const liveOnKey = (key: string, except?: string) => liveOnAccount(store.activeSessions.values(), key, except);
+const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except);
 /** w6381, w10805: liveOn by fingerprint including cross-cell occupancy from hub broker. */
 const liveOnNow = () => {
   let count: ((key: string, except?: string) => number) | undefined;
   return (fp: string, except?: string) =>
-    (count ??= liveCounter(store.activeSessions.values()))(`token:${fp}`, except) +
+    (count ??= liveCounter(store.nonStoppedSessions.values()))(`token:${fp}`, except) +
     (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0);
 };
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */

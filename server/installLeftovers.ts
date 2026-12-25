@@ -235,6 +235,11 @@ export interface InstallLeftoverSettings {
    * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
    */
   ffuNestedTargetMode: 'off' | 'warn' | 'on';
+  /**
+   * w10337: an ffu slot's own target/ that cargo never tagged (isSlotCargoTarget), judged by the slot rules like a tagged one.
+   * 'off': never looked at, as before (the way back, daemon.json `ffuUntaggedTargetMode`). 'warn': what would go is listed. 'on': removed.
+   */
+  ffuUntaggedTargetMode: 'off' | 'warn' | 'on';
   /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
   ffuNestedSettleMinutes: number;
   /**
@@ -305,6 +310,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
   ffuNestedTargetMode: 'warn',
+  ffuUntaggedTargetMode: 'warn',
   ffuNestedSettleMinutes: 60,
   runnerTempMode: 'warn',
   oldToolsMode: 'warn',
@@ -323,7 +329,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; ffuUntaggedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -335,6 +341,7 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
     ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
+    ffuUntaggedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuUntaggedTargetMode as string) ? cfg.ffuUntaggedTargetMode : 'warn',
     // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
     runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
@@ -386,6 +393,14 @@ export function ffuNestedTargetModeLine(cfg: { ffuNestedTargetMode?: unknown }, 
   const mode = runnerFirstSettings(cfg, platform).ffuNestedTargetMode;
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuNestedTargetMode)' : ` (daemon.json ffuNestedTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `ffu slots' unused nested targets (${NESTED_TARGETS.join(', ')}) on a low pass, busy slots included: ${mode}${said} (w10356)`;
+}
+
+/** The daemon's start line for ffuUntaggedTargetMode (w10337), so a person sees a daemon.json switch took. */
+export function ffuUntaggedTargetModeLine(cfg: { ffuUntaggedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.ffuUntaggedTargetMode;
+  const mode = runnerFirstSettings(cfg, platform).ffuUntaggedTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuUntaggedTargetMode)' : ` (daemon.json ffuUntaggedTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' own targets without cargo's tag, judged like tagged ones: ${mode}${said} (w10337)`;
 }
 
 /** The daemon's start line for deadLeftoversMode (w9544), so a person sees a daemon.json switch took. */
@@ -440,7 +455,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode' | 'smallLeavingsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuUntaggedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode' | 'smallLeavingsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -472,6 +487,7 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
     ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
     ffuNestedTargetMode: r.ffuNestedTargetMode === 'off' || r.ffuNestedTargetMode === 'warn' || r.ffuNestedTargetMode === 'on' ? r.ffuNestedTargetMode : d.ffuNestedTargetMode,
+    ffuUntaggedTargetMode: r.ffuUntaggedTargetMode === 'off' || r.ffuUntaggedTargetMode === 'warn' || r.ffuUntaggedTargetMode === 'on' ? r.ffuUntaggedTargetMode : d.ffuUntaggedTargetMode,
     ffuNestedSettleMinutes: n('ffuNestedSettleMinutes', 15, 7 * 24 * 60),
     runnerTempMode: r.runnerTempMode === 'off' || r.runnerTempMode === 'warn' || r.runnerTempMode === 'on' ? r.runnerTempMode : d.runnerTempMode,
     oldToolsMode: r.oldToolsMode === 'off' || r.oldToolsMode === 'warn' || r.oldToolsMode === 'on' ? r.oldToolsMode : d.oldToolsMode,
@@ -954,6 +970,27 @@ export function isRunnerCargoTarget(p: string): boolean {
   if (isCargoTarget(p)) return true;
   try {
     return fs.lstatSync(path.join(p, '.rustc_info.json')).isFile() && fs.lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * An ffu slot's own `target/` (w10337): cargo's tag, or else what cargo leaves at the top of a folder it did not make itself. ffu's
+ * check_snapshot_compat.sh builds into `target/compat-base` first; in a slot whose target had been removed that made `target/` a
+ * plain parent folder, which no later build tags. m3's slot1 kept 18 GB that way on 2026-12-25, skipped without a word by every
+ * pass while takes were refused for disk. The signs: `.rustc_info.json`, a profile folder with cargo's own lock, or a tagged
+ * target right inside. Only for `ffu-sandboxes/slot<N>/target`, the folder FF Factory points CARGO_TARGET_DIR at.
+ */
+export function isSlotCargoTarget(p: string): boolean {
+  if (isRunnerCargoTarget(p)) return true;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) return false;
+    return fs.readdirSync(p, { withFileTypes: true }).some((e) => {
+      if (!e.isDirectory()) return false;
+      const lock = fs.lstatSync(path.join(p, e.name, '.cargo-lock'), { throwIfNoEntry: false });
+      return !!lock?.isFile() || isCargoTarget(path.join(p, e.name));
+    });
   } catch {
     return false;
   }
@@ -2279,19 +2316,23 @@ export async function planInstallLeftovers(o: {
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
     const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
-    let warmestRead: Promise<string | undefined> | undefined;
-    const warmest = () =>
-      (warmestRead ??= (async () => {
+    // An untagged one (w10337) counts when it is removed too, and for its own verdict in warn mode, so that says what `on` would do.
+    const warmestRead = new Map<boolean, Promise<string | undefined>>();
+    const warmest = (untagged: boolean) => {
+      const read = warmestRead.get(untagged) ?? (async () => {
         let best: string | undefined;
         let at = -Infinity;
         for (const d of await children(ffuBase)) {
           const t = path.join(ffuBase, d.name, 'target');
-          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !isCargoTarget(t)) continue;
+          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !(isCargoTarget(t) || (untagged && isSlotCargoTarget(t)))) continue;
           const w = await newestTopWrite(t);
           if (w > at) [best, at] = [d.name, w];
         }
         return best;
-      })());
+      })();
+      warmestRead.set(untagged, read);
+      return read;
+    };
     // w5796: a cargo target inside a slot's checkout (ffu/target) is a build that missed the slot's own target: a build run with
     // its working folder outside the slot (cargo reads .cargo/config.toml from the working folder up, not from the manifest's),
     // or a script that named $repo/target/<dir> itself (ffu's check_snapshot_compat.sh, rolling_deploy.sh and sim_switch.sh
@@ -2340,6 +2381,7 @@ export async function planInstallLeftovers(o: {
       return out;
     };
     const nested = new Map<string, Map<string, { bytes: number; why: string }>>();
+    const untaggedWarn = new Set<string>();
     for (const e of await children(ffuBase)) {
       if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
       if (o.scope === 'ffu-busy-retry' && !(o.slots ?? []).includes(e.name)) continue;
@@ -2390,7 +2432,19 @@ export async function planInstallLeftovers(o: {
         }
       }
       const target = path.join(slot, 'target');
-      if (items.has(target) || !isCargoTarget(target)) continue;
+      if (items.has(target)) continue;
+      if (!isCargoTarget(target)) {
+        if (s.ffuUntaggedTargetMode === 'off' || !isSlotCargoTarget(target)) {
+          // w10337: said, so a big folder no rule may judge is not missing from the log (m3 slot1, 2026-12-25).
+          if (o.low && (!firstOnly || firstSweep || o.floor) && o.heldMinBytes !== Infinity && fs.existsSync(target)) {
+            const bytes = await sizeOf(target, 300_000);
+            if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: target, bytes, why: `an ffu slot's target kept: it has no CACHEDIR.TAG written by cargo${s.ffuUntaggedTargetMode === 'off' ? ' (ffuUntaggedTargetMode off, w10337)' : ' and nothing else cargo leaves at its top'}` });
+          }
+          continue;
+        }
+        if (s.ffuUntaggedTargetMode === 'warn') untaggedWarn.add(target);
+      }
+      const countUntagged = s.ffuUntaggedTargetMode === 'on' || untaggedWarn.has(target);
       const own = await nestedOf(target, e.name);
       if (s.ffuNestedTargetMode === 'on') nested.set(target, own);
       else for (const [p, n] of own) listed.set(p, `warn-only (ffuNestedTargetMode warn, w10356): would take ${n.why}`);
@@ -2523,10 +2577,10 @@ export async function planInstallLeftovers(o: {
         if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
-        else if (trimMode && (await warmest()) === e.name) {
+        else if (trimMode && (await warmest(countUntagged)) === e.name) {
           trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
           await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
-        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest()}) is the machine's warm one (w8942)` : ''}`);
+        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest(countUntagged)}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
         if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);
@@ -2565,6 +2619,20 @@ export async function planInstallLeftovers(o: {
       for (const [p, n] of own) {
         items.set(p, { path: p, rule: 'ffu-slot-nested-target', why: n.why, base: path.dirname(target) });
         if (firstOnly) sweptFirst.add(p);
+      }
+    }
+    // w10337: in warn mode nothing of an untagged target goes: what the rules above planned there is listed.
+    for (const target of untaggedWarn) {
+      // What the rules kept of it says so too: the low-disk notice counts no unjudged target as a warm cache (describeShortfall).
+      for (const h of held) if (within(h.path, target)) h.why += '; warn-only (ffuUntaggedTargetMode warn, w10337)';
+      for (const [p, it] of [...items]) {
+        if (!within(p, target)) continue;
+        items.delete(p);
+        sweptFirst.delete(p);
+        const would = `warn-only (ffuUntaggedTargetMode warn, w10337): cargo wrote no CACHEDIR.TAG at its top; would take ${it.why}`;
+        listed.set(p, would);
+        // The floor step's log names only what was kept.
+        if (o.floor && o.heldMinBytes !== Infinity) held.push({ path: p, bytes: await sizeOf(p, 300_000), why: `an ffu slot's cargo target kept: ${would}` });
       }
     }
   };

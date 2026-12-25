@@ -5,7 +5,7 @@
 // run that failed with no test named) from the first red run of its workflow to the run that shows it repaired. Episodes that
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
-import { readBlames, readReruns, type PrBlames, type RerunVerdicts } from './breakEvidence.ts';
+import { readBlames, readReruns, readStepTimeout, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
@@ -32,6 +32,8 @@ export function classifyBreakCause(opts: {
   compileError?: boolean;
   /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill). */
   machineKill?: boolean;
+  /** A job log of the red run shows a step/suite time-limit hit with no real failure before the limit and no repeated cut-off hang (ci_runs.step_timeout, w11419). */
+  stepTimeout?: boolean;
   /** The red run's own runner ran a failing test again alone and it failed again (ci_runs.reruns). */
   failedAlone?: boolean;
 }): MainBreakCause {
@@ -39,9 +41,10 @@ export function classifyBreakCause(opts: {
   // a gate builds everything, so no choice of tests could have missed it.
   if (opts.compileError) return 'merge-clash';
   const v = (opts.verdict ?? '').toLowerCase();
-  // 0. Explicit infrastructure / machine-kill verdict or log evidence (w10285, w10546: OOM kill, exit 137 / SIGKILL with no failed test, runner lost)
+  // 0. Explicit infrastructure / machine-kill / step-timeout verdict or log evidence (w10285, w10546, w11419)
   if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
   if (opts.machineKill && opts.failedTests.length === 0) return 'infrastructure';
+  if (opts.stepTimeout && opts.failedTests.length === 0) return 'timed-out';
   // 1. Flaky: culprit job couldn't reproduce it, or every failing test was labelled fp
   // A test that failed again alone where it was red is no flake because it passes on the culprit job's runner (w11155).
   if (v === 'not reproduced' && !opts.failedAlone) {
@@ -84,6 +87,7 @@ interface MainRunRow {
   compileError: string | null;
   machineKill: string | null;
   reruns: RerunVerdicts | null;
+  stepTimeout: StepTimeoutEvidence | null;
 }
 
 interface FailedTest {
@@ -100,8 +104,8 @@ interface FailedTest {
 interface RedSigns {
   tests: Map<string, FailedTest>;
   compile: boolean;
-  /** Failed with neither a test nor a compile error to name. */
-  other: boolean;
+  /** Failed with neither a test nor a compile error to name: keyed by cause-kind and failed step name so consecutive identical runs collapse (w11419). */
+  other: string | null;
 }
 
 /** One thing that went red (a test's name, or COMPILE / OTHER) and the red runs that showed it. */
@@ -126,7 +130,19 @@ interface Break {
 }
 
 const COMPILE = '\0compile';
-const OTHER = '\0other';
+const isOtherKey = (key: string) => key.startsWith('\0timeout:') || key.startsWith('\0infra:') || key.startsWith('\0other:');
+
+/** True when two consecutive red runs cut off the same test program or test name (a likely hang, not a slow suite; w11419). */
+function hasConsecutiveCutOffOverlap(runs: readonly MainRunRow[]): boolean {
+  for (let i = 1; i < runs.length; i++) {
+    const prev = runs[i - 1]!.stepTimeout;
+    const cur = runs[i]!.stepTimeout;
+    if (!prev || !cur) continue;
+    if (prev.cutOffPrograms.some((p) => cur.cutOffPrograms.includes(p))) return true;
+    if (prev.cutOffTests.some((t) => cur.cutOffTests.includes(t))) return true;
+  }
+  return false;
+}
 
 const isRed = (r: MainRunRow) => r.conclusion === 'failure' || r.conclusion === 'timed_out';
 /** The OS a leg ran on: ffu names its legs `<job>-<OS>` (`gate-linux-Linux`). Null: the leg does not say. */
@@ -142,7 +158,7 @@ const legsLike = (legs: readonly number[], tests: number) => legs.filter((n) => 
 
 /** Whether a later red run that does not list the episode shows it repaired: it must have run what was red. */
 function repairedIn(e: Episode, signs: RedSigns, legs: readonly number[]): boolean {
-  if (e.key === OTHER) return true;
+  if (isOtherKey(e.key)) return !signs.compile;
   if (e.key === COMPILE) return legs.length > 0 || signs.tests.size > 0;
   return !!e.last && e.legs > 0 && legsLike(legs, e.last.legTests) >= e.legs;
 }
@@ -163,7 +179,7 @@ function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => Red
     const legs = legsOf(run);
     const now = new Set(signs.tests.keys());
     if (signs.compile) now.add(COMPILE);
-    if (signs.other) now.add(OTHER);
+    if (signs.other) now.add(signs.other);
     for (const [key, e] of open) {
       if (now.has(key) || !repairedIn(e, signs, legs)) continue;
       e.fixed = run;
@@ -220,7 +236,7 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns
+    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout
        FROM ci_runs
       WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
       ORDER BY created_at ASC, run_id ASC, attempt ASC`,
@@ -241,6 +257,7 @@ export async function deriveMainBreaks(
     compileError: (r.compile_error as string | null) || null,
     machineKill: (r.machine_kill as string | null) || null,
     reruns: readReruns(r.reruns),
+    stepTimeout: readStepTimeout(r.step_timeout),
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
@@ -295,7 +312,24 @@ export async function deriveMainBreaks(
       tests.set(name, { name, label, reason: String(f.reason ?? '') || (was?.reason ?? ''), legTests: Math.max(was?.legTests ?? 0, Number(f.tests)), legsFailed: (was?.legsFailed ?? 0) + 1 });
     }
     const compile = !!r.compileError || (tests.size === 0 && stepsOf(r).some((s) => s.category === 'compile'));
-    return { tests, compile, other: !compile && tests.size === 0 };
+    // w11419: a test that passed alone on a green job did not fail the run; when a step timeout or machine kill explains the
+    // red run and every recorded test failure passed alone, treat the run as that step/machine failure so consecutive red runs
+    // on the same step collapse into one break.
+    const allPassedAlone =
+      tests.size > 0 &&
+      [...tests.values()].every((t) => !!r.reruns && !r.reruns.failed.includes(t.name) && (r.reruns.passed[t.name] ?? 0) >= t.legsFailed);
+    if (!compile && (tests.size === 0 || (allPassedAlone && (!!r.stepTimeout || !!r.machineKill)))) {
+      tests.clear();
+      const stepName = stepsOf(r)[0] ? String(stepsOf(r)[0]!.name) : '';
+      const other =
+        r.stepTimeout && !r.stepTimeout.failedBeforeLimit
+          ? `\0timeout:${stepName}`
+          : r.machineKill
+            ? `\0infra:${stepName}`
+            : `\0other:${stepName}`;
+      return { tests, compile, other };
+    }
+    return { tests, compile, other: null };
   };
 
   // ------------------------------------------------ episodes
@@ -511,6 +545,13 @@ export async function deriveMainBreaks(
     const jobs = redRuns.flatMap(jobsOf);
     const compileError = isCompile(b) ? (redRuns.map((r) => r.compileError).find(Boolean) ?? null) : null;
     const machineKill = !compileError && failedTests.length === 0 && redRuns.some((r) => !!r.machineKill);
+    const sortedReds = [...redRuns].sort((x, y) => x.createdAt.localeCompare(y.createdAt) || x.runId - y.runId || x.attempt - y.attempt);
+    const stepTimeout =
+      !compileError &&
+      failedTests.length === 0 &&
+      sortedReds.some((r) => !!r.stepTimeout) &&
+      sortedReds.every((r) => !r.stepTimeout?.failedBeforeLimit) &&
+      !hasConsecutiveCutOffOverlap(sortedReds);
     const pr = b.headOnly ? null : b.pr;
     const cause = isHiccup(b)
       ? 'infrastructure'
@@ -527,6 +568,7 @@ export async function deriveMainBreaks(
           culpritPrGateStale: gate.stale,
           compileError: !!compileError,
           machineKill,
+          stepTimeout,
           failedAlone: failedAlone(b),
         });
 

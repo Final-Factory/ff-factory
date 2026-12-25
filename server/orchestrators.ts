@@ -6855,12 +6855,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return `Started mass merge ${h.id} on ${c.repo}. ${held.length ? `Held now: ${held.join(', ')}` : 'No request is Blocked on CI there now'}${told.length ? `; told now (in a turn): ${told.join(', ')}` : ''}. Within 2 min FF Factory cancels every queued and running PR gate run there (but ${w.id}'s own${h.prs.length ? ` and ${prList(h.prs)}` : ''}) and keeps doing so, and cancels ${c.trunk}'s own runs (${c.trunkRuns.join(', ')}) as the merges start them. Merging is not held: merge the batch oldest first. When the last one merged, call ci_hold with merged "${h.id}": ${c.trunk}'s check then runs once, and the hold clears when ${c.trunk} is green, waking each held worker once, one a minute. It ends early on lift "${h.id}", when ${w.id} closes, or after ${MASS_MERGE_MAX_MS / 3600_000} h.`;
   }
 
-  /** w9701: every CI hold, the requests' (w7945 holds, mass merges) and FF Factory's own (trunk-red, in settings). */
+  /** w9701, w11384: every CI hold, the requests' (from Store.ciHoldWork, not all ~11k work items) and FF Factory's own (trunk-red, in settings). */
   allCiHolds(): { h: CiHold; w?: WorkItem; holderOpen: boolean }[] {
-    return [
-      ...[...this.store.work.values()].flatMap((w) => (w.ciHolds ?? []).map((h) => ({ h, w, holderOpen: !workClosed(w) }))),
-      ...(this.store.settings.ciHolds ?? []).map((h) => ({ h, holderOpen: true })),
-    ];
+    const out: { h: CiHold; w?: WorkItem; holderOpen: boolean }[] = [];
+    for (const w of this.store.ciHoldWork.values()) {
+      const holderOpen = !workClosed(w);
+      for (const h of w.ciHolds ?? []) out.push({ h, w, holderOpen });
+    }
+    for (const h of this.store.settings.ciHolds ?? []) out.push({ h, holderOpen: true });
+    return out;
   }
 
   /** w9701: keep FF Factory's own hold, new or changed (cleared ones a week). */
@@ -6872,7 +6875,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /** w9701: persist a hold where it is kept: its request, or the portal's settings. */
   saveCiHold(h: CiHold): void {
-    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    const w = [...this.store.ciHoldWork.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
     if (!w) return this.putRepoCiHold(h);
     w.ciHolds = w.ciHolds!.map((y) => (y.id === h.id ? h : y));
     this.store.putWork(w);
@@ -6882,7 +6885,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   clearCiHold(h: CiHold, why: string, opts?: { builtOnly?: true }): void {
     if (h.cleared) return;
     h.cleared = { at: this.now().toISOString(), why, ...(opts?.builtOnly ? { builtOnly: true } : {}) };
-    const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
+    const w = [...this.store.ciHoldWork.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
     if (w) this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
     this.saveCiHold(h);
     console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
@@ -6899,7 +6902,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w11362: blocked requests whose PR merged during mass-merge hold `holdId` and are waiting on its full trunk check. */
   massMergedWaiters(holdId: string): { id: string; ref: string; pr: number; title: string; brief: string; hadMergeOnGreen: boolean }[] {
     const out: { id: string; ref: string; pr: number; title: string; brief: string; hadMergeOnGreen: boolean }[] = [];
-    for (const w of this.store.work.values()) {
+    for (const w of this.store.openWork.values()) {
       if (w.status !== 'blocked' || !w.blocked || w.ciHeld?.hold !== holdId) continue;
       const g = w.ciHeld.gates.find((x) => x.kind === 'ci' && x.massMerged && x.ref);
       if (!g?.ref) continue;
@@ -7509,7 +7512,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | 'merged' | undefined = () => undefined, at?: number, cancelIdOf?: (g: WorkBlocker) => string | undefined): [string, string][] {
     const did: [string, string][] = [];
     const nowIso = new Date(at ?? this.now().getTime()).toISOString();
-    for (const w of [...this.store.work.values()]) {
+    for (const w of [...this.store.openWork.values()]) {
       const c = w.ciHeld;
       if (!c || w.status !== 'blocked' || !w.blocked) continue;
       // Runs read cancelled while held (heldCancelled): their wait's clocks start again at their re-run, seen running here

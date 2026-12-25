@@ -543,7 +543,15 @@ export const LINK_UPDATE_MS = 90 * 60_000;
 export class RemoteSession implements SessionHandle {
   readonly info: SessionInfo;
   lastFrom: 'human' | 'orchestrator' | 'system' = 'human';
-  liveFlag = false;
+  private _liveFlag = false;
+  get liveFlag(): boolean {
+    return this._liveFlag;
+  }
+  set liveFlag(v: boolean) {
+    if (this._liveFlag === v) return;
+    this._liveFlag = v;
+    this.link.noteLiveRemote?.(this.info.id, v);
+  }
   /** Its daemon reported its process live on the current link (hello or a session report); reset when the link drops. */
   seenLive = false;
   /** w11146: when the portal last stopped its process on purpose (epoch ms): an update meanwhile did not end it. */
@@ -633,6 +641,7 @@ export class RemoteSession implements SessionHandle {
   }
 
   dispose() {
+    this.liveFlag = false;
     this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
     this.link.forget(this);
   }
@@ -2563,6 +2572,62 @@ export class MachineManager {
   /** The last agent host signal taken per session (w7104): a repeat of it from the next daemon is dropped. */
   private readonly signalPos = new Map<string, SignalPos>();
   private starting = new Map<string, { at: number; text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images: ImageInput[]; requestedBy?: Requester; attachments: DeliveredAttachment[] }>();
+  /** w11384: remote sessions whose daemon currently reports their process live (updated by RemoteSession.liveFlag). */
+  private readonly liveRemoteIds = new Set<string>();
+
+  /** w11384: called by RemoteSession.liveFlag setter to keep liveRemoteIds in sync. */
+  noteLiveRemote(id: string, live: boolean): void {
+    if (live) this.liveRemoteIds.add(id);
+    else this.liveRemoteIds.delete(id);
+  }
+
+  /** w11384: ids of remote sessions whose process is currently reported live. */
+  liveSessionIds(): Iterable<string> {
+    return this.liveRemoteIds;
+  }
+
+  /** w11384: ids of sessions with a turn sent and not yet reported by their daemon. */
+  startingSessionIds(): Iterable<string> {
+    return this.starting.keys();
+  }
+
+  /**
+   * w11384: sliced self-check comparing liveRemoteIds against all handles in sessions.sessions.
+   * Logs a WARNING naming any drifted session id and rebuilds liveRemoteIds from a full scan.
+   */
+  *auditLiveRemoteIdsSteps(chunkSize = 200): Steps<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    const diffs: { index: string; id: string; kind: 'missing' | 'extra' }[] = [];
+    const ids = [...this.sessions.sessions.keys()];
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const end = Math.min(ids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = ids[j];
+        const h = this.sessions.sessions.get(id);
+        const want = h instanceof RemoteSession && h.liveFlag;
+        const has = this.liveRemoteIds.has(id);
+        if (want !== has) diffs.push({ index: 'liveRemoteIds', id, kind: want ? 'missing' : 'extra' });
+      }
+      if (end < ids.length) yield;
+    }
+    for (const id of this.liveRemoteIds) {
+      const h = this.sessions.sessions.get(id);
+      if (!(h instanceof RemoteSession) || !h.liveFlag) {
+        if (!diffs.some((d) => d.id === id)) diffs.push({ index: 'liveRemoteIds', id, kind: 'extra' });
+      }
+    }
+    if (diffs.length) {
+      for (const d of diffs.slice(0, 20)) console.warn(`WARNING: index drift in MachineManager.liveRemoteIds for ${d.id} (${d.kind}); rebuilding from full scan (w11384)`);
+      if (diffs.length > 20) console.warn(`WARNING: MachineManager.liveRemoteIds drift had ${diffs.length} total difference(s) (w11384)`);
+      this.liveRemoteIds.clear();
+      for (const [id, h] of this.sessions.sessions) if (h instanceof RemoteSession && h.liveFlag) this.liveRemoteIds.add(id);
+    }
+    return diffs;
+  }
+
+  /** w11384: run auditLiveRemoteIdsSteps in short slices (default 20 ms budget per stretch). */
+  auditLiveRemoteIdsSliced(ms = 20): Promise<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    return runSliced(this.auditLiveRemoteIdsSteps(), ms);
+  }
 
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
   private isStarting(s: SessionHandle) {
@@ -2755,7 +2820,7 @@ export class MachineManager {
         c.heldBySandbox.set(sb, (c.heldBySandbox.get(sb) ?? 0) + 1);
       }
     };
-    // w11384: in large stores (~15k sessions), only active, starting, or queued sessions can be mid-turn, starting, or heldStart.
+    // w11384: in large stores (~15k sessions), only mid-turn, starting, or queued sessions can be mid-turn, starting, or heldStart.
     if (this.sessions.sessions.size <= 500) {
       for (const s of this.sessions.sessions.values()) check(s);
     } else {
@@ -2766,7 +2831,7 @@ export class MachineManager {
         const s = this.sessions.sessions.get(id);
         if (s) check(s);
       };
-      for (const id of this.store.activeSessions.keys()) visit(id);
+      for (const id of this.store.midTurnSessions.keys()) visit(id);
       for (const id of this.starting.keys()) visit(id);
       for (const id of this.sessions.queuedSessionIds()) visit(id);
     }
@@ -3524,6 +3589,7 @@ export class MachineManager {
   }
 
   forget(s: RemoteSession) {
+    this.liveRemoteIds.delete(s.info.id);
     const m = this.store.machines.get(s.info.machineId ?? '');
     if (m) {
       m.sessionIds = m.sessionIds.filter((x) => x !== s.info.id);
@@ -4020,16 +4086,21 @@ export class MachineManager {
       s.seenLive = false;
       // Its process ended because its daemon went away (an update, a restart, a crash), not on purpose (w613): its sandbox
       // stays its, so new work does not take it, until it is messaged, stopped on purpose, or HOLD_PLACE_MS passes.
-      if (was && why !== false && !s.info.stoppedOnPurpose && s.info.machineSandbox) s.info.heldSince = new Date().toISOString();
+      let touched = false;
+      if (was && why !== false && !s.info.stoppedOnPurpose && s.info.machineSandbox) {
+        s.info.heldSince = new Date().toISOString();
+        touched = true;
+      }
       if (s.info.status !== 'stopped' && s.info.status !== 'error') {
         Object.assign(s.info, { status: 'stopped', statusDetail: offlineDetail(id), pendingPermissions: [] });
-        this.store.putSession(s.info);
+        touched = true;
       }
       // Noted above if it was mid-turn; the mark must not outlive this drop, or every later drop resumes it again.
       if (s.info.turnOpenSince) {
         delete s.info.turnOpenSince;
-        this.store.putSession(s.info);
+        touched = true;
       }
+      if (touched) this.store.putSession(s.info);
       if (was) this.sessions.events.emit('ended', s);
     }
     console.log(`machine ${id} disconnected`);

@@ -95,6 +95,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   deadLeftoversMode: '"on"',
   // w10356: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
   ffuNestedTargetMode: '"on"',
+  ffuUntaggedTargetMode: '"warn"',
   // w10361: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
   runnerTempMode: '"on"',
   oldToolsMode: '"on"',

@@ -176,6 +176,19 @@ export interface BuildFailure {
 // Escape sequences, and the timestamp GitHub puts before each log line.
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z /;
+const MERGE_BASE_RE = /HEAD is now at [0-9a-f]{7,40} Merge [0-9a-f]{7,40} into ([0-9a-f]{7,40})/;
+const CSHARP_ERR_RE = /([^\s:()]+\.cs)\((\d+),(\d+)\): error (CS\d+): (.*)$/;
+const RUST_ERR_RE = /^error(\[E\d+\])?: /;
+const RUST_SKIP_RE = /could not compile|aborting due to/;
+const RUST_LOC_RE = /-->\s+(\S+?):(\d+):(\d+)/;
+
+/** w11384: strip CR, ANSI escapes (only when ESC present), and leading GitHub ISO timestamp (only when shaped like one). */
+function cleanLogLine(raw: string): string {
+  let l = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+  if (l.includes('\x1b')) l = l.replace(ANSI, '');
+  if (l.length > 20 && l.charCodeAt(4) === 45 && l.charCodeAt(10) === 84) l = l.replace(STAMP, '');
+  return l;
+}
 
 /**
  * The first compiler error of a build log, or undefined when it has none (a test failure, a runner fault). Rust: an
@@ -184,19 +197,26 @@ const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z /;
  * Merge <head> into <base>".
  */
 export function firstBuildError(log: string, lang: RepoCi['lang']): Omit<BuildFailure, 'run' | 'branch' | 'at' | 'pr' | 'trunk' | 'head'> | undefined {
-  const lines = log.split(/\r?\n/).map((l) => l.replace(ANSI, '').replace(STAMP, ''));
+  // w11384: pre-filter with native substring scans before cleaning or running regexes (an unguarded per-line regex over a
+  // multi-MB Unity/Cargo log held the portal event loop for 1.4 s on 2026-12-25 10:30:48Z).
   let base: string | undefined;
-  for (const l of lines) {
-    const m = /HEAD is now at [0-9a-f]{7,40} Merge [0-9a-f]{7,40} into ([0-9a-f]{7,40})/.exec(l);
+  for (let pos = log.indexOf('HEAD is now at '); pos !== -1; pos = log.indexOf('HEAD is now at ', pos + 15)) {
+    const start = log.lastIndexOf('\n', pos) + 1;
+    const end = log.indexOf('\n', pos);
+    const l = cleanLogLine(end === -1 ? log.slice(start) : log.slice(start, end));
+    const m = MERGE_BASE_RE.exec(l);
     if (m) {
       base = m[1];
       break;
     }
   }
   const at = base ? { base } : {};
+  const lines = log.split('\n');
   if (lang === 'csharp') {
-    for (const l of lines) {
-      const m = /([^\s:()]+\.cs)\((\d+),(\d+)\): error (CS\d+): (.*)$/.exec(l);
+    for (const raw of lines) {
+      if (!raw.includes('CS') || !raw.includes('error') || !raw.includes('.cs')) continue;
+      const l = cleanLogLine(raw);
+      const m = CSHARP_ERR_RE.exec(l);
       if (m) {
         const file = m[1].replace(/\\/g, '/');
         return { key: `${file}:${m[2]}:${m[3]} ${m[4]}`, file, error: clip(l.trim(), 300), ...at };
@@ -205,13 +225,18 @@ export function firstBuildError(log: string, lang: RepoCi['lang']): Omit<BuildFa
     return undefined;
   }
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i].trim();
-    if (!/^error(\[E\d+\])?: /.test(l) || /could not compile|aborting due to/.test(l)) continue;
-    for (const k of lines.slice(i + 1, i + 8)) {
-      const m = /-->\s+(\S+?):(\d+):(\d+)/.exec(k);
+    const raw = lines[i];
+    if (!raw.includes('error')) continue;
+    const l = cleanLogLine(raw).trim();
+    if (!RUST_ERR_RE.test(l) || RUST_SKIP_RE.test(l)) continue;
+    const stop = Math.min(lines.length, i + 8);
+    for (let j = i + 1; j < stop; j++) {
+      const k = lines[j];
+      if (!k.includes('-->')) continue;
+      const m = RUST_LOC_RE.exec(cleanLogLine(k));
       if (m) {
         const file = m[1].replace(/\\/g, '/');
-        return { key: `${file}:${m[2]}:${m[3]} ${l.replace(/^error(\[E\d+\])?: /, '$1 ').trim()}`, file, error: clip(l, 300), ...at };
+        return { key: `${file}:${m[2]}:${m[3]} ${l.replace(RUST_ERR_RE, '$1 ').trim()}`, file, error: clip(l, 300), ...at };
       }
     }
   }

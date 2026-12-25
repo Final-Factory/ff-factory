@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkFlakyRerun, classifyMachineFailure, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, unityLicenseFault, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
+import { checkFlakyRerun, checkoutNetworkFault, classifyMachineFailure, isOnlyCheckoutFailed, newerRun, oomKill, portalDropReader, rerunTargets, readJobLog, resourceFault, runnerStopped, unityLicenseFault, type RerunJob, type RerunReader, type RerunTarget } from './rerunGuard.ts';
 import { sandboxGuard } from './guard.ts';
 
 // w3784: both fixtures are the `test (ffu-windows)` job of ffu PR #510's CI run 42538461342, read with
@@ -461,4 +461,159 @@ test('w9894: a Unity license failure at attempt 1 may be rerun once; a real fail
   assert.match(red!, /Refused \(w3784\): "Test in editmode" \(job 155648330229\) of run 50444457082 in Final-Factory\/FinalFactory failed in its step "Activate Unity and run tests": that is a real failure/);
   // A license failure in one job does not carry a real failure in another job of the same run.
   assert.ok(await checkFlakyRerun(cmd, { reader: reader([EDITMODE, EDITMODE_RED], undefined, { [EDITMODE.id]: LICENSE_LOG, [EDITMODE_RED.id]: TEST_FAILED_LOG }).r }));
+});
+
+// w11417 (lothsahn): ff-factory PR #2735's run 51784748639, job "Worker update (windows-latest)" (job 160092186635,
+// attempt 1, 2026-12-25): actions/checkout failed three tries reaching github.com ("Failed to connect to github.com:443
+// after 21044 ms: Could not connect to server"). No code was checked out and no test ran. Both fixtures are verbatim from
+// `gh api repos/Final-Factory/ff-factory/actions/jobs/160092186635` and `.../logs`.
+const CHECKOUT_NET_JOB = load('rerun-checkout-network-job.json');
+const CHECKOUT_NET_LOG = text('rerun-checkout-network-job.txt');
+
+test('w11417: the fixture reads as a github.com checkout network failure; network variants pass and non-network checkout errors stay refused', () => {
+  assert.equal(isOnlyCheckoutFailed(CHECKOUT_NET_JOB), true);
+  assert.match(
+    checkoutNetworkFault(CHECKOUT_NET_LOG)!,
+    /fatal: unable to access 'https:\/\/github\.com\/Final-Factory\/ff-factory\/': Failed to connect to github\.com:443 after 21044 ms: Could not connect to server/,
+  );
+
+  // Network failure variants reaching github.com: could not resolve host, connection reset, timed out, HTTP 5xx.
+  for (const line of [
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Could not resolve host: github.com",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Recv failure: Connection reset by peer",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': OpenSSL SSL_read: Connection was reset, errno 10054",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Operation timed out after 300000 milliseconds",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': The requested URL returned error: 502",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': The requested URL returned error: 503",
+    "2026-12-25T12:25:39.5Z [command]git remote add origin https://github.com/Final-Factory/ff-factory\n2026-12-25T12:26:03.7Z error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500",
+  ]) {
+    assert.ok(checkoutNetworkFault(line), line);
+  }
+
+  // Non-network checkout errors and non-github.com hosts must never match.
+  for (const line of [
+    "2026-12-25T12:26:03.7Z ##[error]fatal: couldn't find remote ref refs/heads/no-such-branch",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: remote error: upload-pack: not our ref 0000000000000000000000000000000000000000",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': The requested URL returned error: 403",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': The requested URL returned error: 401",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: Authentication failed for 'https://github.com/Final-Factory/ff-factory/'",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: repository 'https://github.com/Final-Factory/ff-factory/' not found",
+    "2026-12-25T12:26:03.7Z CONFLICT (content): Merge conflict in server/rerunGuard.ts",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://example.com/repo/': Failed to connect to example.com:443: Could not connect to server",
+    "2026-12-25T12:26:03.7Z ##[error]fatal: unable to access 'https://github.com.evil.example/repo/': Could not connect to server",
+  ]) {
+    assert.equal(checkoutNetworkFault(line), undefined, line);
+  }
+
+  // A transient network error followed by a real non-network checkout error (e.g. 403 or missing ref on retry) stays refused.
+  const mixed = CHECKOUT_NET_LOG.replace(
+    "##[error]The process 'C:\\Program Files\\Git\\bin\\git.exe' failed with exit code 128",
+    "##[error]fatal: couldn't find remote ref refs/heads/bad",
+  );
+  assert.notEqual(mixed, CHECKOUT_NET_LOG);
+  assert.equal(checkoutNetworkFault(mixed), undefined);
+  // A network error printed in a later if: failure() step does not excuse a non-network checkout failure.
+  const laterStepSpoof = [
+    '2026-12-25T12:25:38.8Z ##[group]Run actions/checkout@v4',
+    "2026-12-25T12:25:39.0Z ##[error]fatal: couldn't find remote ref refs/heads/missing",
+    '2026-12-25T12:25:40.0Z ##[group]Run echo diagnostic',
+    "2026-12-25T12:25:40.1Z fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Could not connect to server",
+  ].join('\n');
+  assert.equal(checkoutNetworkFault(laterStepSpoof), undefined);
+
+  // A [command] echo naming a repo/branch with "timeout" in it must never match as a network error.
+  const commandEchoSpoof = [
+    '2026-12-25T12:25:38.8Z ##[group]Run actions/checkout@v4',
+    '2026-12-25T12:25:39.5Z [command]"C:\\Program Files\\Git\\bin\\git.exe" remote add origin https://github.com/org/timeout-tests',
+    '2026-12-25T12:25:40.0Z ##[error]fatal: reference is not a tree: deadbeef',
+  ].join('\n');
+  assert.equal(checkoutNetworkFault(commandEchoSpoof), undefined);
+
+  // Direct classifyMachineFailure check: returns checkout-network with steps, and undefined when steps are omitted (fail-closed).
+  const mf = classifyMachineFailure(CHECKOUT_NET_JOB, CHECKOUT_NET_LOG);
+  assert.equal(mf?.kind, 'checkout-network');
+  assert.equal(mf?.runnerDied, false);
+  assert.equal(classifyMachineFailure({ conclusion: 'failure' }, CHECKOUT_NET_LOG), undefined);
+});
+
+test('w11417: a github.com actions/checkout network failure at attempt 1 may be rerun once; all guard boundaries stay refused', async () => {
+  const cmd = 'gh run rerun 51784748639 --failed -R Final-Factory/ff-factory';
+  // Allowed: attempt 1, ONLY failed step is actions/checkout, log shows github.com network failure.
+  assert.equal(await checkFlakyRerun(cmd, { reader: reader([OK, CHECKOUT_NET_JOB], undefined, { [CHECKOUT_NET_JOB.id]: CHECKOUT_NET_LOG }).r }), undefined);
+  assert.equal(await checkFlakyRerun('gh run rerun --job 160092186635 -R Final-Factory/ff-factory', { reader: reader([CHECKOUT_NET_JOB], undefined, { [CHECKOUT_NET_JOB.id]: CHECKOUT_NET_LOG }).r }), undefined);
+
+  // Refused: second attempt or unknown attempt.
+  const second = await checkFlakyRerun(cmd, { reader: reader([{ ...CHECKOUT_NET_JOB, run_attempt: 2 }], undefined, { [CHECKOUT_NET_JOB.id]: CHECKOUT_NET_LOG }).r });
+  assert.match(second!, /Refused \(w11417\).*Could not connect to server.*attempt 2: a checkout network failure is rerun once, at attempt 1/);
+  assert.match(second!, /a flaky test gets its cause fixed/);
+  assert.match(
+    (await checkFlakyRerun(cmd, { reader: reader([{ ...CHECKOUT_NET_JOB, run_attempt: undefined }], undefined, { [CHECKOUT_NET_JOB.id]: CHECKOUT_NET_LOG }).r }))!,
+    /Refused \(w11417\).*attempt unknown/,
+  );
+
+  // Refused: any other failed step in the job (alongside actions/checkout, or instead of it, or Post Run actions/checkout).
+  const withOtherFailedStep: RerunJob = {
+    ...CHECKOUT_NET_JOB,
+    steps: CHECKOUT_NET_JOB.steps.map((s) => (s.name === 'The test daemon\'s log' ? { ...s, conclusion: 'failure' } : s)),
+  };
+  assert.equal(isOnlyCheckoutFailed(withOtherFailedStep), false);
+  assert.match(
+    (await checkFlakyRerun(cmd, { reader: reader([withOtherFailedStep], undefined, { [withOtherFailedStep.id]: CHECKOUT_NET_LOG }).r }))!,
+    /Refused \(w3784\).*a real failure/,
+  );
+  const testStepOnly: RerunJob = {
+    id: 160092186635,
+    name: 'Worker update (windows-latest)',
+    conclusion: 'failure',
+    run_attempt: 1,
+    steps: [
+      { name: 'Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', status: 'completed', conclusion: 'success' },
+      { name: 'Run npm test', status: 'completed', conclusion: 'failure' },
+    ],
+  };
+  assert.equal(isOnlyCheckoutFailed(testStepOnly), false);
+  assert.match(
+    (await checkFlakyRerun(cmd, { reader: reader([testStepOnly], undefined, { [testStepOnly.id]: CHECKOUT_NET_LOG }).r }))!,
+    /Refused \(w3784\).*a real failure/,
+  );
+  const postCheckoutOnly: RerunJob = {
+    id: 160092186635,
+    name: 'Worker update (windows-latest)',
+    conclusion: 'failure',
+    run_attempt: 1,
+    steps: [
+      { name: 'Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', status: 'completed', conclusion: 'success' },
+      { name: 'Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', status: 'completed', conclusion: 'failure' },
+    ],
+  };
+  assert.equal(isOnlyCheckoutFailed(postCheckoutOnly), false);
+  assert.match(
+    (await checkFlakyRerun(cmd, { reader: reader([postCheckoutOnly], undefined, { [postCheckoutOnly.id]: CHECKOUT_NET_LOG }).r }))!,
+    /Refused \(w3784\).*a real failure/,
+  );
+
+  // Refused: actions/checkout failed for a non-network reason (missing ref, auth/403, merge conflict).
+  for (const nonNet of [
+    "2026-12-25T12:26:03.7Z ##[group]Run actions/checkout@v4\n2026-12-25T12:26:04.0Z ##[error]fatal: couldn't find remote ref refs/heads/missing",
+    "2026-12-25T12:26:03.7Z ##[group]Run actions/checkout@v4\n2026-12-25T12:26:04.0Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': The requested URL returned error: 403",
+    "2026-12-25T12:26:03.7Z ##[group]Run actions/checkout@v4\n2026-12-25T12:26:04.0Z CONFLICT (content): Merge conflict in server/rerunGuard.ts",
+  ]) {
+    assert.match(
+      (await checkFlakyRerun(cmd, { reader: reader([CHECKOUT_NET_JOB], undefined, { [CHECKOUT_NET_JOB.id]: nonNet }).r }))!,
+      /Refused \(w3784\).*a real failure/,
+    );
+  }
+
+  // Refused: log cannot be read (fail closed).
+  assert.match(
+    (await checkFlakyRerun(cmd, { reader: reader([CHECKOUT_NET_JOB], undefined, { error: 'HTTP 410: Gone' }).r }))!,
+    /Refused \(w3784\).*its log could not be read \(HTTP 410: Gone\)/,
+  );
+
+  // Refused: a checkout network failure in one job does not carry a real failure in another job of the same run.
+  assert.ok(
+    await checkFlakyRerun(cmd, {
+      reader: reader([CHECKOUT_NET_JOB, REPEAT], undefined, { [CHECKOUT_NET_JOB.id]: CHECKOUT_NET_LOG, [REPEAT.id]: E0433_LOG }).r,
+    }),
+  );
 });
