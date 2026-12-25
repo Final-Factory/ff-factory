@@ -1,12 +1,19 @@
 /** w11039: git that could not run, or failed once, is no answer: the repository stays for that pass and is judged again. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { failGitForTests, GIT_NOT_RUN, GIT_REFUSED, planCleanup, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
 import { INSTALL_LEFTOVER_DEFAULTS, planInstallLeftovers } from './installLeftovers.ts';
 import { sweepClosedClones } from '../machine/closedCloneRescue.ts';
-import { both, checks, clone, commit, eachCall, FAULTS, git, ONCE, place, shapes } from './testGitFaults.ts';
+import { both, checks, eachCall, FAULTS, ONCE, place, repositories } from './testGitFaults.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
+
+const id = { GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com' };
+const git = (cwd: string, ...a: string[]) =>
+  execFileSync('git', ['-c', 'protocol.file.allow=always', ...a], { cwd, env: { ...process.env, ...id, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const { clone, commit, shapes } = repositories(git);
 
 test('w11039: whichever git call cannot run, a repository with unpushed work stays', async (t) => {
   await Promise.all(shapes(place(t)).map(async ([name, dir], i) => {
