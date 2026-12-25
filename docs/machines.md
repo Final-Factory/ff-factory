@@ -2499,6 +2499,12 @@ takes such work".
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
     a stop then lost the message.
+- **Not while the daemon is updated (w11250).** A deploy restarts the portal, whose first sweep came seconds after the rollout
+  had begun to update lothdesktop's daemon. The daemon restarted minutes later, the check was lost with it, and agent9 was
+  "kept: did not answer in 10 minutes" after six deploys in a row on 2026-12-25. The sweep now passes over a computer whose
+  rollout status is `updating` (`MachineRollout.updating`, 30 minutes at most) and asks at the first pass after it. A call whose computer lost its
+  link while it ran says so when it times out (`its daemon restarted or its link dropped meanwhile`), and that folder is asked
+  about again after an hour, not six. Tests: `server/lightFolders.test.ts`, `server/machineRollout.test.ts`.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
   it ever had under that id: lothdesktop/agent2's sweep line on 2026-11-29 named 19. A worker released from an earlier
   folder of the id (`placeReleased`; a worker placed in a folder has it cleared) left it. Its reopened work resumes in a

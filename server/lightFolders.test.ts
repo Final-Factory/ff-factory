@@ -14,7 +14,7 @@ import { limitDownload } from './gitLimits.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
 import { pinnedOps } from './fsLink.ts';
-import { LIGHT_GRACE_MS, PlaceAgain, type PlaceAgainDeps, leftLightFolder, movedNote } from './placeAgain.ts';
+import { LIGHT_GRACE_MS, LIGHT_SOON_MS, PlaceAgain, type PlaceAgainDeps, leftLightFolder, movedNote } from './placeAgain.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import http from 'node:http';
@@ -192,7 +192,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { daemonUpdating?: (id: string) => boolean; isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -234,6 +234,7 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { isLive?:
     },
     ...(o.dropLight ? { dropLight: o.dropLight } : {}),
     ...(o.lightSweepLeft ? { lightSweepLeft: o.lightSweepLeft } : {}),
+    ...(o.daemonUpdating ? { daemonUpdating: o.daemonUpdating } : {}),
   });
   return { p, machine, made, notes, reports, drained: () => drained };
 }
@@ -439,6 +440,13 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   assert.equal((await mm.createLightFolder('pc', 'w9006')).id, 'agent6');
   assert.equal(kept.placeReleased, undefined);
   store.sessions.delete('kept');
+  // w11250: a call whose computer went away while it ran says so when it times out; one that was only slow does not.
+  const calls = mm as unknown as { post: () => void; sandboxCall: (id: string, msg: object, ms: number) => Promise<string>; detach: (id: string) => void };
+  calls.post = () => undefined;
+  await assert.rejects(calls.sandboxCall('pc', { op: 'delete' }, 20), (e: Error & { cut?: true }) => /did not answer in 0 minutes$/.test(e.message) && !e.cut);
+  const lost = assert.rejects(calls.sandboxCall('pc', { op: 'delete' }, 200), (e: Error & { cut?: true }) => /its daemon restarted or its link dropped meanwhile$/.test(e.message) && e.cut === true);
+  calls.detach('pc');
+  await lost;
 });
 
 /** Retires at `cap` on "pc" of the given folders, each `agentN` with one worker `wN`; answers the ids asked for, pass by pass. */
@@ -758,6 +766,29 @@ test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id
   const on = await run('on');
   assert.ok(on.did.some((l) => /deleting the light agent folder pc\/agent2: .*or left it earlier with work open elsewhere \(gone; lightSweepLeft "on", w6993\)/.test(l)));
   assert.match(on.cur.placeReleased?.why ?? '', /light agent folder was deleted/);
+});
+
+test('w11250: no folder is asked about while its daemon is updated, and one cut off by a restart is asked again in an hour, not six', async () => {
+  let now = NOW;
+  let updating = true;
+  let asked = 0;
+  let err: Error = Object.assign(new Error('machine pc did not answer in 10 minutes: its daemon restarted or its link dropped meanwhile'), { cut: true });
+  const k = kit([], [light('agent1')], { now: () => now, daemonUpdating: (id) => id === 'pc' && updating, dropLight: async () => (asked++, assert.fail(err)) });
+  const pass = async () => {
+    k.p.tick();
+    await new Promise((r) => setTimeout(r, 10));
+    return asked;
+  };
+  assert.equal(await pass(), 0, 'its daemon is about to restart');
+  updating = false;
+  assert.equal(await pass(), 1, 'updated: asked at the next pass');
+  now += LIGHT_SOON_MS - MIN;
+  assert.equal(await pass(), 1);
+  now += 2 * MIN;
+  err = new Error('machine pc did not answer in 10 minutes');
+  assert.equal(await pass(), 2, 'cut off: again after an hour');
+  now += LIGHT_SOON_MS + MIN;
+  assert.equal(await pass(), 2, 'a plain time-out waits the six hours as before');
 });
 
 test('w6993: a released worker resumes in its own light folder only while that folder is the one it left: not one being deleted, not a reused id made after it left', async () => {

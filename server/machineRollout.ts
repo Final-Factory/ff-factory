@@ -364,6 +364,9 @@ export function changedSettings(out: string): string[] {
     .map((l) => clip(l, 200));
 }
 
+/** w11250: how long `updating` holds the light-folder sweep at most; an update took 1 to 7 minutes on 2026-12-25. */
+export const UPDATING_MS = 30 * 60_000;
+
 export class MachineRollout {
   private readonly d: RolloutDeps;
   private readonly now: () => number;
@@ -431,6 +434,13 @@ export class MachineRollout {
   /** On disk now, on the main thread: before a taken marker is retired, and at close. */
   private saveNow() {
     this.snap.flushSync();
+  }
+
+  private readonly updateBegan = new Map<string, number>();
+
+  /** w11250: whether a machine's daemon is being updated now: it restarts before this ends. One that hangs counts for UPDATING_MS only. */
+  updating(id: string): boolean {
+    return this.state.machines[id]?.status === 'updating' && this.now() - (this.updateBegan.get(id) ?? 0) < UPDATING_MS;
   }
 
   /** w11146: the one earlier verified commit recorded for a machine, or undefined. */
@@ -1050,6 +1060,7 @@ export class MachineRollout {
     const startedAt = this.now();
     const before = host.daemon(m.id);
     const agentsBefore = host.agents(m.id);
+    this.updateBegan.set(m.id, this.now());
     Object.assign(o, { status: 'updating', note: undefined, before, agentsBefore: agentsBefore.length });
     delete o.scanTimeout?.update; // this try's own outcome says it again
     for (const k of ['smoke', 'rollback', 'rollbackError', 'recheck', 'firstCheck'] as const) delete o[k];
