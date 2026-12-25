@@ -1291,7 +1291,8 @@ the host logs it and starts claude without it, and so does the daemon while the 
   take the folder's list, so it stays writable to a process that knows its path.
 - Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
 - Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
-  change it; other workers can read, delete or replace it, but not change it in place. Agents that share a sandbox can for
+  change it; workers of other sandboxes can read or delete it, but not change it or rename a
+  file over it (delete first, then move). Agents that share a sandbox can for
   that reason change each other's temp files, though not make new ones at the top of each other's folder.
 - Windows: the temp root grants the computer's local users full control, as the marker the token leaves out. Under a user
   profile, the folders above it decide who gets that far.

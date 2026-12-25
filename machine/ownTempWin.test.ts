@@ -108,7 +108,11 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   t("the sandbox's next worker appends to the moved file", 'ok', MATE, `echo y>> ${shared}\\mv.txt`);
   t("the sandbox's next worker writes in the moved folder", 'ok', MATE, `echo y> ${shared}\\mvd\\f`);
   t("the sandbox's next worker makes a file in the first one's temp folder", 'no', MATE, `echo y> ${own}\\mate.txt`);
-  t("another sandbox's worker replaces the moved file", 'ok', SIB, `echo z> ${sib}\\new.txt && move /y ${sib}\\new.txt ${shared}\\mv.txt`);
+  // A worker of another sandbox holds no SID the file grants: it reads and deletes it, but cannot change it or rename over it (measured).
+  t("another sandbox's worker reads the moved file", 'ok', SIB, `type ${shared}\\mv.txt`);
+  t("another sandbox's worker changes the moved file", 'no', SIB, `echo z>> ${shared}\\mv.txt`);
+  t("another sandbox's worker moves its own file over the moved file", 'no', SIB, `echo z> ${sib}\\new.txt && move /y ${sib}\\new.txt ${shared}\\mv.txt`);
+  t("another sandbox's worker deletes the moved file and puts its own there", 'ok', SIB, `del ${shared}\\mv.txt && if exist ${shared}\\mv.txt (exit 1) else move ${sib}\\new.txt ${shared}\\mv.txt`);
   t('exit code passes', 'ok', OWN, `"${process.env.SystemRoot}\\System32\\cmd.exe" /c exit 0`);
   let gone = 'erased';
   try { fs.writeFileSync(path.join(own, 'daemon'), 'x'); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { gone = `erase failed: ${String(e)}`; bad.push('daemon erase'); }

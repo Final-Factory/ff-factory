@@ -12,7 +12,7 @@
 //
 // A file moved out of the own folder keeps its access list. So that the sandbox's next worker can still change a file this one
 // moved into the sandbox, what is made in the own folder (not the folder itself) also grants a SID of the sandbox's path, which
-// every worker of that sandbox holds. Elsewhere on the machine such a file is read, deleted or replaced, not changed in place.
+// every worker of that sandbox holds. A worker of another sandbox reads or deletes such a file; it cannot change it or rename over it.
 //
 // Exit code: the program's. 250: it could not be started this way, and nothing was started (the caller starts it plainly).
 using System;
