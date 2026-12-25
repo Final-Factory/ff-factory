@@ -1282,7 +1282,7 @@ not write or does not list (a pack without its index), one line of `info/attribu
 one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name (`Assets`, `.env`)
 beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
 `<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
-restores every byte (one put back, moved or copied, is not taken again). After 30 days it is deleted if nothing in it changed, nothing was put beside it, and no clone or process needs it. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
+restores every byte (one put back, moved or copied, is not taken again). After 30 days it is deleted if nothing in it changed, nothing was put beside it, and no clone or process needs it. A folder the daemon may not list could hold such a clone: repositories are moved all the same, for that can be undone, and none is deleted while there is one. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
 git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `on` (the default)
 moves them, `warn` (or a value it does not know) only logs `clean-up: would set aside …`, `off` does neither.
 
@@ -2097,7 +2097,7 @@ again until they land; lines whose folder is gone are given up and logged. A sto
 stops the portal may end it sooner: the restart script after 60 s, systemd after 75 s), says which files it waits for, and writes them itself when the thread is dead or never started; files the disk still refuses after
 10 s are named in the log and lost. A process killed during a stall loses what was waiting, as a crash always lost the newest
 second, never a line from the middle. The questions
-"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`) are answered from a look a second
+"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`, the machine rollout's marker) are answered from a look a second
 thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
 about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
 A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an

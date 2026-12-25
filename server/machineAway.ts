@@ -67,8 +67,9 @@ export function namesMachine(pinIds: readonly string[] | undefined, machine: str
 
 /** The first lines of a session that took work off a computer away past the grace (w2544), before the request and handover. */
 export function awayLead(m: { ids: string; first: string; worker: string; from: string; machine: string; line: string; kind: Away['kind']; graceMin: number; to: string; why: string; branch?: string; lost: string; timedLeg?: boolean }): string {
+  const carry = m.ids.includes(',') ? m.ids : m.first;
   const lines = [
-    `[moved, w2544] FF Factory moved ${m.ids} to this computer: its worker ${m.worker} on ${m.from} waited for ${m.line}, past the ${m.graceMin} min grace (lothsahn: "the dispatcher should not be scheduling work on offline computers ... Make sure those get moved somewhere else"). ${m.to} had room (${m.why}). That worker is stopped and its sandbox released; you carry ${m.first} on from where it left off.`,
+    `[moved, w2544] FF Factory moved ${m.ids} to this computer: its worker ${m.worker} on ${m.from} waited for ${m.line}, past the ${m.graceMin} min grace (lothsahn: "the dispatcher should not be scheduling work on offline computers ... Make sure those get moved somewhere else"). ${m.to} had room (${m.why}). That worker is stopped and its sandbox released; you carry ${carry} on from where it left off.`,
     m.kind === 'offline'
       ? `What may be lost: ${m.lost}. ${m.machine} is offline, so nothing in its sandbox can be fetched: start from the pushed branch ${m.branch ?? '(unknown: its branch was never reported), and from the brief and last report below'}, and redo whatever its worker had not pushed.`
       : `What may be lost: ${m.lost}. ${m.machine} is paused but its daemon may still run: FF Factory tried to save and push its sandbox's uncommitted work as a WIP commit on ${m.branch ?? 'its branch'} (the handover says whether it did).`,

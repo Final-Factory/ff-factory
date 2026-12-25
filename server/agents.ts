@@ -132,6 +132,7 @@ import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
+import { runWhole } from './slices.ts';
 import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
@@ -6256,7 +6257,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * Its computer offline at "on": the rescue is recorded on the worker (rescuePending) and runs when that computer is back
    * (runPendingRescues). Never throws: a move goes on whatever the rescue did.
    */
-  private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<string | undefined> {
+  private async rescueForMove(info: SessionInfo, reqs: WorkItem[], to: string, branch: string | undefined): Promise<{ text: string; foundWork: boolean } | undefined> {
     const m = info.machineId;
     if (!m || !reqs.length) return undefined;
     let mode = moveRescueMode(this.cfg.moveRescue, m);
@@ -6278,18 +6279,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       info.rescuePending = { machine: m, requests: reqs.map((w) => w.id), at: new Date().toISOString(), to, ...(branch ? { branch } : {}), ...(sandbox ? { sandbox } : {}) };
       this.store.putSession(info);
       console.log(`move rescue (w6998): ${info.id} on ${m} (${ids}) moves to ${to} with ${m} unreachable: its rescue waits for ${m} to say hello again`);
-      return pendingRescueText(m, info.id, branch);
+      return { text: pendingRescueText(m, info.id, branch), foundWork: false };
     }
     try {
       const r = await this.machines.moveRescue(m, { session: info.id, request: reqs[0]!.id, ...(held.sandbox ? { sandbox: held.sandbox } : {}), ...(branch ? { branch } : {}), save: mode === 'on', ...this.rescueToken(m, info.id), ...this.rescueCap() }, mode === 'on' ? undefined : RESCUE_WARN_MS);
       if (held.note) r.notes = [...(r.notes ?? []), held.note];
       const text = rescueText(r, m);
+      const foundWork = rescueFoundWork(r);
       console.log(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}: ${text}`);
-      return rescueFoundWork(r) || mode === 'on' ? text : undefined;
+      return foundWork || mode === 'on' ? { text, foundWork } : undefined;
     } catch (e) {
       const why = (e as Error).message;
       console.warn(`move rescue (w6998, ${mode}): ${info.id} on ${m} (${ids}) moves to ${to}; the rescue failed: ${why}`);
-      return `the move rescue (w6998) on ${m} failed (${why}): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`;
+      return { text: `the move rescue (w6998) on ${m} failed (${why}): start from what its worker pushed, and ask your orchestrator before you redo work it may have left there`, foundWork: false };
     }
   }
 
@@ -6356,8 +6358,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             delete info.rescuePending;
             this.store.putSession(info);
             const text = rescueText(r, p.machine);
+            const foundWork = rescueFoundWork(r);
             console.log(`move rescue (w6998, ${mode}): ${info.id}'s pending rescue on ${p.machine} ran: ${text}`);
-            this.tellRescueHeirs(info, p, `${p.machine} is back, and the rescue that waited for it ran: ${text}`);
+            this.tellRescueHeirs(info, p, `${p.machine} is back, and the rescue that waited for it ran: ${text}`, { text, foundWork });
           },
           (e) => {
             p.tries = (p.tries ?? 0) + 1;
@@ -6374,18 +6377,76 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
   }
 
-  /** w6998: tell the newest worker of each still-open request that moved off `info` what became of its pending rescue. */
-  private tellRescueHeirs(info: SessionInfo, p: NonNullable<SessionInfo['rescuePending']>, what: string): void {
+  /**
+   * w6998, w11344: tell each worker holding one or more still-open requests moved off `info` what became of its pending
+   * rescue (once per worker, listing all of its requests), update any still-queued requests' hand-back with the rescue
+   * branch/attachment, and record who received rescued commits so auto-dispatch does not start a second worker on them.
+   */
+  private tellRescueHeirs(info: SessionInfo, p: NonNullable<SessionInfo['rescuePending']>, what: string, delivered?: { text: string; foundWork: boolean }): void {
+    const byHeir = new Map<string, string[]>();
+    const unplaced: WorkItem[] = [];
     for (const rid of p.requests) {
       const w = this.store.work.get(rid.toLowerCase());
       if (!w || !isOpen(w)) continue;
       // Its newest worker, live or stopped (a message resumes a stopped one with it).
-      const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && this.store.sessions.get(x)?.kind === 'worker');
-      if (!heir) continue;
-      void this.sendWithAttachments(heir, `[move rescue, w6998] ${rid} moved off its worker ${info.id} on ${p.machine} at ${p.at}. ${what}.`, 'system').catch((e) =>
+      const heir = [...w.sessionIds].reverse().find((x) => x !== info.id && onRequest(w, x) && !isRescueSession(w, x) && this.store.sessions.get(x)?.kind === 'worker');
+      if (heir) {
+        const list = byHeir.get(heir) ?? [];
+        list.push(w.id);
+        byHeir.set(heir, list);
+      } else {
+        unplaced.push(w);
+      }
+    }
+    for (const [heir, rids] of byHeir) {
+      const label = rids.join(', ');
+      void this.sendWithAttachments(heir, `[move rescue, w6998] ${label} moved off ${rids.length > 1 ? 'their' : 'its'} worker ${info.id} on ${p.machine} at ${p.at}. ${what}.`, 'system').catch((e) =>
         console.warn(`move rescue (w6998): telling ${heir} about ${info.id}'s rescue failed: ${(e as Error).message}`),
       );
     }
+    const now = new Date().toISOString();
+    const heirEntries = [...byHeir.entries()];
+    if (delivered) {
+      info.rescueDelivered = { machine: p.machine, requests: [...p.requests], at: now, text: delivered.text, foundWork: delivered.foundWork, heirs: heirEntries.map(([h]) => h) };
+      this.store.putSession(info);
+    }
+    const primaryHeir = delivered?.foundWork && heirEntries.length ? { worker: heirEntries[0]![0], request: heirEntries[0]![1][0]! } : undefined;
+    for (const w of unplaced) {
+      if (w.handedBack && w.handedBack.session === info.id) {
+        w.handedBack = {
+          ...w.handedBack,
+          saved: what,
+          ...(primaryHeir ? { rescuedTo: { worker: primaryHeir.worker, request: primaryHeir.request, at: now, text: delivered!.text } } : {}),
+        };
+        if (primaryHeir) {
+          this.orchestrators.noteMove(w.id, `rescued work from ${info.id} on ${p.machine} was delivered to worker ${primaryHeir.worker} (on ${primaryHeir.request}); held from auto-starting a second worker (w11344)`);
+        }
+        this.store.putWork(w);
+      }
+    }
+  }
+
+  /** w11344: if `item` moved off a worker whose rescue already ran, record `sessionId` as a recipient and return the rescue note (for message_agent). */
+  private rescueNoticeFor(item: WorkItem | undefined, sessionId: string): string {
+    const oldSid = item?.handedBack?.session;
+    if (!item || !oldSid) return '';
+    const old = this.store.sessions.get(oldSid);
+    const rd = old?.rescueDelivered;
+    if (!rd || rd.heirs.includes(sessionId)) return '';
+    rd.heirs = [...rd.heirs, sessionId];
+    this.store.putSession(old);
+    return `\n\n[move rescue, w6998] ${item.id} moved off its worker ${old.id} on ${rd.machine}: ${rd.text}.`;
+  }
+
+  /** w11344: record that `sessionId` received `item`'s rescue in its start handover, so it is not sent twice. */
+  private recordRescueHeir(item: WorkItem | undefined, sessionId: string): void {
+    const oldSid = item?.handedBack?.session;
+    if (!item || !oldSid) return;
+    const old = this.store.sessions.get(oldSid);
+    const rd = old?.rescueDelivered;
+    if (!rd || rd.heirs.includes(sessionId)) return;
+    rd.heirs = [...rd.heirs, sessionId];
+    this.store.putSession(old);
   }
 
   /** w2046: resumes being moved to a computer with room: session id to the messages that go with it and where it goes. */
@@ -6725,13 +6786,28 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * send queue's own roomMove. Returns what it did, request id to a line.
    */
   moveAwayWork(now = Date.now()): [string, string][] {
+    return runWhole(this.moveAwaySteps(now));
+  }
+
+  /**
+   * w10772: moveAwayWork as steps, the event loop free between two workers. Each worker is looked at again before it moves:
+   * its computer may be back, it may run again, or its request may wait for something else by then.
+   */
+  *moveAwaySteps(now = Date.now()): Generator<void, [string, string][]> {
     const did: [string, string][] = [];
-    const workers = new Map<string, { info: SessionInfo; a: { away: Away; line: string }; texts?: string[] }>();
+    const workers = new Map<string, { info: SessionInfo; texts?: string[]; still: () => { away: Away; line: string } | undefined }>();
+    const idleOn = (info: SessionInfo, machine: string) =>
+      this.store.sessions.get(info.id) === info && info.machineId?.toLowerCase() === machine && !!info.machineSandbox && !this.sessions.sessions.get(info.id)?.live && !isMidTurn(info);
     for (const w of this.store.work.values()) {
       if (!isOpen(w)) continue;
       if (w.lostCheckIn) {
         const r = this.resumeLost(w, now);
-        if (r && 'move' in r && !workers.has(r.move.info.id)) workers.set(r.move.info.id, r.move);
+        if (r && 'move' in r && !workers.has(r.move.info.id)) {
+          const { info } = r.move;
+          const lost = w.lostCheckIn;
+          const on = info.machineId!.toLowerCase();
+          workers.set(info.id, { info, texts: r.move.texts, still: () => { const x = this.store.work.get(w.id); return x && isOpen(x) && x.lostCheckIn === lost && idleOn(info, on) ? this.longAwayOf(on, now) : undefined; } });
+        }
         else if (r && 'did' in r) did.push([w.id, r.did]);
       }
       if (w.status === 'blocked') {
@@ -6740,13 +6816,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           const info = sid ? this.store.sessions.get(sid) : undefined;
           if (!info || info.kind !== 'worker' || info.machineId?.toLowerCase() !== g.ref!.toLowerCase() || !info.machineSandbox) continue;
           if (workers.has(info.id) || this.sessions.sessions.get(info.id)?.live || isMidTurn(info)) continue;
-          const a = this.longAwayOf(g.ref!, now, Date.parse(g.at) || undefined);
-          if (a) workers.set(info.id, { info, a });
+          const away = () => this.longAwayOf(g.ref!, now, Date.parse(g.at) || undefined);
+          const waits = (x?: WorkItem) => !!x && isOpen(x) && x.status === 'blocked' && gatesOf(x).some((y) => y.kind === 'machine' && y.ref === g.ref && gateSetter(y) === info.id);
+          if (away()) workers.set(info.id, { info, still: () => (waits(this.store.work.get(w.id)) && idleOn(info, g.ref!.toLowerCase()) ? away() : undefined) });
         }
       }
       if (w.status === 'queued') did.push(...this.unpinAwayNeeds(w, now));
     }
-    for (const { info, a, texts } of workers.values()) {
+    for (const { info, texts, still } of workers.values()) {
+      yield;
+      const a = still();
+      if (!a) continue;
       const ids = this.workIdsOf(info);
       if (this.moveAway(info, a, a.line, undefined, texts) === true) for (const id of ids) did.push([id, `moved off ${a.line} (w2544)`]);
     }
@@ -7179,6 +7259,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   private moveFacts(info: SessionInfo, reqs: WorkItem[]): MoveFacts {
+    // w10772: read-only, so one reading of the computers for all of it: legHoldProblem and heldFor asked for one of their own per
+    // computer and request, and six workers of offline m5 held the main thread 16.2 and 23.7 s on 2026-12-25.
+    return this.withPlacesOnce(() => this.moveFactsNow(info, reqs));
+  }
+
+  private moveFactsNow(info: SessionInfo, reqs: WorkItem[]): MoveFacts {
     const m = this.store.machines.get(info.machineId!);
     const r = info.placeReleased;
     const sb = m?.sandboxes?.find((x) => x.id === info.machineSandbox);
@@ -7283,8 +7369,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
     // Its check-in is cancelled first, so it cannot resume while the rescue runs (the w7016 review, M3).
     this.waker.cancel(info.id);
-    const rescued = await this.rescueForMove(info, reqs, to, branch);
-    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
+    const rescueRes = await this.rescueForMove(info, reqs, to, branch);
+    if (rescueRes) saved = saved ? `${saved}; ${rescueRes.text}` : rescueRes.text;
     // lothsahn: "When it moves workers to another box, it should request they clean up and force those slots to be released".
     const at = new Date().toISOString();
     if (!released) info.placeReleased = { at, sandbox: info.machineSandbox!, branch: branch ?? info.machineSandbox!, why: `its work moved to ${to} (w2046)` };
@@ -7293,9 +7379,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // Its own check-in would wake a session its requests have left: the new one sets its own.
     this.waker.cancel(info.id);
     this.store.append(info.id, { kind: 'system', text: `Its work moved to ${to}: ${reason}. Its sandbox ${from} is released${saved ? ` (${saved})` : ''}; FF Factory ends what it left running there, and its temp folder goes by itself. Its requests go on in a fresh session on ${to}.` });
-    const primary =reqs.find((w) => w.id === q?.resumeOf?.work) ?? reqs.find((w) => w.status !== 'queued') ?? reqs[0];
+    const primary = reqs.find((w) => w.id === q?.resumeOf?.work) ?? reqs.find((w) => w.status !== 'queued') ?? reqs[0];
+    const siblingIds = reqs.length > 1 ? reqs.map((w) => w.id) : undefined;
     const stage = view ? `Its Live view ran on ${from} (materials ${JSON.stringify(view.materials)}, fps ${view.fps}, width ${view.width}): stage it again in your sandbox's editor and tell the person it streams again from ${to}. ` : '';
-    const back = (w: WorkItem, note: string, msg?: string) => this.orchestrators?.handBack(w, info, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(msg ? { message: msg } : {}), to });
+    const back = (w: WorkItem, note: string, msg?: string, rescuedTo?: HandBack['rescuedTo']) => this.orchestrators?.handBack(w, info, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(msg ? { message: msg } : {}), to, ...(siblingIds ? { siblingIds } : {}), ...(rescuedTo ? { rescuedTo } : {}) });
     // w5976, config movedAwayWorkers "on": the other requests are handed back only once the fresh session started, and a start
     // that fails gives every request back to this worker (giveBack below). Otherwise they go at once, as before.
     const undo = movedAwayMode(this.cfg.movedAwayWorkers) === 'on';
@@ -7304,8 +7391,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // move_to) keeps that hand-back: the move hands it back no second time and never starts it, since the start would write
     // the move's own hand-back over it, and a failed one would then give the request back to this worker.
     const meanwhile = new Set(reqs.filter((w) => w.handedBack !== began.get(w.id)).map((w) => w.id));
-    const others = () => {
-      for (const w of reqs) if (w !== primary && !meanwhile.has(w.id)) back(w, `${stage}${w.outcome ? `Its last report: ${w.outcome}` : 'No report yet.'}`);
+    // w11344: an away move (computer offline or paused past grace, w2544) moves ALL open requests of the displaced worker
+    // together to one new worker (including those only waiting on CI), so nothing is built twice.
+    const coMoved = entry.away && primary ? reqs.filter((w) => w !== primary && !meanwhile.has(w.id)) : [];
+    const coMovedIds = new Set(coMoved.map((w) => w.id));
+    const others = (skip?: ReadonlySet<string>, rescuedTo?: HandBack['rescuedTo']) => {
+      for (const w of reqs) if (w !== primary && !meanwhile.has(w.id) && !skip?.has(w.id)) back(w, `${stage}${w.outcome ? `Its last report: ${w.outcome}` : 'No report yet.'}`, undefined, rescuedTo);
     };
     // w6047 (the w6159 review, 1): a message that resumes another of its requests than the one the move starts goes with that
     // request's hand-back (deliverHeld, once it is handed back), never with the move's own request; every other message goes
@@ -7319,7 +7410,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const m = sends?.[i];
         // w6047 (the w6190 review, F1): a closed request's hand-off is read by nobody, so a message for one goes the move's
         // own request's way (its hand-off before the start, forwardLate after it), as on main.
-        const g = m?.resumeOf?.work ? reqs.find((x) => x.id === m.resumeOf!.work && x !== primary && isOpen(x)) : undefined;
+        // w11344: co-moved requests go to the same new worker as primary, so their messages go with primary too.
+        const g = m?.resumeOf?.work ? reqs.find((x) => x.id === m.resumeOf!.work && x !== primary && !coMovedIds.has(x.id) && isOpen(x)) : undefined;
         if (g && m) {
           const e = groups.get(g) ?? { texts: [], sends: [] };
           e.texts.push(entry.texts[i]!);
@@ -7393,20 +7485,24 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       retire();
       return 'handed back';
     }
-    if (!undo) {
+    if (!undo && !coMoved.length) {
       others();
       toSiblings(held.groups, primary ? toHandOff : undefined);
     }
     const message = [...held.rest, ...extra].join('\n\n---\n\n');
     if (primary) {
       const note = `${stage}${primary.outcome ? `Its last report: ${primary.outcome}` : 'No report yet.'}`;
+      const primaryHb: HandBack = { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to, ...(siblingIds ? { siblingIds } : {}) };
       let started: string;
       try {
-        const release = this.claimStart(primary.id, to); // w10922: startMoved waits for its folder or branch
+        const releases: (() => void)[] = [];
         try {
-          started = await this.startMoved(info, primary, to, why, hold, branch, entry.lead, { machine: info.machineId!, sandbox: info.machineSandbox!, ...(branch ? { branch } : {}), why: reason, note, how, ...(saved ? { saved } : {}), ...(message ? { message } : {}), to });
+          for (const r of [primary, ...coMoved]) releases.push(this.claimStart(r.id, to)); // w10922, w11344: startMoved waits for its folder or branch
+          started = coMoved.length
+            ? await this.startMoved(info, primary, to, why, hold, branch, entry.lead, primaryHb, coMoved)
+            : await this.startMoved(info, primary, to, why, hold, branch, entry.lead, primaryHb);
         } finally {
-          release();
+          for (const release of releases) release();
         }
       } catch (e) {
         const err = (e as Error).message;
@@ -7415,6 +7511,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           return 'given back';
         }
         console.warn(`room move: starting ${primary.id} on ${to} failed (${err}); handed back to the dispatcher, Queued for ${to}`);
+        if (coMoved.length) {
+          others();
+          toSiblings(held.groups, primary ? toHandOff : undefined);
+        }
         // A message split off for a sibling that closed meanwhile goes with the move's request (split checks again now).
         const late = split(taken);
         toSiblings(late.groups);
@@ -7431,18 +7531,48 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           console.warn(`room move: ${primary.id} moved to ${started}, but ${what} failed (${(e as Error).message}) (w6047)`);
         }
       };
-      console.log(`room move: ${primary.id} moved from worker ${info.id} on ${from} to ${started} (${why})`);
+      // w11344: ensure co-moved requests are linked to the new worker (covers test mocks of startMoved too).
+      const newSid = started.split(' as worker ')[1]?.trim();
+      const newSess = newSid ? this.store.sessions.get(newSid) : undefined;
+      const movedAll: WorkItem[] = [primary];
+      for (const r of coMoved) {
+        if (newSess && !onRequest(r, newSess.id) && isOpen(r)) {
+          step(`linking co-moved ${r.id}`, () => {
+            this.orchestrators.movedForRoom(r, info, primaryHb);
+            this.orchestrators.linkWorker(r.id, newSess, `started ${this.orchestrators.workerLine(newSess.id)} in ${started.split(' as ')[0]}: moved from worker ${info.id} on ${from}, since ${hold} (w2046)`, { moved: true });
+          });
+        }
+        if (newSess && onRequest(r, newSess.id)) movedAll.push(r);
+      }
+      const movedSet = new Set(movedAll.map((r) => r.id));
+      const movedIds = movedAll.map((r) => r.id);
+      const rescuedTo = rescueRes?.foundWork && newSid ? { worker: newSid, request: primary.id, at, text: rescueRes.text } : undefined;
+      if (rescueRes?.foundWork && newSid) {
+        info.rescueDelivered = { machine: info.machineId!, requests: reqs.map((w) => w.id), at, text: rescueRes.text, foundWork: true, heirs: [newSid] };
+        this.store.putSession(info);
+      }
+      console.log(`room move: ${movedIds.join(', ')} moved from worker ${info.id} on ${from} to ${started} (${why})`);
       // w5942: only a move whose fresh session started holds the request where it went; a failed start goes back to the
       // dispatcher unheld (the w5949 review, M2: "starting w5449 on beast failed" at 06:56:37Z on 2026-11-25).
-      step('noting the move', () => this.moveGuard.noteMove([primary.id], to, Date.now()));
+      step('noting the move', () => this.moveGuard.noteMove(movedIds, to, Date.now()));
       // w2544: "moved from lothlaptop (offline 6 min) to lothdesktop/slot2", on its log and its live state.
-      if (entry.away) step('marking it moved', () => this.orchestrators.awayMoved(primary.id, `moved from ${entry.away} to ${started.split(' as ')[0]}`));
-      step('reporting the move', () => this.machines.report?.(`[machines] ${primary.id} moved from ${from} to ${started}: ${hold} (w2046).`));
+      if (entry.away) step('marking it moved', () => { for (const r of movedAll) this.orchestrators.awayMoved(r.id, `moved from ${entry.away} to ${started.split(' as ')[0]}`); });
+      step('reporting the move', () => this.machines.report?.(`[machines] ${movedIds.join(', ')} moved from ${from} to ${started}: ${hold} (w2046).`));
       const late = split(taken);
       const toPrimary = (texts: string[], sends: QueuedSend[]) => this.forwardLate(info, primary, texts, sends[0], sends);
-      if (undo) {
-        step('handing back its other requests', others);
+      if (undo || coMoved.length) {
+        step('handing back its other requests', () => others(movedSet, rescuedTo));
         step('delivering their messages', () => toSiblings(held.groups, toPrimary));
+      } else if (rescuedTo) {
+        // !undo already called others() before startMoved; record rescuedTo on any handed-back siblings now that newSid is known.
+        step('marking rescued siblings', () => {
+          for (const w of reqs) {
+            if (w !== primary && !meanwhile.has(w.id) && w.handedBack?.session === info.id) {
+              w.handedBack = { ...w.handedBack, rescuedTo };
+              this.store.putWork(w);
+            }
+          }
+        });
       }
       step('delivering the late messages', () => toSiblings(late.groups, toPrimary));
       // w6047 (the w6177 review, F2): each late message goes on its own with its own send, so one old worker's own
@@ -7640,14 +7770,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     this.machines.report?.(`[machines] ${reqs.map((w) => w.id).join(', ')} stayed with worker ${info.id} on ${info.machineId}/${info.machineSandbox}: ${why} (w5976).`);
   }
 
-  /** The fresh session of a moved request (w2046), in a free sandbox on `to`; answers where it started. Throws when it cannot. */
-  private async startMoved(info: SessionInfo, w: WorkItem, to: string, why: string, hold: string, branch: string | undefined, lead: string | undefined, hb: HandBack): Promise<string> {
+  /** The fresh session of a moved request (w2046, w11344), in a free sandbox on `to`; answers where it started. Throws when it cannot. */
+  private async startMoved(info: SessionInfo, w: WorkItem, to: string, why: string, hold: string, branch: string | undefined, lead: string | undefined, hb: HandBack, coMoved: WorkItem[] = []): Promise<string> {
     const m = this.store.machines.get(to);
     if (!m) throw new Error(`${to} is not known`);
     // w8509 review: no move or lost-worker restart puts work on a computer whose work settings bar it
     const bar = barredWorkOf(workBarsOf(to), w, '', to);
     if (bar) throw new Error(`${workBarText(to, bar)}: ${w.id} is not moved there`);
-    const agent = needsOf(w) === 'agent';
+    const movableCo = coMoved.filter((r) => isOpen(r) && !barredWorkOf(workBarsOf(to), r, '', to));
+    const allMoved = [w, ...movableCo];
+    const agent = allMoved.every((r) => needsOf(r) === 'agent');
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
     const live = (id: string) => !!this.sessions.sessions.get(id)?.live;
     const agentsIn = (sb: MachineSandbox) => this.sessionsOf(sb.sessionIds).filter((s) => occupies(s, live(s.id))).length;
@@ -7666,27 +7798,47 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const transcript = this.store.readTranscript(info.id, 4000);
       const brief = briefOf(transcript.find((e) => e.kind === 'user')?.text);
       const last = [...transcript].reverse().flatMap((e) => (e.kind === 'result' && e.text.trim() ? [e.text] : []))[0];
-      const head = movedPrompt({ id: w.id, from: `${info.machineId}/${info.machineSandbox}`, to: key, old: info.id, hold, why, ...(lead ? { lead } : {}), ...(brief ? { brief } : {}), ...(last ? { report: last.length > 3000 ? `${last.slice(0, 3000)}…` : last } : {}) });
-      const rescued = isRescueSession(w, info.id); // w8661: the new session carries the mark
-      this.orchestrators.movedForRoom(w, info, hb);
+      const head = movedPrompt({ id: allMoved.map((r) => r.id).join(', '), from: `${info.machineId}/${info.machineSandbox}`, to: key, old: info.id, hold, why, ...(lead ? { lead } : {}), ...(brief ? { brief } : {}), ...(last ? { report: last.length > 3000 ? `${last.slice(0, 3000)}…` : last } : {}) });
+      const rescued = new Map(allMoved.map((r) => [r.id, isRescueSession(r, info.id)])); // w8661: the new session carries the mark
+      for (const r of allMoved) this.orchestrators.movedForRoom(r, info, hb);
       const t = { machine: to, machineSandbox: sb.id };
-      const prompt = `${head}${requestAsFiled(w, head)}${this.handoverFor(w, t, agent ? undefined : branch)}${w.source ? workerRules(w, agent ? this.sandboxBranchOf(t) : branch) : ''}${requestLineRule(w)}`;
+      const coFiled = movableCo
+        .map((r) => {
+          const gates = r.status === 'blocked' && gatesOf(r).length ? `\nStatus: still waiting on ${gatesName(gatesOf(r))} (moved with you).` : '';
+          return `${requestAsFiled(r, head)}${gates}`;
+        })
+        .join('');
+      const coGroupNote = movableCo.length
+        ? `\n\n---\nGrouped move (w11344): all ${allMoved.length} open requests of displaced worker ${info.id} (${allMoved.map((r) => r.id).join(', ')}) moved together to this worker. Read any brief with \`read_work <id>\`, and include a \`DONE: <id>\` or \`<id>: still open: <what>\` line for each.`
+        : '';
+      const intakeRules = allMoved.filter((r) => r.source).map((r) => workerRules(r, agent ? this.sandboxBranchOf(t) : branch)).join('');
+      const prompt = `${head}${requestAsFiled(w, head)}${coFiled}${this.handoverFor(w, t, agent ? undefined : branch)}${coGroupNote}${intakeRules}${requestLineRule(w)}`;
       const s = this.startWorker({ sandbox: key, prompt, title: info.title, model: info.model, ...(info.modelPinned ? { modelPinned: info.modelPinned } : {}), ...(info.modelAuto ? { modelAuto: info.modelAuto } : {}), ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
       if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
       try {
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
-        if (rescued) this.orchestrators.markRescue(w, s.info.id, `moved for room from rescue session ${info.id}`);
+        if (rescued.get(w.id)) this.orchestrators.markRescue(w, s.info.id, `moved for room from rescue session ${info.id}`);
       } catch (e) {
         // w2438: never leave a started session running unlinked: the request is handed back, so its new session stops.
         this.sessions.sessions.get(s.info.id)?.stop(true);
         throw new Error(`its session ${s.info.id} started but could not be linked, so it was stopped: ${(e as Error).message}`);
       }
+      for (const r of movableCo) {
+        try {
+          this.orchestrators.linkWorker(r.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key}: moved with ${w.id} from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w11344)`, { moved: true });
+          if (rescued.get(r.id)) this.orchestrators.markRescue(r, s.info.id, `moved for room from rescue session ${info.id}`);
+        } catch (e) {
+          console.warn(`room move: ${r.id} could not be linked to ${s.info.id} alongside ${w.id}: ${(e as Error).message} (w11344)`);
+        }
+      }
       // A pair leg (w1945): message_pair and the other legs find it at its new place.
-      const leg = w.pair?.started?.legs.find((l) => l.session === info.id);
-      if (leg) {
-        leg.session = s.info.id;
-        leg.sandbox = key;
-        this.store.putWork(w);
+      for (const r of allMoved) {
+        const leg = r.pair?.started?.legs.find((l) => l.session === info.id);
+        if (leg) {
+          leg.session = s.info.id;
+          leg.sandbox = key;
+          this.store.putWork(r);
+        }
       }
       this.lastPlaced = to;
       return `${key} as worker ${s.info.id}`;
@@ -8382,12 +8534,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     // w6998: the rest of its work (its ffu slots, unpushed commits, its temp folder's clones and files) for the new worker.
     const rescued = await this.rescueForMove(info, reqs, target, branch);
-    if (rescued) saved = saved ? `${saved}; ${rescued}` : rescued;
+    if (rescued) saved = saved ? `${saved}; ${rescued.text}` : rescued.text;
     const stage = view ? `Its Live view ran on ${from} (materials ${JSON.stringify(view.materials)}, fps ${view.fps}, width ${view.width}): stage it again in your sandbox's editor (the scene and the asset on screen in play mode, the HUD hidden, the camera where the person should look), live_view start with the same settings, and tell the person it streams again from ${target}. ` : '';
+    const moveSiblings = reqs.length > 1 ? reqs.map((w) => w.id) : undefined;
     for (const w of reqs) {
       const { branch: own, line: prLine } = moveBranchOf(branch, w);
       const note = `${stage}${prLine}${w.outcome ? `Its last report: ${w.outcome}` : 'No report yet.'}`;
-      this.orchestrators?.handBack(w, info, { machine: info.machineId, sandbox: info.machineSandbox, ...(own ? { branch: own } : {}), why: reason, note, how: 'moved by stop_agent move_to (w1600)', ...(saved ? { saved } : {}), to: target });
+      this.orchestrators?.handBack(w, info, { machine: info.machineId, sandbox: info.machineSandbox, ...(own ? { branch: own } : {}), why: reason, note, how: 'moved by stop_agent move_to (w1600)', ...(saved ? { saved } : {}), to: target, ...(moveSiblings ? { siblingIds: moveSiblings } : {}) });
     }
     // w1984: its waiting bench tickets on the old machine hold nobody back from now on (benchPriorities marks them away)
     info.movedAway = { machine: info.machineId, to: target, at: new Date().toISOString() };
@@ -11044,9 +11197,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const fresh = item && unsent;
             // w4608: where a worker between turns was, and why its sandbox stays its, read before the send places it.
             const before = w.live ? undefined : { sandbox: w.info.machineSandbox, released: !!w.info.placeReleased, stay: this.placeAgain.stayWhy(w.info) };
+            const rescueNote = fresh ? this.rescueNoticeFor(item, session_id) : '';
             await this.sendWithAttachments(session_id, `${wrap}${text}${why ? `
 
-[session] ${item!.id} came to this session, not a new one: ${why}` : ''}${fresh ? requestAsFiled(item, text) : ''}${fresh && item.source ? workerRules(item, this.sandboxBranchOf({ machine: w.info.machineId, machineSandbox: w.info.machineSandbox })) : ''}${fresh ? requestLineRule(item) : ''}`, from, { requestedBy, attachments: files });
+[session] ${item!.id} came to this session, not a new one: ${why}` : ''}${rescueNote}${fresh ? requestAsFiled(item, text) : ''}${fresh && item.source ? workerRules(item, this.sandboxBranchOf({ machine: w.info.machineId, machineSandbox: w.info.machineSandbox })) : ''}${fresh ? requestLineRule(item) : ''}`, from, { requestedBy, attachments: files });
             // w8661: the same-sandbox route puts the old worker itself back beside a worker still on it: a rescue session too.
             // Read after the send, so a holder that left during it is seen (PR #2042 review).
             const rescue = !!item && !linked && this.rescueBeside(item, w.info.id);
@@ -14334,6 +14488,7 @@ ${w.repo ?? ''}
       if (w) {
         const why = startWhy(override, had.length ? another : undefined);
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
+        this.recordRescueHeir(w, s.info.id);
         this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
         item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
         if (ffuShared.length) this.tellFfuShared(w, ffuShared);
@@ -14447,6 +14602,11 @@ ${w.repo ?? ''}
 
     const working = (x: WorkItem) => x.sessionIds.some((id) => onRequest(x, id) && ['running', 'starting', 'waiting_permission', 'idle'].includes(this.store.sessions.get(id)?.status ?? 'stopped'));
     const crashPeers = this.orchestrators.crashPeers(fresh).filter((x) => isOpen(x) && working(x));
+    const rescuedToWorker = (() => {
+      const rt = fresh.handedBack?.rescuedTo;
+      if (!rt || !this.store.sessions.get(rt.worker)) return undefined;
+      return [...this.store.work.values()].some((x) => isOpen(x) && onRequest(x, rt.worker)) ? rt.worker : undefined;
+    })();
     const earlyCtx: AutoDispatchEarlyContext = {
       blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).length,
       allOverlapsCount: fresh.overlaps?.length ?? 0,
@@ -14458,6 +14618,7 @@ ${w.repo ?? ''}
       machineIds,
       pinIds,
       allPinnedAway,
+      ...(rescuedToWorker ? { rescuedToWorker } : {}),
     };
 
     // Short-circuit before expensive roomFacts()/places() calculation if the request already defers to the model.

@@ -329,8 +329,8 @@ export class Borrowers {
 
   /** Every repository in the install folder, with why one may be missing. */
   async repos(): Promise<GitWalk> {
-    const { dirs, cut, shut } = await this.found();
-    return { dirs, ...(cut ? { cut } : {}), ...(shut.length ? { shut: [...shut] } : {}) };
+    const { dirs, cut, shut, other } = await this.found();
+    return { dirs, ...(cut ? { cut } : {}), ...(shut.length ? { shut: [...shut] } : {}), ...(other ? { other } : {}) };
   }
 
   /** The folders the last look could not list, however long ago that was. Looks for nothing. */

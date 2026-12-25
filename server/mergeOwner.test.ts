@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { branchCarriesRequest, mergeOwnerProblem, mergeTimeProblem, type MergeOwner } from './mergeOwner.ts';
+import { branchCarriesRequest, mergeOwnerCheck, mergeOwnerProblem, mergeTimeProblem, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
 import { prHealthOf } from './blockerWatch.ts';
 
 /** w5549 (w5451 item 17): merge on green merges only the calling worker's own pull request, by its head as GitHub reads it. */
@@ -56,4 +56,41 @@ test("w5549: branchCarriesRequest takes the id as a whole word; prHealthOf reads
   const fork = prHealthOf({ state: 'OPEN', headRefName: 'w5549-x', headRepository: null, headRepositoryOwner: { login: 'evil' }, isCrossRepository: true });
   assert.equal(fork.headRepo, undefined);
   assert.equal(fork.crossRepo, true);
+});
+
+test('w11343: taken-over and grouped PRs are accepted via ledger-owned PRs, held request branches, or prior sandbox branches, while forks and shared branches stay refused', () => {
+  const ffu = 'Final-Factory/ffu';
+  const grouped: MergeOwner = {
+    request: 'w10906',
+    sandboxBranches: [],
+    gameRepo: GAME,
+    heldRequests: ['w10906', 'w10729', 'w10765', 'w10731', 'w10702'],
+    ownedPrs: ['Final-Factory/ffu#3546'],
+  };
+  // Taken-over grouped PR whose branch carries grouping id w11297: accepted via ledger-owned PR.
+  assert.deepEqual(mergeOwnerCheck(`${ffu}#3546`, head('w11297-power-links', ffu), grouped), { ok: true, via: 'ledger-owned PR' });
+  // Branch carrying another request the worker currently holds: accepted.
+  assert.deepEqual(mergeOwnerCheck(`${ffu}#3547`, head('w10729-power-links', ffu), grouped), { ok: true, via: 'branch carries held request w10729' });
+  // Earlier worker's released sandbox branch in the game repo: accepted.
+  assert.deepEqual(
+    mergeOwnerCheck(`${GAME}#4400`, head('sandbox/slot1-w10906'), { ...grouped, priorSandboxBranches: ['sandbox/slot1-w10906'] }),
+    { ok: true, via: 'prior worker sandbox branch' },
+  );
+  // Unrelated PR not in ownedPrs and whose branch carries no held request: refused.
+  assert.match(mergeOwnerProblem(`${ffu}#9999`, head('w9999-unrelated', ffu), grouped)!, /not .*a branch named for w10906/);
+  // Fork and shared branch stay refused even if listed in ownedPrs.
+  assert.match(mergeOwnerProblem(`${ffu}#3546`, head('w11297-power-links', 'evil/ffu', true), grouped)!, /a fork/);
+  assert.match(mergeOwnerProblem(`${ffu}#3546`, head('main', ffu), grouped)!, /shared branch/);
+});
+
+test('w11343: priorWorkerCiPrsFromLog reads only earlier workers CI waits before the parenthesized what-text', () => {
+  const log = [
+    '03:00 worker a4fb23aa: blocked on CI on Final-Factory/ffu#3546 (CI on ffu PR #3546 (power links)); it ends its turn',
+    '04:33 worker 67d68639: blocked on CI on Final-Factory/ffu#9999 (worker a4fb23aa: blocked on CI on Final-Factory/ffu#8888); it ends its turn',
+    '04:34 worker a4fb23aa: blocked on PR Final-Factory/ffu#7777 merging (waiting on CI on Final-Factory/ffu#6666); it ends its turn',
+    '12-25 04:35 worker deadbeef: blocked on CI on Final-Factory/ff-factory#2688 and w10729 finishing (desc); it ends its turn',
+  ];
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, '67d68639'), ['final-factory/ffu#3546', 'final-factory/ff-factory#2688']);
+  // The worker that set #3546 itself cannot use its own log entry.
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, 'a4fb23aa'), ['final-factory/ffu#9999', 'final-factory/ff-factory#2688']);
 });

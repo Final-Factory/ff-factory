@@ -88,14 +88,20 @@ the slot homes, the player lease sweep, what deleted light folders left, and the
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
 background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
-read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
+read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities, the clean-up's marker, turn and log), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
 by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
-ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
+ask there too, and the poll of an agent's output asks its file's size without waiting. Starting an agent host writes its
+folder and initial files (`place.json`, `creds.sha`, `lockenv.sha`, `daemon.offset`, `daemon.key`, `in.jsonl`, and on Linux
+its scope and caps warning) on the spawn thread right before spawning the host (w11342; one write in `agentHost.start()` held
+BEAST's loop for 5.6 s on 2026-12-25), while commands sent straight after `start()` wait in `cmdQueue` and land once, in
+order. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
-is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
-calls `realpath` goes through one of them.
+is a `file checks:` line in daemon.log with its number of file calls and its longest one. The plan usage request, which starts
+a program, has a thread of its own too (`server/planUsage.ts`; it held the loop 12.7 s, 2026-12-25 03:34Z). New start-up or timer code that
+calls `realpath` goes through one of them. Code that `ff-leftovers` runs as well (`unpushedWorkWhy` and what it calls) uses
+`fs.promises` instead: that command ends when it is done, and a check thread would keep it.
 
 **Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
 `server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program
@@ -800,9 +806,10 @@ it running, mid-turn or idle. The next daemon takes it back.
     (`sessionNotClosed`) only while the portal is connected and has told it which workers may come back: none on an open or
     waiting request, with a check-in, or in `mayReturn` (`server/machines.ts` `mayReturnOf`: a standing agent, a queued
     message, a cut-off turn, a build's pause), and no agent host that may still run. Both clocks
-    start again after 5 minutes without a look (the computer slept). Before each SIGTERM and each
-    SIGKILL, a fresh listing must show the same tree (command and start time) and the worker still closed, or it waits for
-    the next look; `log` makes the first of these checks too. Limits: work is seen by CPU time only, so a program that only waits
+    start again after 5 minutes without a look (the computer slept). Before the first
+    signal a fresh listing must show the same tree; before each SIGTERM and each SIGKILL it must show the same program
+    (command and start time) and its worker still closed. One that fails gets no further signal and is judged anew at a later
+    look (after an hour if it had its SIGTERM; 20 minutes closed again if its worker was open); `log` makes the first check too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
     says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
     on every OS: `log` (`leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
@@ -2525,7 +2532,8 @@ takes such work".
     the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
     shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
     unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
-    one. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    one. The daemon keeps the last 2,000 of these in `saved-on-github.txt` in its own folder, which the worker fence closes to workers where it is on, so a folder with many commits gets
+    20 further at each check though the daemon restarted in between. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
     shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
     The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
     shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they

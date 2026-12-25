@@ -4,10 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { checkWinDetachedConsole } from './winDetachedConsoleGuard.ts';
 import {
+  formatOpenConsoleProbe,
   isDcomLaunchParent,
   isOpenConsoleEmbedding,
   isProvenOrphanedOpenConsole,
   openConsoleCandidates,
+  openConsoleInspectScript,
+  openConsoleProbeEnv,
   OpenConsoleTracker,
   parseOpenConsoleInspect,
 } from '../machine/openConsoleOrphans.ts';
@@ -103,12 +106,43 @@ test('w11317: openConsoleCandidates selects only DcomLaunch OpenConsole.exe -Emb
 });
 
 test('w11317: parseOpenConsoleInspect and isProvenOrphanedOpenConsole are strictly fail-closed', () => {
-  const parsed = parseOpenConsoleInspect(['3001|ok|0|0', '3002|ok|0|1', '3003|ok|1|0', '3004|unreadable', 'bad|line'].join('\n'));
+  const parsed = parseOpenConsoleInspect(
+    [
+      '3001|ok|0|0|3',
+      '3002|ok|0|1|3',
+      '3003|ok|1|0|3',
+      '3004|unreadable',
+      '3005|unreadable|0|0|3|dup=1,type=0,name=0',
+      '3006|unreadable|0|0|0|open_failed=5',
+      'bad|line',
+    ].join('\n'),
+  );
   assert.equal(isProvenOrphanedOpenConsole(parsed.get(3001)), true, '0 visible windows + 0 ConDrv handles => orphaned');
+  assert.equal(parsed.get(3001)?.fileHandles, 3);
   assert.equal(isProvenOrphanedOpenConsole(parsed.get(3002)), false, 'has ConDrv handle (live delegated console) => spared');
   assert.equal(isProvenOrphanedOpenConsole(parsed.get(3003)), false, 'has visible window => spared');
-  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3004)), false, 'unreadable (other user / elevated) => spared');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3004)), false, 'unreadable (legacy) => spared');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3005)), false, 'unreadable (failed DuplicateHandle on a File handle) => spared');
+  assert.equal(parsed.get(3005)?.reason, 'dup=1,type=0,name=0');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3006)), false, 'unreadable (OpenProcess failed) => spared');
   assert.equal(isProvenOrphanedOpenConsole(parsed.get(9999)), false, 'missing from probe output => spared');
+  assert.match(formatOpenConsoleProbe(3005, parsed.get(3005)), /pid=3005 unreadable vw=0 cd=0 files=3 \(dup=1,type=0,name=0\)/);
+});
+
+test('w11317: openConsoleInspectScript is fail-closed on handle read errors and openConsoleProbeEnv pins TEMP/TMP off C:', () => {
+  const ps = openConsoleInspectScript([1234]);
+  assert.match(ps, /FindFileTypeIndex/);
+  assert.match(ps, /if \(dupFail > 0 \|\| typeFail > 0 \|\| nameFail > 0\)/);
+  assert.match(ps, /file_type_index_failed/);
+
+  const env = openConsoleProbeEnv(
+    { TEMP: 'C:\\Users\\Lothsahn\\AppData\\Local\\Temp', TMP: 'C:\\Users\\Lothsahn\\AppData\\Local\\Temp', PATH: 'C:\\Windows' },
+    'V:\\ffw\\tmp-daemon',
+  );
+  assert.equal(env.TEMP, 'V:\\ffw\\tmp-daemon');
+  assert.equal(env.TMP, 'V:\\ffw\\tmp-daemon');
+  assert.equal(env.TMPDIR, 'V:\\ffw\\tmp-daemon');
+  assert.equal(env.PATH, 'C:\\Windows');
 });
 
 test('w11317: OpenConsoleTracker requires age >= 5m and 2 idle looks >= 60s apart with 0 CPU growth', () => {
@@ -137,7 +171,72 @@ test('w11317: OpenConsoleTracker requires age >= 5m and 2 idle looks >= 60s apar
   );
 });
 
-test('w11317: LeftoverReaper openConsolePass ends only proven orphans and spares live delegated consoles', async () => {
+test('w11317: LeftoverReaper openConsolePass defaults to log-only dry run, passes daemon tempDir, and logs every probed PID', async () => {
+  let now = 1_700_000_000_000;
+  const killed: number[] = [];
+  const logs: string[] = [];
+  let seenTempDir: string | undefined;
+  const procs: Proc[] = [
+    { pid: 100, ppid: 1, name: 'node.exe', cmd: 'node machine/daemon.ts' },
+    { pid: 1744, ppid: 700, name: 'svchost.exe', cmd: 'C:\\WINDOWS\\system32\\svchost.exe -k DcomLaunch -p' },
+    { pid: 4001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+    { pid: 4002, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+    { pid: 4003, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+  ];
+
+  const reaper = new LeftoverReaper({
+    platform: 'win32',
+    machineId: 'lothdesktop',
+    root: 'V:\\ffw',
+    procs: async () => procs,
+    freshProcs: async () => procs,
+    envOf: async () => new Map(),
+    inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: now - 10 * 60_000, cpuMs: 100 })),
+    inspectOpenConsole: async (_pids, opts) => {
+      seenTempDir = opts?.tempDir;
+      return new Map([
+        [4001, { pid: 4001, ok: true, visibleWindows: 0, conDrvHandles: 0, fileHandles: 2 }],
+        [4002, { pid: 4002, ok: true, visibleWindows: 0, conDrvHandles: 1, fileHandles: 3 }],
+        [4003, { pid: 4003, ok: false, visibleWindows: 0, conDrvHandles: 0, fileHandles: 3, reason: 'dup=1,type=0,name=0' }],
+      ]);
+    },
+    sessionLive: () => false,
+    sessionKnown: () => false,
+    resumable: () => false,
+    wakeAt: () => undefined,
+    liveSandboxes: () => new Set(),
+    ready: () => true,
+    slotRoots: () => [],
+    tempRoot: () => 'V:/ffw/tmp',
+    leases: () => [],
+    protectedPaths: () => [],
+    places: () => [],
+    self: () => [100, 1],
+    host: 'lothdesktop',
+    kill: (pid) => {
+      killed.push(pid);
+    },
+    exists: () => false,
+    remove: () => {},
+    sleep: async () => {},
+    now: () => now,
+    log: (l) => logs.push(l),
+    onEvent: () => {},
+  });
+
+  await reaper.look();
+  assert.deepEqual(killed, []);
+
+  now += 70_000;
+  const ended = await reaper.look();
+  assert.deepEqual(killed, [], 'default log-only mode must not kill anything');
+  assert.deepEqual(ended, []);
+  assert.ok(seenTempDir && /tmp-daemon$/i.test(seenTempDir), `expected daemon tempDir, got ${seenTempDir}`);
+  assert.ok(logs.some((l) => l.includes('OpenConsole.exe -Embedding (log, w11317): probed 3, would end 1, spared 2 (condrv=1, vis=0, unreadable=1, missing=0)')));
+  assert.ok(logs.some((l) => l.includes('pid=4001 ok vw=0 cd=0 files=2') && l.includes('pid=4002 ok vw=0 cd=1 files=3') && l.includes('pid=4003 unreadable vw=0 cd=0 files=3 (dup=1,type=0,name=0)')));
+});
+
+test('w11317: LeftoverReaper openConsolePass in end mode logs probes then ends only proven orphans', async () => {
   let now = 1_700_000_000_000;
   const killed: number[] = [];
   const logs: string[] = [];
@@ -148,22 +247,24 @@ test('w11317: LeftoverReaper openConsolePass ends only proven orphans and spares
     { pid: 4001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
     // Person's live idle cmd.exe delegated to Windows Terminal (1 ConDrv handle)
     { pid: 4002, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
-    // Unreadable (another user / elevated)
+    // Unreadable (another user / elevated / failed handle read)
     { pid: 4003, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
   ];
 
   const reaper = new LeftoverReaper({
     platform: 'win32',
     machineId: 'lothdesktop',
+    root: 'V:\\ffw',
+    openConsoleMode: () => 'end',
     procs: async () => procs,
     freshProcs: async () => procs,
     envOf: async () => new Map(),
     inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: now - 10 * 60_000, cpuMs: 100 })),
     inspectOpenConsole: async () =>
       new Map([
-        [4001, { pid: 4001, ok: true, visibleWindows: 0, conDrvHandles: 0 }],
-        [4002, { pid: 4002, ok: true, visibleWindows: 0, conDrvHandles: 1 }],
-        [4003, { pid: 4003, ok: false, visibleWindows: 0, conDrvHandles: 0 }],
+        [4001, { pid: 4001, ok: true, visibleWindows: 0, conDrvHandles: 0, fileHandles: 2 }],
+        [4002, { pid: 4002, ok: true, visibleWindows: 0, conDrvHandles: 1, fileHandles: 3 }],
+        [4003, { pid: 4003, ok: false, visibleWindows: 0, conDrvHandles: 0, fileHandles: 3, reason: 'dup=1,type=0,name=0' }],
       ]),
     sessionLive: () => false,
     sessionKnown: () => false,
@@ -198,5 +299,6 @@ test('w11317: LeftoverReaper openConsolePass ends only proven orphans and spares
   const ended = await reaper.look();
   assert.deepEqual(killed, [4001]);
   assert.ok(ended.some((e) => e.pids.includes(4001)));
+  assert.ok(logs.some((l) => l.includes('OpenConsole.exe -Embedding (end, w11317): probed 3, ending 1, spared 2')));
   assert.ok(logs.some((l) => l.includes('ended 1 orphaned OpenConsole.exe -Embedding')));
 });

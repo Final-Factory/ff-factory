@@ -343,12 +343,12 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
 
   const w2255 = path.join(ffa, 'w2255-AbC123');
   mkRepo(w2255, 'test@example.com');
-  assert.equal(isTestFixtureRepo(w2255), true);
+  assert.equal(await isTestFixtureRepo(w2255), true);
   assert.equal(await unpushedWorkWhy(w2255), undefined);
 
   const w6998 = path.join(ffa, 'w6998-XyZ789', 'clone');
   mkRepo(w6998, 'real@example.org', path.join(ffa, 'w6998-XyZ789', 'origin.git'));
-  assert.equal(isTestFixtureRepo(w6998), true);
+  assert.equal(await isTestFixtureRepo(w6998), true);
   assert.equal(await unpushedWorkWhy(w6998), undefined);
 
   // Real clone with GitHub remote -> NEVER a fixture, even if cwd is inside ffa-*!
@@ -357,7 +357,7 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   const prevCwd = process.cwd();
   try {
     process.chdir(ffa);
-    assert.equal(isTestFixtureRepo(realClone), false);
+    assert.equal(await isTestFixtureRepo(realClone), false);
   } finally {
     process.chdir(prevCwd);
   }
@@ -366,7 +366,7 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   // Non-fixture local repo without test@example.com -> MUST keep
   const scratchRepo = path.join(ffa, 'my-notes');
   mkRepo(scratchRepo, 'dev@finalfactory.com');
-  assert.equal(isTestFixtureRepo(scratchRepo), false);
+  assert.equal(await isTestFixtureRepo(scratchRepo), false);
   assert.match((await unpushedWorkWhy(scratchRepo)) ?? '', /1 commit on no remote/);
 });
 

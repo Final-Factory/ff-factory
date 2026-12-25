@@ -205,9 +205,24 @@ parentPort.on('message', (m) => {
   if (c.pid) parentPort.postMessage({ started: m.id, pid: c.pid });
 });
 // w6639: an agent host, detached, its output appended to its log and its start written to its stdin (launchDetached).
+// w11342: its folder setup (rmSync, mkdirSync, initial files) runs here too, before opening its log and spawning it.
+function applySetup(s) {
+  if (!s) return;
+  if (s.cleanDir) {
+    try {
+      fs.rmSync(s.cleanDir, { recursive: true, force: true, ...(s.retryRemove ? { maxRetries: 3, retryDelay: 100 } : {}) });
+    } catch (e) {
+      throw new Error(s.rmBusy ? s.rmBusy.replace('{err}', e.message) : e.message);
+    }
+    fs.mkdirSync(s.cleanDir, { recursive: true });
+  }
+  if (s.files) for (const f of s.files) fs.writeFileSync(f.path, f.data);
+  if (s.append) for (const a of s.append) fs.appendFileSync(a.path, a.data);
+}
 function launch(m) {
   let log;
   try {
+    applySetup(m.setup);
     log = fs.openSync(m.log, 'a');
     const c = spawn(m.cmd, m.args, { cwd: m.cwd, detached: true, stdio: ['pipe', log, log], windowsHide: true, env: m.env });
     c.on('error', () => undefined);
@@ -462,6 +477,20 @@ export function endSpawnThreadForTest(): Promise<unknown> | undefined {
   return worker?.terminate();
 }
 
+/** w11342: host folder file setup run on the spawn thread right before opening its log and spawning the host. */
+export interface DetachedSetup {
+  /** Folder removed (if present) and made fresh before writing `files`. */
+  cleanDir?: string;
+  /** Retry the removal on Windows while a keep-open tail handle may still be closing (w6639). */
+  retryRemove?: boolean;
+  /** Error message template when removing `cleanDir` fails (`{err}` is replaced by the system error). */
+  rmBusy?: string;
+  /** Files written after `cleanDir` is made, in order. */
+  files?: { path: string; data: string }[];
+  /** Lines appended after `files` (e.g. a warning in host.log before the host opens it). */
+  append?: { path: string; data: string }[];
+}
+
 /** What launchDetached starts: `cmd args` in `cwd`, its stdout and stderr appended to `log`, `input` written to its stdin. */
 export interface DetachedStart {
   cmd: string;
@@ -472,10 +501,28 @@ export interface DetachedStart {
   input: string;
   /** The error's message when no pid comes back. */
   noPid: string;
+  /** w11342: host folder setup run on the spawn thread right before spawning. */
+  setup?: DetachedSetup;
+}
+
+/** Runs `s` on the calling thread (the spawn thread off, or a test that mocks `HostDeps.launch`). */
+export function applyDetachedSetup(s?: DetachedSetup): void {
+  if (!s) return;
+  if (s.cleanDir) {
+    try {
+      fs.rmSync(s.cleanDir, { recursive: true, force: true, ...(s.retryRemove ? { maxRetries: 3, retryDelay: 100 } : {}) });
+    } catch (e) {
+      throw new Error(s.rmBusy ? s.rmBusy.replace('{err}', (e as Error).message) : (e as Error).message);
+    }
+    fs.mkdirSync(s.cleanDir, { recursive: true });
+  }
+  if (s.files) for (const f of s.files) fs.writeFileSync(f.path, f.data);
+  if (s.append) for (const a of s.append) fs.appendFileSync(a.path, a.data);
 }
 
 /** Starts it on the calling thread (the thread off, or as a fallback): what launchHost did before w6639. */
 export function launchDetachedHere(s: DetachedStart): number {
+  applyDetachedSetup(s.setup);
   const log = fs.openSync(s.log, 'a');
   try {
     const child = spawn(s.cmd, s.args, { cwd: s.cwd, detached: true, stdio: ['pipe', log, log], windowsHide: true, env: s.env });
@@ -504,7 +551,7 @@ export function launchDetached(s: DetachedStart): number | Promise<number> {
     launches.set(id, (err, pid) => (err ? reject(err) : resolve(pid)));
     w.ref();
     try {
-      w.postMessage({ launch: id, cmd: s.cmd, args: s.args, cwd: s.cwd, env: { ...s.env }, log: s.log, input: s.input, noPid: s.noPid });
+      w.postMessage({ launch: id, cmd: s.cmd, args: s.args, cwd: s.cwd, env: { ...s.env }, log: s.log, input: s.input, noPid: s.noPid, ...(s.setup ? { setup: s.setup } : {}) });
     } catch (e) {
       launches.delete(id);
       if (!pending.size && !launches.size) w.unref();

@@ -23,7 +23,7 @@
 //   node machine/agentHost.ts <host folder>      (started by the daemon; the start record comes on stdin)
 import fs from 'node:fs';
 import path from 'node:path';
-import { launchDetached } from '../server/spawnThread.ts';
+import { applyDetachedSetup, launchDetached, type DetachedSetup } from '../server/spawnThread.ts';
 import { childStarts, type StartStreak } from './startStreak.ts';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
@@ -491,18 +491,25 @@ export function hostCommand(dir: string, start: HostStart, scope: { platform?: N
 
 /**
  * Start a host: detached (outside node's own kill-on-exit job on Windows, its own session on a Mac, its own systemd scope
- * on Linux: machine/linuxScope.ts, w2474), output to host.log.
+ * on Linux: machine/linuxScope.ts, w2474), output to host.log. `setup` (w11342): the folder removal, creation and initial
+ * files, handed to the spawn thread with the launch so none of them run synchronously on the daemon's event loop.
  */
-export function launchHost(dir: string, start: HostStart, env: NodeJS.ProcessEnv = process.env): number | Promise<number> {
+export function launchHost(dir: string, start: HostStart, env: NodeJS.ProcessEnv = process.env, setup?: DetachedSetup): number | Promise<number> {
   const f = hostFiles(dir);
   // Not in its own folder (w799): Windows refuses to delete a folder a live process works in, and the daemon removes it.
   const cmd = hostCommand(dir, start);
-  if (cmd.capped && cmd.unit && !cmd.limited) fs.appendFileSync(f.log, `${new Date().toISOString()} worker caps: its scope has no MemoryMax or TasksMax (this user manager does not delegate them or takes no OOMPolicy=continue): the limits are not applied
-`);
+  const files = [...(setup?.files ?? [])];
+  const append = [...(setup?.append ?? [])];
+  if (cmd.capped && cmd.unit && !cmd.limited) append.push({ path: f.log, data: `${new Date().toISOString()} worker caps: its scope has no MemoryMax or TasksMax (this user manager does not delegate them or takes no OOMPolicy=continue): the limits are not applied\n` });
   // Its systemd scope's name (w2884): read when the host dies, for why (an OOM kill names itself in that scope's journal).
-  if (cmd.unit) fs.writeFileSync(f.scope, cmd.unit);
+  if (cmd.unit) files.push({ path: f.scope, data: cmd.unit });
+  const merged: DetachedSetup | undefined = setup
+    ? { ...setup, files, ...(append.length ? { append } : {}) }
+    : files.length || append.length
+      ? { ...(files.length ? { files } : {}), ...(append.length ? { append } : {}) }
+      : undefined;
   // w6639: started from the spawn thread when it is on (the daemon): the start held BEAST's loop 24.7 s on 2026-11-27.
-  return launchDetached({ cmd: cmd.bin, args: cmd.args, cwd: path.dirname(dir), env, log: f.log, input: JSON.stringify(start), noPid: 'the agent host did not start' });
+  return launchDetached({ cmd: cmd.bin, args: cmd.args, cwd: path.dirname(dir), env, log: f.log, input: JSON.stringify(start), noPid: 'the agent host did not start', ...(merged ? { setup: merged } : {}) });
 }
 
 /**
@@ -544,6 +551,11 @@ export class HostedSession implements SessionHandle {
    */
   private cmdQueue: string[] = [];
   private cmdWrite?: Promise<void>;
+  /**
+   * w11342: the off-loop folder setup and launch of start() still in flight; commands queued meanwhile wait in cmdQueue
+   * until it finishes so they land once, in order after the first command, and teardown() waits for it before removing dir.
+   */
+  private startWrite?: Promise<void>;
   /** The daemon is going (detach): an append that finishes later starts no new host. */
   private detached = false;
   private offsetGen = 0;
@@ -835,7 +847,7 @@ export class HostedSession implements SessionHandle {
     this.saveOffsetNow();
     // w6695: with no append under way, the queued commands are appended now, as before. With one under way they wait
     // behind it (in order); the daemon waits for flushed() before it exits (Daemon.hostCommandsWritten, w6703's review).
-    if (this.cmdQueue.length && !this.cmdWrite) {
+    if (this.cmdQueue.length && !this.cmdWrite && !this.startWrite) {
       const text = this.cmdQueue.join('');
       this.cmdQueue = [];
       try {
@@ -857,32 +869,41 @@ export class HostedSession implements SessionHandle {
   private start(first: Omit<Extract<HostCommand, { op: 'send' }>, 'n'>): boolean {
     const f = this.files;
     this.offsetGen++;
-    this.tail?.close();
+    // w11342: close off the loop so start() makes no synchronous closeSync here; closing counts it for retryRemove below.
+    this.tail?.close(true);
     // w6639 (7c34d8f7's review): the old tail's handles close off the loop, and one may still be closing; on Windows the
     // folder cannot go until it has, so then the removal retries for up to ~0.6 s (rare: a close is normally instant).
     const closing = (this.tail?.closing ?? 0) > 0;
-    try {
-      fs.rmSync(f.dir, { recursive: true, force: true, ...(closing ? { maxRetries: 3, retryDelay: 100 } : {}) });
-    } catch (e) {
-      // A process still holds the folder (w799: an old host the daemon had lost; the host watch stops such a one).
-      throw new Error(`its agent host folder ${f.dir} is still in use (${(e as Error).message}); an old agent host may still run there and is stopped within minutes`);
-    }
-    fs.mkdirSync(f.dir, { recursive: true });
     const spec = this.deps.spec();
+    const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    fs.writeFileSync(f.place, JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' }));
+    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
     this.creds = credsOf(spec.env);
-    fs.writeFileSync(f.creds, this.creds);
-    if (this.deps.lockEnv) fs.writeFileSync(f.lockEnv, lockEnvOf(this.deps.lockEnv()));
     this.restaged = undefined;
-    fs.writeFileSync(f.offset, offsetText(0));
     this.n = 0;
     this.savedOffset = 0;
     this.signalledAt = 0;
     this.hostKey = randomUUID();
-    fs.writeFileSync(f.key, this.hostKey);
-    this.sends = [this.commandNow(first) as Extract<HostCommand, { op: 'send' }>];
+    this.noteActivity();
+    const firstCmd = { ...first, n: ++this.n } as Extract<HostCommand, { op: 'send' }>;
+    this.sends = [firstCmd];
+    const setup: DetachedSetup = {
+      cleanDir: f.dir,
+      retryRemove: closing,
+      rmBusy: `its agent host folder ${f.dir} is still in use ({err}); an old agent host may still run there and is stopped within minutes`,
+      files: [
+        { path: f.place, data: place },
+        { path: f.creds, data: this.creds },
+        ...(lockEnv !== undefined ? [{ path: f.lockEnv, data: lockEnv }] : []),
+        { path: f.offset, data: offsetText(0) },
+        { path: f.key, data: this.hostKey },
+        { path: f.in, data: JSON.stringify(firstCmd) + '\n' },
+      ],
+    };
     const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
+    // Tests that pass a custom launch expect the files on disk before launch runs; the daemon uses launchHost, which hands
+    // `setup` to the spawn thread with the launch so no synchronous file call runs on the event loop (w11342).
+    if (this.deps.launch) applyDetachedSetup(setup);
     this.running = true;
     this.launchedAt = Date.now();
     this.progressAt = this.launchedAt;
@@ -892,7 +913,6 @@ export class HostedSession implements SessionHandle {
     this.checking = false;
     this.goneLooking = false;
     this.pid = undefined;
-    this.follow(0);
     const gen = ++this.launchGen;
     // The mid-turn mark as it was before this start: send() marks the turn open once start() answers true.
     const mark = this.info.turnOpenSince;
@@ -914,21 +934,39 @@ export class HostedSession implements SessionHandle {
     };
     let pid: number | Promise<number>;
     try {
-      pid = (this.deps.launch ?? launchHost)(f.dir, start);
+      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, process.env, setup);
     } catch (e) {
       failed(e);
       return false;
     }
     if (typeof pid === 'number') {
+      this.follow(0);
       started(pid);
       return true;
     }
-    // w6639: the spawn thread answers later. Until then the host counts as starting (START_MS, as a host that has not written
-    // host.json yet), and a failure is told as a failed start was, unless a later start (or a stop) has replaced this one.
-    pid.then(
-      (n) => gen === this.launchGen && started(n),
+    const asyncSetup = !this.deps.launch;
+    // When setup ran synchronously (a test's custom launch), follow immediately as before; when setup runs on the spawn
+    // thread (w11342), wait until the folder is made and the host is launched so the poll never reads an old folder.
+    if (!asyncSetup) this.follow(0);
+    // w6639 / w11342: the spawn thread answers later. Until then the host counts as starting (START_MS, as a host that has
+    // not written host.json yet), commands wait in cmdQueue, and a failure (in setup or spawn) is told as a failed start.
+    const done = pid.then(
+      (n) => {
+        if (this.startWrite === done) this.startWrite = undefined;
+        if (gen !== this.launchGen) return;
+        started(n);
+        if (this.running) {
+          if (asyncSetup && !this.detached) this.follow(0);
+          if (this.cmdQueue.length) this.writeCommands();
+        } else {
+          this.cmdQueue = [];
+        }
+      },
       (e) => {
-        if (gen !== this.launchGen || !this.running) return;
+        if (this.startWrite === done) this.startWrite = undefined;
+        if (gen !== this.launchGen) return;
+        this.cmdQueue = [];
+        if (!this.running) return;
         failed(e);
         // As a start that failed at once (send() then never marks the turn open): no host runs, so it is not mid-turn
         // (7c34d8f7's review of w6639).
@@ -937,6 +975,7 @@ export class HostedSession implements SessionHandle {
         this.deps.changed();
       },
     );
+    if (asyncSetup) this.startWrite = done;
     return true;
   }
 
@@ -949,21 +988,13 @@ export class HostedSession implements SessionHandle {
     return cmd;
   }
 
-  /** The first command of a new host, appended now (start() launches the host right after; nothing is queued then). */
-  private commandNow(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
-    this.noteActivity();
-    const cmd = { ...c, n: ++this.n } as HostCommand;
-    fs.appendFileSync(this.files.in, JSON.stringify(cmd) + '\n');
-    return cmd;
-  }
-
   /** Commands queued or being appended (a new host waits for them, and its folder is not removed under them). */
   private get commandsPending() {
-    return !!this.cmdWrite || this.cmdQueue.length > 0;
+    return !!this.cmdWrite || !!this.startWrite || this.cmdQueue.length > 0;
   }
 
   private writeCommands() {
-    if (this.cmdWrite || !this.cmdQueue.length) return;
+    if (this.cmdWrite || this.startWrite || !this.cmdQueue.length) return;
     const text = this.cmdQueue.join('');
     this.cmdQueue = [];
     this.cmdWrite = fs.promises
@@ -977,9 +1008,12 @@ export class HostedSession implements SessionHandle {
       });
   }
 
-  /** w6695: wait until every queued command is appended. */
+  /** w6695 / w11342: wait until any in-flight start setup and every queued command is appended. */
   private async commandsWritten() {
-    while (this.cmdWrite) await this.cmdWrite;
+    while (this.startWrite || this.cmdWrite) {
+      if (this.startWrite) await this.startWrite;
+      if (this.cmdWrite) await this.cmdWrite;
+    }
   }
 
   /** w6695: resolves once every command given so far is in in.jsonl (tests read it then). */
@@ -1484,10 +1518,12 @@ export class HostedSession implements SessionHandle {
     this.tail?.close();
     this.timer = undefined;
     const id = this.info.id;
-    const pid = this.hostPid;
-    const recordStart = readJson<HostRecord>(this.files.host)?.startedAt ?? this.launchedAt;
     this.deps.stopping?.(this, true);
     const work = async () => {
+      // w11342: an off-loop start still in flight finishes first so its pid is known and its files are not written after rm.
+      if (this.startWrite) await this.startWrite;
+      const pid = this.hostPid;
+      const recordStart = readJson<HostRecord>(this.files.host)?.startedAt ?? this.launchedAt;
       if (pid && this.procs.alive(pid)) {
         const r = await endHostTree(this.procs, pid, recordStart, waitExitMs);
         if (r.what !== 'it exited') this.deps.log(`agent host ${id} (pid ${pid}): ${r.what}`);

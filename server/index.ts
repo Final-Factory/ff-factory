@@ -1892,7 +1892,7 @@ const blockerWatch = new BlockerWatch({
   checkInPending: (id) => agents.waker.pending(id) !== undefined,
   workLive: (of) => agents.workLive(of),
   benchResume: () => agents.resumeBenchWaits(),
-  awayMove: () => agents.moveAwayWork(),
+  awayMove: () => agents.moveAwaySteps(),
   githubPerson: (w) => githubPersonOf(githubPersonForWork(cfg, w), w, identity.systemPayer().userId),
   // w8934: a merge on green of FF Factory's own repository, only for a request every person of which is an owner of Final Factory.
   ownerOnlyMerge: (w, ref) => {

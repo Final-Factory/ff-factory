@@ -177,6 +177,10 @@ export interface HandBack {
    * ("its Live view goes to beast"), not the machine's pause.
    */
   to?: string;
+  /** w11344: all open request ids the displaced worker held together when this hand-back was made. */
+  siblingIds?: string[];
+  /** w11344: another worker already received the rescued commits/files from `session`, so no second worker auto-starts. */
+  rescuedTo?: { worker: string; request: string; at: string; text: string };
 }
 
 export class MachinePauses {

@@ -424,7 +424,7 @@ test('prDiffFrom: the files whose blob differs between two heads of a pull reque
   assert.equal(await diff('o/r', 'a', 'huge'), undefined);
 });
 
-test("the daemon's spool sends each sandbox's records a few at a time and deletes one once the portal answers", () => {
+test("the daemon's spool sends each sandbox's records a few at a time and deletes one once the portal answers", async () => {
   const root = tmp('spool');
   const dir = path.join(root, SPOOL_DIR);
   fs.mkdirSync(dir, { recursive: true });
@@ -434,20 +434,20 @@ test("the daemon's spool sends each sandbox's records a few at a time and delete
   const sent: string[] = [];
   let now = T0;
   const spool = new TestHistorySpool({ places: () => [{ id: 'slot4', path: root }], send: (m) => (sent.push(m.file), true), now: () => now });
-  assert.equal(spool.tick(), 4);
+  assert.equal(await spool.tick(), 4);
   assert.deepEqual(sent, names.slice(0, 4));
-  assert.equal(spool.tick(), 1);
-  assert.equal(spool.tick(), 0);
-  spool.ack('slot4', names[0]!, true);
-  spool.ack('slot4', '../../etc/passwd', true);
+  assert.equal(await spool.tick(), 1);
+  assert.equal(await spool.tick(), 0);
+  await spool.ack('slot4', names[0]!, true);
+  await spool.ack('slot4', '../../etc/passwd', true);
   assert.equal(fs.existsSync(path.join(dir, names[0]!)), false);
   now += 31 * 60_000;
   sent.length = 0;
-  assert.equal(spool.tick(), 4);
+  assert.equal(await spool.tick(), 4);
   assert.deepEqual(sent, names.slice(1));
 });
 
-test("w7904: an ffu cargo run's running record is sent once its owner (cargo) has exited, not before; a game recorder's waits as before", () => {
+test("w7904: an ffu cargo run's running record is sent once its owner (cargo) has exited, not before; a game recorder's waits as before", async () => {
   const root = tmp('spool-owner');
   const dir = path.join(root, SPOOL_DIR);
   fs.mkdirSync(dir, { recursive: true });
@@ -460,11 +460,11 @@ test("w7904: an ffu cargo run's running record is sent once its owner (cargo) ha
   const live = new Set([4242]);
   const sent: { type: string; file: string }[] = [];
   const spool = new TestHistorySpool({ places: () => [{ id: 'slot4', path: root }], send: (m) => (sent.push({ type: m.type, file: m.file }), true), now: () => T0, alive: (pid) => live.has(pid) });
-  spool.tick();
+  await spool.tick();
   assert.deepEqual(sent.map((m) => m.type), ['test_history_started', 'test_history_started'], 'both only announced while running');
   sent.length = 0;
   live.delete(4242);
-  spool.tick();
+  await spool.tick();
   assert.deepEqual(sent, [{ type: 'test_history', file: '20261203T080000000-000000a1.json' }], 'cargo exited: sent as finished, same key');
   assert.deepEqual(fs.readdirSync(dir).sort(), ['20261203T080000000-000000a1.json', game]);
 });
@@ -574,7 +574,7 @@ test('a database made before runs.tagged gains the column when the portal opens 
   h.close();
 });
 
-test("the daemon's spool reads the machine's spool too, names a record's sandbox by its project, and sends a running file only once it is stale", () => {
+test("the daemon's spool reads the machine's spool too, names a record's sandbox by its project, and sends a running file only once it is stale", async () => {
   const root = tmp('root');
   const sbPath = path.join(root, 'sandboxes', 'slot4');
   const dir = path.join(root, ROOT_SPOOL_DIR);
@@ -594,10 +594,10 @@ test("the daemon's spool reads the machine's spool too, names a record's sandbox
     send: (m) => ((m.type === 'test_history_started' ? started : sent).push([m.sandbox, m.file]), true),
     now: () => now,
   });
-  assert.equal(spool.tick(), 2);
+  assert.equal(await spool.tick(), 2);
   // The running file is announced once, by its project's sandbox, so the portal tags the run as it starts.
   assert.deepEqual(started, [['slot4', live]]);
-  spool.tick();
+  await spool.tick();
   assert.equal(started.length, 1);
   assert.deepEqual(sent, [
     ['slot4', inSandbox],
@@ -606,14 +606,14 @@ test("the daemon's spool reads the machine's spool too, names a record's sandbox
   assert.equal(sandboxOfProject(`${sbPath}/sub`, [{ id: 'slot4', path: sbPath }]), 'slot4');
   now += STALE_MS + 60_000;
   // The two unanswered ones go again (RESEND_MS), and the running file, stale now, with them.
-  assert.equal(spool.tick(), 3);
+  assert.equal(await spool.tick(), 3);
   assert.deepEqual(sent[sent.length - 1], ['slot4', live]);
-  spool.ack('', outside, true);
-  spool.ack('slot4', live, true);
+  await spool.ack('', outside, true);
+  await spool.ack('slot4', live, true);
   assert.deepEqual(fs.readdirSync(dir), [inSandbox]);
 });
 
-test("w5616: the daemon's spool reads each sandbox's own folder in the machine's spool, by the folder's name, and deletes a file there once the portal answers", () => {
+test("w5616: the daemon's spool reads each sandbox's own folder in the machine's spool, by the folder's name, and deletes a file there once the portal answers", async () => {
   const root = tmp('slotspool');
   const top = path.join(root, ROOT_SPOOL_DIR);
   const mine = path.join(top, 'slot4');
@@ -634,13 +634,13 @@ test("w5616: the daemon's spool reads each sandbox's own folder in the machine's
   const sent: [string, string][] = [];
   const start = () => new TestHistorySpool({ places: () => [], root, send: (m) => (sent.push([m.sandbox, m.file]), true) });
   const spool = start();
-  assert.equal(spool.tick(), 2);
+  assert.equal(await spool.tick(), 2);
   assert.deepEqual(sent, [['', b], ['slot4', a]], "the machine's spool first, then each sandbox's folder");
-  spool.ack('slot4', a, true);
+  await spool.ack('slot4', a, true);
   assert.equal(fs.existsSync(path.join(mine, a)), false, 'deleted from the sandbox folder');
   // A daemon restarted since the send finds the file by the sandbox's name.
   fs.writeFileSync(path.join(mine, c), '{}');
-  start().ack('slot4', c, true);
+  await start().ack('slot4', c, true);
   assert.equal(fs.existsSync(path.join(mine, c)), false);
   assert.ok(fs.existsSync(path.join(top, '.bad', c)));
   assert.ok(fs.existsSync(path.join(elsewhere, planted)), 'a linked folder is never read or deleted from');

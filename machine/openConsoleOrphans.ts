@@ -1,6 +1,10 @@
+import fs from 'node:fs';
 import { runOffThread } from '../server/hostProbe.ts';
 import type { Proc } from './unity.ts';
 import type { ProcFacts } from './unityReaper.ts';
+
+/** w11317: whether the Windows `OpenConsole.exe -Embedding` pass is off, log-only (dry run), or ending proven orphans. */
+export type OpenConsoleMode = 'off' | 'log' | 'end';
 
 /**
  * w11317: safely identify and reap orphaned `OpenConsole.exe -Embedding` processes on Windows.
@@ -45,6 +49,8 @@ export interface OpenConsoleProbeResult {
   ok: boolean;
   visibleWindows: number;
   conDrvHandles: number;
+  fileHandles?: number;
+  reason?: string;
 }
 
 /** True when `p` is `OpenConsole.exe -Embedding` (not a Windows Terminal `--headless`/`--server` tab host). */
@@ -90,6 +96,7 @@ export function openConsoleCandidates(procs: Proc[]): Proc[] {
 const INSPECT_CS = [
   'using System;',
   'using System.Collections.Generic;',
+  'using System.IO;',
   'using System.Runtime.InteropServices;',
   'public static class FFOpenConsoleProbe {',
   '  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);',
@@ -102,9 +109,36 @@ const INSPECT_CS = [
   '  [DllImport("kernel32.dll", SetLastError=true)] static extern bool DuplicateHandle(IntPtr sp, IntPtr sh, IntPtr tp, out IntPtr th, uint acc, bool inh, uint opt);',
   '  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();',
   '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);',
-  '  [DllImport("kernel32.dll")] static extern uint GetFileType(IntPtr h);',
+  '  [DllImport("kernel32.dll", SetLastError=true)] static extern uint GetFileType(IntPtr h);',
   '  [StructLayout(LayoutKind.Sequential)]',
   '  struct HandleEntry { public IntPtr HandleValue; public UIntPtr HandleCount; public UIntPtr PointerCount; public uint GrantedAccess; public uint ObjectTypeIndex; public uint HandleAttributes; public uint Reserved; }',
+  '  static IntPtr QueryHandles(IntPtr hp) {',
+  '    int len = 1 << 16;',
+  '    for (int i = 0; i < 8; i++) {',
+  '      IntPtr buf = Marshal.AllocHGlobal(len);',
+  '      int ret; int st = NtQueryInformationProcess(hp, 51, buf, len, out ret);',
+  '      if (st == unchecked((int)0xC0000004)) { Marshal.FreeHGlobal(buf); len = Math.Max(len * 2, ret + 4096); continue; }',
+  '      if (st == 0) return buf;',
+  '      Marshal.FreeHGlobal(buf); return IntPtr.Zero;',
+  '    }',
+  '    return IntPtr.Zero;',
+  '  }',
+  '  static int FindFileTypeIndex(IntPtr cur, int entrySize) {',
+  '    using (var fs = File.OpenRead(Environment.SystemDirectory + "\\\\kernel32.dll")) {',
+  '      IntPtr myHandle = fs.SafeFileHandle.DangerousGetHandle();',
+  '      IntPtr buf = QueryHandles(cur);',
+  '      if (buf == IntPtr.Zero) return -1;',
+  '      try {',
+  '        long count = Marshal.ReadIntPtr(buf, 0).ToInt64();',
+  '        for (long i = 0; i < count; i++) {',
+  '          IntPtr ep = new IntPtr(buf.ToInt64() + IntPtr.Size * 2 + i * entrySize);',
+  '          var e = (HandleEntry)Marshal.PtrToStructure(ep, typeof(HandleEntry));',
+  '          if (e.HandleValue == myHandle) return (int)e.ObjectTypeIndex;',
+  '        }',
+  '      } finally { Marshal.FreeHGlobal(buf); }',
+  '    }',
+  '    return -1;',
+  '  }',
   '  public static string[] Inspect(uint[] pids) {',
   '    var vis = new Dictionary<uint, int>();',
   '    EnumWindows((h, l) => {',
@@ -115,55 +149,54 @@ const INSPECT_CS = [
   '    }, IntPtr.Zero);',
   '    var res = new List<string>(pids.Length);',
   '    IntPtr cur = GetCurrentProcess();',
-  '    IntPtr tBuf = Marshal.AllocHGlobal(4096);',
-  '    IntPtr nBuf = Marshal.AllocHGlobal(4096);',
   '    int entrySize = Marshal.SizeOf(typeof(HandleEntry));',
+  '    int fileIdx = FindFileTypeIndex(cur, entrySize);',
+  '    if (fileIdx < 0) {',
+  '      foreach (uint pid in pids) res.Add(pid + "|unreadable|0|0|0|file_type_index_failed");',
+  '      return res.ToArray();',
+  '    }',
+  '    IntPtr nBuf = Marshal.AllocHGlobal(4096);',
   '    try {',
   '      foreach (uint pid in pids) {',
   '        IntPtr hp = OpenProcess(0x0040 | 0x0400, false, pid);',
-  '        if (hp == IntPtr.Zero) { res.Add(pid + "|unreadable"); continue; }',
+  '        if (hp == IntPtr.Zero) { res.Add(pid + "|unreadable|0|0|0|open_failed=" + Marshal.GetLastWin32Error()); continue; }',
   '        try {',
-  '          int len = 1 << 16; IntPtr buf = IntPtr.Zero; bool got = false;',
-  '          for (int i = 0; i < 8; i++) {',
-  '            buf = Marshal.AllocHGlobal(len);',
-  '            int ret; int st = NtQueryInformationProcess(hp, 51, buf, len, out ret);',
-  '            if (st == unchecked((int)0xC0000004)) { Marshal.FreeHGlobal(buf); buf = IntPtr.Zero; len = Math.Max(len * 2, ret + 4096); continue; }',
-  '            if (st == 0) { got = true; break; }',
-  '            Marshal.FreeHGlobal(buf); buf = IntPtr.Zero; break;',
-  '          }',
-  '          if (!got || buf == IntPtr.Zero) { res.Add(pid + "|unreadable"); continue; }',
+  '          IntPtr buf = QueryHandles(hp);',
+  '          if (buf == IntPtr.Zero) { res.Add(pid + "|unreadable|0|0|0|query_handles_failed"); continue; }',
   '          try {',
   '            long count = Marshal.ReadIntPtr(buf, 0).ToInt64();',
-  '            int conDrv = 0;',
+  '            int files = 0, conDrv = 0, dupFail = 0, typeFail = 0, nameFail = 0;',
   '            for (long i = 0; i < count; i++) {',
   '              IntPtr ep = new IntPtr(buf.ToInt64() + IntPtr.Size * 2 + i * entrySize);',
-  '              IntPtr hVal = Marshal.ReadIntPtr(ep, 0);',
+  '              var e = (HandleEntry)Marshal.PtrToStructure(ep, typeof(HandleEntry));',
+  '              if ((int)e.ObjectTypeIndex != fileIdx) continue;',
+  '              files++;',
   '              IntPtr dup;',
-  '              if (!DuplicateHandle(hp, hVal, cur, out dup, 0, false, 2)) continue;',
+  '              if (!DuplicateHandle(hp, e.HandleValue, cur, out dup, 0, false, 2)) { dupFail++; continue; }',
   '              try {',
+  '                uint ft = GetFileType(dup);',
+  '                if (ft == 0 && Marshal.GetLastWin32Error() != 0) { typeFail++; continue; }',
+  '                if (ft != 2) continue;',
   '                int rlen;',
-  '                if (NtQueryObject(dup, 2, tBuf, 4096, out rlen) != 0) continue;',
-  '                ushort ulen = (ushort)Marshal.ReadInt16(tBuf, 0);',
-  '                IntPtr ubuf = Marshal.ReadIntPtr(tBuf, IntPtr.Size);',
-  '                if (ulen != 8 || ubuf == IntPtr.Zero) continue;',
-  '                if (Marshal.PtrToStringUni(ubuf, 4) != "File") continue;',
-  '                if (GetFileType(dup) != 2) continue;',
-  '                if (NtQueryObject(dup, 1, nBuf, 4096, out rlen) == 0) {',
-  '                  ushort nlen = (ushort)Marshal.ReadInt16(nBuf, 0);',
-  '                  IntPtr nptr = Marshal.ReadIntPtr(nBuf, IntPtr.Size);',
-  '                  if (nlen > 0 && nptr != IntPtr.Zero) {',
-  '                    string oname = Marshal.PtrToStringUni(nptr, nlen / 2);',
-  '                    if (oname.StartsWith("\\\\Device\\\\ConDrv", StringComparison.OrdinalIgnoreCase)) { conDrv++; break; }',
-  '                  }',
+  '                if (NtQueryObject(dup, 1, nBuf, 4096, out rlen) != 0) { nameFail++; continue; }',
+  '                ushort nlen = (ushort)Marshal.ReadInt16(nBuf, 0);',
+  '                IntPtr nptr = Marshal.ReadIntPtr(nBuf, IntPtr.Size);',
+  '                if (nlen > 0 && nptr != IntPtr.Zero) {',
+  '                  string oname = Marshal.PtrToStringUni(nptr, nlen / 2);',
+  '                  if (oname.StartsWith("\\\\Device\\\\ConDrv", StringComparison.OrdinalIgnoreCase)) { conDrv++; }',
   '                }',
   '              } finally { CloseHandle(dup); }',
   '            }',
   '            int vw; vis.TryGetValue(pid, out vw);',
-  '            res.Add(pid + "|ok|" + vw + "|" + conDrv);',
+  '            if (dupFail > 0 || typeFail > 0 || nameFail > 0) {',
+  '              res.Add(pid + "|unreadable|" + vw + "|" + conDrv + "|" + files + "|dup=" + dupFail + ",type=" + typeFail + ",name=" + nameFail);',
+  '            } else {',
+  '              res.Add(pid + "|ok|" + vw + "|" + conDrv + "|" + files);',
+  '            }',
   '          } finally { Marshal.FreeHGlobal(buf); }',
   '        } finally { CloseHandle(hp); }',
   '      }',
-  '    } finally { Marshal.FreeHGlobal(tBuf); Marshal.FreeHGlobal(nBuf); }',
+  '    } finally { Marshal.FreeHGlobal(nBuf); }',
   '    return res.ToArray();',
   '  }',
   '}',
@@ -183,6 +216,20 @@ export function openConsoleInspectScript(pids: number[]): string {
   ].join('\n');
 }
 
+/** Build the environment for the PowerShell probe, pinning TEMP/TMP/TMPDIR to the daemon's own temp folder so Add-Type never writes to C:. */
+export function openConsoleProbeEnv(baseEnv: NodeJS.ProcessEnv, tempDir?: string): NodeJS.ProcessEnv {
+  if (!tempDir) return { ...baseEnv };
+  return { ...baseEnv, TEMP: tempDir, TMP: tempDir, TMPDIR: tempDir };
+}
+
+/** Format one process's probe result for daemon logs. */
+export function formatOpenConsoleProbe(pid: number, r: OpenConsoleProbeResult | undefined): string {
+  if (!r) return `pid=${pid} missing`;
+  const files = r.fileHandles !== undefined ? ` files=${r.fileHandles}` : '';
+  const why = r.reason ? ` (${r.reason})` : '';
+  return `pid=${pid} ${r.ok ? 'ok' : 'unreadable'} vw=${r.visibleWindows} cd=${r.conDrvHandles}${files}${why}`;
+}
+
 /** Parse stdout of `openConsoleInspectScript`. Missing or malformed lines are omitted (fail-closed). */
 export function parseOpenConsoleInspect(stdout: string): Map<number, OpenConsoleProbeResult> {
   const out = new Map<number, OpenConsoleProbeResult>();
@@ -195,21 +242,45 @@ export function parseOpenConsoleInspect(stdout: string): Map<number, OpenConsole
     if (parts[1] === 'ok' && parts.length >= 4) {
       const vw = Number(parts[2]);
       const cd = Number(parts[3]);
+      const files = parts.length >= 5 && /^\d+$/.test(parts[4]!) ? Number(parts[4]) : undefined;
       if (Number.isInteger(vw) && vw >= 0 && Number.isInteger(cd) && cd >= 0) {
-        out.set(pid, { pid, ok: true, visibleWindows: vw, conDrvHandles: cd });
+        out.set(pid, { pid, ok: true, visibleWindows: vw, conDrvHandles: cd, ...(files !== undefined ? { fileHandles: files } : {}) });
       }
     } else if (parts[1] === 'unreadable') {
-      out.set(pid, { pid, ok: false, visibleWindows: 0, conDrvHandles: 0 });
+      const vw = parts.length >= 3 && /^\d+$/.test(parts[2]!) ? Number(parts[2]) : 0;
+      const cd = parts.length >= 4 && /^\d+$/.test(parts[3]!) ? Number(parts[3]) : 0;
+      const files = parts.length >= 5 && /^\d+$/.test(parts[4]!) ? Number(parts[4]) : undefined;
+      const reason = parts.length >= 6 && parts[5] ? parts.slice(5).join('|') : undefined;
+      out.set(pid, {
+        pid,
+        ok: false,
+        visibleWindows: vw,
+        conDrvHandles: cd,
+        ...(files !== undefined ? { fileHandles: files } : {}),
+        ...(reason ? { reason } : {}),
+      });
     }
   }
   return out;
 }
 
 /** Run the read-only Windows handle & visible-window probe for `pids` off the main loop. */
-export async function inspectOpenConsoleHandles(pids: number[]): Promise<Map<number, OpenConsoleProbeResult>> {
+export async function inspectOpenConsoleHandles(
+  pids: number[],
+  opts: { tempDir?: string } = {},
+): Promise<Map<number, OpenConsoleProbeResult>> {
   if (process.platform !== 'win32' || !pids.length) return new Map();
+  if (opts.tempDir) {
+    try {
+      fs.mkdirSync(opts.tempDir, { recursive: true });
+    } catch {
+      return new Map();
+    }
+  }
   const encoded = Buffer.from(openConsoleInspectScript(pids), 'utf16le').toString('base64');
-  const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 30_000);
+  const r = await runOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 30_000, {
+    env: openConsoleProbeEnv(process.env, opts.tempDir),
+  });
   if (r.code !== 0 || !r.stdout.trim()) return new Map();
   return parseOpenConsoleInspect(r.stdout);
 }

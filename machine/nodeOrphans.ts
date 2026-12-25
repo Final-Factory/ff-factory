@@ -11,11 +11,11 @@
  * binary alone is judged by its session and its ancestry, in a pass of its own after the sweep (leftovers.ts nodePass), and
  * is kept unless every one of these is known:
  *  - its own environment names a session of this daemon's workers (same install root, machine and daemon scope), and that
- *    session is stopped (sessionVerdict's graces);
+ *    session's work has been closed for LEFTOVER.CLOSED_GRACE_MS, on the word of a portal connected now;
  *    A test run drops FF_SESSION_ID on purpose (scripts/testEnv.ts), so FF_TEST_OWNER says whose it is instead, on every
  *    OS; with neither, on Linux, the agent scope it runs in names the worker, which this daemon must know;
- *  - the daemon is not above it, and what is above it is of stopped workers of this daemon too;
- *  - nothing above or below it is spared by the sweep, a CI runner's, a daemon or agent host, a person's, a live worker's or
+ *  - the daemon is not above it, and what is above it is of closed workers of this daemon too;
+ *  - nothing above or below it is spared by the sweep, a CI runner's, a daemon or agent host, a person's, a live or waiting worker's or
  *    timed run's, at work, or unreadable.
  */
 import fs from 'node:fs';
