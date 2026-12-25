@@ -56,7 +56,7 @@ import { lightClones } from './gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
-import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
+import { childExtraReadBack, ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
@@ -8972,7 +8972,15 @@ export class Daemon {
 
   /** The read fence's Windows labels (applyReadLabels), and what the probe's mirror copies (w5957). */
   private readLabelTargets(appDir: string) {
-    return noReadUpTargets({ root: this.cfg.root!, appDir, childAppDirs: this.children?.appDirs(), allowBack: FENCE_READ_ALLOW, extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!)], secrets: this.secretsDirs });
+    const childAppDirs = this.children?.appDirs() ?? [];
+    return noReadUpTargets({
+      root: this.cfg.root!,
+      appDir,
+      childAppDirs,
+      allowBack: FENCE_READ_ALLOW,
+      extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!), ...childExtraReadBack(childAppDirs)],
+      secrets: this.secretsDirs,
+    });
   }
 
   /**
