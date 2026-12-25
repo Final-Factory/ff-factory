@@ -609,7 +609,7 @@ export interface DaemonConfig {
   ffuFloorMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: under the critical line, the cargo that compiles into an ffu slot over the cap is ended (machine/slotGrowthStop.ts).
-   * "warn" (the default when unset): only logged; "on": ended; "off": not looked at. Read once at the daemon's start.
+   * "on" (the default when unset): ended; "warn": only logged; "off": not looked at. Read once at the daemon's start.
    */
   slotGrowthStopMode?: 'off' | 'warn' | 'on';
   /**
@@ -3191,6 +3191,10 @@ export class Daemon {
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
       size: (items) => sizePlan(items),
       passRunning: () => this.cleaner.inPass,
+      held: async () => {
+        const hold = this.timedHoldBytes();
+        return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
+      },
       log,
       record: (e) => {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
@@ -3215,7 +3219,7 @@ export class Daemon {
       slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
       procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
-      targetBytes: (target) => sizeOf(target, 1_000_000),
+      targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());

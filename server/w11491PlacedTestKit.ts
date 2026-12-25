@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe } from 'node:test';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { run } from './proc.ts';
@@ -26,8 +25,12 @@ export const MODES: Mode[] = [{ over: true }, { retire: true }];
 /** Well over the check's own 5 min: on a busy computer git alone takes a second to start, and the tests are not about that limit. */
 const BUSY_MS = 60 * 60_000;
 
-/** The tests `define` makes, two at a time: each has a folder of its own and mostly waits for git. */
-export const sideBySide = (define: () => void): void => void describe('w11491', { concurrency: 2 }, define);
+/**
+ * How each file's `describe` runs its tests: two at a time, as each has a folder of its own and mostly waits for git. The
+ * file itself calls `describe`: node names a suite's file by where that call is, so one made here left the test file with
+ * no test of its own, and scripts/test-file-times.ts read its whole 45 s as a handle left open (w10337).
+ */
+export const SIDE_BY_SIDE = { concurrency: 2 };
 
 /** Light folder `agent1`: a bare clone `r.git` with linked worktrees `w1` (on a pushed branch) and `w2` (detached), as lothdesktop/agent9. */
 export function bareAndTrees(t: T) {

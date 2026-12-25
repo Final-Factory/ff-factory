@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { endPid } from './pauseSccache.ts';
+import { FLAG_DEFAULTS } from '../shared/machineStandard.ts';
 import { GAP_WATCH_MS, LOOK_EVERY_MS, SlotGrowthStop, compilingCargos, programOf, slotGrowthStopLine, slotGrowthStopMode, type Proc, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
 
 const GB = 1024 ** 3;
@@ -227,10 +228,11 @@ test('w10337: two ticks never overlap', async () => {
   assert.equal(w.ended.length, 1);
 });
 
-test('w10337: warn unless daemon.json says on or off, and the start line says which', () => {
-  assert.deepEqual([undefined, 'on', 'off', 'warn', true].map(slotGrowthStopMode), ['warn', 'on', 'off', 'warn', 'warn']);
-  assert.match(slotGrowthStopLine(undefined), /: warn \(the default\)/);
-  assert.match(slotGrowthStopLine('on'), /: on \(daemon\.json/);
+test('w10337: on unless daemon.json says warn or off, and the start line says which', () => {
+  assert.deepEqual([undefined, 'on', 'off', 'warn', true].map(slotGrowthStopMode), ['on', 'on', 'off', 'warn', 'warn']);
+  assert.equal(FLAG_DEFAULTS.slotGrowthStopMode, JSON.stringify(slotGrowthStopMode(undefined)), 'the machine standard names the same default');
+  assert.match(slotGrowthStopLine(undefined), /: on \(the default\)/);
+  assert.match(slotGrowthStopLine('warn'), /: warn \(daemon\.json/);
   assert.match(slotGrowthStopLine('yes'), /: warn \(daemon\.json slotGrowthStopMode "yes" is not/);
 });
 
