@@ -7031,7 +7031,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       requestIds.add(w.id);
       queue.push(w);
     };
-    for (const w of this.store.work.values()) if (isRedTrunkTracker(w)) addWork(w);
+    for (const w of this.store.openWork.values()) if (isRedTrunkTracker(w)) addWork(w);
     // Walk up to 3 hops of `request` / `pr` / `ci` gates and `relatedIds` linked to an open red-trunk tracker
     // (including reverse links from open frantic requests whose relatedIds/notes/brief cite a red-trunk tracker).
     for (let depth = 0; depth < 3 && queue.length; depth++) {
@@ -7053,7 +7053,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           if (target && !workClosed(target) && repoMatches(target)) addWork(target);
         }
       }
-      for (const cand of this.store.work.values()) {
+      for (const cand of this.store.openWork.values()) {
         if (seen.has(cand.id) || workClosed(cand) || cand.priority !== 'frantic' || !repoMatches(cand)) continue;
         if ((cand.relatedIds ?? []).some((rid) => batchIds.has(rid.toLowerCase()))) {
           addWork(cand);
