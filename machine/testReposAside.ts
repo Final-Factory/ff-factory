@@ -271,7 +271,14 @@ async function needs(repo: string): Promise<string[]> {
   });
   const urls = [...config.matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/(?=\/))?([^"\n]+)/gim)].map((m) => path.resolve(repo, m[1]!.trim().replace(/^\/([A-Za-z]:)/, '$1')));
   const all = [...(await lenders(repo)), ...urls];
-  return [...all, ...(await Promise.all(all.map((p) => fs.promises.realpath(p).catch(() => p))))];
+  // One that was moved away has no real path any more, but the links on its way have.
+  return [...all, ...(await Promise.all(all.map((p) => realUp(p).catch(() => p))))];
+}
+
+/** Whether `p` may name `was`, which is gone, or a place in it. Windows' short names (`LONGNA~1`) cannot be looked up any more: each may be any name. */
+export function mayName(p: string, was: string): boolean {
+  const names = path.resolve(p).split(/[\\/]/);
+  return inside(p, path.resolve(was).split(/[\\/]/).map((n, i) => (/~\d/.test(names[i] ?? '') ? names[i]! : n)).join(path.sep));
 }
 
 /** `state`: what it was when judged; `failed`: git gave no answer, so it is not judged; `later`: not looked at again before then; `would`: warn mode said it would be moved. */
@@ -389,10 +396,15 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
  * Those of `found` nothing else needs: a repository that only others going with it, or set aside before it, fetch from may go.
  * `forGood`: they are deleted, not moved, so a clone somebody made beside them in the aside folder counts too. `was`: where it was
  * before it was set aside; a clone elsewhere that still names that place needs it as well.
+ *
+ * A folder this user may not list keeps none from being moved: LothDesktop had 550 such, left by Python tests, and none would ever
+ * have gone. Should a clone in one need a moved repository, git refuses to repack or prune it meanwhile, and it is whole again once
+ * that is moved back. Nothing is deleted while there is such a folder. Whatever else cut the look short, time above all, keeps them all.
  */
 async function free<T extends { dir: string; was?: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void, forGood = false): Promise<T[]> {
   const every = await (d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots] })).repos();
-  let cut = every.cut;
+  const shut = !forGood && every.shut?.length ? every.shut : undefined;
+  let cut = shut ? every.other : every.cut;
   const needed: { by: string; at: string[] }[] = [];
   const aside = asideRoot(d.root);
   if (!cut)
@@ -422,14 +434,17 @@ async function free<T extends { dir: string; was?: string }>(d: TestReposDeps, f
     const goes = (o: string) => left.some((f) => inside(o, f.dir) || inside(o, real.get(f.dir)!));
     const stay = needed.filter((n) => !goes(n.by));
     const next = left.filter((f) => {
-      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!) || (!inside(n.by, aside) && was.get(f.dir)!.some((w) => inside(p, w)))));
+      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!) || (!inside(n.by, aside) && was.get(f.dir)!.some((w) => mayName(p, w)))));
       if (by) {
         say(f.dir, `a closed worker's test repository ${f.dir} stays: another clone needs it (${by.by})`);
         remember(d, f.dir, { later: nextLook(now()) });
       }
       return !by;
     });
-    if (next.length === left.length) return next;
+    if (next.length === left.length) {
+      if (shut && next.length && d.act) d.log(`${shut.length} folder${shut.length === 1 ? '' : 's'} could not be listed (${shut[0]}): test repositories are moved all the same, and none set aside is deleted meanwhile`);
+      return next;
+    }
     left = next;
   }
 }

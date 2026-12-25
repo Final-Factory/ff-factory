@@ -5,8 +5,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ASIDE_KEEP_MS, ASIDE_MAX_BYTES, FAILED_MS, GIT_CALLS_PER_PASS, NEEDED_MS, TEST_REPO_IDLE_MS, asideRoot, readObjects, sweepTestRepos, testReposMode, type TestReposDeps } from '../machine/testReposAside.ts';
-import { Borrowers } from './borrowers.ts';
+import { ASIDE_KEEP_MS, ASIDE_MAX_BYTES, FAILED_MS, GIT_CALLS_PER_PASS, NEEDED_MS, TEST_REPO_IDLE_MS, asideRoot, mayName, readObjects, sweepTestRepos, testReposMode, type TestReposDeps } from '../machine/testReposAside.ts';
+import { Borrowers, gitWalk, type GitWalk } from './borrowers.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
@@ -259,6 +259,57 @@ test('when the look for clones that need it was cut short, it stays', async (t) 
   assert.deepEqual(await w.pass({ borrowers }), []);
   assert.ok(fs.existsSync(dir));
   assert.match(w.log.at(-1)!, /not every folder could be looked at/);
+});
+
+test('a folder that may not be listed lets a repository be moved, never deleted; any other gap keeps it', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const shut = path.join(w.root, 'tmp', 'shut');
+  // The real class, over a walk that tells of a folder it may not list.
+  const look = (more: Partial<GitWalk>) => new Borrowers({ roots: () => [w.root], now: () => w.s.now, walk: async (...a) => ({ ...(await gitWalk(...a)), cut: `${shut} could not be read`, shut: [shut], ...more }) });
+  assert.deepEqual(await w.pass({ borrowers: look({ other: 'the look took over 10 min' }) }), [], 'time ran out as well');
+  assert.ok(fs.existsSync(dir));
+  assert.match(w.log.at(-1)!, /stays: not every folder could be looked at .*took over 10 min/);
+
+  // A clone that can be seen still keeps it.
+  const needs = path.join(w.root, 'needs');
+  git(w.root, ['clone', '-q', '--shared', dir, needs]);
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual(await w.pass({ borrowers: look({}) }), []);
+  assert.match(w.log.join('\n'), /stays: another clone needs it/);
+  fs.rmSync(needs, { recursive: true, force: true });
+
+  w.s.now += NEEDED_MS + 1000;
+  const moved = await w.pass({ borrowers: look({}) });
+  assert.equal(moved.length, 1, w.log.join('\n'));
+  assert.ok(!fs.existsSync(dir));
+  assert.match(w.log.join('\n'), /1 folder could not be listed/);
+  const entry = path.dirname(moved[0]!.to!);
+
+  w.s.now += ASIDE_KEEP_MS + NEEDED_MS;
+  w.log.length = 0;
+  await w.pass({ borrowers: look({}) });
+  assert.ok(fs.existsSync(path.join(entry, 'repo', '.git')), 'not deleted while a clone may be missing');
+  assert.match(w.log.join('\n'), /stays: not every folder could be looked at/);
+
+  // It can be listed at last, and the clone in it names the old place through a link.
+  const link = path.join(w.root, 'link');
+  fs.symlinkSync(w.session, link, 'junction');
+  git(w.root, ['init', '-q', shut]);
+  put(path.join(shut, '.git', 'objects', 'info', 'alternates'), `${path.join(link, 'r', '.git', 'objects')}\n`);
+  w.s.now += NEEDED_MS + 1000;
+  w.log.length = 0;
+  await w.pass();
+  assert.ok(fs.existsSync(path.join(entry, 'repo', '.git')), 'a clone names it through a link');
+  assert.match(w.log.join('\n'), /stays: another clone needs it/);
+  fs.rmSync(shut, { recursive: true, force: true });
+
+  const was = path.join(w.root, 'closed-session', 'r');
+  assert.ok(mayName(path.join(w.root, 'CLOSED~1', 'r', '.git'), was) && mayName(path.join(was, '.git'), was));
+  assert.ok(!mayName(path.join(w.root, 'CLOSED~1', 'other'), was) && !mayName(path.join(w.root, 'CLOSED~1'), was));
+  w.s.now += NEEDED_MS + 1000;
+  await w.pass();
+  assert.ok(!fs.existsSync(entry), w.log.join('\n'));
 });
 
 test('dozens of repositories: git is asked once for each, within the limit of a pass, and never again', async (t) => {
