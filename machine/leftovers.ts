@@ -64,13 +64,16 @@ import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
 import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import {
+  formatOpenConsoleProbe,
   inspectOpenConsoleHandles,
   isOpenConsoleEmbedding,
   isProvenOrphanedOpenConsole,
   openConsoleCandidates,
   OpenConsoleTracker,
+  type OpenConsoleMode,
   type OpenConsoleProbeResult,
 } from './openConsoleOrphans.ts';
+import { daemonTempDir } from './daemonTemp.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
@@ -291,7 +294,9 @@ export interface LeftoverDeps {
   /** w11174: for tests; default LEFTOVER.CLOSED_GRACE_MS. */
   closedGraceMs?: number;
   /** w11317: inspect Windows `OpenConsole.exe -Embedding` candidates for visible windows and ConDrv handles. */
-  inspectOpenConsole?(pids: number[]): Promise<Map<number, OpenConsoleProbeResult>>;
+  inspectOpenConsole?(pids: number[], opts?: { tempDir?: string }): Promise<Map<number, OpenConsoleProbeResult>>;
+  /** w11317: whether the OpenConsole pass is 'off', 'log' (log-only dry run, default), or 'end'. */
+  openConsoleMode?(): OpenConsoleMode;
   /** w11317: for tests; override open-console idle/age thresholds. */
   openConsoleOpts?: { minAgeMs?: number; minIdleSpanMs?: number; maxPerPass?: number };
 }
@@ -1005,6 +1010,8 @@ export class LeftoverReaper {
    */
   private async openConsolePass(procs: Proc[], now: number): Promise<Ended[]> {
     const d = this.d;
+    const mode: OpenConsoleMode = d.openConsoleMode ? d.openConsoleMode() : 'log';
+    if (mode === 'off') return [];
     const cands = openConsoleCandidates(procs);
     if (!cands.length) {
       this.openConsoleTracker.eligible([], new Map(), now, d.openConsoleOpts);
@@ -1015,9 +1022,35 @@ export class LeftoverReaper {
     const ready = this.openConsoleTracker.eligible(cands, facts, now, d.openConsoleOpts);
     if (!ready.length) return [];
 
+    const tempDir = d.root ? daemonTempDir(d.root) : undefined;
     const probe = d.inspectOpenConsole ?? inspectOpenConsoleHandles;
-    const inspected = await probe(ready.map((p) => p.pid));
+    const inspected = await probe(ready.map((p) => p.pid), tempDir ? { tempDir } : undefined);
     const toKill = ready.filter((p) => isProvenOrphanedOpenConsole(inspected.get(p.pid)));
+
+    let withConDrv = 0;
+    let withVis = 0;
+    let unreadable = 0;
+    let missing = 0;
+    for (const p of ready) {
+      const r = inspected.get(p.pid);
+      if (!r) missing++;
+      else if (!r.ok) unreadable++;
+      else if (r.conDrvHandles > 0) withConDrv++;
+      else if (r.visibleWindows > 0) withVis++;
+    }
+    const verb = mode === 'log' ? 'would end' : 'ending';
+    d.log(
+      `leftovers: OpenConsole.exe -Embedding (${mode}, w11317): probed ${ready.length}, ${verb} ${toKill.length}, spared ${ready.length - toKill.length} (condrv=${withConDrv}, vis=${withVis}, unreadable=${unreadable}, missing=${missing})`,
+    );
+    const entries = ready.map((p) => formatOpenConsoleProbe(p.pid, inspected.get(p.pid)));
+    for (let i = 0; i < entries.length; i += 10) {
+      d.log(`leftovers: OpenConsole.exe -Embedding probe (w11317): ${entries.slice(i, i + 10).join('; ')}`);
+    }
+
+    if (mode === 'log') {
+      for (const p of ready) this.openConsoleTracker.markStuck(p, now);
+      return [];
+    }
     if (!toKill.length) return [];
 
     // Re-read process list right before ending to avoid acting on a reused PID.
