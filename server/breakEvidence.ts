@@ -61,8 +61,8 @@ export function readBlames(json: unknown): PrBlames {
 /** GitHub's timestamp in front of a log line, and terminal colours anywhere in it. */
 // eslint-disable-next-line no-control-regex
 const LOG_NOISE_RE = /^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z |\x1b\[[0-9;]*m/g;
-/** A rustc run that ended for the machine's reasons, not the code's. */
-const MACHINE_RE = /linking with|No space left|os error|out of memory|memory allocation|signal: \d/i;
+/** A rustc run that ended for the machine's reasons, not the code's; a "metadata stub" is what a killed compiler leaves its dependents (w11455). */
+const MACHINE_RE = /linking with|No space left|os error|out of memory|memory allocation|signal: \d|only metadata stub found/i;
 
 /**
  * The compile error that failed a job, or null: rustc's "could not compile X due to N previous errors" (a compiler killed by
@@ -81,10 +81,12 @@ export function compileErrorIn(log: string): string | null {
       if (cs) return cs[0].slice(0, 200);
     }
     if (!rust) continue;
-    if (/^error: could not compile .* due to (?:\d+|one) previous error/.test(line)) {
+    if (line.startsWith('error: could not compile ')) {
+      if (!/ due to (?:\d+|one) previous error/.test(line)) continue;
       if (first && !MACHINE_RE.test(first)) return first.slice(0, 200);
       first = null;
-    } else if (!first && /^error(?:\[E\d{4}\])?: /.test(line)) {
+    } else if (/^error\[E\d{4}\]: /.test(line) ? !first || MACHINE_RE.test(first) : !first && line.startsWith('error: ')) {
+      // Crates build side by side: a coded error replaces a machine's line another crate printed before it.
       first = line;
     }
   }
