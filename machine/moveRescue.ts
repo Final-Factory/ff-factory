@@ -30,6 +30,7 @@ import type { MoveRescueCheckout, MoveRescueReport, MoveRescueTemp } from '../se
 import { RESCUE_GIT_IDENTITY } from './ffuSlots.ts';
 // The strict pin is w7089's shared helper (PR #1708), one copy for the move rescue, saveWork and the ffu slot rescue.
 import { isLink, leadsElsewhere, pinCheckout, type Pinned } from '../server/checkoutPin.ts';
+import { NO_GIT_REWRITES } from '../server/safeGit.ts';
 
 export { leadsElsewhere };
 
@@ -386,7 +387,7 @@ export async function packTar(dir: string, files: Pick<TempFile, 'rel' | 'dev' |
  * The environment of every git call that only reads (the w7016 review, M1): GIT_OPTIONAL_LOCKS=0 keeps `git status` from
  * refreshing and rewriting the checkout's .git/index (and taking index.lock in a worker's live checkout).
  */
-export const READ_ONLY_GIT: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0' };
+export const READ_ONLY_GIT: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: '0', ...NO_GIT_REWRITES };
 
 /**
  * The eighth review of PR #1673, M-2: at most this many other branch tips and stashes of a checkout are rescued; the rest are
@@ -511,7 +512,7 @@ const safeName = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+
 async function snapshotCommit(d: MoveRescueDeps, dir: string, pin: Pinned, objects: NodeJS.ProcessEnv, label: string, branch: string | undefined): Promise<string> {
   const idx = path.join(d.scratch, `index-${safeName(d.session.slice(0, 8))}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   // The new blobs and the commit go in the scratch repository's objects (S-2), the checkout's read through its alternates.
-  const env = { ...objects, GIT_INDEX_FILE: idx };
+  const env = { ...NO_GIT_REWRITES, ...objects, GIT_INDEX_FILE: idx };
   const must = async (args: string[], what: string, e: NodeJS.ProcessEnv = env) => {
     const r = await d.git(args, dir, { ...e, ...pin.env });
     if (r.code !== 0) throw new Error(`${what}: ${short(r.err) || `exit ${r.code}`}`);
@@ -821,7 +822,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
   // The handover says what the rescue did not read, in its own words ("not read: ...").
   if ('error' in pin) return { label: t.label, dirty: 0, unpushed: 0, error: pin.error.replace(/^not pinned: /, 'not read: ') };
   // Every call in the checkout is pinned to its own git folder and work tree (S-1).
-  const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...env, ...pin.env }) };
+  const dp: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(), ...args], cwd, { ...NO_GIT_REWRITES, ...env, ...pin.env }) };
   const s = await surveyCheckout(dp.git, t.dir, { others: !t.commonDir, ...(t.placedAt !== undefined ? { placedAt: t.placedAt } : {}), ...(d.rescueBranches ? { rescueBranches: true } : {}) });
   const base: MoveRescueCheckout = { label: t.label, ...(s.branch ? { branch: s.branch } : {}), ...(s.head ? { head: s.head } : {}), dirty: s.dirty, unpushed: s.unpushed, ...(s.others ? { others: s.others } : {}), ...(s.othersLeftOut ? { othersLeftOut: s.othersLeftOut } : {}), ...(s.othersEarlier ? { othersEarlier: s.othersEarlier } : {}), ...(s.othersError ? { othersError: s.othersError } : {}), ...(s.error ? { error: s.error } : {}) };
   if (s.error || !s.head || (!s.dirty && !s.unpushed && !s.others?.length) || !d.save) return base;
@@ -835,7 +836,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // git-lfs writes only in the scratch repository's lfs folder (M-1).
     const lfs = path.join(repo, 'lfs');
     fs.mkdirSync(lfs);
-    const dl: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(lfs), ...args], cwd, { ...env, ...pin.env }) };
+    const dl: MoveRescueDeps = { ...d, git: (args, cwd, env) => d.git([...pinnedConfig(lfs), ...args], cwd, { ...NO_GIT_REWRITES, ...env, ...pin.env }) };
     const sha = s.dirty ? await snapshotCommit(dl, t.dir, pin, objects, t.label, s.branch) : s.head;
     if (sha === s.head && !s.unpushed && !s.others?.length) return { ...base, dirty: 0 };
     // The third review, L4: asked again once the snapshot is made, just before anything is written or pushed.

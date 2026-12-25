@@ -4,8 +4,9 @@ import { parseStatus } from './gitStatus.ts';
 import { restoreCommittedBytes } from './committedBytes.ts';
 import { savedBranch } from './saveWork.ts';
 import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
+import { NO_GIT_REWRITES } from './safeGit.ts';
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES };
 const SHARED = /^(master|main|develop)$/;
 /** git's refusal of a push that is not a fast-forward of the remote branch ("fetch first", "non-fast-forward"). */
 const REJECTED = /\[rejected\][^\n]*\((fetch first|non-fast-forward)\)|Updates were rejected because/;

@@ -51,7 +51,7 @@ import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
 import { ensureAgentAgy, ensureAgentGh, ensureAgentGitleaks, ensureAgentShellcheck, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
-import { gitFence, gitFenceEnv, isGit, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { gitFence, gitFenceEnv, isGit, NO_GIT_REWRITES, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
 import { HEAL, healFlag, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
@@ -5206,11 +5206,12 @@ export async function sandboxRisks(sandboxesDir: string): Promise<SandboxRisk[]>
     if (!fs.existsSync(path.join(dir, '.git'))) continue;
     // A slot repo (w5614, its .git a folder) holds its other branches and its stash itself, not in the kept clone.
     const slot = fs.statSync(path.join(dir, '.git')).isDirectory();
-    const log = await exec('git', ['-C', dir, 'log', '--oneline', '--no-decorate', ...(slot ? ['HEAD', '--branches'] : ['HEAD']), '--not', '--remotes', '--']);
-    const status = await exec('git', ['-C', dir, 'status', '--porcelain=v1', '--untracked-files=normal']);
+    const riskEnv = { ...process.env, ...NO_GIT_REWRITES };
+    const log = await exec('git', ['-C', dir, 'log', '--oneline', '--no-decorate', ...(slot ? ['HEAD', '--branches'] : ['HEAD']), '--not', '--remotes', '--'], { env: riskEnv });
+    const status = await exec('git', ['-C', dir, 'status', '--porcelain=v1', '--untracked-files=normal'], { env: riskEnv });
     const unpushed = log.code === 0 ? log.stdout.split('\n').filter(Boolean) : [`(git log failed: ${log.stderr.trim().slice(0, 200)})`];
     if (slot) {
-      const stash = await exec('git', ['-C', dir, 'stash', 'list']);
+      const stash = await exec('git', ['-C', dir, 'stash', 'list'], { env: riskEnv });
       if (stash.code === 0) unpushed.push(...stash.stdout.split('\n').filter(Boolean).map((l) => `(stash, in this sandbox only) ${l}`));
     }
     const dirty = status.code === 0 ? status.stdout.split('\n').filter(Boolean).filter((l) => !/\s(Library|Logs|Temp|obj|Builds|UserSettings)\/?$/.test(l)) : [];
