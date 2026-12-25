@@ -603,7 +603,7 @@ async function readUsageHistorySource(d: PortalLogsDeps, p: Parsed): Promise<Raw
     lines: formatted,
     order: 'newest first',
     label: `10-minute usage history of ${labelId}`,
-    ...(found ? {} : { note: `no usage_history log for ${labelId} yet (daemons record one sample every 10 minutes, skipped while a bench/timing lock holds)` }),
+    ...(found ? {} : { note: `no usage_history log for ${labelId} yet (daemons record one sample every 10 minutes; while a bench/timing lock holds, a "not sampled" line)` }),
     window: p.sinceMs === undefined && p.untilMs === undefined ? 'all kept (14 days)' : `${p.sinceMs === undefined ? 'start' : isoOf(p.sinceMs)} to ${p.untilMs === undefined ? 'now' : isoOf(p.untilMs)}`,
   };
 }

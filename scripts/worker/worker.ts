@@ -1442,51 +1442,37 @@ async function giveRoot(l: Layout, owner: string) {
   const asked = list.filter((g) => g.ifNotOwned).map((g) => g.path);
   const wrong = new Set(asked.length ? await notOwnedBy(owner, asked) : asked);
   if (asked.length) say(`Ownership (w8082): ${asked.length - wrong.size} of ${asked.length} folders of ${DAEMON_ONLY_TREES.join(', ')} are ${owner}'s already and are not walked${wrong.size ? `; ${wrong.size} given whole: ${[...wrong].slice(0, 5).map((p) => path.relative(l.root, p)).join(', ')}${wrong.size > 5 ? ', ...' : ''}` : ''} (${secs(t0)}).`);
-  const { walk, icacls } = giveRootSteps(l, list.filter((g) => !g.ifNotOwned || wrong.has(g.path)));
-  // w8156: the slot homes as whole trees and every lone entry beside a link, in one process (ownerWalk.ts).
+  const walk = giveRootSteps(l, list.filter((g) => !g.ifNotOwned || wrong.has(g.path)));
   const t1 = Date.now();
-  const r = await ownerWalk(owner, walk, (line) => say(`  ownership: ${line}`));
+  // Every tree of the root in one process and one time limit, tmp's millions of small files included.
+  const r = await ownerWalk(owner, walk, (line) => say(`  ownership: ${line}`), { timeoutMs: 3 * 60 * 60_000 });
   if (r.ok) {
-    say(`Ownership (w8156): ${r.checked.toLocaleString('en-US')} entries of the slot homes and beside links read in one walk, ${r.given} given${r.failed.length ? `, ${r.failed.length} it could not read or give, given by icacls: ${r.failed.slice(0, 3).map((f) => f.path).join(', ')}${r.failed.length > 3 ? ', ...' : ''}` : ''} (${secs(t1)}).`);
+    say(`Ownership (w8156): ${r.checked.toLocaleString('en-US')} entries read in one walk, ${r.given} given${r.failed.length ? `, ${r.failed.length} it could not read or give, given by icacls: ${r.failed.slice(0, 3).map((f) => f.path).join(', ')}${r.failed.length > 3 ? ', ...' : ''}` : ''} (${secs(t1)}).`);
     // Review w8163: an entry it could not read or give alone, a folder it could not list whole (givePlan: never through a link).
     for (const f of r.failed) await giveTo(owner, [f.path], f.recursive);
   } else {
-    say(`Ownership (w8156): the one-process walk did not finish (${r.detail ?? 'no detail'}); giving its ${walk.length} steps by icacls, as before w8156.`);
+    say(`Ownership (w8156): the one-process walk did not finish (${r.detail ?? 'no detail'}); giving its ${walk.length} steps by icacls, as before w8156. Private temp folders in them may be locked to their owner by it (w11194).`);
     for (const g of walk) await giveTo(owner, [g.path], g.recursive);
   }
-  // The rest: folders with no link under them, one icacls /T each (icacls walks those faster than a read of each owner).
-  const t2 = Date.now();
-  let last = t2;
-  for (const [i, g] of icacls.entries()) {
-    await must(`giving ${g.path} to ${owner}`, 'icacls', giveArgs(g, owner));
-    if (Date.now() - last > 10_000) (last = Date.now()), say(`  ownership: ${i + 1} of ${icacls.length} folders given by icacls /T (${secs(t2)}; now ${path.relative(l.root, g.path) || g.path})`);
-  }
-  say(`Ownership: done in ${secs(t0)} (${icacls.length} folders by icacls /T in ${secs(t2)}).`);
+  say(`Ownership: done in ${secs(t0)}.`);
 }
 
 /**
- * w8156: giveRoot's steps (each item through givePlan) split by how they are given: `walk` goes to the one-process owner walk
- * (ownerWalk.ts): the worker Claude folder (the slot homes) as one whole tree, and every lone entry givePlan names beside a
- * link (one icacls process each before w8156); `icacls`: a folder with no link under it, one `/T` each. Exported for its test.
+ * giveRoot's steps, all for the one-process owner walk (ownerWalk.ts), which goes through no link: the list as it is, but the worker
+ * Claude folder (the slot homes) once, as one whole tree (w8156). w11194: none is an `icacls /setowner /T` any more. Windows makes
+ * the entry for OWNER RIGHTS in a list of rights count no longer whenever an owner is written, the same owner too, and that entry
+ * is all the owner has on the private temp folders Python makes: each elevated run locked every one of them there was under `tmp`
+ * to its own account, so nothing could look in or delete it (LothDesktop, BEAST). Exported for its test.
  */
-export function giveRootSteps(l: Pick<Layout, 'root'>, list: { path: string; recursive: boolean }[]): { walk: { path: string; recursive: boolean }[]; icacls: { path: string; recursive: boolean }[] } {
+export function giveRootSteps(l: Pick<Layout, 'root'>, list: { path: string; recursive: boolean }[]): { path: string; recursive: boolean }[] {
   const claude = workerClaudeDir(l.root);
   const inClaude = (p: string) => {
     const r = path.relative(claude, p);
     return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
   };
-  const walk: { path: string; recursive: boolean }[] = [];
-  const icacls: { path: string; recursive: boolean }[] = [];
-  let claudeWalked = false;
-  for (const g of list) {
-    if (inClaude(g.path)) {
-      if (!claudeWalked && !isLink(claude)) walk.push({ path: claude, recursive: true });
-      claudeWalked = true;
-      continue;
-    }
-    for (const s of givePlan(g.path, g.recursive)) (s.recursive ? icacls : walk).push(s);
-  }
-  return { walk, icacls };
+  const out = list.filter((g) => !inClaude(g.path)).map((g) => ({ path: g.path, recursive: g.recursive }));
+  if (out.length < list.length) out.push({ path: claude, recursive: true });
+  return out;
 }
 
 /**

@@ -118,7 +118,11 @@ test("w7026: a leg's player ends with the machine's -ffFeelFps cap, and launch.t
   assert.match(x.launch, new RegExp(`^.* -ffFeelFps 60\\nfence \\w+\\n${LINE(60).replace(/[()']/g, '\\$&')}\\nexit 0 after`));
   assert.ok(x.contention.includes(LINE(60)));
   assert.ok(x.logs.some((l) => l.includes(LINE(60))));
-  assert.ok(x.end.summary?.split('\n').pop() === LINE(60), x.end.summary);
+  // w11514: the lines on what ran beside each turn follow the table.
+  const [capLine, beside] = x.end.summary!.split('\n').slice(-2);
+  assert.equal(capLine, LINE(60), x.end.summary);
+  assert.match(beside, /^turn 1 \(\S+\): NOT RECORDED/);
+  assert.ok(x.contention.includes(beside));
 });
 
 test("w7026: a variant's own fps does not beat the cap; a lower one is kept", async (t) => {

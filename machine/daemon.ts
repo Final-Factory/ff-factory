@@ -40,7 +40,7 @@ import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
 import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
-import { collectUsageSample } from './usageHistory.ts';
+import { collectUsageSample, suppressedUsageSample } from './usageHistory.ts';
 import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
@@ -99,7 +99,8 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { ShutRounds, settleShut, shutHelper } from './shutFolders.ts';
+import { ShutRounds, settleShut, shutHelper, unlockDoomed } from './shutFolders.ts';
+import type { Unlock } from '../server/renameAway.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -176,7 +177,6 @@ import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupF
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { endGrantedTerminals } from './terminalOneTimeEnd.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
 import { McpEditorList } from './mcpEditorList.ts';
@@ -208,7 +208,7 @@ import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { CiJobMemory } from './ciJobMemory.ts';
 import { EditorTurn } from './editorTurn.ts';
 import { LOOK_MS, TicketLook } from './ticketLook.ts';
-import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
+import { benchLockDir, readBenchLock, readBenchQueue, timedHolder, turnDraining, turnNearEnd } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
@@ -221,6 +221,9 @@ import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv,
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
+import { RunnerConsoleHook } from './runnerConsoleHook.ts';
+import { TerminalWindowsPass } from './terminalWindows.ts';
+import { daemonTempDir } from './daemonTemp.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
@@ -249,6 +252,8 @@ import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGat
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
+import { BenchOverlap, OVERLAP_WRITE_MS, readOverlap, writeOverlap, writeQuietWatch } from './benchOverlap.ts';
+import { tellHeldBack } from './benchHeldBack.ts';
 import { runSteamJob } from './steamUpload.ts';
 import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
@@ -579,7 +584,7 @@ export interface DaemonConfig {
   /**
    * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
    * machine/benchQuiet.ts): "enforce" (the default when unset, lothsahn's go on 2026-12-04) pauses them to the turn's end or
-   * 15 minutes, "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
+   * the cap (35 minutes for a timed turn, w11514; else 15), "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
    */
   benchQuiet?: 'off' | 'warn' | 'enforce';
   /**
@@ -735,6 +740,11 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /** w11317: daemon.json `openConsoleMode`, Windows: 'end' (default, reap proven orphans), 'log' (log-only dry run), or 'off'. */
   openConsoleMode?: 'off' | 'log' | 'end';
+  /**
+   * w11484: daemon.json `terminalWindowsMode`, Windows: what to do with a Windows Terminal window proven left open by one of our
+   * CI runners (machine/terminalWindows.ts). 'log' (default): only say what it would close; 'end': close it; 'off'.
+   */
+  terminalWindowsMode?: 'off' | 'log' | 'end';
   /**
    * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
    * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). on (the default): move it
@@ -1929,8 +1939,6 @@ export class Daemon {
         log: (line) => log(line),
       });
     }
-    // w11484: the one terminal process lothsahn said may be ended, matched by pid, name and start
-    if (machineReal && platform === 'win32') void endGrantedTerminals({ machine: cfg.id, ...(cfg.root ? { root: cfg.root } : {}), log: (line) => log(line) });
     this.leftovers = new LeftoverReaper({
       platform,
       machineId: cfg.id,
@@ -1980,6 +1988,9 @@ export class Daemon {
       personPlay: () => this.personSettings.enabled,
       nodeOrphans: () => nodeOrphanMode(process.env.FF_NODE_ORPHANS),
       openConsoleMode: () => cfg.openConsoleMode ?? 'end',
+      ...(real && platform === 'win32' && cfg.root
+        ? { terminalWindows: new TerminalWindowsPass({ root: cfg.root, tempDir: daemonTempDir(cfg.root), mode: () => cfg.terminalWindowsMode ?? 'log', log: (line) => log(line) }) }
+        : {}),
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
@@ -2146,7 +2157,7 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
+    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or a cap (stage 2, lothsahn's
     // go; daemon.json benchQuiet "warn" switches back to the log only)
     // w10817, w10898: with no timed run, the builds that have no memory beside a CI job wait the same way (ciMemory.ts)
     const ciMemory = new CiMemory({
@@ -2162,15 +2173,35 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
+    // w11514: what runs beside a timed turn goes to its ticket, and what the turn holds back near its end to the queue
+    const overlap = new BenchOverlap({
+      read: (t) => (cfg.root ? readOverlap(cfg.root, t) : undefined),
+      write: (t, r) => (cfg.root ? writeOverlap(cfg.root, t, r) : 'no worker root'),
+      nearEnd: (t) => {
+        const h = this.timedHolderHere();
+        return h?.ticket === t && turnNearEnd(h.until);
+      },
+      ...(machineReal && cfg.root ? { held: (t: string, text: string) => tellHeldBack({ appDir: appDirOfConfig(cfg), root: cfg.root!, ticket: t, text }) } : {}),
+      log: (line) => log(line),
+      now: () => Date.now(),
+    });
+    let watchedAt = 0;
     this.benchQuiet = new BenchQuiet({
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
-      holder: () => this.timedHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
+      holder: () => this.timedQuietHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       memOf: (pids) => memOfPids(platform, pids),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),
+      onLook: (l) => overlap.look(l),
+      onWatch: () => {
+        if (!machineReal || !cfg.root || Date.now() - watchedAt < OVERLAP_WRITE_MS) return;
+        watchedAt = Date.now();
+        const err = writeQuietWatch(cfg.root, watchedAt);
+        if (err) log(`bench quiet: quiet-watch.json not written: ${err}`);
+      },
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
       ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
@@ -2404,6 +2435,8 @@ export class Daemon {
       this.runnerEnv = new RunnerEnv({
         platform: envPlatform,
         ...healEnvOps,
+        // w11484: a cancelled job's later programs opened visible terminal windows
+        ...(envPlatform === 'win32' && cfg.root ? { extraEnv: ((hook) => (r: { root: string }, have: Map<string, string>) => hook.env(r.root, have))(new RunnerConsoleHook({ root: cfg.root, log: (line) => log(line) })) } : {}),
         held: (r) => {
           // w8413: a machine that runs no CI runner never restarts or revives one
           if (noCiRunnersWhy(cfg.id)) return true;
@@ -3746,6 +3779,15 @@ export class Daemon {
   /** A dry run's looks change nothing. */
   private dryPass = false;
 
+  /** w11194: opens the locked folders of what the clean-up is deleting; Windows only (unlockDoomed). */
+  private readonly unlock: Unlock | undefined =
+    process.platform !== 'win32'
+      ? undefined
+      : async (dir, top) =>
+          this.cfg.root
+            ? await unlockDoomed(dir, { root: this.cfg.root, tempRoots: this.agentTempRoots(), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`) }, top)
+            : 0;
+
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
     return {
@@ -3757,6 +3799,7 @@ export class Daemon {
       ],
       home: HOME,
       borrowers: this.borrowers,
+      ...(this.unlock ? { unlock: this.unlock } : {}),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
@@ -3949,6 +3992,7 @@ export class Daemon {
       still: (dir) => this.sessionClosed(idOf(dir)),
       user: (dir) => this.folderUser(dir),
       guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      ...(this.unlock ? { unlock: this.unlock } : {}),
       size: async (dir) => (await freeableBytes([dir])).together.freed,
       isPrivate: async (dir) => {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
@@ -5845,7 +5889,8 @@ export class Daemon {
    * 10-minute machine usage sample (w9691, machine/usageHistory.ts): CPU, RAM, per-drive disk free & I/O, GPU,
    * thermal/throttling, load average, top CPU/RAM processes, busy CI runners & job IDs, running agents, Unity editors,
    * and visible Windows terminal windows. Written locally to `<appDir>/logs/usage-history.jsonl` (readable by
-   * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
+   * Low-integrity sandbox workers) and forwarded to the portal; while a timing or bench lock is held it measures
+   * nothing and records why (w11514).
    */
   private usageHistoryBusy = false;
   private loopTally = new LoopTally();
@@ -5854,8 +5899,9 @@ export class Daemon {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
     try {
-      const procs = await this.procs().catch(() => []);
-      const sample = await collectUsageSample({
+      const suppressed = suppressedUsageSample(this.cfg.root, !!this.timed?.busy());
+      const procs = suppressed ? [] : await this.procs().catch(() => []);
+      const sample = suppressed ?? await collectUsageSample({
         root: this.cfg.root,
         extraLocked: !!this.timed?.busy(),
         // w9700: each process's CPU time at the last sample, so a Windows sample's CPU is the 10-minute average
@@ -6341,6 +6387,12 @@ export class Daemon {
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     const own = holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
     return own.length ? { ...t, own } : t;
+  }
+
+  /** w11514: the timed holder as BenchQuiet pauses for it: nothing while its machine's CI jobs drain (its clock waits too). */
+  private timedQuietHolderHere(): QuietHolder | undefined {
+    const t = this.timedHolderHere();
+    return t && { ...t, timed: true, draining: turnDraining(t) };
   }
 
   /** w11425: yield other agents' heavy build tools via BenchQuiet while a nightly e2e battery runs its play tests. */

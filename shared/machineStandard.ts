@@ -106,6 +106,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   smallLeavingsMode: '"warn"',
   // w11317: unset reads end (reap proven orphaned OpenConsole.exe -Embedding, machine/leftovers.ts).
   openConsoleMode: '"end"',
+  // w11484: unset reads log (say which windows a runner left open, close none, machine/terminalWindows.ts).
+  terminalWindowsMode: '"log"',
   machineStandard: '"heal"',
 };
 
@@ -123,6 +125,7 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
   winCiFirst: ['win32'],
   runnerPriority: ['win32'],
   openConsoleMode: ['win32'],
+  terminalWindowsMode: ['win32'],
   // helperHeal and longRuns act on every OS (the portal's ssh key on a Mac or Linux; longRuns off refuses everywhere).
   unityMcpScopedHome: ['win32'],
   writeLock: ['linux'],

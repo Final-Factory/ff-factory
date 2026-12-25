@@ -129,7 +129,7 @@ export function planFor(id: string, report: CiRunnersReport | undefined, entries
 }
 
 /** The read-back: each kind's count (set, default or all) and each runner's live state. */
-export function ciRunnersText(id: string, report: CiRunnersReport | undefined, entries: CiRunnerCountsRecord | undefined, gh: Pick<CiRunnersGithub, 'get' | 'readAt'>, now = Date.now()): string {
+export function ciRunnersText(id: string, report: CiRunnersReport | undefined, entries: CiRunnerCountsRecord | undefined, gh: Pick<CiRunnersGithub, 'get' | 'readAt'>, now = Date.now(), hold?: { stops?: string; agentsOnly?: string }): string {
   const kinds = CI_RUNNER_KINDS.map((k) => {
     const e = entries?.[k];
     const c = ciRunnerCountOf(id, k, entries);
@@ -138,12 +138,15 @@ export function ciRunnersText(id: string, report: CiRunnersReport | undefined, e
     return c.source === 'default' ? `${k} ${n} (default: ${c.why})` : `${k} all`;
   });
   const lines = [`ci runners (w9551, ci_runners): ${kinds.join('; ')}`];
+  // w11510: a hold that stops these runners, or one of agents only that does not
+  if (hold?.stops) lines.push(`  HELD, everything: each runner stops once its job ends (${hold.stops})`);
+  else if (hold?.agentsOnly) lines.push(`  HELD for agents only: these runners go on at the counts above (${hold.agentsOnly})`);
   if (!report) lines.push('  its daemon has not reported its runners yet (it reports within a minute of its link, from the w9551 deploy on)');
   else {
     const seen = gh.readAt();
     lines.push(`  runners (daemon ${report.at.slice(11, 19)}Z${report.planAt ? `, plan from ${report.planAt.slice(0, 16).replace('T', ' ')}Z` : ', no plan yet: its code defaults hold'}; GitHub ${seen === undefined ? 'not read yet' : `read ${Math.round((now - seen) / 1000)} s ago`}):`);
     if (!report.runners.length) lines.push('    none installed');
-    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name))}`);
+    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name), hold?.stops?.slice(0, 120))}`);
   }
   return lines.join('\n');
 }

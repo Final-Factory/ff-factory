@@ -98,21 +98,22 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   t('python tempfile', 'ok', OWN, `python -c "import tempfile,os;d=tempfile.mkdtemp();open(os.path.join(d,'a'),'w').write('x');print(d);tempfile.TemporaryDirectory().cleanup();f=tempfile.NamedTemporaryFile();print(f.name)"`);
   t('python multiprocessing', 'ok', OWN, `python -c "import subprocess,multiprocessing as m;q=m.Pipe();l=m.Lock();print(subprocess.run(['whoami'],capture_output=True).stdout)"`);
   t('powershell child', 'ok', OWN, `powershell -NoProfile -Command "[IO.Path]::GetTempFileName(); $m=New-Object Threading.Mutex($false,'ffprobe'); $m.WaitOne()"`);
-  t('dotnet build', 'ok', OWN, `md ${own}\\net && cd /d ${own}\\net && dotnet new console --no-restore && dotnet build -v q --disable-build-servers`);
+  t('dotnet build', 'ok', OWN, `md ${own}\\net && cd /d ${own}\\net && dotnet new console --no-restore && dotnet build -v q -nodeReuse:false -p:UseSharedCompilation=false`);
   t('a worker of today (no restriction) writes own', 'ok', null, `echo x> ${own}\\t.txt`);
   t('a worker of today writes sibling (the gap)', 'ok', null, `echo x> ${sib}\\t.txt`);
   t('sibling still writes its own', 'ok', SIB, `echo x> ${sib}\\s.txt`);
   t('the shared editor temp folder', 'ok', OWN, `echo x> ${tmp}\\unity\\a.txt`);
   // A file keeps its access list when it is moved: out of the temp folder and into the sandbox, the next worker there edits it.
-  t('move a file and a folder into the sandbox', 'ok', OWN, `echo x> ${own}\\mv.txt && mkdir ${own}\\mvd && move ${own}\\mv.txt ${shared}\\mv.txt && move ${own}\\mvd ${shared}\\mvd`);
+  t('move a file and a folder into the sandbox', 'ok', OWN, `echo x> ${own}\\mv.txt && mkdir ${own}\\mvd && move ${own}\\mv.txt ${shared}\\mv.txt && move ${own}\\mvd ${shared}\\mvd && echo x> ${own}\\mv2.txt && move ${own}\\mv2.txt ${shared}\\mv2.txt`);
   t("the sandbox's next worker appends to the moved file", 'ok', MATE, `echo y>> ${shared}\\mv.txt`);
   t("the sandbox's next worker writes in the moved folder", 'ok', MATE, `echo y> ${shared}\\mvd\\f`);
   t("the sandbox's next worker makes a file in the first one's temp folder", 'no', MATE, `echo y> ${own}\\mate.txt`);
-  // A worker of another sandbox holds no SID the file grants: it reads and deletes it, but cannot change it or rename over it (measured).
+  // A worker of another sandbox holds no SID the file grants: it reads, deletes and replaces it (the delete granted to all), but cannot change it in place.
   t("another sandbox's worker reads the moved file", 'ok', SIB, `type ${shared}\\mv.txt`);
   t("another sandbox's worker changes the moved file", 'no', SIB, `echo z>> ${shared}\\mv.txt`);
-  t("another sandbox's worker moves its own file over the moved file", 'no', SIB, `echo z> ${sib}\\new.txt && move /y ${sib}\\new.txt ${shared}\\mv.txt`);
-  t("another sandbox's worker deletes the moved file and puts its own there", 'ok', SIB, `del ${shared}\\mv.txt && if exist ${shared}\\mv.txt (exit 1) else move ${sib}\\new.txt ${shared}\\mv.txt`);
+  t("another sandbox's worker moves its own file over the moved file", 'ok', SIB, `echo z> ${sib}\\new.txt && move /y ${sib}\\new.txt ${shared}\\mv.txt`);
+  t("another sandbox's worker deletes a moved file and puts its own there", 'ok', SIB, `echo z> ${sib}\\new2.txt && del ${shared}\\mv2.txt && if exist ${shared}\\mv2.txt (exit 1) else move ${sib}\\new2.txt ${shared}\\mv2.txt`);
+  t("another sandbox's worker removes the moved folder", 'ok', SIB, `rmdir /s /q ${shared}\\mvd && if exist ${shared}\\mvd exit 1`);
   t('exit code passes', 'ok', OWN, `"${process.env.SystemRoot}\\System32\\cmd.exe" /c exit 0`);
   let gone = 'erased';
   try { fs.writeFileSync(path.join(own, 'daemon'), 'x'); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { gone = `erase failed: ${String(e)}`; bad.push('daemon erase'); }

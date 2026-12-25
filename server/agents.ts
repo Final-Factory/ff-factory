@@ -127,7 +127,7 @@ import { activityLine, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -206,7 +206,7 @@ import type { BenchTicketGlance, PairPlayer, BuildHold, HostHealth, TimedVerdict
 import { workerTickets } from './benchHolders.ts';
 import { BenchStops } from './benchStop.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
+import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
 import { excludedMachinesFromText, notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
@@ -220,7 +220,7 @@ import { describeTrigger } from './schedule.ts';
 import { describeGit } from './gitStatus.ts';
 import { branchNow, handBackBranch, isReleaseBranch, nextReleaseSwitch } from './releaseHandBack.ts';
 import { displayName } from '../shared/labels.ts';
-import type { ComputerCapacity, ModelListView, StandingAgentInput, StandingTrigger } from '../shared/types.ts';
+import type { ComputerCapacity, HoldScope, ModelListView, StandingAgentInput, StandingTrigger } from '../shared/types.ts';
 import { collectResume, orchestratorWasBusy, readUpdateResult, restartSummary, resumeMessage, systemdSupervised, versionLine, waitingOnWakeLine, writeUpdateWanted, type AppNow, type RestartRequest, type ResumeFile, type ResumeOutcome } from './restart.ts';
 import { appVersion, formatVersion } from './version.ts';
 import { ffuSlotLines, type FfuHolder } from './ffuSlotsView.ts';
@@ -601,7 +601,7 @@ const DISK_RD_WINDOWS = ` On Windows a folder goes with \`cmd //c rd //s //q "$(
 const DISK_UNIX = ` On macOS and Linux, outside the folder you only measure and report.`;
 
 export const DISK_HYGIENE = `## Disk space
-Disk space on this computer is shared and runs out: then new agents and editors wait. Your TMP, TEMP and TMPDIR are a temp folder of your own (ffa-<session>): put everything you make there (clones of other repos, logs, builds, recordings, tour output, screenshot sets, scratch), not in your home folder, the worktree, a shared scratch folder or /tmp (Git Bash's /tmp is not your folder; $TMPDIR is). Never a full clone of the game repo there (its LFS files and a Library copy took 43 GB): a player of another commit is built in your sandbox, one commit at a time, and a scripts-only clone is \`--sparse\` with GIT_LFS_SKIP_SMUDGE=1; the harness refuses the rest. The Write tool takes its absolute path: \`echo $TMPDIR\` before your first Write there, never a probe file at a guessed path (a Write that would make a new file outside your sandbox and temp folder is refused). Delete the big things you made once you are done with them, and before DONE or a long wait: a clone, a cargo target you will not build in again, a player build, recordings, repeat or tour output, a runaway log, each with its path written out (it asks nobody; how to delete is below). Check with \`du -sh "$TMPDIR"\` and \`du -sm "$TMPDIR"/* | sort -rn | head\`; FF Factory warns you when it passes 15 GB. Small files may stay. An ffu (Rust) checkout is an ffu slot, not a clone in your temp folder: \`eval "$(ffu-slot take --branch <your branch>)"\` gives you one with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR; ffu-build-test); never delete a slot's target. Work pushed: run \`ffu-slot release\` as a command of its own, before any clean-up (a refused delete beside it stops both). Another branch at once takes a second slot (\`ffu-slot take --branch <that branch>\`), never your first slot's target. No slot free (exit 4): call blocked_on (ffu_slot: true), end your turn, take when resumed; push no ffu code uncompiled; never build ffu in your temp folder or a clone of your own, unless \`ffu-slot take\` refuses you as an agent outside the worker fences (exit 5): then build as its message says. Mid-task, never delete in your temp folder to reuse a folder for the next test leg; give every leg a new one, \`$TMPDIR/<leg>-<timestamp>\` (\`OUT="$TMPDIR/f1920-$(date +%H%M%S)"\`), and point your report at the newest. The harness removes it: your temp folder a few minutes after no request waits for you any more (it closed, or moved to another worker; a wait for CI or a person, a stop or a pause keeps it whole), your git clones six hours after that (unless one holds work nothing else has), its rebuildable caches (player builds, Library, node_modules, digested profiler captures) once you are stopped and nothing in it was written for 24 h, or for 15 minutes while the disk is low (a resumed worker rebuilds them), the build and capture output of your sandbox when it is released, player slots nobody holds, old nightly output and stopped sessions' folders. That sweep comes only after you, so it is no reason to leave GBs behind. Never \`player_slots.py prune\`; publish the proofs your report links (publish_review, specs/<NNN>/proofs) before you end or delete them, since the rest goes. To delete (done with it, or the disk short in the middle of your task), use a plain \`rm -rf "$TMPDIR/<name>"\` on macOS and Linux, and on Windows \`rd /s /q\` or Remove-Item with a path under $env:TEMP: a delete whose every path is written out under $TMPDIR is answered by the session itself with no approval, alone or inside a longer command, and so is a path through a folder you named once at the start of the command (\`K="$TMPDIR/keep"; ...; rm -f "$K"/*.png\`); anything else (the folder itself, /tmp, .., ~, \`xargs rm\`, a variable after $TMPDIR such as \`$TMPDIR/$S\`) still asks a person, so do not send one.${DISK_RD_WINDOWS} Delete only inside this machine's worker install folder (its root: D:/work/ffw, F:/ffw or ~/ffw; "FF_WORKER_ROOT" in your environment; your sandbox, your temp folder and the player slots are inside it), except your own save copy in the game's saves folder (\`read_rules saves\`).${DISK_WINDOWS}${DISK_UNIX} Never ask a person for a go to free disk space: if the disk is still short, say so in your report. Never delete a person's own files (documents, their own projects and saves) or another agent's work in progress. A request of yours to clear space or measure the disk: \`read_rules cleanup\` before you delete anything.`;
+Disk space on this computer is shared and runs out: then new agents and editors wait. Your TMP, TEMP and TMPDIR are a temp folder of your own (ffa-<session>): put everything you make there (clones of other repos, logs, builds, recordings, tour output, screenshot sets, scratch), not in your home folder, the worktree, a shared scratch folder or /tmp (Git Bash's /tmp is not your folder; $TMPDIR is). Never a full clone of the game repo there (its LFS files and a Library copy took 43 GB): a player of another commit is built in your sandbox, one commit at a time, and a scripts-only clone is \`--sparse\` with GIT_LFS_SKIP_SMUDGE=1; the harness refuses the rest. The Write tool takes its absolute path: \`echo $TMPDIR\` before your first Write there, never a probe file at a guessed path (a Write that would make a new file outside your sandbox and temp folder is refused). Delete the big things you made once you are done with them, and before DONE or a long wait: a clone, a cargo target you will not build in again, a player build, recordings, repeat or tour output, a runaway log, each with its path written out (it asks nobody; how to delete is below). Check with \`du -sh "$TMPDIR"\` and \`du -sm "$TMPDIR"/* | sort -rn | head\`; FF Factory warns you when it passes 15 GB. Small files may stay. An ffu (Rust) checkout is an ffu slot, not a clone in your temp folder: \`eval "$(ffu-slot take --branch <your branch>)"\` gives you one with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR; ffu-build-test); never delete a slot's target. Work pushed: run \`ffu-slot release\` as a command of its own, before any clean-up (a refused delete beside it stops both). Another branch at once takes a second slot (\`ffu-slot take --branch <that branch>\`), never your first slot's target. No slot free (exit 4): call blocked_on (ffu_slot: true), end your turn, take when resumed; push no ffu code uncompiled; never build ffu in your temp folder or a clone of your own, unless \`ffu-slot take\` refuses you as an agent outside the worker fences (exit 5): then build as its message says. Mid-task, never delete in your temp folder to reuse a folder for the next test leg; give every leg a new one, \`$TMPDIR/<leg>-<timestamp>\` (\`OUT="$TMPDIR/f1920-$(date +%H%M%S)"\`), and point your report at the newest. The harness removes it: your temp folder a few minutes after no request waits for you any more (it closed, or moved to another worker; a wait for CI or a person, a stop or a pause keeps it whole), your git clones six hours after that (unless one holds work nothing else has), its rebuildable caches (player builds, Library, node_modules, digested profiler captures) once you are stopped and nothing in it was written for 24 h, or for 15 minutes while the disk is low (a resumed worker rebuilds them), the build and capture output of your sandbox when it is released, player slots nobody holds, old nightly output and stopped sessions' folders. That sweep comes only after you, so it is no reason to leave GBs behind. Never \`player_slots.py prune\`; publish the proofs your report links (publish_review, specs/<NNN>/proofs) before you end or delete them, since the rest goes. To delete, use a plain \`rm -rf "$TMPDIR/<name>"\` on macOS and Linux, and on Windows \`rd /s /q\` or Remove-Item with a path under $env:TEMP: a delete whose every path is written out under $TMPDIR is answered by the session itself with no approval, alone or inside a longer command, and so is a path through a folder you named once at the start of the command (\`K="$TMPDIR/keep"; ...; rm -f "$K"/*.png\`); anything else (the folder itself, /tmp, .., ~, \`xargs rm\`, a variable after $TMPDIR such as \`$TMPDIR/$S\`) still asks a person, so do not send one. Where the owner blocks forced deletes, send it as its own command.${DISK_RD_WINDOWS} Delete only inside this machine's worker install folder (its root: D:/work/ffw, F:/ffw or ~/ffw; "FF_WORKER_ROOT" in your environment; your sandbox, your temp folder and the player slots are inside it), except your own save copy in the game's saves folder (\`read_rules saves\`).${DISK_WINDOWS}${DISK_UNIX} Never ask a person for a go to free disk space: if the disk is still short, say so in your report. Never delete a person's own files (documents, their own projects and saves) or another agent's work in progress. A request of yours to clear space or measure the disk: \`read_rules cleanup\` before you delete anything.`;
 
 /**
  * Disk space as a worker on `platform` reads it (w2002, lothsahn: "File the compaction pilot plus the base-context trim and
@@ -2792,6 +2792,9 @@ export class Agents {
     const what = String(a.what ?? '').replace(/\s+/g, ' ').trim();
     if (!what) throw new Error('give what: the timed leg in one line ("RoundRobin belt output A/B on PR #2347")');
     if (typeof a.cancel === 'string' && a.cancel) return this.timedCancel(info, a.cancel, what);
+    // a timed_run gives its ticket back between legs by itself
+    const tooLong = a.via === 'timed_run' || this.benchPriorities(machineId)[info.id]?.exempt ? undefined : timedTooLong(typeof a.minutes === 'number' ? a.minutes : undefined, what);
+    if (tooLong) throw new Error(tooLong);
     // w3425: a worker asking from its own machine runs there: an away move that never happened leaves no mark on it
     this.awayMoveUndone(info, machineId, `it asked timed_place from ${machineId}`);
     const platform = a.platform === 'windows' ? 'win32' : a.platform === 'mac' ? 'darwin' : undefined;
@@ -6010,7 +6013,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   ciRunnersLine(id: string): string {
     const m = this.store.machines.get(placeId(id));
     const gh = this.machines.ciGithub ?? { get: () => undefined, readAt: () => undefined };
-    return ciRunnersText(placeId(id), m?.ciRunners, m?.ciRunnerCounts, gh);
+    const d = drainOf(m, this.orchestrators?.now().getTime() ?? Date.now());
+    return ciRunnersText(placeId(id), m?.ciRunners, m?.ciRunnerCounts, gh, undefined, { stops: this.machines.runnerHoldFor?.(placeId(id)), ...(d && scopeOf(d) === 'agents' ? { agentsOnly: drainHold(d) } : {}) });
   }
 
   /**
@@ -6251,14 +6255,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!m) return `${id}: no such machine.`;
     const prefs = this.placement();
     const hold = Object.entries(prefs.hold ?? {}).find(([k]) => placeId(k) === m.id)?.[1];
-    return holdReadback(displayName(m), hold, exceptOf(prefs, m.id), drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id));
+    return holdReadback(displayName(m), hold, exceptOf(prefs, m.id), drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id), this.personHeld(m.id).config);
   }
 
   /**
    * w5895: drain or lift machine `a.machine` (hold_machine, and update_work hold in the person's own turn), then read the
    * live state back. `workId`: the request whose person asked; its hold ask is marked set. Throws on a refusal.
    */
-  holdMachine(a: { machine: string; action: 'hold' | 'lift'; words?: string; who?: string; hours?: number; except?: string[]; resumes?: 'running' | 'all' }, by: string, workId?: string): string {
+  holdMachine(a: { machine: string; action: 'hold' | 'lift'; words?: string; who?: string; hours?: number; except?: string[]; resumes?: 'running' | 'all'; scope?: HoldScope }, by: string, workId?: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(a.machine));
     const now = this.orchestrators?.now() ?? new Date();
@@ -6281,13 +6285,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // running at the first drain and between turns now would otherwise be dropped and its resume held (w6055 F1).
       const was = drainOf(m, now.getTime());
       const kept = was?.resumes === 'running' ? (was.running ?? []) : [];
-      const running = [...new Set([...kept, ...this.heldWorkers(m.id).filter((s) => s.midTurn).map((s) => s.id)])];
-      const d = newDrain({ words: a.words, who: a.who, hours: a.hours, except: a.except, resumes: a.resumes, running }, by, now);
+      // w11510: a scope named on a drain in force changes the scope alone: it lets no further worker resume.
+      const rescoped = !!a.scope && was?.resumes === 'running';
+      const running = rescoped ? kept : [...new Set([...kept, ...this.heldWorkers(m.id).filter((s) => s.midTurn).map((s) => s.id)])];
+      const d = newDrain({ ...heldOver({ hours: a.hours, except: a.except, resumes: a.resumes, scope: a.scope }, was), words: a.words, who: a.who, running }, by, now);
       if (typeof d === 'string') throw new Error(d);
       mm.update(m.id, { drain: d });
-      mm.syncRunnerHolds(m.id); // w5916: its CI runners drain
-      console.log(`[machines] ${m.id} drained by ${by}: ${d.who}: "${d.words}"${d.until ? ` until ${d.until}` : ''}${d.except ? `, except ${d.except.join(', ')}` : ''}, resumes ${d.resumes} (w5878, w5895)`);
-      said = `${m.id} is drained: no new work, move or pair leg goes there${d.except ? ` (except ${d.except.join(', ')})` : ''}; the ${running.length} worker(s) running there finish${d.resumes === 'running' ? ', and the others there do not resume until it is lifted or set again with resumes all (w5937)' : ', and the others there resume as before'}.${d.until ? ` It lifts by itself at ${d.until.slice(0, 16)}Z.` : ' hold_machine lift ends it.'}`;
+      mm.syncRunnerHolds(m.id); // w5916: its CI runners drain; w11510: or go on (scope agents)
+      console.log(`[machines] ${m.id} drained by ${by}: ${d.who}: "${d.words}"${d.until ? ` until ${d.until}` : ''}${d.except ? `, except ${d.except.join(', ')}` : ''}, resumes ${d.resumes}, scope ${scopeOf(d)}${was ? ` (was ${scopeOf(was)}, held throughout)` : ''} (w5878, w5895, w11510)`);
+      said = `${m.id} is drained: no new work, move or pair leg goes there${d.except ? ` (except ${d.except.join(', ')})` : ''}; the ${running.length} worker(s) running there finish${d.resumes === 'running' ? ', and the others there do not resume until it is lifted or set again with resumes all (w5937)' : ', and the others there resume as before'}.${d.until ? ` It lifts by itself at ${d.until.slice(0, 16)}Z.` : ' hold_machine lift ends it.'}${scopeOf(d) === 'agents' && this.personHeld(m.id).config ? ` But config placement.hold holds ${m.id} too, and it stops the CI runners: they go on once set_app_config placement.hold is set without ${m.id}.` : ''}`;
     }
     this.markHoldAsksSet(m.id, a.action, by, workId);
     return `${said}\nRead back live: ${this.holdReadbackOf(m.id)}`;
@@ -6302,10 +6308,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * review at d4df9ff1, its probe B3).
    */
   markHoldAsksSet(machine: string, action: 'hold' | 'lift', by: string, workId?: string): void {
-    if (!this.holdAskInForce(machine, action)) return;
     const at = (this.orchestrators?.now() ?? new Date()).toISOString();
     for (const w of this.store.work.values()) {
-      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine)) continue;
+      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine) || !this.holdAskInForce(machine, action, w.holdAsk.scope)) continue;
       w.holdAsk = { ...w.holdAsk, set: { at, by: workId && w.id !== workId.trim().toLowerCase() ? `${by} (through ${workId})` : by } };
       this.store.putWork(w);
     }
@@ -6334,12 +6339,20 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * work off); a lift once neither the person's drain nor a config hold holds it. One test for marking an ask set and for the
    * NOT SET line, so they never disagree (w5969's review at d4df9ff1).
    */
-  holdAskInForce(machine: string, action: 'hold' | 'lift'): boolean {
+  holdAskInForce(machine: string, action: 'hold' | 'lift', scope?: HoldScope): boolean {
     if (action === 'lift') {
       const p = this.personHeld(machine);
       return !p.drain && !p.config;
     }
+    if (scope && this.personScope(machine) !== scope) return false;
     return Object.keys(this.placement().hold ?? {}).some((k) => placeId(k) === placeId(machine));
+  }
+
+  /** w11510: what a person's hold of `machine` covers now, or undefined with none; config placement.hold is always everything. */
+  private personScope(machine: string): HoldScope | undefined {
+    if (this.personHeld(machine).config) return 'everything';
+    const d = drainOf(this.store.machines.get(placeId(machine)), this.orchestrators?.now().getTime() ?? Date.now());
+    return d && scopeOf(d);
   }
 
   /**
@@ -6353,7 +6366,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const h = w?.holdAsk;
     if (!w || !h || h.set) return false;
     const p = this.personHeld(h.machine);
-    if (h.action === 'lift' ? p.drain || p.config : !p.drain && !p.config) return false;
+    if (h.action === 'lift' ? p.drain || p.config : (!p.drain && !p.config) || (h.scope && this.personScope(h.machine) !== h.scope)) return false;
     w.holdAsk = { ...h, set: { at: (this.orchestrators?.now() ?? new Date()).toISOString(), by: 'already in force when asked' } };
     this.store.putWork(w);
     return true;
@@ -6362,14 +6375,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   unsetHoldAsks(machine?: string): string[] {
     return [...this.store.work.values()]
       .filter((w) => isOpen(w) && w.holdAsk && !w.holdAsk.set && (!machine || placeId(w.holdAsk.machine) === placeId(machine)))
-      .filter((w) => !this.holdAskInForce(w.holdAsk!.machine, w.holdAsk!.action))
+      .filter((w) => !this.holdAskInForce(w.holdAsk!.machine, w.holdAsk!.action, w.holdAsk!.scope))
       .map((w) => {
         const h = w.holdAsk!;
         // A lift of a hold set in config is a set_app_config placement.hold change, not hold_machine (w5969, B4).
         const how = h.action === 'lift' && this.personHeld(h.machine).config
           ? `${h.who}'s orchestrator sets it in ${h.who}'s own turn with set_app_config placement.hold without ${h.machine} (the dispatcher's guard opens only hold_machine)${this.personHeld(h.machine).drain ? `, and the dispatcher lifts the drain with hold_machine machine=${h.machine} action=lift work_id=${w.id}` : ''}`
-          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action} work_id=${w.id}`;
-        return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: ${w.id}: ${h.who} asked at ${h.at.slice(11, 16)}Z to ${h.action} ${h.machine} ("${h.words.slice(0, 120)}"); ${how} (w5895).`;
+          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action}${h.scope ? ` scope=${h.scope}` : ''} work_id=${w.id}`;
+        return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: ${w.id}: ${h.who} asked at ${h.at.slice(11, 16)}Z to ${h.action} ${h.machine}${h.scope ? ` (scope ${h.scope})` : ''} ("${h.words.slice(0, 120)}"); ${how} (w5895).`;
       });
   }
 
@@ -10455,7 +10468,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * the daemon has not answered yet. w9235: with no hold, what the machine's own pause does to them. Undefined with neither.
    */
   private runnerHoldLine(m: Machine): string | undefined {
-    if (!this.machines.runnerHoldFor?.(m.id)) return m.runnerHold?.pause ? runnerHoldText(m.runnerHold) : undefined;
+    if (!this.machines.runnerHoldFor?.(m.id)) {
+      if (m.runnerHold?.pause) return runnerHoldText(m.runnerHold);
+      const d = drainOf(m, this.orchestrators?.now().getTime() ?? Date.now());
+      return d && scopeOf(d) === 'agents' ? 'runners: go on at the ci_runners counts (the hold is for agents only, w11510)' : undefined;
+    }
     const said = runnerHoldText(m.runnerHold);
     if (said) return said;
     if (!this.machines.isOnline(m.id)) return 'runners: the hold drains them when its daemon is back';
@@ -12589,9 +12606,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           hours: z.number().min(1).max(168).optional().describe('hold: lift it by itself after this many hours; absent: until lift.'),
           except: z.array(z.string()).max(10).optional().describe('hold: requests (w123) whose new workers may still go there, as the person said.'),
           resumes: z.enum(['running', 'all']).optional().describe("hold: running (default, w5895): only the workers mid-turn now finish and none of the others there resume until the lift (\"let the running workers finish\"); all: every worker already there resumes and finishes."),
+          scope: z.enum(['everything', 'agents']).optional().describe("hold (w11510): everything (default): its CI runners stop too, each once its job ends; agents: no agent work, but its CI runners go on at the ci_runners counts (\"send no work but keep CI running\"). On a machine already held, hold again with a scope to change only that: it never lifts, and except, resumes and its end stay. Left out there: the scope stays."),
           work_id: z.string().optional().describe('The request (w12) whose person asked for it; its hold ask (update_work hold) is then marked set.'),
         },
-        wrap(async ({ machine, action, words, who, hours, except, resumes, work_id }) => this.holdMachine({ machine, action, words, who, hours, except, resumes }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, work_id)),
+        wrap(async ({ machine, action, words, who, hours, except, resumes, scope, work_id }) => this.holdMachine({ machine, action, words, who, hours, except, resumes, scope }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, work_id)),
       ),
       tool(
         'ci_runners',
@@ -13066,7 +13084,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // A lift opens only against a drain set before the ask: never someone else's newer drain (w5978, P3).
     if (tool === 'hold_machine' && w.holdAsk && !w.holdAsk.set && w.holdAsk.action === args?.action && typeof args?.machine === 'string' && placeId(args.machine) === placeId(w.holdAsk.machine)) {
       const drain = drainOf(this.store.machines.get(placeId(args.machine)), this.orchestrators.now().getTime());
-      if (!(w.holdAsk.action === 'lift' && drain && drain.at > w.holdAsk.at)) return undefined;
+      // w11510: and only the scope they asked for.
+      if (w.holdAsk.action === 'hold' && args.scope !== w.holdAsk.scope) {
+        if (!w.humanAsked) return `${w.id}'s hold ask of ${w.holdAsk.machine} ${w.holdAsk.scope ? `is for scope ${w.holdAsk.scope}: pass scope=${w.holdAsk.scope}` : 'names no scope: leave scope out'}`;
+      } else if (!(w.holdAsk.action === 'lift' && drain && drain.at > w.holdAsk.at)) return undefined;
     }
     const n = w.requestedBy.displayName;
     // w5896: what would pass, said exactly.
@@ -13166,7 +13187,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           answers_question: z
             .union([z.number().int().min(1).max(6), z.literal('all')])
             .optional()
-            .describe('Which question of the [needs you] wait this note answers (w6925): its number as first asked (1 = first; numbers stay fixed as others are answered), or "all" for every one still open. Goes to the worker whose question it is.'),
+            .describe('Which question of the [needs you] wait this note answers (w6925): its number as first asked (it stays fixed), or "all" for every one still open. Goes to the worker whose question it is.'),
           approve: z.literal(true).optional().describe('An intake request that needs a human (list_work status needs_human): your person, a reviewer, approves it in their own words now. Never on your own.'),
           decline: z.literal(true).optional().describe('The same, declined (a note says why).'),
           when: z
@@ -13184,12 +13205,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('A machine id: your owner\'s own yes lets its load test in despite noLoadTests until it closes. words: their whole message or card answer, verbatim, naming (or answering one naming) request, computer and load test. false: takes it back.'),
           heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('The same for "heavy work" (noNewHeavyWork).'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
-          ledger_read: z.boolean().optional().describe("true: the request's workers may list and read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only; never a request from the intake."),
+          ledger_read: z.boolean().optional().describe("true: its workers may read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only, never the intake's."),
           hold: z
-            .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(10).optional() })
+            .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(10).optional(), scope: z.enum(['everything', 'agents']).optional() })
             .optional()
-            .describe("A machine hold (or lift) your person asked for, their words in words; say held only once its read-back says HELD."),
-          report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541: its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one in this turn (w5223); false takes it back.'),
+            .describe("A machine hold (or lift) your person asked for, their words in words; scope agents: its CI runners go on; say held only once its read-back says HELD."),
+          report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one this turn; false takes it back.'),
           subjects: z
             .array(z.string())
             .max(50)

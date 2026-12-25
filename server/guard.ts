@@ -8,6 +8,7 @@ import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
 import { OWN_TEMP_VAR, checkOtherTempWrite, checkSystemTempWrite, gitBashTmpSync, inOtherTemp, otherTempMessage } from './tmpWriteFence.ts';
+import { ownTempDelete } from './ownTempDelete.ts';
 import { junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmUnfinishedNote } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
@@ -171,6 +172,12 @@ export function sandboxGuard(opts: {
    */
   daemonReads?: Pick<DaemonReads, 'dir' | 'root'>;
   /**
+   * w11186: the deny rules of the Claude settings this worker runs with (server/ownTempDelete.ts denyRules), read at each
+   * delete. A delete such a rule blocks runs when it is proven inside the worker's own temp folder, and is refused with a
+   * reason otherwise. Absent: Claude Code's own bare refusal.
+   */
+  denyRules?: () => string[];
+  /**
    * w2012: the machine's OS and the user's home for the whole-disk search fence (server/wholeDiskSearch.ts), checked on every
    * machine. Default: this process's (process.platform, os.homedir()); the skills folder named in its refusal is env's FF_SKILLS.
    */
@@ -282,10 +289,23 @@ export function sandboxGuard(opts: {
   // junctionRmEnforce it refuses a command whose rm -r target holds a link.
   // w6815: the remote branch deletes each allowed shell command makes, keyed by the tool use, for the audit line.
   const pendingDeletes = new Map<string, BranchDelete[]>();
+  // w11186: last, on a command every other check let through as it was typed; a warning of theirs stays on it.
+  const ownTemp = (input: Parameters<HookCallback>[0], r: Awaited<ReturnType<HookCallback>>): Awaited<ReturnType<HookCallback>> => {
+    if (!opts.denyRules || input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Bash') return r;
+    const said = (r as { hookSpecificOutput?: { permissionDecision?: string; additionalContext?: string } }).hookSpecificOutput;
+    const args = (input.tool_input ?? {}) as Record<string, unknown>;
+    const command = String(args.command ?? '');
+    if (said?.permissionDecision || !/\brm\b/.test(command)) return r;
+    const judged = ownTempDelete(command, { env: opts.env ?? {}, rules: opts.denyRules(), platform: opts.platform });
+    if (judged.kind === 'none') return r;
+    if (judged.kind === 'refuse') return deny(judged.reason);
+    log(`w11186 own temp delete let past the owner's rule: session=${opts.session ?? opts.env?.FF_SESSION_ID ?? 'unknown'} sandbox=${opts.sandboxId}`);
+    return { ...r, hookSpecificOutput: { hookEventName: 'PreToolUse' as const, ...(said?.additionalContext ? { additionalContext: said.additionalContext } : {}), updatedInput: { ...args, command: judged.command } } };
+  };
   const audit: HookCallback = async (input, toolUseID, o) => {
     const key = toolUseID ?? (input as { tool_use_id?: string }).tool_use_id ?? '';
     try {
-      const r = await warned(input, toolUseID, o);
+      const r = ownTemp(input, await warned(input, toolUseID, o));
       const deletes = pendingDeletes.get(key);
       if (deletes?.length && !(r as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision) {
         await logBranchDeletes(deletes, input.cwd || opts.sandboxPath);

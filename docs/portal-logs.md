@@ -50,7 +50,19 @@ When diagnosing a slow CI gate run or a machine contention incident, correlate G
 - **Workers** (including Low-integrity sandbox workers that cannot inspect other processes directly): call `portal_logs { source: "usage_history", machine: "<id>", since: "<ISO>", until: "<ISO>" }` for any machine, or read the local machine's raw JSONL directly at `<app_dir>/logs/usage-history.jsonl` (and rotated `.1`).
 - **Orchestrators / ops / remote**: call `system_status { machine: "<id>", from: "<ISO>", to: "<ISO>" }`.
 
-Each daemon collects a sample at normal integrity every 10 minutes (and backfills recent samples on reconnect). Sampling is completely skipped while a timing or exclusive bench lock is held on the machine so timed runs are never perturbed. Storage is bounded to 14 days and rotated in place at 4 MB per machine (keeping the file's inode and Windows `READ_BACK` label intact).
+Each daemon collects a sample at normal integrity every 10 minutes (and backfills recent samples on reconnect). While a timing or exclusive bench lock is held on the machine nothing is measured, so timed runs are never perturbed; the sample time leaves a "not sampled: timed turn t00000787 holds this computer" line (w11514), so a gap with no such line means the daemon was down or the computer asleep. Storage is bounded to 14 days and rotated in place at 4 MB per machine (keeping the file's inode and Windows `READ_BACK` label intact).
+
+**Leftover terminal windows file their own bug (w11484).** The portal reads each Windows sample as it comes (`server/terminalRise.ts`). When
+the visible Windows Terminal windows (`wt`), visible console windows (`con`) or `OpenConsole.exe` processes (`oc`) are at least 10
+above their lowest of the last 24 h in two samples in a row, it files one request on FF Factory's repo for the system payer. While a
+request about that machine's terminal windows is open, each further rise of 10 adds a line to it; after it closes, a new rise files again.
+`conhost.exe` (`ch`) is not read: 70 to 140 is normal.
+
+**Which of them are ours (w11484).** Each Windows daemon looks once a minute (`machine/terminalWindows.ts`, daemon.json `terminalWindowsMode`:
+`log` by default, `end`, `off`) and writes `terminal windows (...)` to its `daemon.log` when something changed. A window is ours only when
+the windows that appeared together are exactly as many (3 or more) as the programs a CI runner started after a cancelled step, read from the
+runner's own `_diag/Worker_*.log`. Every other window is left and counted as "not proven ours". `end` closes ours one at a time, by window,
+never a process, and only while no program is attached to any Terminal on that computer.
 
 ### bench_hours: what the exclusive bench tickets cost (w1996)
 

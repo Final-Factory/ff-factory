@@ -1286,13 +1286,13 @@ the host logs it and starts claude without it, and so does the daemon while the 
 **Known gaps** (measured on Windows CI, 2026-12)
 
 - Windows: a file in another worker's folder can be deleted, or moved into the own one, by a process that knows its path.
-  Windows asks no restricting SID for a delete.
+  Every folder and file there grants a delete to all, so that a file moved out can be replaced ("moved" below).
 - Windows: a folder made with an access list of its own (Python's `mkdtemp`) inside another worker's folder does not
   take the folder's list, so it stays writable to a process that knows its path.
 - Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
 - Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
-  change it; workers of other sandboxes can read or delete it, but not change it or rename a
-  file over it (delete first, then move). Agents that share a sandbox can for
+  change it; workers of other sandboxes can read, delete or replace it (a new file moved over it), but not change
+  it in place. The delete is granted by name: Server 2025 asks a restricting SID for it, Windows 11 26300 does not. Agents that share a sandbox can for
   that reason change each other's temp files, though not make new ones at the top of each other's folder.
 - Windows: the temp root grants the computer's local users full control, as the marker the token leaves out. Under a user
   profile, the folders above it decide who gets that far.

@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
@@ -130,7 +131,7 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -316,7 +317,7 @@ interface HeldCall {
   why: string;
 }
 /** update_work's input (Agents' tool). */
-type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
+type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all'; scope?: HoldScope };
 /** The two settings an owner's own yes lifts for one request (setOwnerYes), and how each is said. */
 const YES = {
   load: { key: 'loadTestYes', ended: 'loadTestYesEndedAt', field: 'load_test_yes', setting: 'noLoadTests', name: 'load-test', what: 'load test', a: 'a load test', many: 'load tests', by: 'w11163', of: loadTestYesOf },
@@ -3724,36 +3725,73 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         '',
         'Find out why (a loop, polling, a retry) from the transcript (agent_transcript on the session, or the link) and fix the harness. Say whether the cap should move: the caps are 5x and 7x the largest turn measured on 2026-10-24 (sessions.ts COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ; docs/orchestrators.md, "A per-turn budget").',
       ].join('\n');
-      const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
-      const w: WorkItem = {
-        id: `w${++this.store.workSeq}`,
-        title,
-        brief: clip(brief, 8000),
-        priority: 'normal',
-        keys: textKeys(title, this.knownBranches()),
-        requestedBy: asRequester(owner),
-        requesters: [asRequester(owner)],
-        humanAsked: false,
-        status: 'new',
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-        sessionIds: [],
-        needs: placed.needs,
-        repo: INVESTIGATE_REPO,
-        overlaps: [],
-        asks: 0,
-        log: [],
-      };
-      w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
-      this.stamp(w, `filed by FF Factory for ${owner.displayName} (w2007): ${who} passed the per-turn budget (${numbers}); counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
-      this.store.putWork(w);
-      this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
+      const w = this.fileOwn(owner, title, brief, `(w2007): ${who} passed the per-turn budget (${numbers})`);
       // The dispatcher's: the owners; a personal orchestrator's: its person. The people the dispatcher's own errors go to (index.ts audience).
       const users = dispatcher ? this.d.identity.list().filter((u) => u.role === 'owner').map((u) => u.userId) : [owner.userId];
       this.onTurnBudget?.(info, users, `FF Factory stopped a turn of ${who}: it made ${hit.calls} model calls and read ${(hit.tokensRead / 1_000_000).toFixed(1)}M tokens, over the per-turn budget (${caps}). ${w.id} looks into why.`);
       this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     } catch (e) {
       console.warn(`orchestrators: the budget request for ${s.info.id} was not filed: ${(e as Error).message}`);
+    }
+  }
+
+  /** Put a request FF Factory files by itself on INVESTIGATE_REPO into the ledger, for `owner`; the caller tells the dispatcher. */
+  private fileOwn(owner: Requester, title: string, brief: string, why: string): WorkItem {
+    const now = this.now();
+    const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
+    const w: WorkItem = {
+      id: `w${++this.store.workSeq}`,
+      title,
+      brief: clip(brief, 8000),
+      priority: 'normal',
+      keys: textKeys(title, this.knownBranches()),
+      requestedBy: asRequester(owner),
+      requesters: [asRequester(owner)],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      sessionIds: [],
+      needs: placed.needs,
+      repo: INVESTIGATE_REPO,
+      overlaps: [],
+      asks: 0,
+      log: [],
+    };
+    w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(w.id));
+    this.stamp(w, `filed by FF Factory for ${owner.displayName} ${why}; counts against no limit; needs ${placed.needs === 'agent' ? 'an agent slot only' : 'a game sandbox'} (${placed.how})`);
+    this.store.putWork(w);
+    this.store.dropWork(pruneIds(this.store.work.values(), undefined, now.getTime()));
+    return w;
+  }
+
+  /**
+   * Leftover terminal windows are piling up on a machine (w11484, terminalRise.ts): files one request on INVESTIGATE_REPO for the
+   * system payer. While a request about that machine's terminal windows is open, whoever filed it, a further rise only adds a line to it;
+   * once it is closed, a new rise means the fix did not hold and files again.
+   */
+  terminalRise(hit: TerminalRiseHit) {
+    try {
+      const said = `${hit.count} ${hit.what} on ${hit.machine} at ${hit.at}, up from ${hit.lowest} at ${hit.lowestAt}`;
+      const earlier = [...this.store.work.values()].find((w) => w.repo === INVESTIGATE_REPO && /terminal windows/i.test(w.title) && w.title.toLowerCase().includes(hit.machine.toLowerCase()) && (isOpen(w) || w.status === 'stalled'));
+      if (earlier) {
+        this.stamp(earlier, `the count of leftover terminals is still rising (w11484): ${said}`);
+        this.store.putWork(earlier);
+        return;
+      }
+      const owner = this.d.identity.systemPayer();
+      const title = `Investigate: leftover terminal windows are piling up on ${hit.machine} (${hit.count} ${hit.what}, was ${hit.lowest})`;
+      const brief = [
+        'FF Factory filed this by itself (w11484: a rising count of leftover terminals on any Windows machine raises its own bug).',
+        `${said}. The last two 10-minute usage samples are both at least ${TERMINAL_RISE} above the lowest of the last 24 h.`,
+        '',
+        `Find the program that opens them: read the count over time (portal_logs, source usage_history, grep "${hit.machine}:", the "terms" part: wt = Windows Terminal windows, con = console windows, oc = OpenConsole.exe) and match each jump with what ran then (CI jobs, above all cancelled ones; daemon updates; worker sessions). In w11484 it was the GitHub runner, which loses its hidden console when a job is cancelled (docs/self-recovery.md). Fix it where the program is started.`,
+        "Some windows may be the owner's own: never end WindowsTerminal.exe (one process holds every window) and close no window that is not proven ours.",
+      ].join('\n');
+      const w = this.fileOwn(owner, title, brief, `(w11484): ${said}`);
+      this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
+    } catch (e) {
+      console.warn(`orchestrators: the terminal windows request for ${hit.machine} was not filed: ${(e as Error).message}`);
     }
   }
 
@@ -3876,7 +3914,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!this.machineIds().map(placeId).includes(placeId(machine))) throw new Error(`hold: ${h.machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
     const was = w.holdAsk;
     const at = this.now().toISOString();
-    w.holdAsk = { machine, action: h.action, words: clip(said || `lift ${machine}`, 300), who: owner.displayName, at, ...(h.except?.length ? { except: h.except } : {}), ...(h.hours ? { hours: h.hours } : {}), ...(h.resumes ? { resumes: h.resumes } : {}) };
+    w.holdAsk = { machine, action: h.action, words: clip(said || `lift ${machine}`, 300), who: owner.displayName, at, ...(h.except?.length ? { except: h.except } : {}), ...(h.hours ? { hours: h.hours } : {}), ...(h.resumes ? { resumes: h.resumes } : {}), ...(h.action === 'hold' && h.scope ? { scope: h.scope } : {}) };
     const own = this.turnOwnWords(chat, words).own;
     if (own && this.d.holdMachine) {
       // Set by the shared path, which marks w.holdAsk set: it reads the request from the store, so it is put first.
@@ -3907,7 +3945,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ALREADY IN FORCE on ${machine}: nothing to set, and the ask is spent; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
     }
     console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) recorded NOT SET: not ${owner.displayName}'s own turn; the dispatcher sets it (w5895)`);
-    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
+    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action}${w.holdAsk.scope ? ` scope=${w.holdAsk.scope}` : ''} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
   }
 
   private updateNow(chat: SessionHandle, input: UpdateInput): string {

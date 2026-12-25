@@ -1683,6 +1683,17 @@ said them, and optionally `hours` (it lifts by itself) and `except` (requests th
 - `placement(false)` leaves it out, so `machineHold` never holds the resumes of the workers already there: they finish.
 - Work pinned to the computer (`machinePin`, `pin_words`) still starts there (`awayProblem`) and its pair legs too; an automatic move to it (`moveDecision`) waits for the lift. Timed runs read
   `placement(false)` and are not held by it.
+- **Scope: everything, or agents only** (w11510, lothsahn: "continue to not send work but raise CI processes to 3").
+  `scope: everything` (the default) also stops the computer's CI runners, each once its job ends (w5916). `scope: agents`
+  holds agent work exactly the same and leaves the runners to the `ci_runners` counts. Both `hold_machine` and `update_work
+  hold` take it. On a computer already held, hold again with a scope to change only that: the drain is replaced in one
+  write, so the agent hold never lifts, and its `except`, `resumes`, running workers and end stay as they were. Held again
+  with no scope, it keeps the scope it has. The portal decides (`runnerStopHold`, `heldOver` in `server/machineDrain.ts`):
+  an agents-only drain sends the daemon no `runner_hold`, so it works on every OS and daemon version, and at each connect.
+  A config `placement.hold` is always everything and stops the runners even beside an agents-only drain; a pause, a timed
+  run and the CPU and memory gates stop them as before. The scope shows in the hold's words, its read-back,
+  `list_machines` and `ci_runners`. A pause or a coming build shows first and the read-back then adds the person's hold
+  under it, which outlives it. Tests: `server/w11510HoldScope.test.ts`.
 - Recovery needs nobody at the computer: `hold_machine lift`, or `hours`. Before it, such a hold lived only in the
   dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
   (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.
@@ -2440,6 +2451,17 @@ takes such work".
     is not believed), and annotated tags and refs to a file or folder that no remote lists, though their commits are saved: a tag's text is in no
     branch (w11285). A ref whose file a crash spoilt keeps the folder too, as does a commit only a linked worktree's HEAD names. A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
+  - **Kept only for where a repository is (w11491), warn-only.** A bare repository, a clone or a linked worktree inside another
+    clone or in build output, and a linked worktree keep the folder even when all in them is saved. When that is all the
+    check found, the daemon goes on: each such repository gets the checks of any other clone (a bare one has no checkout, so
+    its refs, stash, origin and anything git did not put in it), and every worktree and the repository it belongs to
+    must be in this folder and be among those checked. The refusal, so the journal's `kept: ...` or `not retired: ...` line, then ends with
+    `Warn-only (w11491): would delete it: ...` and what was checked, or `it would stay: <the first reason>`. The folder stays
+    either way; no setting deletes for this yet. Whatever else keeps a folder is said as before, with no further look. The
+    look ends with the check's 5 min and asks GitHub under a limit of its own (60 calls an hour), so it takes none from the
+    checks that decide. It does not look at whether a clone elsewhere borrows from the folder (a walk of the whole install),
+    nor for what only a reflog, `FETCH_HEAD` or a remote's copy, or somebody's own file or hook in a `.git` folder, holds, and says so. "changed while it was checked" the first time is mostly git's own: `git status` in a
+    bare repository's worktree writes its index, which lies in the folder; the next check finds it settled. Where a commit is found saved by its content it stays so: git then sets the time of an object it has already, in a bare repository a file of the folder. Tests: `server/w11491PlacedRepos.test.ts`, `server/w11491PlacedNamed.test.ts`, `server/w11491PlacedPaths.test.ts`.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
     `deleting` and no new folder gets it.
@@ -2808,6 +2830,8 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   mostly code work, to a small computer for a leg of minutes. The moment a worker takes an exclusive ticket is the one signal
   that is always true, so it is where the decision is made. Placement from words stays as w1872 left it; the ask is the
   check that always applies.
+- **At most 30 minutes** (w11514): `timed_place` takes `minutes` and refuses a leg over 30, one exclusive turn; a leg whose line names
+  a longer time without `minutes` ("61 min ffu GTT memory soak", told "here" on 2026-12-24) is asked for the number.
 - **The ask**: before an exclusive timing ticket on a big computer, a worker calls `timed_place` (what, brief, platform,
   same_machine, via; `server/timedAsk.ts` `decideTimedPlace`). It answers **here** for a small computer (at most
   `SMALL_TIMED_MAX_AGENTS`, 4, agent slots: a judgment, since a turn there idles at most 3 others while BEAST's idles 5 and

@@ -1518,5 +1518,7 @@ test('w2521: a request whose constraints say "Must run on PanelLaptop" is refuse
   assert.deepEqual(agents.pinOf(leg)?.ids, ['panellaptop'], 'its own constraints pin it again when read back');
   // An unknown machine name is refused.
   assert.throws(() => place('pc', store.sessions.get(id)!, { what: 'x', machine: 'gsyncbox' }), /machine "gsyncbox" is no computer FF Factory knows/);
+  // w11514: a leg longer than one exclusive turn is refused before anything is queued.
+  assert.throws(() => place('pc', store.sessions.get(id)!, { what: 'a soak', minutes: 61 }), /61 minutes is longer than one exclusive turn/);
   void o;
 });

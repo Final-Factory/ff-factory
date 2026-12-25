@@ -12,7 +12,10 @@
 //
 // A file moved out of the own folder keeps its access list. So that the sandbox's next worker can still change a file this one
 // moved into the sandbox, what is made in the own folder (not the folder itself) also grants a SID of the sandbox's path, which
-// every worker of that sandbox holds. A worker of another sandbox reads or deletes such a file; it cannot change it or rename over it.
+// every worker of that sandbox holds. What is made
+// there also grants Authenticated Users a delete and nothing else: Windows Server 2025 asks the list's SIDs for a delete of the
+// file, Windows 11 26300 does not (both measured). So on either a worker of another sandbox reads, deletes or replaces such a
+// file, and cannot change it in place.
 //
 // Exit code: the program's. 250: it could not be started this way, and nothing was started (the caller starts it plainly).
 using System;
@@ -107,7 +110,7 @@ static class OwnTemp {
         if (!Directory.Exists(d)) Directory.CreateDirectory(d);
         if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;OICI;FA;;;AU)");
       }
-      Guard(own, "(A;OICI;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")"));
+      Guard(own, "(A;OICI;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")") + "(A;OICIIO;SD;;;AU)");
 
       IntPtr tok, rtok;
       Ok(OpenProcessToken(GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, out tok), "OpenProcessToken");

@@ -304,6 +304,8 @@ export interface LeftoverDeps {
   inspectOpenConsole?(pids: number[], opts?: { tempDir?: string }): Promise<Map<number, OpenConsoleProbeResult>>;
   /** w11317: whether the OpenConsole pass is 'off', 'log' (log-only dry run, default), or 'end'. */
   openConsoleMode?(): OpenConsoleMode;
+  /** w11484: the Windows Terminal windows a CI runner left open (machine/terminalWindows.ts). */
+  terminalWindows?: { look(names: string[]): Promise<void> };
   /** w11317: for tests; override open-console idle/age thresholds. */
   openConsoleOpts?: { minAgeMs?: number; minIdleSpanMs?: number; maxPerPass?: number };
 }
@@ -645,6 +647,7 @@ export class LeftoverReaper {
   /** w11317: tracks idle `OpenConsole.exe -Embedding` DCOM orphans across looks on Windows. */
   private readonly openConsoleTracker = new OpenConsoleTracker();
   private openConsoleFailure?: string;
+  private terminalFailure?: string;
 
   constructor(d: LeftoverDeps) {
     this.d = d;
@@ -1019,6 +1022,14 @@ export class LeftoverReaper {
         const why = (e as Error).message;
         if (why !== this.openConsoleFailure) d.log(`leftovers: OpenConsole.exe -Embedding pass failed, nothing ended: ${why} (w11317)`);
         this.openConsoleFailure = why;
+      }
+      try {
+        await d.terminalWindows?.look(procs.map((p) => p.name ?? ''));
+        this.terminalFailure = undefined;
+      } catch (e) {
+        const why = (e as Error).message;
+        if (why !== this.terminalFailure) d.log(`leftovers: terminal windows: look failed, nothing closed: ${why} (w11484)`);
+        this.terminalFailure = why;
       }
     }
     return out;

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, rescueMarkDirs, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
-import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
+import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix, type Unlock } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { type GitRun, savedScans } from './lightFolders.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -405,6 +405,8 @@ export interface ClosedClonesDeps {
   ledger?: CloneLedger;
   /** Removes the empty ones of folders that cannot be listed, and answers those (shutFolders.ts). */
   clearShut?: (dirs: readonly string[]) => Promise<string[]>;
+  /** Windows: opens the locked folders of what is being deleted (shutFolders.ts unlockDoomed). */
+  unlock?: Unlock;
   /** Told what the pass did, when there was any clone. */
   passed?: (p: ClosedClonesPass) => void;
   now?: () => number;
@@ -758,7 +760,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       d.log(`removing ${what}; its work is on ${refs}`);
       // Gone before the first file is: half a clone, should the daemon stop now, is never given its name back.
       if (!tree) fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
-      await removeTree(doomed);
+      await removeTree(doomed, process.platform, d.unlock);
       done.push({ dir, bytes });
     } finally {
       settling.delete(norm(dir));

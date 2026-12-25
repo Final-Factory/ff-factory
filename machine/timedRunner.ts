@@ -23,6 +23,7 @@ import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, r
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
 import { bootedAtMs, bootFor, lockDeadSinceBoot, oursFor, rawBootMs } from './pids.ts';
+import { overlapLines, readOverlap } from './benchOverlap.ts';
 import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
 import { sendChunks } from './review.ts';
 import { PLAYER_EXE } from './timedRunPack.ts';
@@ -657,7 +658,8 @@ export class TimedRunner {
    */
   private trail: string[] = [];
   private waitingOn?: { state: string; line: string; since: number };
-  private partial?: { runDir: string; legs: LegSummary[]; contention: string[]; buildOf: Map<string, number> };
+  /** `beside` (w11514): what ran beside each turn, or that nothing did (machine/benchOverlap.ts). */
+  private partial?: { runDir: string; legs: LegSummary[]; contention: string[]; buildOf: Map<string, number>; beside: string[] };
 
   constructor(d: TimedRunnerDeps) {
     this.d = d;
@@ -802,7 +804,7 @@ export class TimedRunner {
     fs.mkdirSync(cache, { recursive: true });
     fs.mkdirSync(runDir, { recursive: true });
     // w3662: what the run has so far, kept for its logs whatever the outcome
-    const part = { runDir, legs: [] as LegSummary[], contention: [] as string[], buildOf: new Map<string, number>() };
+    const part = { runDir, legs: [] as LegSummary[], contention: [] as string[], buildOf: new Map<string, number>(), beside: [] as string[] };
     this.partial = part;
     const { legs, contention } = part;
     // 1. The pieces this machine lacks (a piece is checked against its SHA-256 as it arrives).
@@ -908,7 +910,10 @@ export class TimedRunner {
               ran++;
             }
           } finally {
-            if (ticket) releaseTicket(root, ticket);
+            if (ticket) {
+              this.noteBeside(root, ticket, turn);
+              releaseTicket(root, ticket);
+            }
           }
           if (next < order.length) this.status(o.id, 'waiting', `turn ${turn} gave its ticket back after ${next} of ${order.length} legs (a turn is at most 30 minutes, w1832); queued again for the rest`);
         }
@@ -935,12 +940,13 @@ export class TimedRunner {
    * outcome and, when it failed, why), packed into <id>.tar.gz beside it.
    */
   private async pack(o: TimedRunOrder, part: NonNullable<TimedRunner['partial']>, outcome: 'done' | 'failed', error?: string) {
-    const { runDir, legs, contention, buildOf } = part;
-    const summary = summaryTable(legs);
-    fs.writeFileSync(path.join(runDir, 'summary.tsv'), summary + '\n');
+    const { runDir, legs, contention, buildOf, beside } = part;
+    const table = summaryTable(legs);
+    fs.writeFileSync(path.join(runDir, 'summary.tsv'), table + '\n');
+    const summary = [table, ...beside].join('\n');
     fs.writeFileSync(path.join(runDir, 'contention.txt'), contention.join('\n') + '\n');
     fs.writeFileSync(path.join(runDir, 'log.txt'), this.trail.join('\n') + '\n');
-    fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({ id: o.id, what: o.what, requests: o.requests, outcome, ...(error ? { error } : {}), settings: o.settings, variants: o.variants.map((v) => ({ name: v.name, args: v.args, build: buildOf.get(v.name), files: v.files.length, bytes: v.files.reduce((s, f) => s + f.size, 0) })), machine: os.hostname(), cpus: os.cpus().length, cpu: os.cpus()[0]?.model, memGB: Math.round(os.totalmem() / 1024 ** 3), legs }, null, 2));
+    fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({ id: o.id, what: o.what, requests: o.requests, outcome, ...(error ? { error } : {}), beside, settings: o.settings, variants: o.variants.map((v) => ({ name: v.name, args: v.args, build: buildOf.get(v.name), files: v.files.length, bytes: v.files.reduce((s, f) => s + f.size, 0) })), machine: os.hostname(), cpus: os.cpus().length, cpu: os.cpus()[0]?.model, memGB: Math.round(os.totalmem() / 1024 ** 3), legs }, null, 2));
     const files: { name: string; file: string }[] = [];
     const walk = (rel: string) => {
       for (const e of fs.readdirSync(path.join(runDir, rel), { withFileTypes: true })) {
@@ -1027,6 +1033,7 @@ export class TimedRunner {
         if (!t.ticket) throw new Error(`no bench queue ticket here: ${t.why ?? 'unknown'}`);
         const ticket = t.ticket;
         let pair: BorrowedPair | undefined;
+        let granted: string | undefined;
         try {
           const again = kept && ticket.keptPlace !== undefined ? `, at the place its ticket ${kept.ticket} held before this daemon restarted (w4624)` : kept ? ` (its place before this daemon restarted could not be kept: ${t.why ?? 'the queue script here is older'})` : '';
           this.status(o.id, 'waiting', `turn ${turn}: queued for this computer's exclusive bench ticket (${order.length - next} legs left)${again}`);
@@ -1044,6 +1051,7 @@ export class TimedRunner {
             this.status(o.id, 'waiting', `turn ${turn}: ${line}`.slice(0, 280));
           }));
           if (s.kind !== 'granted') throw new Error(`the bench queue did not grant the ticket: ${s.line}`);
+          granted = s.ticket;
           clearQueuePlace(x.runDir);
           // The turn's quiet machine (BenchTurn) asks the other players to quit; their leases end with them.
           // A pair whose player folder cannot be replaced (a player still runs from it, which Windows refuses) is given
@@ -1108,6 +1116,9 @@ export class TimedRunner {
           try {
             releaseLeases(pair?.leases ?? [], pair?.slots ?? [], this.d.daemonWrites);
           } finally {
+            const s = ticket.state();
+            const name = s.kind === 'granted' ? s.ticket : granted;
+            if (name) this.noteBeside(this.d.root, name, turn);
             ticket.release();
           }
         }
@@ -1116,6 +1127,14 @@ export class TimedRunner {
     } finally {
       owner.end();
       clearQueuePlace(x.runDir);
+    }
+  }
+
+  /** w11514: read before the ticket goes back, since its folder goes with it. */
+  private noteBeside(root: string, ticket: string, turn: number) {
+    for (const line of overlapLines(readOverlap(root, ticket), Date.now())) {
+      this.partial?.beside.push(`turn ${turn} (${ticket}): ${line}`);
+      this.partial?.contention.push(`${new Date().toISOString()} turn ${turn} (${ticket}): ${line}`);
     }
   }
 

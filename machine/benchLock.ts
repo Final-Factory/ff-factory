@@ -247,6 +247,10 @@ export function timedHolder(root: string | undefined, now: number = Date.now(), 
 export const BENCH_WARN_LEAD_MIN = 5;
 /** bench_queue.py APPROVED_MAX_MIN (w3186): the longest turn a person's approval gives. */
 export const APPROVED_MAX_MIN = 240;
+/** w11514: a turn within its 5-minute warning of its end, or past it (timedHolder never answers less than the warning). */
+export const turnNearEnd = (until: number, now: number = Date.now()) => until - now <= (BENCH_WARN_LEAD_MIN + 0.5) * 60_000;
+/** w11514: the grant still waits out this machine's CI jobs: the turn's clock has not started. */
+export const turnDraining = (t: Pick<QueueTicket, 'approved' | 'turnStart' | 'ciWait'>) => !t.turnStart && !!(t.approved || t.ciWait);
 const turnMinOf = (t: QueueTicket) => (t.turnMin ? Math.min(t.turnMin, t.approved ? APPROVED_MAX_MIN : 30) : (t.maxMin ?? 60));
 
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16) + 'Z';

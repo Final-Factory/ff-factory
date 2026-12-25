@@ -293,6 +293,13 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
+  It also gets `DOTNET_STARTUP_HOOKS`, a small library in `<root>\tools\runner-console` (w11484,
+  `machine/runnerConsoleHook.ts`). To cancel a step the runner gives up its hidden console and never takes it back, so
+  each program its clean-up steps then start opened a visible terminal window: 11 a cancelled FFU gate job, 204 on
+  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. .NET starts
+  no program whose hook file is missing, so the daemon sets the variable only after it built the library and a program of
+  that runner started with it, looks at both on every pass, and empties the variable when either fails. A hook somebody
+  else put in that `.env` stays.
 
 A listener that started without it (macOS: `launchctl print`'s `environment` block lacks it; Windows: it started before
 `.env` last changed) is restarted **once**, and only while idle: no worker under it, its log not busy, not paused by a
@@ -1287,7 +1294,10 @@ folders, only inside the worker install folder"), and the next look for clones g
 folders in it and those of git's files that say whose objects a clone borrows. Only on temp folders whose real path is inside the install folder: in the workers'
 temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or `pytest-of-…`. Never where another account is the owner, where an entry denies
 somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
-was asked about, with how many were opened in it, and each that stays with the reason. On Windows it may read them then, not delete in them: what is left of such a delete is tried again once it changed, a day later, or while the disk is short. Nothing on another disk, or mounted in the install folder, is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
+was asked about, with how many were opened in it, and each that stays with the reason. This right is to read, not to delete. When a removal the clean-up already decided on is refused (EPERM or EACCES), it gives its own account full rights on what is
+locked in that one folder and tries once more (`unlockDoomed`; lothsahn, 2026-12-25: "The harness should have full access"). The checks for unsaved work come first and do not change, the limits are the ones
+above, and a locked file counts as well as a folder. One right is left out, to delete what is in a folder whatever its own list says: so an entry locked on purpose inside survives, and the folder with it. The log says how many were opened, and which stayed locked and why. Off Windows the owner may always do this, and the removal does.
+What a delete cut off halfway leaves of a repository (a `.git` with nothing but an `objects` folder, whose parts are locked) has no commit anything can name, so it does not keep the folder. Nothing on another disk, or mounted in the install folder, is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
 rights than the parent folder gives.
 Two folders that are locked on purpose or by accident, and that only a program of ours fills, hold nothing back: `<root>/steam/home` (steamcmd's login, made by
 FFBox's `ffsteam.py`) and `<root>/ffu-runners/<runner>/_work/_tool/ffu-ci/.postgres-<version>.unreadable.<id>/share` (files of a PostgreSQL archive that ffu's CI set aside).
@@ -1452,6 +1462,22 @@ lines of text checks with the failing commands as tests; a tool needs a catalog 
 daemon handler. The save copies a worker puts in the game's saves folder are outside the install folder, so no sweep takes
 them; the rule lets a worker remove exactly the files named `<its temp folder's name>-<name>.zip` there
 (`ffa-ee5b82dc-w913-test.zip`), and a save with any other name is a person's.
+
+**Where the computer's owner blocks forced deletes (w11186).** An owner's own Claude settings may hold a deny rule such as
+`Bash(rm -rf *)`; `carrySettings` copies those settings into the workers' Claude folders, and Claude Code applies a deny rule
+before the session's answer, before bypass mode and over a hook's `allow`, with no reason ("Permission to use Bash with
+command ... has been denied."). Ben, whose rule it is on m3, on 2026-12-25: "Yes, let workers delete inside their own temp
+folder only, and keep my block everywhere else." So the rule stays in every settings file, and the guard
+(`server/ownTempDelete.ts`, from `server/guard.ts`) reads a sandbox worker's Bash delete that such a rule blocks. Proven to be
+strictly inside the session's own `ffa-` folder with links followed, it is handed on as a delete by name from the real parent
+folder, `(cd -P '<parent>' && [ "$(/bin/pwd -P)" = '<parent>' ] ... && rm -r -f -- './<name>')`, which the rule's text does not match and
+which follows no link put on the path after the check. Anything else is refused with the reason and what to do. Proven means:
+each path written from `$TMPDIR`, `$TMP` or `$TEMP` or in full; no wildcard, other variable, `..`, link leading out or trailing
+slash; and nothing else in the command but deletes and a few plain commands that look (`ls`, `du`, `echo`, `git status`,
+`ff-leftovers` ...), with no substitution, group, escape or redirect to a file. On Windows the
+refusal names the `rd` form the folder rules ask for there (Git Bash's `rm` deletes through a junction). On a computer without
+such a rule nothing changes.
+The daemon log line is `w11186 own temp delete let past the owner's rule`. Tests: `server/ownTempDelete.test.ts`.
 
 **Tests**: `server/tempDelete.test.ts` (the w901, w907 and w883 commands allowed, every escape refused, a real junction),
 `server/agentSession.test.ts` (the session answers an in-folder delete, asks for an outside one), `server/sessionSweep.test.ts`

@@ -244,6 +244,30 @@ export interface TimedPlaceInput {
   pinned?: { id: string; why: string };
 }
 
+/** bench_queue.py MAX_HOLD_MIN (w1832): one exclusive turn. */
+export const TIMED_LEG_MAX_MIN = 30;
+
+const SPAN_RE = /(\d+(?:\.\d+)?|\b(?:an|one|two|three))[\s-]*(hours?|hrs?|h|minutes?|mins?|min)\b/gi;
+const WORD_NUM: Record<string, number> = { an: 1, one: 1, two: 2, three: 3 };
+
+/** The longest stretch of time a leg's line names, in minutes ("61 min ffu GTT memory soak" is 61). */
+export function statedMinutes(what: string): number | undefined {
+  const all = [...what.matchAll(SPAN_RE)].map((m) => (WORD_NUM[m[1].toLowerCase()] ?? Number(m[1])) * (/^h/i.test(m[2]) ? 60 : 1));
+  return all.length ? Math.max(...all) : undefined;
+}
+
+/**
+ * w11514: why a leg this long is not placed, or undefined. w11482's "61 min" soak was told "here" and held biscuit for 62
+ * minutes. With no `minutes`, a line that names a longer time is asked for the number, since it may name something else.
+ */
+export function timedTooLong(minutes: number | undefined, what: string): string | undefined {
+  const split = `Split it into legs that each fit ${TIMED_LEG_MAX_MIN} minutes and ask again with minutes for one leg; when it needs one unbroken stretch and other work beside it does not spoil it (a memory soak), run it under a shared ticket (bench_queue.py run --mode shared), or ask your orchestrator for a longer turn a person approves (w3186).`;
+  if (minutes !== undefined) return minutes > TIMED_LEG_MAX_MIN ? `${minutes} minutes is longer than one exclusive turn (${TIMED_LEG_MAX_MIN}): no computer is held quiet that long (w11514). ${split}` : undefined;
+  const said = statedMinutes(what);
+  if (said === undefined || said <= TIMED_LEG_MAX_MIN) return undefined;
+  return `"${what.slice(0, 80)}" names ${said} minutes, and one exclusive turn is at most ${TIMED_LEG_MAX_MIN} (w11514). If the leg holds the computer for less, ask again with minutes. ${split}`;
+}
+
 /**
  * Where a timed leg runs (w1969), in order: the urgent release's or the nightly's own computer; a computer that takes no
  * timed runs sends it to a small one; the worker's reason for this computer keeps it (both sides of an A/B stay on one
