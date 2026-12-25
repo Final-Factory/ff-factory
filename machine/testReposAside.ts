@@ -57,8 +57,11 @@ const nextLook = (now: number) => (Math.floor(now / NEEDED_MS) + 1) * NEEDED_MS;
 /** Git folders in one repository: always less than a pass may ask, so none waits for ever. */
 const GIT_FOLDERS_MAX = 20;
 
-/** Test identities whose address can reach nobody: a reserved domain, or a domain of one letter with no dot (`t <t@x>`). */
-const TEST_ONLY = /^[^<>]{0,40}<[^<>@\s]{1,20}@(?:[a-z]|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>$/i;
+/**
+ * Test identities whose address can reach nobody: a reserved domain, or a domain of one letter with no dot (`t <t@x>`). And the three
+ * our own tests use at GitHub's, whole, as in server/cleanup.ts TEST_WHO: a worker's own commits carry a person's.
+ */
+const TEST_ONLY = /^(?:[^<>]{0,40}<[^<>@\s]{1,20}@(?:[a-z]|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>|t <t@users\.noreply\.github\.com>|CI <1\+ci@users\.noreply\.github\.com>|E2E <e2e@users\.noreply\.github\.com>)$/i;
 
 /** daemon.json `testReposAsideMode`: "on" (unset) moves them aside, "warn" (or a value it does not know) only logs, "off" does neither. */
 export function testReposMode(v: unknown): TestReposMode {
@@ -107,6 +110,8 @@ const GIT_OWN: [RegExp, number][] = [
   [/^COMMIT_EDITMSG$/, COMMIT_MAX],
   [/^(?:config|packed-refs|info\/refs|objects\/info\/packs)$/, 4096],
   [/^info\/exclude$/, 512],
+  // A test's one line, `*.txt filter=w` (server/safeGit.test.ts); no git call here checks a file out or in, so none runs its filter.
+  [/^info\/attributes$/, 64],
   [/^index$/, 64 * 1024],
   [/^hooks\/[\w-]+\.sample$/, 16 * 1024],
   [/^refs\/.+$/, 256],

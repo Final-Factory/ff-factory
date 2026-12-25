@@ -227,6 +227,31 @@ test('a test repository another clone fetches from stays; one only its own super
   assert.deepEqual((await w.pass()).map((x) => x.dir), [s]);
 });
 
+test('what our own git tests leave goes: a submodule with a filter, a hostile config and one line of attributes, committed as t at GitHub', async (t) => {
+  const w = world(t);
+  const T = as('t', 't@users.noreply.github.com');
+  const s = w.repo('p/s', (r) => git(r, ['commit', '-q', '--allow-empty', '-m', 's2'], T));
+  const ran = path.join(w.root, 'ran');
+  const evil = `echo x >> '${ran.replace(/\\/g, '/')}'; cat`;
+  const sup = w.repo('p/super', (r) => {
+    git(r, ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', s.replace(/\\/g, '/'), 'sub']);
+    git(r, ['commit', '-qm', 'sub'], T);
+    const mod = path.join(r, '.git', 'modules', 'sub');
+    for (const [k, v] of [['filter.w.clean', evil], ['filter.w.smudge', evil], ['remote.origin.uploadpack', evil], ['diff.external', evil]]) git(r, ['config', '--file', path.join(mod, 'config'), k!, v!]);
+    put(path.join(mod, 'info', 'attributes'), '*.txt filter=w\n');
+  });
+  const own = path.join(sup, '.git', 'info', 'attributes');
+  put(own, `# ${'what the next step of the plan is, '.repeat(3)}\n`);
+  await w.stays(sup, /something git did not put there \(\.git\/info\/attributes\)/);
+  fs.rmSync(own);
+  // The same address under a person's name, or another account's, is no test's.
+  const other = w.repo('q', (r) => git(r, ['commit', '-q', '--allow-empty', '-m', 'x'], as('tim', 't@users.noreply.github.com')));
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual((await w.pass()).map((x) => x.dir).sort(), [s, sup].sort(), w.log.join('\n'));
+  assert.ok(fs.existsSync(other));
+  assert.ok(!fs.existsSync(ran), 'no filter or command of its config ran');
+});
+
 test('when the look for clones that need it was cut short, it stays', async (t) => {
   const w = world(t);
   const dir = w.repo('r');
