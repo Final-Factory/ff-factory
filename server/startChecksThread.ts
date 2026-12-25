@@ -13,6 +13,8 @@ import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
 import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
+import { hasSlotMarker, madeSlotCacheDir, plainFolderLook, slotCacheNames } from '../machine/slotCaches.ts';
+import { readMachineConfigReport } from '../machine/machineConfig.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
@@ -66,6 +68,11 @@ const CHECKS = {
   clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
   saveStaleAt: (dir: string, at: number) => void (fs.existsSync(dir) && staleAtFile(dir).save(at)),
   appendCleanupLog: (dir: string, entry: object) => void (fs.existsSync(dir) && appendCleanupLog(dir, entry)),
+  madeSlotCacheDir,
+  slotCacheNames,
+  hasSlotMarker,
+  plainFolderLook,
+  readMachineConfigReport,
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

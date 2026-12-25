@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
-import { forgetAncestors, githubAsker, githubSlug, keepAncestorsIn, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
+import { ancestorsKept, forgetAncestors, githubAsker, githubSlug, keepAncestorsIn, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
 import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
 import { run } from './proc.ts';
 
@@ -322,10 +322,14 @@ test('w11250: more saved commits than one check asks about are done at the next,
   }
   sh(c.full, 'push', '-q', 'origin', ...names);
   // The daemon starts again before each check, as beast's did.
-  const restart = () => (forgetAncestors(), keepAncestorsIn(path.join(c.root, 'saved.txt')));
-  restart();
+  const restart = async () => {
+    await ancestorsKept();
+    forgetAncestors();
+    keepAncestorsIn(path.join(c.root, 'saved.txt'));
+  };
+  await restart();
   await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
-  restart();
+  await restart();
   assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
 });
 
@@ -333,7 +337,11 @@ test('w11250: what GitHub proved outlives a daemon restart, and only while a rem
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-kept-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'saved.txt');
-  const restart = () => (forgetAncestors(), keepAncestorsIn(file));
+  const restart = async () => {
+    await ancestorsKept();
+    forgetAncestors();
+    keepAncestorsIn(file);
+  };
   const id = (n: number) => n.toString(16).padStart(40, '0');
   let calls = 0;
   const ask: AskGithub = async (p) => {
@@ -344,20 +352,21 @@ test('w11250: what GitHub proved outlives a daemon restart, and only while a rem
   };
   const has = (n: number, tip: string, a = ask) => onGithub(a, 'o/r', id(n), new Map([['refs/heads/b', tip]]), ['refs/heads/b']);
   const none: AskGithub = async () => ({ why: 'offline' });
-  restart();
+  await restart();
   for (const n of [1, 2]) assert.deepEqual(await has(n, id(99)), { saved: true, tip: id(99) });
   assert.equal(calls, 4);
+  await ancestorsKept();
   // A line a crash cut off proves nothing, and spoils neither the one before nor the one after it.
   fs.appendFileSync(file, `${id(3)} ${id(99).slice(0, 30)}`);
-  restart();
+  await restart();
   assert.equal((await has(4, id(99))).saved, true);
-  restart();
+  await restart();
   for (const n of [1, 2, 4]) assert.deepEqual(await has(n, id(99), none), { saved: true, tip: id(99) });
   assert.deepEqual(await has(3, id(99), none), { saved: false, why: 'offline' });
   assert.deepEqual(await has(1, id(98), none), { saved: false, why: 'offline' }, 'the branch is elsewhere now');
   // It does not grow for ever: the newest 2,000 stay.
   fs.writeFileSync(file, Array.from({ length: 2005 }, (_, n) => `${id(n)} ${id(99)}\n`).join(''));
-  restart();
+  await restart();
   assert.equal(fs.readFileSync(file, 'utf8').trim().split('\n').length, 2000);
   assert.equal((await has(4, id(99), none)).saved, false);
   assert.equal((await has(2004, id(99), none)).saved, true);

@@ -41,15 +41,15 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   });
   // After the hello (the daemon is made in connect): its later reads are the test's.
   const patch = () => {
-    const d = pc.daemon as unknown as { machineConfigReport(): MachineConfigReport | undefined; send(m: { type: string }): void };
-    d.machineConfigReport = () => report;
+    const d = pc.daemon as unknown as { machineConfigLook(): Promise<MachineConfigReport | undefined>; send(m: { type: string }): void };
+    d.machineConfigLook = async () => report;
     const send = d.send.bind(d);
     const sent: string[] = [];
     d.send = (m) => {
       sent.push(m.type);
       send(m);
     };
-    return { d: pc.daemon as unknown as { sendMachineConfig(): void }, sent };
+    return { d: pc.daemon as unknown as { sendMachineConfig(): Promise<void> }, sent };
   };
   await pc.connect(machines);
   const onPortal = () => store.machines.get('pc')?.info?.machineConfig;
@@ -57,16 +57,16 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   const { d, sent } = patch();
   // The first enforcing update wrote the file: the next look sends it.
   report = { path: file, state: 'ok', daemon: [], unknown: [] };
-  d.sendMachineConfig();
+  await d.sendMachineConfig();
   await until('the new report on the portal', () => onPortal()?.path === file && onPortal()?.state === 'ok');
   assert.equal(onPortal()?.path, file);
   assert.deepEqual(sent, ['machine_config']);
   // Unchanged: nothing goes.
-  d.sendMachineConfig();
+  await d.sendMachineConfig();
   assert.deepEqual(sent, ['machine_config']);
   // A read that failed is not sent, and the portal keeps the last (the guard's protected path rests on it).
   report = undefined;
-  d.sendMachineConfig();
+  await d.sendMachineConfig();
   assert.deepEqual(sent, ['machine_config']);
   assert.equal(onPortal()?.state, 'ok');
   // A malformed report from a daemon: the portal keeps the last.
@@ -75,7 +75,7 @@ test('w7038: a changed machine config report reaches the portal without a reconn
   assert.equal(onPortal()?.state, 'ok');
   // A daemon.json key off the config later: sent again.
   report = { path: file, state: 'ok', daemon: ['sandboxIdleStopMinutes: config 4, daemon.json 6'], unknown: [] };
-  d.sendMachineConfig();
+  await d.sendMachineConfig();
   await until('the drift on the portal', () => (onPortal()?.daemon.length ?? 0) === 1);
   assert.deepEqual(sent, ['machine_config', 'machine_config']);
 });
