@@ -352,15 +352,30 @@ test('w10897: a clone of every branch is judged by commands that fit a Windows c
   sh(c.repo, 'fetch', '-q', 'origin', 'refs/heads/*:refs/heads/*');
   sh(c.repo, 'remote', 'set-head', 'origin', '--delete');
   sh(c.repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+  let part = 0;
+  let between: (() => void) | undefined;
+  let blank = false;
   const git: GitRun = async (cwd, a, env) => {
     assert.ok(a.join(' ').length < 30_000, `git ${a[0]}: ${a.join(' ').length} characters`);
-    return c.base(cwd, a, env);
+    const r = await c.base(cwd, a, env);
+    // A part names 300 commits; the first question names none.
+    if (a[0] !== 'log' || a.length < 100) return r;
+    if (++part === 1) between?.();
+    return blank ? { code: 0, stdout: '', stderr: '' } : r;
   };
   const lacks = () => unsavedWork(c.dir, git, undefined, true);
   assert.deepEqual(await lacks(), [], 'the remote lists them all');
   sh(c.repo, 'checkout', '-q', '-b', 'mine', 'b7');
   const kept = c.commit(c.repo, 'unpushed');
   assert.match((await lacks()).join(), /1 commit\(s\) on no remote branch/);
+  part = 0;
+  between = () => sh(c.repo, 'commit', '-q', '--amend', '--allow-empty', '-m', 'amended');
+  assert.match((await lacks()).join(), /could not be read/, 'a commit amended between two parts is in neither answer');
+  between = undefined;
+  sh(c.repo, 'reset', '-q', '--hard', kept);
+  blank = true;
+  assert.match((await lacks()).join(), /could not be read/, 'an answer cut off before it was read is no answer');
+  blank = false;
   sh(c.repo, 'checkout', '-q', '--detach');
   sh(c.repo, 'branch', '-q', '-D', 'mine');
   assert.match((await lacks()).join(), /1 commit\(s\) on no remote branch/, 'only a detached HEAD holds it');

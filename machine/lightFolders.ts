@@ -153,6 +153,13 @@ async function ownRefs(repo: string, git: GitRun, skip = NOT_OWN): Promise<strin
   return lines(r.stdout).map((l) => l.split(' ')).filter(([, ref]) => !skip.some((p) => (p.endsWith('/') ? ref?.startsWith(p) : ref === p))).map(([sha]) => sha!);
 }
 
+/** What every ref of `repo` and the HEAD of each of its worktrees point at, or undefined when they could not be read. */
+async function tipsNow(repo: string, git: GitRun): Promise<string | undefined> {
+  const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname)']);
+  const heads = await git(repo, ['worktree', 'list', '--porcelain']);
+  return refs.code === 0 && refs.stdout && heads.code === 0 && heads.stdout ? `${refs.stdout}\n${heads.stdout}` : undefined;
+}
+
 /**
  * How many of `repo`'s commits its remotes lack (-1: could not be read), on any ref of its own but a tag, or a detached HEAD. When its
  * remote-tracking refs say some are missing, the remotes are asked before that is believed (w10659: five folders of
@@ -170,16 +177,25 @@ async function unpushedCommits(repo: string, git: GitRun): Promise<{ n: number; 
   const range = [...NOT_PUSHED.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all', ...(head.code === 0 ? ['HEAD'] : [])];
   // w10897: a clone of every branch (a bare one with thousands) names too many commits for one command line, 32,767 characters on
   // Windows. So they are left out some at a time: what a remote lacks is what every answer still has.
+  // That holds only while no ref or HEAD moves between the parts, and an empty answer is believed only when git counts 0 too.
   const count = async (onRemote: string[]) => {
+    const parts = onRemote.length > SHAS_AT_ONCE;
+    const before = parts ? await tipsNow(repo, git) : '';
+    if (before === undefined) return -1;
     let left: Set<string> | undefined;
     for (let i = 0; i === 0 || i < onRemote.length; i += SHAS_AT_ONCE) {
-      const r = await git(repo, ['log', ...range, '--not', '--remotes', ...onRemote.slice(i, i + SHAS_AT_ONCE), '--format=%H']);
+      const lacks = [...range, '--not', '--remotes', ...onRemote.slice(i, i + SHAS_AT_ONCE)];
+      const r = await git(repo, ['log', ...lacks, '--format=%H']);
       if (r.code !== 0) return -1;
       const has = lines(r.stdout);
+      if (parts && !has.length) {
+        const zero = await git(repo, ['rev-list', '--count', ...lacks]);
+        if (zero.code !== 0 || zero.stdout.trim() !== '0') return -1;
+      }
       left = new Set(left ? has.filter((sha) => left!.has(sha)) : has);
-      if (!left.size) return 0;
+      if (!left.size) break;
     }
-    return left!.size;
+    return parts && (await tipsNow(repo, git)) !== before ? -1 : left!.size;
   };
   const first = await count([]);
   if (first <= 0) return { n: first };
