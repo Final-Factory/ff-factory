@@ -288,7 +288,9 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
   if (full.some((c) => c.backoff)) return { ...queuePlan({ ...o, cands: o.cands.filter((c) => !c.backoff) }), order: full };
   const order = full;
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
-  if (o.paused) return { room, order, cancel: [], admit: [] };
+  // w11438: while paused (a hold is active), ordinary PRs are neither admitted nor cancelled, but a recognised trunk
+  // repair whose run was cancelled (e.g. before it was linked to its red-main request) is restarted immediately.
+  if (o.paused) return { room, order, cancel: [], admit: order.filter((c) => c.trunkFix && !c.queued && !c.admitted) };
   const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
   const hasQueuedTrunkFix = order.some((c) => c.trunkFix && c.queued);
   const places = hasQueuedTrunkFix ? Math.max(room, protectedCount) : Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);

@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import type { FfuSlotState, FfuWaiter } from './ffuSlots.ts';
+import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 
 export const PLACES_DIR = '.line-seen';
 /** How long a refusal "all slots are held" stands for later looks while nothing it was judged on changed. */
@@ -82,10 +83,16 @@ const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!
 /**
  * w10898: whether the portal says this session sleeps in the slot line (SessionOwner.slotWait: its blocked_on for a slot, or its
  * resume for one a few minutes ago). It counts as asking: its place is kept, and the slot it is resumed for goes to nobody
- * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume.
+ * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume. Nor once its resume
+ * is SLOT_GRANT_MS old (w11473), by this computer's own clock, should the portal's word of the end come late.
  */
-export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
-  sleepKnown(facts, now) && !!facts?.owners?.[session]?.slotWait;
+export function sleepsInLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
+  const o = sleepKnown(facts, now) ? facts?.owners?.[session] : undefined;
+  return !!o?.slotWait && !(o.slotGranted && now >= grantEnds(facts, session));
+}
+
+/** When (ms) the slot set aside for a resumed worker is anybody's again. */
+export const grantEnds = (facts: CleanupFacts | undefined, session: string): number => (Date.parse(facts?.owners?.[session]?.slotGranted ?? '') || 0) + SLOT_GRANT_MS;
 
 /**
  * w11362: whether fresh portal facts prove this session is no longer waiting for a build slot — its wait changed to
@@ -107,13 +114,13 @@ export function leftSlotLine(facts: CleanupFacts | undefined, session: string, n
 
 /**
  * w10337: whether the portal resumed this session for a free slot minutes ago and it has taken none since (held, or given back):
- * it goes before the workers still asleep in line, once.
+ * that slot is its and nobody else's (w11473), once. One that holds a slot has what it was resumed for.
  */
 export function grantedSlot(facts: CleanupFacts | undefined, st: FfuSlotState, session: string, now: number): boolean {
   const at = sleepsInLine(facts, session, now) ? Date.parse(facts?.owners?.[session]?.slotGranted ?? '') : NaN;
   if (!at) return false;
   const since = (iso: string | undefined) => (Date.parse(iso ?? '') || 0) >= at;
-  return !st.slots.some((s) => (s.freedFrom === session && since(s.freedAt)) || (s.holder === session && since(s.takenAt))) && !st.released?.some((r) => r.session === session && since(r.at));
+  return !st.slots.some((s) => (s.freedFrom === session && since(s.freedAt)) || s.holder === session) && !st.released?.some((r) => r.session === session && since(r.at));
 }
 
 /** How long a waiter the portal's word is missing for is kept on file: it counts for nothing until that word is back. */

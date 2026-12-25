@@ -1731,7 +1731,7 @@ export class Daemon {
     const unityMemory =
       cfg.root && !poolDeps
         ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
-            files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a) } })
+            files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
     if (unityMemory) setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');

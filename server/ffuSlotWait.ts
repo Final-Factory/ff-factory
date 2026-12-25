@@ -8,11 +8,11 @@
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
 import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredFor, heavyBarredOn } from '../shared/capacity.ts';
+import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
 
-/** How long the slot a resumed worker was told of stays set aside for it: its start and its first take, minutes on a busy computer. */
-export const SLOT_GRANT_MS = 10 * 60_000;
+export { SLOT_GRANT_MS };
 
 /** A worker asleep in a computer's slot line, or (`granted`) just resumed for a slot it has not taken yet. */
 export interface SlotWait {
@@ -75,9 +75,25 @@ export function slotLineRank(items: Iterable<WorkItem>, session: string): number
   return onMax !== -Infinity ? onMax : priorityRank('normal');
 }
 
+/**
+ * The sleepers and resumed workers of these requests. w11473: a worker that waits under several requests is one waiter that takes
+ * one slot (dd82c030 waited under five): one wait, the oldest at its highest priority, and one grant, the newest.
+ */
 export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: ReadonlyMap<string, readonly WorkItem[]>): SlotWait[] {
   const out: SlotWait[] = [];
-  const outSessions = new Set<string>();
+  const seen = new Map<string, SlotWait>();
+  const put = (x: SlotWait) => {
+    const key = `${x.session} ${x.machine} ${x.granted ? 'granted' : 'asleep'}`;
+    const had = seen.get(key);
+    if (!had) {
+      seen.set(key, x);
+      out.push(x);
+      return;
+    }
+    if (Date.parse(x.since) < Date.parse(had.since)) had.since = x.since;
+    if (x.rank > had.rank) had.rank = x.rank;
+    if (x.grantedAt && Date.parse(x.grantedAt) > (Date.parse(had.grantedAt ?? '') || 0)) had.grantedAt = x.grantedAt;
+  };
   const open: WorkItem[] = [];
   for (const w of items) if (WORK_OPEN.includes(w.status)) open.push(w);
   let index = bySession;
@@ -94,20 +110,14 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
         // w11267: no slot there is coming to work the computer takes no more of: it holds no place before work that may have one
-        if (session && g.ref && !barred(session, w, g.ref)) {
-          out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
-          outSessions.add(session);
-        }
+        if (session && g.ref && !barred(session, w, g.ref)) put({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
       }
     }
     // w11362: a slot grant only holds while the request is still active and the worker has not moved off it (blocked on
     // CI/request, waiting on a person, done, or moved off releases the 10-min reservation immediately).
     if (w.status === 'active') {
       for (const g of w.slotGrants ?? []) {
-        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !outSessions.has(g.session)) {
-          out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
-          outSessions.add(g.session);
-        }
+        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS) put({ session: g.session, machine: g.machine.toLowerCase(), since: g.since, rank, granted: true, grantedAt: g.at });
       }
     }
   }
@@ -137,8 +147,10 @@ export function slotTurn(o: { machine: string; session: string; waits: readonly 
   const holds = new Set(r.slots.map((s) => s.holder));
   // The daemon's line knows when it first asked, which is before it went to sleep.
   const first = (s: string, d: string) => Date.parse(r.waiters?.find((w) => w.session === s)?.since ?? d) || 0;
+  // w11473: one place per worker, its grant's when it has one: resumed under one request, it may still wait under another.
+  const granted = new Set(here.filter((w) => w.granted).map((w) => w.session));
   const line = [
-    ...here.filter((w) => !holds.has(w.session)).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
+    ...here.filter((w) => !holds.has(w.session) && (w.granted || !granted.has(w.session))).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
     ...(r.waiters ?? []).filter((w) => !w.disk && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
   ].sort((a, b) => (a.rank === b.rank ? 0 : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
   const ahead = line.findIndex((x) => x.session === session);

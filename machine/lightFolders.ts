@@ -13,6 +13,7 @@ import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
 import { GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
+import { NO_GIT_REWRITES } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
 import type { DaemonSandbox, LooseFileHash, SavedLooseFile } from '../server/machineProtocol.ts';
 
@@ -122,8 +123,14 @@ export function reposIn(dir: string, depth = SCAN_DEPTH): string[] {
 
 /** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. `until`: when a check starts on no further commit (CHECK_MS). */
 export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void; until?: number };
+const noRewrites = (git: GitRun): GitRun =>
+  Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, ...env }), {
+    ...(git.github ? { github: git.github } : {}),
+    ...(git.relied ? { relied: git.relied } : {}),
+    ...(git.until !== undefined ? { until: git.until } : {}),
+  });
 const realGit: GitRun = Object.assign(
-  (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...env } }),
+  (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES, ...env } }),
   { github: githubAsker() },
 );
 
@@ -143,9 +150,11 @@ interface TextRef {
   ref: string;
   /** The object it names. */
   object: string;
+  /** w11424: a replace ref (`refs/replace/*`), saved only when a remote lists that exact ref with the same object. */
+  replace?: boolean;
 }
 
-/** `repo`'s own refs to what is no commit: an annotated tag has a text of its own, a file its bytes, and no branch that is pushed holds those. Or undefined when they could not be read. A broken one is left out without a word: ownCommits fails for it. */
+/** `repo`'s own refs to what is no commit (an annotated tag has a text of its own, a file its bytes), and replace refs (`refs/replace/*`, w11424). Or undefined when they could not be read. A broken one is left out without a word: ownCommits fails for it. */
 async function textRefs(repo: string, git: GitRun): Promise<TextRef[] | undefined> {
   const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(objecttype) %(refname)']);
   if (r.code !== 0) return undefined;
@@ -154,7 +163,8 @@ async function textRefs(repo: string, git: GitRun): Promise<TextRef[] | undefine
     const [object, type, ref] = l.split(' ');
     if (!object || !type || !ref) return undefined;
     if (NOT_OWN.some((p) => (p.endsWith('/') ? ref.startsWith(p) : ref === p))) continue;
-    if (type !== 'commit') out.push({ ref, object });
+    const replace = ref.startsWith('refs/replace/');
+    if (replace || type !== 'commit') out.push({ ref, object, ...(replace ? { replace: true } : {}) });
   }
   return out;
 }
@@ -344,6 +354,7 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
  * `onlyHere`. `walked`: the caller asks `onlyHere` too, which looks at the commits.
  */
 export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Unsaved, walked = !!over): Promise<string[]> {
+  git = noRewrites(git);
   const found: string[] = [];
   const stores: Stores = new Map();
   const scan = scanRepos(dir);
@@ -486,12 +497,17 @@ const SHAS_AT_ONCE = 300;
 /** What a check has asked the remotes about already, by the git folder that a clone and its linked worktrees share. */
 type Stores = Map<string, Set<string>>;
 
-/** What of `repo` its network remotes do not have NOW, or []: commits, and what refs to anything else name (an annotated tag, a file). */
+/** What of `repo` its network remotes do not have NOW, or []: commits, replace refs, and what refs to anything else name (an annotated tag, a file). */
 async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved, stores?: Stores): Promise<string[]> {
   const texts: string[] = [];
-  const why = await commitsNotOnRemotes(repo, git, texts, over, stores);
+  const replaces: string[] = [];
+  const why = await commitsNotOnRemotes(repo, git, texts, replaces, over, stores);
   // Apart from the commits: `over.made` dates those only.
-  return [...(why ? [why] : []), ...(texts.length ? [`${texts.length} tag(s) with a text of their own, or refs to a file, its remotes do not have now: ${texts.slice(0, 5).join(', ')}`] : [])];
+  return [
+    ...(why ? [why] : []),
+    ...(texts.length ? [`${texts.length} tag(s) with a text of their own, or refs to a file, its remotes do not have now: ${texts.slice(0, 5).join(', ')}`] : []),
+    ...(replaces.length ? [`${replaces.length} replace ref(s) its remotes do not have now: ${replaces.slice(0, 5).join(', ')}`] : []),
+  ];
 }
 
 /**
@@ -500,8 +516,9 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved, stores
  * lists now holds it. The default branch as last fetched is such a copy too: it counts once it is shown to be part of the listed
  * one (w11250: it may have been forced back since, or come from another store). Every ref of its own counts as work, as branches do.
  * `texts` gets the refs whose object is no commit and is on no remote: a saved commit does not save those (w11285).
+ * `replaces` gets replace refs (`refs/replace/*`) that no network remote lists with the same target object (w11424).
  */
-async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], over?: Unsaved, stores?: Stores): Promise<string | undefined> {
+async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], replaces: string[], over?: Unsaved, stores?: Stores): Promise<string | undefined> {
   const unread = 'its commits could not be compared with its remotes';
   const unchecked = (why: string): string => {
     if (over) over.unchecked = true;
@@ -548,7 +565,10 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     }
   }
   for (const r of own) {
-    if (listed.has(r.object)) git.relied?.(repo, r.object);
+    if (r.replace) {
+      if (there.some((remote) => remote.refs.get(r.ref) === r.object)) git.relied?.(repo, r.object);
+      else replaces.push(r.ref);
+    } else if (listed.has(r.object)) git.relied?.(repo, r.object);
     else texts.push(r.ref);
   }
   for (const sha of all) if (listed.has(sha)) git.relied?.(repo, sha);
@@ -879,6 +899,7 @@ export async function onlyHere(
   loose?: string[],
   filterLoose?: (files: string[], blind: boolean) => Promise<string[]>,
 ): Promise<string[]> {
+  git = noRewrites(git);
   const { repos } = scanRepos(dir);
   const found: string[] = [];
   const stores: Stores = new Map();
@@ -931,6 +952,7 @@ const outside = (files: string[], note = '') => `file(s) outside any repository:
 
 /** The repositories in `dir` as a worker needs them to clone again: folder, address, branch and commit. */
 export async function reposHeld(dir: string, git: GitRun = realGit): Promise<string[]> {
+  git = noRewrites(git);
   const held: string[] = [];
   for (const repo of scanRepos(dir).repos) {
     const url = await git(repo, ['remote', 'get-url', 'origin']);
@@ -1102,11 +1124,13 @@ export class LightFolders {
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
     const asIs = this.o.git ?? realGit;
     const relied = new Map<string, Set<string>>();
-    const git: GitRun = Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
-      ...(asIs.github ? { github: asIs.github } : {}),
-      relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
-      ...(o.force ? {} : { until: checkUntil(this.o.checkMs) }),
-    });
+    const git: GitRun = noRewrites(
+      Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
+        ...(asIs.github ? { github: asIs.github } : {}),
+        relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
+        ...(o.force ? {} : { until: checkUntil(this.o.checkMs) }),
+      }),
+    );
     const over = !!o.over && !o.retire && !o.force;
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.
     const mark = o.force ? undefined : ((await folderMark(p, git)) ?? (await folderMark(p, git)));

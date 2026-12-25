@@ -37,7 +37,7 @@ export function ffuSlotLine(machineId: string, s: FfuSlotView, holder: (id: stri
     : s.over
       ? 'RETIRING (released, above the count)'
       : s.free && s.waits === 'line'
-        ? 'SET ASIDE (released, for a worker in line)'
+        ? /\bnext in line: /.test(s.why ?? '') ? 'NEXT IN LINE (released, goes to a worker in line)' : 'SET ASIDE (released, for a worker in line)'
         : s.free && s.waits === 'disk'
           ? 'WAITS FOR DISK (released)'
           : 'FREE (released)';

@@ -594,6 +594,11 @@ export class CiQueueWatch {
         continue;
       }
       if (was?.status && (was.status !== 'completed' || (was.conclusion && was.conclusion !== 'cancelled' && !(e.moot && was.conclusion !== 'success')))) {
+        // w11438: a hold-cancelled run still tearing down (`in_progress` / `queued`) keeps its entry so the next look restarts it.
+        if (isHoldCancel(e.why) && was.status !== 'completed') {
+          this.log(`${x.ref}: waiting to restart hold-cancelled run ${x.run} (still ${was.status})`);
+          continue;
+        }
         s.entries = s.entries.filter((y) => y !== e);
         forget(x.ref);
         this.log(`${x.ref}: not admitted, run ${x.run} is ${was.status === 'completed' ? was.conclusion : was.status}`);
@@ -622,7 +627,7 @@ export class CiQueueWatch {
             s.counts!.conflicts++;
             const woke = this.d.ledger.wakeCiWait(x.ref, `${x.ref}: FF Factory's CI queue admitted it, but merging ${c.trunk} into it conflicts: merge ${c.trunk} in and resolve, ff-pr push, and block on CI again (it keeps its place in the queue)`);
             this.log(`admit ${x.ref} ${x.request}: merging ${c.trunk} in conflicts; woke ${woke.join(', ') || 'nobody'}`);
-            if (scaleMode === 'on' && backfills < MAX_CONFLICT_BACKFILLS) {
+            if (!paused && scaleMode === 'on' && backfills < MAX_CONFLICT_BACKFILLS) {
               const next = plan.order.find(
                 (y) =>
                   !y.queued &&

@@ -63,6 +63,7 @@ import {
   type SpawnSyncOptions,
 } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { runOffThread } from './hostProbe.ts';
 import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
@@ -73,6 +74,15 @@ type Env = NodeJS.ProcessEnv;
 
 /** The hooks git finds: git-lfs's own and no other, in the daemon's code, which no worker writes (server/gitHooks). */
 export const HOOKS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'gitHooks');
+
+/**
+ * w11424: git environment for clean-up and saved-work checks that must ignore `.git/info/grafts` and `refs/replace/*`.
+ * `os.devNull` is `/dev/null` on POSIX and `\\.\nul` on Windows (a device path, never `\dev\null` on a writable drive).
+ */
+export const NO_GIT_REWRITES: Record<string, string> = {
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_GRAFT_FILE: os.devNull,
+};
 
 /** Forced on every git call; see the header. */
 export const FIXED_GIT_CONFIG: [string, string][] = [
@@ -94,6 +104,8 @@ export const FIXED_GIT_CONFIG: [string, string][] = [
   ['protocol.http.allow', 'always'],
   ['protocol.ssh.allow', 'always'],
   ['protocol.file.allow', 'always'],
+  // w11424: setting GIT_GRAFT_FILE=/dev/null on POSIX prints a deprecation hint on stderr unless silenced.
+  ['advice.graftFileDeprecated', 'false'],
 ];
 
 /** Keys a repository may name a program in, read per call (canonical names: section and key lower case). */

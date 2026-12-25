@@ -235,13 +235,27 @@ Test: `server/w10898SlotWait.test.ts`.
 **The worker resumed for a slot goes before the ones still asleep** (w10337). On 2026-12-25 m3's two slots stayed empty for an hour
 with five workers in line: the portal resumed one, the daemon's line put the workers still asleep before it, and none of those could
 take a slot, so the grant ran out after 10 min and the next one met the same refusal. `SessionOwner.slotGranted` now tells the daemon
-who was resumed: it goes past every sleeper, once, and only workers that ask at that moment and are not behind a sleeper themselves,
-or are more urgent, still go before it (those pass the sleepers too). Workers in line are also
+who was resumed: it goes past everyone in line, once (since w11473 past a more urgent worker too, below). Workers in line are also
 kept on file (24 h at most, counting for nothing) while the link is lost or the facts are old, so a daemon restart costs nobody its
 place, and `cleanup-facts.json` carries no disk lines until the portal's welcome: m3's `daemon.json` said 50 GB against the portal's
 15, and takes were refused for disk after each restart. A released slot that a new worker would be refused says so in `ffu-slot
-list` and `list_sandboxes`: `SET ASIDE` for a worker in line, or `WAITS FOR DISK` with the numbers.
+list` and `list_sandboxes`: `SET ASIDE` for a resumed worker, `NEXT IN LINE` for one that asks or sleeps, or `WAITS FOR DISK` with
+the numbers.
 Test: `server/w10337SlotGrant.test.ts`.
+
+**A slot set aside for a resumed worker goes to nobody else** (w11473, lothsahn). On biscuit on 2026-12-25 f023fb5c (high) took slot1
+at 16:22Z while the portal was resuming 64a4d218 (normal) for it: strict priority went before a reservation, and the slot list called
+the slot "set aside" for a sleeper that a more urgent worker may go before.
+- **Whatever its priority**, any other worker's `take` is refused and told whose the slot is and until when. That covers a slot a
+  sweep freed from the asker, and a reservation whose worker the line on file has lost. The refused worker waits in line as usual.
+- **A take under way** reads the portal's word again before the slot changes hands and once its checkout is set up: when a worker was
+  resumed for the slot meanwhile, the take is refused and leaves the slot released.
+- **Told at once**: the portal sends the computer the reservation as it makes it (`Machines.tellOwnersSoon`), not at its next
+  heartbeat. The computer ends it after `SLOT_GRANT_MS` by its own clock too, so a late word holds no slot.
+- **Before a worker is resumed** no slot is set aside: priority decides, and the list says `next in line`.
+- **One worker, one slot**: a worker waiting under several requests has one place and one slot set aside (dd82c030 waited under five,
+  and counted as five ahead of those behind it).
+Test: `server/w11473SlotReserved.test.ts`.
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command
@@ -418,7 +432,8 @@ its checkout under someone else: its next `take` tells it where its work went (`
 counts the target's `build` and `incremental` folders.
 
 The line orders waiters by priority first, then by when each first asked. A worker not yet in line goes in by its priority,
-so an urgent worker's first take gets a free slot ahead of normal ones already waiting. The priority is the highest priority
+so an urgent worker's first take gets a free slot ahead of normal ones already waiting, unless it is set aside for a worker
+resumed for it (w11473). The priority is the highest priority
 of the open requests the waiter works on, as the portal sends it in `owners` (`server/resumable.ts`, `sessionPriority`). An
 older portal sends none, and that counts as normal.
 

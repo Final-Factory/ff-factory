@@ -3757,6 +3757,8 @@ export interface MassMergeTrunkCheck {
   at?: string;
   /** Failed trunk check run ids already inspected for blame so each failed run wakes blamed workers once. */
   blamedRuns?: number[];
+  /** w11438: merged-in-batch request ids woken as blamed by a failed trunk check (so their `[fixes-trunk]` repair PRs pass through). */
+  blamedRequests?: string[];
   failed?: MassMergeFailure;
 }
 
