@@ -85,12 +85,12 @@ export function realVerdict(v: ReadProbeVerdict, real: ReadonlyMap<string, strin
 }
 
 /**
- * w10942: the labels a lockout verdict takes off again, and the ones it keeps. A daemon also closes paths that are another
- * install's (a child daemon its parent's and siblings' secrets folders, a parent its children's; the login files a child
- * shares with its parent). Nothing its own workers read is given back inside those, so opening them cures no lockout, and
- * the install they belong to does not see it happen: a child whose probe could not run took its parent's labels off after
- * the parent had set them, and the parent's secrets stayed readable to Low workers until its next start. A kept path
- * that does hold a given-back target is opened like the rest (none does today). Exported for tests.
+ * w10942: the labels a lockout verdict takes off again, and the ones it keeps: the secrets folders and login files
+ * (`keepClosed`), this install's and the other installs' it closes too (a child daemon its parent's and siblings', a
+ * parent its children's). Nothing workers read is given back inside those, so opening them cures no lockout; and for
+ * another install's, the install they belong to does not see it happen: a child whose probe could not run took its
+ * parent's labels off after the parent had set them, and the parent's secrets stayed readable to Low workers until its
+ * next start. A kept path that does hold a given-back target is opened like the rest (none does today). Exported for tests.
  */
 export function revertLabels(labels: readonly LabelTarget[], keepClosed: readonly string[]): { open: LabelTarget[]; kept: string[] } {
   const norm = (p: string) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
@@ -118,7 +118,7 @@ export interface WinProbeDeps {
   /** Sets labels (lowIntegrity.ts labelNoReadUp) / takes NR off (openNoReadUp); both true on success. */
   setLabels: (t: readonly LabelTarget[]) => Promise<boolean>;
   openLabels: (t: readonly LabelTarget[]) => Promise<boolean>;
-  /** Closed paths that are another install's (revertLabels, w10942): a lockout verdict leaves their labels on. */
+  /** The secrets folders and login files (revertLabels, w10942): a lockout verdict leaves their labels on. */
   keepClosed?: readonly string[];
   log: (line: string) => void;
   kind?: (p: string) => 'dir' | 'file' | undefined;
@@ -178,10 +178,10 @@ export async function probeReadFenceWin(d: WinProbeDeps): Promise<{ blocks: bool
   const verdict = windowsReadVerdict('on', v);
   if (!verdict.revert) return { blocks: verdict.blocks, reverted: false, line };
   const mine = revertLabels(d.labels, d.keepClosed ?? []);
-  if (mine.kept.length) say(`read fence (on, win32): ${mine.kept.length} closed path(s) of another install keep their No-Read-Up label through this revert (w10942): ${mine.kept.join(', ')}`);
+  if (mine.kept.length) say(`read fence (on, win32): ${mine.kept.length} secrets path(s) keep their No-Read-Up label through this revert (w10942): ${mine.kept.join(', ')}`);
   const opened = await d.openLabels(mine.open).catch(() => false);
   say(opened
-    ? 'read fence (on, win32): the probe found a path workers need refused or could not judge one, so the No-Read-Up labels are off again and Low workers read as in warn; the mode stays on, and the next start or switch to on labels and probes again'
+    ? `read fence (on, win32): the probe found a path workers need refused or could not judge one, so the No-Read-Up labels are off again and Low workers read as in warn${mine.kept.length ? ' (the secrets paths aside)' : ''}; the mode stays on, and the next start or switch to on labels and probes again`
     : 'read fence (on, win32): WARNING: the probe found a path workers need refused, and not every No-Read-Up label could be taken off (the lines above say which); switch the read fence off from the portal (machine_daemon read-fence-off)');
   return { blocks: true, reverted: opened, line };
 }

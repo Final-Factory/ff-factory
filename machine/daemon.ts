@@ -8656,20 +8656,8 @@ export class Daemon {
   private get secretsDirs(): string[] {
     // w8913 S3 (review item 1): a parent's runs are fenced from its children's credentials, and a child's from its parent's
     // and its siblings' (fence.json, which the parent keeps).
-    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...this.othersSecretsDirs, ...this.loginFiles.closed] : [];
-  }
-
-  /** The secrets folders closed here that are another install's: a child's parent's and siblings', a parent's children's. */
-  private get othersSecretsDirs(): string[] {
-    return this.cfg.parentAdmission ? (readChildFence(appDirOfConfig(this.cfg))?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
-  }
-
-  /**
-   * w10942: what a read probe's revert never opens (readFenceWin.ts revertLabels): the other installs' secrets folders, and
-   * in a child the login files too, which are its parent's to label and to open.
-   */
-  private get revertKeepsClosed(): string[] {
-    return [...this.othersSecretsDirs, ...(this.cfg.parentAdmission ? this.loginFiles.closed : [])];
+    const more = this.cfg.parentAdmission ? (readChildFence(appDirOfConfig(this.cfg))?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
+    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more, ...this.loginFiles.closed] : [];
   }
 
   /** The daemon folder whose code runs here: a child daemon runs its parent's (readFenceOnHeld looks at its `app` link). */
@@ -8784,7 +8772,8 @@ export class Daemon {
           // w5968: and NR on what inside carries an explicit label of its own (relabelInside), as applyReadLabels does.
           setLabels: async (l) => (await labelNoReadUp(l, exec, say, { systemDrive: () => false, what: 'read fence probe mirror' })) && (await relabelInside(l, 'close', exec, say, { systemDrive: () => false })),
           openLabels: async (l) => !!(await openNoReadUp(l, exec, say, { systemDrive: this.labelSystemDrive })) && (await relabelInside(l, 'open', exec, say, { systemDrive: this.labelSystemDrive })),
-          keepClosed: this.revertKeepsClosed,
+          // w10942: a revert never opens a secrets folder or a login file, this install's or another's (revertLabels).
+          keepClosed: this.secretsDirs,
           log,
         });
         if (gen !== this.readProbeGen) {
