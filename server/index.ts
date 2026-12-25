@@ -2533,7 +2533,7 @@ route('POST', '/api/admin/people', async (req) => {
   const by = adminOf(req);
   const body = (await readJson(req)) as Record<string, unknown>;
   const username = String(body.username ?? '');
-  if (auth.account(username)) throw new HttpError(409, `the login "${username}" exists already`);
+  if (auth.accountsNow().some((a) => a.userId === username)) throw new HttpError(409, `the login "${username}" exists already`);
   const grants = grantsFrom(body);
   // A new login gets a password nobody knows; its person sets their own through the one-time link (docs/identity.md). Its
   // grants go in the same write (review F5): it never holds Final Factory, even for a moment, unless it was given it.

@@ -287,6 +287,8 @@ export class Auth {
   private readonly now: () => number;
   private readonly keyFailures = new Map<string, number[]>();
   private hashing = 0;
+  /** Set-password links waiting for a new look at the files. */
+  private linksWaiting = 0;
   /** A hash to verify against when the username does not exist, so timing does not reveal valid names. */
   private readonly dummyHash: Promise<string>;
   private readonly trustProxyOpt: boolean | (() => boolean);
@@ -471,6 +473,11 @@ export class Auth {
     }));
   }
 
+  /** accounts(), as the files are now and not at the last look (fileStamps.ts): for a check that decides a change. */
+  accountsNow(): AccountInfo[] {
+    return this.latest().accounts();
+  }
+
   account(username: string | undefined): AccountInfo | undefined {
     return username ? this.accounts().find((a) => a.userId === username) : undefined;
   }
@@ -533,15 +540,18 @@ export class Auth {
   async setUser(username: string, password: string, profile: UserProfile = {}, grants?: Grants) {
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) throw new Error('username: 2-32 letters, digits, . _ -');
     if (password.length < 12) throw new Error('password must be at least 12 characters');
+    // Hashed before the read: a login fffctl writes while the hash runs is in the list this one is added to.
+    const hash = await hashPassword(password);
     const all = this.latest().users();
     // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
+    if (old && grants) throw new Error(`the login "${username}" exists already`);
     if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
     // w8927: a probe-shaped name gets the probe's canned chat (server/probeChat.ts), so only the probe makes one.
     if (isProbeLogin(username) && !old && !profile.probe) throw new Error('username: probe-<8 hex digits> is reserved for fffctl user probe');
     const { probe: _probe, ...asked } = profile;
     const p = checkProfile(asked);
-    const rec: UserRecord = { ...old, username, hash: await hashPassword(password), ...p };
+    const rec: UserRecord = { ...old, username, hash, ...p };
     rec.role ??= old ? 'owner' : all.length ? 'member' : 'owner';
     if (!old) {
       // w8913: a new login holds what `grants` gives it (the admin's People page), else Final Factory with its role (the
@@ -680,7 +690,7 @@ export class Auth {
     } catch {
       profile = {};
     }
-    const all = this.users();
+    const all = this.latest().users();
     const same = all.find((u) => u.username.toLowerCase() === login.username.toLowerCase());
     if (same) return { done: 'kept', why: `the hub has the login "${same.username}" already: grant it ${project} on the People page if it is the same person` };
     const rec: UserRecord = { username: login.username, hash: login.hash, ...profile, projects: { [project]: login.role } };
@@ -1127,14 +1137,24 @@ export class Auth {
   async usePasswordLink(req: http.IncomingMessage, token: string, password: string): Promise<{ ok: true; username: string; cookie: string; deviceCookie?: string } | { ok: false; status: number; error: string }> {
     const ip = this.clientIp(req);
     if (this.addressThrottled(ip)) return THROTTLED;
-    await fileStamps.fresh(); // the link may be a moment old
-    const all = this.links();
-    const hit = all.find((l) => l.sha256 === sha(token));
+    // As at a sign-in: at most two wait, and each counts as a failure up front, which a link that is right takes back.
+    if (this.linksWaiting >= 2) return { ok: false, status: 429, error: 'Busy, try again in a moment.' };
+    this.addressFailures.fail(addressKey(ip));
+    this.linksWaiting++;
+    try {
+      await fileStamps.fresh(); // the link may be a moment old
+    } finally {
+      this.linksWaiting--;
+    }
+    const right = (l: LinkRecord) => l.sha256 === sha(token);
+    // Only a right link is looked at once more here, before the write below.
+    const all = this.links().some(right) ? this.latest().links() : [];
+    const hit = all.find(right);
     if (!hit) {
-      this.addressFailures.fail(addressKey(ip));
       console.warn(`set-password link refused from ${quoteForLog(ip)}`);
       return { ok: false, status: 401, error: 'This link is used, expired or mistyped. Ask for a new one.' };
     }
+    this.addressFailures.clear(addressKey(ip));
     if (password.length < 12) return { ok: false, status: 400, error: 'The password must be at least 12 characters.' };
     writeJsonDurable(this.linksFile, all.filter((l) => l !== hit));
     await this.setUser(hit.username, password);

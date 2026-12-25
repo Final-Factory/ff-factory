@@ -38,10 +38,38 @@ test('w11167: what fffctl wrote a moment ago counts at a sign-in, and no edit of
   portal.setProfile('ben', { displayName: 'Ben' });
   assert.deepEqual(names(), ['ann', 'ben', 'cat'], 'an edit keeps the login fffctl made');
 
+  await byCli(['users.json'], () => cli.setUser('dan', 'a password of dan'));
+  const hash = (JSON.parse(fs.readFileSync(path.join(data, 'users.json'), 'utf8')) as { hash: string }[])[0].hash;
+  assert.equal(portal.importLogin({ username: 'eve', hash, role: 'member' } as Parameters<Auth['importLogin']>[0], 'gizmo').done, 'added');
+  assert.deepEqual(names(), ['ann', 'ben', 'cat', 'dan', 'eve'], 'an import keeps it too');
+
+  await byCli(['users.json'], () => cli.setUser('fay', 'a password of fay'));
+  assert.ok(portal.accountsNow().some((a) => a.userId === 'fay'));
+  await byCli(['users.json'], () => cli.setUser('gus', 'a password of gus'));
+  await assert.rejects(portal.setUser('gus', 'made by the People page', {}, { projects: {} }), /exists already/);
+  assert.equal((await portal.login(req, 'gus', 'a password of gus')).ok, true, 'its password stays');
+
+  // written while the portal hashes a password
+  const more = path.join(other, 'more');
+  fs.mkdirSync(more);
+  fs.copyFileSync(path.join(data, 'users.json'), path.join(more, 'users.json'));
+  await new Auth(more, { trustProxy: false }).setUser('hal', 'a password of hal');
+  const changing = portal.setUser('ben', 'a new one for ben');
+  fs.copyFileSync(path.join(more, 'users.json'), path.join(data, 'users.json'));
+  await changing;
+  assert.ok(names().includes('hal'));
+
   assert.deepEqual(portal.apiKeyInfos(), []);
   await byCli(['users.json', 'api-keys.json'], () => cli.createApiKey('one'));
   portal.createApiKey('two');
   assert.deepEqual(portal.apiKeyInfos().map((k) => k.name).sort(), ['one', 'two']);
+
+  let link = '';
+  await byCli(['users.json', 'password-links.json'], () => (link = cli.mintPasswordLink('ann').token));
+  const at = (ip: string) => ({ socket: { remoteAddress: ip }, headers: {} }) as unknown as http.IncomingMessage;
+  assert.equal((await portal.usePasswordLink(at('203.0.113.8'), link, 'picked by ann herself')).ok, true, 'a new link works at once');
+  const bad = await Promise.all(Array.from({ length: 40 }, () => portal.usePasswordLink(at('203.0.113.9'), 'x', 'picked by nobody')));
+  assert.equal(bad.filter((r) => !r.ok && r.status === 401).length, 2, 'at most two wait for the files');
 
   const seen = new Devices(data);
   const d = seen.upsert('ann', 'aa', req, '203.0.113.7', 'pending');
