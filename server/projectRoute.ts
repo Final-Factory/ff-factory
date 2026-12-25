@@ -16,7 +16,8 @@ import {
   ROUTE_WAIT_MS,
   routeReplyLine,
 } from '../shared/projectRoute.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 export const PROJECT_ROUTES_FILE = 'project-routes.json';
 
@@ -92,12 +93,8 @@ export class ProjectRoutes {
 
   private save(): void {
     if (!this.file) return;
-    try {
-      const state: PersistedProjectRoutes = { active: [...this.active.values()] };
-      writeJsonDurable(this.file, state, { indent: 2, generations: 0 });
-    } catch (e) {
-      this.d.log?.(`w10807: could not save ProjectRoutes state: ${(e as Error).message}`);
-    }
+    const state: PersistedProjectRoutes = { active: [...this.active.values()] };
+    saveJsonSoon(this.file, state, { indent: 2, generations: 0 }, (e) => this.d.log?.(`w10807: could not save ProjectRoutes state: ${e.message}`));
   }
 
   /** Route `message` to `project`; answers immediately how it went, and relays the initial reply (and async follow-ups) when they finish. */

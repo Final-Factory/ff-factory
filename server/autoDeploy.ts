@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Requester } from '../shared/types.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
 import { readUpdateResult } from './restart.ts';
 import { runsState } from './blockerWatch.ts';
 import type { RunOptions, RunResult } from './proc.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /**
  * The automatic portal deploy (w1634, lothsahn 2026-10-20: "Can we automatically deploy the portal on updates instead of
@@ -230,11 +231,7 @@ export class AutoDeploy {
   }
 
   private save() {
-    try {
-      writeJsonDurable(this.file, this.state, { indent: 2, generations: 0 });
-    } catch (e) {
-      this.log(`could not save its state: ${(e as Error).message}`);
-    }
+    saveJsonSoon(this.file, this.state, { indent: 2, generations: 0 }, (e) => this.log(`could not save its state: ${e.message}`));
   }
 
   /** What it waits for, logged once per change. */
@@ -406,7 +403,8 @@ export class AutoDeploy {
     const r = this.state.requested;
     const file = path.join(this.d.dataDir, 'update.prepared.json');
     if (!running || (r && sameCommit(running, r.sha))) return;
-    if (!r && !fs.existsSync(file)) {
+    // Off the event loop (w11167): a disk that hangs just after the start held the portal here.
+    if (!r && !(await fs.promises.access(file).then(() => true, () => false))) {
       this.fromLastRun = false;
       return;
     }

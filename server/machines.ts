@@ -9,7 +9,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokensCached, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -2843,7 +2843,7 @@ export class MachineManager {
   }
 
   private tokens(): Record<string, string> {
-    return readMachineTokens(this.tokensFile);
+    return readMachineTokensCached(this.tokensFile);
   }
 
   /**

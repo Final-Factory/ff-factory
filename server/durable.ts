@@ -5,6 +5,10 @@
 // stay beside the file, and a load that finds the file damaged falls back to the newest good version by itself.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileKey, forgetKey, statKey } from './fileStamps.ts';
+import { fileWrites } from './writeLane.ts';
+
+export { statKey };
 
 export interface DurableOptions {
   /** Older versions kept beside the file (see rotate()); 0 keeps none. Default 3. */
@@ -63,7 +67,7 @@ function sleepSync(ms: number) {
 /** Windows refuses a rename or a read for a moment while an indexer or antivirus has the file open. */
 const TRANSIENT = new Set(['EBUSY', 'EPERM', 'EACCES']);
 
-function retrySync<T>(fn: () => T, tries = 5, ms = 50): T {
+export function retrySync<T>(fn: () => T, tries = 5, ms = 50): T {
   for (let i = 1; ; i++) {
     try {
       return fn();
@@ -77,7 +81,7 @@ function retrySync<T>(fn: () => T, tries = 5, ms = 50): T {
 const mtimeOf = (p: string): number | undefined => fs.statSync(p, { throwIfNoEntry: false })?.mtimeMs;
 
 /** Make a rename in `dir` durable. Windows cannot open a directory for this (NTFS journals the rename itself). */
-function fsyncDir(dir: string) {
+export function fsyncDir(dir: string) {
   if (isWindows) return;
   let fd: number | undefined;
   try {
@@ -88,14 +92,6 @@ function fsyncDir(dir: string) {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-async function fsyncDirAsync(dir: string) {
-  if (isWindows) return;
-  const h = await fs.promises.open(dir, 'r').catch(() => undefined);
-  if (!h) return;
-  await h.sync().catch(() => undefined);
-  await h.close();
 }
 
 /**
@@ -150,7 +146,7 @@ function unlink(file: string, g: string) {
 }
 
 /** inPlace: the new bytes over the old, cut to their length, fsynced; the same file (inode, security descriptor) stays. */
-function writeOver(file: string, data: string | Buffer, mode: number) {
+function writeOver(file: string, data: string | Uint8Array, mode: number) {
   const b = typeof data === 'string' ? Buffer.from(data) : data;
   let fd: number;
   try {
@@ -187,8 +183,25 @@ function commit(file: string, tmp: string, o: DurableOptions, tries: number) {
   retrySync(() => fs.renameSync(tmp, file), tries);
 }
 
-/** Write a file so that a crash at any moment leaves either the old or the new content, never a torn or zeroed file. */
-export function writeFileDurable(file: string, data: string | Buffer, o: DurableOptions = {}) {
+/** commit, for the write lane (server/writeLane.ts), whose thread may sleep between tries. */
+export const commitDurable = (file: string, tmp: string, o: DurableOptions) => commit(file, tmp, o, 5);
+
+/**
+ * Write a file so that a crash at any moment leaves either the old or the new content, never a torn or zeroed file. It holds the
+ * thread it runs on for as long as the disk takes: what a running portal saves goes through fileWrites.write (w11167) instead.
+ */
+export function writeFileDurable(file: string, data: string | Uint8Array, o: DurableOptions = {}) {
+  // Older content still on its way would land over this one.
+  if (fileWrites.busy(file) && !fileWrites.settleFileSync(file)) throw new Error(`${path.basename(file)}: an earlier write of it is still under way`);
+  try {
+    replaceDurable(file, data, o);
+  } finally {
+    forgetKey(file);
+  }
+}
+
+/** writeFileDurable's own steps, for the write lane's thread. */
+export function replaceDurable(file: string, data: string | Uint8Array, o: DurableOptions = {}) {
   if (o.inPlace) {
     try {
       rotate(file, o.generations ?? DEFAULT_GENERATIONS, o.spacingMs ?? DEFAULT_SPACING_MS, 5, true);
@@ -284,39 +297,37 @@ export function* textPieces(text: string, size = WRITE_PIECE_CHARS): Generator<s
 }
 
 /**
- * The same, with the write and the fsync (the slow part) off the main thread. `stillWanted` is asked once the data is
- * on disk: false (a newer version was written meanwhile) drops this one. The rename runs on the main thread, so a
- * synchronous write in between cannot be overtaken by an older one; it is tried once, never slept on: a refused rename
- * throws, and the caller writes again later. Returns whether it was committed.
+ * The same, off the main thread and in the order of its writes: every step runs in the write lane (w11167, server/writeLane.ts; the
+ * rename and the older versions ran on the main thread before, and a stalled disk held it there). `stillWanted` is asked once the
+ * data is written: false (a newer version was written meanwhile) drops this one. A synchronous write of the file waits for the
+ * steps already asked, so an older one never lands over it. A refused rename throws, and the caller writes again later. Returns
+ * whether it was committed.
  */
 export async function writeFileDurableAsync(file: string, data: string | Buffer | readonly (string | Buffer)[], o: DurableOptions & { stillWanted?: () => boolean } = {}): Promise<boolean> {
   const tmp = `${file}.async.tmp`;
-  const h = await fs.promises.open(tmp, 'w', o.mode ?? 0o666);
+  // A big text goes in pieces (w6381): encoding all of it at once held the event loop 0.4 s (stall profile 2026-11-27
+  // 10:47Z: utf8Write under writeFileDurableAsync). Each piece is written whole before the next is made.
+  // w10825: when callers supply pre-encoded Buffer pieces (cached unchanged items), gather into ~1 MB Buffer chunks directly.
+  const body: Iterable<string | Buffer> =
+    typeof data === 'string' ? (data ? textPieces(data) : ['']) : Buffer.isBuffer(data) ? [data] : data.some((x) => Buffer.isBuffer(x)) ? joinedBufferPieces(data) : joinedPieces(data as readonly string[]);
   try {
-    // A big text goes in pieces (w6381): encoding all of it at once held the event loop 0.4 s (stall profile 2026-11-27
-    // 10:47Z: utf8Write under writeFileDurableAsync). Each piece is encoded and written whole before the next.
-    // w10825: when callers supply pre-encoded Buffer pieces (cached unchanged items), gather into ~1 MB Buffer chunks directly.
-    const body =
-      typeof data === 'string'
-        ? data.length > WRITE_PIECE_CHARS
-          ? textPieces(data)
-          : data
-        : Buffer.isBuffer(data)
-          ? data
-          : data.some((x) => Buffer.isBuffer(x))
-            ? joinedBufferPieces(data)
-            : joinedPieces(data as readonly string[]);
-    await h.writeFile(body);
-    await h.sync();
-  } finally {
-    await h.close();
+    let first = true;
+    for (const p of body) {
+      // A view of a bigger buffer would be sent to the thread with all of it.
+      await fileWrites.run(file, 'piece', tmp, typeof p === 'string' || p.byteLength === p.buffer.byteLength ? p : new Uint8Array(p), first, o.mode ?? 0o666);
+      first = false;
+    }
+    if (first) await fileWrites.run(file, 'piece', tmp, '', true, o.mode ?? 0o666);
+  } catch (e) {
+    void fileWrites.run(file, 'dropPieces', tmp).catch(() => undefined);
+    throw e;
   }
-  if (o.stillWanted && !o.stillWanted()) {
-    fs.rmSync(tmp, { force: true });
+  const { stillWanted, ...how } = o;
+  if (stillWanted && !stillWanted()) {
+    await fileWrites.run(file, 'dropPieces', tmp);
     return false;
   }
-  commit(file, tmp, o, 1);
-  await fsyncDirAsync(path.dirname(file));
+  await fileWrites.run(file, 'commitPieces', file, tmp, how);
   return true;
 }
 
@@ -382,6 +393,13 @@ const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date
  * and the recovery says so).
  */
 export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean } = {}): T | undefined {
+  // w11167: what this process asked to save is what it loads, on disk already or not.
+  const asked = fileWrites.pending(file)?.whole;
+  if (asked) {
+    const value: unknown = JSON.parse(asked);
+    if (!o.check?.(value)) return value as T;
+  }
+  if (fileWrites.busy(file)) fileWrites.settleFileSync(file);
   const first = readCandidate(file, o.check);
   if (first.ok) return first.value as T;
   const candidates = [...Array.from({ length: o.generations ?? DEFAULT_GENERATIONS }, (_, i) => generationPath(file, i + 1)), ...(o.extra ?? [])];
@@ -412,30 +430,21 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   return undefined;
 }
 
-/** A file's identity now (its time, size and inode), or 'missing'; a write by rename changes it. */
-export function statKey(file: string): string {
-  try {
-    const s = fs.statSync(file, { bigint: true });
-    return `${s.mtimeNs}:${s.ctimeNs}:${s.size}:${s.ino}`;
-  } catch {
-    return 'missing';
-  }
-}
-
 const cachedReads = new Map<string, { key: string; value: unknown }>();
 
 /**
- * readJsonDurable, but a file unchanged since the last read (statKey) is not read and parsed again (w8913, S2a review L7:
+ * readJsonDurable, but a file unchanged since the last read (fileKey) is not read and parsed again (w8913, S2a review L7:
  * the hub reads users.json and projects.json for every request it proxies to a cell). Each call gets its own copy, so a
  * caller may change what it gets. A write by another process (fffctl) changes the file's stat, so it is read again.
  */
 export function readJsonCached<T>(file: string, o: Parameters<typeof readJsonDurable>[1] = {}): T | undefined {
-  const before = statKey(file);
+  const before = fileKey(file);
   const hit = cachedReads.get(file);
   if (hit && hit.key === before) return structuredClone(hit.value) as T | undefined;
   const value = readJsonDurable<T>(file, o);
-  // Kept only when nothing wrote the file while it was read: else the next call reads it again.
-  if (statKey(file) === before) cachedReads.set(file, { key: before, value: structuredClone(value) });
+  // Kept only when nothing wrote the file while it was read: else the next call reads it again. (In the portal the key may be a
+  // second old, never newer than what was read: the next look then reads it once more.)
+  if (fileKey(file) === before) cachedReads.set(file, { key: before, value: structuredClone(value) });
   else cachedReads.delete(file);
   return value;
 }
@@ -650,16 +659,18 @@ export class SnapshotFile {
       if (await writeFileDurableAsync(this.file, text, { ...this.o, stillWanted: () => v > this.committed })) this.committed = v;
       this.failures = 0;
     } catch (e) {
-      this.failed(e);
+      const dir = await fileWrites.run(this.file, 'exists', path.dirname(this.file)).catch(() => true);
+      // Not when the stop's write came in between: the file has it.
+      if (v > this.committed) this.failed(e, !dir);
     } finally {
       this.writing = false;
       this.schedule();
     }
   }
 
-  private failed(e: unknown) {
+  private failed(e: unknown, gone: boolean) {
     // The folder is gone (a test's temp folder, or the data drive): nothing to retry into.
-    if (!fs.existsSync(path.dirname(this.file))) {
+    if (gone) {
       this.dirty = false;
       return;
     }
@@ -679,7 +690,7 @@ export class SnapshotFile {
       this.dirty = false;
       this.failures = 0;
     } catch (e) {
-      this.failed(e);
+      this.failed(e, !fs.existsSync(path.dirname(this.file)));
       this.schedule();
     }
   }
