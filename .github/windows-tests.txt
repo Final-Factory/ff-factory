@@ -141,4 +141,5 @@ server/w11194Worktrees.test.ts | machine/closedCloneRescue.ts, server/renameAway
 server/w11194WorktreesKept.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesHeld.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreeSiblings.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
+server/w11484TerminalWindows.test.ts | machine/terminalWindows.ts | Terminal-class windows listed and closed one by one by handle, a renamed one left, their process alive (w11484)
 server/w11194KnownFolders.test.ts | server/borrowers.ts | the folders known to hold no clone, told by their Windows paths, and a worktree in one (w11194)
