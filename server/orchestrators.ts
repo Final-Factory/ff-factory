@@ -7334,29 +7334,41 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /**
-   * w11352: remember a pull request gate run FF Factory itself cancelled (e.g. a trunk-red or mass-merge hold),
+   * w11352 / w11371: remember a pull request gate run FF Factory itself cancelled (e.g. a trunk-red or mass-merge hold),
    * before GitHub is asked to cancel it, so the CI wait stays open (keeping merge_on_green and its original queue place)
    * during the hold and after it ends, until the CI queue starts a fresh run in the normal order.
+   * Accepts an empty `ref` when GitHub omitted `pull_requests[]` on the run (resolving from open waits by `head` when
+   * available, else matching later waits by `head`).
    */
-  recordCiCancel(repo: string, cancel: { ref: string; head: string; run: number; since: string; why?: string }): void {
+  recordCiCancel(repo: string, cancel: { ref: string; head: string; run: number; attempt?: number; since: string; why?: string }): void {
     const prev = this.getCiQueue(repo);
-    const k = cancel.ref.toLowerCase();
-    const existingEntry = prev?.entries.find((e) => e.ref.toLowerCase() === k);
-    const existingCancel = prev?.cancelled?.find((x) => x.ref.toLowerCase() === k);
-    const wait = this.ciQueueWaits(repo).find((w) => w.ref.toLowerCase() === k);
+    const same = (a: string | undefined, b: string) => !!a && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+    const waits = this.ciQueueWaits(repo);
+    const resolvedRef = cancel.ref || waits.find((w) => same(w.head, cancel.head))?.ref || '';
+    const k = resolvedRef.toLowerCase();
+    const existingEntry = k ? prev?.entries.find((e) => e.ref.toLowerCase() === k) : undefined;
+    const existingCancel = prev?.cancelled?.find((x) => (k ? x.ref.toLowerCase() === k : x.run === cancel.run || (!x.ref && same(x.head, cancel.head))));
+    const wait = k ? waits.find((w) => w.ref.toLowerCase() === k) : undefined;
     const times = [existingEntry?.since, existingCancel?.since, wait?.at, cancel.since]
       .map((t) => Date.parse(t ?? ''))
       .filter((n) => Number.isFinite(n) && n > 0);
     const since = times.length ? new Date(Math.min(...times)).toISOString() : cancel.since;
+    const kept = (prev?.cancelled ?? []).filter((x) => {
+      if (x.run === cancel.run) return false;
+      if (k && x.ref.toLowerCase() === k) return false;
+      if (!x.ref && same(x.head, cancel.head)) return false;
+      return true;
+    });
     const s: CiQueueState = {
       ...prev,
       entries: prev?.entries ?? [],
       cancelled: [
-        ...(prev?.cancelled ?? []).filter((x) => x.ref.toLowerCase() !== k),
+        ...kept,
         {
-          ref: cancel.ref,
+          ref: resolvedRef,
           head: cancel.head,
           run: cancel.run,
+          ...(cancel.attempt !== undefined ? { attempt: cancel.attempt } : {}),
           since,
           at: this.now().toISOString(),
           ...(cancel.why ? { why: cancel.why } : {}),

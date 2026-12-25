@@ -3785,6 +3785,8 @@ export interface CiQueueEntry {
   lastError?: string;
   /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
   asked?: 'rerun' | 'merged';
+  /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
+  attempt?: number;
 }
 
 /**
@@ -3800,6 +3802,8 @@ export interface CiQueueCancel {
   at: string;
   /** w11352: why FF Factory cancelled it: 'queue' (absent) or a CI hold's id (e.g. 'ffu-trunk-5'). */
   why?: string;
+  /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
+  attempt?: number;
 }
 
 /** w9702: a repo's CI queue state (AppSettings.ciQueue). */

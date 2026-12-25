@@ -345,29 +345,52 @@ export function placeOf(s: CiQueueState | undefined, ref: string, head: string |
 /** How long a run the queue cancelled is remembered after its last hold back (w10624). */
 export const CANCEL_MEMORY_MS = 7 * 24 * 60 * 60_000;
 
-/** w10624: the queue's own cancel of `ref`'s run at `head`, not started again since; undefined: it cancelled none there. */
+/** w10624 / w11371: the queue's (or a hold's) own cancel of `ref`'s run at `head`, not started again since; matches empty `ref` (runs whose pull_requests[] was empty) by `head`. */
 export function cancelOf(s: CiQueueState | undefined, ref: string, head: string | undefined): CiQueueCancel | undefined {
-  return head ? s?.cancelled?.find((x) => x.ref.toLowerCase() === ref.toLowerCase() && sameSha(x.head, head)) : undefined;
+  if (!head) return undefined;
+  const k = ref.toLowerCase();
+  return (
+    s?.cancelled?.find((x) => x.ref.toLowerCase() === k && sameSha(x.head, head)) ??
+    s?.cancelled?.find((x) => !x.ref && sameSha(x.head, head))
+  );
 }
 
 /** The held-back entry a remembered cancel stands for. */
-export function entryOf(x: CiQueueCancel): CiQueueEntry {
-  return { ref: x.ref, head: x.head, run: x.run, since: x.since, why: x.why ?? 'queue' };
+export function entryOf(x: CiQueueCancel, ref?: string): CiQueueEntry {
+  return {
+    ref: x.ref || ref || '',
+    head: x.head,
+    run: x.run,
+    since: x.since,
+    why: x.why ?? 'queue',
+    ...(x.attempt !== undefined ? { attempt: x.attempt } : {}),
+  };
 }
 
 /**
- * w11352: whether a cancelled CI reading (`cancelId`, e.g. `runs:5003/1`) matches the run FF Factory cancelled (`run`).
- * Returns true when `run` is 0 (`lostHold`) or `cancelId` carries no run IDs (statusCheckRollup or tests); returns false
- * when `cancelId` names specific run IDs and none of them is `run` (a different run on the same head cancelled by a person or time limit).
+ * w11352 / w11371: whether a cancelled CI reading (`cancelId`, e.g. `runs:5003/1`) matches the run (and attempt) FF Factory
+ * cancelled (`run`, `attempt`). Returns true when `run` is 0 (`lostHold`) or `cancelId` carries no run IDs (statusCheckRollup
+ * or tests); returns false when `cancelId` names specific run IDs and the newest run is not `run`, or when `attempt` is
+ * recorded and a later attempt (`> attempt`, e.g. a person's re-run that hit a time limit or was cancelled) ran.
  */
-export function matchesCancelledRun(run: number, cancelId: string | undefined): boolean {
+export function matchesCancelledRun(run: number, cancelId: string | undefined, attempt?: number): boolean {
   if (!run || !cancelId?.startsWith('runs:')) return true;
-  const ids = cancelId
+  const parsed = cancelId
     .slice(5)
     .split(',')
-    .map((part) => Number(part.split('/')[0]))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  return !ids.length || Math.max(...ids) === run;
+    .map((part) => {
+      const [idStr, attStr] = part.split('/');
+      return { id: Number(idStr), att: Number(attStr) || 1 };
+    })
+    .filter((x) => Number.isFinite(x.id) && x.id > 0);
+  if (!parsed.length) return true;
+  const maxId = Math.max(...parsed.map((x) => x.id));
+  if (maxId !== run) return false;
+  if (attempt !== undefined) {
+    const maxAtt = Math.max(...parsed.filter((x) => x.id === run).map((x) => x.att));
+    if (maxAtt > attempt) return false;
+  }
+  return true;
 }
 
 export function sameSha(a: string, b: string): boolean {

@@ -65,6 +65,8 @@ const PR_FILES_CACHE_MAX = 500;
 
 /** How often the org's runner groups are read for runners reserved from pull requests (they change by hand, rarely). */
 export const RESERVED_READ_MS = 30 * 60_000;
+/** w11371: if a CiQueueWatch tick stays busy longer than this (e.g. hung GitHub call), log and self-recover. */
+export const QUEUE_STUCK_MS = 5 * 60_000;
 
 const iso = (t: number) => new Date(t).toISOString();
 /** w10856: GitHub's refusal of a second start: the branch moved off the head named (update-branch), or the run runs already. */
@@ -77,6 +79,10 @@ const started = (e: CiQueueEntry) => {
 export class CiQueueWatch {
   private lastLook = new Map<string, number>();
   private busy = false;
+  private busySince = 0;
+  private busyRepo?: string;
+  private slowLoggedAt = 0;
+  private tickGen = 0;
   /** w10845: the looks of each repo that failed in a row (fail open once they did for QUEUE_STALE_MS). */
   private failing = new Map<string, QueueFailing>();
   /** w10845: the repos whose saved state this process has checked against the ledger's CI waits (once, at its first look). */
@@ -114,13 +120,30 @@ export class CiQueueWatch {
   }
 
   async tick(): Promise<void> {
-    if (this.busy) return;
+    const startNow = this.now();
+    if (this.busy) {
+      const elapsed = startNow - this.busySince;
+      if (elapsed >= QUEUE_STUCK_MS) {
+        this.log(`WARNING: look on ${this.busyRepo ?? 'unknown'} stuck for ${Math.round(elapsed / 60_000)} min; recovering`);
+        this.busy = false;
+      } else {
+        if (elapsed >= 2 * QUEUE_LOOK_MS && startNow - this.slowLoggedAt >= 2 * QUEUE_LOOK_MS) {
+          this.log(`look on ${this.busyRepo ?? 'unknown'} still running after ${Math.round(elapsed / 60_000)} min`);
+          this.slowLoggedAt = startNow;
+        }
+        return;
+      }
+    }
+    const gen = ++this.tickGen;
     this.busy = true;
+    this.busySince = startNow;
+    this.slowLoggedAt = 0;
     try {
       for (const c of this.repos()) {
         const now = this.now();
         if (now - (this.lastLook.get(c.repo) ?? 0) < QUEUE_LOOK_MS - 5_000) continue;
         this.lastLook.set(c.repo, now);
+        this.busyRepo = c.repo;
         try {
           await this.look(c);
           this.failing.delete(c.repo);
@@ -131,7 +154,10 @@ export class CiQueueWatch {
         }
       }
     } finally {
-      this.busy = false;
+      if (this.tickGen === gen) {
+        this.busy = false;
+        this.busyRepo = undefined;
+      }
     }
   }
 
@@ -143,19 +169,25 @@ export class CiQueueWatch {
     const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
     if (!c || c.queue.mode !== 'on') return undefined;
     const s = this.d.ledger.getCiQueue(c.repo);
-    if (!queueAlive(this.failing.get(c.repo))) return undefined;
+    const alive = queueAlive(this.failing.get(c.repo));
+    const paused = this.d.ledger.ciQueuePaused(c.repo);
+    if (!alive && !paused) return undefined;
     const h = head || read?.head;
     const order = (this.orders.get(c.repo) ?? []).map((x) => x.ref);
     const p = placeOf(s, ref, h, order.length ? order : undefined);
     if (!p) {
-      // w10624 / w11352: no entry, but FF Factory (the queue or a trunk hold) cancelled this very run (its wait went and
-      // was set again, or moved to another grouped request): the next look re-queues it. A different run on the same head
-      // cancelled by a person or time limit does not match and wakes its worker.
+      // w10624 / w11352 / w11371: no entry, but FF Factory (the queue or a trunk/mass-merge hold) cancelled this very run
+      // (its wait went and was set again, moved to another grouped request, or was set after the cancel): the next look
+      // re-queues it. A different run or later attempt on the same head cancelled by a person or time limit does not match
+      // and wakes its worker.
       const x = read?.cancelled ? (cancelOf(s, ref, h) ?? this.lostHold(c, s, ref, h)) : undefined;
-      return x && matchesCancelledRun(x.run, read?.cancelId) ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x) }) : undefined;
+      if (!x) return undefined;
+      if (!alive && (!x.why || x.why === 'queue')) return undefined;
+      return matchesCancelledRun(x.run, read?.cancelId, x.attempt) ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x, ref) }) : undefined;
     }
+    if (!alive && (!p.entry.why || p.entry.why === 'queue')) return undefined;
     if (p.entry.conflict) return undefined;
-    if (read?.cancelled && !matchesCancelledRun(p.entry.run, read.cancelId)) return undefined;
+    if (read?.cancelled && !matchesCancelledRun(p.entry.run, read.cancelId, p.entry.attempt)) return undefined;
     // Held back: its run reads cancelled. Admitted: the re-run or the merged head's run may not be read yet. w10890: a read
     // that failed says nothing against the queue's own cancel, so a held-back wait stays one (two failed backstop reads 15
     // min apart read as "could not read CI for 15 min" and cleared it).
@@ -266,10 +298,17 @@ export class CiQueueWatch {
       }
     }
     this.prevInProgress.set(c.repo, curInProg);
-    const running = (head: string) => gate.some((r) => r.status === 'in_progress' && r.head_sha && sameSha(r.head_sha, head));
+    // w11371: a hold (`why && why !== 'queue'`) cancels in-progress runs, which stay `in_progress` for ~15-90s while the
+    // runner tears down; never let that dying run wipe its own cancel record. A queue cancel (`why === 'queue'` / absent)
+    // only cancels queued runs, so if that run is `in_progress` the cancel was refused and it started (w10624).
+    const sameCancelledRun = (r: ActionsRun, run?: number, attempt?: number) =>
+      !!run && r.id === run && (attempt === undefined || (r.run_attempt ?? 1) <= attempt);
+    const isHoldCancel = (why?: string) => !!why && why !== 'queue';
+    const runningOther = (head: string, run?: number, attempt?: number, why?: string) =>
+      gate.some((r) => r.status === 'in_progress' && r.head_sha && sameSha(r.head_sha, head) && !(isHoldCancel(why) && sameCancelledRun(r, run, attempt)));
     const forget = (ref: string) => (s.cancelled = s.cancelled!.filter((x) => x.ref.toLowerCase() !== ref.toLowerCase()));
-    // w10624: the runs the queue cancelled, kept past their entry until they run again.
-    s.cancelled = (prev?.cancelled ?? []).filter((x) => now - Date.parse(x.at) < CANCEL_MEMORY_MS && !running(x.head));
+    // w10624 / w11371: the runs the queue or a hold cancelled, kept past their entry until they run again.
+    s.cancelled = (prev?.cancelled ?? []).filter((x) => now - Date.parse(x.at) < CANCEL_MEMORY_MS && !runningOther(x.head, x.run, x.attempt, x.why));
     // A held-back run that is running was started by someone else, or its cancel never landed: nothing is held back.
     if (!dry && !this.checked.has(c.repo)) await this.restoreLost(gh, c, s, now);
     const waits = this.d.ledger.ciQueueWaits(c.repo);
@@ -296,11 +335,19 @@ export class CiQueueWatch {
         this.d.ledger.putCiQueue(c.repo, s);
       }
     }
-    s.entries = s.entries.filter((e) => e.admittedAt || !running(e.head));
+    s.entries = s.entries.filter((e) => e.admittedAt || !runningOther(e.head, e.run, e.attempt, e.why));
     for (const e of s.entries) {
       if (e.admittedAt || e.conflict) continue;
       forget(e.ref);
-      s.cancelled.push({ ref: e.ref, head: e.head, run: e.run, since: e.since, at: iso(now), ...(e.why && e.why !== 'queue' ? { why: e.why } : {}) });
+      s.cancelled.push({
+        ref: e.ref,
+        head: e.head,
+        run: e.run,
+        ...(e.attempt !== undefined ? { attempt: e.attempt } : {}),
+        since: e.since,
+        at: iso(now),
+        ...(e.why && e.why !== 'queue' ? { why: e.why } : {}),
+      });
     }
     // 1. Admitted entries: the merged head is picked up, a run seen started ends the entry, one never seen is dropped.
     for (const e of [...s.entries]) {
@@ -325,7 +372,7 @@ export class CiQueueWatch {
       if (w.head) continue;
       const k = w.ref.toLowerCase();
       if (headOf.has(k)) continue;
-      const known = s.entries.some((e) => e.ref.toLowerCase() === k && !e.conflict) || s.cancelled.some((x) => x.ref.toLowerCase() === k);
+      const known = s.entries.some((e) => e.ref.toLowerCase() === k && !e.conflict) || s.cancelled.some((x) => !x.ref || x.ref.toLowerCase() === k);
       if (!known) continue;
       const h = (await prHead(gh, c, w.pr).catch(() => undefined))?.head;
       if (h) headOf.set(k, h);
@@ -341,10 +388,12 @@ export class CiQueueWatch {
     for (const w of waits) {
       const wh = waitHead(w);
       let e = s.entries.find((x) => x.ref.toLowerCase() === w.ref.toLowerCase());
-      // w10624 / w11352: a wait set again (or moved to another grouped request) on a head whose run FF Factory cancelled gets its entry back, at the place of its first wait.
-      const mine = !dry && !e && !running(wh ?? '') ? cancelOf(s, w.ref, wh) : undefined;
+      // w10624 / w11352 / w11371: a wait set again (or moved to another grouped request, or set after cancel) on a head whose
+      // run FF Factory cancelled gets its entry back, at the place of its first wait.
+      const found = !dry && !e ? cancelOf(s, w.ref, wh) : undefined;
+      const mine = found && !runningOther(wh ?? '', found.run, found.attempt, found.why) ? found : undefined;
       if (mine) {
-        e = entryOf(mine);
+        e = entryOf(mine, w.ref);
         s.entries.push(e);
         this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why} cancelled run ${e.run})`);
       }
