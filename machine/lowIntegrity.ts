@@ -1015,7 +1015,14 @@ export function isReadOnlyCopy(icaclsOut: string): boolean {
  * The PowerShell that locks a new copy in one call (w5904): the read-only access list (readOnlyGrants' entries, the
  * account by the daemon's own SID) and the Low label are set together by SetNamedSecurityInfoW, on the `.part` while it
  * is still Medium, so a Low worker never sees it labelled Low and writable: icacls sets them in two calls, and a write
- * handle or an entry a worker adds between them survives the second (measured by w5904 on BEAST). Prints `ok` or
+ * handle or an entry a worker adds between them survives the second (measured by w5904 on BEAST).
+ *
+ * w11516: setting a mandatory label needs WRITE_OWNER on `.part`, which a fresh root on a drive whose ACL grants only
+ * Authenticated Users:(M) (e.g. BEAST's F:\ff-wingman\tools\low) does not inherit, so SetNamedSecurityInfoW returns
+ * ERROR_ACCESS_DENIED (5). Because the daemon owns `.part`, it still has implicit WRITE_DAC: while `.part` is still
+ * Medium, Grant sets a protected DACL giving `$sid`, SYSTEM and Administrators Full (FA, which includes WRITE_OWNER) and
+ * Set is retried immediately — still zero window where `.part` is Low and writable. Prints `ok` (plus `granted` on a
+ * second line when Grant was needed so the caller can also grant Full on `tools/low` for FILE_DELETE_CHILD) or
  * `err <win32 error>`. Exported for tests.
  */
 export function lockCopyScript(p: string): string {
@@ -1036,11 +1043,21 @@ export function lockCopyScript(p: string): string {
     // DACL (0x4) + LABEL (0x10) + PROTECTED_DACL (0x80000000): one call, no inherited entries.
     '      return SetNamedSecurityInfoW(path, 1, 0x80000014, IntPtr.Zero, IntPtr.Zero, dacl, sacl); } finally { LocalFree(sd); }',
     '  }',
+    '  public static uint Grant(string path, string sddl) {',
+    '    IntPtr sd; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, IntPtr.Zero)) return (uint)Marshal.GetLastWin32Error();',
+    '    try { bool p, d; IntPtr dacl;',
+    '      if (!GetSecurityDescriptorDacl(sd, out p, out dacl, out d)) return (uint)Marshal.GetLastWin32Error();',
+    // DACL (0x4) + PROTECTED_DACL (0x80000000): Medium stays Medium while granting WRITE_OWNER via implicit WRITE_DAC.
+    '      return SetNamedSecurityInfoW(path, 1, 0x80000004, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero); } finally { LocalFree(sd); }',
+    '  }',
     '}',
     '"@',
     '$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-    "$r = [FfLock]::Set(" + psqLock(p) + ", \"D:P(A;;0x1200a9;;;OW)(A;;0x1200a9;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)S:(ML;;NW;;;LW)\")",
-    "if ($r -eq 0) { 'ok' } else { 'err ' + $r }",
+    '$sddl = "D:P(A;;0x1200a9;;;OW)(A;;0x1200a9;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)S:(ML;;NW;;;LW)"',
+    `$r = [FfLock]::Set(${psqLock(p)}, $sddl)`,
+    '$g = $false',
+    `if ($r -eq 5 -and [FfLock]::Grant(${psqLock(p)}, "D:P(A;;FA;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)") -eq 0) { $g = $true; $r = [FfLock]::Set(${psqLock(p)}, $sddl) }`,
+    "if ($r -eq 0) { 'ok'; if ($g) { 'granted' } } else { 'err ' + $r }",
   ].join('\n');
 }
 
@@ -1309,13 +1326,31 @@ export class LowCopies {
       // cannot open it for writing), and only then its name. icacls' two calls are the fallback, with a WARNING.
       const ps = yield powershell(lockCopyScript(part));
       const locked = ps.code === 0 && /^ok$/m.test(ps.stdout);
-      if (!locked) this.say(`worker integrity: WARNING: could not lock the Low copy ${copy} in one call (${(ps.stderr || ps.stdout).trim().slice(-200) || 'no answer'}); labelled and made read-only in two, so a Low worker may write it in between (w5904)`);
+      // w11516: when the lock needed a self-grant on `.part` for WRITE_OWNER, `tools/low` itself also lacks Full
+      // (FILE_DELETE_CHILD), without which later daemon runs could not delete read-only copies (OWNER RIGHTS:(RX)).
+      let dirNeedsFull = locked && /^granted$/m.test(ps.stdout);
+      if (!locked) {
+        // w11516: prefer `err <n>` from stdout over PowerShell CLIXML progress noise in stderr.
+        const why = /^err \d+/m.exec(ps.stdout)?.[0] || (ps.stderr || ps.stdout).trim().slice(-200) || 'no answer';
+        this.say(`worker integrity: WARNING: could not lock the Low copy ${copy} in one call (${why}); labelled and made read-only in two, so a Low worker may write it in between (w5904)`);
+      }
       fs.renameSync(part, copy);
       let g: Ran | undefined;
       if (!locked) {
-        const r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
+        let r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
+        if (r.code !== 0 && this.account && /access is denied/i.test(r.stderr + r.stdout)) {
+          const full = yield { cmd: 'icacls', args: [copy, '/grant', `${this.account}:F`] };
+          if (full.code === 0) {
+            dirNeedsFull = true;
+            r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
+          }
+        }
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-300));
         g = this.account ? (yield { cmd: 'icacls', args: [copy, ...readOnlyGrants(this.account)] }) : undefined;
+      }
+      if (dirNeedsFull && this.account && !this.folderOpen) {
+        const dg = yield { cmd: 'icacls', args: [dir, '/grant', `${this.account}:(OI)(CI)F`] };
+        if (dg.code === 0) this.say(`worker integrity: gave ${this.account} Full on ${dir}, which setting labels and removing read-only copies needs (WRITE_OWNER, FILE_DELETE_CHILD) (w11516)`);
       }
       const now = yield { cmd: 'icacls', args: [copy] };
       if (now.code !== 0 || !isExplicitLow(now.stdout)) throw new Error(`it is not labelled Low (${(now.stderr || now.stdout).trim().slice(-200)})`);
