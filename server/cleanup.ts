@@ -3777,12 +3777,14 @@ export class CleanupRunner {
       let notice: string | undefined;
       // w6551: free space is read again when the pass ends, after the slow steps (stale scan, consumers), so a pass of
       // 52 min never reports the figure it started with.
+      let softNow = softFreeBytes(s.softFreeGB, undefined);
       const reread = async () => {
         const again = await this.volumes();
         if (again.free === undefined) return;
         summary.freeBytes = again.free;
         if (again.path) summary.freePath = again.path;
-        summary.belowSoft = again.free < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
+        softNow = softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
+        summary.belowSoft = again.free < softNow;
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
       await reread();
@@ -3790,7 +3792,9 @@ export class CleanupRunner {
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
         summary.consumers = await after1('consumers', () => this.d.consumers());
         await reread(); // the consumer scan can be slow too
-        if (summary.belowSoft) {
+        if (summary.belowSoft && (summary.freeBytes ?? 0) + settlingBytes(summary) >= softNow) {
+          // w10337: a released slot's target goes within minutes: no notice yet. Should it stay, the next pass sends it.
+        } else if (summary.belowSoft) {
           this.noticeAt = this.now();
           notice = describeShortfall(summary);
         } else this.noticeAt = 0;
@@ -3890,6 +3894,14 @@ const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
  */
 const volumeOf = (s: CleanupSummary) => (s.freePath ? ` (the volume of ${s.freePath}, the fullest one watched)` : '');
 
+/**
+ * w10337: an ffu slot's target kept only for its settle time, by the floor step or by the cap rule (which names the slot's holder or
+ * a running program before "written" when it has one). On m3 (2026-12-25 18:57Z) the cap rule's wording was read as a warm cache "that
+ * must NOT be trimmed", and the notice asked for a person 78 s before clean-up took the 24.3 GB. A nested target's words do not count.
+ */
+const SETTLING = /cargo target kept: (?:written or released |over the [\d.]+ GB cap after its stale units, written )/;
+const settlingBytes = (s: CleanupSummary) => (s.held ?? []).filter((h) => SETTLING.test(h.why)).reduce((n, h) => n + h.bytes, 0);
+
 /** The notice text: what the pass freed, how far below the soft threshold it still is, and what holds the space. */
 export function describeShortfall(s: CleanupSummary): string {
   const free = s.freeBytes === undefined ? '?' : gb(s.freeBytes);
@@ -3910,14 +3922,16 @@ export function describeShortfall(s: CleanupSummary): string {
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
   // w10337: a released build slot kept only for its settle time is no warm cache: clean-up takes it within minutes.
   // Nor is a slot target without cargo's tag, which the rules do not judge or only list, or one kept for git work in it.
-  const warm = (s.held ?? []).filter((h) => !/kept: written or released |kept: it has no CACHEDIR\.TAG|kept: a git repo in it |warn-only \(ffuUntaggedTargetMode/.test(h.why));
+  const warm = (s.held ?? []).filter((h) => !SETTLING.test(h.why) && !/kept: it has no CACHEDIR\.TAG|kept: a git repo in it |warn-only \(ffuUntaggedTargetMode/.test(h.why));
   const heldBytes = warm.reduce((n, h) => n + h.bytes, 0);
   const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
   const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);
+  const settling = settlingBytes(s);
+  const soon = settling ? ` ${gb(settling)} of it is the cargo target of released FFU build slots, which clean-up takes by itself minutes after their last use: file nothing for that.` : '';
   const action = warmOnly
     ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${warm.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
     : ` What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${volumeOf(s)}${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${volumeOf(s)}${readAt}, below the soft threshold of ${s.softFreeGB} GB.${soon}${action}${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */

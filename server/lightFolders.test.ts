@@ -665,6 +665,19 @@ test('w10895: a folder above the limit that is in use stays with its number, and
   assert.deepEqual(r.sbs.map((sb) => r.k.p.lightKept('pc', sb)?.why), ['w8: its process runs', 'w9: a message to it is queued', 'w10: it worked in the last 30 min']);
 });
 
+test('w10337: an idle process that keeps its folder says how long it is idle and what keeps the early release from it', async () => {
+  const at = (min: number, over: Partial<SessionInfo> = {}) => ({ ...idle, lastActivityAt: iso(NOW - min * MIN), ...over });
+  const r = early([[6, at(11)], [7, at(49, { wakeAt: iso(NOW + 20 * MIN) })], [8, at(49, { lightRetiredAt: iso(NOW - 60 * MIN) })], [9, at(49, { queuedSend: {} as SessionInfo['queuedSend'] })]], 1, 'on');
+  await r.pass(); // one minute on
+  assert.deepEqual(r.stopped, []);
+  assert.deepEqual(r.sbs.map((sb) => r.k.p.lightKept('pc', sb)?.why), [
+    'w6: its process runs, idle for 12 min: it worked in the last 30 min',
+    'w7: its process runs, idle for 50 min: its check-in is due soon',
+    'w8: its process runs, idle for 50 min: it lost a folder in the last hours',
+    'w9: its process runs, idle for 50 min',
+  ]);
+});
+
 test('w10895: a worker that lost its folder in the last hours keeps the next one within the limit, and goes last over it', async () => {
   const lately = { lightRetiredAt: iso(NOW - 60 * MIN) };
   const within = numbered([[9, lately]], 4);

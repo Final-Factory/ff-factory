@@ -2357,7 +2357,7 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   if (judgeHandOver(d, st, { size, freeGB, measuredGB }).fits) return out;
   for (const s of left) {
     const v = judgeHandOver(d, st, { slot: s, size, freeGB, measuredGB });
-    if (!v.fits) out.set(s.id, { waits: 'disk', why: `a build on another branch waits for disk: ${v.text}` });
+    if (!v.fits) out.set(s.id, { waits: 'disk', why: `a build on another branch waits for disk: ${v.text}; under the FFU floor, clean-up takes a released slot's target by itself minutes after its last use` });
   }
   return out;
 }

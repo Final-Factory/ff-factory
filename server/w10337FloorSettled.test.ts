@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describeShortfall, runCleanup, type CleanupGuard } from './cleanup.ts';
+import { CleanupRunner, describeShortfall, runCleanup, type CleanupGuard } from './cleanup.ts';
 import { ffuFloorStepOf } from './ffuFloor.ts';
 import * as leftovers from './installLeftovers.ts';
 import { cleanupPass } from './staleOutput.ts';
@@ -74,4 +74,49 @@ test('w10337: the low-disk notice does not call a released slot kept for its set
   const notice = (why: string) => describeShortfall({ removed: 0, freedBytes: 0, freeBytes: 14 * GB, softFreeGB: 20, held: [{ path: '/ffw/ffu-sandboxes/slot2/target', bytes: 21 * GB, why: `an ffu slot's cargo target kept: ${why}` }] } as unknown as Parameters<typeof describeShortfall>[0]);
   assert.doesNotMatch(notice('written or released 3 min ago, within the settle time'), /must NOT be trimmed/);
   assert.match(notice('held by running or resumable worker abc'), /must NOT be trimmed/);
+});
+
+const CAP = "an ffu slot's cargo target kept: over the 16 GB cap after its stale units, ";
+const NESTED = "; an ffu slot's nested cargo target compat-base kept: written 38 min ago, within its settle time of 60 min";
+
+test('w10337: m3 25 Dec 18:57Z: a released slot over the cap, written minutes ago, is no warm cache in the notice', () => {
+  const notice = (why: string) => describeShortfall({ removed: 0, freedBytes: 0, freeBytes: 18 * GB, softFreeGB: 60, held: [{ path: '/ffw/ffu-sandboxes/slot1/target', bytes: 24.3 * GB, why }] } as unknown as Parameters<typeof describeShortfall>[0]);
+  const released = notice(`${CAP}written 5 min ago, within the settle time${NESTED}`);
+  assert.doesNotMatch(released, /must NOT be trimmed/);
+  assert.match(released, /24\.3 GB of it is the cargo target of released FFU build slots, which clean-up takes by itself/);
+  for (const why of [`${CAP}held by running or resumable worker abc, written 5 min ago, within the settle time`, `an ffu slot's cargo target kept: a running process names it (pid 1: x)${NESTED}`]) {
+    assert.match(notice(why), /must NOT be trimmed/, why);
+    assert.doesNotMatch(notice(why), /released FFU build slots/, why);
+  }
+});
+
+test('w10337: the cap rule names the holder of a slot that has one, so a held target never reads as released', async (t) => {
+  const c = m3(t);
+  c.at(1, 1);
+  const o = { low: true, settings: { ffuSlotTargetCapGB: 1e-9 } };
+  const why = async (inUse: string[]) => (await plan(c.root, { ...o, procs: [{ pid: 1, ppid: 0, cmd: '/sbin/init' }], inUse })).held?.find((h) => rel(c.root, h.path) === 'ffu-sandboxes/slot1/target')?.why ?? '';
+  assert.match(await why([path.join(c.root, 'tmp', 'ffa-cbb75b1e')]), /after its stale units, held by running or resumable worker cbb75b1e, written 2 min ago/);
+  assert.match(await why([]), /after its stale units, written 2 min ago/);
+});
+
+test('w10337: no notice while a released target covers what is short; the next pass sends it if the space is still short', async () => {
+  let now = Date.parse('2026-12-25T18:57:00Z');
+  let bytes = 24 * GB;
+  const notices: string[] = [];
+  const r = new CleanupRunner({
+    settings: () => ({ everyMinutes: 60, softFreeGB: 20 }),
+    diskPaths: () => ['/ffw'],
+    statfs: async () => ({ free: 18 * GB, total: 400 * GB }),
+    pass: async () => ({ removed: [], failed: [], bytes: 0, held: bytes ? [{ path: '/ffw/ffu-sandboxes/slot1/target', bytes, why: `${CAP}written 5 min ago, within the settle time` }] : [] }),
+    consumers: async () => [],
+    log: () => undefined,
+    done: (_s, n) => void (n && notices.push(n)),
+    now: () => now,
+  });
+  await r.tick();
+  assert.deepEqual(notices, []);
+  bytes = GB;
+  now += 15 * MIN;
+  await r.tick();
+  assert.equal(notices.length, 1, 'too small to cover it');
 });
