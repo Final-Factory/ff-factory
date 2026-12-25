@@ -6,7 +6,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { installedSdkVersion, resolveSdkBinary, runClaudeSmoke, type ClaudeSmokeResult } from './claudeSmoke.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
 
@@ -198,11 +199,9 @@ export class ClaudeSdkUpdater {
   }
 
   private save(): void {
-    try {
-      writeJsonDurable(this.file, this.state);
-    } catch (e) {
-      this.log(`could not save state: ${(e as Error).message}`);
-    }
+    saveJsonSoon(this.file, this.state, {}, (e) => {
+      this.log(`could not save state: ${e.message}`);
+    });
   }
 
   private record(ev: ClaudeSdkUpdateEvent): void {

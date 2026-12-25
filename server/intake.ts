@@ -77,7 +77,8 @@ import { nextDaily } from './timers.ts';
 import type { NightlyReviewSettings, NightlyRunSettings } from './intakeRules.ts';
 import { isOpen } from './work.ts';
 import { linkedClosed, linkedDone, mergeCandidates, mergedBy, mergedText, parseLog, prNumberOf, type MergeRecord } from './mergedIntake.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { escalationCatchUp, escalationRef, fixLearnable, fixedByPr, followed, reportFixesOf, reportIdsOf, reportLines, reportObsoletesOf, reportSweep, type BoardWatch, type CatchUpLine, type ReportFix, type ReportObsolete, type ReportSweep } from './boardFollow.ts';
 import type { IntakeEntry, IntakeSummary, MaxEvent, NightlyNight, NightlyReview, ProviderConversation, ProviderConversationView, WorkAutoClosed, WorkItem, WorkSource, WorkSourceKind } from '../shared/types.ts';
@@ -320,12 +321,9 @@ export class IntakeManager {
   flush() {
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('intake: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('intake: could not save its state:', e.message);
+    });
   }
 
   private changed() {

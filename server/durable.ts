@@ -25,6 +25,8 @@ export interface DurableOptions {
    * that readJsonDurable heals from `.1`: the old or the new content, as with the rename.
    */
   inPlace?: boolean;
+  /** Create the file's parent folder before writing (w11383: runs on the write lane, off the event loop). */
+  ensureDir?: boolean;
 }
 
 /** A data file found damaged at load, and what was done about it. */
@@ -202,6 +204,7 @@ export function writeFileDurable(file: string, data: string | Uint8Array, o: Dur
 
 /** writeFileDurable's own steps, for the write lane's thread. */
 export function replaceDurable(file: string, data: string | Uint8Array, o: DurableOptions = {}) {
+  if (o.ensureDir) fs.mkdirSync(path.dirname(file), { recursive: true });
   if (o.inPlace) {
     try {
       rotate(file, o.generations ?? DEFAULT_GENERATIONS, o.spacingMs ?? DEFAULT_SPACING_MS, 5, true);

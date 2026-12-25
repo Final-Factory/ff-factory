@@ -7,7 +7,8 @@ import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
-import { isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { isObject, readJsonDurable, type Check } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -547,7 +548,9 @@ export class AttachmentStore {
   }
 
   private save() {
-    writeJsonDurable(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+    saveJsonSoon(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 }, (e) => {
+      console.warn('attachments: could not save index:', e.message);
+    });
   }
 }
 

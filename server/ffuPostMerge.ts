@@ -36,7 +36,8 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import type { Identity } from './identity.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
@@ -307,12 +308,9 @@ export class FfuPostMergeWatch {
     this.data.seen = this.data.seen.slice(-KEEP_SEEN);
     this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
     this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('ffu post-merge: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('ffu post-merge: could not save its state:', e.message);
+    });
   }
 
   /** What one look did, a line each (for the tests and the log). */

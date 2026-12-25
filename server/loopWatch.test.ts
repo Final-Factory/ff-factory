@@ -1,6 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LOOP_BEAT_MS, LOOP_DIAG_MS, LOOP_SUMMARY_MS, LoopWatch, PageBeat, beatWasLate, formatBlockResources, linkBeat, loopLabel, loopRun, parsePsi, readLinuxPsi, type BlockResourceSnapshot } from './loopWatch.ts';
+import {
+  LOOP_BEAT_MS,
+  LOOP_DIAG_MS,
+  LOOP_SUMMARY_MS,
+  LoopWatch,
+  PageBeat,
+  beatWasLate,
+  formatBlockResources,
+  formatTopDiskIo,
+  linkBeat,
+  loopLabel,
+  loopRun,
+  parseProcIo,
+  parsePsi,
+  readLinuxPsi,
+  type BlockResourceSnapshot,
+  type ProcIoSnapshot,
+} from './loopWatch.ts';
 
 test('w1377: beatWasLate tells a timer the event loop held up from one on time', () => {
   assert.equal(beatWasLate(20_000, 0, 20_000), false, 'on time');
@@ -218,7 +235,7 @@ test('w11383: a block of 5 s or more logs process CPU, major faults, context swi
     { userCpuUs: 3_250_000, sysCpuUs: 34_100_000, majorFaults: 15, voluntaryCtx: 165, involuntaryCtx: 210, psi: { cpu: { someUs: 140_000 }, memory: { someUs: 525_000, fullUs: 205_000 }, io: { someUs: 65_000, fullUs: 20_000 } } },
   ];
   let idx = 0;
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: () => snaps[Math.min(idx++, snaps.length - 1)] });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: () => snaps[Math.min(idx++, snaps.length - 1)], sampleProcIo: null });
   t += LOOP_BEAT_MS;
   w.beat();
   t += LOOP_BEAT_MS + (LOOP_DIAG_MS - 2000);
@@ -239,4 +256,64 @@ test('w11383: a block of 5 s or more logs process CPU, major faults, context swi
     { userCpuUs: 600_000, sysCpuUs: 500_000, majorFaults: 4, voluntaryCtx: 20, involuntaryCtx: 8 },
   );
   assert.equal(noPsi, 'event loop: resources over 6.0 s block: user 0.50 s, sys 0.30 s, majflt 4, ctx 10 vol/3 invol');
+});
+
+test('w11383: parseProcIo, formatTopDiskIo, and >=5s block line name top disk I/O processes', () => {
+  assert.deepEqual(
+    parseProcIo('rchar: 999999\nwchar: 888888\nread_bytes: 524288000\nwrite_bytes: 12582912\ncancelled_write_bytes: 0\n'),
+    { readBytes: 524288000, writeBytes: 12582912 },
+  );
+  assert.equal(parseProcIo('not io text'), undefined);
+
+  const before: ProcIoSnapshot = {
+    at: 1000,
+    unreadable: 40,
+    procs: new Map([
+      [100, { pid: 100, comm: 'node-portal', readBytes: 10 * 1048576, writeBytes: 1 * 1048576 }],
+      [200, { pid: 200, comm: 'idle-proc', readBytes: 500, writeBytes: 500 }],
+      [300, { pid: 300, comm: 'old-cmd', readBytes: 50 * 1048576, writeBytes: 0 }],
+    ]),
+  };
+  const after: ProcIoSnapshot = {
+    at: 13_400,
+    unreadable: 42,
+    procs: new Map([
+      [100, { pid: 100, comm: 'node-portal', readBytes: 533 * 1048576, writeBytes: 2.5 * 1048576 }],
+      [200, { pid: 200, comm: 'idle-proc', readBytes: 500, writeBytes: 500 }],
+      // PID 300 reused by a different command: count its full bytes, not a negative delta against old-cmd
+      [300, { pid: 300, comm: 'git', readBytes: 40 * 1048576, writeBytes: 0 }],
+      // Newly spawned process
+      [400, { pid: 400, comm: 'tar', readBytes: 0, writeBytes: 512 * 1024 }],
+      [500, { pid: 500, comm: 'tiny', readBytes: 64, writeBytes: 0 }],
+    ]),
+  };
+  assert.equal(
+    formatTopDiskIo(before, after, 3),
+    '; disk I/O (12.4 s): node-portal(100) R 523.0 MB/W 1.5 MB, git(300) R 40.0 MB/W 0 B, tar(400) R 0 B/W 512 KB (+42 unreadable)',
+  );
+  assert.equal(
+    formatTopDiskIo(before, { at: 6000, unreadable: 15, procs: new Map([[200, { pid: 200, comm: 'idle-proc', readBytes: 500, writeBytes: 500 }]]) }),
+    '; disk I/O (5.0 s): none (+15 unreadable)',
+  );
+
+  // Wired through LoopWatch on a >= 5 s block
+  let t = 1000;
+  const lines: string[] = [];
+  const resSnaps: BlockResourceSnapshot[] = [
+    { userCpuUs: 0, sysCpuUs: 0, majorFaults: 0, voluntaryCtx: 0, involuntaryCtx: 0 },
+    { userCpuUs: 100_000, sysCpuUs: 500_000, majorFaults: 0, voluntaryCtx: 5, involuntaryCtx: 2 },
+  ];
+  const ioSnaps: ProcIoSnapshot[] = [before, after];
+  let rIdx = 0;
+  let ioIdx = 0;
+  const w = new LoopWatch({
+    now: () => t,
+    log: (l) => lines.push(l),
+    sampleResources: () => resSnaps[Math.min(rIdx++, resSnaps.length - 1)],
+    sampleProcIo: () => ioSnaps[Math.min(ioIdx++, ioSnaps.length - 1)],
+  });
+  t += LOOP_BEAT_MS + 10_000;
+  w.beat();
+  const diag = lines.find((l) => l.startsWith('event loop: resources'));
+  assert.ok(diag?.includes('; disk I/O (12.4 s): node-portal(100) R 523.0 MB/W 1.5 MB, git(300) R 40.0 MB/W 0 B, tar(400) R 0 B/W 512 KB (+42 unreadable)'), diag ?? 'missing resource line');
 });

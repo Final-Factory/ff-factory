@@ -1,0 +1,2 @@
+- Moved 12 remaining periodic/runtime portal stores (`bugThreads`, `intake`, `max`, `ffuPostMerge`, `masterBatch`, `batchRevert`, `timedRuns`, `attachments`, `cellMachineUpdate`, `claudeSdkUpdater`, `deployNotice`, `notify`) off the main event loop onto the file-write lane (`saveJsonSoon`) so a slow `fsync` cannot stall the portal (w11383).
+- Added top per-process Linux disk I/O (`read_bytes`/`write_bytes` from `/proc/<pid>/io`) to the `>= 5 s` event-loop block diagnostic line (w11383).

@@ -26,7 +26,8 @@
 // that merged and is in the tip (the PR landed again and broke main again), or one that never merged, is still a person's.
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner, type Runner } from './githubTokens.ts';
 import { ghChecks, type CiState } from './blockerWatch.ts';
@@ -163,12 +164,9 @@ export class BatchReverts {
     this.data.opened = this.data.opened.slice(-KEEP_OPENED);
     const keep = new Set(this.data.opened);
     this.data.reverts = Object.fromEntries(Object.entries(this.data.reverts ?? {}).filter(([k]) => keep.has(k)));
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
       console.warn(`batch reverts: could not save ${this.file}: ${said(e)}`);
-    }
+    });
   }
 
   /**
