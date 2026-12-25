@@ -89,11 +89,13 @@ const YES_CHARS = 200;
 function shapes(noun: string, verb: string) {
   const TEST = `(?:its |the |this |that |one |a )?(?:one |single )?${noun}(?: run)?`;
   const ITS_TEST = `(?:@id's|its|the @id) (?:one |single )?${noun}`;
+  const SUBJECT = `(?:it|this|that|${ID}|${ITS_TEST}|${TEST}|(?:this|one|the)(?: one| single)? (?:check|test|run|job|log check))`;
   /** What may stand beside a yes, and changes nothing about it. */
   const BESIDE = [
     `(?:(?:just|only) )?(?:for )?(?:this|that|the)(?: (?:one|single))?(?: (?:${noun}|test|check|run|request|time|once))?`,
     '(?:just|only) once',
-    '(?:run|start|do|allow) (?:it|this|that)',
+    '(?:run|start|do) (?:it|this|that)',
+    'allow(?: (?:it|this|that|@id))?',
     'let it run',
     'you (?:may|can)',
     "(?:that's|it's|that is|it is) (?:fine|ok|okay)",
@@ -112,10 +114,10 @@ function shapes(noun: string, verb: string) {
   const SEP = '[\\s,.!;:-]+(?:and )?';
   const END = '[\\s.!]*$';
   return {
-    bare: new RegExp(`^(?:${LEAD}|run it|start it|do it|allow it|let it run|you (?:may|can))(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`),
+    bare: new RegExp(`^(?:${LEAD}|run it|start it|do it|allow(?: (?:it|this|that|@id))?|let it run|you (?:may|can))(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`),
     whole: new RegExp(`^(?:${LEAD}${SEP})*(?:${GRANT})(?:${SEP}(?:${LEAD}|${BESIDE}))*${END}`),
     /** The question a bare yes must answer: whether the request, its load test (or heavy work) or the asker may run. */
-    asksLeave: new RegExp(`^(?:@id: *)?(?:(?:ok|okay|so|and|then),? )?(?:(?:may|can|could|shall|should) (?:i|we|it|${ID}|${ITS_TEST}|${TEST}|(?:this|one|the)(?: one| single)? (?:check|test))|(?:is it )?ok(?:ay)? (?:for ${ID} )?to|do you (?:allow|approve|permit) ${ID} to) (?:${verb})\\b`),
+    asksLeave: new RegExp(`^(?:@id: *)?(?:(?:ok|okay|so|and|then),? )?(?:(?:(?:may|can|could|shall|should) (?:i|we|${SUBJECT})|(?:is it )?ok(?:ay)? (?:for ${ID} )?to|do you (?:allow|approve|permit) ${ID} to) (?:${verb})\\b|(?:allow|approve|permit) ${SUBJECT}(?: to (?:${verb}))? (?:on @pc|here|there)\\b|let ${SUBJECT} (?:${verb}) (?:on @pc|here|there)\\b)`),
   };
 }
 const KINDS = {
@@ -214,13 +216,39 @@ function untitled(s: string): string {
   return out;
 }
 
+/**
+ * w11335: when an owner answers a noLoadTests [needs you] question about one request and one computer (in any of their
+ * chats or tabs), find their own plain yes for that exact request and computer.
+ */
+export function findNeedsYouLoadTestYes(a: Omit<YesAsk, 'machine' | 'quoted'> & { noLoadTestsMachines: readonly string[]; askedText: string }): { machine: string; words: string; at: string } | undefined {
+  if (!KINDS.load.topic.test(a.askedText)) return undefined;
+  const from = Math.max(a.now - YES_HOURS * 3_600_000, a.since ?? 0);
+  const recent = a.messages.filter((m) => Date.parse(m.at) > from && !m.text.includes(SENT_AGAIN));
+  for (const m of [...recent].reverse()) {
+    const r = readOwnerMessage(m.text);
+    if (!r) continue;
+    const own = plain(r.own);
+    const asked = untitled(plain(r.asked));
+    const ids = [...new Set([...requestIds(own), ...(r.card ? [r.card.toLowerCase()] : []), ...requestIds(asked)])];
+    if (ids.length !== 1 || ids[0] !== a.request.toLowerCase()) continue;
+    const at = named([machinesIn(own, a.machines), machinesIn(asked, a.machines), machinesIn(a.askedText, a.machines)]);
+    if (at.length !== 1) continue;
+    const machine = a.noLoadTestsMachines.find((id) => id.toLowerCase() === at[0]!.toLowerCase());
+    if (!machine) continue;
+    const found = findLoadTestYes({ ...a, kind: 'load', machine, quoted: r.own });
+    if ('words' in found) return { machine, ...found };
+  }
+  return undefined;
+}
+
 /** Whether what they answered holds one question, and it asks leave to run the load test on that computer. */
 function asksLeave(asked: string, a: YesAsk): boolean {
   if (asked.split('?').length !== 2 || /\n1\. /.test(asked)) return false;
   const [before, after] = asked.split('?') as [string, string];
   if (NO.test(after) || ASKS_OTHER.test(after.toLowerCase())) return false;
   const question = marked(before.split(/[.!;]\s+|\n+/).at(-1)!, a);
-  return [question, question.split(/: +/).at(-1)!].some((q) => kindOf(a).asksLeave.test(q) && !ASKS_OTHER.test(q) && kindOf(a).topic.test(q) && q.includes('@pc'));
+  const topic = kindOf(a).topic.test(marked(before, a));
+  return topic && [question, question.split(/: +/).at(-1)!].some((q) => kindOf(a).asksLeave.test(q) && !ASKS_OTHER.test(q) && q.includes('@pc'));
 }
 
 /** Whether a later message speaks against the yes. The one right after it does so without naming anything ("Actually, don't"). */

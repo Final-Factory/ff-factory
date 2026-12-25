@@ -13,7 +13,7 @@ import { steamAccountText, steamLacks, steamSignedIn, type SteamClient } from '.
 import { FFU_WAITER_ACTIVE_MS } from './agentBudget.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
 import { slotsToHandOut, slotsToMake } from './ffuSlotCount.ts';
-import { affirmedMention } from './mentions.ts';
+import { affirmedMention, ownWords } from './mentions.ts';
 import { workBarText, workSettingOf, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
@@ -855,17 +855,30 @@ const LOAD_WORDS: readonly RegExp[] = [
 const BENCH_WORDS: readonly RegExp[] = [/\bcargo bench\b/gi, /\bcriterion\b/gi, /\b(run|runs|running) (the |a |an )?(\w+ )?bench(mark)?(s|es)?\b/gi];
 /** A load test word that is a save, scene or asset load's test, not a load test. */
 const NOT_LOAD_BEFORE = /\b(save|saves|saved|scene|asset|level|map|file|config|mod|world)s?\s*(\/|-|and)?\s*$/i;
-/** A load test ruled out in its own clause: "avoid", "no", "never", "without", "not", "don't". */
-const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don'?t|do not|instead of)\b[^.;:!?\n,]*$/i;
+/** A load test ruled out in its own clause: "avoid", "no", "never", "without", "not", "don't", or a short "no X, Y, or load-test" list. */
+const RULED_OUT_BEFORE = /\b(avoid\w*|no|never|without|not|don['’]?t|do not|cannot|can['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|instead of)\b([^.;:!?\n,]*$|(?:\s+[\w-]+){1,2}(?:,\s*[\w-]+(?:\s+[\w-]+)?){1,4},?\s+(?:or|nor)\s+$)/i;
+/** Double negation between the ban word and the load-test word ("do not skip the load test", "not without a load test"): unclear, keep refusing. */
+const DOUBLE_NEG = /\b(?:skip\w*|avoid\w*|omit\w*|forbid\w*|prohibit\w*|without|not)\b/i;
+/** w11335: a load-test verb whose direct object is "nothing" ("change, restart, pause and load-test nothing"), with no exception ("nothing but ..."). */
+const RULED_OUT_AFTER = /^\s+nothing(?:\s+(?:at all|here|there|on\s+[\w-]+))?(?=$|\s*[.;:!?\n,)\]])/i;
 
 function namesLoadTest(t: string | undefined, words: readonly RegExp[] = LOAD_WORDS): boolean {
-  if (!t) return false;
+  const s = ownWords(t);
+  if (!s) return false;
   for (const re of words) {
-    for (const m of t.matchAll(re)) {
-      const before = t.slice(Math.max(0, (m.index ?? 0) - 60), m.index ?? 0);
+    for (const m of s.matchAll(re)) {
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      const before = s.slice(Math.max(0, start - 60), start);
+      const after = s.slice(end, Math.min(s.length, end + 40));
       if (/^load/i.test(m[0]) && NOT_LOAD_BEFORE.test(before)) continue;
-      if (RULED_OUT_BEFORE.test(before)) continue;
-      if (!affirmedMention(t.slice(Math.max(0, (m.index ?? 0) - 80), (m.index ?? 0) + m[0].length), new RegExp(re.source, 'i'))) continue;
+      if (RULED_OUT_AFTER.test(after)) continue;
+      const neg = RULED_OUT_BEFORE.exec(before);
+      if (neg) {
+        if (DOUBLE_NEG.test(neg[2] ?? '')) return true;
+        continue;
+      }
+      if (!affirmedMention(s.slice(Math.max(0, start - 80), end), new RegExp(re.source, 'i'))) continue;
       return true;
     }
   }

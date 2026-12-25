@@ -81,7 +81,7 @@ import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFa
 import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
-import { findLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
+import { findLoadTestYes, findNeedsYouLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -4092,6 +4092,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const before = w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps ? { ...w.needsYou } : undefined;
       // w1378: a person's own answer to a [needs you] question goes to the worker that waits on it.
       if (w.humanAsked && w.needsYou && !w.needsYou.answered && !keeps) what.push(this.routeNote(w, owner, note, forOwner ? asked.map((r) => r.displayName) : undefined, input.answers_question));
+      // w11335: when an owner answers a noLoadTests [needs you] question about one request and one computer (in any of their chats or tabs), record their answer as loadTestYes for that request and computer.
+      if (before && w.needsYou?.answered) {
+        const yesLine = this.recordNeedsYouLoadTestYes(chat, owner, w, before);
+        if (yesLine) what.push(yesLine);
+      }
       // Only the questions this note answered (w1868: one of several leaves the rest open, and their cards with them).
       const left = w.needsYou && !w.needsYou.answered ? openAsksOf(w.needsYou) : [];
       const answeredNow = before ? openAsksOf(before).filter((q) => !left.includes(q)) : [];
@@ -5439,6 +5444,52 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return `${w.id}: its workers on ${id} may now work in that machine's main clone: quit the editor open there, back up, git fetch and checkout, reopen Unity, and nothing else. A worker already running gets it with its next message.`;
   }
 
+  /** w11335: an owner's own human messages across all of their chats (project and portal), oldest first. */
+  private ownerMessages(owner: Requester, chat?: SessionHandle): { at: string; text: string }[] {
+    const seen = new Set<string>();
+    const chats = [...(chat ? [chat] : []), ...this.chatsOf(owner.userId)].filter((c) => {
+      if (seen.has(c.info.id)) return false;
+      seen.add(c.info.id);
+      return true;
+    });
+    return chats
+      .flatMap((c) =>
+        this.store
+          .readTranscript(c.info.id, 4000)
+          .flatMap((e) => (e.kind === 'user' && e.from === 'human' && e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : [])),
+      )
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  }
+
+  /**
+   * w11335: when an owner answers a noLoadTests [needs you] question about one request and one computer (whichever of
+   * their chats or tabs they answered in), record their answer as loadTestYes for that exact request and computer.
+   */
+  private recordNeedsYouLoadTestYes(chat: SessionHandle, owner: Requester, w: WorkItem, before: NonNullable<WorkItem['needsYou']>): string | undefined {
+    if (!this.isOwnerRole(owner.userId) || w.source || (!isOpen(w) && w.status !== 'stalled') || w.loadTestYes) return undefined;
+    const machines = this.d.places().machines.map((m) => m.id);
+    const noLoadTestsMachines = machines.filter((id) => !!workSettingOf(id, 'noLoadTests'));
+    if (!noLoadTestsMachines.length) return undefined;
+    const askedText = [before.question, ...(before.asks ?? []).map((a) => a.question)].filter(Boolean).join(' ');
+    const raised = Date.parse(before.raisedAt ?? before.at ?? '') || 0;
+    const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w.loadTestYesEndedAt ?? '') || 0, raised ? Math.max(0, raised - 1000) : 0);
+    const found = findNeedsYouLoadTestYes({
+      request: w.id,
+      machines,
+      noLoadTestsMachines,
+      askedText,
+      messages: this.ownerMessages(owner, chat),
+      now: this.now().getTime(),
+      ...(since ? { since } : {}),
+    });
+    if (!found) return undefined;
+    const yes = { request: w.id, machine: found.machine, by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), saidAt: found.at, words: clip(found.words, 300) };
+    w.loadTestYes = yes;
+    console.log(`[load-test yes] ${w.id} on ${found.machine}: recorded from [needs you] answer, ${loadTestYesText(yes)}`);
+    this.tellOwnersOfAct(w, owner, `let its load test onto ${found.machine}`, `"${yes.words}"`);
+    return `${loadTestYesText(yes)} lets its load test onto ${found.machine} until it closes (w11335)`;
+  }
+
   /**
    * w11163, w11267: record an owner's own yes that lets this one request past one computer's noLoadTests (`kind` load) or
    * noNewHeavyWork (heavy) setting when it is placed, until it closes, or take it back (docs/machines.md "An owner's yes for
@@ -5465,9 +5516,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!isOpen(w) && w.status !== 'stalled') throw new Error(`${w.id} is ${w.status}: a ${k.name} yes counts only while its request is open`);
     const id = this.machineIdOf(k.field, machine);
     if (!workSettingOf(id, k.setting)) throw new Error(`${id} takes ${k.many} (its ${k.setting} is off): ${w.id} needs no yes there`);
-    const messages = this.store
-      .readTranscript(chat.info.id, 4000)
-      .flatMap((e) => (e.kind === 'user' && e.from === 'human' && e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : []));
+    const messages = this.ownerMessages(owner, chat);
     const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w[k.ended] ?? '') || 0);
     const machines = this.d.places().machines.map((m) => m.id);
     const found = findLoadTestYes({ kind, request: w.id, machine: id, machines, quoted: words ?? '', messages, now: this.now().getTime(), ...(since ? { since } : {}) });
