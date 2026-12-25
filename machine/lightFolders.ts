@@ -396,6 +396,36 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
   return { saved };
 }
 
+/** How long savedScans goes on to further commits: a clean-up pass has 5 minutes for all its clones. What GitHub said by then is kept. */
+const SCANS_MS = 60_000;
+
+/**
+ * The pull request heads ffu's row number scan keeps in `repo` that are no work of it, by the rule above (w11492), for a check with a count of
+ * its own (w11496, closedCloneRescue.ts): those a network remote lists now, and those `savedOnGithub` finds. `why`: not all could be asked about.
+ */
+export async function savedScans(repo: string, git: GitRun = realGit): Promise<{ saved: string[]; why?: string }> {
+  git = Object.assign(noRewrites(git), { until: git.until ?? checkUntil(SCANS_MS) });
+  const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(objecttype) %(refname)']);
+  if (refs.code !== 0) return { saved: [], why: 'its refs could not be read' };
+  const rows = lines(refs.stdout).map((l) => l.split(' ')).filter((r) => r[1] === 'commit');
+  const scans = [...new Set(rows.filter((r) => r[2]?.startsWith(SCANNED)).map((r) => r[0]!))];
+  if (!scans.length) return { saved: [] };
+  const remotes = await git(repo, ['remote']);
+  if (remotes.code !== 0) return { saved: [], why: 'its remotes could not be read' };
+  const there: Listed[] = [];
+  for (const name of lines(remotes.stdout)) {
+    const url = await git(repo, ['remote', 'get-url', name]);
+    if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) continue;
+    const now = await git(repo, ['ls-remote', '--symref', name]);
+    if (now.code !== 0) return { saved: [], why: `its remote ${name} did not answer` };
+    there.push(listedBy(name, url.stdout.trim(), now.stdout));
+  }
+  const listed = new Set(there.flatMap((r) => [...r.refs.values()]));
+  const known = [...new Set(rows.map((r) => r[0]!))].filter((sha) => listed.has(sha));
+  const asked = await savedOnGithub(repo, git, scans.filter((sha) => !listed.has(sha)), known, there);
+  return { ...asked, saved: [...scans.filter((sha) => listed.has(sha)), ...asked.saved] };
+}
+
 /**
  * What in `dir` its remotes lack, one line per repository, or [] when nothing: uncommitted or untracked files, what
  * `notOnRemotesNow` finds, a stash. A repository git cannot read counts as holding work (a delete then refuses). `over`: as for

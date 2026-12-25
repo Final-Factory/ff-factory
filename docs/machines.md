@@ -2569,7 +2569,10 @@ takes such work".
     remembered as a pair of the commit with itself); and neither it nor a commit below it that the remotes lack is reached by any
     other ref or a HEAD, or stands in the reflog of HEAD or a branch. So a commit made in the folder counts, amended since or not.
     Without a reflog, or when git or GitHub cannot say, it counts as unsaved.
-    Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
+    The rescue of closed workers' clones (`machine/closedCloneRescue.ts`) uses the same rule through `savedScans` (w11496): it pushes only
+    HEAD, the branches and the stashes, so a scan's refs kept every clone with any work beside them. It asks once before the push and again
+    before the delete. The temp clone clean-up (`server/cleanup.ts` `unpushedWorkWhy`) never held a clone for them while GitHub answered: it takes any ref's commit that GitHub has as saved (`tipVerified`).
+    Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`, `server/w11496ScannedClones.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
     the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.

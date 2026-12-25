@@ -5,6 +5,7 @@ import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemoteP
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
+import { type GitRun, savedScans } from './lightFolders.ts';
 import { clonesIn } from './moveRescue.ts';
 import { CLONE_NOTE, UNDER_WAY, cloneGit, lastUsed, filterWhy, linkWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -278,21 +279,39 @@ export async function putBackClones(temp: string, borrowers: Borrowers, log: (li
 
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
+/** w11496: said when GitHub could not be asked about every pull request a scan downloaded; the clone is then judged again sooner. */
+const SCANS_UNSURE = 'not every pull request that was downloaded could be checked';
+
+/** The rev-list arguments for what the rescue pushes of a clone: HEAD and the branches. */
+const PUSHES = ['--not', '--branches', 'HEAD', '--not'];
+
+/**
+ * Why a ref that is no branch, tag or stash keeps the clone `dir`, or undefined. The pull requests that ffu's row number scan
+ * downloaded do not, by the rule the agent folders have (w11496, lightFolders.ts savedScans): they kept each clone with any work beside them.
+ */
+async function loneRefsWhy(dir: string, unsaved: (...revs: string[]) => Promise<number>, ask?: GitRun): Promise<string | undefined> {
+  const count = (...saved: string[]) => unsaved('--exclude=refs/stash', '--all', ...saved.map((sha) => `^${sha}`), ...PUSHES);
+  let other = await count();
+  if (!other) return undefined;
+  const scans = await savedScans(dir, ask);
+  if (scans.saved.length) other = await count(...scans.saved);
+  return other ? `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push${scans.why ? ` (${SCANS_UNSURE}: ${scans.why})` : ''}` : undefined;
+}
+
 /** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
-async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>, tree?: LinkedTo): Promise<string | undefined> {
+async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>, tree?: LinkedTo, ask?: GitRun): Promise<string | undefined> {
   // The tracking refs of a remote that is a folder, or is no longer in the config, may be the last that hold a commit (w11050).
   const unsaved = await unsavedCounter(dir, 60_000, session);
   // What it pushes: HEAD and the branches, but for what the tracking refs say origin has. Those may be out of date.
   // Of a worktree, HEAD: the clone it belongs to keeps the branches and every other ref.
-  const pushes = ['--not', '--branches', 'HEAD', '--not'];
   const own = tree ? ['HEAD'] : ['HEAD', '--branches'];
   const all = await unsaved(...own);
   const left = all && all - (await unsaved(...own, '--not', '--remotes=origin', '--not'));
   if (left) return `${left} commit${left === 1 ? '' : 's'} its tracking refs say origin has, and no remote is known to hold now, which the rescue does not push`;
-  const tagged = tree ? 0 : await unsaved('--tags', ...pushes);
+  const tagged = tree ? 0 : await unsaved('--tags', ...PUSHES);
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
-  const other = tree ? 0 : await unsaved('--exclude=refs/stash', '--all', ...pushes);
-  if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
+  const other = tree ? undefined : await loneRefsWhy(dir, unsaved, ask);
+  if (other) return other;
   // w11424: moveRescue pushes HEAD, branches and stashes only, never refs/replace/*; keep the clone if it holds any replace ref.
   const replaces = (await cloneGit(dir, ['for-each-ref', '--format=%(refname)', 'refs/replace'])).split(/\r?\n/).filter(Boolean);
   if (replaces.length) return `it holds ${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces.slice(0, 3).join(', ')}), which the rescue does not push`;
@@ -373,6 +392,8 @@ export interface ClosedClonesDeps {
   rescue: (dir: string, session: string, commonDir?: string) => Promise<MoveRescueCheckout>;
   /** Whether git-lfs runs here: without it the push leaves LFS files out and still succeeds (server/gitHooks/pre-push). */
   lfs?: (dir: string) => Promise<boolean>;
+  /** How git and GitHub are asked about the pull requests a scan downloaded (lightFolders.ts); absent: as the agent folders' check asks. */
+  ask?: GitRun;
   log: (line: string) => void;
   /** Save and remove; false only says what would go. */
   act: boolean;
@@ -605,9 +626,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       (typeof linked0 === 'string' ? linked0 : tree ? copyOf(dir, tree, every.dirs) : (structureWhy(dir, false) ?? (await lostTreesWhy(dir, session)))) ??
       (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
       (emptied ? undefined : await lookWhy(dir)) ??
-      (await wouldMiss(dir, session, d.lfs ?? hasLfs, tree));
+      (await wouldMiss(dir, session, d.lfs ?? hasLfs, tree, d.ask));
     if (odd) {
-      stays(odd, { by: user0 });
+      stays(odd, { by: user0, soon: odd.includes(SCANS_UNSURE) });
       return;
     }
     const hidden = await d.isPrivate(dir);
@@ -691,6 +712,12 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     // The push and the look took a while: whatever was written since is not in it.
     const unchanged1 = await stamp.holds();
     const ignored = await ignoredWhy(dir);
+    // A pull request that proved a commit saved may have moved since (w11496).
+    const lone = tree ? undefined : await loneRefsWhy(dir, await unsavedCounter(dir, 60_000, session), d.ask);
+    if (lone) {
+      stays(lone, { again: true });
+      return;
+    }
     const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
     // Locked, copied or linked elsewhere since the first look.
     const tree1 = tree && (await linkedTo(dir, session).catch(reason));
