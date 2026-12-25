@@ -56,7 +56,7 @@ test('w416: with different limits (BEAST 6 agents, LothDesktop 5), six placement
 });
 
 test('w416: with one busier, the other is picked, and placing on the busier one says so', () => {
-  const beast: Computer = { ...idle('beast', 6), live: 4, midTurn: 3, freeSandboxes: 0, sandboxes: 4, memUsedBytes: 44 * GB, editors: 2, maxEditors: 3 };
+  const beast: Computer = { ...idle('beast', 6), live: 4, midTurn: 3, freeSandboxes: 0, sandboxes: 4, memUsedBytes: 40 * GB, editors: 2, maxEditors: 3 };
   const loth = idle('lothdesktop', 5);
   assert.equal(hasRoom(beast), true, 'busier, not busy');
   assert.ok(roomOf(loth) - roomOf(beast) >= EVEN_MARGIN);

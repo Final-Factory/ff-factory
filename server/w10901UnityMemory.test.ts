@@ -95,7 +95,7 @@ async function machine(t: TestContext, mem: Mem, o: { memory?: UnityMemory; prio
 test('w10901: no memory for an editor: the start is queued, holds no slot, and starts by itself once memory frees, by priority and then age', async (t) => {
   const mem = { availGB: 8, totalGB: 64 };
   const { p, slots, events } = await machine(t, mem, { priorityOf: (s) => (s === 'editor:b' ? 'high' : 'low') });
-  assert.match(await p.unity('a', 'start'), /^Queued \(w10901\): .*8\.0 GB memory free, 18\.0 GB needed/);
+  assert.match(await p.unity('a', 'start'), /^Queued \(w10901\): .*8\.0 GB memory free, 22\.0 GB needed/);
   assert.match(await p.unity('b', 'start'), /^Queued \(w10901\)/);
   assert.match(await p.unity('a', 'start'), /Already queued \(w10901\)/);
   await slots.tick();
@@ -106,7 +106,7 @@ test('w10901: no memory for an editor: the start is queued, holds no slot, and s
   assert.deepEqual(waits.map((w) => w.sandbox), ['b', 'a']);
   assert.match(waits[0].what, /8\.0 GB memory free/);
   // Room for one: the first in the queue, alone.
-  mem.availGB = 20;
+  mem.availGB = 24;
   await slots.tick();
   await until('b starts', () => p.editorUp('b') && events.some((e) => /queued for memory since .* has its turn/.test(e.text)));
   await slots.tick();
@@ -138,7 +138,7 @@ test('w10901: a CI step that claims the memory at the same moment is seen before
   const own = path.join(buildGateDir(root), 'claim-77');
   const answer = slots.startRefusal('sandbox:a');
   await until('the daemon claims first', () => fs.existsSync(own));
-  assert.match(fs.readFileSync(own, 'utf8'), /^14\.00 \d+$/, 'in the form build_gate.py reads');
+  assert.match(fs.readFileSync(own, 'utf8'), /^18\.00 \d+$/, 'in the form build_gate.py reads');
   writeClaim(root, 4242, 12, Date.now());
   assert.match((await answer) ?? 'it started', /12 GB for CI/);
   assert.equal(fs.existsSync(own), false, 'and gives its own claim back');
@@ -153,10 +153,10 @@ test('w10901: the claim is only what an editor has yet to grow into, and ends on
   await memory.look([], []);
   const editor: Proc[] = [{ pid: 10, ppid: 1, name: 'Unity', cmd: '/opt/unity/Editor/Unity -projectPath /w/slot1' }];
   const left = async () => ((now += 60_000), (await memory.look(editor, unityProcesses(editor, 'linux'))).unityGB);
-  assert.equal(await left(), 14);
+  assert.equal(await left(), 18);
   held = 9;
-  assert.equal(await left(), 5);
-  held = 15;
+  assert.equal(await left(), 9);
+  held = 19;
   assert.equal(await left(), 0);
   held = 3;
   now += UNITY_GROWTH_MS;
