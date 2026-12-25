@@ -2631,8 +2631,10 @@ which reads no notes. While it is on:
   how to go on: push the branch and let CI build and test it, or push and ask for another computer. `blocked_on` with
   `ffu_slot` is refused the same way. The daemon hears which of this portal's workers are barred (`heavyBar` in
   `bench_priorities`, kept in `<root>/no-new-heavy-work.<project>.json`, `machine/heavyBar.ts`), so `ffu-slot take` and a Unity
-  batch run are refused a **new** slot with the same words. A slot a worker holds stays its own, an editor that is up may be
-  restarted, and a session no portal named is refused nothing. An older daemon ignores the field and goes on handing out slots.
+  batch run are refused a **new** slot with the same words, and the `unity` and `live_view` tools start no new editor. A slot a
+  worker holds stays its own, an editor that is up may be restarted, a worker whose editor or run holds a Unity slot may take more, and a session no portal named is refused nothing. An older daemon ignores the field and goes on handing out slots.
+  A file the portal has not refreshed for a day bars nobody. A worker that needs another computer says so in its report; the dispatcher
+  moves it (`stop_agent move_to`).
 - It ends by itself (`server/heavyWork.ts`): at `until`, or when `until_request` closes, whichever is first. One of them is
   needed to switch it on; the dispatcher's default is its `work_id`. A request merged into another counts until that one closes. One that
   is reopened does not put the setting back: set it again. The end is read from the record and the ledger at each use, so a
@@ -2640,7 +2642,7 @@ which reads no notes. While it is on:
   `default` lift it at once. An entry set before this (w11267 part two) has no end and holds until it is lifted.
 - An owner can let one request's heavy work onto the computer, urgent work that fits nowhere else for example: "An owner's yes"
   below, with `heavy_work_yes` and the question "May w123 run its heavy work on m5?". It covers that request's placement and
-  build slots there until it closes. Pins, pair legs and timed runs still go elsewhere.
+  its worker's build slots there until it closes. Pins, pair legs and timed runs still go elsewhere.
 - The computer's row and page on the dashboard say it with the reason, who set it and its end; a held request names it in why it waits.
 - It is off everywhere by default.
 

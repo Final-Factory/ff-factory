@@ -22,6 +22,8 @@ export function heavyEndOf(e: Pick<WorkSettingEntry, 'at' | 'until' | 'untilRequ
   if (!w) return `${e.untilRequest} is not in the ledger any more`;
   const name = w.id === e.untilRequest ? w.id : `${w.id} (${e.untilRequest} was merged into it)`;
   if (!open(w)) return `${name} closed`;
+  // a reopen of the request it was merged into may be older than the merge, and says nothing about this one
+  if (w.id !== e.untilRequest) return undefined;
   return Date.parse(w.reopenedAt ?? '') > Date.parse(e.at) ? `${name} closed (it is open again since; the setting does not come back by itself)` : undefined;
 }
 

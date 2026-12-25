@@ -11,7 +11,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -79,7 +79,7 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, heavyBarredOn, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
 import { findLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
@@ -579,6 +579,8 @@ export interface OrchestratorsDeps {
   machineDisk?: (id: string) => { freeBytes: number; warnGB: number } | undefined;
   /** w10898: a machine's ffu build slots as its daemon last reported them; undefined when it reported none. */
   ffuSlots?: (id: string) => FfuSlotsReport | undefined;
+  /** w11267: an owner's heavy-work yes for this computer was recorded or taken back: its daemon hears who is barred now, not at the next minute. */
+  heavyYesChanged?: (id: string) => void;
   /** w2304: who plays Final Factory on a machine now, or in the grace after (w1894, MachineManager.personPlayOf), as a phrase. */
   personPlaying?: (id: string) => string | undefined;
   /** w2443: why a machine is paused from its tray (pauseWhy), or undefined while it runs. */
@@ -5455,6 +5457,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       w[k.ended] = this.now().toISOString();
       this.stamp(w, `${n}: ${loadTestYesText(was)} for its ${k.what} on ${was.machine} taken back`);
       this.store.putWork(w);
+      if (kind === 'heavy') this.d.heavyYesChanged?.(was.machine);
       return `${w.id}: the ${k.name} yes for ${was.machine} is taken back. New placements there are refused again; a worker already running goes on.`;
     }
     if (!this.isOwnerRole(owner.userId)) throw new Error(`only an owner's own yes lets ${k.a} onto a computer whose ${k.setting} is on, and ${n} has no owner role`);
@@ -5476,6 +5479,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     console.log(`[${k.name} yes] ${w.id} on ${id}: recorded, ${loadTestYesText(yes)}`);
     this.tellOwnersOfAct(w, owner, `let its ${k.what} onto ${id}`, `"${yes.words}"`);
+    if (kind === 'heavy') this.d.heavyYesChanged?.(id);
     if (kind === 'heavy') this.capacityMayHaveFreed(`${w.id} may do its heavy work on ${id} (${n}'s yes)`);
     return `${w.id}: ${loadTestYesText(yes)} is recorded. Placement lets ${w.id}, and no other request, onto ${id} until it closes; every use is logged on it. ${k.setting} stays on${kind === 'load' ? ", and the worker's command guard there still refuses load-test launches" : ''}.`;
   }
@@ -8670,7 +8674,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const m = this.store.sessions.get(sessionId)?.machineId?.trim().toLowerCase();
       const report = m ? this.d.ffuSlots?.(m) : undefined;
       if (!m || !report) throw new Error(`ffu_slot: ${m ?? 'your computer'} has reported no ffu build slots, so none can be waited on: run \`ffu-slot take --wait 9 --branch <your branch>\``);
-      const heavy = heavyBarredOn(w, m);
+      const heavy = heavyBarredFor([...this.store.work.values()].filter((x) => x.id === w.id || (isWith(x, sessionId) && isOpen(x))), m);
       if (heavy) throw new Error(`ffu_slot: no new build slot is handed out on ${m}: it takes no new heavy work (${heavy}). ${HEAVY_WORK_CARRY_ON}`);
       const mine = report.slots.find((s) => s.holder === sessionId);
       if (mine) throw new Error(`ffu_slot: you hold ${mine.id} on ${m} already${mine.branch ? ` (${mine.branch})` : ''}: build there. For another branch, push this one and run \`ffu-slot release\`, then take again`);

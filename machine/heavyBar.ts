@@ -9,10 +9,12 @@ import path from 'node:path';
 import type { HeavyBar } from '../shared/workSettings.ts';
 
 const PREFIX = 'no-new-heavy-work.';
+/** The portal says it again each minute. A file not refreshed for this long is of a portal or project that is gone, and bars nobody. */
+export const HEAVY_BAR_KEPT_MS = 24 * 3_600_000;
 const fileOf = (root: string, project: string) => path.join(root, `${PREFIX}${project.replace(/[^\w.-]/g, '_')}.json`);
 
 /** Keep the portal's last word for `project` (none: the setting is off). Whether it changed; throws when it cannot. */
-export function writeHeavyBar(root: string, project: string, bar: HeavyBar | undefined): boolean {
+export function writeHeavyBar(root: string, project: string, bar: HeavyBar | undefined, now = Date.now()): boolean {
   const file = fileOf(root, project);
   let was: string | undefined;
   try {
@@ -25,9 +27,13 @@ export function writeHeavyBar(root: string, project: string, bar: HeavyBar | und
     return was !== undefined;
   }
   const text = `${JSON.stringify({ why: String(bar.why), ...(bar.until ? { until: bar.until } : {}), sessions: bar.sessions.map(String) })}\n`;
-  if (text === was) return false;
+  if (text === was) {
+    fs.utimesSync(file, now / 1000, now / 1000);
+    return false;
+  }
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
+  fs.utimesSync(tmp, now / 1000, now / 1000);
   fs.renameSync(tmp, file);
   return true;
 }
@@ -43,7 +49,9 @@ export function heavyBarReader(root: string | undefined, now = Date.now()): (ses
   }
   for (const n of names) {
     try {
-      const b = JSON.parse(fs.readFileSync(path.join(root!, n), 'utf8')) as Partial<HeavyBar>;
+      const file = path.join(root!, n);
+      if (now - fs.statSync(file).mtimeMs > HEAVY_BAR_KEPT_MS) continue;
+      const b = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<HeavyBar>;
       if (typeof b.why !== 'string' || !Array.isArray(b.sessions) || (b.until && Date.parse(b.until) <= now)) continue;
       for (const s of b.sessions) by.set(String(s), b.why);
     } catch {

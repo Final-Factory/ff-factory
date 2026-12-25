@@ -24,12 +24,13 @@ const T = Date.parse(AT);
 const FFU = 'Final-Factory/ffu';
 
 test('w11267: the setting ends at its time or when its request closes, follows a merge, and a reopen does not bring it back', () => {
-  const ledger = new Map<string, Partial<WorkItem>>([['w1', { id: 'w1', status: 'active' }], ['w2', { id: 'w2', status: 'done' }], ['w3', { id: 'w3', status: 'cancelled', mergedInto: 'w1' }], ['w4', { id: 'w4', status: 'cancelled', mergedInto: 'w2' }], ['w5', { id: 'w5', status: 'active', reopenedAt: '2026-12-24T13:00:00Z' }], ['w6', { id: 'w6', status: 'active', reopenedAt: '2026-12-24T11:00:00Z' }], ['w7', { id: 'w7', status: 'stalled' }]]);
+  const ledger = new Map<string, Partial<WorkItem>>([['w1', { id: 'w1', status: 'active' }], ['w2', { id: 'w2', status: 'done' }], ['w3', { id: 'w3', status: 'cancelled', mergedInto: 'w1' }], ['w4', { id: 'w4', status: 'cancelled', mergedInto: 'w2' }], ['w5', { id: 'w5', status: 'active', reopenedAt: '2026-12-24T13:00:00Z' }], ['w6', { id: 'w6', status: 'active', reopenedAt: '2026-12-24T11:00:00Z' }], ['w7', { id: 'w7', status: 'stalled' }], ['w8', { id: 'w8', status: 'cancelled', mergedInto: 'w5' }]]);
   const end = (o: { until?: string; untilRequest?: string }, now = T + 1000) => heavyEndOf({ at: AT, ...o }, (id) => ledger.get(id) as WorkItem, now);
   for (const id of ['w1', 'w3', 'w6', 'w7']) assert.equal(end({ untilRequest: id }), undefined, id);
   assert.match(end({ untilRequest: 'w2' }) ?? '', /^w2 closed$/);
   assert.match(end({ untilRequest: 'w4' }) ?? '', /w2 \(w4 was merged into it\) closed/);
   assert.match(end({ untilRequest: 'w5' }) ?? '', /open again since/);
+  assert.equal(end({ untilRequest: 'w8' }), undefined, 'merged into one that was itself reopened before the merge');
   assert.match(end({ untilRequest: 'w9' }) ?? '', /not in the ledger/);
   assert.equal(end({ until: '2026-12-24T12:05:00.000Z', untilRequest: 'w1' }), undefined);
   assert.match(end({ until: '2026-12-24T12:05:00.000Z', untilRequest: 'w1' }, T + 300_000) ?? '', /its time came/);
@@ -92,8 +93,11 @@ test("w11267: an owner's own yes lets one request's heavy work onto the computer
   assert.equal((await yes('Yes')).isError, true, 'words the owner never said');
   const ask = 'May w2 run its heavy work on pc?';
   await e.store.append(e.loth.info.id, { kind: 'user', text: answerMessage({ id: 'w2', title: 'ffu', needsYou: { question: ask, asks: [{ question: ask }] } } as unknown as WorkItem, 'Yes'), from: 'human', requestedBy: LOTH });
+  const told: string[] = [];
+  e.machines.pushBenchPrioritiesTo = (m) => void told.push(m);
   const r = await yes('Yes');
   assert.equal(r.isError, false, r.text);
+  assert.deepEqual(told, ['pc'], 'its daemon hears it at once');
   assert.equal(heavyBarredOn(e.store.work.get('w2')!, 'pc'), undefined);
   assert.ok(heavyBarredOn(e.store.work.get('w3')!, 'pc'));
   await e.auto('w3');
@@ -102,6 +106,15 @@ test("w11267: an owner's own yes lets one request's heavy work onto the computer
   await until('the FFU worker starts', () => e.workers('w2') === 1);
   const id = e.store.work.get('w2')!.sessionIds![0]!;
   assert.equal(e.machines.benchPrioritiesMsg('pc', {}).heavyBar?.sessions.includes(id), false, 'it may take a build slot');
+  assert.ok(told.length > 1, 'and hears of a worker as it is linked');
+  // a second request of the same worker, with no yes of its own, does not take the yes away
+  const w5 = { ...e.store.work.get('w4')!, id: 'w5', sessionIds: [id], heavyWorkYes: undefined } as WorkItem;
+  e.store.putWork(w5);
+  assert.equal(e.agents.ffuSlotTurn('pc', id).ready, false, 'not told that no slot is coming');
+  assert.equal(e.machines.benchPrioritiesMsg('pc', {}).heavyBar?.sessions.includes(id), false);
+  const wait = { ...w5, status: 'blocked', blocked: { kind: 'ffuslot', ref: 'pc', what: 'a slot', at: AT, by: `worker ${id}` } } as WorkItem;
+  assert.equal(slotWaitsOf([wait, e.store.work.get('w2')!], T).length, 1, 'it keeps its place in line');
+  assert.equal(slotWaitsOf([wait], T).length, 0, 'control');
 });
 
 test('w11267: a worker there is offered no freed slot: it is woken and told how to carry on, and the daemon hears it is barred', async (t) => {
@@ -125,11 +138,16 @@ test('w11267: a worker there is offered no freed slot: it is woken and told how 
 test('w11267: the daemon keeps one file per project; a passed end, another session and a bad file bar nobody', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heavybar-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }), true);
-  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }), false, 'unchanged');
-  writeHeavyBar(root, 'other', { why: 'timings', until: AT, sessions: ['s2'] });
+  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), true);
+  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), false, 'unchanged');
+  writeHeavyBar(root, 'other', { why: 'timings', until: AT, sessions: ['s2'] }, T);
   assert.deepEqual(['s1', 's2', 's3', undefined].map(heavyBarReader(root, T - 1)), ['lag', 'timings', undefined, undefined]);
   assert.equal(heavyBarReader(root, T)('s2'), undefined, 'its time came while the portal was away');
+  const DAY = 24 * 3_600_000;
+  assert.equal(heavyBarReader(root, T + DAY + 1000)('s1'), undefined, 'a portal gone for a day bars nobody');
+  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T + DAY);
+  assert.equal(heavyBarReader(root, T + DAY + 1000)('s1'), 'lag', 'said again, unchanged: still on');
+  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T);
   writeHeavyBar(root, 'hub', undefined);
   assert.deepEqual(['s1', 's2'].map(heavyBarReader(root, T - 1)), [undefined, 'timings'], "lifting one project's leaves the other's");
   fs.writeFileSync(path.join(root, 'no-new-heavy-work.hub.json'), '{');
@@ -141,7 +159,7 @@ test('w11267: ffu-slot hands a barred worker no new slot and no place in line; t
   const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
   const o = { live, owners: Object.fromEntries(live.map((s) => [s, own('active')])), max: 3 };
   const slot = takeSlot(at(root, 'aaaa1111', NOW, o), { remote });
-  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['aaaa1111', 'bbbb2222'] });
+  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['aaaa1111', 'bbbb2222'] }, NOW);
   assert.equal(takeSlot(at(root, 'aaaa1111', NOW, o), { remote }), slot);
   assert.throws(() => takeSlot(at(root, 'bbbb2222', NOW, o), { remote }), (err: Error) => err instanceof HeavyWorkOff && /no new build slot on this computer.*lag.*let CI build and test it/.test(err.message));
   assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW, o)), 3, 'not 4, which says to wait');
@@ -157,6 +175,20 @@ test('w11267: a barred worker gets no new Unity slot; one whose editor is up, or
   assert.deepEqual(a.deny.map((d) => d.id), ['1']);
   assert.match(a.deny[0]!.why, /takes no new heavy work \(lag\)/);
   assert.deepEqual([...a.grant].sort(), ['2', '3']);
+});
+
+test('w11267: a worker there starts no new editor; one that is up, or an owner\'s yes, goes on', async (t) => {
+  const e = await env(t);
+  const bar = (info: object, up: boolean) => (e.agents as unknown as { editorBarOf(i: object, m: string, up: boolean): { key: string } | undefined }).editorBarOf(info, 'pc', up)?.key;
+  await e.auto('w3');
+  await until('the game worker starts', () => e.workers('w3') === 1);
+  const info = e.store.sessions.get(e.store.work.get('w3')!.sessionIds![0]!)!;
+  assert.equal(bar(info, false), undefined, 'control: off');
+  await e.set();
+  assert.deepEqual([bar(info, false), bar(info, true)], ['noNewHeavyWork', undefined]);
+  const w3 = e.store.work.get('w3')!;
+  w3.heavyWorkYes = { request: 'w3', machine: 'pc', by: 'Loth', userId: LOTH.userId, at: AT, saidAt: AT, words: 'Yes' };
+  assert.equal(bar(info, false), undefined);
 });
 
 test('w11267: capacity counts no ffu slot on the computer and still shows agent room', () => {
@@ -175,6 +207,7 @@ test("w11267: a start that never began moves off the computer though its fresh b
   const stays = (f: MoveFacts, re: RegExp) => assert.match((moveDecision(f) as { stay?: string }).stay ?? '', re);
   stays(facts({ neverRan: undefined }), /does not track its own remote branch/);
   stays(facts({}, { dirty: 1 }), /uncommitted work/);
-  stays(facts({}, { ahead: 1 }), /not pushed/);
+  stays(facts({}, { ahead: 1 }), /commits may exist only on m5/);
+  stays(facts({}, { ahead: undefined }), /does not track its own remote branch/);
   stays(facts({}, { upstream: undefined }), /no upstream/);
 });

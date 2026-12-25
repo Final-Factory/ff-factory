@@ -7,8 +7,8 @@
  * (SessionOwner.slotWait), so the place is kept and a worker behind it does not take the slot first (machine/ffuSlots.ts
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
-import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredOn } from '../shared/capacity.ts';
-import { gateSetter, gatesOf } from '../shared/blockers.ts';
+import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredFor, heavyBarredOn } from '../shared/capacity.ts';
+import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
 
 /** How long the slot a resumed worker was told of stays set aside for it: its start and its first take, minutes on a busy computer. */
@@ -26,14 +26,17 @@ export interface SlotWait {
 
 export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {
   const out: SlotWait[] = [];
-  for (const w of items) {
+  const all = [...items];
+  // the open requests of the session: a yes for any of them lets it take a slot (heavyBarredFor)
+  const barred = (session: string, w: WorkItem, machine: string) => !!heavyBarredOn(w, machine) && !!heavyBarredFor(all.filter((x) => isWith(x, session) && WORK_OPEN.includes(x.status)), machine);
+  for (const w of all) {
     if (!WORK_OPEN.includes(w.status)) continue;
     const rank = priorityRank(w.priority ?? 'normal');
     if (w.status === 'blocked' && w.blocked) {
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
         // w11267: no slot there is coming to work the computer takes no more of: it holds no place before work that may have one
-        if (session && g.ref && !heavyBarredOn(w, g.ref)) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+        if (session && g.ref && !barred(session, w, g.ref)) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
       }
     }
     for (const g of w.slotGrants ?? []) {

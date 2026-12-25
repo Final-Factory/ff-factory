@@ -113,8 +113,8 @@ const KIND_WHAT: Record<WorkKind, string> = {
 /** The settings that bar each kind. */
 const KIND_BARRED_BY: Record<WorkKind, readonly WorkSettingKey[]> = {
   game: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
-  // w11267: noNewHeavyWork is not here: an editor start is asked for by a worker already there, which goes on
-  editor: ['noBuildWork', 'noGpuWork'],
+  // w11267: a new editor takes a new Unity slot; one that is up already goes on (Agents.editorBarOf)
+  editor: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
   players: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
   // w8509 review: a timed run times one game player (GPU work); it is no load test, so BEAST (noLoadTests) keeps them.
   timed: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
@@ -173,7 +173,7 @@ export interface HeavyBar {
 }
 
 /** w11267: what a worker already on such a computer does when it needs a new build slot there. */
-export const HEAVY_WORK_CARRY_ON = 'A slot you hold stays yours. Carry on without a new one: commit and push your branch and let CI build and test it (say in the pull request that nothing was built here), or, when the work needs builds of its own, push and end your turn saying it needs another computer, so it is moved';
+export const HEAVY_WORK_CARRY_ON = 'A slot you hold stays yours. Carry on without a new one: commit and push your branch and let CI build and test it (say in the pull request that nothing was built here), or, when the work needs builds of its own, push and end your turn with a report that it needs another computer (the dispatcher moves it with stop_agent move_to)';
 
 /** w11267: a computer's noNewHeavyWork in plain words for its row on the dashboard, or undefined when it is off or its time is over. */
 export function heavyWorkLine(m: { workSettings?: WorkSettingsRecord } | undefined, now: number): string | undefined {

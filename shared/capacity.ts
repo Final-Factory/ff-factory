@@ -898,9 +898,15 @@ export const heavyWorkYesOf = (w: Partial<Pick<WorkItem, 'id' | 'status' | 'heav
 /** w11267: why computer `id` gives `w` no new build slot: its noNewHeavyWork is on, and no owner's yes lets this request past it. */
 export const heavyBarredOn = (w: WorkItem, id: string): string | undefined => (heavyWorkYesOf(w, id) ? undefined : workSettingOf(id, 'noNewHeavyWork'));
 
-/** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every one of `ws` reads as without it. */
+/**
+ * w11267: the same for a worker on the open requests `ws`: an owner's yes for any of them lets the worker take a slot there,
+ * since a slot is the worker's and not a request's. The one rule of the portal's slot line, blocked_on and the daemon's bar.
+ */
+export const heavyBarredFor = (ws: readonly WorkItem[], id: string): string | undefined => (ws.some((w) => heavyWorkYesOf(w, id)) ? undefined : workSettingOf(id, 'noNewHeavyWork'));
+
+/** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every heavy one of `ws` reads as without it. */
 export const heavyLetIn = <P extends { id: string; noNewHeavyWork?: string }>(ws: readonly WorkItem[], places: readonly P[]): P[] =>
-  places.map((p) => (p.noNewHeavyWork && ws.length && ws.every((w) => heavyWorkYesOf(w, p.id)) ? { ...p, noNewHeavyWork: undefined } : p));
+  places.map((p) => (p.noNewHeavyWork && ws.some((w) => heavyWorkYesOf(w, p.id)) && ws.every((w) => heavyWorkYesOf(w, p.id) || !heavyWorkOf(w)) ? { ...p, noNewHeavyWork: undefined } : p));
 
 function openYes(w: Partial<Pick<WorkItem, 'id' | 'status'>> | undefined, yes: WorkItem['loadTestYes'], id: string | undefined): WorkItem['loadTestYes'] {
   if (!yes || !w || !id || !w.id || yes.request !== w.id || yes.machine.toLowerCase() !== id.trim().toLowerCase()) return undefined;
