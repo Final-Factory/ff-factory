@@ -24,7 +24,7 @@ const RESTRICTED = LOWRUN.replace(
   [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool ConvertStringSidToSidW`,
 );
 
-test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, () => {
+test('w11505 probe', { skip: process.platform !== 'win32', timeout: 295_000 }, () => {
   assert.ok(RESTRICTED.includes('CreateRestrictedToken2(tok'));
   const rows: string[] = [];
   const sh = (cmd: string, args: string[], env = process.env) => {
@@ -42,8 +42,12 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   ic(root, '/setintegritylevel', '(OI)(CI)low', '/T');
   // tmp: anyone signed in in the normal pass, nobody in the restricting pass; an owner is held to read
   ic(tmp, '/inheritance:r', '/grant:r', '*S-1-5-11:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-3-4:(OI)(CI)RX');
-  ic(own, '/grant', `*${OWN}:(OI)(CI)F`);
-  ic(sib, '/grant', `*${SIB}:(OI)(CI)F`);
+  for (const [d, sid] of [[own, OWN], [sib, SIB]]) {
+    const r = sh('powershell', ['-NoProfile', '-Command', `$s=New-Object Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;AU)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;OW)(A;OICI;FA;;;${sid})','Access'); [IO.Directory]::SetAccessControl('${d}',$s)`]);
+    if (r.status) rows.push(`setacl -> ${r.out}`);
+  }
+  const git = path.join(root, 'git');
+  sh('robocopy', ['C:\\Program Files\\Git', git, '/E', '/MT:16', '/NFL', '/NDL', '/NJH', '/NJS', '/NP']);
   const kit = path.join(root, 'kit'); fs.mkdirSync(kit);
   const launcher = path.join(kit, 'run.ps1'); fs.writeFileSync(launcher, RESTRICTED);
   let n = 0;
@@ -51,7 +55,7 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
     const mine = who === SIB ? sib : own;
     const cmd = path.join(kit, `c${++n}.txt`), out = path.join(kit, `o${n}.txt`);
     fs.writeFileSync(cmd, `"${process.env.SystemRoot}\\System32\\cmd.exe" /d /s /c "${line}"`);
-    const env = { ...process.env, TEMP: mine, TMP: mine, TMPDIR: mine, USERPROFILE: prof, HOME: prof, LOCALAPPDATA: path.join(prof, 'Local'), APPDATA: path.join(prof, 'Roaming'), DOTNET_CLI_HOME: prof, DOTNET_NOLOGO: '1',
+    const env = { ...process.env, PATH: `${path.join(git, 'cmd')};${process.env.PATH ?? process.env.Path}`, TEMP: mine, TMP: mine, TMPDIR: mine, USERPROFILE: prof, HOME: prof, LOCALAPPDATA: path.join(prof, 'Local'), APPDATA: path.join(prof, 'Roaming'), DOTNET_CLI_HOME: prof, DOTNET_NOLOGO: '1',
       FF_RESTRICT: who ? [user, 'S-1-1-0', 'S-1-5-12', ...(logon ? [logon] : []), who].join(',') : '' };
     const r = sh('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', launcher, cmd, out, mine], env);
     return { status: r.status, out: ((fs.existsSync(out) ? fs.readFileSync(out, 'utf8') : '') + r.out).trim() };
@@ -94,9 +98,10 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('node named pipe', 'ok', OWN, `"${node}" ${js('pipe.js', `const n=require('net');const p='\\\\\\\\.\\\\pipe\\\\ffprobe'+process.pid;n.createServer(c=>c.pipe(c)).listen(p,()=>{const c=n.connect(p);c.write('hi');c.on('data',d=>{console.log(String(d));process.exit(0)})});setTimeout(()=>process.exit(3),8000)`)}`);
   t('node tcp loopback', 'ok', OWN, `"${node}" -e "const n=require('net');n.createServer(c=>c.pipe(c)).listen(0,'127.0.0.1',function(){const c=n.connect(this.address().port,'127.0.0.1');c.write('hi');c.on('data',()=>process.exit(0))})"`);
   t('npm version', 'ok', OWN, `npm --version`);
-  const bash = 'C:\\Program Files\\Git\\bin\\bash.exe';
-  t('git bash pipe and mktemp', 'ok', OWN, `"${bash}" -c 'echo hi | cat; f=$(mktemp) && echo x > $f && echo $f && chmod 600 $f && rm $f'`);
-  t('git bash heredoc, subshell, background', 'ok', OWN, `"${bash}" -c 'cat <<< hey; (sleep 1; echo bg) & wait; diff <(echo a) <(echo a)'`);
+  const bash = path.join(git, 'bin', 'bash.exe');
+  const sh1 = js('b.sh', 'set -e\necho hi | cat\nf=$(mktemp)\necho x > $f\necho $f\nchmod 600 $f\nrm $f\ncat <<< hey\n(sleep 1; echo bg) & wait\ndiff <(echo a) <(echo a)\necho done\n').replace(/\\/g, '/');
+  t('git bash, token as today', '?', null, `"${bash}" ${sh1}`);
+  t('git bash after an as-today bash', 'ok', OWN, `"${bash}" ${sh1}`);
   t('git init commit in own', 'ok', OWN, `git init -q ${own}\\r && cd /d ${own}\\r && echo x> f && git add f && git -c user.name=a -c user.email=a@b.c commit -qm x && git log --oneline`);
   t('git clone own to shared', 'ok', OWN, `git clone -q ${own}\\r ${shared}\\r2 && git -C ${shared}\\r2 status -sb`);
   t('python tempfile', 'ok', OWN, `python -c "import tempfile,os;d=tempfile.mkdtemp();open(os.path.join(d,'a'),'w').write('x');print(d);tempfile.TemporaryDirectory().cleanup();f=tempfile.NamedTemporaryFile();print(f.name)"`);
@@ -107,7 +112,7 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('HKCU write', '?', OWN, `reg add HKCU\\Software\\ffprobe /v a /d 1 /f`);
   t('HKCU write, token as today', '?', null, `reg add HKCU\\Software\\ffprobe /v a /d 1 /f`);
   t('powershell child', 'ok', OWN, `powershell -NoProfile -Command "[IO.Path]::GetTempFileName(); $m=New-Object Threading.Mutex($false,'ffprobe'); $m.WaitOne()"`);
-  t('dotnet build', 'ok', OWN, `mkdir ${own}\\net && cd /d ${own}\\net && dotnet new console --no-restore && dotnet build -v q --disable-build-servers`);
+  t('dotnet build', 'ok', OWN, `md ${own}\\net && cd /d ${own}\\net && dotnet new console --no-restore && dotnet build -v q --disable-build-servers`);
   t('dotnet build, shared compiler', 'ok', OWN, `cd /d ${own}\\net && dotnet build -v q --no-incremental`);
   t('dotnet build, token as today', '?', null, `mkdir ${own}\\net2 && cd /d ${own}\\net2 && dotnet new console --no-restore && dotnet build -v q`);
   t('rustc', '?', OWN, `cd /d ${own} && echo fn main(){}> m.rs && set RUSTUP_HOME=${process.env.USERPROFILE}\\.rustup&& set CARGO_HOME=${process.env.USERPROFILE}\\.cargo&& rustc m.rs && m.exe`);
