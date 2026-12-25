@@ -1543,10 +1543,9 @@ export const realClientDeps = (dir = slotsDir(), env: NodeJS.ProcessEnv = proces
 });
 
 /** The arbiter's file when it is fresh, else undefined (no FF Factory daemon here, or it is down). */
-export async function arbiterNow(dir: string, now: number): Promise<ArbiterFile | undefined> {
-  const f = await readJsonAsync<ArbiterFile>(arbiterFile(dir));
-  return f && now - Date.parse(f.at) <= ARBITER_FRESH_MS ? f : undefined;
-}
+export const arbiterNow = (dir: string, now: number): ArbiterFile | undefined => freshArbiter(readJson<ArbiterFile>(arbiterFile(dir)), now);
+
+const freshArbiter = (f: ArbiterFile | undefined, now: number) => (f && now - Date.parse(f.at) <= ARBITER_FRESH_MS ? f : undefined);
 
 /** Where a request is: granted, refused (why), still waiting, or gone (released, or dropped by the arbiter). */
 export type SlotLook = { state: 'granted' } | { state: 'denied'; why: string } | { state: 'waiting' } | { state: 'gone' };
@@ -1567,18 +1566,33 @@ export interface SlotMailbox {
   release(id: string): Promise<boolean>;
 }
 
+/** Look up one request in a mailbox folder. */
+export function lookIn(dir: string, id: string): SlotLook {
+  const deny = readJson<{ why: string }>(denyFile(dir, id));
+  if (deny) return { state: 'denied', why: deny.why };
+  if (fs.existsSync(grantFile(dir, id))) return { state: 'granted' };
+  return fs.existsSync(reqFile(dir, id)) ? { state: 'waiting' } : { state: 'gone' };
+}
+
+/** Remove one request and its answers from a mailbox folder; true when it was there. Synchronous: a client exits right after it. */
+export function releaseIn(dir: string, id: string): boolean {
+  const had = fs.existsSync(reqFile(dir, id));
+  for (const f of [reqFile(dir, id), grantFile(dir, id), denyFile(dir, id)]) rm(f);
+  return had;
+}
+
 const isThere = (p: string): Promise<boolean> => fs.promises.access(p).then(() => true, () => false);
 
-/** Look up one request in a mailbox folder. */
-export async function lookIn(dir: string, id: string): Promise<SlotLook> {
+/** lookIn for the daemon, off its event loop (w11127). */
+async function lookInLater(dir: string, id: string): Promise<SlotLook> {
   const deny = await readJsonAsync<{ why: string }>(denyFile(dir, id));
   if (deny) return { state: 'denied', why: deny.why };
   if (await isThere(grantFile(dir, id))) return { state: 'granted' };
   return (await isThere(reqFile(dir, id))) ? { state: 'waiting' } : { state: 'gone' };
 }
 
-/** Remove one request and its answers from a mailbox folder; true when it was there. */
-export async function releaseIn(dir: string, id: string): Promise<boolean> {
+/** releaseIn for the daemon, off its event loop (w11127). */
+async function releaseInLater(dir: string, id: string): Promise<boolean> {
   const had = await isThere(reqFile(dir, id));
   for (const f of [reqFile(dir, id), grantFile(dir, id), denyFile(dir, id)]) await fs.promises.rm(f, { force: true });
   return had;
@@ -1654,7 +1668,7 @@ export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: ()
     return done;
   };
   return {
-    'slots/status': async () => ({ arbiter: await arbiterNow(dir, now()) }),
+    'slots/status': async () => ({ arbiter: freshArbiter(await readJsonAsync<ArbiterFile>(arbiterFile(dir)), now()) }),
     'slots/request': (c, b) => own(c, b, async (id, f) => {
       const pid = Number(b.pid);
       const count = Number(b.count);
@@ -1690,8 +1704,8 @@ export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: ()
       }
       return { held: !!f };
     }),
-    'slots/look': (c, b) => own(c, b, async (id, f) => ({ look: f ? await lookIn(dir, id) : ({ state: 'gone' } as SlotLook) })),
-    'slots/release': (c, b) => own(c, b, async (id, f) => ({ had: f ? await releaseIn(dir, id) : false })),
+    'slots/look': (c, b) => own(c, b, async (id, f) => ({ look: f ? await lookInLater(dir, id) : ({ state: 'gone' } as SlotLook) })),
+    'slots/release': (c, b) => own(c, b, async (id, f) => ({ had: f ? await releaseInLater(dir, id) : false })),
   };
 }
 
@@ -2164,7 +2178,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     return 0;
   }
   if (cmd === 'status') {
-    const a = d.mailbox ? await d.mailbox.arbiter(Date.now()) : await arbiterNow(dir, Date.now());
+    const a = d.mailbox ? await d.mailbox.arbiter(Date.now()) : arbiterNow(dir, Date.now());
     if (!a) {
       process.stdout.write(d.mailbox ? `no slot arbiter answers on this machine (${d.mailbox.where})\n` : `no slot arbiter on this machine (${arbiterFile(dir)} missing or stale)\n`);
       return 0;
