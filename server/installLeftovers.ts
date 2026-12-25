@@ -886,7 +886,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const GB = 1024 ** 3;
 /** Names that are never looked into, under any place. */
-const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
+export const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
 /**
  * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; agentTools.test.ts agent-tools-*;
  * cleanupFolders.test.ts ffw-w1379-*; the game repo's scripts/tests mkdtemp repos, which Windows leaves half deleted since

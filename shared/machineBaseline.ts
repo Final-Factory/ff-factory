@@ -56,6 +56,7 @@ export const FEATURE_KEYS = [
   'deadSlotCacheMode',
   'pausedClonesMode',
   'closedCloneRescueMode',
+  'testReposAsideMode',
   'unusedSeedMode',
   'idleSlotCacheFloorMode',
   'slotCacheLinks',

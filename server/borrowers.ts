@@ -262,8 +262,37 @@ export interface Borrowed {
   by: string[];
 }
 
+/** What the daemon's last look found, for `ff-leftovers` (w11176, CleanupFacts.borrowed). */
+export interface BorrowedSaid {
+  /** Each clone that borrows, with a folder it borrows from. */
+  pairs: [borrower: string, lender: string][];
+  /** Why a clone may be missing: the pass then keeps every folder that holds a repository. */
+  cut?: string;
+}
+
+/**
+ * Why the daemon's pass would keep `p` by its last look, or undefined. An agent cannot look for itself: the daemon's own temp
+ * folder refuses it, so its look would never be whole, and on LothDesktop it took 110 s (w11176).
+ */
+export async function borrowedBySaid(p: string, said: BorrowedSaid | undefined): Promise<string | undefined> {
+  if (!said) return undefined;
+  const at = [p, (await real(p).catch(() => undefined)) ?? p];
+  const inP = (x: string) => at.some((d) => inside(x, d));
+  // Only a clone that is gone counts as gone: one an agent may not read still borrows.
+  const there = (b: string) => fs.promises.lstat(b).then(() => true, (e) => !absent(e));
+  let by: string | undefined;
+  for (const [b, l] of said.pairs) if (inP(l) && !inP(b) && !needsNothing(b) && (await there(b))) by ??= b;
+  if (by) return `another clone borrows its git objects and would lose its commits (${by})`;
+  if (!said.cut) return undefined;
+  // As `of` does: nothing can borrow from a folder that holds no repository.
+  const own = await gitWalk([p]);
+  return own.dirs.length || own.store || own.cut ? `it cannot be told whether another clone borrows its git objects: ${said.cut}` : undefined;
+}
+
 /** Who borrows from whom in the install folder, looked up once for all that a pass removes. */
 export class Borrowers {
+  /** The last look that ended, undefined before the first. */
+  said?: BorrowedSaid;
   private look?: { at: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string }> };
   private readonly d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void };
   constructor(d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void }) {
@@ -299,15 +328,20 @@ export class Borrowers {
     const { dirs, cut: missed, outside } = await (this.d.walk ?? gitWalk)(roots, { links: true });
     let cut = roots.length ? missed : 'the install folder is not known';
     const borrowers: string[] = [];
+    const pairs: BorrowedSaid['pairs'] = [];
     await eachOf(dirs, async (r) => {
       try {
         if (Date.now() - began > 2 * WALK_MS) throw new Error('the look ran out of time');
-        if ((await lenders(r)).length) borrowers.push(r);
+        const from = await lenders(r);
+        if (from.length) borrowers.push(r);
+        // The outermost only: the facts file that carries them is written every 30 s.
+        for (const l of new Set(from)) if (!from.some((o) => key(o) !== key(l) && inside(l, o))) pairs.push([r, l]);
       } catch (e) {
         cut ??= `${r} could not be read (${code(e)})`;
       }
     });
     this.d.log?.(`clean-up: looked for clones that borrow another's objects in ${((Date.now() - began) / 1000).toFixed(0)} s: ${dirs.length} repositories, ${borrowers.length} that borrow${cut ? `; not all could be looked at, so every folder with a repository stays until that is put right: ${cut}` : ''}${outside ? `; ${outside.length} linked folders outside the install folder were looked at one level deep (${outside.slice(0, 5).join(', ')})` : ''} (w11049)`);
+    this.said = { pairs, ...(cut ? { cut } : {}) };
     return { roots, dirs, borrowers, ...(cut ? { cut } : {}) };
   }
 

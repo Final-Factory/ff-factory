@@ -148,7 +148,7 @@ test('w6000: ops_worker machine_update daemon_tmpdir reaches the installer on ev
  * temp moved (machine/daemonTemp.ts), os.tmpdir() in daemon code is <root>/tmp-daemon, so "the daemon" below is inside ffw.
  */
 const CENSUS: Record<string, [number, string]> = {
-  'machine/lightFolders.ts': [2, 'w11147: a fetch folder inside the clone\'s own objects folder, not in the temp folder'],
+  'machine/lightFolders.ts': [1, 'w11147, w11250: a fetch folder inside the clone\'s own objects folder, not in the temp folder'],
   'server/agyQuery.ts': [2, "w8912: mkdtemp for an agy session's sign-in copy, in the run's own TMPDIR/TEMP (a worker's ffa- folder inside the root); os.tmpdir() only for a run with neither; removed when the session closes"],
   'server/agyAccounts.ts': [2, "mkdtemp in the portal's data folder (cfg.dataDir): the agy download's stage and each Antigravity CLI sign-in's own HOME (w8013), removed after use"],
   'server/sessionGit.ts': [9, "w8269: comments on Git Bash's /tmp mount, and '/tmp' as cygpath's msys path argument (probeSessionTmp asks which Windows folder a session's /tmp is); nothing is written there"],
@@ -162,6 +162,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
   'server/machineLink.ts': [1, "mkdtemp in the portal's data folder (<dataDir>/update-bundles): the scratch repository a rollback bundle is made in (w11146), removed after it"],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],
+  'machine/testReposAside.ts': [1, 'mkdtemp in <root>/backups/closed-test-repos/<session> (inside the root): the folder a throwaway test repository is moved to (w11265)'],
   'machine/runnerAdopt.ts': [1, 'mkdtemp in <root>/tmp-daemon (inside the root): a fresh stage for each ffu_runner_adopt run (w7725), removed after it'],
   'machine/leftovers.ts': [1, 'w9768: fenceRefusesRemove makes and at once removes an empty .ff-leftovers-probe- folder inside the DELETE row it is about to remove (a real write, since access() does not see the worker write fence); never the system temp'],
   'server/borrowers.ts': [2, "w11049: reads only, writes nothing: whether a folder that may not be read is another user's own, directly in the system temp folder"],

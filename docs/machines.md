@@ -89,7 +89,8 @@ few such asks took 43 to 109 s each in the minutes after a restart, and the step
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
 background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
 read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
-checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
+checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
+by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
@@ -2509,6 +2510,22 @@ takes such work".
     could not be read, a git call that failed, or a remote that did not answer gives no mark, so nothing is filed on a guess; a day after its workers'
     last activity such a folder is a person's to look at. The list names every finding first (stashes, worktrees, an unfinished
     rebase), then 20 files and 20 commits, and how many more.
+  - *Is a commit saved (w11250).* A commit is saved when a branch or pull request that `git ls-remote` lists at that moment holds
+    it. The clone often cannot tell: below the tip of a branch, in a shallow clone, the history that would show it is missing.
+    So GitHub is asked (`machine/onGithub.ts`, through the daemon's `gh`): `commits/<sha>/pulls` for the pull requests a commit is in
+    (422: GitHub does not have it), then `compare/<listed tip>...<sha>` for those, for branches named like the clone's own or for
+    the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
+    shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
+    unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
+    one. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
+    The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
+    shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they
+    still list every tip that was taken as proof, and the folder's mark is taken again; a change of either refuses the delete.
+    Tests: `server/w11250OnGithub.test.ts`.
+  - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
+    commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
+    the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.
   - *The request.* `low` priority, agent-only, pinned to that computer, for the person of the request the work came from and
     on their account; it keeps the untrusted mark of an untrusted source. The mark is on the request (`folderSave`), so a
     restart forgets nothing (closed ones are kept 90 days for this): one open request per folder, never a second for the same mark, at most 3 for one folder, one open per

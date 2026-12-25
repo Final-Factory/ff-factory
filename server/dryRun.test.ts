@@ -116,10 +116,12 @@ test('dry run: wakes and the heartbeat never fire; the copied wakes.json is left
   const file = path.join(dir, 'wakes.json');
   sw.off();
   const real = new Waker(sessions, store, file);
+  real.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   real.schedule('o1', 5, 'from the real portal');
   sw.on();
   const before = fs.readFileSync(file, 'utf8');
   const w = new Waker(sessions, store, file);
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   w.now = () => Date.now() + 3_600_000; // long past due
   assert.equal(w.restore(), 0, 'none armed');
   assert.deepEqual(w.all(), []);

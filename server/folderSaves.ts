@@ -1,5 +1,5 @@
 import type { MachineSandbox, Requester, SessionInfo, WorkItem } from '../shared/types.ts';
-import { clearedLine, saysCleared, splitFolderState, UNCHECKED, type FolderState } from '../shared/folderState.ts';
+import { clearedLine, GITHUB_LATER, saysCleared, splitFolderState, UNCHECKED, type FolderState } from '../shared/folderState.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { latestWorker } from '../shared/blockers.ts';
 import { isOpen, requestDonesOf } from './work.ts';
@@ -123,7 +123,8 @@ export class FolderSaves {
     const then = state?.made ? used.filter((s) => couldHaveMade(s, sb, state.made!)) : [];
     const others = then.length ? used.length - then.length : 0;
     const here = (then.length ? then : used).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-    const decides = (more: string, on: WorkItem | undefined): Kept => ({ ...say(`${unsavedText(state)}${more}: a person decides`), person: this.ask(`${machine}/${sb.id}@${sb.createdAt}`, on) });
+    // What could not be checked is a question of its own: it does not use up the one about work that was found.
+    const decides = (more: string, on: WorkItem | undefined, about = ''): Kept => ({ ...say(`${unsavedText(state)}${more}: a person decides`), person: this.ask(`${machine}/${sb.id}@${sb.createdAt}${about}`, on) });
     const all = [...this.d.work()];
     const from = here.flatMap((s) => {
       const on = requestsOf(s.id, all);
@@ -131,7 +132,8 @@ export class FolderSaves {
     });
     if (!state) {
       const quiet = this.d.now() - Date.parse(here[0]?.lastActivityAt ?? sb.createdAt);
-      return why.includes(UNCHECKED) && quiet > UNCHECKED_ASK_MS ? decides('it could still not be checked a day after its work ended', from[0]?.w) : { why };
+      // A limit of calls ends by itself, so nobody is asked for it.
+      return why.includes(UNCHECKED) && !why.includes(GITHUB_LATER) && quiet > UNCHECKED_ASK_MS ? decides('it could still not be checked a day after its work ended', from[0]?.w, ' unchecked') : { why };
     }
     const mine = all.filter((w) => w.folderSave && at(w.folderSave, machine, sb.id));
     const open = mine.find((w) => isOpen(w));

@@ -13,6 +13,7 @@ import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
 import { AGENT_SLOT, expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
+import { borrowedBySaid, type BorrowedSaid } from './borrowers.ts';
 import type { ProcPlace } from './procPlaces.ts';
 
 /**
@@ -98,6 +99,8 @@ export interface CleanupFacts {
   playerCacheMode?: 'off' | 'warn' | 'on';
   /** w11175: what the daemon's pass does with the small leavings (smallLeavings.ts), a light folder's player slots among them. */
   smallLeavingsMode?: 'off' | 'warn' | 'on';
+  /** w11176: what the daemon's last look for clones that borrow another's git objects found (w11049); absent before its first look since it started. */
+  borrowed?: BorrowedSaid;
   /**
    * w10073: priority ranks of open Queued FFU requests in the ledger that can run on this machine.
    * Since PR #2387 holds excess FFU work Queued on the portal instead of starting workers on full machines,
@@ -358,7 +361,7 @@ export function judgePlayerSlot(slot: string, ctx: SlotContext | undefined, now 
   if (!ctx.procs) return { verdict: 'keep', why: 'a player slot with no live lease, but the running processes could not be read to see that nothing plays from it' };
   if (ctx.procs.some((c) => mentions(c, slot))) return { verdict: 'keep', why: "a player slot no lease holds, but a running process plays from it (a person's game, or a run whose lease went stale)" };
   const stale = leases.length ? ` (${leases.length} lease file(s), none live)` : '';
-  return { verdict: 'delete', why: `a player slot no live lease holds${stale}: \`ff-leftovers remove <slot>\` empties it and keeps the folder and its firewall rule; the next launch fills it again from the build. Its size counts only what that frees: files hard-linked to a build still kept free nothing (w5168)` };
+  return { verdict: 'delete', why: `a player slot no live lease holds${stale} (the daemon's own pass empties it once untouched for ${OWN_LEFTOVER_DEFAULTS.slotUntouchedHours} h, ${OWN_LEFTOVER_DEFAULTS.slotLowUntouchedMinutes} min while the disk is low): \`ff-leftovers remove <slot>\` empties it and keeps the folder and its firewall rule; the next launch fills it again from the build. Its size counts only what that frees: files hard-linked to a build still kept free nothing (w5168)` };
 }
 
 export const EMPTY_SLOT_WHY = 'an empty player slot (nothing but its leases/ folder, as `ff-leftovers remove` leaves it): nothing to free; the folder stays for its path and firewall rule, and `folders` does not list it (w5168)';
@@ -1137,7 +1140,13 @@ export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slot
   // The cheap look first: a folder a program runs in needs no git check.
   const run = await unlessRunning(judged, slots);
   if (run.verdict !== judged.verdict) return run;
-  return withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone))) : o.localWork);
+  return unlessBorrowed(await withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone))) : o.localWork), f);
+}
+
+/** w11176: a DELETE row the daemon's pass keeps for a clone that borrows from it (w11049) is KEEP, with the pass's own reason. */
+async function unlessBorrowed(r: FolderRow, f: CleanupFacts): Promise<FolderRow> {
+  const why = r.verdict === 'delete' ? await borrowedBySaid(r.path, f.borrowed) : undefined;
+  return why ? { ...r, verdict: 'keep', why: `${why}; the daemon's own pass keeps it for that too (w11049, w11176). The ledger alone said: ${r.why}` } : r;
 }
 
 /** Worker `sid` finished (w2223): stopped, no request that has not closed is on it, and only a pending check-in keeps its folder (the 7-day reopen hold went in w3656). */
@@ -1167,7 +1176,7 @@ export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: numb
   // The folder's programs once for all its items: a test run in one part of it may read another (w11174).
   const runs = await runningIn(dir, o.slots);
   if (runs) return [...rows, { path: dir, kind: 'session-bulk', verdict: 'keep', why: `its rebuildable bulk (${bulk.take.length} item(s)) stays: ${runs}` }];
-  for (const t of bulk.take) rows.push({ path: t.path, kind: 'session-bulk', verdict: 'delete', why: `${t.what}, in finished worker ${path.basename(dir).replace(/^ffa-/i, '')}'s folder (its requests closed; the reopen hold keeps the folder, not what a reopen rebuilds) with no write for ${wait}` });
+  for (const t of bulk.take) rows.push(await unlessBorrowed({ path: t.path, kind: 'session-bulk', verdict: 'delete', why: `${t.what}, in finished worker ${path.basename(dir).replace(/^ffa-/i, '')}'s folder (its requests closed; the reopen hold keeps the folder, not what a reopen rebuilds) with no write for ${wait}` }, f));
   return rows;
 }
 

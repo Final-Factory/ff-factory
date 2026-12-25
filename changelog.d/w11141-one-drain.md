@@ -1,0 +1,1 @@
+- The portal no longer freezes for seconds when a computer drops its link: the waiting messages are looked through once for all of its agents that ended, not once for each (w11141).
