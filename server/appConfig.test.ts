@@ -764,6 +764,19 @@ test('app config (w10758): ciGroupedRecheck is "off" or "on", owner-only, live; 
   assert.equal(cfg.ciGroupedRecheck, undefined);
 });
 
+test('app config (w10758): ciPairMergeBlock is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciPairMergeBlock'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciPairMergeBlock'));
+  assert.throws(() => normalizeSetting('ciPairMergeBlock', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciPairMergeBlock', 'on');
+  assert.equal(cfg.ciPairMergeBlock, 'on');
+  setAppConfig(file, cfg, 'ciPairMergeBlock', 'off');
+  assert.equal(cfg.ciPairMergeBlock, 'off');
+  setAppConfig(file, cfg, 'ciPairMergeBlock', null);
+  assert.equal(cfg.ciPairMergeBlock, undefined);
+});
+
 test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50, owner-only, live; null puts back default ("off")', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciEarlyConflictFront'));

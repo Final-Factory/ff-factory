@@ -1839,6 +1839,19 @@ const ciQueue = new CiQueueWatch({
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
+const groupedRecheck = new GroupedRecheck({
+  gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
+  mode: () => cfg.ciGroupedRecheck,
+  mergeBlock: () => cfg.ciPairMergeBlock,
+  file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
+  hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
+  isStillWaiting: (workId, ref, head) => {
+    const w = store.work.get(workId.toLowerCase());
+    if (!w || w.status !== 'blocked') return false;
+    return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
+  },
+});
+agents.mergeRefusal = (q) => groupedRecheck.mergeRefusal(q);
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1854,17 +1867,7 @@ const blockerWatch = new BlockerWatch({
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
   freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
-  groupedRecheck: new GroupedRecheck({
-    gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
-    mode: () => cfg.ciGroupedRecheck,
-    file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
-    hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
-    isStillWaiting: (workId, ref, head) => {
-      const w = store.work.get(workId.toLowerCase());
-      if (!w || w.status !== 'blocked') return false;
-      return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
-    },
-  }),
+  groupedRecheck,
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of
