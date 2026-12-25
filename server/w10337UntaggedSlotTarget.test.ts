@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { INSTALL_LEFTOVER_DEFAULTS, ffuSlotBusyNow, ffuUntaggedTargetModeLine, isSlotCargoTarget, runnerFirstSettings } from './installLeftovers.ts';
-import { describeShortfall, type CleanupGuard } from './cleanup.ts';
+import { describeShortfall, emptyRepo, type CleanupGuard } from './cleanup.ts';
 import { judgeFfuSlotPath, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 import { GIT_ENV, NOW, TAG, ffuItems, plan, rel, target, unitTargetWithIncremental } from './ffuSlotsTestKit.ts';
 
@@ -312,4 +312,17 @@ test('w10337: the shell of a half-deleted repo keeps no set-aside target; files 
   fs.writeFileSync(path.join(gone, 'wt', 'notes.md'), 'x');
   age();
   assert.equal(await taken(), false);
+});
+
+test('w10337: a bare repo without objects is empty only while git alone wrote in it, and submodule git folders are never empty', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337empty-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const bare = path.join(dir, 'b.git');
+  const wt = path.join(dir, 'wt');
+  execFileSync('git', ['init', '-q', '--bare', bare], { env: GIT_ENV });
+  execFileSync('git', ['init', '-q', wt], { env: GIT_ENV });
+  assert.deepEqual([await emptyRepo(bare), await emptyRepo(wt)], [true, true]);
+  fs.writeFileSync(path.join(bare, 'notes.md'), 'x');
+  fs.mkdirSync(path.join(wt, '.git', 'modules', 'm'), { recursive: true });
+  assert.deepEqual([await emptyRepo(bare), await emptyRepo(wt)], [false, false]);
 });

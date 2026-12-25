@@ -236,3 +236,21 @@ test('w10899: machine_settings ffuBuildSlots: any computer, needs why, refuses n
   assert.equal(env.store.machines.get('pc')!.ffuSlotCount, undefined);
   await until('the default there too', () => liveFfuSlotMax(root) === 4);
 });
+
+test('w10337: a git repository in a slot\'s build output keeps the slot until the clean-up took it', (t) => {
+  const { root } = four(t);
+  releaseSlot(as(root, 'd', 4), {});
+  const dir = slotDir(root, 'slot4');
+  const places = [path.join(dir, 'target', 'compat-base', 'wt'), path.join(dir, 'target.gone-5', 'wt'), path.join(dir, 'target-x'), path.join(slotCheckout(root, 'slot4'), 'target', 'wt')];
+  for (const [i, repo] of places.entries()) {
+    fs.mkdirSync(repo, { recursive: true });
+    if (i === 1) git(['init', '-q', '--bare'], repo);
+    else git(['init', '-q'], repo);
+    const d = sweep(root, 3);
+    assert.match(d.said.join(''), /not retired yet slot4: there is a git repository in its build output/, repo);
+    assert.ok(fs.existsSync(repo) && ids(root).includes('slot4'), repo);
+    fs.rmSync(repo, { recursive: true });
+  }
+  const d = sweep(root, 3);
+  assert.deepEqual(ids(root), ['slot1', 'slot2', 'slot3'], d.said.join(''));
+});

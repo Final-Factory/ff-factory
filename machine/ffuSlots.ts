@@ -3189,7 +3189,9 @@ const RETIRED_NAME = /^slot\d+-\d+$/;
  * work is saved first: what is uncommitted, and every commit of its checkout, branches and stashes that is on no branch of
  * origin, on rescue branches in the shared clone, pushed when they can be. Then its folder moves aside in one rename, for the
  * daemon to delete (dropRetiredSlots). Anything that fails or cannot be read leaves the slot as it is, for the next sweep; the
- * count bars it from every take meanwhile. Files git ignores are not saved: they are what a build or a run writes again.
+ * count bars it from every take meanwhile. Files git ignores are not saved: they are what a build or a run writes again. But a
+ * git repository somebody made in its build output (w10337) keeps the slot: only the checkout is rescued, and the clean-up,
+ * which asks git about such a repository, takes the build output first.
  */
 function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
   st.slots.push(...lentSlots(d, st));
@@ -3204,6 +3206,8 @@ function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
         if (!v.free) throw new Error(v.why);
         const use = slotInUse(d, s, procs);
         if (use) throw new Error(use === 'unknown' ? 'the process list cannot be read' : use);
+        const repo = repoInside([...fs.readdirSync(dir).filter((n) => /^target/i.test(n)).map((n) => path.join(dir, n)), path.join(dir, 'ffu', 'target')]);
+        if (repo) throw new Error(`${repo}: the clean-up takes that build output once its work is saved`);
         saveSlotWork(d, st, s);
         const gone = path.join(slotsBase(d.root), RETIRED_DIR, `${s.id}-${d.now()}`);
         fs.mkdirSync(path.dirname(gone), { recursive: true });
@@ -3237,6 +3241,28 @@ function lentSlots(d: FfuSlotDeps, st: FfuSlotState): FfuSlot[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * w10337: the first git repository (a clone, a worktree or a bare one) at or under these folders of build output, or the folder
+ * that could not be searched, in words; undefined when there is none. Follows no link.
+ */
+function repoInside(dirs: readonly string[]): string | undefined {
+  const todo = [...dirs];
+  while (todo.length) {
+    const at = todo.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      if (!fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) continue;
+      entries = fs.readdirSync(at, { withFileTypes: true });
+    } catch (e) {
+      return `${fwd(at)} could not be searched for git repositories (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`;
+    }
+    const has = (n: string) => entries.some((e) => e.name === n);
+    if (has('.git') || (has('objects') && has('refs') && (has('HEAD') || has('config')))) return `there is a git repository in its build output (${fwd(at)})`;
+    for (const e of entries) if (e.isDirectory()) todo.push(path.join(at, e.name));
+  }
+  return undefined;
 }
 
 /** w10899: save all a slot's checkout holds that is nowhere else (retireSlots). Throws when any of it cannot be saved. */
@@ -3554,6 +3580,7 @@ export function goneTargets(root: string, ids: readonly string[]): string[] {
 export function dropTargetsSync(root: string, ids: readonly string[], rm: (p: string) => void = (p) => fs.rmSync(p, { recursive: true, force: true, maxRetries: 2 })): string[] {
   return goneTargets(root, ids).filter((p) => {
     try {
+      if (repoInside([p])) return true; // w10337: the clean-up asks git first
       rm(p);
       return false;
     } catch {
@@ -3567,7 +3594,10 @@ export async function dropTargets(root: string, ids: readonly string[], rm: (p: 
   const left: string[] = [];
   for (const p of goneTargets(root, ids)) {
     try {
-      await rm(p);
+      // w10337: a git repository in it may hold unsaved work: the clean-up asks git, then takes the folder.
+      const { repos, unread } = await (await import('../server/cleanup.ts')).reposUnder(p);
+      if (repos.length || unread) left.push(p);
+      else await rm(p);
     } catch {
       left.push(p);
     }
@@ -4435,7 +4465,7 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
         if (ids.length)
           void o
             .sharedWrite(() => (o.dropTargets ?? dropTargets)(o.root, ids), owned)
-            .then((left) => o.log(`ffu slots: ${ids.join(', ')} released: ${left.length ? `could not delete ${left.join(', ')}: the next release tries again` : 'the old target is deleted (w8814)'}`))
+            .then((left) => o.log(`ffu slots: ${ids.join(', ')} released: ${left.length ? `did not delete ${left.join(', ')} (it holds a git repository, which the clean-up judges, or the delete failed): the next release tries again` : 'the old target is deleted (w8814)'}`))
             .catch((e: unknown) => o.log(`ffu slots: ${ids.join(', ')} released: deleting the old target failed: ${(e as Error).message}`));
       }
       return r;
