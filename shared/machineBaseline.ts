@@ -37,6 +37,7 @@ export const FEATURE_KEYS = [
   'tray',
   'foregroundLockGuard',
   'leftovers',
+  'openConsoleMode',
   'writeLock',
   'writeLockExtra',
   'transcriptLock',
