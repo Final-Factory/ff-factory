@@ -2570,8 +2570,7 @@ takes such work".
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
     further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
     A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
-    holds which commit is read from one list of its commits. Nothing a comparison found is kept for the next check:
-    the default branch may have taken the change back since. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
+    holds which commit is read from one list of its commits, and so is which of the clone's own refs hold a commit GitHub is asked about. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
     ffu's row number scan (`tools/row_numbers.py --prs`) keeps the head of every open pull request at `refs/ffu-numbers/pr/<number>`, and
     those refs stay so that the next scan downloads only what is new (w11492). Such a commit is first compared with that pull request's
     head as listed now: `commits/<sha>/pulls` names none for a closed one. After a rebase no ref holds it, and it is left out as
@@ -2583,6 +2582,15 @@ takes such work".
     HEAD, the branches and the stashes, so a scan's refs kept every clone with any work beside them. It asks once before the push and again
     before the delete. The temp clone clean-up (`server/cleanup.ts` `unpushedWorkWhy`) never held a clone for them while GitHub answered: it takes any ref's commit that GitHub has as saved (`tipVerified`).
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`, `server/w11496ScannedClones.test.ts`.
+  - *What a comparison found is remembered (w11527).* Each comparison with the default branch downloads files, about a second of it, so a
+    clone with hundreds of branches its remote no longer lists ran out of its 5 minutes and began again at each check. The daemon keeps
+    the last 2,000 answers in `compared-with-trunk.txt` in its own folder (`machine/inTrunk.ts`): the commit, the default branch's commit it was compared with, and
+    whether its changes were in there. The default branch moves on and may take a change back, so an answer counts for the commit listed now only when
+    the earlier one is part of it, the commit leaves both at the same merge bases, and no file that differs between the commit and one
+    of those bases differs between the two. Anything else, and whatever git cannot say, is compared anew. "Saved" is not
+    remembered for a commit with a file the default branch lacks or has under another name. A check that ran out of time but remembered
+    something new says "asked again later", as when GitHub is still to be asked, so the next one goes on from there.
+    Tests: `server/w11527ComparedKept.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
     the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.

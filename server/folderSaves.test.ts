@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Machine, MachineSandbox, SessionInfo, WorkItem } from '../shared/types.ts';
 import { clearedLine, saysCleared, splitFolderState, UNCHECKED, withFolderState } from '../shared/folderState.ts';
+import { forgetCompared } from '../machine/inTrunk.ts';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { classifyDispatcherNotice } from './autoDispatch.ts';
 import { FolderSaves, MAX_OPEN, MAX_PER_FOLDER, UNCHECKED_ASK_MS, folderSavesMode, lightLeftOf, type FolderSaveRequest } from './folderSaves.ts';
@@ -663,10 +664,13 @@ test('w10896: with real git: what git could not answer gives no mark', async (t)
   assert.ok((await c.refused()).state);
   const ends = (code: number, ...has: string[]): GitRun => async (cwd, a, env) => (has.every((h) => a.includes(h)) ? { code, stdout: '', stderr: '' } : c.git(cwd, a, env));
   for (const g of [ends(2, 'get-url', 'origin'), ends(128, 'merge-tree'), ends(124, 'for-each-ref', '--format=%(objectname) %(refname)'), ends(124, 'symbolic-ref')]) {
+    // What the check before compared needs no comparison (w11527).
+    forgetCompared();
     const r = await c.refused({}, g);
     assert.equal(r.state, undefined);
     assert.ok(r.why.endsWith(UNCHECKED), r.why);
   }
+  forgetCompared();
   assert.ok((await c.refused({}, ends(129, 'merge-tree'))).state, 'a git too old for it: the commit counts');
   const other = path.join(c.root, 'other');
   execFileSync('git', ['clone', '-q', c.bare, other], { stdio: 'ignore' });
