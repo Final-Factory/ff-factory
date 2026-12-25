@@ -171,6 +171,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   scratch/                       long-lived scratch (today's _scratch, ffsb-scratch, F:\tmp)
   tmp/ffa-<session>/             agents' TMP/TEMP/TMPDIR (temp_dir)
   tmp/bench-status/              bench tickets' status files (w5834, w5905)
+  tools/runner-console/          the library that keeps a cancelled CI job's hidden console, Windows (w11484)
   tmp-daemon/runner-env.json     CI runners restarted for their temp folder, until seen back (w5999; in tmp/ until w8340)
   tmp-daemon/runner-env/         each macOS plist's and Windows .env's original, kept once (w5999; in tmp/ until w8340)
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
