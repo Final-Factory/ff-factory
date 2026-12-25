@@ -214,7 +214,7 @@ export function firstBuildError(log: string, lang: RepoCi['lang']): Omit<BuildFa
   const lines = log.split('\n');
   if (lang === 'csharp') {
     for (const raw of lines) {
-      if (!raw.includes('CS') || !raw.includes('error') || !raw.includes('.cs(')) continue;
+      if (!raw.includes('CS') || !raw.includes('error') || !raw.includes('.cs')) continue;
       const l = cleanLogLine(raw);
       const m = CSHARP_ERR_RE.exec(l);
       if (m) {

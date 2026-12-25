@@ -641,6 +641,7 @@ export class RemoteSession implements SessionHandle {
   }
 
   dispose() {
+    this.liveFlag = false;
     this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
     this.link.forget(this);
   }
@@ -2590,6 +2591,44 @@ export class MachineManager {
     return this.starting.keys();
   }
 
+  /**
+   * w11384: sliced self-check comparing liveRemoteIds against all handles in sessions.sessions.
+   * Logs a WARNING naming any drifted session id and rebuilds liveRemoteIds from a full scan.
+   */
+  *auditLiveRemoteIdsSteps(chunkSize = 200): Steps<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    const diffs: { index: string; id: string; kind: 'missing' | 'extra' }[] = [];
+    const ids = [...this.sessions.sessions.keys()];
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const end = Math.min(ids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = ids[j];
+        const h = this.sessions.sessions.get(id);
+        const want = h instanceof RemoteSession && h.liveFlag;
+        const has = this.liveRemoteIds.has(id);
+        if (want !== has) diffs.push({ index: 'liveRemoteIds', id, kind: want ? 'missing' : 'extra' });
+      }
+      if (end < ids.length) yield;
+    }
+    for (const id of this.liveRemoteIds) {
+      const h = this.sessions.sessions.get(id);
+      if (!(h instanceof RemoteSession) || !h.liveFlag) {
+        if (!diffs.some((d) => d.id === id)) diffs.push({ index: 'liveRemoteIds', id, kind: 'extra' });
+      }
+    }
+    if (diffs.length) {
+      for (const d of diffs.slice(0, 20)) console.warn(`WARNING: index drift in MachineManager.liveRemoteIds for ${d.id} (${d.kind}); rebuilding from full scan (w11384)`);
+      if (diffs.length > 20) console.warn(`WARNING: MachineManager.liveRemoteIds drift had ${diffs.length} total difference(s) (w11384)`);
+      this.liveRemoteIds.clear();
+      for (const [id, h] of this.sessions.sessions) if (h instanceof RemoteSession && h.liveFlag) this.liveRemoteIds.add(id);
+    }
+    return diffs;
+  }
+
+  /** w11384: run auditLiveRemoteIdsSteps in short slices (default 20 ms budget per stretch). */
+  auditLiveRemoteIdsSliced(ms = 20): Promise<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    return runSliced(this.auditLiveRemoteIdsSteps(), ms);
+  }
+
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
   private isStarting(s: SessionHandle) {
     const st = this.starting.get(s.info.id);
@@ -3550,6 +3589,7 @@ export class MachineManager {
   }
 
   forget(s: RemoteSession) {
+    this.liveRemoteIds.delete(s.info.id);
     const m = this.store.machines.get(s.info.machineId ?? '');
     if (m) {
       m.sessionIds = m.sessionIds.filter((x) => x !== s.info.id);
@@ -4046,16 +4086,21 @@ export class MachineManager {
       s.seenLive = false;
       // Its process ended because its daemon went away (an update, a restart, a crash), not on purpose (w613): its sandbox
       // stays its, so new work does not take it, until it is messaged, stopped on purpose, or HOLD_PLACE_MS passes.
-      if (was && why !== false && !s.info.stoppedOnPurpose && s.info.machineSandbox) s.info.heldSince = new Date().toISOString();
+      let touched = false;
+      if (was && why !== false && !s.info.stoppedOnPurpose && s.info.machineSandbox) {
+        s.info.heldSince = new Date().toISOString();
+        touched = true;
+      }
       if (s.info.status !== 'stopped' && s.info.status !== 'error') {
         Object.assign(s.info, { status: 'stopped', statusDetail: offlineDetail(id), pendingPermissions: [] });
-        this.store.putSession(s.info);
+        touched = true;
       }
       // Noted above if it was mid-turn; the mark must not outlive this drop, or every later drop resumes it again.
       if (s.info.turnOpenSince) {
         delete s.info.turnOpenSince;
-        this.store.putSession(s.info);
+        touched = true;
       }
+      if (touched) this.store.putSession(s.info);
       if (was) this.sessions.events.emit('ended', s);
     }
     console.log(`machine ${id} disconnected`);

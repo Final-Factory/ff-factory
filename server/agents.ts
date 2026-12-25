@@ -2235,7 +2235,10 @@ export class Agents {
       const workedAt = s.info.lastActivityAt;
       this.store.append(s.info.id, { kind: 'system', text: `Stopped by FF Factory while idle: ${why}. Its history is kept: a message resumes it.` });
       // Its sandbox stays its until the release pass releases it, its worktree clean, and places it again (w656).
-      if (s.info.machineSandbox) s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
+      if (s.info.machineSandbox) {
+        s.info.releaseDue = { at: new Date(now).toISOString(), why: `stopped while idle: ${why}`, workedAt };
+        this.store.putSession(s.info);
+      }
       s.stop(true);
       out.push(s.info.id);
       console.log(`agents: stopped idle worker ${s.info.id} (${why})`);
@@ -4890,7 +4893,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       try {
         if (!this.sessions.sessions.has(info.id)) return;
         const s = this.sessions.get(info.id);
-        if (s.info.sdkSessionId === lost.id) delete s.info.sdkSessionId;
+        if (s.info.sdkSessionId === lost.id) {
+          delete s.info.sdkSessionId;
+          this.store.putSession(s.info);
+        }
         const events = this.store.readTranscript(info.id, 2000);
         const requests = this.orchestrators.requestsInHand(info.id).map((w) => w.id);
         const sends = healMessages(handOffText(s.info, lost.id, events, requests), unansweredMessages(events));
@@ -8797,6 +8803,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         seen.add(info.id);
         list.push(info);
       };
+      for (const info of this.store.nonStoppedSessions.values()) add(info);
       for (const info of this.store.benchMarkSessions.values()) add(info);
       for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(this.store.sessions.get(id));
       candidates = list;
@@ -14150,6 +14157,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     info.otherRuntimeSession = leaving;
     info.runtime = agy ? 'agy' : undefined;
     if (!agy && info.model && /^gemini/.test(info.model)) info.model = undefined;
+    this.store.putSession(info);
   }
 
   orchestratorEnv(owner: Requester | undefined, sessionId?: string): Record<string, string | undefined> {

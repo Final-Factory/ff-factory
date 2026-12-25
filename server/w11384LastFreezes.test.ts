@@ -11,6 +11,7 @@ import { SpendStore } from './spend.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { BenchPriority, SessionInfo, WorkItem } from '../shared/types.ts';
 
 const dormantWorker = (id: string, machineId: string, sandbox: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -485,7 +486,7 @@ test('w11384: firstBuildError parses C# and Rust errors with ANSI/timestamps and
   const csLog = [
     '2026-12-25T10:30:01.000Z HEAD is now at a1b2c3d Merge 1111111 into 2222222',
     '2026-12-25T10:30:02.000Z ' + 'x'.repeat(2000),
-    '2026-12-25T10:30:03.000Z \x1b[31mAssets/Scripts/Foo.cs(42,13): error CS0103: The name bar does not exist\x1b[0m',
+    '2026-12-25T10:30:03.000Z \x1b[36mAssets/Scripts/Foo.cs\x1b[0m(42,13): error CS0103: The name bar does not exist',
   ].join('\r\n');
   const cs = firstBuildError(csLog, 'csharp');
   assert.deepEqual(cs, {
@@ -543,7 +544,17 @@ test('w11384: backfillSpend checks transcripts off the event loop via transcript
     return origAsync();
   }) as typeof store.transcriptIdsAsync;
 
-  await backfillSpend(store, spend, { log() {}, warn() {} });
+  // Write both a plain .jsonl transcript and a compressed .jsonl.gz transcript on disk to verify transcriptIdsAsync/hasTranscriptIn/hasTranscriptAsync.
+  const line = JSON.stringify({ seq: 1, t: now, kind: 'result', costUsd: 0.25, durationMs: 1000 }) + '\n';
+  store.append('s-0', { kind: 'result', costUsd: 0.25, durationMs: 1000 } as never);
+  const gzPath = path.join((store as unknown as { transcriptDir: string }).transcriptDir, 's-1.jsonl.gz');
+  fs.writeFileSync(gzPath, zlib.gzipSync(Buffer.from(line, 'utf8')));
+
+  const res = await backfillSpend(store, spend, { log() {}, warn() {} });
   assert.equal(syncChecks, 0, 'backfillSpend must not call synchronous store.hasTranscript');
   assert.equal(asyncDirReads, 1, 'backfillSpend should read transcript directory once asynchronously');
+  assert.equal(res.sessions, 2, 'backfillSpend processed both plain/pending and .jsonl.gz transcripts');
+  assert.equal(await store.hasTranscriptAsync('s-0'), true);
+  assert.equal(await store.hasTranscriptAsync('s-1'), true);
+  assert.equal(await store.hasTranscriptAsync('s-2'), false);
 });

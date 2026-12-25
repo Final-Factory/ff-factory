@@ -1185,6 +1185,22 @@ machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
 setInterval(() => void machines.pushBenchPrioritiesSliced(), 60_000).unref();
 setInterval(() => agents.liftEndedSettings(), 60_000).unref(); // w11267: a "no new heavy work" whose end has come
+// w11384: every 10 min, compare kept session/work/live indexes against a sliced full scan; warn and rebuild on any drift.
+let auditingIndexes = false;
+setInterval(() => {
+  if (auditingIndexes) return;
+  auditingIndexes = true;
+  void (async () => {
+    try {
+      await store.auditIndexesSliced();
+      await machines.auditLiveRemoteIdsSliced();
+    } catch (e) {
+      console.warn(`w11384: index audit failed: ${(e as Error).message}`);
+    } finally {
+      auditingIndexes = false;
+    }
+  })();
+}, 10 * 60_000).unref();
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
 const benchWarner = new BenchWarner({ session: (id) => store.sessions.get(id), send: (id, text) => void sessions.send(id, text, 'system'), log: (line) => console.log(`[bench] ${line}`) });
 machines.onBenchWarnings = (id, warnings) => benchWarner.handle(id, warnings);

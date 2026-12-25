@@ -1,4 +1,5 @@
 import { redactInPlace, redactValue } from './secrets.ts';
+import { runSliced, type Steps } from './slices.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
 import { fileWrites, withPending } from './writeLane.ts';
@@ -1434,6 +1435,99 @@ export class Store {
     }
     out.push(n ? '\n}' : '{}');
     return out;
+  }
+
+  /**
+   * w11384: sliced self-check comparing kept indexes (midTurnSessions, nonStoppedSessions, placeHoldSessions,
+   * benchMarkSessions, ciHoldWork) against the authoritative maps. Each entry is checked atomically within one turn so
+   * yields between chunks never cause false positives; any drift logs a WARNING naming the session/work id and rebuilds
+   * the affected index from a full scan.
+   */
+  *auditIndexesSteps(chunkSize = 200): Steps<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    const diffs: { index: string; id: string; kind: 'missing' | 'extra' }[] = [];
+    const drifted = new Set<string>();
+    const check = (index: string, map: Map<string, unknown>, id: string, want: boolean) => {
+      const has = map.has(id);
+      if (want === has) return;
+      diffs.push({ index, id, kind: want ? 'missing' : 'extra' });
+      drifted.add(index);
+    };
+    const sids = [...this.sessions.keys()];
+    for (let i = 0; i < sids.length; i += chunkSize) {
+      const end = Math.min(sids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = sids[j];
+        const s = this.sessions.get(id);
+        if (!s) {
+          check('midTurnSessions', this.midTurnSessions, id, false);
+          check('nonStoppedSessions', this.nonStoppedSessions, id, false);
+          check('placeHoldSessions', this.placeHoldSessions, id, false);
+          check('benchMarkSessions', this.benchMarkSessions, id, false);
+          continue;
+        }
+        check('midTurnSessions', this.midTurnSessions, id, s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission');
+        check('nonStoppedSessions', this.nonStoppedSessions, id, s.status !== 'stopped' && s.status !== 'error');
+        check('placeHoldSessions', this.placeHoldSessions, id, !isPlaceIdleSession(s));
+        check('benchMarkSessions', this.benchMarkSessions, id, !!(s.movedAway || s.followUpOn));
+      }
+      if (end < sids.length) yield;
+    }
+    for (const [name, map] of [
+      ['midTurnSessions', this.midTurnSessions],
+      ['nonStoppedSessions', this.nonStoppedSessions],
+      ['placeHoldSessions', this.placeHoldSessions],
+      ['benchMarkSessions', this.benchMarkSessions],
+    ] as const) {
+      for (const id of map.keys()) {
+        if (!this.sessions.has(id)) {
+          diffs.push({ index: name, id, kind: 'extra' });
+          drifted.add(name);
+        }
+      }
+    }
+    yield;
+    const wids = [...this.work.keys()];
+    for (let i = 0; i < wids.length; i += chunkSize) {
+      const end = Math.min(wids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = wids[j];
+        const w = this.work.get(id);
+        check('ciHoldWork', this.ciHoldWork, id, !!(w && w.ciHolds?.length));
+      }
+      if (end < wids.length) yield;
+    }
+    for (const id of this.ciHoldWork.keys()) {
+      if (!this.work.has(id)) {
+        diffs.push({ index: 'ciHoldWork', id, kind: 'extra' });
+        drifted.add('ciHoldWork');
+      }
+    }
+    if (drifted.size) {
+      for (const d of diffs.slice(0, 20)) console.warn(`WARNING: index drift in Store.${d.index} for ${d.id} (${d.kind}); rebuilding from full scan (w11384)`);
+      if (diffs.length > 20) console.warn(`WARNING: Store index drift had ${diffs.length} total difference(s) across ${[...drifted].join(', ')} (w11384)`);
+      if (drifted.has('midTurnSessions') || drifted.has('nonStoppedSessions') || drifted.has('placeHoldSessions') || drifted.has('benchMarkSessions')) {
+        if (drifted.has('midTurnSessions')) this.midTurnSessions.clear();
+        if (drifted.has('nonStoppedSessions')) this.nonStoppedSessions.clear();
+        if (drifted.has('placeHoldSessions')) this.placeHoldSessions.clear();
+        if (drifted.has('benchMarkSessions')) this.benchMarkSessions.clear();
+        for (const [id, s] of this.sessions) {
+          if (drifted.has('midTurnSessions') && (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission')) this.midTurnSessions.set(id, s);
+          if (drifted.has('nonStoppedSessions') && s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+          if (drifted.has('placeHoldSessions') && !isPlaceIdleSession(s)) this.placeHoldSessions.set(id, s);
+          if (drifted.has('benchMarkSessions') && (s.movedAway || s.followUpOn)) this.benchMarkSessions.set(id, s);
+        }
+      }
+      if (drifted.has('ciHoldWork')) {
+        this.ciHoldWork.clear();
+        for (const [id, w] of this.work) if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+      }
+    }
+    return diffs;
+  }
+
+  /** w11384: run auditIndexesSteps in short slices (default 20 ms budget per stretch). */
+  auditIndexesSliced(ms = 20): Promise<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    return runSliced(this.auditIndexesSteps(), ms);
   }
 
   private persisted(): Persisted {
