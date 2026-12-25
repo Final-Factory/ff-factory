@@ -1235,6 +1235,22 @@ newest 2 (below): a resumed worker needs at most its newest builds. And once suc
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
 
+**A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
+give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
+must be pushed to the branch?" Every worker's instructions say so (`server/agents.ts` DISK_HYGIENE), and `ff-leftovers list` and
+`end`, which it runs before DONE, say it again. The portal then names the workers it holds for (`server/saidDone.ts` `mayErase`,
+sent as `saidDone` with the resumable list), and the nightly and hourly passes take `ffa-<session>` whole about 30 minutes after its last change,
+with no look at what git holds. All of this must be true, else the checks below decide as before:
+
+- its process was started with that instruction (an older folder counts once its worker is started again with it);
+- its last turn is the one that said DONE, less than 7 days ago;
+- every request it was on closed as done with its own DONE on it. One that was cancelled, rejected, moved to another worker, or closed by a person
+  or the ledger clean-up without its DONE keeps the check, and so does a worker that crashed.
+
+A folder still stays while another clone outside it borrows its objects, a worktree of it is elsewhere, a process uses it, or a
+request or check-in waits for its session; each is asked again right before the delete. Agent work folders (`agent-work`) keep
+their check. A request reopened after the erase starts with an empty temp folder and what was pushed.
+
 **The files of a stopped worker's clone go too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held
 a full FFU checkout (about 6.7 GB in all, w10893). Each clean-up pass now looks at the git clones in such folders
 (`machine/pausedClones.ts`, every OS) and takes out the checked-out files, about 60% of an FFU clone; the git folder stays whole, with
