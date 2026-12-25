@@ -3690,7 +3690,7 @@ export class CleanupRunner {
       const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(dryRun ? {} : { ownBegun: () => void (ownAt = this.now()) }), ...(passResume ? { resume: passResume } : {}) });
+      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
