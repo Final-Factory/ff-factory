@@ -1274,7 +1274,7 @@ rights than the parent folder gives.
 Two folders that are locked on purpose or by accident, and that only a program of ours fills, hold nothing back: `<root>/steam/home` (steamcmd's login, made by
 FFBox's `ffsteam.py`) and `<root>/ffu-runners/<runner>/_work/_tool/ffu-ci/.postgres-<version>.unreadable.<id>/share` (files of a PostgreSQL archive that ffu's CI set aside).
 They are known by that exact place (`NO_CLONE_IN`, `server/borrowers.ts`), never opened, given no rights and not removed; the look's log line names those it passed over. A
-worktree a repository itself says is in one still keeps that repository.
+worktree a repository itself says is in one still keeps that repository, and none goes with a folder around it.
 
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
 remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's

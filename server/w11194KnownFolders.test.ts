@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Borrowers, holdsNoClone } from './borrowers.ts';
+import { borrowedBySaid, Borrowers, holdsNoClone } from './borrowers.ts';
 import { clearShut, openShut } from '../machine/shutFolders.ts';
 import { LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { run as runProgram } from './proc.ts';
@@ -21,6 +21,8 @@ const HOLDS = [
   'steam/homes', 'steam/home2', 'steam', 'steam/staging', 'x/steam/home', 'sandboxes/steam/home', 'tmp/ffa-0a1b2c3d/steam/home', 'steam/home/clone',
   path.posix.dirname(PG), `${PG}/clone`, `${path.posix.dirname(PG)}/lib`, PG.replace('.unreadable', ''), PG.replace('QR1xNu', 'QR1xNu2'), PG.replace('.postgres-18.7.0.unreadable.QR1xNu', 'postgres-18.7.0'),
   PG.replace('_tool', 'ffu'), PG.replace('ffu-ci/', 'other/'), PG.replace('ffu-runners/', ''), `tmp/ffa-0a1b2c3d/${PG}`, PG.replace('ffu-lothdesktop-1', 'a/b'),
+  'tmp/home', 'Steam/Home', 'steam/Home', 'steam/xhome', 'steam/x/home', PG.replace('share', 'SHARE'), PG.replace('ffu-runners', 'tmp'), PG.replace('_work', 'work'), PG.replace('.postgres', 'xpostgres'),
+  PG.replace('.postgres', 'postgres'), PG.replace('.postgres', '..postgres'), PG.replace('18.7.0', 'abc'), PG.replace('18.7.0', '18.'), PG.replace('QR1xNu', 'QR1xN'), PG.replace('QR1xNu', 'QR.xNu'),
 ];
 
 /** An install folder with a clone, all pushed, in a finished agent's light folder. `shut`: the folders this user may not list. */
@@ -46,7 +48,7 @@ function place(t: { after: (fn: () => void) => void }) {
     return fs.promises.readdir(dir, { withFileTypes: true });
   };
   const look = (o: { install?: string } = { install }) => new Borrowers({ roots: () => [install, path.join(install, 'tmp')], install: () => o.install, readdir, log: (l) => log.push(l) });
-  return { root, install, clone, at, shut, lock, log, listed, look };
+  return { root, install, clone, at, shut, lock, log, listed, look, readdir };
 }
 
 test('w11194: a folder is known to hold no clone by its exact place below the install folder', () => {
@@ -99,7 +101,21 @@ test('w11194: a clone whose worktree is in a known folder stays', async (t) => {
   fs.mkdirSync(w.at('steam/home'), { recursive: true });
   git(w.clone, 'worktree', 'add', '-q', '--detach', w.at('steam/home/tree'));
   w.lock('steam/home');
-  assert.ok((await w.look().of(w.clone))?.why);
+  const b = w.look();
+  assert.ok((await b.of(w.clone))?.why);
+  assert.equal(b.said?.cut, undefined);
+  assert.match((await borrowedBySaid(w.clone, b.said))!, /a worktree elsewhere needs/, 'and ff-leftovers is told the same');
+  git(w.clone, 'worktree', 'remove', '--force', w.at('steam/home/tree'));
+  assert.equal(await borrowedBySaid(w.clone, b.said), undefined);
+});
+
+test('w11194: a folder that has a known one in it does not go with it', async (t) => {
+  const w = place(t);
+  w.lock(PG);
+  // The look of the item itself reads the disk as it is, so here it is given the same refusal.
+  const real = fs.promises.readdir;
+  t.mock.method(fs.promises, 'readdir', (async (dir: string, o: never) => (w.shut.has(dir) ? w.readdir(dir) : real(dir, o))) as never);
+  assert.match((await w.look().of(w.at('ffu-runners')))!.why, /share in it could not be read/);
 });
 
 test('w11194: a known folder is given no rights and is not removed, empty or not', async (t) => {

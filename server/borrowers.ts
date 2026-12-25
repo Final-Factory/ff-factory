@@ -307,6 +307,29 @@ export interface Borrowed {
   by: string[];
 }
 
+/** The worktrees elsewhere of the repositories at `dirs`: each names its own, so one outside the install folder counts too. */
+async function worktrees(dirs: string[], inP: (x: string) => boolean, here: (x: string) => string): Promise<string[]> {
+  const out: string[] = [];
+  for (const d of dirs)
+    for (const admin of [path.join(d, '.git', 'worktrees'), path.join(d, 'worktrees')]) {
+      const names = await fs.promises.readdir(admin).catch((e) => {
+        if (absent(e)) return [];
+        throw e;
+      });
+      for (const n of names) {
+        const dot = (await read(path.join(admin, n, 'gitdir'))).trim();
+        if (!dot) continue;
+        const file = path.resolve(admin, n, dot);
+        const back = /^gitdir:\s*(.+?)\s*$/m.exec(await read(file))?.[1];
+        // Its record outlives a worktree that went, and its folder may hold something else by now.
+        if (!back || inP(file) || needsNothing(file) || inP((await real(file)) ?? file)) continue;
+        const r = await real(here(path.resolve(path.dirname(file), back)));
+        if (r !== undefined && key(r) === key((await real(path.join(admin, n))) ?? '')) out.push(path.dirname(file));
+      }
+    }
+  return out;
+}
+
 /** What the daemon's last look found, for `ff-leftovers` (w11176, CleanupFacts.borrowed). */
 export interface BorrowedSaid {
   /** Each clone that borrows, with a folder it borrows from. */
@@ -329,9 +352,13 @@ export async function borrowedBySaid(p: string, said: BorrowedSaid | undefined):
   // The look leaves out what is going away, and an agent may not be able to read the mark that says a renamed clone is not.
   for (const [b, l] of said.pairs) if (inP(l) && !inP(b) && !EDIT_DIFF.test(b) && (await there(b))) by ??= b;
   if (by) return `another clone borrows its git objects and would lose its commits (${by})`;
-  if (!said.cut) return undefined;
   // As `of` does: nothing can borrow from a folder that holds no repository.
   const own = await gitWalk([p]);
+  // A worktree in a folder the look passed over (NO_CLONE_IN) is in none of the pairs.
+  const trees = await timed(worktrees(own.dirs, inP, (x) => x), REPO_MS).catch((e) => `it cannot be told whether a worktree elsewhere needs it (${code(e)})`);
+  if (typeof trees === 'string') return trees;
+  if (trees.length) return `a worktree elsewhere needs its git objects (${trees[0]})`;
+  if (!said.cut) return undefined;
   return own.dirs.length || own.store || own.cut ? `it cannot be told whether another clone borrows its git objects: ${said.cut}` : undefined;
 }
 
@@ -422,29 +449,6 @@ export class Borrowers {
     return { roots, dirs, borrowers, cut, shut, other };
   }
 
-  /** The worktrees elsewhere of the repositories at `dirs`: each names its own, so one outside the install folder counts too. */
-  private async worktrees(dirs: string[], inP: (x: string) => boolean, here: (x: string) => string): Promise<string[]> {
-    const out: string[] = [];
-    for (const d of dirs)
-      for (const admin of [path.join(d, '.git', 'worktrees'), path.join(d, 'worktrees')]) {
-        const names = await fs.promises.readdir(admin).catch((e) => {
-          if (absent(e)) return [];
-          throw e;
-        });
-        for (const n of names) {
-          const dot = (await read(path.join(admin, n, 'gitdir'))).trim();
-          if (!dot) continue;
-          const file = path.resolve(admin, n, dot);
-          const back = /^gitdir:\s*(.+?)\s*$/m.exec(await read(file))?.[1];
-          // Its record outlives a worktree that went, and its folder may hold something else by now.
-          if (!back || inP(file) || needsNothing(file) || inP((await real(file)) ?? file)) continue;
-          const r = await real(here(path.resolve(path.dirname(file), back)));
-          if (r !== undefined && key(r) === key((await real(path.join(admin, n))) ?? '')) out.push(path.dirname(file));
-        }
-      }
-    return out;
-  }
-
   /** Why the folder `p` must stay: a clone outside it needs commits in it, or it cannot be told whether one does. `was`: where it lay before it moved here. */
   async of(p: string, was?: string): Promise<Borrowed | undefined> {
     try {
@@ -457,6 +461,9 @@ export class Borrowers {
       const inGit = p.split(/[\\/]/).some((n) => n === '.git' || n === 'objects');
       const own = inGit ? undefined : await gitWalk([p]);
       if (own && !own.dirs.length && !own.store && !own.cut) return undefined;
+      // The look passes these over, but none goes with the folder around it.
+      const known = own?.shut?.find(this.noClone);
+      if (known) return { by: [], why: `${known} in it could not be read (no right to list it)` };
       const { roots, borrowers, cut } = await this.found();
       const at = [p, (await real(p)) ?? p];
       const inP = (x: string) => at.some((d) => inside(x, d));
@@ -466,7 +473,7 @@ export class Borrowers {
         const w = wasAt.find((d) => inside(x, d));
         return w ? path.join(p, path.relative(w, x)) : x;
       };
-      const by = await timed(this.worktrees(own?.dirs ?? [], inP, here), REPO_MS);
+      const by = await timed(worktrees(own?.dirs ?? [], inP, here), REPO_MS);
       const ask = (repos: string[]) =>
         eachOf(repos, async (b) => {
           if (inP(b) || needsNothing(b) || by.some((x) => key(x) === key(b)) || inP((await real(b)) ?? b)) return;
