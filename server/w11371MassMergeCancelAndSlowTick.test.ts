@@ -87,8 +87,8 @@ class AsyncCancelGh {
   }
 }
 
-function makeEnv(t: { after: (fn: () => void | Promise<void>) => void }, t0 = T0) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11371-'));
+function makeEnv(t: { after: (fn: () => void | Promise<void>) => void }, t0 = T0, existingDir?: string) {
+  const dir = existingDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11371-'));
   let now = t0;
   const cfg = {
     dataDir: dir,
@@ -116,7 +116,7 @@ function makeEnv(t: { after: (fn: () => void | Promise<void>) => void }, t0 = T0
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 40));
     store.flush();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    if (!existingDir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
   const orch = agents.orchestrators;
   (orch as unknown as { now: () => Date }).now = () => new Date(now);
@@ -146,6 +146,7 @@ function makeEnv(t: { after: (fn: () => void | Promise<void>) => void }, t0 = T0
       createdAt: at(atMs),
       updatedAt: at(atMs),
       sessionIds: [sid],
+      keys: [],
       log: [],
     } as unknown as WorkItem;
     store.putWork(w);
@@ -487,4 +488,147 @@ test('Part B: CiQueueWatch logs and self-recovers if a look stalls silently past
   } finally {
     env.cleanup();
   }
+});
+
+test('Part A (restart): portal restart in the middle of a mass-merge hold never re-wakes held cancelled runs, persisted ranLongSeen, or hold-cancelled runs', async (t) => {
+  // Process 1: set up mass-merge hold w11338.h1 and 3 requests:
+  // 1) w10558 (ffu#3450): legacy held request already in w.ciHeld with heldCancelled: true and NO entry in s.cancelled
+  //    (exact state of ~170 runs cancelled before cd3a6e8).
+  // 2) w10601 (ffu#3601): run cancelled by TrunkWatch during the hold (recorded in persisted ciQueue.cancelled).
+  // 3) w10602 (ffu#3602): ranLong cancel wakes worker once BEFORE restart; worker re-blocks AFTER restart.
+  const env1 = makeEnv(t, T0);
+  env1.addMassMergeHold();
+
+  const refLegacy = `${FFU}#3450`;
+  const headLegacy = 'deadbeef3450';
+  const wLegacy = env1.addWorker('sid-10558', 'w10558', 'Cargo Barge range', 30 * MIN);
+  wLegacy.status = 'blocked';
+  wLegacy.blocked = { kind: 'pr', ref: refLegacy, what: 'PR CI on Final-Factory/ffu is held', at: at(35 * MIN), by: 'worker sid-10558', ciHold: 'w11338.h1' };
+  wLegacy.ciHeld = {
+    hold: 'w11338.h1',
+    at: at(35 * MIN),
+    gates: [{ kind: 'ci', ref: refLegacy, head: headLegacy, what: `CI on ${refLegacy}`, by: 'worker sid-10558', at: at(34 * MIN), heldCancelled: true }],
+  };
+  env1.store.putWork(wLegacy);
+
+  const refNew = `${FFU}#3601`;
+  const headNew = 'deadbeef3601';
+  const wNew = env1.addWorker('sid-10601', 'w10601', 'New hold cancel before restart', 30 * MIN);
+  wNew.status = 'blocked';
+  wNew.blocked = { kind: 'ci', ref: refNew, head: headNew, what: `CI on ${refNew}`, by: 'worker sid-10601', at: at(31 * MIN) };
+  env1.store.putWork(wNew);
+
+  const refReblock = `${FFU}#3602`;
+  const headReblock = 'deadbeef3602';
+  const wReblock = env1.addWorker('sid-10602', 'w10602', 'Woken once before restart', 30 * MIN);
+  wReblock.status = 'blocked';
+  wReblock.blocked = { kind: 'ci', ref: refReblock, head: headReblock, what: `CI on ${refReblock}`, by: 'worker sid-10602', at: at(31 * MIN) };
+  env1.store.putWork(wReblock);
+
+  const gh = new AsyncCancelGh();
+  gh.heads.set(3450, headLegacy);
+  gh.heads.set(3601, headNew);
+  gh.heads.set(3602, headReblock);
+  gh.runs.push({
+    id: 51746529601,
+    event: 'pull_request',
+    path: '.github/workflows/ci.yml',
+    status: 'in_progress',
+    run_attempt: 1,
+    head_sha: headNew,
+    created_at: at(31 * MIN),
+    pull_requests: [{ number: 3601 }],
+  });
+
+  const cfg = repoCi(FFU)!;
+  const trunk1 = new TrunkWatch({ ledger: env1.orch, gh: () => gh.run, now: env1.getNow, repos: [cfg], log: () => {} });
+  const queue1 = new CiQueueWatch({ ledger: env1.orch, gh: () => gh.run, now: env1.getNow, repos: [cfg], log: () => {}, floor: 0 });
+  let legacyAttempt = 1;
+  const ciMap = async (ref: string) => {
+    if (ref === refLegacy) {
+      return {
+        done: true,
+        cancelled: true as const,
+        ranLong: true as const,
+        cancelId: `runs:51746529258/${legacyAttempt}`,
+        head: headLegacy,
+        text: `CI on ${refLegacy} finished: 1 of 1 workflow runs cancelled, not failed (ci); may have hit its time limit`,
+      };
+    }
+    if (ref === refNew) {
+      return {
+        done: true,
+        cancelled: true as const,
+        ranLong: true as const,
+        cancelId: 'runs:51746529601/1',
+        head: headNew,
+        text: `CI on ${refNew} finished: 1 of 1 workflow runs cancelled, not failed (ci); may have hit its time limit`,
+      };
+    }
+    return {
+      done: true,
+      cancelled: true as const,
+      ranLong: true as const,
+      cancelId: 'runs:51746529602/1',
+      head: headReblock,
+      text: `CI on ${refReblock} finished: 1 of 1 workflow runs cancelled, not failed (ci); may have hit its time limit`,
+    };
+  };
+  const watch1 = new BlockerWatch({
+    store: env1.store,
+    orchestrators: env1.orch,
+    trunkWatch: trunk1,
+    ciQueue: queue1,
+    now: env1.getNow,
+    pr: async (ref) => ({ state: 'open', text: `${ref} is open` }),
+    prHealth: async (ref) => ({ state: 'open', head: ref === refLegacy ? headLegacy : ref === refNew ? headNew : headReblock }),
+    ci: ciMap,
+  });
+
+  // Before restart: TrunkWatch cancels 51746529601; w10602 wakes once on its ranLong cancel.
+  env1.setNow(38 * MIN);
+  await watch1.tick();
+  assert.deepEqual(gh.cancelled, [51746529601]);
+  assert.equal(env1.store.work.get('w10602')!.status, 'active', 'w10602 wakes once before restart');
+  // Re-stamp w10558 as held on disk right before restart (the exact pre-deploy state of ~170 requests in work.json).
+  env1.store.putWork(wLegacy);
+  // Flush process 1 state to disk to simulate a portal restart.
+  env1.store.flush();
+
+  // Process 2: fresh Store + Agents + BlockerWatch + CiQueueWatch + TrunkWatch loaded from the same dataDir.
+  const env2 = makeEnv(t, T0, env1.dir);
+  const trunk2 = new TrunkWatch({ ledger: env2.orch, gh: () => gh.run, now: env2.getNow, repos: [cfg], log: () => {} });
+  const queue2 = new CiQueueWatch({ ledger: env2.orch, gh: () => gh.run, now: env2.getNow, repos: [cfg], log: () => {}, floor: 0 });
+  const watch2 = new BlockerWatch({
+    store: env2.store,
+    orchestrators: env2.orch,
+    trunkWatch: trunk2,
+    ciQueue: queue2,
+    now: env2.getNow,
+    pr: async (ref) => ({ state: 'open', text: `${ref} is open` }),
+    prHealth: async (ref) => ({ state: 'open', head: ref === refLegacy ? headLegacy : ref === refNew ? headNew : headReblock }),
+    ci: ciMap,
+  });
+
+  // After restart, w10602's worker re-blocks on the same head/cancelId.
+  const wReblock2 = env2.store.work.get('w10602')!;
+  wReblock2.status = 'blocked';
+  wReblock2.blocked = { kind: 'ci', ref: refReblock, head: headReblock, what: `CI on ${refReblock}`, by: 'worker sid-10602', at: at(40 * MIN) };
+  env2.store.putWork(wReblock2);
+
+  env2.setNow(42 * MIN);
+  await watch2.tick();
+
+  assert.equal(env2.store.work.get('w10558')!.status, 'blocked', 'legacy held w10558 must NOT wake after restart');
+  assert.equal(env2.store.work.get('w10558')!.ciHeld?.hold, 'w11338.h1', 'legacy held w10558 stays in w.ciHeld');
+  assert.equal(env2.store.work.get('w10601')!.status, 'blocked', 'hold-cancelled w10601 must NOT wake after restart');
+  assert.equal(env2.store.work.get('w10602')!.status, 'blocked', 're-blocked w10602 must NOT wake a second time after restart');
+  assert.equal(env2.store.work.get('w10602')!.ciHeld?.hold, 'w11338.h1', 're-blocked w10602 is caught by hold after restart');
+  assert.equal(env2.sent.length, 0, `no worker should be woken after restart, got: ${JSON.stringify(env2.sent)}`);
+
+  // If a genuine new re-run (attempt 2) on w10558 later hangs (ranLong), it MUST still wake its worker.
+  legacyAttempt = 2;
+  env2.setNow(65 * MIN);
+  await watch2.tick();
+  assert.equal(env2.store.work.get('w10558')!.status, 'active', 'a genuine new ranLong attempt on w10558 must still wake its worker');
 });
