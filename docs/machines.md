@@ -2442,12 +2442,25 @@ takes such work".
   - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
     above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
     to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
-    (`"off"|"warn"|"on"`; unset is `"on"` on lothdesktop, the first one, and on the rest `"warn"`, which only journals "would stop ...") frees them:
+    (`"off"|"warn"|"on"`; unset is `"on"` everywhere; `"warn"` only journals "would stop ...") frees them:
     a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
     pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
     highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
     daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
-    `"early": "off"`, or per computer `"early": { "default": "warn", "<id>": "on" }`.
+    `"early": "off"`, for every computer or for one (`"early": { "<id>": "off" }`). Measured on 2026-12-24 before it went on
+    everywhere: of 45 waits on CI that ended in a fix, 29 had lasted over 30 min, and 23 of those had lost their folder under
+    the older rule already. A worker resumed in a new folder started as fast as one in its old folder (median 43 to 87 s
+    against 73 s) and spent a median of 0 s (ffu, whose clone and build output are not in the folder) or 9 s (ff-factory,
+    one clone) on what was missing.
+  - **Loose files (w10897).** Files outside every repository (notes, stills, small scripts) kept a waiting worker's folder.
+    `lightFolderCap.loose` takes the same values as `early`; unset is `"warn"`: the folder stays, and the refusal in the
+    journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
+    link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
+    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
+    worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
+    loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
+    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's temp folder stays while its request is
+    open, and goes after it like every closed worker's, the copy with it. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
