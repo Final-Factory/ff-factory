@@ -913,10 +913,18 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
 
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
-/** w10337: a repository without an object, and nothing beside its `.git`: what a delete cut short leaves. Files beside it may be somebody's work. */
+/** What git itself puts in a repository's folder; anything else in a bare one may be somebody's work. */
+const GIT_OWN = /^(HEAD|config|config\.worktree|description|hooks|info|objects|refs|packed-refs|branches|logs|index|shallow|[A-Z_]+_HEAD|gc\.(log|pid)|(HEAD|config|index|packed-refs|shallow)\.lock)$/;
+
+/**
+ * w10337: a repository without an object, and nothing of anybody's beside its git files: what a delete cut short leaves. Files
+ * beside them may be somebody's work, and the git folders of submodules (`modules`) hold commits of their own.
+ */
 export async function emptyRepo(repo: string): Promise<boolean> {
   const names = await fs.promises.readdir(repo).catch(() => undefined);
-  return !!names && (isBareRepo(repo) || names.every((n) => n === '.git')) && noObjects(repo);
+  if (!names) return false;
+  if (isBareRepo(repo)) return names.every((n) => GIT_OWN.test(n)) && noObjects(repo);
+  return names.every((n) => n === '.git') && !fs.existsSync(path.join(repo, '.git', 'modules')) && noObjects(repo);
 }
 
 /** Whether `repo` holds no object, so no commit: an empty `.git` file, or a repository a test on Windows left half deleted. Stops at the first object. */

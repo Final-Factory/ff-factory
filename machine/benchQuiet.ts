@@ -157,6 +157,25 @@ export interface QuietPick {
 }
 
 /**
+ * w11425: while a nightly e2e battery holds its shared bench ticket ("nightly battery ..."), return a QuietHolder so
+ * BenchQuiet pauses other agents' heavy build tools (cargo/rustc/clippy/ffu*, subject to PAUSE_CAP_MS) during play tests.
+ */
+export function nightlyQuietHolder(
+  tickets: readonly { ticket: string; what?: string; pid?: number; ownerPid?: number; session?: string; granted?: unknown; revoked?: unknown }[],
+  alive: (pid: number) => boolean = () => true,
+): QuietHolder | undefined {
+  const active = tickets.find((t) => !!t.granted && !t.revoked && /^nightly battery\b/i.test(t.what ?? '') && (!t.pid || alive(t.pid)));
+  if (!active) return undefined;
+  return {
+    ticket: active.ticket,
+    session: active.session,
+    ownerPid: active.ownerPid ?? active.pid,
+    why: `nightly e2e play tests (${active.what})`,
+    over: 'nightly e2e play tests finished',
+  };
+}
+
+/**
  * The build tools whose environment is worth reading: neither below the holder's process nor below a CI job (w7749 F1: a
  * turn whose only build tools are the holder's own reads no environment).
  */
