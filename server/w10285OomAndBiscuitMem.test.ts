@@ -198,13 +198,13 @@ test('w10322: a machine kill in a run still going is settled when the run ends: 
   };
   const end = (st: { run: BatchRun }) => { st.run = { ...st.run, status: 'completed', conclusion: 'failure', updatedAt: '2026-12-23T03:46:50.000Z' }; };
 
-  // The run still goes: no rerun GitHub would refuse, nothing settled. Then a second leg times out: main is red, and it is said.
+  // The run still goes: no rerun GitHub would refuse, nothing settled. Then a second leg times out and the run ends: main is red, and it is said (w11392: cancelled legs wait for run completion so a manual cancel wind-down does not false-alarm).
   const a = setup();
   await a.watch.tick();
   assert.equal(a.st.tried, 0);
   assert.equal(a.verdicts.length + a.alarms.length, 0);
   a.st.jobs = [CHECK_ORACLE_JOB, { ...CHECK_ORACLE_JOB, id: 158335703969, name: 'check-release', conclusion: 'cancelled' }];
-  a.st.run = { ...a.st.run, updatedAt: '2026-12-23T03:46:45.000Z' };
+  end(a.st);
   await a.watch.tick();
   assert.equal(a.alarms.length, 1);
   assert.match(a.alarms[0]!, /\[ffu main RED\].*failed check-release/);

@@ -42,7 +42,7 @@ import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
-import { classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
+import { REAL_FAILURE, classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
@@ -212,11 +212,41 @@ export interface FfuPostMergeDeps {
 }
 
 const short = (sha: string) => sha.slice(0, 10);
+/** w11392: minimum job runtime to count a cancelled job on a cancelled run as a timeout-minutes hang (shortest ci.yml job timeout is 55 min). */
+const MIN_JOB_TIMEOUT_MS = 50 * 60_000;
+/** w11392: a cancelled job that ended at least this long before its cancelled run ended timed out before the later cancel (e.g. run 51665150440). */
+const BEFORE_CANCEL_MS = 3 * 60_000;
+const OPERATION_CANCELED = /##\[error\]The operation was canceled\./i;
+const TIMEOUT_NOTE = /exceeded the maximum execution time/i;
+
+const jobDurationMs = (j: RunJob) => (j.startedAt && j.completedAt ? Date.parse(j.completedAt) - Date.parse(j.startedAt) : NaN);
+
 /**
- * A red leg, as ffu's postmerge_plan.py counts it: failed, timed out, or cancelled after it started on a runner (a
- * timeout-minutes hang, w7754). A leg cancelled before it started (the run replaced or cancelled) is no red.
+ * w11392: whether a job with conclusion === 'cancelled' that started on a runner hit its time limit rather than being
+ * cancelled with its run. While the run is still in_progress we wait for it to finish (a manual cancel winds jobs down
+ * over ~1 min while the run still reads in_progress, e.g. run 51757091977). On a completed run that was not itself
+ * cancelled (run.conclusion !== 'cancelled'), a cancelled job on a runner timed out. On a completed cancelled run, it
+ * timed out when its log says so, or it ran >= MIN_JOB_TIMEOUT_MS and either ended well before the run was cancelled
+ * or no other job in the run was cancelled short of a timeout.
  */
-const isRedJob = (j: RunJob) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && !!j.runnerName);
+function isTimedOutCancelledJob(j: RunJob, run: BatchRun, jobs: RunJob[], log?: string | { missing: true }): boolean {
+  if (j.conclusion !== 'cancelled' || !j.runnerName) return false;
+  if (typeof log === 'string' && TIMEOUT_NOTE.test(log)) return true;
+  if (run.status !== 'completed') return false;
+  if (run.conclusion !== 'cancelled') return true;
+  const dur = jobDurationMs(j);
+  if (!Number.isFinite(dur) || dur < MIN_JOB_TIMEOUT_MS) return false;
+  if (j.completedAt && Date.parse(run.updatedAt) - Date.parse(j.completedAt) >= BEFORE_CANCEL_MS) return true;
+  return jobs.every((o) => o === j || o.conclusion !== 'cancelled' || (!!o.runnerName && jobDurationMs(o) >= MIN_JOB_TIMEOUT_MS));
+}
+
+/** w11392: a job on a cancelled run whose conclusion is 'failure' only because GitHub cancelled it mid-step (no real failure in its log). */
+function isCancelArtifactFailure(j: RunJob, run: BatchRun, log?: string | { missing: true }): boolean {
+  return run.conclusion === 'cancelled' && j.conclusion === 'failure' && typeof log === 'string' && OPERATION_CANCELED.test(log) && !REAL_FAILURE.test(log);
+}
+
+/** Candidate red legs: failed, timed out, or cancelled after starting on a runner (settled by isTimedOutCancelledJob). */
+const isCandidateRedJob = (j: RunJob) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && !!j.runnerName);
 
 export class FfuPostMergeWatch {
   private timer?: NodeJS.Timeout;
@@ -398,7 +428,12 @@ export class FfuPostMergeWatch {
   private async route(s: FfuPostMergeSettings, run: BatchRun, v: PostMergeVerdict | undefined, did: string[]): Promise<boolean> {
     const where = run.url ? ` Run: ${run.url}` : '';
     if (!v) {
-      this.toOps(run, `its ${CULPRIT_JOB} job ran but printed no POSTMERGE_VERDICT line (it failed, timed out or was cancelled before it finished), so nobody knows whether main is still red.`, did);
+      if (run.conclusion === 'cancelled') {
+        console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): ${CULPRIT_JOB} run was cancelled before printing a verdict${where}`);
+        did.push(`run ${run.id}: cancelled, nobody told`);
+        return true;
+      }
+      this.toOps(run, `its ${CULPRIT_JOB} job ran but printed no POSTMERGE_VERDICT line (it failed or timed out before it finished), so nobody knows whether main is still red.`, did);
       return true;
     }
     const what = `${v.culprit ? short(v.culprit) : 'the culprit'}${v.pr ? ` (PR #${v.pr})` : ''}`;
@@ -564,9 +599,19 @@ export class FfuPostMergeWatch {
         this.readFailed(`jobs ${run.id}`, `the jobs of run ${run.id}`, e);
         continue;
       }
-      const red = jobs.filter(isRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
-      if (!red.length) continue;
-      // w10285: classify each red leg with the shared rerun-guard machine-kill list before alarming or bisecting.
+      const red = jobs.filter(isCandidateRedJob).sort((a, b) => Date.parse(a.completedAt ?? '') - Date.parse(b.completedAt ?? ''));
+      if (!red.length) {
+        if (run.status === 'completed' && run.conclusion === 'cancelled') {
+          console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
+          noticed.push(key);
+          did.push(`run ${run.id}: cancelled, nobody told`);
+          this.save();
+        }
+        continue;
+      }
+      // w11392: while a run is still in_progress, cancelled-only legs may be a manual cancel winding down; wait until completed.
+      if (run.status !== 'completed' && red.every((j) => j.conclusion === 'cancelled')) continue;
+      // w10285, w11392: classify each candidate leg (real red vs manual cancel vs timeout vs machine kill) before alarming.
       const realRed: RunJob[] = [];
       const infraKills: { job: RunJob; fault: MachineFailure }[] = [];
       for (const j of red) {
@@ -578,9 +623,23 @@ export class FfuPostMergeWatch {
             this.readFailed(`jobLog ${j.id}`, `the log of job ${j.id} of run ${run.id}`, e);
           }
         }
+        if (j.conclusion === 'cancelled') {
+          if (isTimedOutCancelledJob(j, run, jobs, log)) realRed.push(j);
+          continue;
+        }
+        if (isCancelArtifactFailure(j, run, log)) continue;
         const fault = classifyMachineFailure(j, log);
         if (fault) infraKills.push({ job: j, fault });
         else realRed.push(j);
+      }
+      if (!realRed.length && !infraKills.length) {
+        if (run.status === 'completed' && run.conclusion === 'cancelled') {
+          console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
+          noticed.push(key);
+          did.push(`run ${run.id}: cancelled, nobody told`);
+          this.save();
+        }
+        continue;
       }
       if (!realRed.length && infraKills.length) {
         // w10322: GitHub refuses to rerun a job while its run still goes ("already running", HTTP 403), and a leg that goes red
@@ -658,7 +717,7 @@ export class FfuPostMergeWatch {
     if (ciRuns) {
       const noticed = this.data.noticed ?? [];
       for (const r of ciRuns) {
-        if (noticed.includes(`${r.id}#${r.attempt}`) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))) this.dueFrom(r);
+        if ((r.conclusion !== 'cancelled' && noticed.includes(`${r.id}#${r.attempt}`)) || (r.status === 'completed' && (r.conclusion === 'failure' || r.conclusion === 'timed_out'))) this.dueFrom(r);
       }
     }
     return !ciRuns || this.culpritOpen || now < (this.data.culpritDueUntil ?? 0) || now - this.culpritListedAt >= CULPRIT_SWEEP_MS;
