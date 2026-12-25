@@ -62,7 +62,8 @@ async function setup(o: { env?: Record<string, string>; secretEnv?: string[]; da
   const daemons: ChildProcess[] = [];
   let logs = '';
   const daemon = (env: Record<string, string> = {}) => {
-    const d = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, configFile], { env: { ...process.env, FF_AGENT_HOST_FAKE: '1', ...o.daemonEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    // CONTRIBUTING.md: daemons and their fake agent hosts are ended with SIGKILL, so they must not inherit NODE_V8_COVERAGE.
+    const d = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, configFile], { env: { ...process.env, NODE_V8_COVERAGE: '', FF_AGENT_HOST_FAKE: '1', ...o.daemonEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     d.stdout!.on('data', (c) => (logs += c));
     d.stderr!.on('data', (c) => (logs += c));
     daemons.push(d);
@@ -270,7 +271,7 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
 
   // The night: a live process, and its state file as scripts/nightly writes it (nightly.sh's builds folder in the worker's
   // checkout, watchdog.py's float start).
-  const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' });
+  const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { env: { ...process.env, NODE_V8_COVERAGE: '' }, stdio: 'ignore' });
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>

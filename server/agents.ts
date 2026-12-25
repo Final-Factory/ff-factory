@@ -52,7 +52,7 @@ import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quote
 import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
-import { slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -1937,16 +1937,23 @@ export class Agents {
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
   ffuSlotTurn(machine: string, session: string): { ready: boolean; why: string } {
+    // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
+    const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
-    const mine = [...this.workOf(session)].filter((w) => isWith(w, session) && isOpen(w));
+    const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
     if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
-    const rankOf = (sid: string) => slotLineRank(this.workOf(sid), sid);
+    const ranks = new Map<string, number>();
+    const rankOf = (sid: string) => {
+      let r = ranks.get(sid);
+      if (r === undefined) ranks.set(sid, (r = slotLineRank(bySession.get(sid) ?? [], sid)));
+      return r;
+    };
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.openWork.values(), Date.now()).map((w) => ({ ...w, rank: rankOf(w.session) })),
+      waits: slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })),
       report: this.machines.statsOf(machine)?.ffuSlots,
       ...(disk ?? {}),
       rankOf,

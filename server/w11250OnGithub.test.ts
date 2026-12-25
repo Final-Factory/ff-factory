@@ -5,12 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
+import { CHECK_MS, LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { ancestorsKept, forgetAncestors, githubAsker, githubSlug, keepAncestorsIn, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
 import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
 import { run } from './proc.ts';
 
-beforeEach(forgetAncestors);
+beforeEach(() => {
+  forgetAncestors();
+});
 
 const sh = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -68,7 +70,7 @@ function shallow(t: { after: (f: () => void) => void }) {
     return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   };
   const withGithub = (ask: AskGithub, git = base): GitRun => Object.assign((...x: Parameters<GitRun>) => git(...x), { github: ask });
-  const remove = (git: GitRun, o: { over?: true; retire?: boolean } = { over: true }) => new LightFolders({ root: () => root, git, places: async () => [] }).remove('agent1', o);
+  const remove = (git: GitRun, o: { over?: true; retire?: boolean } = { over: true }, checkMs?: number) => new LightFolders({ root: () => root, git, places: async () => [], ...(checkMs === undefined ? {} : { checkMs }) }).remove('agent1', o);
   const objects = path.join(repo, '.git', 'objects');
   const files = () => fs.readdirSync(objects, { recursive: true }).map(String).sort();
   /** The branch as somebody pushed it on: `sha` is below its tip. */
@@ -434,4 +436,172 @@ test('w10897: a clone of every branch is judged by commands that fit a Windows c
   sh(c.repo, 'checkout', '-q', '--detach', kept);
   sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${kept}:refs/heads/kept`);
   assert.deepEqual(await lacks(), [], 'and it is saved once pushed');
+});
+
+test('w11250: a commit GitHub has is not compared with the default branch too, one it lacks is', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'w770-mine', 'HEAD~1');
+  const unsaved = c.commit(c.repo, 'only here');
+  c.ran.length = 0;
+  await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => /1 commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
+  assert.deepEqual([...new Set(c.ran.filter((a) => a.includes('merge-tree')).map((a) => a.at(-1)))], [unsaved]);
+});
+
+test('w11250: a check that runs out of time keeps the folder and says so, before the portal stops waiting', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  await assert.rejects(c.remove(c.withGithub(c.github), { over: true }, 0), (e: Error) => /ran out of time before it had seen to every commit/.test(e.message) && !e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  assert.deepEqual(c.calls, []);
+  assert.ok(!c.ran.some((a) => a.includes('merge-tree')));
+  assert.ok(fs.existsSync(c.repo));
+  assert.ok(CHECK_MS <= 5 * 60_000);
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+});
+
+test('w11250: whether many commits are saved is asked of git in a few calls, not one or more for each', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  // Twelve branches that GitHub's one branch holds, and one only this clone has.
+  for (let i = 0; i < 12; i++) sh(c.repo, 'branch', `b${i}`, c.commit(c.repo, `more${i}`));
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, 'HEAD:refs/heads/many');
+  const git = c.withGithub(c.github);
+  sh(c.repo, 'checkout', '-q', '-b', 'only-here');
+  const unsaved = c.commit(c.repo, 'only here');
+  c.ran.length = 0;
+  await assert.rejects(c.remove(git), /1 commit\(s\) its remotes do not have now/);
+  assert.ok(c.ran.filter((a) => a[0] === 'rev-list').length < 12, `${c.ran.filter((a) => a[0] === 'rev-list').length} calls`);
+  assert.deepEqual([...new Set(c.ran.filter((a) => a.includes('merge-tree')).map((a) => a.at(-1)))], [unsaved]);
+});
+
+test('w11250: a check that ran out of time after GitHub proved a commit is asked again later, and the next one gets further', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'other', 'HEAD~1');
+  const other = c.commit(c.repo, 'other');
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${other}:refs/heads/other`);
+  const full = path.join(c.root, 'full');
+  sh(full, 'fetch', '-q', 'origin', 'other');
+  sh(full, 'checkout', '-q', '-B', 'other', other);
+  c.commit(full, 'above');
+  sh(full, 'push', '-q', 'origin', 'other');
+  const slow: AskGithub = async (p) => {
+    await new Promise((r) => setTimeout(r, 3000));
+    return c.github(p);
+  };
+  await assert.rejects(c.remove(c.withGithub(slow), { over: true }, 2500), (e: Error) => /ran out of time/.test(e.message) && e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+});
+
+test('w11250: a look that downloads nothing and is cut off does not stop the downloads of the comparison', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'w770-mine', 'HEAD~1');
+  c.commit(c.repo, 'only here');
+  // The default branch moved on, so each check downloads its newest commit.
+  const full = path.join(c.root, 'full');
+  sh(full, 'checkout', '-q', 'main');
+  c.commit(full, 'trunk moved on');
+  sh(full, 'push', '-q', 'origin', 'main');
+  let cut = 0;
+  const git = c.withGithub(c.github);
+  const once: GitRun = Object.assign(async (...x: Parameters<GitRun>) => {
+    // The list asked through the trunk's copy, which has settings before its name.
+    if (!cut && x[1][0] === '-c' && x[1].includes('rev-list') && !x[1].includes('--count')) {
+      cut++;
+      return { code: -1, stdout: '', stderr: '', timedOut: true };
+    }
+    return git(...x);
+  }, { github: c.github });
+  await assert.rejects(c.remove(once), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
+  assert.equal(cut, 1);
+  await assert.rejects(c.remove(git), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
+});
+
+/** A light folder with a bare clone and two linked worktrees of it: 320 branches its remote lists, and 120 deleted there since, half of them merged and half squashed into the default branch. */
+function bareClone(t: { after: (f: () => void) => void }) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-on-github-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const remote = path.join(root, 'r.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  for (const k of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) sh(remote, 'config', k, 'true');
+  let mark = 0;
+  const made: string[] = [];
+  const commit = (ref: string, files: string[], from?: number, merge?: number): number => {
+    mark++;
+    const m = `m${mark}`;
+    made.push(`commit ${ref}\nmark :${mark}\ncommitter t <t@users.noreply.github.com> ${1_700_000_000 + mark} +0000\ndata ${m.length}\n${m}\n${from ? `from :${from}\n` : ''}${merge ? `merge :${merge}\n` : ''}${files.map((f) => `M 100644 inline ${f}\ndata ${f.length}\n${f}\n`).join('')}\n`);
+    return mark;
+  };
+  const first = commit('refs/heads/main', ['readme']);
+  for (let i = 0; i < 320; i++) commit(`refs/heads/open${i}`, [`open${i}`], first);
+  let main = first;
+  for (let i = 0; i < 60; i++) main = commit('refs/heads/main', [`merged${i}`], main, commit(`refs/heads/merged${i}`, [`merged${i}`], first));
+  for (let i = 0; i < 60; i++) {
+    commit(`refs/heads/squashed${i}`, [`squashed${i}`], first);
+    main = commit('refs/heads/main', [`squashed${i}`], main);
+  }
+  execFileSync('git', ['-C', remote, 'fast-import', '--quiet'], { input: made.join('') });
+  const dir = path.join(root, LIGHT_DIR, 'agent1');
+  const bare = path.join(dir, 'r.git');
+  fs.mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['clone', '-q', '--bare', '--filter=blob:none', pathToFileURL(remote).href, bare], { stdio: 'ignore' });
+  for (const w of ['one', 'two']) sh(bare, 'worktree', 'add', '-q', '--detach', path.join(dir, w), 'main');
+  const gone = [...Array(60).keys()].flatMap((i) => [`delete refs/heads/merged${i}`, `delete refs/heads/squashed${i}`]);
+  execFileSync('git', ['-C', remote, 'update-ref', '--stdin'], { input: gone.join('\n') + '\n' });
+  const ran: string[][] = [];
+  const git: GitRun = async (cwd, a, env) => {
+    ran.push(a);
+    if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://example.com/o/r.git\n', stderr: '' };
+    return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
+  };
+  const remove = (checkMs?: number) => new LightFolders({ root: () => root, git, places: async () => [], ...(checkMs === undefined ? {} : { checkMs }) }).remove('agent1', { over: true });
+  return { root, remote, dir, bare, ran, remove, git };
+}
+
+const count = (ran: string[][], what: string) => ran.filter((a) => a.includes(what)).length;
+
+test('w11250: a bare clone with many branches deleted on its remote is checked once for all its worktrees, in few calls', async (t) => {
+  const c = bareClone(t);
+  await assert.rejects(c.remove(), (e: Error) => /repositories inside others or in build output: r\.git/.test(e.message) && !/commit\(s\)/.test(e.message) && !e.message.includes(UNCHECKED));
+  assert.equal(count(c.ran, 'ls-remote'), 1);
+  assert.ok(count(c.ran, 'for-each-ref') < 12, `${count(c.ran, 'for-each-ref')} for-each-ref`);
+  assert.equal(count(c.ran, 'merge-tree'), 60, 'only the squashed ones are compared');
+});
+
+test('w11250: what only one worktree or branch of a bare clone has is still found, and said once', async (t) => {
+  const c = bareClone(t);
+  const add = (w: string, file: string) => {
+    fs.writeFileSync(path.join(c.dir, w, file), file);
+    sh(path.join(c.dir, w), 'add', file);
+    sh(path.join(c.dir, w), 'commit', '-q', '-m', file);
+  };
+  add('two', 'detached');
+  await assert.rejects(c.remove(), (e: Error) => /: 1 commit\(s\) its remotes do not have now/.test(e.message) && e.message.match(/^- .*commit\(s\) its/gm)!.length === 1);
+  sh(path.join(c.dir, 'one'), 'checkout', '-q', '-b', 'mine', 'squashed7');
+  add('one', 'on top of a squashed one');
+  await assert.rejects(c.remove(), /: 3 commit\(s\) its remotes do not have now/);
+  // A ref only one worktree sees.
+  sh(path.join(c.dir, 'one'), 'checkout', '-q', '--detach', 'main');
+  sh(c.bare, 'branch', '-q', '-D', 'mine');
+  const two = sh(path.join(c.dir, 'two'), 'rev-parse', 'HEAD');
+  sh(path.join(c.dir, 'two'), 'checkout', '-q', '--detach', 'main');
+  await assert.rejects(c.remove(), (e: Error) => !/commit\(s\)/.test(e.message));
+  for (const w of ['one', 'two']) {
+    sh(path.join(c.dir, w), 'update-ref', 'refs/worktree/kept', two);
+    await assert.rejects(c.remove(), /: 1 commit\(s\) its remotes do not have now/, w);
+    sh(path.join(c.dir, w), 'update-ref', '-d', 'refs/worktree/kept');
+  }
+});
+
+test('w11250: a check compares with the default branch as it is now, whatever an earlier one found', async (t) => {
+  const c = bareClone(t);
+  await assert.rejects(c.remove(0), (e: Error) => /commit\(s\) its remotes do not have now/.test(e.message) && /ran out of time/.test(e.message) && e.message.endsWith(UNCHECKED));
+  await assert.rejects(c.remove(), (e: Error) => !/commit\(s\)/.test(e.message));
+  // The default branch takes one of them back.
+  const less = sh(c.remote, 'ls-tree', 'main').split('\n').filter((l) => !l.endsWith('\tsquashed7')).join('\n') + '\n';
+  const without = execFileSync('git', ['-C', c.remote, 'mktree', '--missing'], { input: less, encoding: 'utf8' }).trim();
+  sh(c.remote, 'update-ref', 'refs/heads/main', sh(c.remote, 'commit-tree', '-p', 'main', '-m', 'back', without));
+  await assert.rejects(c.remove(), (e: Error) => /: 1 commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
 });

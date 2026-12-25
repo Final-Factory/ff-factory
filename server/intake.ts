@@ -71,7 +71,7 @@ import {
   type DiscordMessage,
   type IntakeSettings,
 } from './intakeRules.ts';
-import { brokenNightDraft, mentionsScenario, NIGHT_BROKEN, NIGHT_REPORT_REF, nightlyReportBody, nightlyAgainLine, nightlyDraft, nightlyFailure, nightlyKey, nightlyReviewDraft, nightlyRunDraft, nightlySkip, nightStatus, parseNightlyJobs, type NightlyReport, type NightlyResult } from './nightlyRules.ts';
+import { brokenNightDraft, isCurrentNight, loadedRerunDraft, mentionsScenario, NIGHT_BROKEN, NIGHT_REPORT_REF, nightlyReportBody, nightlyAgainLine, nightlyDraft, nightlyFailure, nightlyKey, nightlyReviewDraft, nightlyRunDraft, nightlySkip, nightStatus, parseNightlyJobs, type NightlyReport, type NightlyResult } from './nightlyRules.ts';
 import { NIGHTLY_SENTRY, unattributedPerson } from './vault.ts';
 import { nextDaily } from './timers.ts';
 import type { NightlyReviewSettings, NightlyRunSettings } from './intakeRules.ts';
@@ -1387,9 +1387,37 @@ export class IntakeManager {
    */
   onNightly(rep: NightlyReport): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] | undefined {
     const out = !this.settings.nightly.enabled ? undefined : nightStatus(rep) === 'broken' ? this.fileBrokenNight(rep) : this.fileNightly(rep);
+    if (this.settings.nightly.enabled && !rep.recordOnly && rep.loadedReruns?.length && nightStatus(rep) !== 'broken') {
+      const draft = loadedRerunDraft(rep, rep.loadedReruns);
+      const res = this.d.orchestrators.fileIntake({
+        ...draft,
+        requestedBy: this.d.identity.systemPayer(),
+        autoApprove: this.settings.nightly.autoApprove,
+        kinds: NIGHTLY_KINDS,
+        lookbackDays: this.settings.lookbackDays,
+        limit: () => capProblem(this.d.store.work.values(), NIGHTLY_KINDS, this.settings.nightly.dailyCap, this.now()),
+      });
+      this.outcome('nightly', draft.title, undefined, res);
+    }
     // Every night is recorded, whether its regressions are filed or not (w864).
     this.recordNight(rep, out);
     return out;
+  }
+
+  /** w11425: True when this night's TL;DR should be posted to #dev-chat as Max (current night, not recordOnly, not yet posted). */
+  shouldPostNightlyDevChat(rep: NightlyReport): boolean {
+    if (rep.recordOnly) return false;
+    if (!isCurrentNight(rep.date, this.now())) return false;
+    const existing = this.nights().find((n) => n.date === rep.date);
+    return !existing?.devChatPosted;
+  }
+
+  /** w11425: Mark this night as posted to #dev-chat so resends never post twice. */
+  markNightlyDevChatPosted(date: string): void {
+    const n = this.nights().find((x) => x.date === date);
+    if (!n || n.devChatPosted) return;
+    n.devChatPosted = true;
+    this.changed();
   }
 
   private fileNightly(rep: NightlyReport): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] {

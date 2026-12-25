@@ -6794,7 +6794,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const id = input.lift.trim().toLowerCase();
       const hit = all.find(({ h }) => h.id === id);
       if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
-      if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.cleared && !(hit.h.kind === 'mass-merge' && hit.h.cleared.builtOnly && hit.h.trunkCheck?.state !== 'green')) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.cleared?.builtOnly) {
+        const liftWhy = `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`;
+        hit.h.cleared = { at: hit.h.cleared.at, why: liftWhy };
+        this.saveCiHold(hit.h);
+        const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === hit.h.id));
+        if (w) this.stamp(w, `CI hold ${hit.h.id} cleared: ${liftWhy}`);
+        console.log(`ledger: CI hold ${hit.h.id} cleared: ${liftWhy}`);
+        const mergedHeld = this.massMergedWaiters(hit.h.id).length;
+        return `Lifted ${hit.h.id}'s merged-PR trunk wait (${mergedHeld} merged PR${mergedHeld === 1 ? '' : 's'} waiting).`;
+      }
       this.clearCiHold(hit.h, `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`);
       const held = [...this.store.work.values()].filter((w) => w.ciHeld?.hold === hit.h.id).length;
       return waitsForTrunk(hit.h)
@@ -7440,6 +7450,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const trunkFixPrSet = h.kind === 'trunk-red' ? new Set(this.trunkFixPrs(h)) : undefined;
     // w10866: one for the requests up to the next one held, whose changed waits and history are read again.
     let facts = this.trunkFixFacts(h.repo);
+    const holdsById = new Map(this.allCiHolds().map((x) => [x.h.id, x.h]));
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked' || !w.blocked) continue;
       // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
@@ -7447,7 +7458,25 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w10234: a trunk-red hold never holds a request fixing a failure on trunk (or its PRs), whatever test the hold is about.
       if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo, undefined, undefined, facts)) continue;
       // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
-      if (w.ciHeld && w.ciHeld.hold !== h.id) continue;
+      // w11362: when a new active hold starts on the same repo, adopt unmerged waiters still sitting in an older cleared
+      // hold's stagger queue so they stay held under the new hold (and if merged in the new batch, wait on its trunk check).
+      if (w.ciHeld && w.ciHeld.hold !== h.id) {
+        const prev = holdsById.get(w.ciHeld.hold);
+        if (h.kind === 'mass-merge' && !h.cleared && !readCancelled && prev?.cleared && prev.kind === 'mass-merge' && prev.repo.toLowerCase() === h.repo.toLowerCase() && !w.ciHeld.gates.some((g) => g.massMerged) && w.ciHeld.gates.every((g) => heldBy(g, h) && only(g))) {
+          const gates = gatesOf(w);
+          const prevStand = gates.filter((g) => g.ciHold === prev.id);
+          if (prevStand.length) {
+            const next = gates.map((g) => g.ciHold === prev.id ? { ...g, ciHold: h.id, what: clip(`PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by})`, 200), at: now } : g);
+            w.blocked = next[0];
+            w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
+            w.ciHeld = { ...w.ciHeld, hold: h.id };
+            this.stamp(w, `CI hold ${h.id} (${h.by}): adopted from cleared hold ${prev.id}'s stagger queue; its wait on CI on ${w.ciHeld.gates.map((g) => g.ref).filter(Boolean).join(', ')} now waits for ${holdWaitsFor(h)}`);
+            this.store.putWork(w);
+            held.push(w.id);
+          }
+        }
+        continue;
+      }
       const gates = gatesOf(w);
       if (h.kind === 'trunk-red' && gates.some((g) => g.kind === 'ci' && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && trunkFixPrSet?.has(numOfRef(g.ref) ?? -1))))) continue;
       // A worker's waits are set aside only when its whole wait is CI in the repo, every one caught (`only`): a stand-in beside
@@ -7723,6 +7752,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         continue;
       }
       if (h && !h.cleared) continue;
+      // w11362: pause releasing an older cleared hold's unmerged stagger queue while a newer hold is active on the same repo
+      // (otherwise workers wake to merge/push right into the active hold, or a PR merged in the new batch wakes from the old hold's queue).
+      if (h && h.kind === 'mass-merge' && this.activeCiHold(h.repo)) continue;
       // One request a CI_HOLD_STAGGER_MS, however often the watch looks and however long it did not (a restart).
       if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {

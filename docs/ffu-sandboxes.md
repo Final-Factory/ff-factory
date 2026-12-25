@@ -527,7 +527,9 @@ nobody cleans up. No build work at all on a computer is its `noBuildWork` settin
   and uses up one of the count meanwhile. A released one is removed by the daemon's sweep (`ffuSlotSweep`; on `warn` it is
   only said), once nothing runs in it: uncommitted changes, and every commit of its branches and stashes that is on no
   branch of origin, first go to `rescue/ffu-slot/...` branches in the shared clone, pushed when they can be. Files git
-  ignores are not saved. Its folder then moves to `ffu-sandboxes/retired/` in one rename and the daemon deletes it in the
+  ignores are not saved, but a git repository somebody made anywhere in the slot, outside its checkout's own and cargo's, keeps the
+  slot until it is gone (w10337): the clean-up, which asks git about unsaved work, takes cargo output with one in it, and one
+  elsewhere is somebody's to remove. Its folder then moves to `ffu-sandboxes/retired/` in one rename and the daemon deletes it in the
   background. What cannot be saved, moved or deleted stays, is logged with its reason, and is tried again.
 - **Raised.** The next takes that find no free slot make the missing ones again, with a cold target.
 - **What reads it.** The portal reads every slot report under the count (`limitFfuReport`), so placement, the disk reserved
@@ -808,7 +810,13 @@ next daemon start). On a machine with `machineConfig: "enforce"` set it in the m
 A slot's own `target/` without cargo's CACHEDIR.TAG (w10337) is judged like a tagged one when it holds `.rustc_info.json`, a
 profile folder with `.cargo-lock`, or a tagged target. Cargo tags only a folder it makes itself: `check_snapshot_compat.sh`, run
 first in a slot whose target is gone, makes `target/` as the parent of `target/compat-base`. daemon.json `ffuUntaggedTargetMode`:
-`warn` (the default: a pass lists what would go), `on`, or `off` (kept, as before w10337). A kept one is named in a low pass's log.
+`on` (the default), `warn` (a pass lists what would go; a mistyped value too), or `off` (the way back, at the next daemon start: kept, as before
+w10337). A kept one is named in a low pass's log. A `target.ffclean-<ms>` a failed delete left in a slot goes like a `target.gone-<ms>`,
+whatever this switch says (the clean-up made that name itself). On a machine with `machineConfig: "enforce"` set the switch in the machine config
+file too, as for `ffuNestedTargetMode` above. `ff-leftovers check` judges by the default, not by daemon.json.
+
+The clean-up keeps a clone or worktree in any target of a slot (its own, tagged or not, a stray, nested or set-aside one) that holds work
+no remote has, with the folders it lies in (w10337). The slot's own target is then not taken whole, only its stale units; the log names the repo.
 
 **Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
 - **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.
