@@ -4931,21 +4931,30 @@ export class Daemon {
       const tail = new FileTail(file, (line) => this.out({ type: 'max_event', line }), offset === undefined ? { fromStart: true } : { offset });
       let saved = offset;
       let busy = false;
-      this.timers.push(
-        setInterval(this.timerFn('maxTail.poll', () => {
-          if (busy) return;
-          busy = true;
-          void tail
-            .pollLater()
-            .then(async () => {
-              if (tail.position === saved) return;
-              saved = tail.position;
-              await fs.promises.writeFile(offsetFile, String(saved));
-            })
-            .catch(() => undefined) // read again after a restart: the portal drops duplicates
-            .finally(() => void (busy = false));
-        }), 3000),
-      );
+      let again = false;
+      const runPoll = () => {
+        if (busy) {
+          again = true;
+          return;
+        }
+        busy = true;
+        void tail
+          .pollLater()
+          .then(async () => {
+            if (tail.position === saved) return;
+            saved = tail.position;
+            await fs.promises.writeFile(offsetFile, String(saved));
+          })
+          .catch(() => undefined) // read again after a restart: the portal drops duplicates
+          .finally(() => {
+            busy = false;
+            if (again && !this.stopped) {
+              again = false;
+              runPoll();
+            }
+          });
+      };
+      this.timers.push(setInterval(this.timerFn('maxTail.poll', runPoll), 3000));
     }
   }
 
