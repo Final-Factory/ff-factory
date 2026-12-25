@@ -260,15 +260,20 @@ async function noRemote(dir: string): Promise<boolean> {
 
 /** The folders `repo` needs: whose objects it borrows, and what it fetches from. */
 async function needs(repo: string): Promise<string[]> {
-  const text = (p: string) => fs.promises.readFile(p, 'utf8');
-  const absent = (e: unknown) => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
-  const config = await text(path.join(repo, '.git', 'config')).catch((e) => {
-    if (!absent(e)) throw e;
-    return text(path.join(repo, 'config')).catch((x) => {
-      if (!absent(x)) throw x;
-      return '';
+  /** '' when there is no such file: in a worktree or a submodule `.git` is a file, and `config` may be a folder of its own. */
+  const text = (p: string) =>
+    fs.promises.readFile(p, 'utf8').catch((e: NodeJS.ErrnoException) => {
+      if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(e.code ?? '')) return '';
+      throw e;
     });
-  });
+  // Its own, a bare repository's, and where a `.git` file points: a submodule's in its superproject, a worktree's in its repository.
+  const gits = [path.join(repo, '.git'), repo];
+  const to = /^gitdir:\s*(.+?)\s*$/m.exec(await text(path.join(repo, '.git')))?.[1];
+  if (to) {
+    const dot = path.resolve(repo, to);
+    gits.push(dot, path.resolve(dot, (await text(path.join(dot, 'commondir'))).trim()));
+  }
+  const config = (await Promise.all(gits.map((g) => text(path.join(g, 'config'))))).join('\n');
   const urls = [...config.matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/(?=\/))?([^"\n]+)/gim)].map((m) => path.resolve(repo, m[1]!.trim().replace(/^\/([A-Za-z]:)/, '$1')));
   const all = [...(await lenders(repo)), ...urls];
   // One that was moved away has no real path any more, but the links on its way have.

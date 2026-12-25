@@ -1,0 +1,1 @@
+- Clean-up: a worktree or submodule with a folder of its own named `config` no longer keeps every throwaway test repository on that computer from being moved aside (w11265).

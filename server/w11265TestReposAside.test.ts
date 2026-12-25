@@ -261,6 +261,43 @@ test('when the look for clones that need it was cut short, it stays', async (t) 
   assert.match(w.log.at(-1)!, /not every folder could be looked at/);
 });
 
+test('a worktree elsewhere with a folder named config at its top holds nothing back but what it fetches from', async (t) => {
+  const w = world(t);
+  const [dir, wanted] = [w.repo('r'), w.repo('wanted')];
+  // BEAST, 2026-12-25: a worktree of another project, whose own folder `config` was read as a bare repository's file.
+  const other = path.join(w.root, 'other');
+  put(path.join(other, 'config', 'a.json'), '{}\n');
+  git(other, ['init', '-q', '-b', 'main']);
+  git(other, ['add', '.']);
+  git(other, ['commit', '-qm', 'one'], PERSON);
+  const slot = path.join(w.root, 'sandboxes', 'slot4');
+  git(other, ['worktree', 'add', '-q', '--detach', slot]);
+  // Its repository lies where no look goes, so only the worktree itself can tell what it fetches from.
+  const far = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w11265-far-')));
+  t.after(() => fs.rmSync(far, { recursive: true, force: true }));
+  fs.renameSync(other, path.join(far, 'other'));
+  git(path.join(far, 'other'), ['worktree', 'repair', slot]);
+  git(slot, ['remote', 'add', 'origin', wanted]);
+  assert.ok(fs.statSync(path.join(slot, '.git')).isFile() && fs.statSync(path.join(slot, 'config')).isDirectory());
+  assert.deepEqual((await w.pass()).map((x) => x.dir), [dir]);
+  assert.ok(fs.existsSync(wanted));
+  assert.match(w.log.join('\n'), /wanted stays: another clone needs it \(.*slot4\)/);
+});
+
+test('a submodule whose own remote is a test repository keeps it', async (t) => {
+  const w = world(t);
+  const [dir, sub] = [w.repo('r'), w.repo('sub')];
+  const top = path.join(w.root, 'sandboxes', 'top');
+  put(path.join(top, 'a.txt'), 'one\n');
+  git(top, ['init', '-q', '-b', 'main']);
+  git(top, ['submodule', 'add', '-q', sub, 'config']);
+  // Only the submodule's own config names it now.
+  git(top, ['config', 'submodule.config.url', 'https://example.com/x.git']);
+  assert.ok(fs.statSync(path.join(top, 'config', '.git')).isFile());
+  assert.deepEqual((await w.pass()).map((x) => x.dir), [dir]);
+  assert.match(w.log.join('\n'), /sub stays: another clone needs it/);
+});
+
 test('a folder that may not be listed lets a repository be moved, never deleted; any other gap keeps it', async (t) => {
   const w = world(t);
   const dir = w.repo('r');
