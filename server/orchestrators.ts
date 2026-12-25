@@ -8910,6 +8910,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     noteWaitedOn(w, gates);
     w.stalled = undefined;
     w.status = 'blocked';
+    // w11362: blocking on anything other than a build slot drops any active slot grant for this worker immediately.
+    if (!a.ffuSlot && w.slotGrants?.some((x) => x.session === sessionId)) {
+      const restGrants = w.slotGrants.filter((x) => x.session !== sessionId);
+      w.slotGrants = restGrants.length ? restGrants : undefined;
+    }
     const resumes = (w.gateResumes ?? []).filter((r) => kept.some((k) => gateSetter(k) === r.session));
     w.gateResumes = resumes.length ? resumes : undefined;
     const cancelled = this.cancelCheckIns(w, sessionId);
@@ -9911,6 +9916,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w3706: its report, whole, joins the Findings / outcome record of each request it was on, before a marker closes one.
     for (const w of findingTargets(this.itemsOf(s.id), text)) if (recordFinding(w, s.id, text)) this.store.putWork(w);
     // w3105: a hand-off's report is kept whole before any marker below can close the request and resume its waiter.
+    // w11362: once a worker's turn ends, drop any active slot grant it held (it either took the slot, blocked on something
+    // else, reported DONE, or stopped without taking one — never hold a slot aside for 10 min for nobody).
+    for (const w of this.itemsOf(s.id)) {
+      if (!w.slotGrants?.some((x) => x.session === s.id)) continue;
+      const restGrants = w.slotGrants.filter((x) => x.session !== s.id);
+      w.slotGrants = restGrants.length ? restGrants : undefined;
+      this.store.putWork(w);
+    }
     this.keepHandoffReports(s, text);
     this.dropCutOffGates(s.id);
     this.intakeMarkers(s, text);

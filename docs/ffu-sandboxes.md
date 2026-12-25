@@ -68,6 +68,7 @@ folders (w5924)".
 eval "$(ffu-slot take --branch my-branch)"   # sets FFU_SLOT, FFU_DIR, CARGO_TARGET_DIR, CARGO_INCREMENTAL=0, CARGO_HOME and cds into the checkout
 cargo test --workspace --all-features --no-run
 ffu-slot release                             # once the work is pushed, as its own command, before any clean-up (w10898, below)
+ffu-slot leave                               # step out of the build slot line if you no longer need a slot (w11362)
 ffu-slot list                                # every slot, its branch, and why it is or is not free
 ffu-slot take --wait 9 --branch my-branch    # no slot free: wait up to 9 min for one (w5885)
 ffu-slot sweep                               # free every slot a worker may take now, saving its holder's work first
