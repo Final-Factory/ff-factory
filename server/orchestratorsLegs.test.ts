@@ -956,7 +956,12 @@ test('w2457: a stopped worker whose report says it waits on an FF Factory change
   assert.equal(w.blocked, undefined);
   // Before this change the line recorded nothing: w1 idle with no wait, w3 Blocked on its report. That dead wait is flagged
   // in w3's log once per report of w1's worker (the one before the deploy, and the one read since), 30 minutes on.
-  const flags = () => store.work.get('w3')!.log.filter((l) => /flagged \(w2457\): w1, which it waits on, has nothing to wake it/.test(l)).length;
+  // w11361: identical consecutive log lines are counted in place ("(x2)") rather than appended as duplicates.
+  const flags = () =>
+    store.work.get('w3')!.log.reduce(
+      (n, l) => (!/flagged \(w2457\): w1, which it waits on, has nothing to wake it/.test(l) ? n : n + Number(/ \(x(\d+)\)$/.exec(l)?.[1] ?? 1)),
+      0,
+    );
   assert.equal(flags(), 2);
   // w8226: its activity mark moving with no new report is the same state: not flagged again (w8014 was, six times).
   Object.assign(info, { lastActivityAt: new Date(clock - 31 * 60_000).toISOString() });
