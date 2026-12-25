@@ -25,7 +25,7 @@ test('w10801: parseTaskUpdaterArgs extracts node, update-all.ts, and --list from
   assert.equal(parsed.listFile, 'F:\\ffw\\instances\\instances.json');
 });
 
-test('w10801: findMatchingInstance matches by appDir, port, or project name', (t) => {
+test('w10801: findMatchingInstance matches by appDir, port, or project name', async (t) => {
   const dir = tmpDir('w10801-match-', t);
   const lensDir = path.join(dir, 'lens-factory');
   const wingDir = path.join(dir, 'wingman-factory');
@@ -40,10 +40,10 @@ test('w10801: findMatchingInstance matches by appDir, port, or project name', (t
       { name: 'wingman', dir: wingDir },
     ],
   };
-  assert.equal(findMatchingInstance(list, { project: 'other', appDir: path.join(lensDir, 'app') }), 'lens-scout');
-  assert.equal(findMatchingInstance(list, { project: 'other', appDir: path.join(dir, 'unknown'), port: 8789 }), 'wingman');
-  assert.equal(findMatchingInstance(list, { project: 'lens-scout', appDir: path.join(dir, 'unknown') }), 'lens-scout');
-  assert.equal(findMatchingInstance(list, { project: 'nope', appDir: path.join(dir, 'unknown') }), undefined);
+  assert.equal(await findMatchingInstance(list, { project: 'other', appDir: path.join(lensDir, 'app') }), 'lens-scout');
+  assert.equal(await findMatchingInstance(list, { project: 'other', appDir: path.join(dir, 'unknown'), port: 8789 }), 'wingman');
+  assert.equal(await findMatchingInstance(list, { project: 'lens-scout', appDir: path.join(dir, 'unknown') }), 'lens-scout');
+  assert.equal(await findMatchingInstance(list, { project: 'nope', appDir: path.join(dir, 'unknown') }), undefined);
 });
 
 test('w10801: CellUpdater spawns detached update-all --only <cell> --immediate and respects cooldown', async () => {

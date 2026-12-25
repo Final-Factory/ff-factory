@@ -289,7 +289,7 @@ function scrubOnThread(dataDir: string): Promise<ScrubReport> {
 export async function scrubAtStart(dataDir: string, log: (line: string) => void, o: { force?: boolean } = {}): Promise<ScrubReport | undefined> {
   const marker = path.join(dataDir, SCRUB_MARKER);
   try {
-    if (!o.force && (JSON.parse(fs.readFileSync(marker, 'utf8')) as { version?: number }).version! >= SCRUB_VERSION) return undefined;
+    if (!o.force && (JSON.parse(await fs.promises.readFile(marker, 'utf8')) as { version?: number }).version! >= SCRUB_VERSION) return undefined;
   } catch {
     // never scrubbed
   }
@@ -304,7 +304,7 @@ export async function scrubAtStart(dataDir: string, log: (line: string) => void,
   for (const line of reportLines(report)) if (report.total || report.errors.length || line.startsWith('scanned')) log(line);
   log(`scrubbed on its own thread in ${((performance.now() - started) / 1000).toFixed(1)} s; the longest piece on the portal's thread took ${report.longestTurnMs} ms`);
   try {
-    fs.writeFileSync(marker, JSON.stringify({ version: SCRUB_VERSION, at: new Date().toISOString(), redacted: report.total }) + '\n', { mode: 0o600 });
+    await fileWrites.write(marker, JSON.stringify({ version: SCRUB_VERSION, at: new Date().toISOString(), redacted: report.total }) + '\n', { mode: 0o600, generations: 0 });
   } catch (e) {
     log(`could not record the scrub (${(e as NodeJS.ErrnoException).code ?? 'error'}): the next start scrubs again`);
   }
