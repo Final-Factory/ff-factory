@@ -4087,6 +4087,8 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w11176: a DELETE row this daemon's pass would keep for a clone that borrows from it is KEEP there too.
+      ...(this.borrowers.said ? { borrowed: this.borrowers.said } : {}),
       // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too: the stale step, so its mode counts.
       playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
@@ -7006,7 +7008,7 @@ export class Daemon {
         }
         return JSON.parse(text || '{}') as Record<string, unknown>;
       };
-    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
+    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/merge': fwd('gh_merge', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
   }
 
   /** w9186: `evidence/refresh`, so `ff-pr` refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence. */

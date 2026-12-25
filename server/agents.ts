@@ -67,6 +67,7 @@ import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOw
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
+import type { GroupedRecheck } from './groupedRecheck.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsInput } from './portalLogs.ts';
@@ -1641,6 +1642,7 @@ export class Agents {
         ghRpc(method, info.id, args, {
           accountOf: (fp) => githubTokens()?.accountOf(fp) ?? `token ${fp.slice(0, 6)}`,
           runner: (what) => ghRunner(this.githubUserOf(info.id) ?? info.requestedBy?.userId, what),
+          mergeRefusal: (q) => this.mergeRefusal?.(q),
         }),
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
@@ -13321,6 +13323,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /** The blocker watch (server/blockerWatch.ts), set by the server: a new blocker is looked at at once. */
   blockerWatch?: { kick(): void };
+  /** w10758: why a worker's merge by hand must not run now (server/groupedRecheck.ts), set by the server. */
+  mergeRefusal?: GroupedRecheck['mergeRefusal'];
   /** The commit a machine's daemon runs, for a deploy blocker on its update (set by the server). */
   daemonSha?: (machineId: string) => string | undefined;
   /** The commit a machine's daemon ran when last connected, offline too (w4672; set by the server). */
@@ -14596,5 +14600,5 @@ export function quietChatRule(n: string): string {
 /** w10659: what the next worker of a request is told of a light folder retired while its worker waited. */
 export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): string {
   if (r.retired === 'asked') return `its light agent folder ${r.sandbox} was being checked for a clean-up while it waited: it is deleted only when all its work is on its remotes, else it is still there`;
-  return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, each on its remote or where this says: ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
+  return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, each on its remote or where this says (a path is on the computer you left): ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
 }
