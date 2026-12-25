@@ -77,6 +77,8 @@ delete process.env.FF_DAEMON_TOKEN;
 // person sets to opt into a test group or to point at a tool; so do the session's git and Claude Code settings. CLAUDE_CONFIG_DIR
 // stays: scripts/ownerAckEval.ts runs on this shell's Claude login.
 export const KEPT_FF_ENV = new Set([
+  // Started for a person (`ff-leftovers launch`, w11174): dropped, a test run of theirs would look like the worker's leftover.
+  'FF_FOR_PERSON',
   'FF_CLI_SCRUB',
   // w7025: CI's root job runs the Linux read log's root tests (sudo -n); unset, they skip
   'FF_READLOG_ROOT_TEST',

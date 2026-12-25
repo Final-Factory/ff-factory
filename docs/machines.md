@@ -799,7 +799,8 @@ it running, mid-turn or idle. The next daemon takes it back.
     the worker must have been closed for 20 minutes without a break (`LEFTOVER.CLOSED_GRACE_MS`), which the daemon says
     (`sessionNotClosed`) only while the portal is connected and has told it which workers may come back: none on an open or
     waiting request, with a check-in, or in `mayReturn` (`server/machines.ts` `mayReturnOf`: a standing agent, a queued
-    message, a cut-off turn, a build's pause), and no agent host that may still run. Before SIGTERM, and again before
+    message, a cut-off turn, a build's pause), and no agent host that may still run. Both clocks
+    start again after 5 minutes without a look (the computer slept). Before each SIGTERM and each
     SIGKILL, a fresh listing must show the same tree (command and start time) and the worker still closed, or it waits for
     the next look; `log` makes the first of these checks too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
@@ -2461,13 +2462,13 @@ takes such work".
     against 73 s) and spent a median of 0 s (ffu, whose clone and build output are not in the folder) or 9 s (ff-factory,
     one clone) on what was missing.
   - **Loose files (w10897).** Files outside every repository (notes, stills, small scripts) kept a waiting worker's folder.
-    `lightFolderCap.loose` takes the same values as `early`; unset is `"warn"`: the folder stays, and the refusal in the
+    `lightFolderCap.loose` takes the same values as `early`; unset is `"on"` for m3 first and `"warn"` elsewhere: the folder stays, and the refusal in the
     journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
     link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
     checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
     worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
     loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
-    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's temp folder stays while its request is
+    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder, as does any folder listed under a name that does not open (not UTF-8). The worker's temp folder stays while its request is
     open, and goes after it like every closed worker's, the copy with it. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
