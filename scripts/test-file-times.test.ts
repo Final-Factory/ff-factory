@@ -12,12 +12,12 @@ const abs = (f: string) => path.join(cwd, f);
 test('w5619: a file is its own test: its wall time, its top-level tests added up, nested tests left out', () => {
   const files = new Map<string, FileTime>();
   const f = abs('server/a.test.ts');
-  addEvent(files, { name: 'one', nesting: 0, file: f, details: { duration_ms: 1000 } }, cwd);
-  addEvent(files, { name: 'inner', nesting: 1, file: f, details: { duration_ms: 900 } }, cwd);
-  addEvent(files, { name: 'two', nesting: 0, file: f, details: { duration_ms: 2000 } }, cwd);
-  addEvent(files, { name: path.join('server', 'a.test.ts'), nesting: 0, file: f, details: { duration_ms: 284_600 } }, cwd);
+  addEvent(files, { name: 'one', nesting: 0, file: f, details: { duration_ms: 1000 } }, cwd, 1000);
+  addEvent(files, { name: 'inner', nesting: 1, file: f, details: { duration_ms: 900 } }, cwd, 1500);
+  addEvent(files, { name: 'two', nesting: 0, file: f, details: { duration_ms: 2000 } }, cwd, 3000);
+  addEvent(files, { name: path.join('server', 'a.test.ts'), nesting: 0, file: f, details: { duration_ms: 284_600 } }, cwd, 284_600);
   addEvent(files, { name: 'no file', nesting: 0, details: { duration_ms: 5 } }, cwd);
-  assert.deepEqual([...files.values()], [{ file: 'server/a.test.ts', wallMs: 284_600, testsMs: 3000 }]);
+  assert.deepEqual([...files.values()], [{ file: 'server/a.test.ts', wallMs: 284_600, testsMs: 3000, lastTestAt: 3000, lingerMs: 281_600 }]);
   assert.equal(lingerS([...files.values()][0]), 281.6);
 });
 
@@ -34,6 +34,26 @@ test('w5619: the check fails on a file whose process outlived its tests past the
   assert.match(text, /of 3:\n\s+284\.6 s\s+2\.9 s\s+281\.7 s  server\/attachmentFlow\.test\.ts\n\s+132\.9 s/);
   assert.doesNotMatch(text, /benchBuilds.*lived/);
   assert.deepEqual(check(rows, 300, 15).over, []);
+});
+
+test('w10337: a slow start is not a handle left open; a process that lives on after its last test is', (t) => {
+  const dir = tmpDir('ff-w10337-times-', t);
+  const file = (name: string, body: string) => fs.writeFileSync(path.join(dir, name), `import { test } from 'node:test';\n${body}\n`);
+  file('start.test.mjs', "await new Promise((r) => setTimeout(r, 2500));\ntest('quick', () => {});");
+  file('linger.test.mjs', "test('quick', () => {});\nsetTimeout(() => {}, 2500);");
+  const out = path.join(dir, 'times.json');
+  const env: NodeJS.ProcessEnv = { ...process.env, FF_TEST_FILE_TIMES: out };
+  delete env.NODE_TEST_CONTEXT;
+  execFileSync(process.execPath, ['--test', `--test-reporter=${path.join(import.meta.dirname, 'test-file-times.ts')}`, 'start.test.mjs', 'linger.test.mjs'], { cwd: dir, env });
+  const rows = JSON.parse(fs.readFileSync(out, 'utf8')) as FileTime[];
+  const by = (n: string) => rows.find((r) => r.file === n)!;
+  assert.ok(by('start.test.mjs').wallMs > 2400 && by('linger.test.mjs').wallMs > 2400, JSON.stringify(rows));
+  assert.ok(lingerS(by('linger.test.mjs')) > 2, JSON.stringify(rows));
+  assert.ok(lingerS(by('start.test.mjs')) < lingerS(by('linger.test.mjs')), JSON.stringify(rows));
+  // The run of 2026-12-25: 58 s in all, its tests over in 0.04 s, its process gone at once.
+  const stalled: FileTime = { file: 'machine/w8946ChildIsolation.test.ts', wallMs: 58_500, testsMs: 40, lingerMs: 300 };
+  assert.deepEqual(check([stalled], 45, 15).over, []);
+  assert.equal(check([{ ...stalled, lingerMs: 58_000 }], 45, 15).over.length, 1);
 });
 
 test('w7031: with --max-wall the check fails on a file that takes longer in all, busy or not, and says to split it', () => {

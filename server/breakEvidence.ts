@@ -161,3 +161,140 @@ export function readReruns(json: unknown): RerunVerdicts | null {
     return null;
   }
 }
+
+/**
+ * Evidence that a job hit a step or suite time limit, read from the runner's or GitHub Actions' own limit message
+ * (never from duration alone; w11419). Kept as JSON in ci_runs.step_timeout.
+ */
+export interface StepTimeoutEvidence {
+  /** The runner's or GitHub Actions' own time-limit message. */
+  reason: string;
+  /** Test binaries/programs still running when cut off (e.g. "ffu-ui/test/bounds"). */
+  cutOffPrograms: string[];
+  /** Individual tests still running when cut off (e.g. "bounds::the_rendered_build_menu_stays_in_its_bounds"). */
+  cutOffTests: string[];
+  /** True when a named test failed in the job before the time limit (not merely killed IN FLIGHT by the timeout). */
+  failedBeforeLimit: boolean;
+}
+
+// eslint-disable-next-line no-control-regex
+const SCRIPT_ECHO_RE = /^\x1b\[36;1m/;
+const SUITE_TIMEOUT_RE = /run_tests_parallel: (?:whole suite|FAILED: suite) timed out after \d+(?:\.\d+)?s \(limit \d+(?:\.\d+)?s\)/;
+const GH_STEP_TIMEOUT_RE = /##\[error\](?:The action '.*?' has timed out after \d+ minutes?\.|The job running on runner .*? has exceeded the maximum execution time of \d+ minutes?\.)/;
+const STILL_RUNNING_HEADER_RE = /run_tests_parallel: still running when suite timed out/;
+const STILL_RUNNING_ITEM_RE = /^\s*-\s+([^:]+?)(?::\s*(.+))?$/;
+const TRAILING_SECS_RE = /\s*\(\d+(?:\.\d+)?s\)$/;
+const RUST_FAILED_TEST_RE = /^test (\S+) \.\.\. FAILED\b/;
+const STDOUT_HEADER_RE = /^---- (\S+) stdout ----$/;
+const IN_FLIGHT_TIMEOUT_RE = /IN FLIGHT\b.*\bwhen binary was killed by run_tests_parallel timeout/;
+const UNITY_NAMED_FAIL_RE = /^\s*FAIL: |result="Failed"/;
+
+/**
+ * Detect a step/suite time-limit hit in one job log from the runner's or GitHub Actions' own limit message (w11419).
+ * Returns null if no time-limit message appears (a single test hitting its per-test timeout is not a suite/step limit).
+ */
+export function stepTimeoutIn(log: string): StepTimeoutEvidence | null {
+  if (!log.includes('timed out') && !log.includes('maximum execution time')) return null;
+  let reason: string | null = null;
+  const cutOffPrograms = new Set<string>();
+  const cutOffTests = new Set<string>();
+  const inFlightTests = new Set<string>();
+  const failedTests: string[] = [];
+  let inStillRunning = false;
+  let curStdoutTest: string | null = null;
+  let unityNamedFail = false;
+
+  for (const raw of log.split(/\r?\n/)) {
+    const withoutTs = raw.replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '');
+    if (SCRIPT_ECHO_RE.test(withoutTs)) continue;
+    const line = withoutTs.replace(LOG_NOISE_RE, '');
+    const trimmed = line.trim();
+
+    if (!reason) {
+      const m = SUITE_TIMEOUT_RE.exec(trimmed) ?? GH_STEP_TIMEOUT_RE.exec(trimmed);
+      if (m) reason = m[0].replace(/^##\[error\]/, '').slice(0, 200);
+    }
+
+    if (STILL_RUNNING_HEADER_RE.test(trimmed)) {
+      inStillRunning = true;
+      continue;
+    }
+    if (inStillRunning) {
+      const item = STILL_RUNNING_ITEM_RE.exec(line);
+      if (item && /^\s+-\s+/.test(line)) {
+        const prog = item[1]!.replace(TRAILING_SECS_RE, '').trim();
+        if (prog) cutOffPrograms.add(prog);
+        if (item[2]) {
+          for (const part of item[2].split(',')) {
+            const t = part.replace(TRAILING_SECS_RE, '').trim();
+            if (t) cutOffTests.add(t);
+          }
+        }
+        continue;
+      }
+      inStillRunning = false;
+    }
+
+    const sh = STDOUT_HEADER_RE.exec(trimmed);
+    if (sh) {
+      curStdoutTest = sh[1]!;
+      continue;
+    }
+    if (curStdoutTest) {
+      if (IN_FLIGHT_TIMEOUT_RE.test(trimmed)) {
+        inFlightTests.add(curStdoutTest);
+        curStdoutTest = null;
+        continue;
+      }
+      if (trimmed === 'failures:' || trimmed.startsWith('test result:')) curStdoutTest = null;
+    }
+
+    const rf = RUST_FAILED_TEST_RE.exec(trimmed);
+    if (rf) failedTests.push(rf[1]!);
+    if (UNITY_NAMED_FAIL_RE.test(trimmed)) unityNamedFail = true;
+  }
+
+  if (!reason) return null;
+
+  const reruns = rerunVerdictsIn(log);
+  const passedAlone = new Set(Object.keys(reruns.passed));
+  const wasPassedAlone = (name: string) => passedAlone.has(name) || [...passedAlone].some((p) => p.endsWith(`::${name}`));
+  const failedBeforeLimit =
+    unityNamedFail ||
+    reruns.failed.length > 0 ||
+    failedTests.some((t) => !inFlightTests.has(t) && !cutOffTests.has(t) && !wasPassedAlone(t));
+
+  return {
+    reason,
+    cutOffPrograms: [...cutOffPrograms],
+    cutOffTests: [...cutOffTests],
+    failedBeforeLimit,
+  };
+}
+
+/** Combine step-timeout evidence from multiple jobs of the same run. */
+export function joinStepTimeouts(a: StepTimeoutEvidence, b: StepTimeoutEvidence): StepTimeoutEvidence {
+  return {
+    reason: a.reason || b.reason,
+    cutOffPrograms: [...new Set([...a.cutOffPrograms, ...b.cutOffPrograms])],
+    cutOffTests: [...new Set([...a.cutOffTests, ...b.cutOffTests])],
+    failedBeforeLimit: a.failedBeforeLimit || b.failedBeforeLimit,
+  };
+}
+
+/** ci_runs.step_timeout back from JSON, or null when not read or no step time limit was hit. */
+export function readStepTimeout(json: unknown): StepTimeoutEvidence | null {
+  if (typeof json !== 'string' || !json) return null;
+  try {
+    const v = JSON.parse(json) as Partial<StepTimeoutEvidence>;
+    if (!v || typeof v.reason !== 'string' || !v.reason) return null;
+    return {
+      reason: v.reason,
+      cutOffPrograms: Array.isArray(v.cutOffPrograms) ? v.cutOffPrograms.map(String) : [],
+      cutOffTests: Array.isArray(v.cutOffTests) ? v.cutOffTests.map(String) : [],
+      failedBeforeLimit: !!v.failedBeforeLimit,
+    };
+  } catch {
+    return null;
+  }
+}

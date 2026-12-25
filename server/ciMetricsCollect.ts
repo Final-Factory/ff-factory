@@ -3,7 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
-import { blamesOf, compileErrorIn, joinReruns, rerunVerdictsIn, type RerunVerdicts } from './breakEvidence.ts';
+import { blamesOf, compileErrorIn, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
@@ -57,8 +57,8 @@ const BACKFILL_MAX_DAYS = 90;
 const BACKFILL_DEFAULT_DAYS = 30;
 const PR_BACKFILL_PAGES_PER_LOOK = 2;
 const HARD_LOW_REMAINING = 150;
-/** Red main runs whose job logs one look reads for a compile error, one log after another (w10304). */
-const COMPILE_READS_PER_LOOK = 6;
+/** Red main runs whose job logs one look reads for a compile error, machine kill, reruns, or step timeout (w10304, w11419). */
+const COMPILE_READS_PER_LOOK = 12;
 const COMPILE_READ_DAYS = 14;
 const COMPILE_READ_TRIES = 3;
 /** w10994: the scoreboard looks 8 days back. */
@@ -885,7 +885,9 @@ export class CiMetricsCollector {
       const key = `${repo}#${run.runId}#${run.attempt}`;
       let error: string | null = null;
       let machineKill: string | null = null;
+      let stepTimeout: StepTimeoutEvidence | null = null;
       let sawRealFailure = false;
+      let sawOtherJobRealFailure = false;
       const reruns: RerunVerdicts[] = [];
       try {
         for (const id of run.jobs) {
@@ -893,7 +895,14 @@ export class CiMetricsCollector {
           if (!error) error = compileErrorIn(log);
           if (error) break;
           reruns.push(rerunVerdictsIn(log));
-          if (REAL_FAILURE.test(log)) sawRealFailure = true;
+          const st = stepTimeoutIn(log);
+          if (st) {
+            stepTimeout = stepTimeout ? joinStepTimeouts(stepTimeout, st) : st;
+            if (st.failedBeforeLimit) sawRealFailure = true;
+          } else if (REAL_FAILURE.test(log)) {
+            sawRealFailure = true;
+            sawOtherJobRealFailure = true;
+          }
           if (!machineKill) {
             const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
             if (mf) machineKill = `${mf.kind}: ${mf.reason}`;
@@ -909,8 +918,10 @@ export class CiMetricsCollector {
         this.d.log?.(`ci metrics: gave up on the logs of run ${run.runId} of ${repo}: ${(e as Error).message}`);
       }
       this.logTries.delete(key);
+      if (stepTimeout && sawOtherJobRealFailure) stepTimeout = { ...stepTimeout, failedBeforeLimit: true };
       await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
       await h.noteMachineKillApart(repo, run.runId, run.attempt, !error && !sawRealFailure && machineKill ? machineKill : '');
+      await h.noteStepTimeoutApart(repo, run.runId, run.attempt, !error && stepTimeout ? JSON.stringify(stepTimeout) : '');
       const joined = joinReruns(reruns);
       await h.noteRerunsApart(repo, run.runId, run.attempt, joined.failed.length || Object.keys(joined.passed).length ? JSON.stringify(joined) : '');
     }

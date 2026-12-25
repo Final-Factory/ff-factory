@@ -435,6 +435,7 @@ export async function deriveWindowSnapshot(
     'merge-clash': { breaks: 0, runnerHours: 0 },
     infrastructure: { breaks: 0, runnerHours: 0 },
     flaky: { breaks: 0, runnerHours: 0 },
+    'timed-out': { breaks: 0, runnerHours: 0 },
   };
   // w10304: a break that began before the window costs hours here, but it was counted in the window it began in.
   const begun = breaks.filter((b) => !b.carriedIn);

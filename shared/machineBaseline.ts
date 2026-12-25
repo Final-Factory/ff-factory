@@ -65,6 +65,7 @@ export const FEATURE_KEYS = [
   'runnerTargetMode',
   'deadLeftoversMode',
   'ffuNestedTargetMode',
+  'ffuUntaggedTargetMode',
   'runnerTempMode',
   'oldToolsMode',
   'playerCacheMode',

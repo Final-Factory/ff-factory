@@ -1,0 +1,1 @@
+- CI: the check for a test process that lives on after its tests counts from its last test's end, so a slow start on a stalled runner no longer fails a pull request (w10337).

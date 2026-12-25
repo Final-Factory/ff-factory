@@ -397,7 +397,7 @@ CREATE TABLE IF NOT EXISTS ci_runs(
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
   event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
   status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
-  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT, step_timeout TEXT,
   PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
@@ -585,7 +585,8 @@ export type WriterJob =
   | { op: 'addMainCommits'; repo: string; commits: readonly MainCommit[] }
   | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
   | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string }
-  | { op: 'noteReruns'; repo: string; runId: number; attempt: number; reruns: string };
+  | { op: 'noteReruns'; repo: string; runId: number; attempt: number; reruns: string }
+  | { op: 'noteStepTimeout'; repo: string; runId: number; attempt: number; timeout: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -619,6 +620,8 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'machine_kill')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN machine_kill TEXT');
     // w10822: a database made before the runner's rerun-alone verdicts of a red main run were kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'reruns')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN reruns TEXT');
+    // w11419: a database made before a red main run's step time-limit hit was kept.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'step_timeout')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN step_timeout TEXT');
     if (!(this.db.prepare('PRAGMA table_info(ci_prs)').all() as Row[]).some((c) => c.name === 'blames')) this.db.exec('ALTER TABLE ci_prs ADD COLUMN blames TEXT');
     this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
     this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
@@ -758,22 +761,32 @@ export class TestHistory {
     this.db.prepare('UPDATE ci_runs SET reruns = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(reruns, repo, runId, attempt);
   }
 
+  /** noteStepTimeout in the writer thread. */
+  noteStepTimeoutApart(repo: string, runId: number, attempt: number, timeout: string): Promise<void> {
+    return this.ask({ op: 'noteStepTimeout', repo, runId, attempt, timeout });
+  }
+
+  /** w11419: keep what a red main run's logs say of a step time-limit hit (breakEvidence.ts StepTimeoutEvidence as JSON); '' = read, none there (null = not read yet). */
+  noteStepTimeout(repo: string, runId: number, attempt: number, timeout: string) {
+    this.db.prepare("UPDATE ci_runs SET step_timeout = coalesce(nullif(?, ''), step_timeout, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(timeout, repo, runId, attempt);
+  }
+
   /**
-   * w10304, w10546, w10822: red main batches since `sinceIso` whose logs no one has read for a compile error, a machine kill or
-   * the runner's rerun verdicts, newest first, with their failed jobs and their green ones (a test that failed and then passed
-   * alone leaves its job green).
+   * w10304, w10546, w10822, w11419: red main batches since `sinceIso` whose logs no one has read for a compile error, a machine
+   * kill, the runner's rerun verdicts, or a step time-limit hit, newest first, with their failed/timed-out jobs and their green
+   * ones (a test that failed and then passed alone leaves its job green).
    */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[]; greenJobs: { id: number; name: string }[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion = 'failure' AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
       .all(repo, sinceIso, limit) as Row[];
-    const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'success') ORDER BY job_id");
+    const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
     return rows.map((r) => {
       const jobs = jobsOf.all(repo, Number(r.run_id), Number(r.attempt)) as Row[];
       return {
         runId: Number(r.run_id),
         attempt: Number(r.attempt),
-        jobs: jobs.filter((j) => j.conclusion === 'failure').map((j) => Number(j.job_id)),
+        jobs: jobs.filter((j) => j.conclusion === 'failure' || j.conclusion === 'timed_out').map((j) => Number(j.job_id)),
         greenJobs: jobs.filter((j) => j.conclusion === 'success').map((j) => ({ id: Number(j.job_id), name: String(j.name) })),
       };
     });

@@ -19,6 +19,11 @@
  * w11306: a file past two thirds of `--max-wall` is named in a warning, and fails nothing. A file's time on a GitHub
  * Windows runner swings by half or more from run to run (server/w11008RareClones.test.ts: 99-182 s over 14 runs on
  * 2026-12-24), so one that grew near the limit turned red on pull requests that had not touched it.
+ *
+ * w10337: how long a process lived past its tests is counted from its last top-level test's end, as its event reached the
+ * reporter. It was the file's time less its tests' time, which counts the start (node, the imports, a wait for a CPU) too:
+ * machine/w8946ChildIsolation.test.ts, 0.04 s of tests that leave nothing open, failed so at 58 s in a shard whose other
+ * files stalled for 38-44 s beside it (run 51781484293, 2026-12-25). The report's last column still shows that whole time.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,6 +34,10 @@ export interface FileTime {
   wallMs: number;
   /** Its top-level tests, added up (they run one after another in a file). */
   testsMs: number;
+  /** When its last top-level test's end reached the reporter. */
+  lastTestAt?: number;
+  /** From then to its process's end; absent for a file that completed no test. */
+  lingerMs?: number;
 }
 
 interface CompleteEvent {
@@ -39,18 +48,26 @@ interface CompleteEvent {
 }
 
 /** Fold one `test:complete` event in. A file is a test of its own here, named by its path. */
-export function addEvent(files: Map<string, FileTime>, d: CompleteEvent, cwd = process.cwd()): void {
+export function addEvent(files: Map<string, FileTime>, d: CompleteEvent, cwd = process.cwd(), now = performance.now()): void {
   if (d.nesting !== 0 || !d.file) return;
   const key = path.resolve(cwd, d.file);
   const row = files.get(key) ?? { file: path.relative(cwd, key).split(path.sep).join('/'), wallMs: 0, testsMs: 0 };
   files.set(key, row);
   const ms = d.details?.duration_ms ?? 0;
-  if (path.resolve(cwd, d.name) === key) row.wallMs = ms;
-  else row.testsMs += ms;
+  if (path.resolve(cwd, d.name) === key) {
+    row.wallMs = ms;
+    if (row.lastTestAt !== undefined) row.lingerMs = now - row.lastTestAt;
+  } else {
+    row.testsMs += ms;
+    row.lastTestAt = now;
+  }
 }
 
-/** Seconds a file's process lived past its tests: imports, hooks and teardown, or a handle left open. */
-export const lingerS = (f: FileTime) => Math.max(0, f.wallMs - f.testsMs) / 1000;
+/** Seconds of a file's time outside its tests: its start, imports, hooks and teardown, or a handle left open. */
+const besideS = (f: FileTime) => Math.max(0, f.wallMs - f.testsMs) / 1000;
+
+/** Seconds a file's process lived past its last test: hooks and teardown, or a handle left open. */
+export const lingerS = (f: FileTime) => (f.lingerMs === undefined ? besideS(f) : f.lingerMs / 1000);
 
 const nearSays = (f: FileTime, maxWallS: number) =>
   `${(f.wallMs / 1000).toFixed(0)} s in all, near the ${maxWallS} s limit that fails the job: make it cheaper or split it before a slow runner takes it over (w11306).`;
@@ -61,9 +78,9 @@ export const NEAR = 2 / 3;
 /** The report, the files over a limit (`over`, `long`) and the ones near the wall limit (`near`). */
 export function check(rows: FileTime[], maxLingerS: number, top: number, maxWallS = Infinity): { text: string; over: FileTime[]; long: FileTime[]; near: FileTime[] } {
   const s = (ms: number) => (ms / 1000).toFixed(1).padStart(6);
-  const lines = [`Slowest test files (wall, its tests, after its tests), of ${rows.length}:`];
+  const lines = [`Slowest test files (wall, its tests, its start and end), of ${rows.length}:`];
   for (const f of [...rows].sort((a, b) => b.wallMs - a.wallMs).slice(0, top)) {
-    lines.push(`${s(f.wallMs)} s ${s(f.testsMs)} s ${lingerS(f).toFixed(1).padStart(6)} s  ${f.file}`);
+    lines.push(`${s(f.wallMs)} s ${s(f.testsMs)} s ${besideS(f).toFixed(1).padStart(6)} s  ${f.file}`);
   }
   const over = rows.filter((f) => lingerS(f) > maxLingerS).sort((a, b) => lingerS(b) - lingerS(a));
   for (const f of over) {

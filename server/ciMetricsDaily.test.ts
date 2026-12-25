@@ -26,6 +26,7 @@ function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
         'merge-clash': { breaks: 0, runnerHours: 0 },
         infrastructure: { breaks: 0, runnerHours: 0 },
         flaky: { breaks: 0, runnerHours: 0 },
+        'timed-out': { breaks: 0, runnerHours: 0 },
       },
     },
     cost: {
@@ -80,6 +81,7 @@ test('evaluateDailyFindings fires on real break-rate, cause-cost, waste, and spe
         'merge-clash': { breaks: 2, runnerHours: 4.0 },
         infrastructure: { breaks: 0, runnerHours: 0 },
         flaky: { breaks: 0, runnerHours: 0 },
+        'timed-out': { breaks: 0, runnerHours: 0 },
       },
     },
     cost: {

@@ -8,15 +8,16 @@ export type CiMetricUnit = 'pct' | 'hours' | 'min' | 'runner-h' | 'turns' | 'tok
 export type CiMetricDirection = 'lower-is-better' | 'higher-is-better';
 export type CiMetricStatus = 'active' | 'retired';
 
-export type MainBreakCause = 'gate-missed' | 'merge-clash' | 'infrastructure' | 'flaky';
-export const MAIN_BREAK_CAUSES = ['gate-missed', 'merge-clash', 'infrastructure', 'flaky'] as const satisfies readonly MainBreakCause[];
+export type MainBreakCause = 'gate-missed' | 'merge-clash' | 'infrastructure' | 'flaky' | 'timed-out';
+export const MAIN_BREAK_CAUSES = ['gate-missed', 'merge-clash', 'infrastructure', 'flaky', 'timed-out'] as const satisfies readonly MainBreakCause[];
 export const MAIN_BREAK_CAUSE_LABEL: Record<MainBreakCause, string> = {
   'gate-missed': 'gate did not run the test',
   'merge-clash': 'clash with a newer merge',
   infrastructure: 'infrastructure',
   flaky: 'flaky',
+  'timed-out': 'ran out of time',
 };
-/** The causes a merge is at fault for; main also goes red for a flaky test or a machine fault (w10822). */
+/** The causes a merge is at fault for; main also goes red for a flaky test, a machine fault, or a step time-limit hit (w10822, w11419). */
 export const MERGE_BREAK_CAUSES = ['gate-missed', 'merge-clash'] as const satisfies readonly MainBreakCause[];
 /** What a break shows as its pull request when no verdict or fix names one. */
 export const NO_CULPRIT_LABEL = 'not established';

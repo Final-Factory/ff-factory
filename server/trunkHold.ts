@@ -682,7 +682,7 @@ export function trunkHoldLine(h: CiHold): string {
   const state = h.cleared
     ? h.kind === 'mass-merge' && h.cleared.builtOnly && h.trunkCheck?.state !== 'green'
       ? `cleared for unmerged PRs ${at(h.cleared.at)} (built); merged PRs waiting on full ${trunk} check${h.trunkCheck?.state === 'red' ? ` (run ${h.trunkCheck.run} failed; waiting for green)` : ''}`
-      : `cleared ${at(h.cleared.at)}: ${h.cleared.why}`
+      : `cleared ${at(h.cleared.at)}: ${h.cleared.why}${h.kind === 'mass-merge' && h.trunkCheck?.state === 'green' && h.trunkCheck.run && !h.cleared.why.includes(String(h.trunkCheck.run)) ? `; full ${trunk} check passed (run ${h.trunkCheck.run}${h.trunkCheck.sha ? ` at ${h.trunkCheck.sha.slice(0, 10)}` : ''})` : ''}`
     : h.kind === 'mass-merge'
       ? h.phase === 'checking'
         ? `holding: merged ${at(h.mergedAt ?? h.at)}, ${trunk}'s check ${h.trunkCheck?.state === 'red' ? `failed (run ${h.trunkCheck.run}); waiting for green` : 'runs'}`

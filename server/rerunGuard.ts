@@ -46,6 +46,14 @@ import { simpleCommands } from './waitGuard.ts';
  * w9894 (lothsahn): a Unity editor that timed out waiting for its license on a loaded runner host exits 198 before any test.
  * A step that failed so (exit 198, "No valid Unity Editor license found", no test result: unityLicenseFault) is rerun once,
  * at attempt 1, like w3836's resource fault.
+ *
+ * w11417 (lothsahn): a job whose only failed step is actions/checkout because git could not reach github.com ran no code
+ * or test of ours. ff-factory PR #2735's "Worker update (windows-latest)" (job 160092186635, run 51784748639, attempt 1,
+ * 2026-12-25) failed three tries in actions/checkout with "fatal: unable to access 'https://github.com/Final-Factory/ff-factory/':
+ * Failed to connect to github.com:443 after 21044 ms: Could not connect to server". A job whose sole failed step is
+ * actions/checkout and whose log shows a network failure reaching github.com (could not connect, could not resolve host,
+ * connection reset or timed out, HTTP 5xx) with no non-network checkout error or real failure (checkoutNetworkFault) is
+ * rerun once, at attempt 1, like w3836 and w9894.
  */
 
 export interface RerunStep {
@@ -104,7 +112,8 @@ const ROUTE =
   'runner\'s machine disconnecting from the portal within a minute of the job\'s end; or, once (attempt 1), a step that failed because the runner ran out of memory, disk, ' +
   'page file or commit quota (os error 1453, 1455, 112, 28, or Rust\'s "memory allocation of N bytes failed" abort, exit 0xC0000409, with any failed test inside the binary that aborted; a rustc E0786 whose own note says the page file refused its mmap, with an E0463 after it; a linker\'s "LLVM ERROR: out of memory"), or a process SIGKILLed ("Killed", exit code 137) while the ' +
   'job\'s runner-health step shows swap full or available memory under 5 % of RAM; or, once (attempt 1), a Unity editor that exited 198 with ' +
-  '"No valid Unity Editor license found" and no test result.';
+  '"No valid Unity Editor license found" and no test result; or, once (attempt 1), a job whose only failed step is actions/checkout and whose ' +
+  'log shows a network failure reaching github.com (could not connect, could not resolve host, connection reset or timed out, HTTP 5xx).';
 const LOST = /self-hosted runner lost communication with the server/i;
 
 /**
@@ -262,7 +271,7 @@ export interface MachineFailureJob {
 }
 
 export interface MachineFailure {
-  kind: 'oom' | 'resource' | 'runner-stopped' | 'runner-lost' | 'unity-license' | 'exit-137';
+  kind: 'oom' | 'resource' | 'runner-stopped' | 'runner-lost' | 'unity-license' | 'checkout-network' | 'exit-137';
   reason: string;
   /** True when the runner itself died (may rerun on any attempt); false for a one-time attempt-1 resource/OOM fault. */
   runnerDied: boolean;
@@ -287,6 +296,8 @@ export function classifyMachineFailure(
     if (res) return { kind: 'resource', reason: res, runnerDied: false };
     const lic = unityLicenseFault(log);
     if (lic) return { kind: 'unity-license', reason: lic, runnerDied: false };
+    const net = isOnlyCheckoutFailed(job) ? checkoutNetworkFault(log) : undefined;
+    if (net) return { kind: 'checkout-network', reason: net, runnerDied: false };
     const e137 = exit137NoFailure(log);
     if (e137) return { kind: 'exit-137', reason: e137, runnerDied: false };
   }
@@ -330,6 +341,68 @@ export function unityLicenseFault(log: string): string | undefined {
   if (!lines.some((l) => EXIT_198.test(l))) return undefined;
   if (lines.some((l) => REAL_FAILURE.test(l) || UNITY_TEST_RESULT.test(l))) return undefined;
   return lines.find((l) => UNITY_NO_LICENSE.test(l))?.trim().slice(0, 240);
+}
+
+/**
+ * w11417 (lothsahn): a job whose only failed step is actions/checkout because git could not reach github.com.
+ * ff-factory PR #2735's "Worker update (windows-latest)" (job 160092186635, run 51784748639, attempt 1, 2026-12-25)
+ * failed three tries in actions/checkout with "fatal: unable to access 'https://github.com/Final-Factory/ff-factory/':
+ * Failed to connect to github.com:443 after 21044 ms: Could not connect to server". No code of ours was checked out
+ * and no test ran. Matches only when actions/checkout is the sole failed step (never Post Run actions/checkout or
+ * another step) and the checkout log shows a network error reaching github.com with no non-network checkout error
+ * (auth/4xx, missing ref, merge conflict) or real failure.
+ */
+const CHECKOUT_STEP = /^Run actions\/checkout@/i;
+const CHECKOUT_GROUP = /^##\[group\]Run actions\/checkout@/i;
+const NEXT_GROUP_OR_POST = /^##\[group\]Run |^Post job cleanup\./;
+const COMMAND_ECHO = /^\[command\]/;
+const GITHUB_HOST = /(?:https?:\/\/(?:[^/\s@]+@)?|\b(?:to|host:?)\s+)github\.com(?=$|[:/'"\s,)])/i;
+const GITHUB_NETWORK_ERR =
+  /could not connect|failed to connect|could not resolve host|connection (?:was )?reset|connection refused|network is unreachable|\btimed? ?out\b|empty reply from server|returned error:\s*5\d\d\b|\bHTTP\s+5\d\d\b|\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)\b/i;
+const RPC_HTTP_5XX = /\bRPC failed;\s*HTTP\s+5\d\d\b/i;
+const CHECKOUT_NON_NETWORK =
+  /returned error:\s*4\d\d\b|authentication failed|repository\s+'[^']*'\s+not found|remote:\s*Repository not found|couldn't find remote ref|not our ref|permission denied|merge conflict|CONFLICT \(|invalid refspec|reference is not a tree|could not read Username|invalid reference:/i;
+
+/** w11417: true when the job's only failed step is actions/checkout (never Post Run actions/checkout or another step). */
+export function isOnlyCheckoutFailed(job: MachineFailureJob): boolean {
+  const failed = (job.steps ?? []).filter((s) => s.conclusion === 'failure');
+  return failed.length === 1 && CHECKOUT_STEP.test(failed[0]!.name ?? '');
+}
+
+/** w11417: the github.com network-failure line of an actions/checkout log, when no non-network or real failure is present. Exported for tests. */
+export function checkoutNetworkFault(log: string): string | undefined {
+  const lines = log
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\S+Z /, ''))
+    .filter((l) => !SCRIPT_ECHO.test(l))
+    .map((l) => l.replace(ANSI, ''));
+  if (lines.some((l) => REAL_FAILURE.test(l))) return undefined;
+
+  // When the full job log has step groups, inspect only actions/checkout step sections so a later if: failure() step cannot spoof it.
+  const hasCheckoutGroup = lines.some((l) => CHECKOUT_GROUP.test(l));
+  const scope: string[] = [];
+  if (hasCheckoutGroup) {
+    let inCheckout = false;
+    for (const l of lines) {
+      if (CHECKOUT_GROUP.test(l)) {
+        inCheckout = true;
+        scope.push(l);
+      } else if (inCheckout && NEXT_GROUP_OR_POST.test(l)) {
+        inCheckout = false;
+      } else if (inCheckout) {
+        scope.push(l);
+      }
+    }
+  } else {
+    scope.push(...lines);
+  }
+
+  if (scope.some((l) => CHECKOUT_NON_NETWORK.test(l))) return undefined;
+  const hasGithubRemote = scope.some((l) => GITHUB_HOST.test(l));
+  const hit = scope.find(
+    (l) => !COMMAND_ECHO.test(l) && ((GITHUB_HOST.test(l) && GITHUB_NETWORK_ERR.test(l)) || (hasGithubRemote && RPC_HTTP_5XX.test(l))),
+  );
+  return hit?.trim().slice(0, 240);
 }
 
 const EXIT_143 = /##\[error\]Process completed with exit code 143\./;
@@ -530,12 +603,14 @@ export async function checkFlakyRerun(cmd: string, ctx: { cwd?: string; env?: Re
       const of = `"${j.name}" (job ${j.id})${t.job ? '' : ` of run ${t.run}`}${where}`;
       // w3836: once, a runner that ran out of a resource; a second attempt means the fault is the job's, or the machine's.
       const log = await read.log(t.repo, j.id, ctx.cwd, ctx.env);
-      // w5271, w6140, w3836, w9894, w10285: shared machine-failure classifier
+      // w5271, w6140, w3836, w9894, w10285, w11417: shared machine-failure classifier
       const mf = typeof log === 'string' ? classifyMachineFailure(j, log) : undefined;
       if (mf?.runnerDied) continue;
       if (mf && j.run_attempt === 1) continue;
       if (mf?.kind === 'unity-license')
         return `Refused (w9894): ${of} failed in its step "${step.name}" because the Unity editor got no license ("${mf.reason}", exit 198), but it is attempt ${j.run_attempt ?? 'unknown'}: a license failure is rerun once, at attempt 1. A second one is the runner host's to fix (its load, or the workflow's license wait). Ben's rule: ${RULE} ${ROUTE}`;
+      if (mf?.kind === 'checkout-network')
+        return `Refused (w11417): ${of} failed in its step "${step.name}" because actions/checkout could not reach github.com ("${mf.reason}"), but it is attempt ${j.run_attempt ?? 'unknown'}: a checkout network failure is rerun once, at attempt 1. A second one may be a wider GitHub outage or the runner's network. Ben's rule: ${RULE} ${ROUTE}`;
       if (mf)
         return `Refused (w3836): ${of} failed in its step "${step.name}" on a runner out of resources ("${mf.reason}"), but it is attempt ${j.run_attempt ?? 'unknown'}: an out-of-resource fault is rerun once, at attempt 1. A second one is the machine's to fix (its page file, disk or runner count) or the job's. Ben's rule: ${RULE} ${ROUTE}`;
       if (typeof log !== 'string')
