@@ -146,6 +146,24 @@ export async function removeLinksInTree(root: string): Promise<number> {
   return removed;
 }
 
+/** How often, and after what wait, a removal is tried again: a scanner or a process just ended may hold a file for a moment. */
+const RM_WAITS_MS = [100, 200];
+
+/**
+ * fs.rm of a whole tree, tried again as a whole. Its own `maxRetries` tries again at every folder on the way up, so one refused
+ * file took 4.5 s three folders down and over 2 minutes six down (w11194, measured).
+ */
+async function rmTree(p: string): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fs.promises.rm(p, { recursive: true, force: true });
+    } catch (e) {
+      if (i >= RM_WAITS_MS.length || !/^(?:EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM)$/.test((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((r) => setTimeout(r, RM_WAITS_MS[i]));
+    }
+  }
+}
+
 /**
  * fs.rm of a whole tree; one refused for permissions (EACCES, EPERM) off Windows gets its folders made writable
  * (makeTreeWritable) and is tried once more (w9768). On Windows, EPERM/EACCES/ENOTEMPTY clears any dangling/Global
@@ -155,7 +173,7 @@ export async function removeLinksInTree(root: string): Promise<number> {
  */
 export async function removeTree(p: string, platform: NodeJS.Platform = process.platform, unlock?: Unlock): Promise<void> {
   try {
-    await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+    await rmTree(p);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (platform === 'win32') {
@@ -165,11 +183,11 @@ export async function removeTree(p: string, platform: NodeJS.Platform = process.
       if (!links && !given) throw e;
       // A link in a folder that could not be opened before.
       if (given) await removeLinksInTree(p);
-      await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+      await rmTree(p);
       return;
     }
     if (code !== 'EACCES' && code !== 'EPERM') throw e;
     if (!(await makeTreeWritable(p))) throw e;
-    await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+    await rmTree(p);
   }
 }

@@ -316,23 +316,27 @@ export async function unlockDoomed(dir: string, d: Pick<ShutFoldersDeps, 'root' 
   let given = 0;
   const no: string[] = [];
   let level = [at];
-  while (level.length) {
-    const said = await d.helper(level, 'full');
-    if (said.length !== level.length) throw new Error(`its helper answered for ${said.length} of ${level.length}`);
-    const ours = level.filter((_, i) => said[i] === 'granted' || said[i] === 'has-it'); // no link: the helper refuses those
-    said.forEach((s, i) => {
-      if (s === 'granted') given++;
-      else if (s !== 'has-it') no.push(`${level[i]}: ${WHY[s] ?? s}`);
-    });
-    if (top) break;
-    const next: string[] = [];
-    for (const p of ours)
-      for (const n of await fs.promises.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])) // a file's too
-        if (!n.isSymbolicLink()) next.push(path.join(p, n.name));
-    level = next;
+  try {
+    while (level.length) {
+      const said = await d.helper(level, 'full');
+      if (said.length !== level.length) throw new Error(`its helper answered for ${said.length} of ${level.length}`);
+      const ours = level.filter((_, i) => said[i] === 'granted' || said[i] === 'has-it'); // no link: the helper refuses those
+      said.forEach((s, i) => {
+        if (s === 'granted') given++;
+        else if (s !== 'has-it') no.push(`${level[i]}: ${WHY[s] ?? s}`);
+      });
+      if (top) break;
+      const next: string[] = [];
+      for (const p of ours)
+        for (const n of await fs.promises.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])) // a file's too
+          if (!n.isSymbolicLink()) next.push(path.join(p, n.name));
+      level = next;
+    }
+  } finally {
+    // Also when its helper failed half way: a right that was given stays, and is said.
+    if (given) d.log(`gave this account full rights on ${given} locked folder${given === 1 ? '' : 's and files'} at ${dir}, so that it can be deleted`);
+    if (no.length) d.log(`${no.length} of what is in ${dir} could not be opened for its delete: ${no.slice(0, 3).join('; ')}`);
   }
-  if (given) d.log(`gave this account full rights on ${given} locked folder${given === 1 ? '' : 's and files'} at ${dir}, which is being deleted`);
-  if (no.length) d.log(`${no.length} of what is in ${dir} could not be opened for its delete: ${no.slice(0, 3).join('; ')}`);
   return given;
 }
 

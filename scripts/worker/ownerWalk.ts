@@ -58,10 +58,10 @@ public static class FfOwnerWalk {
       Given++;
       if (dryRun) return;
       // w11194: writing an owner makes the list's entry for OWNER RIGHTS (S-1-3-4) count no longer, which may be all the owner has
-      // (Python's private temp folders). Written together with the list it stays; only a list of the entry's own can hold one alone.
+      // (Python's private temp folders). Written together with the list it stays, one inherited from the folder above too.
       FileSystemSecurity all = d != null ? (FileSystemSecurity)d.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access) : ((FileInfo)e).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
-      if (all.AreAccessRulesProtected) foreach (FileSystemAccessRule r in all.GetAccessRules(true, false, typeof(SecurityIdentifier))) if (OwnerRights.Equals(r.IdentityReference)) {
-        all.SetAccessRuleProtection(true, true); // marks the list as changed, and changes nothing in it
+      foreach (FileSystemAccessRule r in all.GetAccessRules(true, true, typeof(SecurityIdentifier))) if (OwnerRights.Equals(r.IdentityReference)) {
+        all.SetAccessRuleProtection(all.AreAccessRulesProtected, true); // marks the list as changed, and changes nothing in it
         s = all; break;
       }
       s.SetOwner(sid);
