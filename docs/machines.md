@@ -92,7 +92,11 @@ read and write (an agent host's heartbeat, the checkout pin, the bench queue's p
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
 by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
-ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
+ask there too, and the poll of an agent's output asks its file's size without waiting. Starting an agent host writes its
+folder and initial files (`place.json`, `creds.sha`, `lockenv.sha`, `daemon.offset`, `daemon.key`, `in.jsonl`, and on Linux
+its scope and caps warning) on the spawn thread right before spawning the host (w11342; one write in `agentHost.start()` held
+BEAST's loop for 5.6 s on 2026-12-25), while commands sent straight after `start()` wait in `cmdQueue` and land once, in
+order. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
 is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
 calls `realpath` goes through one of them.
