@@ -739,8 +739,9 @@ export type FromDaemon =
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */
-  // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), which no MCP tool has.
-  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs'; args: Record<string, unknown>; rescue?: string }
+  // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), or ff-pr merge's clash check
+  // (server/clashCheck.ts clashRpc, w11479), which no MCP tool has.
+  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs' | 'pr_clash'; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
   | { type: 'image'; sessionId: string; id: string; mediaType: string; data: string }

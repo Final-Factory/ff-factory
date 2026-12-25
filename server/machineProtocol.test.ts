@@ -332,7 +332,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11377 (no bump): optional `savedLoose` on `sandbox` delete (portal to daemon) and optional `looseFiles`/`onlyLoose` on
 // `sandbox_result` (daemon to portal). An older daemon omits `looseFiles` and ignores `savedLoose` (keeping the folder); an
 // older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
-const DECIDED = { protocol: 9, fingerprint: 'cca8ccad309f2b38' };
+// w11479 (no bump): `pr_clash` on `rpc` (daemon to portal): ff-pr merge's clash check. An older portal answers "not available to
+// this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
+const DECIDED = { protocol: 9, fingerprint: 'bf4d34c96df01056' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

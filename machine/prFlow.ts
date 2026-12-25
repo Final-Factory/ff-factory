@@ -11,7 +11,8 @@
 //   ff-pr merge [--pr <n>]
 //
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
-// land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again).
+// land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
+// held for one more gate run because a type it uses changed on the base (machine/clashGate.ts, w11479).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,6 +22,7 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunne
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
+import { clashHolds, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -43,6 +45,8 @@ export interface PrDeps {
    * Answers what went wrong, or undefined when it worked. None: such a refusal stands.
    */
   updatePlugin?: () => string | undefined;
+  /** w11479: asks and tells the portal about `merge`'s clash check (machine/clashGate.ts). None: no check. */
+  clashPortal?: ClashPortal;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
   /** w6038: the folder ff-pr runs in; in an ffu slot its session does not hold (FF_SESSION_ID in env), push and merge refuse. None: no check. */
@@ -56,6 +60,7 @@ export interface WorkflowRun {
   workflowName?: string;
   status: string;
   conclusion?: string;
+  createdAt?: string;
   /** w7771: its workflow file (.github/workflows/ci.yml), on a run read by id. */
   path?: string;
   /** w7771: found through the commit's check runs, not gh run list (unindexedHeadRuns). */
@@ -158,7 +163,8 @@ export const USAGE = `usage: ff-pr push [--base <branch>] [--title <t> --body-fi
   status: the PR and its head's CI (workflow runs), nothing changed
   merge: merge the PR (--merge --match-head-commit) when every workflow run on its head finished green and, in
          Final-Factory/FinalFactory, pr_evidence.py --repo <repo> --pr <n> passes (w3088); else say what is red, running or failing
-Exit: 0 done, 1 you must act (conflict, red, push not landed, Evidence check failed), 2 usage, 3 CI still running.
+Exit: 0 done, 1 you must act (conflict, red, push not landed, Evidence check failed), 2 usage, 3 CI still running, or merge held once for one more
+      gate run: a type changed on one side is used in the other's new code (Final-Factory/ffu, w11479).
 `;
 
 // w5836: gh 2.46.0 (Ubuntu's apt gh, on biscuit) has no baseRefOid among `gh pr view --json` fields and refuses the whole
@@ -218,7 +224,7 @@ function repoOf(url: string): string {
 }
 
 function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string {
-  const r = d.run('gh', ['run', 'list', '--commit', sha, '--json', 'databaseId,name,workflowName,status,conclusion', '-L', '100']);
+  const r = d.run('gh', ['run', 'list', '--commit', sha, '--json', 'databaseId,name,workflowName,status,conclusion,createdAt', '-L', '100']);
   if (r.code !== 0) return (r.err || r.out).trim().split('\n').slice(-3).join(' ');
   let runs: WorkflowRun[];
   try {
@@ -253,9 +259,9 @@ export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: str
     const r = d.run('gh', ['api', `repos/${repo}/actions/runs/${id}`]);
     if (r.code !== 0) continue;
     try {
-      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string };
+      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string; created_at?: string };
       if (w.head_sha && w.head_sha.toLowerCase() !== sha.toLowerCase()) continue;
-      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, path: w.path, unindexed: true });
+      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, createdAt: w.created_at, path: w.path, unindexed: true });
     } catch {
       /* unreadable: skipped */
     }
@@ -606,7 +612,7 @@ function evidenceWarning(d: PrDeps, pr: Pr): void {
   );
 }
 
-function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
+function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict; runs: WorkflowRun[] } | number {
   const { pr, err } = prView(d, o.pr);
   if (!pr) {
     d.write(`ff-pr: no PR ${o.pr ? o.pr : 'for this branch'}: gh pr view failed: ${err ?? 'no answer'}\n`);
@@ -620,9 +626,9 @@ function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
   const v = ciVerdict(runs);
   if (pr.state === 'OPEN' && runs.some((r) => r.unindexed)) {
     const missing = workflowsWithoutRun(d, pr, runs);
-    if (missing.length) return { pr, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
+    if (missing.length) return { pr, runs, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
   }
-  return { pr, v };
+  return { pr, v, runs };
 }
 
 export function status(d: PrDeps, o: Opts): number {
@@ -697,6 +703,7 @@ export function merge(d: PrDeps, o: Opts): number {
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
+  if (v.state === 'green' && clashHolds(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {
     // w1867: a 502 from GitHub can come back on a merge it made ("Merge already in progress" on the retry, the PR page
@@ -778,6 +785,7 @@ export const realPrDeps: PrDeps = {
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
   updatePlugin: () => updateEvidencePlugin(process.env, process.platform, pluginClaude(process.env)),
+  clashPortal: daemonClashPortal(),
   env: process.env,
   cwd: process.cwd(),
 };

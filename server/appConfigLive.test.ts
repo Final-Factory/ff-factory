@@ -62,6 +62,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciDeathSpiralAlert: 'off',
   ciEarlyConflictFront: 5,
   ciFreshRecheckMax: 1,
+  ciClashCheck: 'off',
   lightFolderCap: { machines: { lothdesktop: 20 } },
   folderSaves: 'warn',
   looseAttachments: 'on',

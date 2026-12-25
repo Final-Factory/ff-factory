@@ -447,6 +447,11 @@ export interface Config {
    */
   ciFreshRecheckMax?: number;
   /**
+   * w11479 (server/clashCheck.ts, machine/clashGate.ts): before an ffu merge, a type changed on one side and used in the
+   * other side's new code costs one more gate run (unset = "on"; "off" turns it off at once on both routes). Read live.
+   */
+  ciClashCheck?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent limit (agentCap). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.

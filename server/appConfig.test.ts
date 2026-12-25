@@ -769,6 +769,17 @@ test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50,
   assert.equal(cfg.ciEarlyConflictFront, undefined);
 });
 
+test('app config (w11479): ciClashCheck is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciClashCheck'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciClashCheck'));
+  assert.throws(() => normalizeSetting('ciClashCheck', false), /"off"/);
+  setAppConfig(file, cfg, 'ciClashCheck', 'off');
+  assert.equal(cfg.ciClashCheck, 'off');
+  setAppConfig(file, cfg, 'ciClashCheck', null);
+  assert.equal(cfg.ciClashCheck, undefined);
+});
+
 test('app config (w10758): ciFreshRecheckMax is integer 0..5, owner-only, live; null puts back default (2)', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciFreshRecheckMax'));
