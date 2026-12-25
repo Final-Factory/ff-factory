@@ -1156,8 +1156,18 @@ export class LeftoverReaper {
     // Only now: a look that failed before this asked nobody whether the workers are closed.
     this.nodeLookAt = now;
 
-    // What is above and below each one: any of it can keep it.
-    const wide = new Set(stopped.flatMap((c) => [...above(c.p.pid, procs, isInit), ...treesOf([c.p.pid], procs)]));
+    // What is above and below each one (and any sibling under a closed worker's ancestor): any of it can keep it.
+    const stoppedPids = new Set(stopped.map((c) => c.p.pid));
+    const treeOf = (pid: number, rows: Proc[], f?: Map<number, ProcFacts>) => {
+      const up = above(pid, rows, isInit, f);
+      let top = pid;
+      for (const u of up) {
+        if (stoppedPids.has(u)) top = u;
+        else break;
+      }
+      return { up, all: new Set([...up, ...treesOf([top], rows)]) };
+    };
+    const wide = new Set(stopped.flatMap((c) => [...treeOf(c.p.pid, procs).all]));
     const facts = new Map((wide.size ? await d.inspect([...wide]) : []).map((f) => [f.pid, f]));
     const looks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
     for (const pid of wide) {
@@ -1171,6 +1181,19 @@ export class LeftoverReaper {
     }
     this.nodeLooks = looks;
     const lookOf = (pid: number) => looks.get(`${pid}|${byPid.get(pid)?.cmd}`);
+    // w11355: if any process of a closed worker is still at work, keep its other programs (e.g. a detached idle helper it
+    // restarts) rather than ending them every 20 minutes while it works.
+    const busySessions = new Map<string, number>();
+    for (const c of stopped) {
+      if (busySessions.has(c.session!)) continue;
+      for (const pid of treesOf([c.p.pid], procs)) {
+        const l = lookOf(pid);
+        if (l?.busyAt !== undefined && now - l.busyAt < LEFTOVER.BUSY_HOLD_MS) {
+          busySessions.set(c.session!, pid);
+          break;
+        }
+      }
+    }
     const gone = (id: string) => !procs.some((p) => id.startsWith(`${p.pid}|${p.cmd}`));
     for (const id of [...this.nodeOrphanSaid]) if (gone(id)) this.nodeOrphanSaid.delete(id);
     for (const id of [...this.nodeStuck.keys()]) if (gone(id)) this.nodeStuck.delete(id);
@@ -1197,8 +1220,9 @@ export class LeftoverReaper {
     }
     if (!due.length) return [];
 
-    const ups = new Map(due.map(({ c }) => [c.p.pid, above(c.p.pid, procs, isInit, facts)]));
-    const kin = new Map(due.map(({ c }) => [c.p.pid, new Set([...ups.get(c.p.pid)!, ...treesOf([c.p.pid], procs)])]));
+    const trees = new Map(due.map(({ c }) => [c.p.pid, treeOf(c.p.pid, procs, facts)]));
+    const ups = new Map(due.map(({ c }) => [c.p.pid, trees.get(c.p.pid)!.up]));
+    const kin = new Map(due.map(({ c }) => [c.p.pid, trees.get(c.p.pid)!.all]));
     const all = [...new Set([...kin.values()].flatMap((k) => [...k]))];
     const none: CiMarks = { ci: new Set(), unread: new Set(all) };
     const marks = d.ciMarks ? await d.ciMarks(all).catch(() => none) : none;
@@ -1241,8 +1265,12 @@ export class LeftoverReaper {
         by = pid;
         if (!passes) break;
       }
-      if (kept) say(p, kept[0], `${by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above' : 'below'} it)`} ${kept[1]}`);
-      else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
+      if (kept) {
+        const where = by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above it' : treesOf([p.pid], procs).has(by) ? 'below it' : 'in its tree'})`;
+        say(p, kept[0], `${where} ${kept[1]}`);
+      } else if (busySessions.has(session!)) {
+        say(p, 'busy', `pid ${busySessions.get(session!)!} (of the same worker ${session}) is still at work`);
+      } else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
     }
     const out: Ended[] = [];
     for (const [session, items] of toEnd) {
@@ -1264,11 +1292,11 @@ export class LeftoverReaper {
       };
       const { rows: fresh, left } = await same(items);
       const cmdNow = new Map(fresh.map((p) => [p.pid, p.cmd]));
-      // Whatever runs above or below it now must be what was judged, and of no worker that runs.
+      // Whatever runs above, below or beside it in its tree now must be what was judged, and of no worker that runs.
       const still = left.filter(
         ({ c: { p } }) =>
           fresh.some((x) => x.pid === p.pid && x.ppid === p.ppid) &&
-          [...above(p.pid, fresh, isInit, facts), ...treesOf([p.pid], fresh)].every((x) => {
+          [...treeOf(p.pid, fresh, facts).all].every((x) => {
             const s = kinEnv.get(x)?.session;
             return kin.get(p.pid)!.has(x) && cmdNow.get(x) === byPid.get(x)?.cmd && !(s && notClosed(s));
           }),

@@ -730,3 +730,40 @@ test('w11174: on Linux the agent scope names the worker of a process that names 
   await live.looks(30);
   assert.deepEqual(live.st.signals, []);
 });
+
+test('w11355: an idle helper beside a busy sibling or of the same busy closed worker is kept while it works, and ended once idle', async () => {
+  // Case 1: idle supervisor (500) with a busy child (501) and an idle helper sibling (502).
+  const tree = machine(
+    LINUX,
+    [
+      lone(LINUX, { pid: 500 }),
+      { pid: 501, ppid: 500, cmd: `${NODE} worker.ts`, env: env('gone1'), busy: 5_000 },
+      { pid: 502, ppid: 500, cmd: `${NODE} helper.ts`, env: env('gone1') },
+    ],
+    { mode: 'end', grace: 20 * MIN },
+  );
+  await tree.looks(50);
+  assert.deepEqual(tree.st.signals, [], 'busy sibling keeps idle helper');
+  assert.ok(tree.st.logs.some((x) => /kept pid 502 .*pid 501 \(in its tree\) is still at work/.test(x)), tree.st.logs.join('\n'));
+  // Once the sibling stops working, the whole tree ends after BUSY_HOLD_MS.
+  for (const p of tree.st.procs) if (p.pid === 501) p.busy = 0;
+  await tree.looks(10);
+  assert.deepEqual(tree.st.signals.sort(), ['SIGTERM 500', 'SIGTERM 501', 'SIGTERM 502']);
+
+  // Case 2: detached busy program (600) and detached idle helper (601) of the same closed worker.
+  const detached = machine(
+    LINUX,
+    [
+      lone(LINUX, { pid: 600, cmd: `${NODE} main.ts`, busy: 5_000 }),
+      lone(LINUX, { pid: 601, cmd: `${NODE} helper.ts` }),
+    ],
+    { mode: 'end', grace: 20 * MIN },
+  );
+  await detached.looks(50);
+  assert.deepEqual(detached.st.signals, [], 'busy program of the same closed worker keeps detached idle helper');
+  assert.ok(detached.st.logs.some((x) => /kept pid 601 .*pid 600 \(of the same worker gone1\) is still at work/.test(x)), detached.st.logs.join('\n'));
+  // Once the busy program finishes and goes idle, both end.
+  for (const p of detached.st.procs) if (p.pid === 600) p.busy = 0;
+  await detached.looks(10);
+  assert.deepEqual(detached.st.signals.sort(), ['SIGTERM 600', 'SIGTERM 601']);
+});

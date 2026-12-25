@@ -798,7 +798,8 @@ it running, mid-turn or idle. The next daemon takes it back.
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
-    or while a living process above or below it is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    or while a living process above, below or beside it in its tree is of no worker, or while any program of the same closed
+    worker is still at work (so a busy program's idle helper is not ended every 20 minutes, w11355). A child seen for the first time counts as work for 5 minutes, and a failed
     environment read judges nothing. Whose a process is: its `FF_SESSION_ID`; in a test run, which
     drops that one, `FF_TEST_OWNER` (`scripts/testEnv.ts`); with neither, on Linux, the agent scope it runs in, if this
     daemon knows that worker. Only this pass reads the last two. **Closed, not only stopped**:
