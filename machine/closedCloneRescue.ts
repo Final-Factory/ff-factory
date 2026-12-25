@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, rescueMarkDirs, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
 import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
@@ -263,16 +263,18 @@ async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Pro
 
 /**
  * w11194: the push puts commits on the remote that another clone or worktree of the worker may stand on too. They were all that kept
- * its uncommitted edits from the closed workers' own rule, so each with work gets the mark first. Answers why one could not have it.
+ * its uncommitted edits from the closed workers' own rule, so each with work gets the mark first, in its own git folder: a worktree's
+ * record or a separate git folder may be outside the worker's folder, but never outside the install folder. Answers which could not have it.
  */
-async function markOthers(dir: string, session: string, dirs: readonly string[]): Promise<string | undefined> {
-  for (const c of dirs) {
+async function markOthers(dir: string, session: string, dirs: readonly string[], root: string): Promise<string | undefined> {
+  for (const c of new Set(dirs)) {
     if (norm(c) === norm(dir) || !inside(c, session)) continue;
-    const own = gitDirOf(c);
-    const g = own === path.join(c, '.git') ? own : path.dirname(path.dirname(own));
-    if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory() || fs.existsSync(path.join(g, RESCUE_BEGUN))) continue;
+    const marks = rescueMarkDirs(c);
+    const g = marks[0]!;
+    // With no git folder git can say nothing of it, before the push or after: the push changes nothing for it.
+    if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory() || marks.some((m) => fs.existsSync(path.join(m, RESCUE_BEGUN)))) continue;
     if (!(await unpushedWorkWhy(c, 60_000, 0, session))) continue;
-    if (!inside(g, session) || linkWhy(c, g)) return `${c} has work too, and could not be marked to stay`;
+    if (!(await startCheck('sweep', 'trulyWithin', g, root))) return c;
     fs.writeFileSync(path.join(g, RESCUE_BEGUN), '', { flag: 'wx' });
   }
   return undefined;
@@ -553,9 +555,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       }
       used = lastUsed(dir);
     }
-    const unmarked = await markOthers(dir, session, every.dirs);
+    const unmarked = await markOthers(dir, session, [...live.dirs, ...(await clonesIn(session))], d.root);
     if (unmarked) {
-      stays(unmarked);
+      stays(`${unmarked} has work too, and could not be marked to stay`, { by: unmarked });
       return;
     }
     const unchanged0 = await stamp.holds();

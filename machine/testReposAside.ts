@@ -108,6 +108,7 @@ interface Look {
 const GIT_OWN: [RegExp, number][] = [
   [/^(?:HEAD|ORIG_HEAD|FETCH_HEAD|AUTO_MERGE|gc\.pid|description)$/, 256],
   [/^COMMIT_EDITMSG$/, COMMIT_MAX],
+  [/^ff-rescue-begun$/, 0], // the clean-up's own mark: another clone of the worker was saved first (closedCloneRescue.ts)
   [/^(?:config|packed-refs|info\/refs|objects\/info\/packs)$/, 4096],
   [/^info\/exclude$/, 512],
   // A test's one line, `*.txt filter=w` (server/safeGit.test.ts); no git call here checks a file out or in, so none runs its filter.

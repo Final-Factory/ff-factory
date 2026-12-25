@@ -184,6 +184,23 @@ test('w11194: what one worktree pushed leaves no other folder without protection
     assert.ok(gone.includes(w.tree) && !gone.includes(b), w.log.join('\n'));
     assert.equal(await unpushedWorkWhy(b), RESCUE_UNFINISHED);
   });
+  await t.test('a clone with a separate git folder, and a worktree of a bare clone, on the same commit', async (t2) => {
+    const w = world(t2);
+    const [b, c, bare] = ['dt-b', 'dt-c', 'c-bare.git'].map((n) => path.join(w.session, n)) as [string, string, string];
+    git(w.root, 'clone', '-q', '--separate-git-dir', path.join(w.session, 'b.gitdir'), w.remote, b);
+    git(b, 'fetch', '-q', w.main, 'main');
+    git(b, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+    git(w.root, 'clone', '-q', '--bare', w.remote, bare);
+    git(bare, 'fetch', '-q', w.main, 'main:wip');
+    git(bare, 'worktree', 'add', '-q', '--detach', c, 'wip');
+    for (const d of [b, c]) put(path.join(d, 'only-here.txt'));
+    const gone = (await sweepClosedClones(w.d)).map((x) => x.dir);
+    assert.ok(gone.includes(w.tree), w.log.join('\n'));
+    for (const d of [b, c]) {
+      assert.ok(fs.existsSync(path.join(d, 'only-here.txt')));
+      assert.equal(await unpushedWorkWhy(d), RESCUE_UNFINISHED, d);
+    }
+  });
   await t.test('a plain copy of it, which shares its record', async (t2) => {
     const w = world(t2);
     const b = path.join(w.session, 'copy');
@@ -195,7 +212,7 @@ test('w11194: what one worktree pushed leaves no other folder without protection
   });
 });
 
-test("w11194: a worktree of a clone outside its worker's folder stays, and nothing is written in that clone", async (t) => {
+test("w11194: a worktree of a clone outside its worker's folder stays and holds up no other, and that clone is not marked", async (t) => {
   const w = world(t);
   const other = path.join(w.root, 'tmp', 'ffa-9', 'ffu');
   fs.mkdirSync(path.dirname(other), { recursive: true });
@@ -205,8 +222,10 @@ test("w11194: a worktree of a clone outside its worker's folder stays, and nothi
   put(path.join(tree, 'c.txt'));
   git(tree, 'add', '.');
   git(tree, 'commit', '-qm', 'theirs');
-  await sweepClosedClones(w.d);
+  const gone = (await sweepClosedClones(w.d)).map((x) => x.dir);
+  assert.ok(gone.includes(w.tree), w.log.join('\n'));
   assert.ok(fs.existsSync(path.join(tree, 'c.txt')));
+  assert.ok(fs.existsSync(path.join(gitDirOf(tree), RESCUE_BEGUN)), "the worktree's own record has the mark");
   assert.match(w.log.join('\n'), /theirs .*not in its worker's folder/);
   assert.equal(fs.existsSync(path.join(other, '.git', RESCUE_BEGUN)), false);
 });

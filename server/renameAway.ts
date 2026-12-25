@@ -32,12 +32,17 @@ export const SAVED_MARK = 'ff-renamed-for-delete';
  * own `<repository>/.git/worktrees/<id>`, which its `.git` file names (w11194). Any other `.git` file is not followed.
  */
 export function gitDirOf(dir: string): string {
+  const g = namedGitDir(dir);
+  return path.basename(path.dirname(g)) === 'worktrees' && path.basename(path.dirname(path.dirname(g))) === '.git' ? g : path.join(dir, '.git');
+}
+
+/** The git folder of the checkout at `dir` as git finds it: `<dir>/.git`, or whatever folder its `.git` file names (a worktree's record, a submodule's or a separate git folder). */
+export function namedGitDir(dir: string): string {
   const dot = path.join(dir, '.git');
   try {
     if (!fs.lstatSync(dot).isFile()) return dot;
     const to = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'))?.[1];
-    const g = to ? path.resolve(dir, to) : dot;
-    return path.basename(path.dirname(g)) === 'worktrees' && path.basename(path.dirname(path.dirname(g))) === '.git' ? g : dot;
+    return to ? path.resolve(dir, to) : dot;
   } catch {
     return dot;
   }

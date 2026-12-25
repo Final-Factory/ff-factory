@@ -10,7 +10,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { gitDirOf, removeTree, renameAway } from './renameAway.ts';
+import { namedGitDir, removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
@@ -644,6 +644,15 @@ export const RESCUE_BEGUN = 'ff-rescue-begun';
 /** What unpushedWorkWhy says of a repository when that mark is all it finds. */
 export const RESCUE_UNFINISHED = 'a rescue of its work that did not finish';
 
+/**
+ * w11194: the git folders whose RESCUE_BEGUN keeps the checkout at `dir`: its own, and for a linked worktree its repository's too, as
+ * a rescue of that one, or of another worktree, pushes commits this one shares.
+ */
+export function rescueMarkDirs(dir: string): string[] {
+  const g = namedGitDir(dir);
+  return path.basename(path.dirname(g)) === 'worktrees' ? [g, path.dirname(path.dirname(g))] : [g];
+}
+
 export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
   const git = askGit(dir, timeoutMs);
   // w11008: a bare repository git cannot read may be the only copy of a worker's commits. A clone's own case is w3656's, above.
@@ -669,10 +678,7 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   } catch (e) {
     if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
   }
-  // For a linked worktree its clone's mark counts too: a rescue of that clone, or of another worktree, pushes commits this one shares (w11194).
-  const g = gitDirOf(dir);
-  const marked = g === path.join(dir, '.git') ? [g] : [g, path.dirname(path.dirname(g))];
-  if (!work.length && marked.some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
+  if (!work.length && rescueMarkDirs(dir).some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
   return work.length ? work.join(', ') : undefined;
 }
 

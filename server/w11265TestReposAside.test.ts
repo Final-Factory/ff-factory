@@ -144,6 +144,10 @@ test('a new file, an ignored one, an edit, and a file put in .git keep it; a car
   put(path.join(dir, '.git', 'notes.txt'), 'mine');
   await w.stays(dir, /something git did not put there \(\.git\/notes\.txt\)/);
   fs.rmSync(path.join(dir, '.git', 'notes.txt'));
+  // The clean-up's own mark, which is empty, does not keep it (w11194); one somebody wrote in does.
+  put(path.join(dir, '.git', 'ff-rescue-begun'), 'mine');
+  await w.stays(dir, /something git did not put there \(\.git\/ff-rescue-begun\)/);
+  put(path.join(dir, '.git', 'ff-rescue-begun'), '');
   assert.equal((await w.pass()).length, 1);
 });
 
