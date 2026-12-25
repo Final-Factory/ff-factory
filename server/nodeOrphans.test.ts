@@ -257,10 +257,12 @@ test('w11174: a worker open for a moment between two looks starts its 20 minutes
     m.st.open.set('8d8cbd98', 'it is on a request that is not closed');
     return kill(pid, sig);
   };
-  await m.looks(23);
+  for (let i = 0; i < 23; i++) {
+    await m.looks(1);
+    m.st.open.clear();
+  }
   assert.deepEqual(m.st.signals, ['SIGTERM 3745231']);
-  m.st.open.clear();
-  await m.looks(18);
+  await m.looks(16);
   assert.deepEqual(m.st.signals, ['SIGTERM 3745231']);
   await m.looks(5);
   assert.deepEqual(m.st.signals, ['SIGTERM 3745231', 'SIGTERM 3745131']);

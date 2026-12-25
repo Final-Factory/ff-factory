@@ -1079,6 +1079,7 @@ export class LeftoverReaper {
       // Not before the process itself is as old as the grace: its worker may have run again between two looks and started it.
       const open = notClosed(s);
       if (open) {
+        this.nodeClosed.delete(s);
         // Said again should it close after all: a "would end" line stands only while nothing after it takes it back.
         if (this.nodeOrphanSaid.delete(`${c.p.pid}|${c.p.cmd}|end`)) this.nodeOrphanSaid.delete(`${c.p.pid}|${c.p.cmd}|open`);
         say(c.p, 'open', `its worker ${s} is stopped, not closed: ${open}`);
@@ -1211,7 +1212,7 @@ export class LeftoverReaper {
     // One at a time with `recheck`: ending a child can end its parent, whose pid Windows may give to another program while
     // the next kill waits its turn. The caller looked just before the first.
     const mine = async (x: (typeof order)[number]) => !recheck || (await recheck([x]).catch(() => [] as typeof order)).includes(x);
-    // What `recheck` no longer left: no signal from then on, and the next look judges it anew.
+    // What `recheck` no longer left: no signal from then on, and a later look judges it anew.
     const letBe = new Set<(typeof order)[number]>();
     for (const [i, x] of order.entries()) {
       if (i === 0 || (await mine(x))) await d.kill(x.c.p.pid, 'SIGTERM');
