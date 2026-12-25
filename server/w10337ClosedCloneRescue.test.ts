@@ -171,6 +171,7 @@ test('w10337: a clone stays when the push fails, or when it or its worker came b
     ['a process', (w) => (w.s.during = () => (w.s.user = 'vim')), /running process/],
     ['resumed', (w) => (w.s.during = () => (w.s.closed = false)), /resumed/],
     ['submodules', (w) => fs.mkdirSync(path.join(w.clone, '.git', 'modules')), /submodules/],
+    ['a staged version the file no longer has', (w) => (put(path.join(w.clone, 'plan.txt'), 'staged'), git(w.clone, 'add', 'plan.txt'), fs.rmSync(path.join(w.clone, 'plan.txt'))), /staged version of a file differs from the file \(plan\.txt\)/],
     ['a clone in its build folder', (w) => git(w.root, 'clone', '-q', w.remote, path.join(w.clone, 'target', 'x', 'inner')), /another clone is inside/],
     ['a deep clone that borrows from it', (w) => git(w.root, 'clone', '-q', '--shared', w.clone, path.join(w.root, 'tmp', 'ffa-9', 'a', 'b', 'c', 'd', 'e')), /lives off it/],
     ['a commit only a ref of its own holds', (w) => keepRef(w.clone, 'refs/keep/mine'), /only a note or a ref of its own/],
@@ -279,7 +280,7 @@ test('w11194: a linked worktree, whose .git is a file, stays as the worktree it 
   assert.equal((await sweepClosedClones(w.d)).length, 0);
   assert.equal(w.s.rescues, 0);
   assert.doesNotMatch(w.log.join('\n'), /could not be judged|ENOTDIR/);
-  assert.match(w.log.join('\n'), /it is a worktree of another clone/);
+  assert.match(w.log.join('\n'), /it is a worktree of a repository that is not in its worker's folder/);
   assert.equal(fs.readFileSync(path.join(w.clone, 'linked.txt'), 'utf8'), 'only here\n');
 });
 
