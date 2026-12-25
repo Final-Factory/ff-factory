@@ -6,6 +6,8 @@ import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
 import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
+import path from 'node:path';
+import { denyRules } from './ownTempDelete.ts';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
@@ -794,6 +796,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       tmpWriteEnforce: g.tmpWriteFence === 'on',
       ffuSlotEnforce: g.ffuSlotFence === 'on',
       junctionRmEnforce: g.junctionRmFence === 'on',
+      // w11186: the computer owner's own block on forced deletes gives way inside this worker's temp folder only.
+      ...(spec.sandbox ? { denyRules: () => denyRules(path.join(agentEnv.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json')) } : {}),
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.ownerOnlyRepos?.length ? { ownerOnlyRepos: g.ownerOnlyRepos } : {}),
