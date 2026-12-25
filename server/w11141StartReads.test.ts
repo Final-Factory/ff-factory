@@ -58,5 +58,6 @@ test('w11141: a pin or a clean-up mark saved by the start is followed by a new r
 
 test('w11141: each wait of a start is followed by a new reading: the ffu check, the light folder', async (t) => {
   const r = await start(t, { needs: 'agent', repo: 'Final-Factory/ffu', title: 'FFU: conveyors' }, { machine: 'pc' });
-  assert.deepEqual(r, ['read', 'ffu', 'read', 'folder', 'read']);
+  // The last is the build slot, asked again after others went first (w11141StartLetsGo).
+  assert.deepEqual(r, ['read', 'ffu', 'read', 'folder', 'read', 'read']);
 });
