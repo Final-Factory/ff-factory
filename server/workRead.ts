@@ -76,6 +76,23 @@ export function readScope(items: readonly WorkItem[], sessionId: string): ReadSc
   for (const w of own) for (const id of w.handedUp?.filed ?? []) named.add(id.toLowerCase());
   // A request merged into one of its own is part of it.
   for (const w of items) if (w.mergedInto && ownIds.has(w.mergedInto.toLowerCase())) named.add(w.id.toLowerCase());
+  // w11344: a worker that took over a moved request can read the briefs of all requests the displaced worker held together.
+  const displacedSessions = new Set<string>();
+  for (const w of own) {
+    for (const id of w.handedBack?.siblingIds ?? []) named.add(id.toLowerCase());
+    if (w.handedBack?.session) displacedSessions.add(w.handedBack.session);
+  }
+  if (displacedSessions.size) {
+    for (const w of items) {
+      if (!own.some((o) => o.requestedBy.userId === w.requestedBy.userId)) continue;
+      for (const sid of displacedSessions) {
+        if (w.sessionIds.includes(sid) || !!w.movedOff?.[sid] || w.handedBack?.session === sid) {
+          named.add(w.id.toLowerCase());
+          break;
+        }
+      }
+    }
+  }
   // w2417 (2f4319fd was refused read_work w2403, the timed leg it waited on): what its own requests wait or waited on.
   const awaits = new Set<string>();
   for (const w of own) {

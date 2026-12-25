@@ -431,6 +431,11 @@ export interface SessionInfo {
    */
   rescuePending?: { machine: string; requests: string[]; at: string; to: string; branch?: string; sandbox?: string; tries?: number };
   /**
+   * w11344: the completed move rescue of this worker (from runPendingRescues or rescueForMove), with who already received
+   * it, so any worker that takes another of `requests` later gets the branch/bundle/attachment too.
+   */
+  rescueDelivered?: { machine: string; requests: string[]; at: string; text: string; foundWork: boolean; heirs: string[] };
+  /**
    * Machine sessions (w613): its process ended because its daemon went away (a worker update, a restart, a crash) and
    * not on purpose, at this time. Its sandbox stays its (holdsSandbox, shared/agentState.ts) until it is messaged, stopped
    * on purpose, or released: HOLD_PLACE_MS (30 min, w656) after this, the release pass (server/placeAgain.ts) releases
@@ -3270,7 +3275,7 @@ export interface WorkItem {
    * Queued for another computer, whose worker picks it up from `branch` with `note` (the worker's own line, or where it
    * stopped) and the `message` that would have resumed it, in its handover.
    */
-  handedBack?: { at: string; from: string; session: string; branch?: string; why: string; note: string; how: string; saved?: string; message?: string; to?: string };
+  handedBack?: { at: string; from: string; session: string; branch?: string; why: string; note: string; how: string; saved?: string; message?: string; to?: string; siblingIds?: string[]; rescuedTo?: { worker: string; request: string; at: string; text: string } };
   /**
    * The workers it was taken off (Orchestrators.moveOff: a move, a hand-back, a new session), session id to when (w1983): for
    * such a worker its work here is over (Agents.workOver), so a check-in it set before the move no longer pins its sandbox.
