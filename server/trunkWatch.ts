@@ -203,8 +203,8 @@ export class TrunkWatch {
         this.log(trunkHoldLine(red));
       }
     }
-    // 3. Mass merge: its trunk check, and its clearing (also keeps watching a built-only cleared hold while merged PRs wait on its full trunk check).
-    const massChecking = this.holds(c).filter(({ h }) => h.kind === 'mass-merge' && (!h.cleared || (h.cleared.builtOnly && h.trunkCheck?.state !== 'green' && (this.d.ledger.massMergedWaiters?.(h.id).length ?? 0) > 0)));
+    // 3. Mass merge: its trunk check, and its clearing (also keeps watching a built-only cleared hold until a full green run or hold end, even if 0 merged PRs remain).
+    const massChecking = this.holds(c).filter(({ h }) => h.kind === 'mass-merge' && (!h.cleared || (h.cleared.builtOnly && h.trunkCheck?.state !== 'green')));
     for (const m of massChecking) await this.massMerge(gh, c, m.h, m.holderOpen, now);
     // Cancels under every hold still holding.
     const live = this.holds(c).filter(({ h }) => !h.cleared && (h.kind === 'trunk-red' || h.kind === 'mass-merge')).map(({ h }) => h);
@@ -620,6 +620,10 @@ export class TrunkWatch {
     const green = afterMerge.find((r) => r.conclusion === 'success');
     if (green) {
       h.trunkCheck = { ...h.trunkCheck, state: 'green', run: green.id, ...(green.head_sha ? { sha: green.head_sha } : {}), at: new Date(now).toISOString() };
+      if (h.cleared?.builtOnly) {
+        const { builtOnly: _b, ...rest } = h.cleared;
+        h.cleared = rest;
+      }
       this.d.ledger.saveCiHold(h);
       if (!h.cleared) {
         const why = trunkHoldClears(h, { now, trunkRuns: checks }, holderOpen) ?? `${c.trunk}'s check after the mass merge passed (run ${green.id})`;
@@ -630,6 +634,8 @@ export class TrunkWatch {
       }
       return;
     }
+    // If unmerged PRs already cleared (builtOnly) and no merged PRs are waiting on this hold, don't read failure logs or dispatch new trunk runs; just wait for a later green run to finish clearing the hold.
+    if (h.cleared?.builtOnly && (this.d.ledger.massMergedWaiters?.(h.id).length ?? 0) === 0) return;
     // w11362: a failed trunk check wakes only the merged PRs the failure points to; the rest keep waiting until trunk is green.
     const failedRun = afterMerge.find((r) => r.conclusion === 'failure' && !(h.trunkCheck?.blamedRuns ?? []).includes(r.id));
     if (failedRun) {
