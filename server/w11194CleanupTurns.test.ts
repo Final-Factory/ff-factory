@@ -596,9 +596,30 @@ test('w11194: a second look during a round waits for that one, and a round that 
   assert.deepEqual([await c, n], [[], 3]);
 });
 
-test('w11194: the daemon has what any look could not list opened, a dry run\'s apart', () => {
+test('w11194: what a look met during a round has the next one, and a removal clears nothing from a look begun after it', async () => {
+  const ran: string[][] = [];
+  let end = (_: string[]) => {};
+  const r = new ShutRounds((dirs, left) => (ran.push([...dirs]), ran.length === 1 ? (left(['/c']), new Promise((res) => (end = res))) : Promise.resolve([])), 1);
+  const a = r.settle(['/a', '/c']);
+  void r.settle(['/b']);
+  end([]);
+  await a;
+  await new Promise((x) => setTimeout(x, 100));
+  assert.deepEqual(ran.map((x) => x.sort()), [['/a', '/c'], ['/b', '/c']]);
+  const b = new Borrowers({ roots: () => ['/r'], walk: async () => ({ dirs: [], shut: ['/r/x'], cut: 'x' }) });
+  const began = Date.now() - 1000;
+  assert.deepEqual((await b.repos()).shut, ['/r/x']);
+  await b.cleared(['/r/x'], began);
+  assert.deepEqual((await b.repos()).shut, ['/r/x'], 'made again since');
+  await b.cleared(['/r/x'], Date.now());
+  assert.equal((await b.repos()).shut, undefined);
+});
+
+test('w11194: the daemon has what any look could not list opened, a dry run\'s apart, and says when its own steps begin', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   assert.match(src, /new Borrowers\(\{[^;]*onShut: \(dirs\) => void \(this\.dryPass \? undefined : this\.clearShutFolders\(dirs\)\)/);
+  assert.match(src, /this\.dryPass = !!opts\.dryRun;[^]*?!opts\.resume\?\.own|!opts\.resume\?\.own;[^]*?this\.dryPass = !!opts\.dryRun;/);
+  assert.match(src, /if \(this\.welcomed && this\.owners\) opts\.ownBegun\?\.\(\);\s*passOpts\.step\?\.\('stray temp'/);
 });
 
 test('w11194: a locked temp folder is looked into, and a clone found in it keeps the one it borrows from, no other', async (t) => {

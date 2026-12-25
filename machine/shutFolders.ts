@@ -301,8 +301,10 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
 }
 
 /** Removes the empty ones of `dirs`, answers those, and makes the others readable where that is allowed: they count as looked at only after another look. */
-export async function settleShut(dirs: readonly string[], d: ShutFoldersDeps, borrowers: { lookAgain(): void }): Promise<string[]> {
+export async function settleShut(dirs: readonly string[], d: ShutFoldersDeps, borrowers: { lookAgain(): void; cleared(gone: readonly string[], before: number): Promise<void> }): Promise<string[]> {
+  const before = Date.now();
   const gone = await clearShut(dirs, d);
+  await borrowers.cleared(gone, before).catch(() => {});
   if ((await openShut(dirs.filter((x) => !gone.includes(x)), d)).length) borrowers.lookAgain();
   return gone;
 }
@@ -310,13 +312,16 @@ export async function settleShut(dirs: readonly string[], d: ShutFoldersDeps, bo
 /**
  * Settles the folders each look for clones could not list, right after that look, whoever asked for it: the hourly pass alone was
  * not enough, since a daemon that is updated every hour never came to it knowing of any (LothDesktop, 2026-12-25). One round at a
- * time, each with openShut's bound; what a round had no time for has its own after a pause. Each folder is tried once per look.
+ * time, each with openShut's bound; what a round had no time for, and what a look met while it ran, has the next: after a pause, or
+ * with the next look.
  */
 export class ShutRounds {
   private readonly run: (dirs: readonly string[], left: (dirs: string[]) => void) => Promise<string[]>;
   private readonly pauseMs: number;
   private round?: Promise<string[]>;
   private next?: NodeJS.Timeout;
+  /** For the next round. */
+  private waiting = new Set<string>();
   constructor(run: ShutRounds['run'], pauseMs = OPEN_MS) {
     this.run = run;
     this.pauseMs = pauseMs;
@@ -324,14 +329,18 @@ export class ShutRounds {
 
   /** The folders among `dirs` that were empty and are removed; the answer of the round under way when there is one. Never rejects. */
   settle(dirs: readonly string[]): Promise<string[]> {
-    if (this.round) return this.round;
+    if (this.round) {
+      for (const x of dirs) this.waiting.add(x);
+      return this.round;
+    }
     clearTimeout(this.next);
-    let left: string[] = [];
-    this.round = this.run(dirs, (x) => (left = x))
+    const all = [...new Set([...dirs, ...this.waiting])];
+    this.waiting.clear();
+    this.round = this.run(all, (left) => left.forEach((x) => this.waiting.add(x)))
       .catch((): string[] => [])
       .finally(() => {
         this.round = undefined;
-        if (left.length) this.next = setTimeout(() => void this.settle(left), this.pauseMs).unref();
+        if (this.waiting.size) this.next = setTimeout(() => void this.settle([]), this.pauseMs).unref();
       });
     return this.round;
   }

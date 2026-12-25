@@ -323,7 +323,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     // missing none of these can go; each is judged all the same, so that what else keeps it is known.
     let every = await borrowers.repos().catch((e): GitWalk => ({ dirs: [], cut: reason(e) }));
     if (every.shut && d.act && d.clearShut) {
-      await borrowers.cleared(await d.clearShut(every.shut).catch((e) => (d.log(`folders that cannot be listed could not be judged: ${reason(e)}`), []))).catch(() => {});
+      const before = Date.now();
+      await borrowers.cleared(await d.clearShut(every.shut).catch((e) => (d.log(`folders that cannot be listed could not be judged: ${reason(e)}`), [])), before).catch(() => {});
       every = await borrowers.repos().catch((e): GitWalk => ({ dirs: [], cut: reason(e) }));
     }
     if (every.cut) {

@@ -95,9 +95,9 @@ test('w11194: a chain of cut-off passes still does the daemon\'s own steps again
         seen.push(opts.resume?.done);
         const done = opts.resume?.done ?? {};
         if (!Object.keys(done).length || opts.resume?.own) {
+          opts.ownBegun?.();
           opts.step?.('stray temp', done);
           own.push(now);
-          opts.ownDone?.();
         }
         opts.step?.('stale', { regular: 60_000 });
         return new Promise<CleanupRun>(() => undefined);

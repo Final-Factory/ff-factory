@@ -2945,22 +2945,26 @@ export class Daemon {
         const before: CleanupRun['removed'] = [];
         const was = opts.resume?.soFar;
         const soFar = () => ({ removed: (was?.removed ?? 0) + before.length, bytes: (was?.bytes ?? 0) + before.reduce((n, x) => n + x.bytes, 0) });
-        if (!skipPrelude) {
-          passOpts.step?.('stray temp', kept, soFar());
-          await this.sweepStrayTemp(opts.dryRun);
-          passOpts.step?.('library seed', kept, soFar());
-          await this.sweepUnusedSeed(low, opts.dryRun);
-          await this.trimSeedLibrary(opts.dryRun);
-          passOpts.step?.('stopped workers\' clones', kept, soFar());
-          before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
-          passOpts.step?.('closed workers\' unpushed clones', kept, soFar());
-          before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
-          passOpts.step?.('closed workers\' test repositories', kept, soFar());
-          await this.sweepTestRepos(opts.dryRun);
-          if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
-          opts.ownDone?.();
+        try {
+          if (!skipPrelude) {
+            // Before the welcome the steps for closed workers do nothing.
+            if (this.welcomed && this.owners) opts.ownBegun?.();
+            passOpts.step?.('stray temp', kept, soFar());
+            await this.sweepStrayTemp(opts.dryRun);
+            passOpts.step?.('library seed', kept, soFar());
+            await this.sweepUnusedSeed(low, opts.dryRun);
+            await this.trimSeedLibrary(opts.dryRun);
+            passOpts.step?.('stopped workers\' clones', kept, soFar());
+            before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
+            passOpts.step?.('closed workers\' unpushed clones', kept, soFar());
+            before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
+            passOpts.step?.('closed workers\' test repositories', kept, soFar());
+            await this.sweepTestRepos(opts.dryRun);
+            if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
+          }
+        } finally {
+          this.dryPass = false;
         }
-        this.dryPass = false;
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const floorMode = runnerFirstSettings(this.cfg).ffuFloorMode;
@@ -3866,9 +3870,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
     return (this.shutRounds ??= new ShutRounds(async (some, left) => {
-      const gone = await settleShut(some, { left, root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
-      await this.borrowers.cleared(gone);
-      return gone;
+      return await settleShut(some, { left, root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
     })).settle(dirs);
   }
 

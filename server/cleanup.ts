@@ -3189,7 +3189,7 @@ export interface PassMarker {
   stale?: boolean;
   low?: boolean;
   critical?: boolean;
-  /** When the daemon's own steps, before cleanupPass's, were last done to their end (w11194). */
+  /** When the daemon's own steps, before cleanupPass's, last began (w11194). */
   ownAt?: number;
 }
 
@@ -3330,8 +3330,8 @@ export interface PassOptions {
   step?(name: string, done: Record<string, number>, soFar?: PassSoFar): void;
   /** w9569: steps already completed before a restart cut off the previous pass, so the resumed pass skips them. */
   resume?: PassResume;
-  /** The daemon's own steps are done to their end: a pass that resumes this one soon need not do them again (OWN_STEPS_MS). */
-  ownDone?(): void;
+  /** The daemon's own steps begin: a pass that resumes this one soon goes on with the later steps, so that neither keeps the other from its turn (OWN_STEPS_MS). */
+  ownBegun?(): void;
 }
 
 /**
@@ -3690,7 +3690,7 @@ export class CleanupRunner {
       const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(dryRun ? {} : { ownDone: () => void (ownAt = this.now()) }), ...(passResume ? { resume: passResume } : {}) });
+      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(dryRun ? {} : { ownBegun: () => void (ownAt = this.now()) }), ...(passResume ? { resume: passResume } : {}) });
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
