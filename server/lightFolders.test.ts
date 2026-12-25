@@ -100,7 +100,8 @@ test('w5924: a light folder whose clone holds unpushed commits, uncommitted file
     const scan = scanRepos(a3);
     assert.deepEqual([...scan.repos].sort(), [build, deep, inCache].sort(), 'the clone 4 levels down, the one named build and target/ffr');
     assert.deepEqual(scan.unsure, [path.join(a3, 'x', 'y', 'z', 'w')], 'past the depth with folders inside: unsure; a folder of files only is not');
-    const none: GitRun = async () => ({ code: 0, stdout: '', stderr: '' });
+    // As git answers in a clone with no commit yet.
+    const none: GitRun = async (_cwd, args) => ({ code: args[0] === 'rev-parse' ? 1 : 0, stdout: '', stderr: '' });
     assert.deepEqual(await unsavedWork(a3, none), [`${path.join('x', 'y', 'z', 'w')}: could not be searched to the end for clones (too deep or unreadable)`]);
     await assert.rejects(new LightFolders({ root: () => root, git: none }).remove('agent3'), /delete refused: light folder agent3/, 'unsure: never deleted');
     assert.ok(fs.existsSync(deep));
@@ -115,16 +116,15 @@ test('w5924: a light folder whose clone holds unpushed commits, uncommitted file
         fs.chmodSync(locked, 0o755);
       }
     }
-    const answers: Record<string, string> = { status: ' M a.ts\0?? b.ts\0', log: 'abc1234 wip\n', stash: 'stash@{0}: x\n' };
+    const answers: Record<string, string> = { status: ' M a.ts\0?? b.ts\0', 'rev-parse': `${'a'.repeat(40)}\n`, 'rev-list': '1\n', stash: 'stash@{0}: x\n' };
     const git: GitRun = async (_cwd, args) => ({ code: 0, stdout: answers[args[0]] ?? '', stderr: '' });
-    assert.deepEqual(await unsavedWork(path.join(root, LIGHT_DIR, 'agent1'), git), ['ff-factory: 2 uncommitted or untracked file(s), 1 commit(s) on no remote branch, 1 stash entr(ies)']);
+    assert.deepEqual(await unsavedWork(path.join(root, LIGHT_DIR, 'agent1'), git), ['ff-factory: 2 uncommitted or untracked file(s), 1 commit(s) its remotes do not have now, 1 stash entr(ies)']);
     const lf = new LightFolders({ root: () => root, git });
     await assert.rejects(lf.remove('agent1'), /delete refused: light folder agent1 holds work its remotes lack \(ff-factory: 2 uncommitted.*\); nothing was deleted/);
     assert.ok(fs.existsSync(repo), 'kept whole');
     const broken: GitRun = async () => ({ code: 128, stdout: '', stderr: 'fatal: not a git repository' });
     await assert.rejects(new LightFolders({ root: () => root, git: broken }).remove('agent1'), /git could not read it \(fatal: not a git repository\)/, 'a repo git cannot read counts as unsaved');
-    const clean: GitRun = async () => ({ code: 0, stdout: '', stderr: '' });
-    assert.match(await new LightFolders({ root: () => root, git: clean }).remove('agent1'), /^Deleted/, 'pushed and clean: deleted');
+    assert.match(await new LightFolders({ root: () => root, git: none }).remove('agent1'), /^Deleted/, 'pushed and clean: deleted');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -407,7 +407,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const clone = path.join(b.path, 'repo');
   execFileSync('git', ['init', '-q', clone]);
   execFileSync('git', ['-C', clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'wip']);
-  await assert.rejects(mm.deleteLightFolder('pc', 'agent2'), /delete refused: light folder agent2 holds work its remotes lack \(repo: 1 commit\(s\) on no remote branch\)/);
+  await assert.rejects(mm.deleteLightFolder('pc', 'agent2'), /delete refused: light folder agent2 holds work its remotes lack \(repo: 1 commit\(s\) its remotes do not have now\)/);
   assert.ok(fs.existsSync(clone));
   // w10896: a finished worker's folder gives its state's mark, over the wire, and goes only for the mark it still has.
   fs.writeFileSync(path.join(a.path, 'notes.md'), 'findings');
@@ -1010,14 +1010,14 @@ test('w10659: with real git: a tip only the remote lists (a merged pull request)
   };
   sh(repo, 'checkout', '-q', '-b', 'w1');
   sh(repo, 'commit', '-q', '--allow-empty', '-m', 'two');
-  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) on no remote branch']);
+  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) its remotes do not have now']);
   sh(repo, 'push', '-q', 'origin', 'w1:refs/pull/7/head');
   assert.deepEqual(await unsavedWork(dir, git), []);
   const local: GitRun = (cwd, args) => (args[1] === 'get-url' ? Promise.resolve({ code: 0, stdout: `${bare}\n`, stderr: '' }) : git(cwd, args));
-  assert.deepEqual(await unsavedWork(dir, local), ['r: 1 commit(s) on no remote branch'], 'a remote on this computer is not asked');
+  assert.deepEqual(await unsavedWork(dir, local), ['r: 2 commit(s) its remotes do not have now'], 'a remote on this computer is not asked, so nothing is known to be saved');
   sh(repo, 'checkout', '-q', '--detach');
   sh(repo, 'commit', '-q', '--allow-empty', '-m', 'three');
-  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) on no remote branch']);
+  assert.deepEqual(await unsavedWork(dir, git), ['r: 1 commit(s) its remotes do not have now']);
   sh(repo, 'checkout', '-q', 'w1');
 
   fs.mkdirSync(path.join(repo, 'target'));
@@ -1313,9 +1313,9 @@ const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a rebase that stopped', /unfinished git operation \(rebase-merge/, ({ repo }) => fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'))],
   ['a commit only a local tag holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'checkout', '-q', '--detach'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'tag', 'keep'), sh(repo, 'checkout', '-q', 'main'))],
   ['a pushed branch the remote dropped unmerged', /1 commit\(s\) its remotes do not have now/, ({ repo, bare, sh }) => (sh(repo, 'checkout', '-q', '-b', 'w2'), sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'push', '-q', 'origin', 'w2'), sh(bare, 'branch', '-D', 'w2'))],
-  ['a commit only a backup ref holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/backup/x', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
-  ['a commit only a ref named like the stash holds', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/stash-old', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
-  ['a git note', /1 commit\(s\) on no remote branch/, ({ repo, sh }) => void sh(repo, 'notes', 'add', '-m', 'x')],
+  ['a commit only a backup ref holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/backup/x', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
+  ['a commit only a ref named like the stash holds', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => (sh(repo, 'commit', '-q', '--allow-empty', '-m', 'x'), sh(repo, 'update-ref', 'refs/stash-old', 'HEAD'), sh(repo, 'reset', '-q', '--hard', 'HEAD~1'))],
+  ['a git note', /1 commit\(s\) its remotes do not have now/, ({ repo, sh }) => void sh(repo, 'notes', 'add', '-m', 'x')],
   ['a benchmark at the top of target', /nothing builds again: target\/bench\.csv/, ({ write }) => (write('r/target/debug/x.json'), write('r/target/bench.csv'))],
   ['data in an ignored build folder', /nothing builds again: build[\\/]out[\\/]run\.jsonl/, ({ write }) => write('r/build/out/run.jsonl')],
   ['findings in a Library outside a repository', /outside any repository: Library/, ({ write }) => write('Library/findings.md')],

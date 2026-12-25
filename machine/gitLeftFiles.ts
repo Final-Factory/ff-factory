@@ -38,14 +38,32 @@ const { lstat, readdir, readFile, realpath, unlink } = fs.promises;
 const realDir = async (p: string): Promise<boolean> => (await lstat(p).then((s) => s.isDirectory(), () => false)) && !isLink(p);
 const touched = (s: fs.Stats): number => Math.max(s.mtimeMs, s.ctimeMs, s.birthtimeMs);
 
-/** The clones right inside each of `agentWork`'s folders. */
+/** Folders a look for clones reads one level of: build output and caches. */
+export const SKIP: ReadonlySet<string> = new Set(['node_modules', 'target', 'Library', '.cargo', '.rustup', 'dist', 'build']);
+/** Deeper than any folder a worker makes; 3 kept beast/agent16 for eight readable files five levels down (w10897). */
+export const SCAN_DEPTH = 3;
+
+/** The clones in each of `agentWork`'s folders, wherever the delete check looks for them (scanRepos, machine/lightFolders.ts), which fetches into each (w11285). */
 export async function lightClones(agentWork: string): Promise<string[]> {
   const out: string[] = [];
+  const walk = async (d: string, left: number, cache = false): Promise<void> => {
+    const names = await readdir(d, { withFileTypes: true }).catch(() => []);
+    // A `.git` file is a worktree's: its objects are another clone's.
+    if (names.some((n) => n.name === '.git')) {
+      if (await realDir(path.join(d, '.git'))) out.push(d);
+      return;
+    }
+    if (left < 0) return;
+    // Of a build's folder only itself and what is directly in it.
+    for (const n of names) {
+      const skip = !cache && SKIP.has(n.name);
+      if (n.isDirectory() && (await realDir(path.join(d, n.name)))) await walk(path.join(d, n.name), skip ? 0 : left - 1, skip);
+    }
+  };
   if (!(await realDir(agentWork))) return out;
   for (const a of await readdir(agentWork)) {
     const dir = path.join(agentWork, a);
-    if (!(await realDir(dir))) continue;
-    for (const c of await readdir(dir).catch(() => [])) if ((await realDir(path.join(dir, c))) && (await realDir(path.join(dir, c, '.git')))) out.push(path.join(dir, c));
+    if (await realDir(dir)) await walk(dir, SCAN_DEPTH);
   }
   return out;
 }
