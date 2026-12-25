@@ -140,7 +140,11 @@ async function putBack(doomed: string, dir: string, borrowers: Borrowers): Promi
   const g = gitDirOf(dir);
   // A git that ran in a worktree under its other name may have written that one in its record.
   const back = path.join(g, 'gitdir');
-  if (g !== path.join(dir, '.git') && norm(path.resolve(g, fs.readFileSync(back, 'utf8').trim())) !== norm(path.join(dir, '.git'))) fs.writeFileSync(back, `${path.join(dir, '.git').replace(/\\/g, '/')}\n`);
+  try {
+    if (g !== path.join(dir, '.git') && norm(path.resolve(g, fs.readFileSync(back, 'utf8').trim())) !== norm(path.join(dir, '.git'))) fs.writeFileSync(back, `${path.join(dir, '.git').replace(/\\/g, '/')}\n`);
+  } catch {
+    // no record any more: linkedTo keeps it
+  }
   fs.rmSync(path.join(g, SAVED_MARK), { force: true });
   return true;
 }
@@ -181,6 +185,12 @@ async function linkedTo(dir: string, session: string): Promise<LinkedTo | string
   if (st(refs) && fs.readdirSync(refs, { recursive: true, withFileTypes: true }).some((e) => !e.isDirectory())) return 'it has refs of its own, which the rescue does not push';
   return { admin, common, main };
 }
+
+/** Another folder that names the same record: a plain copy of the worktree, which would be no checkout any more once that is gone. */
+const copyOf = (dir: string, to: LinkedTo, dirs: readonly string[]) => {
+  const copy = dirs.find((c) => norm(c) !== norm(dir) && norm(gitDirOf(c)) === norm(to.admin));
+  return copy && `${copy} is a copy of it and uses the same record in its clone`;
+};
 
 /** Takes the worktree renamed to `doomed` out of its clone: first its record, whole or not at all, then the file that names it. What is left is plain files. */
 async function unlink(doomed: string, to: LinkedTo): Promise<void> {
@@ -472,7 +482,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const user0 = await dependents(dir, every.dirs, needs).then((u) => (u.length ? dependents(dir, u) : u)).then((u) => u[0], (e) => ((unread = reason(e)), undefined));
     const odd =
       d.guard(dir) ??
-      (typeof linked0 === 'string' ? linked0 : tree ? undefined : structureWhy(dir)) ??
+      (typeof linked0 === 'string' ? linked0 : tree ? copyOf(dir, tree, every.dirs) : structureWhy(dir)) ??
       (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
       (emptied ? undefined : await lookWhy(dir)) ??
       (await wouldMiss(dir, session, d.lfs ?? hasLfs, tree));
@@ -536,7 +546,9 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const r = await d.rescue(dir, session, tree?.common);
     // There was work, or it would not be here: a rescue that found none to push did not see it (w11050). But one left unfinished
     // is all that `work` says when a remote has the rest by now, and wouldMiss() found nothing it lacks.
-    const unsaved = notSaved(r) ?? (r.rescue || !own || own === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
+    const unsaved = notSaved(r) ?? (r.rescue || !own || own === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved')
+      // Staged, and gone from the folder since: only the index has it.
+      ?? (tree && !r.rescue && (await cloneGit(dir, ['diff', '--cached', '--name-only'])).trim() ? 'it has staged changes the rescue did not push' : undefined);
     if (unsaved) {
       const forGood = d.settle !== false && !!r.rescue?.refused && (await cloneState(dir)) === state;
       if (forGood) {
@@ -557,9 +569,12 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const unchanged1 = await stamp.holds();
     const ignored = await ignoredWhy(dir);
     const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
+    // Locked, copied or linked elsewhere since the first look.
+    const tree1 = tree && (await linkedTo(dir, session).catch(reason));
+    const relinked = tree && (typeof tree1 === 'string' ? tree1 : tree1?.admin !== tree.admin ? 'it is linked elsewhere now' : copyOf(dir, tree, (await borrowers.repos()).dirs));
     const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
     const user = await d.user(session);
-    const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+    const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : relinked ? relinked : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
     if (why) {
       stays(why, { again: true });
       return;

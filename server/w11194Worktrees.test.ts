@@ -8,7 +8,7 @@ import path from 'node:path';
 import { CLOSED_CLONE_MS, putBackClones, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 import { Borrowers } from './borrowers.ts';
-import { RESCUE_BEGUN, RESCUE_UNFINISHED } from './cleanup.ts';
+import { RESCUE_BEGUN, RESCUE_UNFINISHED, unpushedWorkWhy } from './cleanup.ts';
 import { SAVED_MARK, gitDirOf, goesAway } from './renameAway.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
@@ -123,6 +123,8 @@ test('w11194: a worktree stays whole when it is not certain that all of it is sa
     ['locked', (w) => git(w.main, 'worktree', 'lock', w.tree), /dt-ffu .*locked worktree/],
     ['an ignored file', (w) => (put(path.join(w.main, '.git', 'info', 'exclude'), 'secrets.env\n'), put(path.join(w.tree, 'secrets.env'))), /dt-ffu .*not pushed \(secrets\.env\)/],
     ['a ref of its own', (w) => git(w.tree, 'update-ref', 'refs/worktree/mine', 'HEAD'), /dt-ffu .*refs of its own/],
+    ['locked meanwhile', (w) => (w.s.during = () => git(w.main, 'worktree', 'lock', w.tree)), /dt-ffu .*locked worktree/],
+    ['a file only staged', (w) => (git(w.tree, 'checkout', '-qf', '--detach', 'origin/main'), fs.rmSync(path.join(w.tree, 'note.txt')), put(path.join(w.tree, 'plan.txt')), git(w.tree, 'add', 'plan.txt'), fs.rmSync(path.join(w.tree, 'plan.txt'))), /dt-ffu .*staged changes/],
     ['a merge under way', (w) => put(path.join(admin(w), 'MERGE_HEAD')), /dt-ffu .*under way in it \(MERGE_HEAD\)/],
     ['a record of another folder', (w) => put(path.join(admin(w), 'gitdir'), `${w.root}/elsewhere/.git\n`), /dt-ffu .*names another folder/],
     ['a record that cannot be taken out', (w) => {
@@ -143,6 +145,41 @@ test('w11194: a worktree stays whole when it is not certain that all of it is sa
       assert.ok(fs.existsSync(admin(w)) && fs.existsSync(w.main));
       assert.equal(fs.existsSync(path.join(admin(w), SAVED_MARK)), false);
     });
+});
+
+test('w11194: what one worktree pushed leaves no other folder without protection', async (t) => {
+  // dt-b stands on the commit dt-ffu's rescue pushes, and its own edits are on no remote: the closed workers' rule must keep it.
+  const second = (w: ReturnType<typeof world>) => {
+    const b = path.join(w.session, 'dt-b');
+    git(w.main, 'worktree', 'add', '-q', '--detach', b);
+    put(path.join(b, 'only-b.txt'));
+    return b;
+  };
+  await t.test('a locked one', async (t2) => {
+    const w = world(t2);
+    const b = second(w);
+    git(w.main, 'worktree', 'lock', b);
+    assert.deepEqual((await sweepClosedClones(w.d)).map((x) => x.dir), [w.tree], w.log.join('\n'));
+    assert.equal(await unpushedWorkWhy(b), RESCUE_UNFINISHED);
+    assert.ok(fs.existsSync(w.main));
+  });
+  await t.test('one with an ignored file', async (t2) => {
+    const w = world(t2);
+    const b = second(w);
+    put(path.join(w.main, '.git', 'info', 'exclude'), 'secrets.env\n');
+    put(path.join(b, 'secrets.env'));
+    assert.deepEqual((await sweepClosedClones(w.d)).map((x) => x.dir), [w.tree], w.log.join('\n'));
+    assert.equal(await unpushedWorkWhy(b), RESCUE_UNFINISHED);
+  });
+  await t.test('a plain copy of it, which shares its record', async (t2) => {
+    const w = world(t2);
+    const b = path.join(w.session, 'copy');
+    fs.cpSync(w.tree, b, { recursive: true });
+    put(path.join(b, 'only-b.txt'));
+    assert.deepEqual(await sweepClosedClones(w.d), []);
+    assert.match(w.log.join('\n'), /dt-ffu .*copy is a copy of it/);
+    assert.ok(await unpushedWorkWhy(b));
+  });
 });
 
 test("w11194: a worktree of a clone outside its worker's folder stays, and nothing is written in that clone", async (t) => {

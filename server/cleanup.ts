@@ -669,7 +669,10 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   } catch (e) {
     if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
   }
-  if (!work.length && fs.existsSync(path.join(gitDirOf(dir), RESCUE_BEGUN))) work.push(RESCUE_UNFINISHED);
+  // For a linked worktree its clone's mark counts too: a rescue of that clone, or of another worktree, pushes commits this one shares (w11194).
+  const g = gitDirOf(dir);
+  const marked = g === path.join(dir, '.git') ? [g] : [g, path.dirname(path.dirname(g))];
+  if (!work.length && marked.some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
   return work.length ? work.join(', ') : undefined;
 }
 
