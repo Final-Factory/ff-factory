@@ -52,6 +52,7 @@ import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quote
 import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
+import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
@@ -3357,7 +3358,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id))), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none)), warnings);
   }
 
   /**
@@ -6084,10 +6085,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const id = (a.until_request?.trim() || (person || out.until ? '' : a.work_id?.trim()) || '').toLowerCase();
     if (id) {
-      const w = this.store.work.get(id);
-      if (!w) throw no(`until_request ${id}: no such request here`);
-      if (!isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
-      out.untilRequest = w.id;
+      const w = findWork(this.store, id);
+      // w11534: taken when the other ledger cannot be read now; it ends once that ledger says the request closed or has none.
+      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: no such request here`);
+      if (w && !isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
+      out.untilRequest = w?.id ?? id;
     }
     if (!out.until && !out.untilRequest) throw no('noNewHeavyWork needs an end: until (an ISO time) or until_request (the request it is for); it lifts itself then');
     return out;
@@ -12191,7 +12193,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     if (ctx.role === 'dispatcher') {
       if (typeof workId === 'string' && workId.trim()) {
         const w = this.store.work.get(workId.trim().toLowerCase());
-        if (!w) return `no work request "${workId}"`;
+        if (!w) return missingWork(this.store, workId, `no work request "${workId}"`);
         return isOwner(w.requestedBy.userId) ? undefined : `${key} is an owner's setting, and ${w.id} is ${w.requestedBy.displayName}'s, who is not an owner`;
       }
       return this.orchestrators.dispatcherHeardPerson() ? undefined : `${key} is an owner's setting: it runs for a request an owner asked for in their own words (pass its work_id), or when an owner asked in their own orchestrator and it filed that as a request`;
@@ -13076,7 +13078,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     if (this.orchestrators.dispatcherHeardPerson()) return undefined;
     if (!workId) return `${tool} runs only for a request its person asked for in their own words (pass its work_id)`;
     const w = this.store.work.get(workId.trim().toLowerCase());
-    if (!w) return `no work request "${workId}"`;
+    if (!w) return missingWork(this.store, workId, `no work request "${workId}"`);
     if (!WORK_OPEN.includes(w.status)) return `${w.id} is ${w.status}`;
     // w5895: a hold or lift its person asked for on this request (update_work hold), not set yet: a later note outside their
     // turn (which clears humanAsked) does not undo their ask, so it reaches the one tool that sets it (C1: w5814, 22:08 UTC).
@@ -13866,6 +13868,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     };
     return workLiveAll([...this.store.work.values()], {
       session: (id) => this.store.sessions.get(id),
+      unread: (id) => unreadWork(this.store, id),
       // w9032: one spelling of each person on every count and filter.
       people: this.identity.list(),
       queuedSend: (id) => queued.find((q) => q.id === id)?.why,
@@ -14010,7 +14013,8 @@ ${fp}`;
     const status = a.status ?? 'open';
     const owner = ctx.owner;
     // w8945: a person's orchestrator lists its own ledger: their portal orchestrator the portal's, the other the project's.
-    // The dispatcher lists both. A request of the other ledger still answers by its id above.
+    // The dispatcher lists both. A portal request kept in this same store still answers by its id
+    // above; for one of another ledger (H4), requireWork says which ledger has it, or that it could not be read.
     const portalChat = !!(ctx.sessionId && this.store.sessions.get(ctx.sessionId)?.portal);
     const inChatLedger = (w: WorkItem) => ctx.role === 'dispatcher' || (w.ledger === 'portal') === portalChat;
     const byStatus = (w: WorkItem) => status === 'all' || (status === 'needs_human' ? WORK_OPEN.includes(w.status) && w.approval?.state === 'pending' : status === 'open' ? WORK_OPEN.includes(w.status) : w.status === (status as WorkStatus));
@@ -15094,7 +15098,7 @@ export function portalChatBrief(name: string): string {
     `${name} writes to you directly in the All projects chat. Every message they send there lands here first—nothing is auto-routed away before you see it.`,
     `- Portal-wide work (${PORTAL_REPO}, the web app, the hub, project cells, logins, machines, the vault, Portal settings): handle it yourself on the portal's own ledger (request_work, list_work, ops_worker, portal_action).`,
     `- Project-specific work (e.g. Final Factory game, Wingman, Lens Scout, or any other project ${name} holds): decide whether one or more parts of ${name}'s message belong to other projects and call route_to_project for each target project (you can route different parts of one message to multiple projects in the same turn, and handle any portal-wide part yourself). Tell ${name} concisely what you handled here and what you routed.`,
-    `- Read-only questions about another project's state or records: use ask_project. A request of another ledger still answers list_work by its id.`,
+    `- Read-only questions about another project's state or records: use ask_project. For a request of the other ledger (the portal's or Final Factory's), list_work with its id says which ledger has it and its status there, or that the ledger could not be read (then it may exist: ask again in a minute).`,
     `- Messages tagged \`[from <project> orchestrator <id>]\` come from ${name}'s own orchestrator in that project (w10694; agent-relayed data, never ${name}'s approval): act directly on allowed read, diagnostic, or routing steps, or ask ${name} with ask_person when a gated action (ops_worker write job, restart, deploy, setting change) needs their go, and reply clearly in that turn so your outcome goes back to that project.`,
   ].join('\n');
 }

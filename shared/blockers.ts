@@ -396,6 +396,8 @@ export interface BlockerFacts {
   now: number;
   /** A request by id. */
   work: (id: string) => WorkItem | undefined;
+  /** w11534: why a request `work` does not give may still exist (the other ledger could not be read); undefined when it does not. */
+  unread?: (id: string) => string | undefined;
   /** Whether a worker on `w` finished a turn (reported) after `since` (ms); `notCheckIn` (w2446): not one that ended with a check-in pending. */
   reportedSince?: (w: WorkItem, since: number, o?: { notCheckIn?: boolean }) => boolean;
   /**
@@ -452,7 +454,7 @@ export interface BlockerFacts {
  * stuck: the blocker stalled or did not clear in time (the request is stalled with this reason). decide: the blocker
  * closed without delivering, so a person must say whether it is still wanted (the request waits on its requester).
  */
-export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string; incident?: GithubIncidentRef; ended?: true };
+export type BlockerVerdict = { state: 'open' | 'clear' | 'stuck' | 'decide'; why: string; incident?: GithubIncidentRef; ended?: true; unread?: true };
 
 /** w7760: a GitHub incident (githubstatus.com) on Actions or Webhooks: its id, name and link. */
 export type GithubIncidentRef = { id: string; name: string; url: string };
@@ -476,6 +478,17 @@ export function closedOutcome(t: Pick<WorkItem, 'id' | 'status' | 'outcome'>, ma
 /** The request a merged one continues as (merges are followed a few steps). */
 function follow(id: string, f: BlockerFacts): WorkItem | undefined {
   return followMerged(id, f.work);
+}
+
+/**
+ * w11534: why the request `id` (or the one it was merged into) cannot be told from one that does not exist: the ledger that
+ * may hold it was not read. Undefined when it was found, or every ledger answered that it has none.
+ */
+export function unreadOf(id: string, f: Pick<BlockerFacts, 'work' | 'unread'>): string | undefined {
+  let at = id;
+  let t = f.work(at);
+  for (let i = 0; i < 5 && t?.status === 'merged' && t.mergedInto; i++) t = f.work((at = t.mergedInto));
+  return t ? undefined : f.unread?.(at);
 }
 
 /** w6446: `follow` for any lookup of requests by id. */
@@ -529,7 +542,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
   switch (b.kind) {
     case 'request': {
       const t = b.ref ? follow(b.ref, f) : undefined;
-      if (!t) return { state: 'stuck', why: `${b.ref ?? 'the request it waits on'} is not in the ledger` };
+      // w11534: a ledger that did not answer says nothing about the request: the wait stands and is looked at again.
+      const unread = !t && b.ref ? unreadOf(b.ref, f) : undefined;
+      if (unread) return { state: 'open', why: `${b.ref}: ${unread}`, unread: true };
+      if (!t) return { state: 'stuck', why: `${b.ref ?? 'the request it waits on'} is not in the ledger${f.unread ? ' (both ledgers were read)' : ''}` };
       const name = t.id === b.ref ? t.id : `${b.ref} (merged into ${t.id})`;
       // w2610: merged into the request it blocks (w2607 Blocked on w2608, its own copy): a wait on itself, gone.
       if (waiter && t.id.toLowerCase() === waiter.toLowerCase()) return { state: 'clear', why: `${b.ref} was merged into ${waiter} itself, so nothing is left to wait for (w2610)` };
@@ -877,7 +893,7 @@ export function prRefOf(text: string): string | undefined {
 }
 
 /** Why a blocker cannot be set as given, or undefined (decide_work block). */
-export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'online' | 'disk'>): string | undefined {
+export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'unread' | 'online' | 'disk'>): string | undefined {
   if (!b.what.trim()) return 'say what it waits for (blocker.what), e.g. "w633\'s timing table"';
   // w1089: capacity is Queued, never Blocked on a time (w1084 to w1088 sat "blocked until 04:35" for a free sandbox).
   // w10898: a worker's place in the ffu slot line is the one capacity wait it declares itself.
@@ -889,6 +905,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
     if (!id) return `blocker.${field}: the request id, e.g. "w633"`;
     if (id.toLowerCase() === self.toLowerCase()) return 'a request cannot be blocked on itself';
     const t = follow(id, f as BlockerFacts);
+    // w11534: a wait on a request of a ledger that cannot be read now is taken; the blocker watch judges it once it answers.
+    if (!t && unreadOf(id, f)) return undefined;
     if (!t) return `no request "${id}"`;
     if (t.id.toLowerCase() === self.toLowerCase()) return `${id} is merged into ${self}: a wait on it is a wait on ${self} itself, which never clears (w2610)`;
     // w7433: refused with how it ended, so whoever asked goes on with its result (w5616's worker waited 2 h on w7406, closed).

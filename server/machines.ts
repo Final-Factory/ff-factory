@@ -3,6 +3,7 @@ import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type WorkSettingEntry } from '../shared/workSettings.ts';
 import { heavyEndOf } from './heavyWork.ts';
+import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
@@ -700,7 +701,7 @@ export class MachineManager {
 
   /** w11267: why a setting with an end is over (server/heavyWork.ts), or undefined while it holds. */
   settingEnd(e: WorkSettingEntry): string | undefined {
-    return heavyEndOf(e, (id) => this.store.work.get(id), Date.now());
+    return heavyEndOf(e, (id) => findWork(this.store, id), Date.now(), (id) => unreadWork(this.store, id));
   }
 
   constructor(cfg: Config, store: Store, sessions: SessionManager) {
