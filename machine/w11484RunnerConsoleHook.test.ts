@@ -102,7 +102,7 @@ static class Driver {
 
 test('w11484: after a cancel the process has its hidden console again, and without the library it has none', { skip: process.platform === 'win32' ? false : 'Windows only' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11484-cs-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
   fs.writeFileSync(path.join(dir, 'hook.cs'), RUNNER_CONSOLE_HOOK_CS);
   fs.writeFileSync(path.join(dir, 'driver.cs'), DRIVER);
   const run = (cmd: string, args: string[]) =>
@@ -110,6 +110,8 @@ test('w11484: after a cancel the process has its hidden console again, and witho
   const built = await run(defaultCsc(), ['/nologo', '/noconfig', '/target:exe', '/r:System.dll', '/out:driver.exe', 'driver.cs', 'hook.cs']);
   assert.equal(built.code, 0, built.out);
   const exe = path.join(dir, 'driver.exe');
-  assert.equal((await run(exe, ['parent', 'none'])).code, 2, 'without it: no console, so the next program would open a window');
-  assert.equal((await run(exe, ['parent', 'hook'])).code, 1, 'with it: the hidden console is back');
+  const none = await run(exe, ['parent', 'none']);
+  assert.equal(none.code, 2, `without it: no console, so the next program would open a window (${none.code}) ${none.out}`);
+  const hook = await run(exe, ['parent', 'hook']);
+  assert.equal(hook.code, 1, `with it: the hidden console is back (${hook.code}) ${hook.out}`);
 });
