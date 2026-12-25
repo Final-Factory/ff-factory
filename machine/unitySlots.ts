@@ -1796,8 +1796,9 @@ export async function acquire(
 const USAGE = `unity-slot: take Unity slots on this machine before launching Unity (docs/unity-lifecycle.md, "Unity slots")
 
   unity-slot run [--count N] [--label TEXT] [--project PATH]... [--timeout MIN] [--bench shared|exclusive] -- <command> [args...]
-      wait for N slots (default 1), then for a ticket in the machine's bench queue (w1615: shared, the default, for a
-      build or batch compile; exclusive for a timed run), run the command, release both when it ends. A ticket revoked
+      wait for N slots (default 1; pass --count 0 for non-Unity work that only needs a bench ticket, such as FFU timing),
+      then for a ticket in the machine's bench queue (w1615: shared, the default, for a build or batch compile; exclusive
+      for a timed run), run the command, release both when it ends. A ticket revoked
       under it ends the command and exits 75 (run it again). A ticket it cannot take stops it before the command: exit 77
       when the machine takes no exclusive tickets (w1861: hand the timed run back), 69 when the queue's helper fails
       (w1860). FF_BENCH_TICKETS=off runs without one, and then it waits out another worker's timed run
@@ -1996,31 +1997,36 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const lock = benchLockPath(undefined, env);
     const inside = heldTicket(lock, env, isAlive);
     let timeoutMs = o.timeoutMs;
-    if (inside && held < o.count) {
+    const needSlot = o.count > 0 && held < o.count;
+    // w11443: --count 0 takes no Unity slot (and no Unity memory check) but still takes a bench ticket unless already inside one.
+    const needTicket = !inside && !(held > 0 && held >= o.count) && !env.FF_BENCH_TICKET;
+    if (inside && needSlot) {
       timeoutMs = Math.min(timeoutMs ?? Infinity, HELD_WAIT_CAP_MS);
       d.say(`this process holds the bench lock (${inside.ticket} ${inside.mode}): a Unity slot is waited for at most ${HELD_WAIT_CAP_MS / 1000} s under it (w1615). Take the slot before bench_lock instead.`);
     }
     // w1894: no new Unity run while a person plays the game on this machine (machine/personPlay.ts): it waits, before it
     // takes a slot or a ticket, until the hold's grace after the game closes. A run nested in one already going is left.
-    if (!inside && held < o.count && env.FF_WORKER_ROOT) {
+    if (!inside && needSlot && env.FF_WORKER_ROOT) {
       let said = '';
       for (let why = personHoldReason(env.FF_WORKER_ROOT); why; why = personHoldReason(env.FF_WORKER_ROOT)) {
         if (why !== said) d.say(`waiting: no new Unity run starts while a person plays here (w1894): ${(said = why)}. Hand the work back to your orchestrator for another machine if it cannot wait.`);
         await d.sleep(30_000);
       }
     }
-    if (held >= o.count) d.say(`inside a run that holds ${held} slot(s): no new slot`);
+    if (o.count === 0) d.say('no Unity slot requested (--count 0)');
+    else if (held >= o.count) d.say(`inside a run that holds ${held} slot(s): no new slot`);
     else h = await acquire(d, { count: o.count, label: labelOf(o), holder, projects: o.projects, session: env.FF_SESSION_ID || undefined, timeoutMs });
     // Then the bench ticket (slot first, ticket second: the queue's deadlock rule). A nested run reuses its parent's.
     let ticket: TicketLike | undefined;
-    let ticketName = inside?.ticket;
-    if (!inside && held < o.count && env.FF_BENCH_TICKETS !== 'off') {
+    let ticketName = inside?.ticket ?? env.FF_BENCH_TICKET;
+    if (needTicket && env.FF_BENCH_TICKETS !== 'off') {
       const projectArg = o.rest.findIndex((a) => /^-projectpath$/i.test(a));
       const mode = o.bench ?? (env.FF_UNITY_SLOT_BENCH === 'exclusive' ? 'exclusive' : 'shared');
+      const what = `${o.count > 0 ? 'unity' : 'bench'}: ${labelOf(o)}`;
       // w5545: an agent's run takes its ticket through the daemon, which holds it under the agent's own session.
       const t: { ticket?: TicketLike; why?: string } = rpcAvailable(env)
-        ? { ticket: await new RpcBenchTicket({ mode, what: `unity: ${labelOf(o)}`, env }).take() }
-        : benchTicketFor({ mode, what: `unity: ${labelOf(o)}`, checkouts: [...o.projects, projectArg >= 0 ? o.rest[projectArg + 1] : undefined, env.FF_SANDBOX_PATH, process.cwd()], root: env.FF_WORKER_ROOT, env });
+        ? { ticket: await new RpcBenchTicket({ mode, what, env }).take() }
+        : benchTicketFor({ mode, what, checkouts: [...o.projects, projectArg >= 0 ? o.rest[projectArg + 1] : undefined, env.FF_SANDBOX_PATH, process.cwd()], root: env.FF_WORKER_ROOT, env });
       let refused = t.why;
       if (!refused) {
         ticket = t.ticket;
@@ -2049,7 +2055,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     }
     // w1860: a run with no ticket of its own (FF_BENCH_TICKETS=off; one that cannot be taken stops above) still never starts beside
     // another worker's timed run: it waits for that turn to end, as its ticket would have.
-    if (!inside && !ticket && held < o.count && env.FF_WORKER_ROOT) {
+    if (needTicket && !ticket && env.FF_WORKER_ROOT) {
       let said = '';
       for (let why = foreignTimedHold(env.FF_WORKER_ROOT, env.FF_SESSION_ID || undefined); why; why = foreignTimedHold(env.FF_WORKER_ROOT, env.FF_SESSION_ID || undefined)) {
         if (why !== said) d.say(`waiting for another worker's timed run to end before this run starts (w1860: no build or test run beside it): ${(said = why)}`);

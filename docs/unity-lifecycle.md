@@ -131,6 +131,7 @@ hung editor always comes back). Every other launch takes a slot through a mailbo
 
 ```sh
 unity-slot run [--count N] [--label "<what>"] [--project <path>]... [--timeout <min>] -- <command> [args...]
+unity-slot run --count 0 --bench exclusive [--label "<what>"] -- <command> [args...]  # bench ticket only (e.g. FFU timing, w11443)
 unity-slot run --detach [--log <file>] ... -- <command> [args...]   # prints a job id, returns at once
 unity-slot wait <id>                                                # follows a detached run, exits with its code
 unity-slot acquire [--count N] [--label ...] [--ttl <min>]   # hold in the background, prints the id
@@ -226,15 +227,18 @@ the task's process group SIGKILLed, then `wait` returns the command's output and
   quarter of 64 GB, and LothDesktop paged at 63 of 64. The queue waits; after 10 minutes on RAM the orchestrator is told.
   This host's own daemon's guard has a free-RAM gate on its editors too (`limits.minFreeRamGB`, 10 GB, handed to it by
 the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the memory rule below stands in its place.
-- **Memory: a Unity starts only where it fits (w10901).** One rule, `shared/unityMemory.ts`, for the placement and the start
-  itself, on every computer alike. The free memory must hold what the Unity grows to (editor 14 GB, batch build 15 GB,
+- **Memory: a Unity starts only where it fits (w10901, w11443).** One rule, `shared/unityMemory.ts`, for the placement and the start
+  itself, on every computer alike. The free memory must hold what the Unity grows to (editor 18 GB, batch build 15 GB,
   plus 4 GB left free; together at most 60% of the computer's RAM), 10 GB for each CI job there, and what running builds
   and Unity started lately have yet to take. **A CI job held at its first step by a timed run counts**: it runs as soon as
   that ends. Only the holder of that timed run starts without counting it.
   - *The count.* `<root>/ffu-sandboxes/build-gate`, the claims folder of ffu's `build_gate.py`: every CI step and worker
     step it admits writes there what it may still take. The daemon writes one claim for all its Unity, only for what they have
     yet to grow into (peak less held, until 30 minutes old), since CI's gate waits up to 20 minutes on claims. Workers'
-    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held).
+    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held)
+    only while they are compiling/linking or starting up (within 10 minutes of start; small test runs with no compiler/linker
+    count no growth, and trees under a live `claim-<pid>` ancestor are never double-counted). Non-Unity timing runs (e.g. FFU)
+    pass `unity-slot run --count 0 --bench exclusive` to take only an exclusive bench ticket with no Unity slot or memory hold.
   - *The start.* It writes its claim, looks again, and only then starts, one start at a time: two starts at once, or a start
     and a CI step, never count on the same memory.
   - *It does not fit.* `unity start` answers "Queued (w10901)" with the free and the needed memory, holds no slot, and

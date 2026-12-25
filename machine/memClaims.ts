@@ -27,6 +27,13 @@ export const CLAIM_REFRESH_MS = 10_000;
 const CLAIM_KEEP_MS = 2 * 60_000;
 /** An editor grew to its peak within about 23 minutes on biscuit (2026-12-23); after this one that sits idle claims nothing. */
 export const UNITY_GROWTH_MS = 30 * 60_000;
+/**
+ * w11443: a worker's cargo build peaks during compilation within a few minutes (measured on lothdesktop 2026-12-25: 2-5 min
+ * peak, 11-33 min old trees sat flat at 0.8-1.4 GB). After this long a cargo tree claims no further growth.
+ */
+export const BUILD_GROWTH_MS = 10 * 60_000;
+/** w11443: grace for a brand-new cargo before it spawns its first compiler/linker (resolving deps or waiting on .cargo-lock). */
+export const BUILD_START_MS = 2 * 60_000;
 /** What one worker's build in an ffu slot may take (ciMemory.ts's room for one build). */
 export const SLOT_BUILD_GB = 4;
 /** What processes hold is read again at most this often (a PowerShell on Windows). */
@@ -41,7 +48,7 @@ export interface Claims {
 const CLAIM_RE = /^claim-(\d+)$/;
 
 /** The live claims in `root`'s build gate, but for `own`'s; nothing there, or nothing readable, is no claim. */
-export function readClaims(root: string, o: { now: number; alive(pid: number): boolean; own?: number }): Claims {
+export function readClaims(root: string, o: { now: number; alive(pid: number): boolean; own?: number; pids?: Set<number> }): Claims {
   const out: Claims = { ciGB: 0, workersGB: 0 };
   const names = (d: string): string[] => {
     try {
@@ -62,7 +69,10 @@ export function readClaims(root: string, o: { now: number; alive(pid: number): b
         continue; // it ended between the two reads
       }
       const [left, at] = text.trim().split(/\s+/).map(Number);
-      if (left > 0 && Number.isFinite(left) && o.now - at * 1000 < CLAIM_STALE_MS && o.alive(pid)) gb += left;
+      if (left > 0 && Number.isFinite(left) && o.now - at * 1000 < CLAIM_STALE_MS && o.alive(pid)) {
+        gb += left;
+        o.pids?.add(pid);
+      }
     }
     return gb;
   };
@@ -101,16 +111,28 @@ function treeOf(pid: number, children: Map<number, number[]>): number[] {
 const imageOf = (p: Proc): string => ((p.name || /^"([^"]+)"|^(\S+)/.exec(p.cmd)?.slice(1).find(Boolean)) ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
 const GATE_RE = /build_gate\.py/;
 const RUNNER_RE = /[\\/]bin[\\/]Runner\.Worker(\.exe)?(\s|"|$)/i;
+/** Compilers and linkers whose presence in a cargo tree means it is still compiling or linking (w11443). */
+const BUILD_TOOLS = new Set(['rustc', 'clippy-driver', 'cargo-clippy', 'sccache', 'rust-lld', 'lld', 'lld-link', 'link', 'ld', 'ld64', 'cl', 'cc1', 'cc1plus', 'clang', 'gcc', 'rustdoc']);
+const HELPER_IMAGES = new Set(['cargo', 'conhost']);
 
-/** Workers' cargo builds that claim nothing in the folder: the topmost cargo of each, under neither a CI job nor the build gate. */
-export function slotBuilds(procs: Proc[]): number[] {
+/** Whether `p` is a compiler or linker process (w11443). */
+export function isBuildTool(p: Proc): boolean {
+  return BUILD_TOOLS.has(imageOf(p));
+}
+
+/**
+ * Workers' cargo builds that claim nothing in the folder: the topmost cargo of each, under neither a CI job nor the build gate.
+ * `claimPids` (live `claim-<pid>` ancestors, w11443) guarantees a build_gate.py tree is never double-counted even if its
+ * command line is empty or truncated.
+ */
+export function slotBuilds(procs: Proc[], claimPids?: ReadonlySet<number>): number[] {
   const by = new Map(procs.map((p) => [p.pid, p]));
   return procs
     .filter((p) => imageOf(p) === 'cargo')
     .filter((p) => {
       const seen = new Set([p.pid]);
       for (let a = by.get(p.ppid); a && !seen.has(a.pid); a = by.get(a.ppid)) {
-        if (imageOf(a) === 'cargo' || GATE_RE.test(a.cmd) || RUNNER_RE.test(a.cmd)) return false;
+        if (imageOf(a) === 'cargo' || GATE_RE.test(a.cmd) || RUNNER_RE.test(a.cmd) || claimPids?.has(a.pid)) return false;
         seen.add(a.pid);
       }
       return true;
@@ -132,6 +154,7 @@ export interface UnityMemoryDeps {
   files?: {
     write(root: string, pid: number, leftGB: number, now: number): Promise<boolean>;
     read(root: string, now: number, own: number): Promise<Claims>;
+    readWithPids?(root: string, now: number, own: number): Promise<Claims & { pids: number[] }>;
   };
 }
 
@@ -150,6 +173,7 @@ export interface MemClaimed {
 export class UnityMemory {
   private readonly d: UnityMemoryDeps;
   private seen?: Map<number, number>;
+  private buildSeen = new Map<number, number>();
   private held = new Map<number, number>();
   private heldAt = -Infinity;
   private heldKey = '';
@@ -163,15 +187,37 @@ export class UnityMemory {
   /** One look at the process list and the folder. Nothing thrown: a figure that cannot be read counts as before w10901. */
   async look(procs: Proc[], unity: UnityProcess[]): Promise<MemClaimed> {
     const now = this.d.now();
+    const { claims: c, claimPids } = await this.othersWithPids();
     const young = this.young(unity, now);
-    const builds = slotBuilds(procs);
+    const builds = slotBuilds(procs, claimPids);
+    const activeBuilds = new Set(builds);
+    for (const pid of this.buildSeen.keys()) if (!activeBuilds.has(pid)) this.buildSeen.delete(pid);
+    for (const pid of builds) if (!this.buildSeen.has(pid)) this.buildSeen.set(pid, now);
+    const by = new Map(procs.map((p) => [p.pid, p]));
     const children = new Map<number, number[]>();
     for (const p of procs) {
-      const c = children.get(p.ppid);
-      if (c) c.push(p.pid);
+      const ch = children.get(p.ppid);
+      if (ch) ch.push(p.pid);
       else children.set(p.ppid, [p.pid]);
     }
-    const trees = [...young.map((u) => ({ peak: UNITY_PEAK_GB[u.kind], unity: true, pids: treeOf(u.pid, children) })), ...builds.map((pid) => ({ peak: SLOT_BUILD_GB, unity: false, pids: treeOf(pid, children) }))];
+    const growingBuilds: { peak: number; unity: false; pids: number[] }[] = [];
+    for (const pid of builds) {
+      const age = now - this.buildSeen.get(pid)!;
+      if (age >= BUILD_GROWTH_MS) continue;
+      const pids = treeOf(pid, children);
+      const compiling = pids.some((id) => {
+        const p = by.get(id);
+        return p ? isBuildTool(p) : false;
+      });
+      const hasOtherChild = pids.some((id) => {
+        if (id === pid) return false;
+        const p = by.get(id);
+        return p ? !HELPER_IMAGES.has(imageOf(p)) : false;
+      });
+      // w11443: count growth while a compiler/linker runs, or during startup before any non-compiler child (like a test binary) spawns.
+      if (compiling || (age < BUILD_START_MS && !hasOtherChild)) growingBuilds.push({ peak: SLOT_BUILD_GB, unity: false, pids });
+    }
+    const trees = [...young.map((u) => ({ peak: UNITY_PEAK_GB[u.kind], unity: true, pids: treeOf(u.pid, children) })), ...growingBuilds];
     await this.readHeld(trees.flatMap((t) => t.pids), now);
     let unityGB = 0;
     let buildsGB = 0;
@@ -180,7 +226,6 @@ export class UnityMemory {
       if (t.unity) unityGB += left;
       else buildsGB += left;
     }
-    const c = await this.others();
     return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, others: c };
   }
 
@@ -188,6 +233,15 @@ export class UnityMemory {
   async others(): Promise<Claims> {
     const off = await this.d.files?.read(this.d.root, this.d.now(), this.d.pid).catch(() => undefined);
     return off ?? readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid });
+  }
+
+  private async othersWithPids(): Promise<{ claims: Claims; claimPids: Set<number> }> {
+    const now = this.d.now();
+    const off = await this.d.files?.readWithPids?.(this.d.root, now, this.d.pid).catch(() => undefined);
+    if (off) return { claims: { ciGB: off.ciGB, workersGB: off.workersGB }, claimPids: new Set(off.pids) };
+    const claimPids = new Set<number>();
+    const claims = readClaims(this.d.root, { now, alive: (pid) => this.d.alive(pid), own: this.d.pid, pids: claimPids });
+    return { claims, claimPids };
   }
 
   /** Claim `gb` for the Unity here (0 removes it). */

@@ -7,10 +7,13 @@
 // job's compile and the kernel killed it at 23:50:46Z.
 
 /**
- * What one Unity grows to (GB). An editor: 13.6 GB on biscuit and 11.5 GB on m5 at the 10-minute usage samples of
- * 2026-12-23. A batch build: about 15 GB with its child processes (docs/worker-caps.md, w469: three took 45.5 GB).
+ * What one Unity grows to (GB). An interactive editor: 17.6 GB real working set (22.1 GB private) with its import workers
+ * and C# compiler on BEAST (2026-12-24 14:53Z, editor alone 13.5 GB WS / 17.0 GB private; w11443); on biscuit (26.5 GB)
+ * systemd's 15-20 GB cgroup MemoryPeak included file page cache (real anon-rss at OOM kill was 12.3-12.5 GiB + 1.5 GiB swap,
+ * w11070), and UNITY_MEM_SHARE caps biscuit's Unity share at 15.9 GB either way. A batch build: about 15 GB with its child
+ * processes (docs/worker-caps.md, w469: three took 45.5 GB).
  */
-export const UNITY_PEAK_GB = { interactive: 14, batch: 15 } as const;
+export const UNITY_PEAK_GB = { interactive: 18, batch: 15 } as const;
 export type UnityMemKind = keyof typeof UNITY_PEAK_GB;
 /** The room w10285 asked for a Unity start beside a CI job; the peaks above replace it but for the least. */
 export const UNITY_LAUNCH_MEM_GB = 10;
