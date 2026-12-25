@@ -1089,6 +1089,14 @@ const LOOSE_OBJECT = /^[0-9a-f]{38,62}$/;
 /** What git keeps in the record of a linked worktree (`worktrees/<id>`). */
 const RECORD_OWN = /^(HEAD|ORIG_HEAD|FETCH_HEAD|REBASE_HEAD|AUTO_MERGE|COMMIT_EDITMSG|commondir|gitdir|index|sharedindex\.[0-9a-f]+|locked|logs|refs|info|config\.worktree)$/;
 
+/** Whether `dir` is a real folder with nothing in it but folders; one that cannot be read is not. */
+async function onlyFolders(dir: string): Promise<boolean> {
+  const names = (await fs.promises.lstat(dir).catch(() => undefined))?.isDirectory() ? await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => undefined) : undefined;
+  if (!names) return false;
+  for (const n of names) if (!n.isDirectory() || !(await onlyFolders(path.join(dir, n.name)))) return false;
+  return true;
+}
+
 /** Why the bare repository `repo` may hold what is nowhere else, or undefined. It has no checkout, so git status cannot be asked. */
 async function bareLacks(repo: string, git: GitRun, over: Unsaved | undefined, stores: Stores): Promise<string | undefined> {
   const names = await fs.promises.readdir(repo).catch(() => undefined);
@@ -1096,7 +1104,9 @@ async function bareLacks(repo: string, git: GitRun, over: Unsaved | undefined, s
   const half = UNFINISHED.filter((n) => names.includes(n));
   if (half.length) return `an unfinished git operation (${half.join(', ')})`;
   if (names.includes('modules')) return 'it has submodules';
-  const strange = names.filter((n) => !BARE_OWN.has(n));
+  const strange = names.filter((n) => !BARE_OWN.has(n) && n !== 'lfs');
+  // git-lfs's pre-push hook makes an empty `lfs/tmp`; an LFS file in there may be nowhere else.
+  if (names.includes('lfs') && !(await onlyFolders(path.join(repo, 'lfs')))) strange.push('lfs');
   for (const [d, own] of Object.entries(BARE_INNER)) {
     if (!names.includes(d.split('/')[0]!)) continue;
     const inner = await fs.promises.readdir(path.join(repo, d)).catch(() => undefined);

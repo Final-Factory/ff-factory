@@ -1,6 +1,5 @@
 /** What the w11491 tests share: a light folder with a bare clone and its linked worktrees. */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,11 +7,12 @@ import { describe } from 'node:test';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { run } from './proc.ts';
+import { gitExecFileSync } from './safeGit.ts';
 
 type T = { after: (f: () => void) => void };
 type Mode = { over?: true; retire?: boolean };
 export const sh = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  gitExecFileSync(['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 export const put = (...p: string[]) => fs.writeFileSync(path.join(...p), 'mine');
 export const edit = (dir: string) => fs.writeFileSync(path.join(dir, 'one'), 'an edit of mine');
 export const commit = (dir: string, file: string) => {
@@ -34,9 +34,9 @@ export function bareAndTrees(t: T) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11491-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const far = path.join(root, 'far.git');
-  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', far]);
+  gitExecFileSync(['init', '-q', '--bare', '-b', 'main', far]);
   const seed = path.join(root, 'seed');
-  execFileSync('git', ['clone', '-q', far, seed], { stdio: 'ignore' });
+  gitExecFileSync(['clone', '-q', far, seed], { stdio: 'ignore' });
   sh(seed, 'checkout', '-q', '-B', 'main');
   put(seed, '.gitignore');
   fs.writeFileSync(path.join(seed, '.gitignore'), '.env\nbuild/\n');
@@ -45,8 +45,10 @@ export function bareAndTrees(t: T) {
   const dir = path.join(root, LIGHT_DIR, 'agent1');
   fs.mkdirSync(dir, { recursive: true });
   const bare = path.join(dir, 'r.git');
-  execFileSync('git', ['clone', '-q', '--bare', far, bare], { stdio: 'ignore' });
+  gitExecFileSync(['clone', '-q', '--bare', far, bare], { stdio: 'ignore' });
   const [w1, w2] = [path.join(dir, 'w1'), path.join(dir, 'w2')];
+  // As git-lfs's pre-push hook leaves it, on a computer without git-lfs too.
+  fs.mkdirSync(path.join(bare, 'lfs', 'tmp'), { recursive: true });
   sh(bare, 'worktree', 'add', '-q', '-b', 'w1', w1, 'main');
   sh(w1, 'push', '-q', 'origin', 'w1');
   sh(bare, 'worktree', 'add', '-q', '--detach', w2, 'main');

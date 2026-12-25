@@ -18,7 +18,7 @@ const STAYS: [string, (c: C) => void, RegExp][] = [
   ['a file in a folder of the bare repository', (c) => put(c.bare, 'info', 'notes.md'), /r\.git: file\(s\) git did not put there: info\/notes\.md/],
   ['a file among the packs of the bare repository', (c) => put(c.bare, 'objects', 'pack', 'notes.md'), /file\(s\) git did not put there: objects\/pack\/notes\.md/],
   ['a file among the loose objects of the bare repository', (c) => (fs.mkdirSync(path.join(c.bare, 'objects', 'ab'), { recursive: true }), put(c.bare, 'objects', 'ab', 'notes.md')), /file\(s\) git did not put there: objects\/ab\/notes\.md/],
-  ['git-lfs files in the bare repository', (c) => fs.mkdirSync(path.join(c.bare, 'lfs')), /file\(s\) git did not put there: lfs/],
+  ['git-lfs files in the bare repository', (c) => (fs.mkdirSync(path.join(c.bare, 'lfs', 'objects', 'ab'), { recursive: true }), put(c.bare, 'lfs', 'objects', 'ab', 'abcd')), /file\(s\) git did not put there: lfs/],
   ['a hook of its own in the bare repository', (c) => put(c.bare, 'hooks', 'pre-push'), /file\(s\) git did not put there: hooks\/pre-push/],
   ['a file in the record of a worktree', (c) => put(c.bare, 'worktrees', 'w1', 'notes.md'), /its record of the worktree w1 holds notes\.md/],
   ['a worktree outside whose record is damaged, so that git lists it no more', (c) => {
@@ -82,7 +82,8 @@ sideBySide(() => {
     fs.rmSync(path.join(r, 'trees', 'beside.txt'));
     // A submodule with a git folder of its own: the clone around it names its commit.
     sh(r, 'update-index', '--add', '--cacheinfo', `160000,${sh(r, 'rev-parse', 'HEAD')},build/in`);
-    sh(r, 'commit', '-q', '-m', 'sub');
+    // Plain git, as the clones above: FF Factory's own git (`sh`) makes no commit beside a submodule (w6630).
+    execFileSync('git', ['-C', r, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'commit', '-q', '-m', 'sub'], { stdio: 'ignore' });
     sh(r, 'push', '-q', 'origin', 'HEAD:main');
     for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: the repository around it has/);
   });
