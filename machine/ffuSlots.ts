@@ -3190,8 +3190,8 @@ const RETIRED_NAME = /^slot\d+-\d+$/;
  * origin, on rescue branches in the shared clone, pushed when they can be. Then its folder moves aside in one rename, for the
  * daemon to delete (dropRetiredSlots). Anything that fails or cannot be read leaves the slot as it is, for the next sweep; the
  * count bars it from every take meanwhile. Files git ignores are not saved: they are what a build or a run writes again. But a
- * git repository somebody made in its build output (w10337) keeps the slot: only the checkout is rescued, and the clean-up,
- * which asks git about such a repository, takes the build output first.
+ * git repository somebody made anywhere in the slot (w10337) keeps it: only the checkout is rescued. The clean-up, which asks git
+ * about such a repository, takes cargo output with one in it; one elsewhere stays until somebody removes it.
  */
 function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
   st.slots.push(...lentSlots(d, st));
@@ -3206,8 +3206,10 @@ function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
         if (!v.free) throw new Error(v.why);
         const use = slotInUse(d, s, procs);
         if (use) throw new Error(use === 'unknown' ? 'the process list cannot be read' : use);
-        const repo = repoInside([...fs.readdirSync(dir).filter((n) => /^target/i.test(n)).map((n) => path.join(dir, n)), path.join(dir, 'ffu', 'target')]);
-        if (repo) throw new Error(`${repo}: the clean-up takes that build output once its work is saved`);
+        // All of the slot but its checkout's own .git and what cargo and sccache keep for it (cargo's git clones are downloads).
+        const inside = (at: string, not: RegExp) => (fs.existsSync(at) ? fs.readdirSync(at).filter((n) => !not.test(n)).map((n) => path.join(at, n)) : []);
+        const repo = repoInside([...inside(dir, /^(ffu|cargo|sccache-tmp)$/i), ...inside(slotCheckout(d.root, s.id), /^\.git$/i)]);
+        if (repo) throw new Error(`${repo}: the slot stays until that is gone (the clean-up takes cargo output with one in it once its work is saved)`);
         saveSlotWork(d, st, s);
         const gone = path.join(slotsBase(d.root), RETIRED_DIR, `${s.id}-${d.now()}`);
         fs.mkdirSync(path.dirname(gone), { recursive: true });
@@ -3244,7 +3246,7 @@ function lentSlots(d: FfuSlotDeps, st: FfuSlotState): FfuSlot[] {
 }
 
 /**
- * w10337: the first git repository (a clone, a worktree or a bare one) at or under these folders of build output, or the folder
+ * w10337: the first git repository (a clone, a worktree or a bare one) at or under these paths, or the folder
  * that could not be searched, in words; undefined when there is none. Follows no link.
  */
 function repoInside(dirs: readonly string[]): string | undefined {
@@ -3253,13 +3255,16 @@ function repoInside(dirs: readonly string[]): string | undefined {
     const at = todo.pop()!;
     let entries: fs.Dirent[];
     try {
-      if (!fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) continue;
+      const st = fs.lstatSync(at, { throwIfNoEntry: false });
+      // One its folder just listed and nothing finds: a name that is no UTF-8, which hides what lies in it.
+      if (!st && !dirs.includes(at)) throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      if (!st?.isDirectory()) continue;
       entries = fs.readdirSync(at, { withFileTypes: true });
     } catch (e) {
       return `${fwd(at)} could not be searched for git repositories (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`;
     }
     const has = (n: string) => entries.some((e) => e.name === n);
-    if (has('.git') || (has('objects') && has('refs') && (has('HEAD') || has('config')))) return `there is a git repository in its build output (${fwd(at)})`;
+    if (has('.git') || (has('objects') && has('refs') && (has('HEAD') || has('config')))) return `there is a git repository in it (${fwd(at)})`;
     for (const e of entries) if (e.isDirectory()) todo.push(path.join(at, e.name));
   }
   return undefined;

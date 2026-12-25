@@ -913,7 +913,7 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
 /** What git itself puts in a repository's folder; anything else in a bare one may be somebody's work. */
-const GIT_OWN = /^(HEAD|config|config\.worktree|description|hooks|info|objects|refs|packed-refs|branches|logs|index|shallow|[A-Z_]+_HEAD|gc\.(log|pid)|.+\.lock)$/;
+const GIT_OWN = /^(HEAD|config|config\.worktree|description|hooks|info|objects|refs|packed-refs|branches|logs|index|shallow|[A-Z_]+_HEAD|gc\.(log|pid)|(HEAD|config|index|packed-refs|shallow)\.lock)$/;
 
 /**
  * w10337: a repository without an object, and nothing of anybody's beside its git files: what a delete cut short leaves. Files

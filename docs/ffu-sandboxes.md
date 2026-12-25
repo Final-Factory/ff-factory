@@ -527,8 +527,9 @@ nobody cleans up. No build work at all on a computer is its `noBuildWork` settin
   and uses up one of the count meanwhile. A released one is removed by the daemon's sweep (`ffuSlotSweep`; on `warn` it is
   only said), once nothing runs in it: uncommitted changes, and every commit of its branches and stashes that is on no
   branch of origin, first go to `rescue/ffu-slot/...` branches in the shared clone, pushed when they can be. Files git
-  ignores are not saved, but a git repository somebody made in its build output keeps the slot until the clean-up, which asks
-  git about unsaved work, took that output (w10337). Its folder then moves to `ffu-sandboxes/retired/` in one rename and the daemon deletes it in the
+  ignores are not saved, but a git repository somebody made anywhere in the slot, outside its checkout's own and cargo's, keeps the
+  slot until it is gone (w10337): the clean-up, which asks git about unsaved work, takes cargo output with one in it, and one
+  elsewhere is somebody's to remove. Its folder then moves to `ffu-sandboxes/retired/` in one rename and the daemon deletes it in the
   background. What cannot be saved, moved or deleted stays, is logged with its reason, and is tried again.
 - **Raised.** The next takes that find no free slot make the missing ones again, with a cold target.
 - **What reads it.** The portal reads every slot report under the count (`limitFfuReport`), so placement, the disk reserved

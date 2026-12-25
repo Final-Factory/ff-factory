@@ -322,7 +322,7 @@ test('w10337: a bare repo without objects is empty only while git alone wrote in
   execFileSync('git', ['init', '-q', '--bare', bare], { env: GIT_ENV });
   execFileSync('git', ['init', '-q', wt], { env: GIT_ENV });
   assert.deepEqual([await emptyRepo(bare), await emptyRepo(wt)], [true, true]);
-  fs.writeFileSync(path.join(bare, 'notes.md'), 'x');
+  fs.writeFileSync(path.join(bare, 'Cargo.lock'), 'x');
   fs.mkdirSync(path.join(wt, '.git', 'modules', 'm'), { recursive: true });
   assert.deepEqual([await emptyRepo(bare), await emptyRepo(wt)], [false, false]);
 });
