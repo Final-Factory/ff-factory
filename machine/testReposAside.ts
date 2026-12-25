@@ -190,6 +190,7 @@ async function lookAt(dir: string, { content = false, group = false, was = dir }
         if (record === 'gitdir') {
           const at = path.resolve(was, path.relative(dir, d), (await fs.promises.readFile(p, 'utf8')).trim());
           if (!inside(at, was)) return `a worktree of it is elsewhere (${at})`;
+          if (!fs.existsSync(path.join(dir, path.relative(was, at)))) return `a worktree of it is not where git says (${at})`;
         }
         const its = record === 'commondir' && (await fs.promises.readFile(p, 'utf8')).trim() === '../..';
         if ((up === 'info' && /^(?:http-)?alternates$/.test(n)) || (n === 'commondir' && !its)) return `it uses another repository's git folder (${rel})`;
@@ -208,7 +209,8 @@ async function lookAt(dir: string, { content = false, group = false, was = dir }
   const own = group ? dots : [path.join(dir, '.git')];
   for (const [rel, at] of points) if (!at || !own.some((x) => inside(at, x))) return `the git folder of ${rel} is not in it`;
   if (!own.length || own.some((x) => !out.gitDirs.includes(x))) return 'its git folder is not whole';
-  if (group) for (const x of own) if (!(await noRemote(path.dirname(x)))) return `${path.relative(dir, path.dirname(x))} in it has a remote`;
+  // Its own config was read before this (noRemote). A submodule's names where it came from; any other repository in it, bare or not, may be real.
+  for (const g of out.gitDirs) if ((group || g !== own[0]) && (own.includes(g) || !own.some((x) => inside(g, x))) && (await hasRemote(g))) return `${path.relative(dir, g).replace(/\\/g, '/')} in it has a remote`;
   if (out.gitDirs.length > GIT_FOLDERS_MAX) return `it holds more than ${GIT_FOLDERS_MAX} git folders`;
   out.state = sum.digest('hex');
   return out;
@@ -296,8 +298,12 @@ async function worktreesOf(repo: string): Promise<boolean> {
 async function noRemote(dir: string): Promise<boolean> {
   const st = await fs.promises.lstat(path.join(dir, '.git'));
   if (!st.isDirectory()) return false;
-  // A config that includes another file may have its remote there.
-  return !/^\s*\[\s*(?:remote|include|includeif)\b/im.test(await fs.promises.readFile(path.join(dir, '.git', 'config'), 'utf8'));
+  return !(await hasRemote(path.join(dir, '.git')));
+}
+
+/** Whether the config of a git folder names a remote, or includes another file, which may. */
+async function hasRemote(gitDir: string): Promise<boolean> {
+  return /^\s*\[\s*(?:remote|include|includeif)\b/im.test(await fs.promises.readFile(path.join(gitDir, 'config'), 'utf8'));
 }
 
 /** The folders `repo` needs: whose objects it borrows, and what it fetches from. */
@@ -445,13 +451,16 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
   }
   if (waiting) d.log(`${waiting} repositories with no remote wait for the next pass: this one asked git ${calls} times, its limit is ${most}`);
   if (cutShort) d.log('the look at repositories with no remote ran out of time; the next pass goes on');
-  // Warn mode never empties its list: once each was named, the walk of the whole install is not made again for them.
-  if (!found.length || (!d.act && found.every((f) => seen.get(f.dir)?.would))) return found.map(({ dir, bytes }) => ({ dir, bytes }));
   // One in a folder that goes whole goes with it.
-  const fits = await fit(d, found.filter((f) => !found.some((g) => g.group && g !== f && inside(f.dir, g.dir))), say);
+  const list = found.filter((f) => !found.some((g) => g.group && g !== f && inside(f.dir, g.dir)));
+  // Warn mode never empties its list: once each was named, the walk of the whole install is not made again for them.
+  if (!list.length || (!d.act && list.every((f) => seen.get(f.dir)?.would))) return list.map(({ dir, bytes }) => ({ dir, bytes }));
+  const fits = await fit(d, list, say);
   const named = groups ? [] : fits.filter((f) => f.group);
   const go = fits.filter((f) => !named.includes(f));
-  if (named.length) await moveAll({ ...d, act: false }, await free(d, named, say), phase(), say);
+  d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots], install: () => d.root });
+  const only = { ...d, act: false };
+  if (named.length) await moveAll(only, await free(only, named, say), phase(), say);
   return go.length ? moveAll(d, await free(d, go, say), phase(), say) : [];
 }
 
@@ -573,7 +582,7 @@ async function fit(d: TestReposDeps, found: Found[], say: (dir: string, line: st
   for (const f of found) {
     const why =
       d.guard(f.dir) ??
-      (restored.some((x) => inside(f.dir, x) || inside(x, f.dir)) ? 'it was set aside before, and somebody put it back' : undefined) ??
+      (restored.some((x) => inside(f.dir, x) || (inside(x, f.dir) && fs.existsSync(x))) ? 'it was set aside before, and somebody put it back' : undefined) ??
       (await besideWhy(f).catch((e) => `the folders around it could not be read (${reason(e)})`)) ??
       (total + f.bytes > ASIDE_MAX_BYTES ? `${asideRoot(d.root)} is full` : undefined);
     if (why) {

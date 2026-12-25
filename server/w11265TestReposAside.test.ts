@@ -253,11 +253,12 @@ test('what our own git tests leave goes: a submodule with a filter, a hostile co
 });
 
 /** BEAST's `probe4-215436/19`: a repository, the source of its submodule and a worktree side by side. */
-function sideBySide(w: ReturnType<typeof world>, name = 'p/19') {
+function sideBySide(w: ReturnType<typeof world>, name = 'p/19', relative = false) {
   const s = w.repo(`${name}/s`);
   const sup = w.repo(`${name}/super`, (r) => {
     git(r, ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', s.replace(/\\/g, '/'), 'sub']);
     git(r, ['commit', '-qm', 'sub']);
+    if (relative) git(r, ['config', 'worktree.useRelativePaths', 'true']); // a git before 2.48 writes whole paths all the same
     git(r, ['worktree', 'add', '-q', '-b', 'other', '../wt']);
     git(path.join(r, '..', 'wt'), ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update', '--init']);
   });
@@ -283,22 +284,24 @@ test('a test repository with a worktree beside it goes as the folder that holds 
   // Put back, neither it nor a repository in it is taken again.
   w.s.now += NEEDED_MS + 1000;
   assert.deepEqual(await w.pass({ groups: true }), []);
+  assert.match(w.log.join('\n'), /19 stays: it was set aside before, and somebody put it back/);
   fs.rmSync(path.join(g.sup, '.git', 'worktrees'), { recursive: true });
   w.s.now += NEEDED_MS + 1000;
   assert.deepEqual(await w.pass({ groups: true }), []);
+  assert.match(w.log.join('\n'), /super stays: it was set aside before, and somebody put it back/);
   assert.deepEqual(files(g.s), Object.fromEntries(Object.entries(before).flatMap(([k, v]) => (k.startsWith(`s${path.sep}`) ? [[k.slice(2), v]] : []))));
 });
 
 test('a repository and its worktree set aside go after ASIDE_KEEP_MS, unless they were changed', async (t) => {
   const w = world(t);
-  const [a, b] = [sideBySide(w, 'p/a'), sideBySide(w, 'p/b')];
+  const [a, b, c] = [sideBySide(w, 'p/a'), sideBySide(w, 'p/b'), sideBySide(w, 'p/c', true)];
   const moved = await w.pass({ groups: true });
-  assert.deepEqual(moved.map((x) => x.dir).sort(), [a.all, b.all], w.log.join('\n'));
+  assert.deepEqual(moved.map((x) => x.dir).sort(), [a.all, b.all, c.all], w.log.join('\n'));
   const at = (dir: string) => moved.find((x) => x.dir === dir)!.to!;
   put(path.join(at(b.all), 'wt', 'top.txt'), 'edited\n');
   w.s.now += ASIDE_KEEP_MS + 1000;
   await w.pass({ groups: true });
-  assert.ok(!fs.existsSync(at(a.all)), w.log.join('\n'));
+  assert.ok(!fs.existsSync(at(a.all)) && !fs.existsSync(at(c.all)), w.log.join('\n'));
   assert.ok(fs.existsSync(at(b.all)));
   assert.match(w.log.join('\n'), /stays: it was changed since/);
 });
@@ -316,7 +319,16 @@ test('work in or beside a worktree, a worktree elsewhere, a remote and a protect
     undo();
   };
   const file = (p: string, s: string) => [() => put(p, s), () => fs.rmSync(p)] as const;
+  const edit = (p: string) => [() => fs.appendFileSync(p, 'a plan\n'), () => put(p, 'one\n')] as const;
   await stays(/19 stays: wt\/notes.md is an edit or a new file/, ...file(path.join(g.wt, 'notes.md'), 'a plan\n'));
+  await stays(/19 stays: wt\/a.txt is an edit or a new file/, ...edit(path.join(g.wt, 'a.txt')));
+  await stays(
+    /19 stays: x.git in it has a remote/,
+    () => (git(g.all, ['clone', '-q', '--bare', g.s, 'x.git']), git(path.join(g.all, 'x.git'), ['config', 'remote.origin.url', 'https://example.com/x.git'])),
+    () => fs.rmSync(path.join(g.all, 'x.git'), { recursive: true, force: true }),
+  );
+  const [away, back] = [path.join(w.root, 'wt'), g.wt];
+  await stays(/19 stays: a worktree of it is not where git says/, () => fs.renameSync(back, away), () => fs.renameSync(away, back));
   await stays(/19 stays: notes.md is an edit or a new file/, ...file(path.join(g.all, 'notes.md'), 'a plan\n'));
   await stays(/19 stays: its git folder holds something .*worktrees\/wt\/plan.md/, ...file(path.join(g.sup, '.git', 'worktrees', 'wt', 'plan.md'), 'a plan\n'));
   await stays(/19 stays: something protected is beside it/, () => put(path.join(g.all, 'Packages', 'x'), ''), () => fs.rmSync(path.join(g.all, 'Packages'), { recursive: true }));
@@ -326,7 +338,7 @@ test('work in or beside a worktree, a worktree elsewhere, a remote and a protect
     () => git(g.sup, ['worktree', 'remove', '--force', path.join(w.root, 'far')]),
   );
   await stays(
-    /19 stays: s in it has a remote/,
+    /19 stays: s\/.git in it has a remote/,
     () => git(g.s, ['remote', 'add', 'origin', 'https://example.com/x.git']),
     () => git(g.s, ['remote', 'remove', 'origin']),
   );
@@ -335,6 +347,30 @@ test('work in or beside a worktree, a worktree elsewhere, a remote and a protect
     () => git(g.wt, ['commit', '-q', '--allow-empty', '-m', 'real'], PERSON),
     () => {},
   );
+});
+
+test('one that goes alone from a folder of worktrees is not taken for one put back; warn mode names the folder once', async (t) => {
+  const w = world(t);
+  const g = sideBySide(w);
+  const lone = w.repo('p/19/lone');
+  assert.deepEqual(await w.pass(), []); // the folder is named, and lone with it
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual((await w.pass()).map((x) => x.dir), [lone], w.log.join('\n'));
+  w.s.now += NEEDED_MS + 1000;
+  await w.pass({ act: false, groups: true });
+  const users = w.s.users;
+  assert.deepEqual((await w.pass({ act: false, groups: true })).map((x) => x.dir), [g.all]);
+  assert.equal(w.s.users, users, 'named already: no processes listed and no walk again');
+  assert.deepEqual((await w.pass({ groups: true })).map((x) => x.dir), [g.all], w.log.join('\n'));
+  assert.doesNotMatch(w.log.join('\n'), /put it back/);
+});
+
+test('a repository in another one, with a remote of its own, keeps both', async (t) => {
+  const w = world(t);
+  const r = w.repo('r');
+  const inner = path.join(r, 'inner');
+  git(r, ['clone', '-q', r, inner]);
+  await w.stays(r, /r stays: inner\/.git in it has a remote/);
 });
 
 test('a repository with a worktree directly in the temp folder never takes the temp folder with it', async (t) => {
