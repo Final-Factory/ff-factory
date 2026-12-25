@@ -2316,19 +2316,23 @@ export async function planInstallLeftovers(o: {
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
     const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
-    let warmestRead: Promise<string | undefined> | undefined;
-    const warmest = () =>
-      (warmestRead ??= (async () => {
+    // An untagged one (w10337) counts when it is removed too, and for its own verdict in warn mode, so that says what `on` would do.
+    const warmestRead = new Map<boolean, Promise<string | undefined>>();
+    const warmest = (untagged: boolean) => {
+      const read = warmestRead.get(untagged) ?? (async () => {
         let best: string | undefined;
         let at = -Infinity;
         for (const d of await children(ffuBase)) {
           const t = path.join(ffuBase, d.name, 'target');
-          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !(isCargoTarget(t) || (s.ffuUntaggedTargetMode === 'on' && isSlotCargoTarget(t)))) continue;
+          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !(isCargoTarget(t) || (untagged && isSlotCargoTarget(t)))) continue;
           const w = await newestTopWrite(t);
           if (w > at) [best, at] = [d.name, w];
         }
         return best;
-      })());
+      })();
+      warmestRead.set(untagged, read);
+      return read;
+    };
     // w5796: a cargo target inside a slot's checkout (ffu/target) is a build that missed the slot's own target: a build run with
     // its working folder outside the slot (cargo reads .cargo/config.toml from the working folder up, not from the manifest's),
     // or a script that named $repo/target/<dir> itself (ffu's check_snapshot_compat.sh, rolling_deploy.sh and sim_switch.sh
@@ -2440,6 +2444,7 @@ export async function planInstallLeftovers(o: {
         }
         if (s.ffuUntaggedTargetMode === 'warn') untaggedWarn.add(target);
       }
+      const countUntagged = s.ffuUntaggedTargetMode === 'on' || untaggedWarn.has(target);
       const own = await nestedOf(target, e.name);
       if (s.ffuNestedTargetMode === 'on') nested.set(target, own);
       else for (const [p, n] of own) listed.set(p, `warn-only (ffuNestedTargetMode warn, w10356): would take ${n.why}`);
@@ -2572,10 +2577,10 @@ export async function planInstallLeftovers(o: {
         if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
-        else if (trimMode && (await warmest()) === e.name) {
+        else if (trimMode && (await warmest(countUntagged)) === e.name) {
           trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
           await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
-        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest()}) is the machine's warm one (w8942)` : ''}`);
+        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest(countUntagged)}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
         if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);

@@ -808,7 +808,7 @@ next daemon start). On a machine with `machineConfig: "enforce"` set it in the m
 A slot's own `target/` without cargo's CACHEDIR.TAG (w10337) is judged like a tagged one when it holds `.rustc_info.json`, a
 profile folder with `.cargo-lock`, or a tagged target. Cargo tags only a folder it makes itself: `check_snapshot_compat.sh`, run
 first in a slot whose target is gone, makes `target/` as the parent of `target/compat-base`. daemon.json `ffuUntaggedTargetMode`:
-`warn` (the default: a pass lists what would go), `on`, or `off` (kept, as before w10337). A kept one is named in the pass's log.
+`warn` (the default: a pass lists what would go), `on`, or `off` (kept, as before w10337). A kept one is named in a low pass's log.
 
 **Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
 - **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.

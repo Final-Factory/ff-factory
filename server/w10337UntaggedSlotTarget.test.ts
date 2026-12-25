@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { INSTALL_LEFTOVER_DEFAULTS, ffuUntaggedTargetModeLine, isSlotCargoTarget, runnerFirstSettings } from './installLeftovers.ts';
-import { ffuItems, plan, rel, target } from './ffuSlotsTestKit.ts';
+import { describeShortfall } from './cleanup.ts';
+import { NOW, TAG, ffuItems, plan, rel, target, unitTargetWithIncremental } from './ffuSlotsTestKit.ts';
 
 const procs = [{ pid: 1, ppid: 0, cmd: '/sbin/init' }];
 
@@ -47,9 +48,11 @@ test('w10337: an untagged target keeps every guard of a tagged one', async (t) =
   const held = slot1(t, { holder: 'cbb75b1e' });
   const inUse = [path.join(held.root, 'tmp', 'ffa-cbb75b1e')];
   assert.deepEqual((await plan(held.root, { ...FLOOR, settings, inUse })).items, [], 'a held slot');
+  assert.equal((await plan(held.root, { ...FLOOR, settings })).items.length, 1, 'its holder is gone');
   const { root, p } = slot1(t);
   const run = [...procs, { pid: 42, ppid: 1, cmd: path.join(p, 'debug', 'ffu') }];
   assert.deepEqual((await plan(root, { ...FLOOR, settings, procs: run })).items, [], 'a program runs from it');
+  assert.equal((await plan(root, { ...FLOOR, settings })).items.length, 1, 'the program ended');
 });
 
 test('w10337: what counts as a slot target, and a folder without any sign of cargo stays and is named', async (t) => {
@@ -64,6 +67,67 @@ test('w10337: what counts as a slot target, and a folder without any sign of car
   fs.writeFileSync(path.join(p, 'compat-base', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
   assert.ok(isSlotCargoTarget(p), 'only the script\'s own build is in it');
   assert.equal(isSlotCargoTarget(path.join(root, 'none')), false);
+});
+
+test('w10337: warn removes no stale units, incremental cache or nested target of it, and names what `on` takes', async (t) => {
+  const inUse = ['ffa-cbb75b1e'];
+  const taken = new Set<string>();
+  for (const stale of [true, false]) {
+    const { root, p } = slot1(t, { holder: 'cbb75b1e' });
+    if (stale) unitTargetWithIncremental(root, 'slot1', 5000);
+    const inc = path.join(p, 'debug', 'incremental', 'ffu_sim-3333333333333333');
+    const nested = path.join(p, 'compat-base');
+    fs.mkdirSync(inc, { recursive: true });
+    fs.mkdirSync(path.join(nested, 'release'), { recursive: true });
+    fs.writeFileSync(path.join(inc, 'dep-graph.bin'), Buffer.alloc(5000));
+    fs.writeFileSync(path.join(nested, 'CACHEDIR.TAG'), TAG);
+    fs.rmSync(path.join(p, 'CACHEDIR.TAG'), { force: true });
+    const old = (NOW - 2 * 3600_000) / 1000;
+    for (const f of [path.join(inc, 'dep-graph.bin'), inc, path.dirname(inc), path.join(nested, 'CACHEDIR.TAG'), path.join(nested, 'release'), nested, path.join(p, 'debug'), p]) fs.utimesSync(f, old, old);
+    const test_bin = { pid: 77, ppid: 1, name: 'ffu_sim-1', cmd: path.join(p, 'debug', 'deps', 'ffu_sim-1') };
+    for (const [held, busy] of [[true, false], [true, true], [false, false]])
+      for (const scope of [undefined, 'ffu-slots-sweep', 'ffu-busy-retry', 'cargo-cap'] as const) {
+        const o = {
+          low: true,
+          procs: busy ? [...procs, test_bin] : procs,
+          ...(scope ? { scope } : {}),
+          ...(scope === 'ffu-busy-retry' ? { slots: ['slot1'] } : {}),
+          ...(held ? { inUse: inUse.map((d) => path.join(root, 'tmp', d)) } : {}),
+        };
+        const leg = [stale, held, busy, scope].join();
+        const run = (mode: string) => plan(root, { ...o, settings: { ffuNestedTargetMode: 'on', ffuUntaggedTargetMode: mode } });
+        const on = await run('on');
+        const warn = await run('warn');
+        assert.deepEqual(warn.items.filter((i) => rel(root, i.path).startsWith('ffu-sandboxes/slot1/target')), [], leg);
+        for (const i of on.items) {
+          taken.add(`${path.relative(p, i.path) || 'target'}${i.members ? ' sweep' : ''}`);
+          for (const m of i.members ?? []) if ([nested, path.dirname(inc)].includes(m)) taken.add(`sweep with ${path.relative(p, m)}`);
+          // The busy retry's plan has no listing, for any rule; the passes name it.
+          if (scope !== 'ffu-busy-retry') assert.ok(warn.listed!.some((l) => l.path === i.path && /warn-only \(ffuUntaggedTargetMode/.test(l.why)), `${leg}: ${i.path}`);
+        }
+      }
+  }
+  // The control (the whole target is the test above's): `on` does take each kind, alone and joined to a sweep, so the empty plans above say something.
+  for (const k of ['target sweep', 'compat-base', 'debug/incremental', 'sweep with compat-base', 'sweep with debug/incremental']) assert.ok(taken.has(path.normalize(k)), `${k} not in ${[...taken].join('; ')}`);
+});
+
+test('w10337: warn judges the machine\'s one warm target as `on` would', async (t) => {
+  const { root, p } = slot1(t);
+  const o = { low: true, procs };
+  const settings = { ffuSlotLowMode: 'trim', ffuSlotTargetCapGB: 1e-9 };
+  const on = await plan(root, { ...o, settings: { ...settings, ffuUntaggedTargetMode: 'on' } });
+  const warn = await plan(root, { ...o, settings: { ...settings, ffuUntaggedTargetMode: 'warn' } });
+  assert.ok(on.items.length && !on.items.some((i) => i.path === p && !i.members), 'kept as the one warm target');
+  assert.deepEqual(warn.listed!.filter((l) => /ffuUntaggedTargetMode/.test(l.why)).map((l) => l.path), on.items.map((i) => i.path));
+});
+
+test('w10337: the low-disk notice does not call an unjudged target a warm cache', async (t) => {
+  const { root } = slot1(t);
+  for (const mode of ['off', 'warn']) {
+    const held = (await plan(root, { ...FLOOR, settings: { ffuUntaggedTargetMode: mode } })).held!.map((h) => ({ ...h, bytes: 21 * 1024 ** 3 }));
+    assert.equal(held.length, 1);
+    assert.doesNotMatch(describeShortfall({ removed: 0, freedBytes: 0, freeBytes: 14 * 1024 ** 3, softFreeGB: 20, held } as unknown as Parameters<typeof describeShortfall>[0]), /must NOT be trimmed/);
+  }
 });
 
 test('w10337: the switch', () => {
