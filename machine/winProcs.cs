@@ -2,6 +2,7 @@
 // (WmiPrvSE) burned about half a core on BEAST answering six daemons. Built by machine/csHelper.ts into <appDir>\bin.
 //   ffprocs procs    {"procs":[{"pid":1,"ppid":0,"name":"a.exe","cmd":"a.exe -x"},...]}
 //   ffprocs commit   <committed bytes> <commit limit bytes>
+//   ffprocs ioprio <0|1|2> <pid>...   <space-separated pids set>
 // Exit 0 only when the whole answer was written; anything else says why on stderr and the caller asks WMI instead.
 using System;
 using System.IO;
@@ -10,7 +11,9 @@ using System.Text;
 
 static class FfProcs {
   const int SystemProcessInformation = 5;
+  const int ProcessIoPriority = 33;
   const int ProcessCommandLineInformation = 60;
+  const uint PROCESS_SET_INFORMATION = 0x0200;
   const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
   const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
 
@@ -18,6 +21,8 @@ static class FfProcs {
   static extern int NtQuerySystemInformation(int what, IntPtr buf, int size, out int need);
   [DllImport("ntdll.dll")]
   static extern int NtQueryInformationProcess(IntPtr process, int what, IntPtr buf, int size, out int need);
+  [DllImport("ntdll.dll")]
+  static extern int NtSetInformationProcess(IntPtr process, int what, ref int val, int size);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -34,8 +39,12 @@ static class FfProcs {
 
   static int Main(string[] args) {
     try {
-      string answer = args.Length == 1 && args[0] == "procs" ? Procs() : args.Length == 1 && args[0] == "commit" ? Commit() : null;
-      if (answer == null) throw new Exception("usage: ffprocs procs|commit");
+      string answer =
+        args.Length == 1 && args[0] == "procs" ? Procs() :
+        args.Length == 1 && args[0] == "commit" ? Commit() :
+        args.Length >= 3 && args[0] == "ioprio" ? IoPrio(args) :
+        null;
+      if (answer == null) throw new Exception("usage: ffprocs procs|commit|ioprio <0|1|2> <pid>...");
       byte[] bytes = new UTF8Encoding(false).GetBytes(answer + "\n");
       using (Stream o = Console.OpenStandardOutput()) o.Write(bytes, 0, bytes.Length);
       return 0;
@@ -43,6 +52,30 @@ static class FfProcs {
       Console.Error.WriteLine(e.Message);
       return 1;
     }
+  }
+
+  // w11403: set ProcessIoPriority (0 very low, 1 low, 2 normal) on same-user processes; prints space-separated pids set.
+  static string IoPrio(string[] args) {
+    int prio;
+    if (!int.TryParse(args[1], out prio) || prio < 0 || prio > 2)
+      throw new Exception("usage: ffprocs ioprio <0|1|2> <pid>...");
+    StringBuilder o = new StringBuilder();
+    for (int i = 2; i < args.Length; i++) {
+      int pid;
+      if (!int.TryParse(args[i], out pid) || pid <= 4) continue;
+      IntPtr h = OpenProcess(PROCESS_SET_INFORMATION, false, pid);
+      if (h == IntPtr.Zero) continue;
+      try {
+        int p = prio;
+        if (NtSetInformationProcess(h, ProcessIoPriority, ref p, 4) == 0) {
+          if (o.Length > 0) o.Append(' ');
+          o.Append(pid);
+        }
+      } finally {
+        CloseHandle(h);
+      }
+    }
+    return o.ToString();
   }
 
   static string Commit() {
