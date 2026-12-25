@@ -516,3 +516,40 @@ test('w11250: a look that downloads nothing and is cut off does not stop the dow
   assert.equal(cut, 1);
   await assert.rejects(c.remove(git), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
 });
+
+test('w11440: a branch that moves an ignore = all submodule and moves it back keeps the folder', async (t) => {
+  const c = shallow(t);
+  const sub = path.join(c.root, 'sub');
+  execFileSync('git', ['init', '-q', '-b', 'main', sub]);
+  const s1 = c.commit(sub, 's1');
+  const s2 = c.commit(sub, 's2');
+  // Put a submodule with `ignore = all` in .gitmodules on main (uninitialized in the clone: no .git/modules).
+  fs.writeFileSync(path.join(c.full, '.gitmodules'), '[submodule "sub"]\n\tpath = sub\n\turl = https://github.com/o/sub.git\n\tignore = all\n');
+  sh(c.full, 'add', '.gitmodules');
+  sh(c.full, 'update-index', '--add', '--cacheinfo', `160000,${s1},sub`);
+  sh(c.full, 'commit', '-q', '-m', 'add sub with ignore = all');
+  sh(c.full, 'push', '-q', 'origin', 'main');
+  // Reset the clone to main, then make a branch that moves `sub` to s2 and back to s1.
+  sh(c.repo, 'fetch', '-q', 'origin', 'main');
+  sh(c.repo, 'checkout', '-q', '-B', 'w11440-sub', 'origin/main');
+  sh(c.repo, 'branch', '-q', '-D', 'w770-work');
+  sh(c.repo, 'update-index', '--cacheinfo', `160000,${s2},sub`);
+  sh(c.repo, 'commit', '-q', '-m', 'move sub to s2');
+  sh(c.repo, 'update-index', '--cacheinfo', `160000,${s1},sub`);
+  sh(c.repo, 'commit', '-q', '-m', 'move sub back to s1');
+  const git = c.withGithub(c.github);
+  await assert.rejects(c.remove(git), (e: Error) => /2 commit\(s\) its remotes do not have now/.test(e.message) && !e.message.includes(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+  // Repo config ignore = all too.
+  sh(c.repo, 'config', 'diff.ignoreSubmodules', 'all');
+  sh(c.repo, 'config', 'submodule.sub.ignore', 'all');
+  await assert.rejects(c.remove(git), (e: Error) => /2 commit\(s\) its remotes do not have now/.test(e.message) && !e.message.includes(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+  // Positive control: a branch that only moved `sub` to s2, when main also moved `sub` to s2 (squash merge), is saved.
+  sh(c.repo, 'reset', '-q', '--hard', 'HEAD~1');
+  sh(c.full, 'update-index', '--cacheinfo', `160000,${s2},sub`);
+  sh(c.full, 'commit', '-q', '-m', 'squash sub to s2');
+  sh(c.full, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(await onlyHere(c.dir, git, over()), []);
+  assert.match(await c.remove(git), /^Deleted/);
+});
