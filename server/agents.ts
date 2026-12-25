@@ -14296,6 +14296,15 @@ ${w.repo ?? ''}
       hint: this.placeNote(newOn, needs, workflows, first, w?.priority, w?.id, ffuCargo && !w?.pair),
       placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, w?.priority, ffuCargo && !w?.pair) : undefined,
     }));
+    // w11141: the checks above and the start below held the loop in one run (0.8 s of a 1.0 s block on 2026-12-25), so others
+    // go first here. The request stays claimed (w10922); the plan and finish check the sandbox, seat, pin and workers again.
+    const wasOpen = !!w && isOpen(w);
+    await new Promise<void>((go) => setImmediate(go));
+    computers.again();
+    const nowW = w && this.store.work.get(w.id);
+    if (wasOpen && !(nowW && isOpen(nowW))) throw new Error(`${w!.id} was closed (${nowW?.status ?? 'gone'}) while this start_agent was under way: nothing was started.`);
+    const awayNow = pinOn ? this.awayProblem(pinOn, nowW) : undefined;
+    if (awayNow) throw new Error(awayNow);
     // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640), never for work
     // that needs only an agent seat, nor under a worker there (w1607). branch (w5278): switched to that one instead.
     // w2548: the request is held (since its checks, w10922) until its worker is linked, and checked again after the wait
