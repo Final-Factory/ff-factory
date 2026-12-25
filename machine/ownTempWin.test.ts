@@ -38,7 +38,10 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   const fenceOf = (o: string, low = true) => ({ exe: exe!, tempRoot: tmp, own: o, sandbox: o === SIB ? boxB : boxA, low });
   for (const o of [OWN, SIB, MATE]) assert.ok(ownTempHolds(fenceOf(o), (l) => rows.push(l)), rows.join('\n'));
   assert.ok(ownTempHolds(fenceOf(OWN, false), (l) => rows.push(l)), `with the Low fence off: ${rows.join('\n')}`);
-  assert.equal(ownTempHolds({ ...fenceOf(OWN), sandbox: path.join(tmp, 'ffa-sib') }, () => undefined), false, 'a sandbox it cannot write is told before the start');
+  // A folder made after the launcher guarded the temp root, that nobody granted (another worker's own folder would be granted: its SID comes from its path).
+  const noBox = path.join(tmp, 'nobox');
+  fs.mkdirSync(noBox);
+  assert.equal(ownTempHolds({ ...fenceOf(OWN), sandbox: noBox }, () => undefined), false, 'a sandbox it cannot write is told before the start');
   const launcher = path.join(kit, 'run.ps1');
   fs.writeFileSync(launcher, USERRUN);
   const lowLauncher = path.join(kit, 'low.ps1');
@@ -84,7 +87,7 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   t('move a file into sibling', 'no', OWN, `echo x> ${own}\\m.txt && move ${own}\\m.txt ${sib}\\m.txt`);
   t('grandchild (node -> cmd) writes sibling', 'no', OWN, `"${node}" ${js('gc.js', `const r=require('child_process').spawnSync('cmd',['/c','echo x> ${path.join(sib, 'g').replace(/\\/g, '\\\\')}'],{encoding:'utf8'});console.log(r.stderr);process.exit(r.status)`)}`);
   t('detached grandchild writes sibling, own', 'ok', OWN, `"${node}" ${js('dt.js', `const c=require('child_process');const s=${JSON.stringify(sib)},o=${JSON.stringify(own)};c.spawn(process.execPath,['-e',"const f=require('fs');try{f.writeFileSync(process.argv[1]+'/det','x')}catch(e){};f.writeFileSync(process.argv[2]+'/det','x')",s,o],{detached:true,stdio:'ignore'}).unref();setTimeout(()=>{const f=require('fs');process.exit(f.existsSync(o+'/det')&&!f.existsSync(s+'/det')?0:1)},4000)`)}`);
-  t('node named pipe', 'ok', OWN, `"${node}" ${js('pipe.js', `const n=require('net');const p='\\\\\\\\.\\\\pipe\\\\ffprobe'+process.pid;n.createServer(c=>c.pipe(c)).listen(p,()=>{const c=n.connect(p);c.write('hi');c.on('data',d=>{console.log(String(d));process.exit(0)})});setTimeout(()=>process.exit(3),8000)`)}`);
+  t('node named pipe', 'ok', OWN, `"${node}" ${js('pipe.js', `const n=require('net');const p='\\\\\\\\.\\\\pipe\\\\ffprobe'+process.pid;n.createServer(c=>c.pipe(c)).listen({path:p},()=>{const c=n.connect(p);c.write('hi');c.on('data',d=>{console.log(String(d));process.exit(0)})});setTimeout(()=>process.exit(3),8000)`)}`);
   t('node tcp loopback', 'ok', OWN, `"${node}" -e "const n=require('net');n.createServer(c=>c.pipe(c)).listen(0,'127.0.0.1',function(){const c=n.connect(this.address().port,'127.0.0.1');c.write('hi');c.on('data',()=>process.exit(0))})"`);
   t('npm version', 'ok', OWN, `npm --version`);
   const bash = path.join(git, 'bin', 'bash.exe');

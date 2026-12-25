@@ -334,7 +334,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
 // w11479 (no bump): `pr_clash` on `rpc` (daemon to portal): ff-pr merge's clash check. An older portal answers "not available to
 // this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
-const DECIDED = { protocol: 9, fingerprint: 'bf4d34c96df01056' };
+// w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
+// to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '70625c61a159affa' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
