@@ -55,7 +55,8 @@ import { ciFreshRecheckMaxOf } from './freshBeforeMerge.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
-import { parseNightlyReport } from './nightlyRules.ts';
+import { nightlyDevChatText, parseNightlyReport } from './nightlyRules.ts';
+import { postAsMax } from './ffboxPost.ts';
 import { parseEscalation } from './escalationRules.ts';
 import { benchText, holdReason } from './placement.ts';
 import { groupIntake } from '../shared/intake.ts';
@@ -4664,10 +4665,38 @@ const server = http.createServer(async (req, res) => {
       nightlyAt = Date.now();
       blockerWatch.kick();
       // Every night is recorded, its regressions filed while the intake is on (w864); `recorded` says which night.
+      const shouldPost = intake.shouldPostNightlyDevChat(parsed.report);
       const results = intake.onNightly(parsed.report);
       const recorded = intake.nightLabel(parsed.report.date);
-      if (!results) return send(res, 200, { enabled: false, recorded, note: 'the nightly intake is off (config intake.nightly.enabled)' });
-      return send(res, 200, { enabled: true, recorded, results });
+      // w11425: post current night's TL;DR to #dev-chat as Max through FFBox so labs need no Discord bot token.
+      let devChat: { posted: boolean; link?: string; error?: string; skipped?: string } | undefined;
+      if (shouldPost && providers) {
+        try {
+          const posted = await postAsMax(
+            providers,
+            {
+              channel: 'dev_chat',
+              text: nightlyDevChatText(parsed.report),
+              key: `nightly:${parsed.report.date}`,
+              by: `nightly:${parsed.report.lab}`,
+            },
+            undefined,
+            () => new Date(),
+            { askMs: 10_000, budgetMs: 15_000, pauseMs: 1_500, sleep },
+          );
+          intake.markNightlyDevChatPosted(parsed.report.date);
+          const link = /https:\/\/discord\.com\/channels\/\S+/.exec(posted.text)?.[0];
+          devChat = { posted: true, ...(link ? { link } : {}) };
+        } catch (e) {
+          const msg = (e as Error).message;
+          console.warn(`nightly dev_chat post failed for ${parsed.report.date}: ${msg}`);
+          devChat = { posted: false, error: msg.slice(0, 300) };
+        }
+      } else if (!shouldPost) {
+        devChat = { posted: false, skipped: 'already posted or old/recordOnly night' };
+      }
+      if (!results) return send(res, 200, { enabled: false, recorded, ...(devChat ? { devChat } : {}), note: 'the nightly intake is off (config intake.nightly.enabled)' });
+      return send(res, 200, { enabled: true, recorded, ...(devChat ? { devChat } : {}), results });
     }
     // Max's escalations from FFBox (docs/intake.md, "Escalations from Max"): a key minted --scope ffbox, nothing else.
     if (url.pathname === '/api/intake/ffbox' && req.method === 'POST') {
