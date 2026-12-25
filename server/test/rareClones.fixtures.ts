@@ -1,10 +1,10 @@
 /** w11008: the repositories the rare clone tests build (w11008RareClones.test.ts, w11008DamagedClones.test.ts). */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { localWorkWhy, unpushedWorkWhy } from '../cleanup.ts';
 import { NO_CONFIG } from '../testGitConfig.ts';
+import { tmpDir } from '../testTmp.ts';
 
 export const REAL = 'Dev <1+dev@users.noreply.github.com>';
 export const TEST = 'test <test@example.com>';
@@ -16,8 +16,7 @@ export const git = (cwd: string, who: string, ...a: string[]) => {
 export const both = [unpushedWorkWhy, localWorkWhy];
 
 export function session(t: { after: (fn: () => void) => void }): string {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w11008-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const root = fs.realpathSync.native(tmpDir('ffw-w11008-', t));
   const s = path.join(root, 'tmp', 'ffa-0a1b2c3d');
   fs.mkdirSync(s, { recursive: true });
   return s;
