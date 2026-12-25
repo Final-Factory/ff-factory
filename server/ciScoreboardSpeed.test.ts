@@ -58,10 +58,12 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
         assert.ok(w.mainHealth.coverage, 'coverage');
         delete w.mainHealth.coverage;
       }
-      // So did w10941 with the held-back time, in the comparison's windows too.
+      // So did w10941 with the held-back time, in the comparison's windows too, and w11419 with the timed-out cause bucket.
       for (const w of [sb.today, sb.prev7d, ...(sb.comparison ? [sb.comparison.before, sb.comparison.after] : [])]) {
         assert.ok('heldBackMin' in w.speed, 'held back');
         delete (w.speed as Partial<typeof w.speed>).heldBackMin;
+        assert.deepEqual(w.mainHealth.byCause['timed-out'], { breaks: 0, runnerHours: 0 }, 'timed-out bucket');
+        delete (w.mainHealth.byCause as Partial<typeof w.mainHealth.byCause>)['timed-out'];
       }
       assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
     }

@@ -19,7 +19,7 @@ This single cheap query returns:
 - **Recent trend markers** and (when `includeRetired: true`) retained history of retired metrics.
 
 Companion queries on `test_history`:
-- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into w10154's 4 classes (`gate did not run the test`, `clash with a newer merge`, `infrastructure`, `flaky`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours ([how a break is counted](#how-a-main-break-is-counted-and-whose-it-is-w10304)).
+- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into 5 classes (`gate did not run the test`, `clash with a newer merge`, `infrastructure`, `flaky`, `ran out of time`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours ([how a break is counted](#how-a-main-break-is-counted-and-whose-it-is-w10304)).
 - `{ "query": "ci_mark", "repo": "ffu", "comparePr": 3006, "reason": "w10154 fast recheck gate" }` — marks a merged change on the trend so its before/after impact can be checked in one click on the portal page or via `ci_scoreboard`.
 - `{ "query": "ci_markers", "repo": "ffu" }` — lists saved trend markers.
 - `{ "query": "sql", "sql": "SELECT ..." }` — ad-hoc read-only SQL over `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` alongside `runs`, `failures`, `tests`, and `main_verdicts`.
@@ -65,8 +65,9 @@ green on every merge while the full batch stays red):
   labeller sets from it counts for a run whose own rerun failed (an `fp` a person or worker set does). The culprit job runs on
   another runner, so a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a
   `python3` that pull request gates put on PATH and main's `test` job did not.
-- **Two counts, side by side** (w10822): `breaks_per_merged_pr_pct` counts every red cause, as before;
-  `merge_breaks_per_merged_pr_pct` leaves out flaky tests and infrastructure. The second is lower because of how it counts, not
+- **A step time-limit hit is its own cause (`ran out of time`), excluded from caused-by-a-merge** (w11419). The collector reads the runner's or GitHub Actions' own time-limit message (`ci_runs.step_timeout`, JSON: never from duration alone), along with the test programs/tests still running when cut off. Consecutive red runs with the same step and same cause collapse into one break unless a green full run lies between them (even when another job had a test that failed and then passed alone). A true hang caused by a merge is not hidden: if the same test or program is cut off in two consecutive runs, or a named test failed before the limit, it stays a real break.
+- **Two counts, side by side** (w10822, w11419): `breaks_per_merged_pr_pct` counts every red cause, as before;
+  `merge_breaks_per_merged_pr_pct` leaves out flaky tests, infrastructure, and step time-limit hits. The second is lower because of how it counts, not
   because main got better: compare each only with itself.
 - **Covered merges** (w10994): both rates above divide by every merge of the window, also those main was not tested with yet, so
   they read low while a batch is still running. The lines "Over covered merges only" give the same break counts over the
