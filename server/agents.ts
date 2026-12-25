@@ -1720,8 +1720,7 @@ export class Agents {
         const work = [...this.workOf(info.id)];
         return clashRpc(args, {
           on: () => clashCheckOn(this.cfg.ciClashCheck),
-          exempt: (repo, pr, headRef) =>
-            this.orchestrators.ciQueuePaused(repo) ? 'the CI queue is paused (a CI hold is on)' : work.some((w) => this.orchestrators.isTrunkFixWork(w, repo, pr, headRef)) ? 'it fixes a red trunk' : undefined,
+          paused: (repo) => this.orchestrators.ciQueuePaused(repo),
           request: work.find((w) => WORK_OPEN.includes(w.status))?.id,
           log: (line) => console.log(line),
         });
