@@ -212,11 +212,13 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
 }
 
 const PATH_KEY = /^path$/i;
+/** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
+const MACHINE_SWITCH = /^FF_ABANDONED_GIT$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
 
 /**
  * A child's environment from its parent's (review F12; w8946 sharedRoot):
- * - Light child: nothing that names the parent's root or its own settings (no FF_*, no CLAUDE_CONFIG_DIR, PATH without parent root).
+ * - Light child: nothing that names the parent's root or its own settings (no FF_* but MACHINE_SWITCH, no CLAUDE_CONFIG_DIR, PATH without parent root).
  * - Full-profile sharedRoot child: strips per-daemon/per-session FF_* and TMP/TEMP/TMPDIR while keeping PATH and tool env vars intact.
  */
 export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: string, platform: NodeJS.Platform = process.platform, sharedRoot = false): Record<string, string> {
@@ -233,7 +235,7 @@ export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: 
   const inParent = (v: string) => v.length > 0 && (path.isAbsolute(v) || /^[A-Za-z]:[\\/]/.test(v)) && inside(v, parentRoot, platform);
   for (const [k, v] of Object.entries(env)) {
     if (typeof v !== 'string') continue;
-    if (/^FF_/i.test(k) || /^CLAUDE_CONFIG_DIR$/i.test(k)) continue;
+    if ((/^FF_/i.test(k) && !MACHINE_SWITCH.test(k)) || /^CLAUDE_CONFIG_DIR$/i.test(k)) continue;
     const parts = v.split(delim);
     if (PATH_KEY.test(k)) {
       out[k] = parts.filter((p) => !inParent(p)).join(delim);

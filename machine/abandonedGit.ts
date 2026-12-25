@@ -86,6 +86,15 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
   return procs.filter((p) => own(p) && starterGone(p, new Set())).map((p) => ({ pid: p.pid, startedAt: facts.get(p.pid)!.startedAt!, sub: readingGit(p)!, cmd: p.cmd }));
 }
 
+/**
+ * Why a daemon does not look at all, or undefined when it does. `leftovers: false` is no reason: the daemons of other projects run
+ * with it (machine/childDaemons.ts, worker.ts --no-cleanup) because the leftover reaper acts on the whole computer. This finder takes only git
+ * marked with its own daemon's install folder. Daemons that share one folder (fullChildConfig) both look; each keeps what the other still runs.
+ */
+export function abandonedGitNotLooked(cfg: { root?: string }): string | undefined {
+  return cfg.root ? undefined : 'this daemon has no install folder, so its git carries no mark';
+}
+
 export interface AbandonedGitDeps {
   platform: UnityPlatform;
   root: string;
