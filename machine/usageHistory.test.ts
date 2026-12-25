@@ -34,6 +34,7 @@ test('w9691: parseWinUsageOut parses drives, disk I/O, thermal zones, terminal c
     'therm|\\_TZ.THRM|345.15|100|0',
     'therm|\\_TZ.TZ01|358.65|80|2',
     'terms|4|1',
+    'conprocs|1328|146',
     `proc|1001|rustc.exe|320.5|2147483648|rustc.exe --crate-name ffu --token ${fakeTok}`,
     'proc|1002|Unity.exe|45.0|8589934592|Unity.exe -batchmode -projectPath ' + 'x'.repeat(200),
     'proc|1003|node.exe|12.0|536870912|node.exe machine/daemon.ts',
@@ -42,6 +43,8 @@ test('w9691: parseWinUsageOut parses drives, disk I/O, thermal zones, terminal c
   const parsed = parseWinUsageOut(out);
   assert.equal(parsed.visibleTerminals, 4);
   assert.equal(parsed.visibleConsoles, 1);
+  assert.equal(parsed.openConsoleProcs, 1328);
+  assert.equal(parsed.conhostProcs, 146);
   assert.equal(parsed.disks?.length, 2);
   const f = parsed.disks?.find((d) => d.drive === 'F:');
   assert.ok(f);

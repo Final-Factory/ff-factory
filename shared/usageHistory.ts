@@ -115,6 +115,10 @@ export interface UsageSample {
   visibleTerminals?: number;
   /** Visible classic Windows console windows (`ConsoleWindowClass`). */
   visibleConsoles?: number;
+  /** Total `OpenConsole.exe` processes on Windows (w11317). */
+  openConsoleProcs?: number;
+  /** Total `conhost.exe` processes on Windows (w11317). */
+  conhostProcs?: number;
 }
 
 const cleanStr = (v: unknown, max: number): string | undefined => {
@@ -314,6 +318,8 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
   const daemon = sanitizeDaemon(o.daemon);
   const visibleTerminals = int(o.visibleTerminals, 0, 10_000);
   const visibleConsoles = int(o.visibleConsoles, 0, 10_000);
+  const openConsoleProcs = int(o.openConsoleProcs, 0, 100_000);
+  const conhostProcs = int(o.conhostProcs, 0, 100_000);
 
   return {
     at: new Date(Date.parse(o.at)).toISOString(),
@@ -335,6 +341,8 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     ...(daemon ? { daemon } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
+    ...(openConsoleProcs !== undefined ? { openConsoleProcs } : {}),
+    ...(conhostProcs !== undefined ? { conhostProcs } : {}),
   };
 }
 
@@ -379,8 +387,20 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
     });
     parts.push(`therm ${th.join(' ')}`);
   }
-  if (s.visibleTerminals !== undefined || s.visibleConsoles !== undefined) {
-    parts.push(`terms wt=${s.visibleTerminals ?? 0}${s.visibleConsoles ? ` con=${s.visibleConsoles}` : ''}`);
+  if (
+    s.visibleTerminals !== undefined ||
+    s.visibleConsoles !== undefined ||
+    s.openConsoleProcs !== undefined ||
+    s.conhostProcs !== undefined
+  ) {
+    const tp: string[] = [];
+    if (s.visibleTerminals !== undefined || s.visibleConsoles !== undefined) {
+      tp.push(`wt=${s.visibleTerminals ?? 0}`);
+      if (s.visibleConsoles) tp.push(`con=${s.visibleConsoles}`);
+    }
+    if (s.openConsoleProcs !== undefined) tp.push(`oc=${s.openConsoleProcs}`);
+    if (s.conhostProcs !== undefined) tp.push(`ch=${s.conhostProcs}`);
+    parts.push(`terms ${tp.join(' ')}`);
   }
   if (s.agents) {
     parts.push(`agents ${s.agents.midTurn}/${s.agents.active}`);

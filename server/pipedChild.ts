@@ -100,7 +100,7 @@ class ThreadChild extends EventEmitter implements PipedChild {
           })
         : null;
     countSpawn(exe);
-    carrier.postMessage({ start: { exe, args, ...o, env: { ...(o.env ?? process.env) } } });
+    carrier.postMessage({ start: { exe, args, windowsHide: true, ...o, env: { ...(o.env ?? process.env) } } });
     if (!signal) return;
     const abort = () => {
       if (this.exited) return;
@@ -166,6 +166,7 @@ export function startPiped(exe: string, args: string[], env: NodeJS.ProcessEnv):
  * (a command-line tool, which may end at once; a test; the portal's helper process mode).
  */
 export function startProgram(exe: string, args: string[], o: ProgramOptions): PipedChild {
-  if (spawnMode() === 'thread') return new ThreadChild(exe, args, o);
-  return spawn(exe, args, o) as PipedChild;
+  const opts: ProgramOptions = { windowsHide: true, ...o };
+  if (spawnMode() === 'thread') return new ThreadChild(exe, args, opts);
+  return spawn(exe, args, opts) as PipedChild;
 }

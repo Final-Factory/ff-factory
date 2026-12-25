@@ -23,6 +23,7 @@ import { checkFfuSlotGitWrite } from './ffuSlotGitGuard.ts';
 import { heldSlots, readSlotState, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
+import { checkWinDetachedConsole } from './winDetachedConsoleGuard.ts';
 import { checkChecksRead, checkTimedSleep } from './waitGuard.ts';
 import { checkFlakyRerun, type MachineDropReader, type RerunReader } from './rerunGuard.ts';
 import { checkSearchTool, checkWholeDiskSearch, type WholeDiskContext } from './wholeDiskSearch.ts';
@@ -419,6 +420,8 @@ export function sandboxGuard(opts: {
         (opts.timedAsk ? checkTimedAsk(cmd, opts.timedAsk()) : undefined) ??
         // w3731: no bench ticket under nohup, setsid, disown or & (server/benchDetachGuard.ts): run_in_background instead.
         checkDetachedBench(cmd) ??
+        // w11317: no DETACHED_PROCESS (0x8) without CREATE_NO_WINDOW (0x08000000) on Windows (leaks OpenConsole.exe -Embedding).
+        checkWinDetachedConsole(cmd) ??
         checkWholeDiskSearch(cmd, disk(input.cwd || opts.sandboxPath)) ??
         (opts.workerRoot ? checkOutsideRootDelete(cmd, { root: opts.workerRoot, cwd: input.cwd || opts.sandboxPath, allow: [opts.sandboxPath], saveTag }) : undefined) ??
         (tool === 'PowerShell' && opts.workerRoot ? checkGitBashPathInPowerShell(cmd, opts.workerRoot) : undefined) ??

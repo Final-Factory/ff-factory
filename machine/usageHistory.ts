@@ -171,6 +171,11 @@ export function winUsageScript(statePath?: string, selfPid?: number): string {
     '    [PSCustomObject]@{ pid = $id; name = $_.Name; cpu = $c; rss = [double]$_.WorkingSetSize; cmd = $_.CommandLine }',
     '  })',
     '}',
+    'if ($procs.Count) {',
+    "  $oc = @($procs | Where-Object { $_.name -ieq 'OpenConsole.exe' }).Count",
+    "  $ch = @($procs | Where-Object { $_.name -ieq 'conhost.exe' }).Count",
+    '  "conprocs|$oc|$ch"',
+    '}',
     '$seen = @{}',
     'foreach ($x in ($procs | Sort-Object cpu -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
     'foreach ($x in ($procs | Sort-Object rss -Descending | Select-Object -First 8)) { $seen[$x.pid] = $x }',
@@ -191,6 +196,9 @@ export interface PlatformProbeData {
   topRam?: UsageProc[];
   visibleTerminals?: number;
   visibleConsoles?: number;
+  /** w11317: total `OpenConsole.exe` and `conhost.exe` processes from the same process table. */
+  openConsoleProcs?: number;
+  conhostProcs?: number;
   /** w9235: the daemon's cumulative count of I/O operations that are neither read nor write (Windows). */
   selfOtherOps?: number;
 }
@@ -202,6 +210,8 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
   const procs: UsageProc[] = [];
   let visibleTerminals: number | undefined;
   let visibleConsoles: number | undefined;
+  let openConsoleProcs: number | undefined;
+  let conhostProcs: number | undefined;
   let selfOtherOps: number | undefined;
 
   const getDisk = (drive: string) => {
@@ -258,6 +268,11 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
       const con = Number(parts[2]);
       if (Number.isInteger(wt) && wt >= 0) visibleTerminals = wt;
       if (Number.isInteger(con) && con >= 0) visibleConsoles = con;
+    } else if (kind === 'conprocs' && parts.length >= 3) {
+      const oc = Number(parts[1]);
+      const ch = Number(parts[2]);
+      if (Number.isInteger(oc) && oc >= 0) openConsoleProcs = oc;
+      if (Number.isInteger(ch) && ch >= 0) conhostProcs = ch;
     } else if (kind === 'self' && parts.length === 2) {
       const n = Number(parts[1]);
       if (parts[1] && Number.isInteger(n) && n >= 0) selfOtherOps = n;
@@ -289,6 +304,8 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
     ...(topRam.length ? { topRam } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
+    ...(openConsoleProcs !== undefined ? { openConsoleProcs } : {}),
+    ...(conhostProcs !== undefined ? { conhostProcs } : {}),
     ...(selfOtherOps !== undefined ? { selfOtherOps } : {}),
   };
 }
@@ -721,5 +738,7 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
     ...(daemon ? { daemon } : {}),
     ...(plat.visibleTerminals !== undefined ? { visibleTerminals: plat.visibleTerminals } : {}),
     ...(plat.visibleConsoles !== undefined ? { visibleConsoles: plat.visibleConsoles } : {}),
+    ...(plat.openConsoleProcs !== undefined ? { openConsoleProcs: plat.openConsoleProcs } : {}),
+    ...(plat.conhostProcs !== undefined ? { conhostProcs: plat.conhostProcs } : {}),
   };
 }
