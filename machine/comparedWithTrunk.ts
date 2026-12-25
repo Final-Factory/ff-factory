@@ -18,40 +18,52 @@ const RULE = 'c1';
 /** A change that reached the trunk under another name leaves the paths as they were, so "not in it" is worked out again after this long. */
 export const UNSAVED_MS = 7 * 24 * 60 * 60_000;
 
-/** `<digest of the inputs>` to the answer and when it was found, oldest first. */
+/** `<commit> <digest of the inputs>` to the answer and when it was found, the longest unused first. */
 const answers = new Map<string, { inTrunk: boolean; at: number }>();
+/** The commits an answer was ever kept for. */
+const commits = new Set<string>();
 let kept: string | undefined;
 let keeping: Promise<void> = Promise.resolve();
 /** Resolves once every answer so far is in the file, or could not be written. */
 export const comparedKept = (): Promise<void> => keeping;
 
-const add = (inputs: string, inTrunk: boolean, at: number): void => {
-  answers.delete(inputs);
-  answers.set(inputs, { inTrunk, at });
+const add = (key: string, inTrunk: boolean, at: number): void => {
+  answers.delete(key);
+  answers.set(key, { inTrunk, at });
+  commits.add(key.split(' ')[0]!);
   for (const k of answers.keys()) {
     if (answers.size <= REMEMBERED) break;
     answers.delete(k);
   }
 };
-const line = (inputs: string, inTrunk: boolean, at: number): string => `${RULE} ${inputs} ${inTrunk ? 'in' : 'out'} ${at}`;
+const line = (key: string, inTrunk: boolean, at: number): string => `${RULE} ${key} ${inTrunk ? 'in' : 'out'} ${at}`;
 
-export function rememberCompared(inputs: string, inTrunk: boolean, now = Date.now()): void {
-  add(inputs, inTrunk, now);
+export function rememberCompared(sha: string, digest: string, inTrunk: boolean, now = Date.now()): void {
+  const key = `${sha} ${digest}`;
+  add(key, inTrunk, now);
   const file = kept;
   if (!file) return;
   // Starts with a line end too, so a line that a crash cut off spoils no other.
-  keeping = keeping.then(() => fs.promises.appendFile(file, `\n${line(inputs, inTrunk, now)}\n`)).catch(() => undefined);
+  keeping = keeping.then(() => fs.promises.appendFile(file, `\n${line(key, inTrunk, now)}\n`)).catch(() => undefined);
 }
 
-/** The answer kept for these inputs, or undefined when they are to be compared. */
-export function comparedBefore(inputs: string, now = Date.now()): boolean | undefined {
-  const a = answers.get(inputs);
-  return !a || (!a.inTrunk && Math.abs(now - a.at) > UNSAVED_MS) ? undefined : a.inTrunk;
+/** The answer kept for the commit with these inputs, or undefined when it is to be compared. */
+export function comparedBefore(sha: string, digest: string, now = Date.now()): boolean | undefined {
+  const key = `${sha} ${digest}`;
+  const a = answers.get(key);
+  if (!a || (!a.inTrunk && Math.abs(now - a.at) > UNSAVED_MS)) return undefined;
+  answers.delete(key);
+  answers.set(key, a);
+  return a.inTrunk;
 }
+
+/** Whether the commit was compared before, whatever its inputs were then. */
+export const comparedEver = (sha: string): boolean => commits.has(sha);
 
 /** Forgets all, and which file it was kept in. */
 export const forgetCompared = (): void => {
   answers.clear();
+  commits.clear();
   kept = undefined;
 };
 
@@ -66,7 +78,7 @@ export function keepComparedIn(file: string): void {
   }
   const all = text.split('\n').filter(Boolean);
   for (const l of all) {
-    const m = /^(\S+) ([0-9a-f]{64}) (in|out) (\d{1,15})$/.exec(l);
+    const m = /^(\S+) ([0-9a-f]{40,64} [0-9a-f]{64}) (in|out) (\d{1,15})$/.exec(l);
     if (m?.[1] === RULE) add(m[2]!, m[3] === 'in', Number(m[4]));
   }
   if (all.length <= REMEMBERED) return;
@@ -113,8 +125,9 @@ export function inputsIn(repo: string, git: GitRun): InputsOf {
     // With several, git merges them first, and what that gives is not looked at here.
     if (base.code !== 0 || !/^[0-9a-f]{40,64}$/.test(base.stdout.trim())) return undefined;
     const own = await git(repo, ['rev-list', sha, '--not', trunk], local);
+    if (own.code !== 0) return undefined;
     const changed = await git(repo, [...quoted, 'diff-tree', '-r', '--no-renames', '--no-abbrev', '--ignore-submodules=dirty', base.stdout.trim(), sha], local);
-    if (own.code !== 0 || changed.code !== 0) return undefined;
+    if (changed.code !== 0) return undefined;
     const at = await filesOf(trunk);
     if (!at) return undefined;
     const hash = createHash('sha256').update([sha, base.stdout.trim(), own.stdout.trim()].join('\n'));

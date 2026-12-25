@@ -143,9 +143,9 @@ const pushedRef = (ref: string): boolean => /^refs\/heads\/./.test(ref) || /^ref
 
 /**
  * Whether a branch or pull request in `refs` (ref to commit, as `ls-remote` listed them just now) of `slug` holds commit `sha`.
- * `tip` is the one that shows it. `also` are refs to compare with beside those of its pull requests, which are left out without `pullsToo`. `why`: GitHub could not be asked, so nothing is known.
+ * `tip` is the one that shows it. `also` are refs to compare with beside those of its pull requests, which are left out without `pullsToo`; a function is called only when GitHub is asked. `why`: GitHub could not be asked, so nothing is known.
  */
-export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: Map<string, string>, also: string[], pullsToo = true): Promise<{ saved: true; tip: string; why?: undefined } | { saved: false; why?: string }> {
+export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: Map<string, string>, also: string[] | (() => Promise<string[]>), pullsToo = true): Promise<{ saved: true; tip: string; why?: undefined } | { saved: false; why?: string }> {
   if (!/^[0-9a-f]{40}$/.test(sha)) return { saved: false };
   for (const [ref, tip] of refs) if (pushedRef(ref) && (tip === sha || ancestors.has(`${sha} ${tip}`))) return { saved: true, tip };
   const pulls: GithubAnswer = pullsToo ? await ask(`repos/${slug}/commits/${sha}/pulls?per_page=20`) : { status: 200, body: [] };
@@ -160,7 +160,7 @@ export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: 
     if (tip && pushedRef(ref) && /^[0-9a-f]{40}$/.test(tip) && tips.size < MAX_TIPS) tips.add(tip);
   };
   for (const p of pulls.body.map(obj)) if (Number.isInteger(p.number)) compareWith(`refs/pull/${p.number as number}/head`);
-  for (const ref of also) compareWith(ref);
+  for (const ref of typeof also === 'function' ? await also() : also) compareWith(ref);
   for (const tip of tips) {
     // One commit a page, and the second page: the answer's own fields are the same and it lists no files.
     const r = await ask(`repos/${slug}/compare/${tip}...${sha}?per_page=1&page=2`);

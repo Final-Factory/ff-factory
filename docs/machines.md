@@ -2582,8 +2582,7 @@ takes such work".
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
     further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
     A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
-    holds which commit is read from one list of its commits. Nothing a comparison found is kept for the next check:
-    the default branch may have taken the change back since. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
+    holds which commit is read from one list of its commits. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
     ffu's row number scan (`tools/row_numbers.py --prs`) keeps the head of every open pull request at `refs/ffu-numbers/pr/<number>`, and
     those refs stay so that the next scan downloads only what is new (w11492). Such a commit is first compared with that pull request's
     head as listed now: `commits/<sha>/pulls` names none for a closed one. After a rebase no ref holds it, and it is left out as
@@ -2599,10 +2598,13 @@ takes such work".
     of commits ran out of its 5 minutes, and the next one began with the same ones. `machine/comparedWithTrunk.ts` keeps each
     answer for what it was worked out from: the commit, the one commit where it left the default branch, its commits that branch
     lacks, and what the branch holds at each path the commit changed. A check reads these anew from the default branch the remote
-    lists at that moment. So the branch may move on elsewhere, and a change it took back, or a forced branch, is compared again.
+    lists at that moment. So the branch may move on elsewhere, and a change it took back, or a forced branch, is compared again
+    (but not a deletion whose file came back under another name: no content is at stake).
     "It is in there" is not kept when the branch has a changed file under another name; "it is not" is worked out again after 7 days;
-    what git could not tell, and a commit with several merge bases, is never kept. The daemon keeps the last 5,000 in `compared-with-trunk.txt`, beside
+    what git could not tell, and a commit with several merge bases, is never kept. The daemon keeps the last 5,000 used in `compared-with-trunk.txt`, beside
     `saved-on-github.txt`. After a change to the comparison itself, change `RULE` there, which voids the older answers.
+    A check that ran out of time but compared a commit for the first time says "asked again later", as when GitHub is still to be asked.
+    Which of the clone's refs hold a commit GitHub is asked about is read from one list of its commits, not with `for-each-ref --contains`, which took 3 s for each of them in a clone with 3,000 branches.
     Tests: `server/w11527ComparedKept.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

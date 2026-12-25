@@ -5,9 +5,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { comparedBefore, comparedKept, forgetCompared, keepComparedIn, rememberCompared, UNSAVED_MS } from '../machine/comparedWithTrunk.ts';
+import { comparedBefore, comparedEver, comparedKept, forgetCompared, keepComparedIn, rememberCompared, UNSAVED_MS } from '../machine/comparedWithTrunk.ts';
 import { LIGHT_DIR, onlyHere, type GitRun } from '../machine/lightFolders.ts';
-import { forgetAncestors } from '../machine/onGithub.ts';
+import { forgetAncestors, type AskGithub } from '../machine/onGithub.ts';
+import { GITHUB_LATER } from '../shared/folderState.ts';
 import { run } from './proc.ts';
 
 beforeEach(() => {
@@ -56,22 +57,25 @@ function folder(t: { after: (f: () => void) => void }) {
     return write(repo, files);
   };
   const compared: string[] = [];
+  const ran: string[][] = [];
   let failing = '';
   let onSecond = (): void => {};
   const git: GitRun = async (cwd, a, env) => {
+    ran.push(a);
     if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' };
     if (a.includes('merge-tree') && compared.push(a.at(-1)!) === 2) onSecond();
     if (failing && a.includes(failing)) return { code: 128, stdout: '', stderr: 'fatal: the remote end hung up' };
     return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   };
   /** One check: what it found, and the commits it compared. */
-  const check = async (until?: number) => {
+  const check = async (until?: number, github?: AskGithub) => {
     compared.length = 0;
-    const g: GitRun = until === undefined ? git : Object.assign((...x: Parameters<GitRun>) => git(...x), { until });
+    ran.length = 0;
+    const g: GitRun = Object.assign((...x: Parameters<GitRun>) => git(...x), { ...(until === undefined ? {} : { until }), ...(github ? { github } : {}) });
     const found = await onlyHere(dir, g, { files: [], commits: [], commitCount: 0, made: [] });
     return { found: found.join('; '), compared: [...new Set(compared)] };
   };
-  return { root, bare, full, repo, trunk, branch, check, compared, fail: (arg: string) => (failing = arg), atSecond: (f: () => void) => (onSecond = f) };
+  return { root, bare, full, repo, trunk, branch, check, ran, fail: (arg: string) => (failing = arg), atSecond: (f: () => void) => (onSecond = f) };
 }
 const left = (n: number) => new RegExp(`(^|\\D)${n} commit\\(s\\) its remotes do not have now`);
 
@@ -98,16 +102,18 @@ test('w11527: checks that run out of time go on where the one before stopped, un
   const c = folder(t);
   for (let i = 0; i < 6; i++) c.branch(`saved${i}`, { [`f${i}`]: `${i}\n` });
   c.trunk(Object.fromEntries([0, 1, 2, 3, 4, 5].map((i) => [`f${i}`, `${i}\n`])), 'squash of all');
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  c.atSecond(() => t.mock.timers.setTime(Date.now() + 2 * 60_000));
+  const now = performance.now.bind(performance);
+  let ahead = 0;
+  t.mock.method(performance, 'now', () => now() + ahead);
+  c.atSecond(() => (ahead += 60 * 60_000));
   const seen: string[] = [];
   let last = '';
   for (let i = 0; i < 3; i++) {
     c.trunk({ moving: `${i}\n` });
-    const r = await c.check(Date.now() + 60_000);
+    const r = await c.check(performance.now() + 30 * 60_000);
     seen.push(...r.compared);
     last = r.found;
-    if (i === 0) assert.match(last, /ran out of time before it had seen to every commit/);
+    if (i === 0) assert.match(last, new RegExp(`ran out of time before it had seen to every commit; ${GITHUB_LATER}`));
   }
   assert.equal(seen.length, 6);
   assert.equal(new Set(seen).size, 6, 'none was compared twice');
@@ -168,30 +174,113 @@ test('w11527: a comparison git could not finish is not kept', async (t) => {
   assert.deepEqual([r.found, r.compared], ['', [sha]]);
 });
 
-test('w11527: what cannot be told without a download, or rests on several bases, is compared as before', async (t) => {
+for (const step of ['diff-tree', 'ls-tree'])
+  test(`w11527: when git cannot say what an answer rests on (${step}), it is not kept`, async (t) => {
+    const c = folder(t);
+    const sha = c.branch('saved', { a: 'a\n' });
+    const other = c.branch('unsaved', { b: 'b\n' });
+    c.trunk({ a: 'a\n' }, 'squash of saved');
+    c.fail(step);
+    assert.match((await c.check()).found, left(1));
+    assert.deepEqual((await c.check()).compared.sort(), [sha, other].sort());
+  });
+
+test('w11527: the answer for one commit is none for another that changed the same file', async (t) => {
   const c = folder(t);
-  const sha = c.branch('saved', { a: 'a\n' });
-  c.trunk({ a: 'a\n' }, 'squash of saved');
-  c.fail('diff-tree');
+  c.branch('one', { f: '1\n' });
+  c.branch('two', { f: '2\n' });
+  c.trunk({ f: '1\n' }, 'squash of one');
+  assert.match((await c.check()).found, left(1));
+  assert.match((await c.check()).found, left(1));
+  c.trunk({ f: '2\n' }, 'the other one');
+  assert.match((await c.check()).found, left(1));
+});
+
+test('w11527: a file mode or a submodule that the default branch took back counts again', async (t) => {
+  const c = folder(t);
+  const module = (dir: string, sha: string) => {
+    sh(dir, 'update-index', '--add', '--cacheinfo', `160000,${sha},mod`);
+    sh(dir, 'commit', '-q', '-m', `module in ${dir}`);
+  };
+  const push = () => sh(c.full, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  const mode = (dir: string, x: string) => {
+    sh(dir, 'update-index', `--chmod=${x}x`, 'base');
+    sh(dir, 'commit', '-q', '-m', `mode in ${dir}`);
+  };
+  fs.writeFileSync(path.join(c.full, '.gitmodules'), '[submodule "mod"]\n\tpath = mod\n\turl = ./mod\n\tignore = all\n');
+  sh(c.full, 'add', '.gitmodules');
+  module(c.full, '1'.repeat(40));
+  push();
+  sh(c.repo, 'fetch', '-q');
+  sh(c.repo, 'checkout', '-q', '-b', 'mode', 'origin/main');
+  mode(c.repo, '+');
+  sh(c.repo, 'checkout', '-q', '-f', '-b', 'module', 'origin/main');
+  module(c.repo, '2'.repeat(40));
+  sh(c.repo, 'checkout', '-q', '-f', 'main');
+  mode(c.full, '+');
+  module(c.full, '2'.repeat(40));
+  push();
   assert.equal((await c.check()).found, '');
-  assert.deepEqual((await c.check()).compared, [sha]);
+  mode(c.full, '-');
+  push();
+  assert.match((await c.check()).found, left(1));
+  module(c.full, '1'.repeat(40));
+  push();
+  assert.match((await c.check()).found, left(2));
+});
+
+test('w11527: a commit with several merge bases is compared each time', async (t) => {
+  const c = folder(t);
+  const one = c.trunk({ one: '1\n' });
+  const two = c.branch('side', { two: '2\n' });
+  sh(c.repo, 'push', '-q', 'origin', 'side');
+  sh(c.repo, 'fetch', '-q');
+  sh(c.repo, 'merge', '-q', '--no-edit', one);
+  fs.writeFileSync(path.join(c.repo, 'mine'), 'mine\n');
+  sh(c.repo, 'add', '-A');
+  sh(c.repo, 'commit', '-q', '-m', 'mine');
+  const sha = sh(c.repo, 'rev-parse', 'HEAD');
+  sh(c.full, 'fetch', '-q');
+  sh(c.full, 'merge', '-q', '--no-edit', two);
+  c.trunk({ mine: 'mine\n' }, 'squash of side');
+  assert.equal(sh(c.full, 'merge-base', '--all', 'HEAD', two).split('\n').length, 1);
+  for (let i = 0; i < 2; i++) {
+    const r = await c.check();
+    assert.deepEqual([r.found, r.compared], ['', [sha]]);
+  }
+});
+
+test('w11527: which branches hold a commit GitHub is asked about is read once for all of them', async (t) => {
+  const c = folder(t);
+  for (let i = 0; i < 4; i++) c.branch(`w9${i}00-b`, { [`f${i}`]: `${i}\n` });
+  const asked: string[] = [];
+  await c.check(undefined, async (p) => {
+    asked.push(p);
+    return { status: 200, body: [] };
+  });
+  assert.equal(asked.filter((p) => p.includes('/pulls')).length, 4);
+  assert.ok(asked.some((p) => p.includes('/compare/')), 'the default branch is compared with');
+  assert.equal(c.ran.filter((a) => a.includes('--contains')).length, 0);
+  assert.equal(c.ran.filter((a) => a.includes('rev-list') && a.includes('--parents') && a.includes('--branches') && a.includes('--remotes')).length, 1);
 });
 
 test('w11527: "not in the default branch" is worked out again after a week, and a broken or older line is no answer', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-compared-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const [a, b, c, d] = ['a', 'b', 'c', 'd'].map((x) => x.repeat(64)) as [string, string, string, string];
+  const s = 'e'.repeat(40);
   const file = path.join(root, 'compared.txt');
-  fs.writeFileSync(file, `c0 ${c} in 5\nc1 ${d.slice(1)} in 5\nc1 ${d} i`);
+  fs.writeFileSync(file, `c0 ${s} ${c} in 5\nc1 ${s} ${d.slice(1)} in 5\nc1 ${s} ${d} i`);
   keepComparedIn(file);
-  rememberCompared(a, true, 1000);
-  rememberCompared(b, false, 1000);
+  rememberCompared(s, a, true, 1000);
+  rememberCompared(s, b, false, 1000);
   await comparedKept();
   forgetCompared();
   keepComparedIn(file);
-  assert.equal(comparedBefore(a, 1000 + 2 * UNSAVED_MS), true);
-  assert.equal(comparedBefore(b, 1000 + UNSAVED_MS), false);
-  assert.equal(comparedBefore(b, 1001 + UNSAVED_MS), undefined);
-  assert.equal(comparedBefore(c), undefined);
-  assert.equal(comparedBefore(d), undefined);
+  assert.deepEqual([comparedEver(s), comparedEver('f'.repeat(40))], [true, false]);
+  assert.equal(comparedBefore(s, a, 1000 + 2 * UNSAVED_MS), true);
+  assert.equal(comparedBefore(s, b, 1000 + UNSAVED_MS), false);
+  assert.equal(comparedBefore(s, b, 1001 + UNSAVED_MS), undefined);
+  assert.equal(comparedBefore(s, c), undefined);
+  assert.equal(comparedBefore(s, d), undefined);
 });
