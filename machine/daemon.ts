@@ -40,7 +40,7 @@ import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
 import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
-import { collectUsageSample } from './usageHistory.ts';
+import { collectUsageSample, suppressedUsageSample } from './usageHistory.ts';
 import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
@@ -202,7 +202,7 @@ import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { CiJobMemory } from './ciJobMemory.ts';
 import { EditorTurn } from './editorTurn.ts';
 import { LOOK_MS, TicketLook } from './ticketLook.ts';
-import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
+import { benchLockDir, readBenchLock, readBenchQueue, timedHolder, turnDraining, turnNearEnd } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
@@ -244,6 +244,8 @@ import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGat
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
+import { BenchOverlap, OVERLAP_WRITE_MS, readOverlap, writeOverlap, writeQuietWatch } from './benchOverlap.ts';
+import { tellHeldBack } from './benchHeldBack.ts';
 import { runSteamJob } from './steamUpload.ts';
 import { holdsOwnTicket, resumeRevokes, revokeTicket } from './benchRevoke.ts';
 import { readBenchHours } from './benchHours.ts';
@@ -574,7 +576,7 @@ export interface DaemonConfig {
   /**
    * w7737: what an exclusive timing turn does with other agent sessions' build tools (cargo, rustc, linkers, ffu*,
    * machine/benchQuiet.ts): "enforce" (the default when unset, lothsahn's go on 2026-12-04) pauses them to the turn's end or
-   * 15 minutes, "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
+   * the cap (35 minutes for a timed turn, w11514; else 15), "warn" only logs what it would pause, "off" looks at nothing. Read at the daemon's start.
    */
   benchQuiet?: 'off' | 'warn' | 'enforce';
   /**
@@ -2132,7 +2134,7 @@ export class Daemon {
       now: () => Date.now(),
       platform: process.platform,
     });
-    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or 15 minutes (stage 2, lothsahn's
+    // w7737: other agent sessions' build tools beside a timed run, paused to the turn's end or a cap (stage 2, lothsahn's
     // go; daemon.json benchQuiet "warn" switches back to the log only)
     // w10817, w10898: with no timed run, the builds that have no memory beside a CI job wait the same way (ciMemory.ts)
     const ciMemory = new CiMemory({
@@ -2148,15 +2150,35 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
+    // w11514: what runs beside a timed turn goes to its ticket, and what the turn holds back near its end to the queue
+    const overlap = new BenchOverlap({
+      read: (t) => (cfg.root ? readOverlap(cfg.root, t) : undefined),
+      write: (t, r) => (cfg.root ? writeOverlap(cfg.root, t, r) : 'no worker root'),
+      nearEnd: (t) => {
+        const h = this.timedHolderHere();
+        return h?.ticket === t && turnNearEnd(h.until);
+      },
+      ...(machineReal && cfg.root ? { held: (t: string, text: string) => tellHeldBack({ appDir: appDirOfConfig(cfg), root: cfg.root!, ticket: t, text }) } : {}),
+      log: (line) => log(line),
+      now: () => Date.now(),
+    });
+    let watchedAt = 0;
     this.benchQuiet = new BenchQuiet({
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
-      holder: () => this.timedHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
+      holder: () => this.timedQuietHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
       memOf: (pids) => memOfPids(platform, pids),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),
+      onLook: (l) => overlap.look(l),
+      onWatch: () => {
+        if (!machineReal || !cfg.root || Date.now() - watchedAt < OVERLAP_WRITE_MS) return;
+        watchedAt = Date.now();
+        const err = writeQuietWatch(cfg.root, watchedAt);
+        if (err) log(`bench quiet: quiet-watch.json not written: ${err}`);
+      },
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
       ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
@@ -5830,7 +5852,8 @@ export class Daemon {
    * 10-minute machine usage sample (w9691, machine/usageHistory.ts): CPU, RAM, per-drive disk free & I/O, GPU,
    * thermal/throttling, load average, top CPU/RAM processes, busy CI runners & job IDs, running agents, Unity editors,
    * and visible Windows terminal windows. Written locally to `<appDir>/logs/usage-history.jsonl` (readable by
-   * Low-integrity sandbox workers) and forwarded to the portal; skipped when a timing or bench lock is held.
+   * Low-integrity sandbox workers) and forwarded to the portal; while a timing or bench lock is held it measures
+   * nothing and records why (w11514).
    */
   private usageHistoryBusy = false;
   private loopTally = new LoopTally();
@@ -5839,8 +5862,9 @@ export class Daemon {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
     try {
-      const procs = await this.procs().catch(() => []);
-      const sample = await collectUsageSample({
+      const suppressed = suppressedUsageSample(this.cfg.root, !!this.timed?.busy());
+      const procs = suppressed ? [] : await this.procs().catch(() => []);
+      const sample = suppressed ?? await collectUsageSample({
         root: this.cfg.root,
         extraLocked: !!this.timed?.busy(),
         // w9700: each process's CPU time at the last sample, so a Windows sample's CPU is the 10-minute average
@@ -6326,6 +6350,12 @@ export class Daemon {
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     const own = holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
     return own.length ? { ...t, own } : t;
+  }
+
+  /** w11514: the timed holder as BenchQuiet pauses for it: nothing while its machine's CI jobs drain (its clock waits too). */
+  private timedQuietHolderHere(): QuietHolder | undefined {
+    const t = this.timedHolderHere();
+    return t && { ...t, timed: true, draining: turnDraining(t) };
   }
 
   /** w11425: yield other agents' heavy build tools via BenchQuiet while a nightly e2e battery runs its play tests. */

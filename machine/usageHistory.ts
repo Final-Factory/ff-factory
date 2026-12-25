@@ -6,6 +6,7 @@ import { memUsed } from '../shared/stats.ts';
 import {
   USAGE_HISTORY_CMD_MAX,
   USAGE_HISTORY_TOP_N,
+  skippedUsageSample,
   type UsageAgents,
   type UsageDaemon,
   type UsageDisk,
@@ -666,6 +667,14 @@ export function isUsageSamplingSuppressed(root: string | undefined, extraLocked 
   if (readBenchLock(root)) return true;
   if (timedHolder(root)) return true;
   return false;
+}
+
+/** w11514: isUsageSamplingSuppressed's reason as the sample that stands in for the one not taken; it probes nothing. */
+export function suppressedUsageSample(root: string | undefined, extraLocked = false, now: number = Date.now()): UsageSample | undefined {
+  if (!isUsageSamplingSuppressed(root, extraLocked)) return undefined;
+  const t = timedHolder(root, now);
+  const who = t ? `timed turn ${t.ticket} holds this computer${t.what ? ` ("${t.what.slice(0, 100)}")` : ''}` : extraLocked ? 'a timed run holds this computer' : 'the bench lock is held';
+  return skippedUsageSample(new Date(now).toISOString(), `${who}, and a sample would disturb it`);
 }
 
 export interface CollectUsageDeps {

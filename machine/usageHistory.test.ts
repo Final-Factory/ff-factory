@@ -7,6 +7,7 @@ import {
   buildBusyRunners,
   collectUsageSample,
   isUsageSamplingSuppressed,
+  suppressedUsageSample,
   parseDfOutput,
   parseLinuxDiskstats,
   parseLinuxThermal,
@@ -19,7 +20,7 @@ import {
 } from './usageHistory.ts';
 import { spawnSync } from 'node:child_process';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
-import { USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
+import { formatUsageSampleLine, sanitizeUsageSample, USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
 import { benchLockDir } from './benchLock.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w9691-${n}-`));
@@ -211,6 +212,24 @@ test('w9691: collectUsageSample skips completely when a timing or bench lock is 
     assert.ok(sample);
     assert.equal(sample.at, '2026-12-18T02:00:00.000Z');
     assert.equal(sample.visibleTerminals, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11514: a sampling time inside a timed turn leaves a line that names the turn, and probes nothing', () => {
+  const root = tmp('skipped');
+  try {
+    assert.equal(suppressedUsageSample(root), undefined);
+    const dir = path.join(root, 'daemon', 'bench.queue', 't00000787');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ pid: process.pid, owner_pid: process.pid, mode: 'exclusive', what: '61 min soak', at: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dir, 'granted'), JSON.stringify({ at: new Date().toISOString(), ts: Date.now() / 1000 }));
+    const s = suppressedUsageSample(root, false, Date.parse('2026-12-24T19:32:07Z'))!;
+    assert.equal(s.skipped, 'timed turn t00000787 holds this computer ("61 min soak"), and a sample would disturb it');
+    const wire = sanitizeUsageSample(JSON.parse(JSON.stringify(s)))!;
+    assert.equal(formatUsageSampleLine('biscuit', wire), `2026-12-24T19:32:07Z biscuit: not sampled: ${s.skipped}`);
+    assert.match(suppressedUsageSample(path.join(root, 'none'), true)!.skipped!, /^a timed run holds this computer/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -139,6 +139,7 @@ const NOT_GIT: Record<string, string> = {
   "server/apfsPrivate.ts|o.python ?? '/usr/bin/python3'": 'python',
   'server/guard.ts|evidencePython(all': 'python (pr_evidence.py)',
   'server/videoPreview.ts|this.ffmpeg[0]': 'ffmpeg',
+  'machine/benchHeldBack.ts|r.python': 'python (bench_queue.py limits --held, w11514)',
   'machine/benchQueue.ts|this.o.python ?? pythonExe(this.o.env': 'python (bench_queue.py)',
   'machine/daemon.ts|cmd[0]': 'caffeinate or powershell (keepAwakeCommand)',
   'machine/playerCache.ts|tarCommand(': 'tar',
