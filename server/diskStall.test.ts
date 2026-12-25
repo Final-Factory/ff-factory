@@ -18,13 +18,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 const { FF_TEST_STALL_FLAG: flag, FF_TEST_STALL_DIR: dir } = process.env;
-const { existsSync, readFileSync, writeSync } = fs;
+const { readFileSync, writeSync } = fs;
 const web = path.resolve('web', 'dist'); // the page's files, in the app folder on the same disk
 const cell = new Int32Array(new SharedArrayBuffer(4));
+const heldBy = (p) => {
+  try {
+    return p.includes(readFileSync(flag, 'utf8'));
+  } catch {
+    return false;
+  }
+};
 const hold = (call, p) => {
-  if (typeof p !== 'string' || !(path.resolve(p).startsWith(dir) || path.resolve(p).startsWith(web)) || !existsSync(flag) || !p.includes(readFileSync(flag, 'utf8'))) return;
-  writeSync(2, 'held ' + (isMainThread ? 'main' : 'thread') + ' ' + call + ' ' + path.basename(p) + ' ' + (new Error().stack.split('\\n').slice(3, 7).map((l) => l.trim().replace(/file:.*\\//, '')).join(' < ')) + '\\n');
-  while (existsSync(flag)) Atomics.wait(cell, 0, 0, 25);
+  if (typeof p !== 'string' || !(path.resolve(p).startsWith(dir) || path.resolve(p).startsWith(web)) || !heldBy(p)) return;
+  writeSync(2, 'held ' + (isMainThread ? 'main' : 'thread') + ' ' + call + ' ' + path.basename(p) + ' ' + (new Error().stack.split('\\n').slice(3, 12).map((l) => l.trim().replace(/file:.*\\//, '')).join(' < ')) + '\\n');
+  while (heldBy(p)) Atomics.wait(cell, 0, 0, 25);
 };
 const files = new Map();
 const { openSync, closeSync } = fs;
@@ -44,6 +51,17 @@ const ANSWERED_MS = 20_000;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(what: string, ok: () => boolean, ms = 15_000) {
   for (const end = Date.now() + ms; !ok(); await wait(25)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+}
+
+function writeStall(flag: string, only = '') {
+  const tmp = `${flag}.tmp`;
+  fs.writeFileSync(tmp, only);
+  try {
+    fs.renameSync(tmp, flag);
+  } catch {
+    fs.writeFileSync(flag, only);
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 /** Each test's cells, stopped before its folder goes. */
@@ -110,7 +128,7 @@ async function startCell(base: string, env: Record<string, string> = {}) {
     push: (asOf: number, ms?: number) => ask('PUT', '/internal/account-state', 'hub', { version: 1, asOf, leaseExpiresAt: asOf + 1, claude: [], agy: [] }, ms),
     saved: () => (fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as { asOf: number }).asOf : undefined),
     /** Hold the file calls below the data folder, or only those whose path has this in it. */
-    stall: (only = '') => fs.writeFileSync(flag, only),
+    stall: (only = '') => writeStall(flag, only),
     release: () => fs.rmSync(flag, { force: true }),
   };
 }
@@ -136,7 +154,9 @@ test('w11167: while a state write hangs, a cell answers its health check, its pa
 
   cell.stall();
   for (const asOf of [2, 3, 4]) assert.equal((await cell.push(asOf, ANSWERED_MS)).status, 200, 'the push is answered');
-  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps')));
+  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps'))).catch((e: Error) =>
+    assert.fail(`${e.message}; it said:\n${cell.log().slice(-3000)}`),
+  );
   // longer than the timers that look each second for request files
   for (const end = Date.now() + Number(process.env.FF_STALL_MS ?? 4000); Date.now() < end; await wait(200)) {
     assert.equal((await cell.health(ANSWERED_MS)).status, 200);
@@ -157,7 +177,9 @@ test('w11167: while a state write hangs, a cell answers its health check, its pa
   await until('that save to hang', () => saves() > held);
   // as scripts/restart.ps1 stops it, while the save hangs: it goes only once the save has landed
   fs.writeFileSync(path.join(cell.data, 'restart.request'), '');
-  await until('the stop to begin', () => cell.log().includes('stopping (restart)'), 60_000);
+  await until('the stop to begin', () => cell.log().includes('stopping (restart)'), 60_000).catch((e: Error) =>
+    assert.fail(`${e.message}; it said:\n${cell.log().slice(-3000)}`),
+  );
   await wait(3000);
   assert.equal(cell.child.exitCode, null, 'it waits for the save');
   cell.release();
@@ -172,7 +194,9 @@ test('w11167: a cell killed while a state write hangs leaves the last whole vers
   await until('the first save', () => cell.saved() === 1);
   cell.stall();
   assert.equal((await cell.push(2, ANSWERED_MS)).status, 200);
-  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps')));
+  await until('a save to hang', () => cell.held('thread').some((l) => l.includes('fileWriteOps'))).catch((e: Error) =>
+    assert.fail(`${e.message}; it said:\n${cell.log().slice(-3000)}`),
+  );
   cell.child.kill('SIGKILL');
   await cell.exited;
   assert.equal(cell.saved(), 1);
@@ -193,4 +217,43 @@ test('w11167: the same stall with FF_WRITE_THREAD=off holds the cell, as it was 
   await assert.rejects(cell.health(1500));
   cell.release();
   assert.equal((await cell.health(20_000)).status, 200);
+});
+
+test('w11324: narrowing the stall filter unblocks a thread held by an earlier wider stall', { timeout: 30_000 }, async (t) => {
+  const b = base(t);
+  const data = path.join(b, 'data');
+  const flag = path.join(b, 'stall');
+  const probe = path.join(b, 'probe.mjs');
+  fs.mkdirSync(data, { recursive: true });
+  fs.writeFileSync(path.join(b, 'stall.mjs'), STALL);
+  fs.writeFileSync(
+    probe,
+    `
+import fs from 'node:fs';
+import path from 'node:path';
+try { fs.statSync(path.join(process.env.FF_TEST_STALL_DIR, 'restart.request')); } catch {}
+console.log('unblocked');
+`,
+  );
+  writeStall(flag, '');
+  const child = spawn(process.execPath, ['--import', pathToFileURL(path.join(b, 'stall.mjs')).href, probe], {
+    env: { ...process.env, FF_TEST_STALL_FLAG: flag, FF_TEST_STALL_DIR: data },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = new Promise<number | null>((r) => child.once('exit', (code) => r(code)));
+  cells.add(() => {
+    fs.rmSync(flag, { force: true });
+    if (child.exitCode === null) child.kill('SIGKILL');
+    return exited;
+  });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (err += d));
+  await until('the probe to be held on restart.request', () => err.includes('held main statSync restart.request'));
+  // Same release-then-stall sequence as the cell test, without waiting for the held thread's 25 ms poll to observe the gap.
+  fs.rmSync(flag, { force: true });
+  writeStall(flag, ACCOUNT_STATE_FILE);
+  await until('the probe to unblock once the filter narrows', () => out.includes('unblocked'), 5_000);
+  assert.equal(await exited, 0);
 });
