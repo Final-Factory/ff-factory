@@ -62,7 +62,7 @@ import { driveLabel, inNeverGames, installDrive, onInstallDrive } from '../serve
 import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
-import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
+import { above, CI_RUNNER_CMD, DAEMON_CMD, hostWatchTestKind, testAgentHostOwner, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
 import {
   formatOpenConsoleProbe,
   inspectOpenConsoleHandles,
@@ -110,6 +110,8 @@ const MIN = 60_000;
 export const LEFTOVER = {
   DONE_GRACE_MS: 2 * MIN,
   CLOSED_GRACE_MS: 20 * MIN,
+  /** w11355: minimum age before an unowned pre-#2645 hostWatch.test.ts stand-in process (parent gone) is eligible. */
+  UNOWNED_TEST_AGE_MS: 4 * 60 * MIN,
   LOOK_GAP_MS: 5 * MIN,
   STOPPED_GRACE_MS: 10 * MIN,
   WAKE_GRACE_MS: 10 * MIN,
@@ -293,6 +295,8 @@ export interface LeftoverDeps {
   notClosed?(id: string): string | undefined;
   /** w11174: for tests; default LEFTOVER.CLOSED_GRACE_MS. */
   closedGraceMs?: number;
+  /** w11355: for tests; default LEFTOVER.UNOWNED_TEST_AGE_MS. */
+  unownedTestAgeMs?: number;
   /** w11317: inspect Windows `OpenConsole.exe -Embedding` candidates for visible windows and ConDrv handles. */
   inspectOpenConsole?(pids: number[], opts?: { tempDir?: string }): Promise<Map<number, OpenConsoleProbeResult>>;
   /** w11317: whether the OpenConsole pass is 'off', 'log' (log-only dry run, default), or 'end'. */
@@ -981,7 +985,7 @@ export class LeftoverReaper {
     const mode = d.nodeOrphans?.() ?? 'off';
     if (mode !== 'off') {
       try {
-        out.push(...(await this.nodePass(mode, byNode, hard, topBatch)));
+        out.push(...(await this.nodePass(mode, byNode, hard, topBatch, protKeys)));
         this.nodeFailure = undefined;
       } catch (e) {
         // Said once until it works again or fails otherwise: a read that keeps failing would say it every minute.
@@ -1081,7 +1085,7 @@ export class LeftoverReaper {
    * w11174: judge what the look spared only for the daemon's node it runs, and what runs below it (machine/nodeOrphans.ts has
    * the rule). `hard`: what the look spares for any other reason. Mode log says what mode end would end.
    */
-  private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>): Promise<Ended[]> {
+  private async nodePass(mode: NodeOrphanMode, byNode: Proc[], hard: Set<number>, topBatch: Set<number>, protKeys: string[]): Promise<Ended[]> {
     const d = this.d;
     if (!byNode.length) {
       this.nodeClosed.clear();
@@ -1128,9 +1132,61 @@ export class LeftoverReaper {
     const stopped: Candidate[] = [];
     const found = new Map<number, string>();
     const sessions = new Set<string>();
+    const UNOWNED_GROUP = 'orphan:hostWatch.test.ts';
+    // w11355: pre-#2645 unattributed leftovers: (1) exact hostWatch.test.ts stand-in scripts whose parent is gone (and
+    // their exact setInterval child only through them), gated by UNOWNED_TEST_AGE_MS; (2) test agentHost.ts processes
+    // whose host folder lies inside a known closed worker's temp folder (<root>/tmp/ffa-<owner>/.../hosts/<id>) with
+    // parent gone and no live session using it.
+    const hostWatchTop = new Map<number, 'parent' | 'child'>();
+    const hostWatchChild = new Map<number, number>();
+    const testAgentHosts = new Map<number, { owner: string; hostSession: string }>();
+    for (const pid of roots) {
+      if (!judged.includes(pid)) continue;
+      const p = byPid.get(pid)!;
+      const e = env.get(pid);
+      if (unread.has(pid) || e?.person || e?.session) continue;
+      const hw = hostWatchTestKind(p.cmd, protKeys, d.platform);
+      if (hw && above(pid, procs, isInit).length === 0) hostWatchTop.set(pid, hw);
+    }
+    for (const pid of roots) {
+      if (!judged.includes(pid) || hostWatchTop.has(pid)) continue;
+      const p = byPid.get(pid)!;
+      const e = env.get(pid);
+      if (unread.has(pid) || e?.person || e?.session) continue;
+      if (hostWatchTestKind(p.cmd, protKeys, d.platform) !== 'child') continue;
+      const up = above(pid, procs, isInit);
+      if (up.length === 1 && hostWatchTop.get(up[0]!) === 'parent') hostWatchChild.set(pid, up[0]!);
+    }
+    const hostWatchAll = new Set<number>([...hostWatchTop.keys(), ...hostWatchChild.keys()]);
+    const hostSessionBusy = (id: string) =>
+      d.sessionLive(id) || id === d.ownSession?.() || !!d.sparedSessions?.().has(id) || (d.sessionKnown(id) && !!notClosed(id));
     for (const pid of judged) {
       const p = byPid.get(pid)!;
       const e = env.get(pid);
+      if (hostWatchAll.has(pid)) {
+        const kind = kindOf(p, d.platform, topBatch);
+        if (kind === 'server' || kind === 'editor' || kind === 'unity-worker') continue;
+        stopped.push({ p, kind, via: 'env' });
+        continue;
+      }
+      const th = roots.has(pid) && !unread.has(pid) && !e?.person && above(pid, procs, isInit).length === 0 ? testAgentHostOwner(p.cmd, d.root, d.platform) : undefined;
+      if (
+        th &&
+        (!e?.session || (!foreign(e) && e.session === th.owner)) &&
+        d.sessionKnown(th.owner) &&
+        th.owner !== d.ownSession?.() &&
+        !d.sparedSessions?.().has(th.owner) &&
+        !hostSessionBusy(th.hostSession)
+      ) {
+        sessions.add(th.owner);
+        if (d.sessionLive(th.owner)) continue;
+        const kind = kindOf(p, d.platform, topBatch);
+        if (kind === 'server' || kind === 'editor' || kind === 'unity-worker') continue;
+        testAgentHosts.set(pid, th);
+        stopped.push({ p, kind, session: th.owner, sandbox: e?.sandbox, via: 'env' });
+        found.set(pid, `, test agentHost.ts in worker ${th.owner}'s temp folder`);
+        continue;
+      }
       const not = e ? foreign(e) : 'no worker session, or it cannot be read';
       if (not || !e?.session) {
         // What runs below a judged process is only said when it is a candidate itself.
@@ -1185,11 +1241,11 @@ export class LeftoverReaper {
     // restarts) rather than ending them every 20 minutes while it works.
     const busySessions = new Map<string, number>();
     for (const c of stopped) {
-      if (busySessions.has(c.session!)) continue;
+      if (!c.session || busySessions.has(c.session)) continue;
       for (const pid of treesOf([c.p.pid], procs)) {
         const l = lookOf(pid);
         if (l?.busyAt !== undefined && now - l.busyAt < LEFTOVER.BUSY_HOLD_MS) {
-          busySessions.set(c.session!, pid);
+          busySessions.set(c.session, pid);
           break;
         }
       }
@@ -1198,11 +1254,33 @@ export class LeftoverReaper {
     for (const id of [...this.nodeOrphanSaid]) if (gone(id)) this.nodeOrphanSaid.delete(id);
     for (const id of [...this.nodeStuck.keys()]) if (gone(id)) this.nodeStuck.delete(id);
 
+    const unownedAgeMs = d.unownedTestAgeMs ?? LEFTOVER.UNOWNED_TEST_AGE_MS;
     const due: { c: Candidate; why: string }[] = [];
     for (const c of stopped) {
-      const s = c.session!;
       const born = facts.get(c.p.pid)?.startedAt;
       if (born === undefined || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS) continue;
+      if (hostWatchAll.has(c.p.pid)) {
+        if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
+        const up = above(c.p.pid, procs, isInit, facts);
+        const parentPid = hostWatchChild.get(c.p.pid);
+        if (parentPid !== undefined) {
+          const pBorn = facts.get(parentPid)?.startedAt;
+          if (up.length !== 1 || up[0] !== parentPid || pBorn === undefined || now - pBorn < unownedAgeMs) continue;
+        } else if (up.length !== 0) {
+          continue;
+        }
+        if (now - born < unownedAgeMs) continue;
+        const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
+        if (stuckAt === undefined || now - stuckAt >= LEFTOVER.STUCK_RETRY_MS) {
+          const why =
+            parentPid !== undefined
+              ? `pre-attribution hostWatch.test.ts child of orphaned pid ${parentPid} (age ${ago(now - born)})`
+              : `pre-attribution hostWatch.test.ts leftover (parent gone, age ${ago(now - born)})`;
+          due.push({ c, why });
+        }
+        continue;
+      }
+      const s = c.session!;
       // Not before the process itself is as old as the grace: its worker may have run again between two looks and started it.
       const open = notClosed(s);
       if (open) {
@@ -1212,6 +1290,8 @@ export class LeftoverReaper {
         say(c.p, 'open', `its worker ${s} is stopped, not closed: ${open}`);
         continue;
       }
+      const th = testAgentHosts.get(c.p.pid);
+      if (th && (above(c.p.pid, procs, isInit, facts).length !== 0 || hostSessionBusy(th.hostSession))) continue;
       if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
       const closedAt = this.nodeClosed.get(s) ?? now;
       if (now - Math.max(closedAt, Math.min(born, now)) < (d.closedGraceMs ?? LEFTOVER.CLOSED_GRACE_MS)) continue;
@@ -1233,7 +1313,7 @@ export class LeftoverReaper {
       const e = kinEnv.get(pid);
       if (hard.has(pid)) return ['spared', 'is spared by the look itself'];
       if (marks.ci.has(pid) || CI_RUNNER_CMD.test(cmd)) return ['ci', `is a CI runner's or job's`];
-      if (DAEMON_CMD.test(cmd)) return ['daemon', 'is a daemon or an agent host'];
+      if (DAEMON_CMD.test(cmd) && !testAgentHosts.has(pid)) return ['daemon', 'is a daemon or an agent host'];
       // One whose environment was read a moment ago and now gives nothing is unread as well.
       if (marks.unread.has(pid) || unread.has(pid) || (env.has(pid) && !e)) return ['unread', 'has an environment that cannot be read'];
       if (e?.person) return ['person', 'was started for a person'];
@@ -1244,7 +1324,9 @@ export class LeftoverReaper {
         if (d.sessionLive(e.session)) return ['live', `is of the running worker ${e.session}`];
         const open = notClosed(e.session);
         if (open) return ['waits', `is of worker ${e.session}, stopped, not closed: ${open}`];
-      } else return ['unowned', isAbove ? 'started it and is of no worker' : 'was started by it and names no worker'];
+      } else if (!hostWatchAll.has(pid) && !testAgentHosts.has(pid)) {
+        return ['unowned', isAbove ? 'started it and is of no worker' : 'was started by it and names no worker'];
+      }
       const l = lookOf(pid);
       if (!l || l.cpuMs === undefined || l.n < LEFTOVER.LOOKS) return ['new', 'was not yet measured'];
       if (l.busyAt !== undefined && now - l.busyAt < LEFTOVER.BUSY_HOLD_MS) return ['busy', 'is still at work'];
@@ -1268,9 +1350,12 @@ export class LeftoverReaper {
       if (kept) {
         const where = by === p.pid ? 'it' : `pid ${by} (${ups.get(p.pid)!.includes(by) ? 'above it' : treesOf([p.pid], procs).has(by) ? 'below it' : 'in its tree'})`;
         say(p, kept[0], `${where} ${kept[1]}`);
-      } else if (busySessions.has(session!)) {
-        say(p, 'busy', `pid ${busySessions.get(session!)!} (of the same worker ${session}) is still at work`);
-      } else toEnd.set(session!, [...(toEnd.get(session!) ?? []), x]);
+      } else if (session && busySessions.has(session)) {
+        say(p, 'busy', `pid ${busySessions.get(session)!} (of the same worker ${session}) is still at work`);
+      } else {
+        const group = session ?? UNOWNED_GROUP;
+        toEnd.set(group, [...(toEnd.get(group) ?? []), x]);
+      }
     }
     const out: Ended[] = [];
     for (const [session, items] of toEnd) {
@@ -1283,8 +1368,12 @@ export class LeftoverReaper {
           const { pid, cmd } = c.p;
           const at = born.get(pid);
           // Start times read from ps's elapsed seconds move by a second or two.
-          return rows.some((p) => p.pid === pid && p.cmd === cmd) && at !== undefined && Math.abs(at - facts.get(pid)!.startedAt!) <= 3_000;
+          if (!rows.some((p) => p.pid === pid && p.cmd === cmd) || at === undefined || Math.abs(at - facts.get(pid)!.startedAt!) > 3_000) return false;
+          const th = testAgentHosts.get(pid);
+          if (th && hostSessionBusy(th.hostSession)) return false;
+          return true;
         });
+        if (session === UNOWNED_GROUP) return { rows, left: d.ready() ? left : [] };
         const open = notClosed(session);
         // Closed without a break: even a moment open between two looks starts the clock again.
         if (open) this.nodeClosed.delete(session);
@@ -1305,8 +1394,13 @@ export class LeftoverReaper {
       if (mode !== 'end') {
         for (const x of items) {
           const { p, sandbox } = x.c;
-          if (still.includes(x)) say(p, 'end', `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}${found.get(p.pid) ?? ''}: ${x.why}`);
-          else say(p, 'changed', 'it, its worker or what runs around it changed while it was looked at');
+          if (still.includes(x)) {
+            const msg =
+              session === UNOWNED_GROUP
+                ? x.why
+                : `left by worker ${session}${sandbox ? ` (sandbox ${sandbox})` : ''}${found.get(p.pid) ?? ''}: ${x.why}`;
+            say(p, 'end', msg);
+          } else say(p, 'changed', 'it, its worker or what runs around it changed while it was looked at');
         }
         continue;
       }

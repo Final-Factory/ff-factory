@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { LeftoverReaper, envFrom, localReaders, macEnvLine, personEnv, readEnvs, winEnvScript, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
-import { above, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
+import { above, hostWatchTestKind, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, testAgentHostOwner, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
 import { scopeUnit } from '../machine/linuxScope.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
@@ -766,4 +766,165 @@ test('w11355: an idle helper beside a busy sibling or of the same busy closed wo
   for (const p of detached.st.procs) if (p.pid === 600) p.busy = 0;
   await detached.looks(10);
   assert.deepEqual(detached.st.signals.sort(), ['SIGTERM 600', 'SIGTERM 601']);
+});
+
+test('w11355: hostWatchTestKind and testAgentHostOwner match only exact narrow pre-#2645 shapes', () => {
+  const macKeys = ['/Users/u/ffw/repo', '/Users/u/ffw/daemon'];
+  const winKeys = ['d:/work/ffw/repo', 'd:/work/ffw/daemon'];
+  const parentScript =
+    "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('fs').writeFileSync('child.pid',String(c.pid));setInterval(()=>{},1000)";
+  const childScript = 'setInterval(()=>{},1000)';
+
+  assert.equal(hostWatchTestKind(`${MAC.node} -e ${parentScript}`, macKeys, 'darwin'), 'parent');
+  assert.equal(hostWatchTestKind(`${MAC.node} -e ${childScript}`, macKeys, 'darwin'), 'child');
+  assert.equal(hostWatchTestKind(`${WIN.node} -e "${parentScript}"`, winKeys, 'win32'), 'parent');
+  assert.equal(hostWatchTestKind(`${WIN.node} -e "${childScript}"`, winKeys, 'win32'), 'child');
+  // Rejects other scripts, extra flags, and non-daemon node.
+  assert.equal(hostWatchTestKind(`${MAC.node} -e setInterval(()=>{},2000)`, macKeys, 'darwin'), undefined);
+  assert.equal(hostWatchTestKind(`${MAC.node} --inspect -e ${childScript}`, macKeys, 'darwin'), undefined);
+  assert.equal(hostWatchTestKind(`/usr/local/bin/node -e ${childScript}`, macKeys, 'darwin'), undefined);
+
+  // testAgentHostOwner
+  assert.deepEqual(
+    testAgentHostOwner(
+      `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/sandboxes/agent-work/agent6/ff-factory/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/ffsb-hosts-Sa7yfQ/app/hosts/73377115`,
+      MAC.root,
+      'darwin',
+    ),
+    { owner: '287b525f', hostSession: '73377115' },
+  );
+  assert.deepEqual(
+    testAgentHostOwner(
+      `${WIN.node} D:\\work\\ffw\\sandboxes\\agent1\\ff-factory\\machine\\agentHost.ts D:\\work\\ffw\\tmp\\ffa-287b525f\\ffsb-hosts-x\\app\\hosts\\73377115`,
+      WIN.root,
+      'win32',
+    ),
+    { owner: '287b525f', hostSession: '73377115' },
+  );
+  // Rejects real daemon hosts folder, path traversal, wrong root, missing hosts/<id>.
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/daemon/app/machine/agentHost.ts /Users/u/ffw/daemon/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/../../daemon/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /other/tmp/ffa-287b525f/app/hosts/73377115`, MAC.root, 'darwin'), undefined);
+  assert.equal(testAgentHostOwner(`${MAC.node} /Users/u/ffw/sandboxes/agent6/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/app/not-hosts`, MAC.root, 'darwin'), undefined);
+});
+
+test('w11355: pre-#2645 hostWatch.test.ts leftovers end only when parent is gone, exact cmd, and old enough', async () => {
+  const parentCmd = `${MAC.node} -e const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('fs').writeFileSync('child.pid',String(c.pid));setInterval(()=>{},1000)`;
+  const childCmd = `${MAC.node} -e setInterval(()=>{},1000)`;
+  const oldBorn = 1; // > 4 hours before st.now (1000 * 60 MIN)
+
+  // Log mode logs would end for orphaned parent (700), its child (701), and orphaned child (702).
+  const logged = machine(
+    MAC,
+    [
+      { pid: 700, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 701, ppid: 700, cmd: childCmd, born: oldBorn },
+      { pid: 702, ppid: 1, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'log', root: MAC.root },
+  );
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, []);
+  for (const pid of [700, 701, 702]) {
+    assert.ok(logged.st.logs.some((x) => x.includes(`would end pid ${pid} `) && x.includes('hostWatch.test.ts')), `missing would end for ${pid}:\n${logged.st.logs.join('\n')}`);
+  }
+
+  // End mode ends child before parent and orphaned child.
+  const ended = machine(
+    MAC,
+    [
+      { pid: 700, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 701, ppid: 700, cmd: childCmd, born: oldBorn },
+      { pid: 702, ppid: 1, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await ended.looks(9);
+  assert.deepEqual([...ended.st.signals].sort(), ['SIGTERM 700', 'SIGTERM 701', 'SIGTERM 702']);
+  assert.ok(ended.st.signals.indexOf('SIGTERM 701') < ended.st.signals.indexOf('SIGTERM 700'), 'child ended before parent');
+
+  // Young (< 4h) is kept.
+  const young = machine(
+    MAC,
+    [{ pid: 710, ppid: 1, cmd: parentCmd, born: 1_000 * 60 * MIN - 30 * MIN }],
+    { mode: 'end', root: MAC.root },
+  );
+  await young.looks(10);
+  assert.deepEqual(young.st.signals, [], 'young hostWatch process kept');
+
+  // Live parent keeps both parent and child.
+  const withParent = machine(
+    MAC,
+    [
+      { pid: 720, ppid: 1, cmd: '/bin/zsh -c test', born: oldBorn },
+      { pid: 721, ppid: 720, cmd: parentCmd, born: oldBorn },
+      { pid: 722, ppid: 721, cmd: childCmd, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await withParent.looks(10);
+  assert.deepEqual(withParent.st.signals, [], 'live parent keeps hostWatch tree');
+
+  // Unexpected child keeps whole tree; CI mark or person mark keeps it.
+  const badChild = machine(
+    MAC,
+    [
+      { pid: 730, ppid: 1, cmd: parentCmd, born: oldBorn },
+      { pid: 731, ppid: 730, cmd: `${MAC.node} -e console.log(1)`, born: oldBorn },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await badChild.looks(10);
+  assert.deepEqual(badChild.st.signals, [], 'unexpected child keeps hostWatch parent');
+
+  const ciOrPerson = machine(
+    MAC,
+    [
+      { pid: 740, ppid: 1, cmd: childCmd, born: oldBorn, ci: true },
+      { pid: 741, ppid: 1, cmd: childCmd, born: oldBorn, env: { person: 'ben' } },
+      { pid: 742, ppid: 1, cmd: childCmd, born: oldBorn, unread: true },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await ciOrPerson.looks(10);
+  assert.deepEqual(ciOrPerson.st.signals, [], 'ci/person/unread kept');
+});
+
+test('w11355: test agentHost.ts in a closed worker temp folder ends only when parent is gone and no live session uses it', async () => {
+  const testHostCmd = `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/sandboxes/agent-work/agent6/ff-factory/machine/agentHost.ts /Users/u/ffw/tmp/ffa-287b525f/ffsb-hosts-Sa7yfQ/app/hosts/73377115`;
+  const realHostCmd = `${MAC.node} --disable-warning=ExperimentalWarning /Users/u/ffw/daemon/app/machine/agentHost.ts /Users/u/ffw/daemon/hosts/73377115`;
+
+  // Closed owner (287b525f), unused fake hostSession (73377115), parent gone: logged in log mode, ended in end mode.
+  const logged = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'log', root: MAC.root });
+  await logged.looks(9);
+  assert.deepEqual(logged.st.signals, []);
+  assert.ok(logged.st.logs.some((x) => x.includes('would end pid 37405 ') && x.includes("test agentHost.ts in worker 287b525f's temp folder")), logged.st.logs.join('\n'));
+
+  const ended = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }, { pid: 37406, ppid: 1, cmd: realHostCmd }], { mode: 'end', root: MAC.root });
+  await ended.looks(9);
+  assert.deepEqual(ended.st.signals, ['SIGTERM 37405'], 'ends test agentHost.ts and spares real daemon agentHost.ts');
+
+  // Kept when owner is live, or owner is waiting (resumable), or hostSession is live, or parent is still alive.
+  const ownerLive = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, live: ['287b525f'] });
+  await ownerLive.looks(10);
+  assert.deepEqual(ownerLive.st.signals, [], 'live owner keeps test agentHost.ts');
+
+  const ownerWaiting = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, resumable: ['287b525f'] });
+  await ownerWaiting.looks(10);
+  assert.deepEqual(ownerWaiting.st.signals, [], 'waiting owner keeps test agentHost.ts');
+
+  const hostLive = machine(MAC, [{ pid: 37405, ppid: 1, cmd: testHostCmd }], { mode: 'end', root: MAC.root, live: ['73377115'] });
+  await hostLive.looks(10);
+  assert.deepEqual(hostLive.st.signals, [], 'live hostSession keeps test agentHost.ts');
+
+  const hasParent = machine(
+    MAC,
+    [
+      { pid: 37400, ppid: 1, cmd: '/bin/zsh -c test' },
+      { pid: 37405, ppid: 37400, cmd: testHostCmd },
+    ],
+    { mode: 'end', root: MAC.root },
+  );
+  await hasParent.looks(10);
+  assert.deepEqual(hasParent.st.signals, [], 'live parent keeps test agentHost.ts');
 });
