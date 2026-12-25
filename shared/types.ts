@@ -1316,6 +1316,9 @@ export interface MachinePause {
   at?: string;
 }
 
+/** w11510: whether a person's hold of a machine stops its CI runners too ('everything') or its agents only. */
+export type HoldScope = 'everything' | 'agents';
+
 /** A person's drain of a machine (w5878, Machine.drain): who asked, in their own words, and who set it. */
 export interface MachineDrain {
   /** The person's own words, quoted: "Hold new work on LothDesktop and let the running workers finish". */
@@ -1337,6 +1340,11 @@ export interface MachineDrain {
    * Absent on a drain set before w5895: 'all'.
    */
   resumes?: 'running' | 'all';
+  /**
+   * w11510: what the drain holds. 'everything' (the default, and a drain with none): agents, and the machine's CI runners
+   * stop as each finishes its job (w5916). 'agents': agents only; its runners go on at the ci_runners counts.
+   */
+  scope?: HoldScope;
   /** w5895: the worker sessions mid-turn there when the drain was set. */
   running?: string[];
 }
@@ -3063,7 +3071,7 @@ export interface WorkItem {
    * turn, else recorded here unset and handed to the dispatcher, whose hold_machine for this work_id it lets through. `set`
    * once it took effect. system_status and list_machines name an unset one and who still has to set it.
    */
-  holdAsk?: { machine: string; action: 'hold' | 'lift'; words: string; who: string; at: string; except?: string[]; hours?: number; resumes?: 'running' | 'all'; set?: { at: string; by: string } };
+  holdAsk?: { machine: string; action: 'hold' | 'lift'; words: string; who: string; at: string; except?: string[]; hours?: number; resumes?: 'running' | 'all'; scope?: HoldScope; set?: { at: string; by: string } };
   /**
    * w2956: a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"),
    * sent to the dispatcher once as a `[work update]` (Orchestrators.dispatcherLegs); a re-report of the same line sends nothing.
