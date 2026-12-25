@@ -1621,6 +1621,76 @@ test("w1196: the daemon hears each worker's pending check-in, so what a stopped 
   await until('the daemon is told', () => !wakes().has(s.info.id));
 });
 
+test('w11174: the daemon calls a worker closed only on the word of a portal connected now, with nothing that may start it again', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  const inner = d as unknown as { sessionNotClosed: (id: string) => string | undefined; mayReturn?: Set<string>; owners?: unknown; ws: unknown; hosted: boolean; hostsRoot: string };
+  const why = () => inner.sessionNotClosed(id);
+  const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
+  await until('the welcome says who may return', () => !!inner.mayReturn && !!inner.owners);
+  assert.equal(why(), undefined, 'stopped, on no request, nothing queued: closed');
+
+  // On a request that is not closed, then closed again.
+  const w = { id: 'w9003', title: 'x', status: 'blocked', sessionIds: [id], requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
+  store.putWork(w);
+  beat();
+  await until('open request', () => /request that is not closed/.test(why() ?? ''));
+  w.status = 'done';
+  store.putWork(w);
+  beat();
+  await until('closed', () => why() === undefined);
+
+  // A check-in with no request.
+  s.info.wakeAt = new Date(Date.now() + 3_600_000).toISOString();
+  store.putSession(s.info);
+  beat();
+  await until('check-in', () => /check-in|still waits for it/.test(why() ?? ''));
+  delete s.info.wakeAt;
+  store.putSession(s.info);
+  beat();
+  await until('no check-in', () => why() === undefined);
+
+  // What no request or check-in names: a queued message, a standing agent, a turn cut off (not one stopped on purpose), a build's pause.
+  const queued = sessions.hasQueued.bind(sessions);
+  const mark = async (what: string, on: () => void, off: () => void) => {
+    on();
+    beat();
+    await until(what, () => /may be started again/.test(why() ?? ''));
+    off();
+    beat();
+    await until(`${what} over`, () => why() === undefined);
+  };
+  await mark('queued message', () => void (sessions.hasQueued = () => true), () => void (sessions.hasQueued = queued));
+  await mark('standing agent', () => void (s.info.kind = 'standing'), () => void (s.info.kind = 'worker'));
+  const status = s.info.status;
+  await mark('cut-off turn', () => void Object.assign(s.info, { turnOpenSince: new Date().toISOString(), status: 'interrupted' }), () => void (s.info.stoppedOnPurpose = true));
+  delete s.info.turnOpenSince;
+  delete s.info.stoppedOnPurpose;
+  s.info.status = status;
+  await mark('paused by a build', () => void (mm.buildPaused = (ids) => ids), () => void (mm.buildPaused = undefined));
+
+  // A host folder nobody can say is over, an id that is no worker's, a portal of an older version, and a link that is down.
+  inner.hosted = true;
+  fs.mkdirSync(path.join(inner.hostsRoot, id), { recursive: true });
+  fs.writeFileSync(path.join(inner.hostsRoot, id, 'host.json'), 'not json');
+  assert.match(why() ?? '', /it runs|agent host may still run/);
+  fs.rmSync(path.join(inner.hostsRoot, id), { recursive: true });
+  assert.equal(why(), undefined);
+  assert.match(inner.sessionNotClosed('../x') ?? '', /not a worker id/);
+  const may = inner.mayReturn;
+  inner.mayReturn = undefined;
+  assert.match(why() ?? '', /does not say/);
+  inner.mayReturn = may;
+  const ws = inner.ws;
+  inner.ws = undefined;
+  assert.match(why() ?? '', /not connected/);
+  inner.ws = ws;
+});
+
 test("w3120: a check-in a block holds keeps the stopped worker's run: w2895's block on w3118 cancelled 738652d6's soak check-in and the sweep killed the soak 2 min later", async (t) => {
   const { store, mm, daemon, cleanup } = await setup();
   t.after(cleanup);

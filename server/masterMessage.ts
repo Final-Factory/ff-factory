@@ -32,7 +32,8 @@ import {
   type OutboxMasterMessage,
   type PersonWordsProof,
 } from '../shared/masterMessage.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 const HOUR_MS = 3_600_000;
 /** Cell-side fallback expiry if the hub never delivers a reply (e.g. hub restart or unreachable). */
@@ -154,17 +155,13 @@ export class MasterOutbox {
 
   private save(): void {
     if (!this.file) return;
-    try {
-      const state: PersistedOutboxState = {
-        boot: this.boot,
-        seq: this.seq,
-        items: this.items,
-        pending: [...this.pending.values()].filter((p) => !p.done),
-      };
-      writeJsonDurable(this.file, state, { indent: 2, generations: 0 });
-    } catch (e) {
-      this.d.log?.(`w10807: could not save MasterOutbox state: ${(e as Error).message}`);
-    }
+    const state: PersistedOutboxState = {
+      boot: this.boot,
+      seq: this.seq,
+      items: this.items,
+      pending: [...this.pending.values()].filter((p) => !p.done),
+    };
+    saveJsonSoon(this.file, state, { indent: 2, generations: 0 }, (e) => this.d.log?.(`w10807: could not save MasterOutbox state: ${e.message}`));
   }
 
   /** Called when the person writes directly in this project chat: resets the harness-turn loop counter. */
@@ -408,17 +405,13 @@ export class MasterInbox {
 
   private save(): void {
     if (!this.file) return;
-    try {
-      const now = this.now();
-      const seen = [...this.seen.entries()].filter(([, at]) => now - at <= MASTER_MSG_MAX_AGE_MS * 2);
-      const state: PersistedInboxState = {
-        active: [...this.active.values()],
-        seen,
-      };
-      writeJsonDurable(this.file, state, { indent: 2, generations: 0 });
-    } catch (e) {
-      this.d.log?.(`w10807: could not save MasterInbox state: ${(e as Error).message}`);
-    }
+    const now = this.now();
+    const seen = [...this.seen.entries()].filter(([, at]) => now - at <= MASTER_MSG_MAX_AGE_MS * 2);
+    const state: PersistedInboxState = {
+      active: [...this.active.values()],
+      seen,
+    };
+    saveJsonSoon(this.file, state, { indent: 2, generations: 0 }, (e) => this.d.log?.(`w10807: could not save MasterInbox state: ${e.message}`));
   }
 
   /** Reset local harness-turn loop counter when the person writes in a local built-in project chat. */

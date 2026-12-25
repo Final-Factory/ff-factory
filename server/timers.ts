@@ -23,7 +23,8 @@
 // more. Fires of different people's timers never share a message: each goes as its own turn.
 import { randomBytes } from 'node:crypto';
 import type { Requester } from '../shared/types.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun, refuseInDryRun } from './dryRun.ts';
 
 /** When a timer fires. `every`, `daily` and `monthly` recur; `once` ends after its fire. */
@@ -721,10 +722,6 @@ export class Timers {
     if (!this.file) return;
     const since = this.now() - DAY_MS;
     for (const k of Object.keys(this.deliveries)) this.deliveries[k] = this.deliveries[k].filter((x) => x > since);
-    try {
-      writeJsonDurable(this.file, { timers: [...this.timers.values()], deliveries: this.deliveries }, { indent: 2 });
-    } catch (e) {
-      console.warn('timers: could not save:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, { timers: [...this.timers.values()], deliveries: this.deliveries }, { indent: 2 }, (e) => console.warn('timers: could not save:', e.message));
   }
 }

@@ -89,7 +89,8 @@ few such asks took 43 to 109 s each in the minutes after a restart, and the step
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
 background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
 read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
-checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
+checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
+by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
@@ -337,7 +338,7 @@ daemon.json `"env"`.
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
 what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
 `off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
-header lists what proves one abandoned; whatever cannot be read is kept). A line every 6 hours says how many were found, none included. A worker's
+header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
 commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
@@ -782,20 +783,27 @@ it running, mid-turn or idle. The next daemon takes it back.
   - **Wait loops die with their agent** (w3673): the leftovers reaper ends a live worker's `until`/`while ... sleep` shell
     (`waitLoop`: its children only sleep, grep, tail and the like) that started before its current agent host
     (`host.json` `startedAt`): the claude it reported to is gone. Builds and the current agent's loops are kept.
-  - **A stopped worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
+  - **A closed worker's programs on the daemon's own node** (w11174, `machine/nodeOrphans.ts`): workers run
     `<daemon folder>/node-v<version>`'s node, and the leftovers reaper spares whatever names the daemon's folder, so a
     worker's orphaned `node --test` was spared for its binary. That sweep
     still spares it; a pass of its own after it (`nodePass`, own clocks, so it changes nothing the sweep decides) judges
     what is spared only for that node (or the npm, npx and corepack beside it), and what runs below it, by session and
-    ancestry. A stopped worker's leftover is one whose own environment names that worker's session, this install root,
+    ancestry. A closed worker's leftover is one whose own environment names that worker's session, this install root,
     machine and daemon scope, with no daemon above it. It is kept while anything above or below it is spared by the sweep,
     a CI runner's (`GITHUB_ACTIONS`, `RUNNER_TRACKING_ID`, or a runner's program or folder), a daemon or agent host, a
     person's, a running worker's, a live timed run's, still at work (2 s of CPU a minute, held 5 minutes) or unreadable,
-    or while a living parent is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
+    or while a living process above or below it is of no worker. A child seen for the first time counts as work for 5 minutes, and a failed
     environment read judges nothing. Whose a process is: its `FF_SESSION_ID`; in a test run, which
     drops that one, `FF_TEST_OWNER` (`scripts/testEnv.ts`); with neither, on Linux, the agent scope it runs in, if this
-    daemon knows that worker. Only this pass reads the last two. Just before ending, a fresh listing must show the same tree, or it waits for the
-    next look. The log says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
+    daemon knows that worker. Only this pass reads the last two. **Closed, not only stopped**:
+    the worker must have been closed for 20 minutes without a break (`LEFTOVER.CLOSED_GRACE_MS`), which the daemon says
+    (`sessionNotClosed`) only while the portal is connected and has told it which workers may come back: none on an open or
+    waiting request, with a check-in, or in `mayReturn` (`server/machines.ts` `mayReturnOf`: a standing agent, a queued
+    message, a cut-off turn, a build's pause), and no agent host that may still run. Before SIGTERM, and again before
+    SIGKILL, a fresh listing must show the same tree (command and start time) and the worker still closed, or it waits for
+    the next look; `log` makes the first of these checks too. Limits: work is seen by CPU time only, so a program that only waits
+    counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
+    says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
     on every OS: `log` (the default: `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
     `end`, or `off`. The mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
@@ -2502,6 +2510,22 @@ takes such work".
     could not be read, a git call that failed, or a remote that did not answer gives no mark, so nothing is filed on a guess; a day after its workers'
     last activity such a folder is a person's to look at. The list names every finding first (stashes, worktrees, an unfinished
     rebase), then 20 files and 20 commits, and how many more.
+  - *Is a commit saved (w11250).* A commit is saved when a branch or pull request that `git ls-remote` lists at that moment holds
+    it. The clone often cannot tell: below the tip of a branch, in a shallow clone, the history that would show it is missing.
+    So GitHub is asked (`machine/onGithub.ts`, through the daemon's `gh`): `commits/<sha>/pulls` for the pull requests a commit is in
+    (422: GitHub does not have it), then `compare/<listed tip>...<sha>` for those, for branches named like the clone's own or for
+    the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
+    shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
+    unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
+    one. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
+    The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
+    shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they
+    still list every tip that was taken as proof, and the folder's mark is taken again; a change of either refuses the delete.
+    Tests: `server/w11250OnGithub.test.ts`.
+  - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
+    commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
+    the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.
   - *The request.* `low` priority, agent-only, pinned to that computer, for the person of the request the work came from and
     on their account; it keeps the untrusted mark of an untrusted source. The mark is on the request (`folderSave`), so a
     restart forgets nothing (closed ones are kept 90 days for this): one open request per folder, never a second for the same mark, at most 3 for one folder, one open per

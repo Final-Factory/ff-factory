@@ -22,7 +22,7 @@ const refuse = (msg: string): never => {
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 export interface LoginDeleteDeps {
-  auth: Pick<Auth, 'accounts' | 'account' | 'project' | 'deleteUser'>;
+  auth: Pick<Auth, 'accounts' | 'accountsNow' | 'account' | 'project' | 'deleteUser'>;
   settings(): AppSettings;
   putSettings(patch: Partial<AppSettings>): void;
   /** The person's own orchestrator session, if they have one (Orchestrators.personalOf). */
@@ -78,7 +78,7 @@ export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>
   if (typeof r.by !== 'string' || !LOGIN_ID.test(r.by)) return `--by names the login this is run as (the person who asked): not '${String(r.by).slice(0, 40)}'`;
   // w8913: every login, with its role in this portal's project ("member" for a login without one, so the owner rules
   // below never count it as an owner here).
-  const all = d.auth.accounts().map((a) => ({ userId: a.userId, role: a.projects[d.auth.project] ?? ('member' as const) }));
+  const all = d.auth.accountsNow().map((a) => ({ userId: a.userId, role: a.projects[d.auth.project] ?? ('member' as const) }));
   const info = all.find((u) => u.userId === r.user);
   if (!info) {
     const near = all.find((u) => same(u.userId, r.user));

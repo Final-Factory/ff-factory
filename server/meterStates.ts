@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { MeterState } from '../shared/spend.ts';
+import { fileWrites, readTextNow } from './writeLane.ts';
 
 /** How long a conversation's tally is kept after its last call: a request resumed later than that is carried again. */
 export const METER_STATE_DAYS = 14;
@@ -47,7 +48,7 @@ export function meterStates(dir: string, now: () => number = Date.now): MeterSta
     load(c) {
       if (!SAFE.test(c)) return undefined;
       try {
-        const s = JSON.parse(fs.readFileSync(file(c), 'utf8')) as MeterState;
+        const s = JSON.parse(readTextNow(file(c))) as MeterState;
         return s && s.v === 1 && typeof s.lastCtx === 'number' ? s : undefined;
       } catch {
         return undefined;
@@ -55,15 +56,8 @@ export function meterStates(dir: string, now: () => number = Date.now): MeterSta
     },
     save(c, state) {
       if (!SAFE.test(c)) return;
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        // written beside and renamed: a process that dies mid-write leaves the last whole one
-        const tmp = `${file(c)}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(state));
-        fs.renameSync(tmp, file(c));
-      } catch {
-        // the meter is an estimate: a failed save only means the next process carries the history
-      }
+      // the meter is an estimate: a failed save only means the next process carries the history
+      fileWrites.put(path.dirname(dir), file(c), JSON.stringify(state)).catch(() => {});
       if (!pruned) prune();
     },
   };

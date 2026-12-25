@@ -1259,6 +1259,6 @@ export function gitExecFile(args: string[], opts: Omit<ThreadExecOptions, 'encod
   gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) =>
     f.refused !== undefined
       ? cb(refusedError(args, f.refused, f), '', refusedStderr(f.refused))
-      : execFileOffThread('git', f.args, { windowsHide: true, ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
+      : execFileOffThread('git', f.args, { windowsHide: true, ...opts, encoding: opts.encoding ?? 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
   );
 }

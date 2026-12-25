@@ -3,6 +3,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { fileKey, forgetKey } from './fileStamps.ts';
 
 /**
  * Device approval (docs/identity.md, "Device approval"; owners: "Owner device approval", w5524): with config `deviceApproval` "members", a member's right password
@@ -89,7 +90,13 @@ export class Devices {
   private lost = false;
   private hadData = false;
 
+  /** What the file held when it last read well, and its look then: the owner check asks on every request (w11167). */
+  private good?: { of: string; raw: DeviceRecord[] };
+
   private read(): DeviceRecord[] {
+    const of = fileKey(this.file);
+    if (this.good && this.good.of === of && of !== 'missing' && !this.lost) return structuredClone(this.good.raw);
+    this.good = undefined;
     const existed = [this.file, ...[1, 2, 3, 4, 5].map((k) => generationPath(this.file, k))].some((f) => fs.existsSync(f));
     const raw = readJsonDurable<DeviceRecord[]>(this.file, { check: checkArray });
     if (raw === undefined) {
@@ -98,7 +105,14 @@ export class Devices {
     }
     this.lost = false;
     this.hadData = true;
+    if (fileKey(this.file) === of) this.good = { of, raw: structuredClone(raw) };
     return raw;
+  }
+
+  /** all(), as the file is now: a change made from the last look could write over what fffctl just approved. */
+  private latest(): DeviceRecord[] {
+    forgetKey(this.file);
+    return this.all();
   }
 
   /** Every record still kept: unanswered requests for a week, refusals for 30 days, approvals until revoked. */
@@ -140,7 +154,7 @@ export class Devices {
    * An existing record keeps its status unless `status` is "approved" by link; its last-seen time is updated.
    */
   upsert(username: string, sha256: string, req: http.IncomingMessage, ip: string, status: DeviceStatus, decidedBy?: string, advisory = false): DeviceRecord {
-    const list = this.all();
+    const list = this.latest();
     const now = new Date().toISOString();
     const old = list.find((d) => d.username === username && d.sha256 === sha256);
     const ua = String(req.headers['user-agent'] ?? '').slice(0, 300);
@@ -160,7 +174,7 @@ export class Devices {
 
   /** Forget every device of a login, pending, approved or denied (a deleted login, w10): how many there were. */
   removeUser(username: string): number {
-    const list = this.all();
+    const list = this.latest();
     const keep = list.filter((d) => d.username !== username);
     if (keep.length !== list.length) this.write(keep);
     return list.length - keep.length;
@@ -168,7 +182,7 @@ export class Devices {
 
   /** Approve or deny a request (either way round, so a refusal can be undone), or forget a device altogether (revoke). */
   decide(id: string, action: 'approve' | 'deny' | 'revoke', by: string): DeviceRecord {
-    const list = this.all();
+    const list = this.latest();
     const d = list.find((x) => x.id === id);
     if (!d) throw new Error(`no device "${id}"`);
     if (action === 'revoke') this.write(list.filter((x) => x !== d));
