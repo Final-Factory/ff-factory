@@ -19,7 +19,7 @@ import {
   MAIN_BREAK_CAUSES,
   type CiWindowSnapshot,
 } from '../shared/ciMetrics.ts';
-import type { WorkSource, WorkTriage } from '../shared/types.ts';
+import type { CiHold, WorkSource, WorkTriage } from '../shared/types.ts';
 
 const EVERY_MS = 30 * 60_000;
 const INITIAL_DELAY_MS = 120_000;
@@ -181,13 +181,35 @@ export interface CiMetricsDailyDeps {
   history: TestHistory;
   store?: Pick<Store, 'work'>;
   identity?: Pick<Identity, 'systemPayer'>;
-  orchestrators?: Pick<Orchestrators, 'fileIntake'>;
+  orchestrators?: Pick<Orchestrators, 'fileIntake'> & Partial<Pick<Orchestrators, 'allCiHolds'>>;
   spend?: Pick<SpendStore, 'request'>;
   /** w10758: post a death-spiral alert line to lothsahn's FF Factory chat. */
   alertChat?: (text: string) => void;
   now?: () => number;
   log?: (line: string) => void;
   thresholds?: DailyThresholds;
+}
+
+export type MassMergeHoldSpan = Pick<CiHold, 'id' | 'repo' | 'kind' | 'at' | 'cleared'>;
+
+/** w11430: first mass-merge hold on `repo` whose active span overlaps [windowStartMs, windowEndMs). Trunk-red holds are NOT skipped. */
+export function overlappingMassMergeHold(
+  holds: readonly MassMergeHoldSpan[],
+  repo: string,
+  windowStartMs: number,
+  windowEndMs: number,
+): MassMergeHoldSpan | undefined {
+  const target = repo.toLowerCase();
+  for (const h of holds) {
+    if (h.kind !== 'mass-merge') continue;
+    if (h.repo.toLowerCase() !== target) continue;
+    const startMs = Date.parse(h.at);
+    if (!Number.isFinite(startMs)) continue;
+    const endMs = h.cleared ? Date.parse(h.cleared.at) : Infinity;
+    if (h.cleared && !Number.isFinite(endMs)) continue;
+    if (startMs < windowEndMs && endMs > windowStartMs) return h;
+  }
+  return undefined;
 }
 
 export interface DeathSpiralInput {
@@ -197,6 +219,8 @@ export interface DeathSpiralInput {
   baselineGatesPerMerge: number | null;
   backlogNow: number;
   backlogPrev: number;
+  /** w11430: mass-merge hold overlapping the 6h window; suppresses the alert when present. */
+  massMergeHold?: MassMergeHoldSpan;
 }
 
 export const DEATH_SPIRAL_THRESHOLDS = {
@@ -210,6 +234,7 @@ export const DEATH_SPIRAL_THRESHOLDS = {
 
 /** w10758: pure death-spiral detector — fires only when gates/merge rises while the open PR backlog grows. */
 export function evaluateDeathSpiral(input: DeathSpiralInput): string | undefined {
+  if (input.massMergeHold) return undefined;
   const t = DEATH_SPIRAL_THRESHOLDS;
   if (input.recentMergedPrs < t.minMergedPrs || input.recentGatesPerMerge === null) return undefined;
   if (input.backlogNow < t.minBacklog || input.backlogNow - input.backlogPrev < t.minBacklogGrowth) return undefined;
@@ -277,16 +302,30 @@ export class CiMetricsDailyJob {
     const lastAt = Number(this.d.history.meta(metaKey) ?? 0);
     if (lastAt > 0 && now - lastAt < DEATH_SPIRAL_THRESHOLDS.cooldownMs) return undefined;
 
+    const windowStartMs = now - 6 * 3_600_000;
+    const hold = overlappingMassMergeHold(
+      this.d.orchestrators?.allCiHolds?.().map(({ h }) => h) ?? [],
+      repo,
+      windowStartMs,
+      now,
+    );
+    if (hold) {
+      this.d.log?.(
+        `ci death-spiral alert skipped (${repo}): mass-merge hold ${hold.id} (${hold.at}..${hold.cleared?.at ?? 'active'}) overlaps 6h window`,
+      );
+      return undefined;
+    }
+
     const nowIso = new Date(now).toISOString();
-    const h6Ago = new Date(now - 6 * 3_600_000).toISOString();
+    const h6Ago = new Date(windowStartMs).toISOString();
     const h30Ago = new Date(now - 30 * 3_600_000).toISOString();
     const reader = this.d.history.reader();
     try {
       const [recentMergedRow, recentGatesRow, baseMergedRow, baseGatesRow, openNowRow, openPrevRow] = await Promise.all([
         reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ?', repo, h6Ago, nowIso),
-        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h6Ago, nowIso),
+        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND conclusion IN ('success','failure') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h6Ago, nowIso),
         reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at < ?', repo, h30Ago, h6Ago),
-        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h30Ago, h6Ago),
+        reader.read("SELECT count(*) AS n FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND reason IN ('pr-gate','recheck') AND conclusion IN ('success','failure') AND coalesce(runner_s,0) > 60 AND created_at >= ? AND created_at < ?", repo, h30Ago, h6Ago),
         reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND created_at <= ? AND (closed_at IS NULL OR closed_at > ?) AND (merged_at IS NULL OR merged_at > ?)', repo, nowIso, nowIso, nowIso),
         reader.read('SELECT count(*) AS n FROM ci_prs WHERE repo = ? AND created_at <= ? AND (closed_at IS NULL OR closed_at > ?) AND (merged_at IS NULL OR merged_at > ?)', repo, h6Ago, h6Ago, h6Ago),
       ]);

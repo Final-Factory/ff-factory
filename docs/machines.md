@@ -1934,6 +1934,11 @@ both times. `SandboxPool` (`awaitConfigure`) now skips its disk guard until `con
 `settle` (one without). Nothing starts on the machine before the welcome, so no check is lost. The guard reads the settings in force
 when it runs, not the copy its look took at the start (`look` in `machine/sandboxes.ts`): on beast, with many sandboxes, the
 welcome landed during a look's awaits and that look still checked 75 GB against 80 (2026-11-08 01:44:00Z).
+**daemon.json's own disk lines are not used** (w10337, lothsahn: "everything needs to be standard across all machines. If
+machines differ, it should be a setting you can change"). Until the welcome a daemon uses the standard 15 / 10 GB
+(`withStandardDiskLines`), not what an installer once wrote there: m3's still said 50, so after a restart with the portal away
+its clean-up aimed at 64 GB free (50 + a 14 GB build) in place of 30 and could take warm build caches for it. A computer that must
+differ has its line on its record in the portal (`add_machine` `disk_warn_gb`), which every welcome brings.
 
 LothDesktop, for example: `sandbox_root: "D:\work\ffsb"`, `max_sandboxes: 3`, `max_agents_per_sandbox: 2` (six
 sandbox agents in all), `max_unity: 2`.
@@ -2547,6 +2552,9 @@ takes such work".
     These calls take no lease of the shared throttle ([github-throttle.md](github-throttle.md)).
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
     further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
+    A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
+    holds which commit is read from one list of its commits. Nothing a comparison found is kept for the next check:
+    the default branch may have taken the change back since. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

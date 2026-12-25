@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BenchQuiet, PAUSE_CAP_MS, quietBuilds, type QuietBuild, type QuietState } from './benchQuiet.ts';
-import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
-import { CiMemory, PLACE_KEPT_MS } from './ciMemory.ts';
+import { ciMemoryDefaultOf, ciMemoryMarks } from '../shared/ciMemorySetting.ts';
+import { CiMemory, ciMemoryAvailGB, PLACE_KEPT_MS } from './ciMemory.ts';
 import { memOfPids, parseByteLines, parsePsMem } from './procMemory.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { Proc } from './unity.ts';
@@ -227,4 +227,33 @@ test('the marks are read at every look: other marks hold at once, and off lets e
   assert.equal(ci.holder(), undefined);
   k.marks = '8/12';
   assert.deepEqual(look(10, b('a')), [], 'it already ran when the marks came back');
+});
+
+test('w11439: Windows CiMemory uses free commit charge (falling back to RAM) and BEAST defaults to 18/24', () => {
+  const GB = 1024 ** 3;
+  // BEAST at 14:43:47Z (run 51794822593): 114.5 of 127.8 GB committed (13.3 GB free commit), even if physical RAM read 9.2 GB.
+  const winAvail = ciMemoryAvailGB('win32', { availGB: 9.2 }, { committedBytes: 114.5 * GB, limitBytes: 127.8 * GB });
+  assert.ok(Math.abs((winAvail ?? 0) - 13.3) < 0.01);
+  // Missing commit read on Windows falls back to mem.availGB; Linux always uses mem.availGB.
+  assert.equal(ciMemoryAvailGB('win32', { availGB: 9.2 }, undefined), 9.2);
+  assert.equal(ciMemoryAvailGB('linux', { availGB: 9.2 }, { committedBytes: 114.5 * GB, limitBytes: 127.8 * GB }), 9.2);
+
+  // BEAST default marks 18/24 hold all 4 worker builds when commit hits 114.5/127.8 GB (13.3 GB free) beside CI,
+  // and release them one-by-one in FIFO order once free commit recovers to >= 24 GB.
+  assert.equal(ciMemoryDefaultOf('beast'), '18/24');
+  let t = Date.parse('2026-12-25T14:41:51Z');
+  let avail = 21.9; // 105.9/127.8 GB committed
+  const ci = new CiMemory({ settings: () => ciMemoryMarks(ciMemoryDefaultOf('beast')), ciJobs: () => 1, availGB: () => avail, now: () => t });
+  const step = (freeGB: number, ...builds: QuietBuild[]) => {
+    t += 5_000;
+    avail = freeGB;
+    return [...ci.holder()!.hold!(builds).keys()];
+  };
+  // 14:41:51Z: 21.9 GB free commit, s1 already compiling when CI starts; new s2 waits (needs 24 GB)
+  assert.deepEqual(step(21.9, b('s1', 2)), []);
+  assert.deepEqual(step(21.9, b('s1', 2), b('s2', 0)), ['s2']);
+  // 14:43:47Z: 13.3 GB free (< 18 GB lower mark) -> all 4 worker builds held so CI has commit room
+  assert.deepEqual(step(13.3, b('s1', 2), b('s2', 1), b('s3', 1), b('s4', 1)), ['s1', 's2', 's3', 's4']);
+  // Commit recovers to 24 GB free -> oldest (s1, needs 4 GB to reach 6 GB room) resumes first; others stay queued
+  assert.deepEqual(step(24.0, b('s1', 2), b('s2', 1), b('s3', 1), b('s4', 1)), ['s2', 's3', 's4']);
 });

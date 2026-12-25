@@ -1432,7 +1432,7 @@ without one means it is off or failing, worth a person's look.
      so there is no blocked → unblocked flip; the daemon's guard lifts its own low level on the sandbox volume at the
      same margin (machine/hostGuard.ts `sandboxFloor`, not daemon.json's `hysteresisGB` 10), so a resumed worker is not
      refused with "disk space is low ... new agent processes wait" at 24 GB over a 15 GB line. It
-     reads the portal's pool setting, not the daemon's own level, which can use daemon.json's stale `disk_warn_gb` for
+     reads the portal's pool setting, not the daemon's own level, which is the standard 15 GB (w10337) for
      the seconds after a daemon restart. On 2026-11-07 five lothdesktop workers paused at 07:07Z sat Stalled with no
      gate and were resumed only by hand after V: had 28 GB free at 07:58Z. `blocked_on` with `disk: true` is refused
      while that same reading is at or above the line (w4257, `diskAboveLine`): the `[disk critical]` notice

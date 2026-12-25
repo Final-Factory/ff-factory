@@ -202,9 +202,9 @@ import { LOOK_MS, TicketLook } from './ticketLook.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
+import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
 import { memOfPids } from './procMemory.ts';
-import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietState } from './benchQuiet.ts';
+import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, nightlyQuietHolder, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
 import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
@@ -279,7 +279,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
@@ -2131,12 +2131,12 @@ export class Daemon {
     const ciMemory = new CiMemory({
       settings: () => (machineReal ? ciMemoryMarks(this.ciMemoryNow()) : undefined),
       ciJobs: () => this.runningCiJobs(),
-      availGB: () => this.memSnapshot()?.availGB,
+      availGB: () => ciMemoryAvailGB(platform, this.memSnapshot(), commitNow()),
       now: () => Date.now(),
     });
     this.benchQuiet = new BenchQuiet({
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
-      holder: () => this.timedHolderHere() ?? ciMemory.holder(),
+      holder: () => this.timedHolderHere() ?? this.nightlyQuietHolderHere() ?? ciMemory.holder(),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
       envOf: (pids) => readEnvs(platform, pids, { ci: true }),
@@ -2807,7 +2807,7 @@ export class Daemon {
       {
         repoPath: cfg.repoPath,
         stateFile: path.join(appDirOfConfig(cfg), 'sandboxes.json'),
-        settings: cfg.sandboxes,
+        settings: withStandardDiskLines(cfg.sandboxes),
         awaitConfigure: true,
         idleStopMinutes: cfg.sandboxIdleStopMinutes,
         activity: (id) => this.sandboxActivity(id),
@@ -3707,9 +3707,9 @@ export class Daemon {
     return this.cfg.root ? path.parse(path.resolve(this.cfg.root)).root : HOME;
   }
 
-  /** The pool settings in force: the portal's last welcome, else daemon.json's. */
+  /** The pool settings in force: the portal's last welcome, else daemon.json's with the standard disk lines (withStandardDiskLines). */
   private currentPool(): SandboxPoolSettings | null | undefined {
-    return this.poolSettings === undefined ? this.cfg.sandboxes : this.poolSettings;
+    return this.poolSettings === undefined ? withStandardDiskLines(this.cfg.sandboxes) : this.poolSettings;
   }
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
@@ -4426,7 +4426,7 @@ export class Daemon {
         for (let i = 0; i < 40 && e.s.live; i++) await new Promise((r) => setTimeout(r, 500));
         return !e.s.live;
       },
-      // The sandbox volume's floor is the pool's (w1581): what the portal's welcome last sent, else daemon.json's.
+      // The sandbox volume's floor is the pool's (w1581): what the portal's welcome last sent, else the standard lines.
       // w5916: runners a grow ended while this machine is held start when the hold lifts, not now
       // w8413: a machine that runs no CI runner never starts one after a grow (the answer says why)
       deferRunners: (roots: string[]) => {
@@ -6310,6 +6310,11 @@ export class Daemon {
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     const own = holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
     return own.length ? { ...t, own } : t;
+  }
+
+  /** w11425: yield other agents' heavy build tools via BenchQuiet while a nightly e2e battery runs its play tests. */
+  private nightlyQuietHolderHere(): QuietHolder | undefined {
+    return this.cfg.root ? nightlyQuietHolder(this.benchTickets(this.cfg.root), pidAlive) : undefined;
   }
 
   /** w1894: the turn a person's game holds while they play here (and through the grace after), or undefined. */

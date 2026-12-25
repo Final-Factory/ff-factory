@@ -1651,6 +1651,15 @@ export interface MachineSandboxUnity {
  */
 export const DISK_WARN_GB_DEFAULT = 15;
 export const DISK_CRITICAL_GB_DEFAULT = 10;
+
+/**
+ * w10337: a daemon.json's pool with the standard disk lines in place of its own, for the time between a daemon's start and the
+ * portal's welcome. Its own are whatever an installer once wrote (m3: 50 GB, long after the portal's went to 15), and no tool
+ * changes them; a computer that must differ has its lines on its record in the portal (add_machine disk_warn_gb), which the welcome
+ * brings.
+ */
+export const withStandardDiskLines = <T extends { diskWarnGB: number; diskCriticalGB: number } | null | undefined>(pool: T): T =>
+  pool ? { ...pool, diskWarnGB: DISK_WARN_GB_DEFAULT, diskCriticalGB: DISK_CRITICAL_GB_DEFAULT } : pool;
 /**
  * w3328: a disk clean-up request's worker (WorkItem.diskCleanup) starts past a machine's low-disk gate, the warn and the critical
  * level both, down to this many GB free on every low volume; below it even that worker waits. A fresh worker with one clone
@@ -4148,8 +4157,8 @@ export interface NightlyNight {
   reportedAt?: string;
   lab?: string;
   sha?: string;
-  /** The lab's counts: scenarios that ran, passed, failed (new and still), flaky, could not run. */
-  counts?: { ran: number; passed: number; failed: number; flaky: number; env: number };
+  /** The lab's counts: scenarios that ran, passed, failed (new and still), flaky, could not run, loaded (speed-floor under load). */
+  counts?: { ran: number; passed: number; failed: number; flaky: number; env: number; loaded?: number };
   /** Why it broke, why it is missing, or why the schedule could not file it. */
   cause?: string;
   /** Requests the night's regressions were filed as or added to. */
@@ -4158,6 +4167,8 @@ export interface NightlyNight {
   alarmAt?: string;
   /** When its worker was first given the night's API key (w864); the key itself is never stored here. */
   keyGivenAt?: string;
+  /** w11425: whether FF Factory posted this night's TL;DR to #dev-chat as Max. */
+  devChatPosted?: boolean;
 }
 
 /** One file of an FFBox diagnosis (w361): a report's zip or manifest (by report id) or the diagnosis summary (by conversation). */

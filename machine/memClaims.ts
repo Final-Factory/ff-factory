@@ -102,11 +102,32 @@ const imageOf = (p: Proc): string => ((p.name || /^"([^"]+)"|^(\S+)/.exec(p.cmd)
 const GATE_RE = /build_gate\.py/;
 const RUNNER_RE = /[\\/]bin[\\/]Runner\.Worker(\.exe)?(\s|"|$)/i;
 
+/** cargo commands that compile nothing: formatting, or reading or writing the manifest, the lock file and the registry. */
+const NO_BUILD = new Set(['fmt', 'metadata', 'tree', 'fetch', 'update', 'clean', 'locate-project', 'pkgid', 'read-manifest', 'generate-lockfile', 'version', 'help']);
+/** cargo's own options before its command that take the next word as their value. */
+const CARGO_VALUE_OPTIONS = new Set(['--config', '--color', '-C', '-Z']);
+
+/**
+ * A cargo that compiles nothing: one format check of the ffu repo runs a `cargo fmt` per crate, about ten at once, and each
+ * counted as a whole build (48 GB for builds on a 64 GB computer, lothdesktop 2026-12-25). An unknown or hidden command line
+ * counts as a build.
+ */
+function buildsNothing(p: Proc): boolean {
+  const words = (p.cmd.match(/"[^"]*"|\S+/g) ?? []).slice(1);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--version' || w === '-V') return true;
+    if (CARGO_VALUE_OPTIONS.has(w)) i++;
+    else if (!/^[-+]/.test(w)) return NO_BUILD.has(w);
+  }
+  return false;
+}
+
 /** Workers' cargo builds that claim nothing in the folder: the topmost cargo of each, under neither a CI job nor the build gate. */
 export function slotBuilds(procs: Proc[]): number[] {
   const by = new Map(procs.map((p) => [p.pid, p]));
   return procs
-    .filter((p) => imageOf(p) === 'cargo')
+    .filter((p) => imageOf(p) === 'cargo' && !buildsNothing(p))
     .filter((p) => {
       const seen = new Set([p.pid]);
       for (let a = by.get(p.ppid); a && !seen.has(a.pid); a = by.get(a.ppid)) {

@@ -328,3 +328,75 @@ test('w10285: biscuit runner memory gate pauses idle ffu-biscuit listener under 
   await g.tick();
   assert.deepEqual(calls, ['suspend:500', 'resume:500']);
 });
+
+test('w11439: BEAST test (Windows) compiler OOM (run 51794822593, memory allocation failed / 0xc0000409) is classified as resource fault and auto-reruns after run completes', async () => {
+  const winOomLog = [
+    '2026-12-25T14:43:47.2429534Z 14:43:47Z build gate: slot 1 of 2 after 0 s; CARGO_BUILD_JOBS=10; 114.5 of 127.8 GB committed',
+    '2026-12-25T14:44:13.1791823Z 14:44:13Z build gate: holds 4 of 10 jobs back: 2.9 GB free for steps (124.9 of 127.8 GB committed)',
+    '2026-12-25T14:44:13.9486347Z memory allocation of 2097152 bytes failed',
+    '2026-12-25T14:44:13.9486779Z memory allocation of 34603024 bytes failed',
+    "2026-12-25T14:44:15.7886332Z   process didn't exit successfully: `sccache.exe clippy-driver rustc --crate-name ffu_sim` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)",
+    '2026-12-25T14:44:52.0576306Z ##[error]Process completed with exit code 101.',
+  ].join('\n');
+  const job: RunJob = {
+    id: 160145326543,
+    name: 'test (Windows)',
+    status: 'completed',
+    conclusion: 'failure',
+    completedAt: '2026-12-25T14:54:52Z',
+    runnerName: 'ffu-beast-3',
+    runAttempt: 1,
+    steps: [{ name: 'build and test', status: 'completed', conclusion: 'failure' }],
+  };
+  const fault = classifyMachineFailure(job, winOomLog);
+  assert.ok(fault);
+  assert.equal(fault.kind, 'resource');
+  assert.match(fault.reason, /memory allocation of 2097152 bytes failed/);
+  assert.equal(classifyMachineFailure(job, `${winOomLog}\n2026-12-25T14:44:15.9Z error[E0308]: mismatched types\n`), undefined);
+
+  // While run 51794822593 is still in_progress, no red-main alarm and no rerun yet; once completed, auto-reruns job once.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11439-'));
+  try {
+    const notices: string[] = [];
+    const reran: number[] = [];
+    const verdicts: PostMergeVerdict[] = [];
+    let runState: BatchRun = {
+      id: 51794822593,
+      attempt: 1,
+      sha: 'cc7e7a7e053400bac1c0cd8d42019fccd72de531',
+      status: 'in_progress',
+      conclusion: null,
+      createdAt: '2026-12-25T13:48:17Z',
+      updatedAt: '2026-12-25T14:54:52Z',
+      url: 'https://github.com/Final-Factory/ffu/actions/runs/51794822593',
+    };
+    const w = new FfuPostMergeWatch({
+      cfg: { dataDir: dir },
+      store: { work: new Map() },
+      identity: { systemPayer: () => ({ userId: 'lothsahn', name: 'Lothsahn' } as any), requester: () => ({ userId: 'lothsahn', name: 'Lothsahn' } as any) },
+      orchestrators: { tellPostMergeRevert: () => false, toPeople: (_to, text) => notices.push(text) },
+      now: () => Date.parse('2026-12-25T15:00:00Z'),
+      onVerdict: (_repo, v) => verdicts.push(v),
+      gh: {
+        runs: async (_repo, wf) => (wf === 'ci.yml' ? [runState] : []),
+        jobs: async () => [job],
+        jobLog: async () => undefined,
+        jobLogById: async () => winOomLog,
+        rerunJob: async (_repo, id) => { reran.push(id); },
+        pr: async () => undefined,
+      },
+    });
+    await w.tick();
+    assert.deepEqual(notices, []);
+    assert.deepEqual(reran, []);
+
+    runState = { ...runState, status: 'completed', conclusion: 'failure', updatedAt: '2026-12-25T14:59:00Z' };
+    await w.tick();
+    assert.deepEqual(notices, []);
+    assert.deepEqual(reran, [160145326543]);
+    assert.equal(verdicts.length, 1);
+    assert.equal(verdicts[0]!.verdict, 'infrastructure');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

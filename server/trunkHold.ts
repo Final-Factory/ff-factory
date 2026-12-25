@@ -272,6 +272,7 @@ function breakOf(fs: readonly BuildFailure[]): TrunkBreak {
     key: s[0].key,
     file: s[0].file,
     since: s[0].at,
+    latestFailAt: s[s.length - 1].at,
     error: s[0].error,
     bases: [...new Set(s.map((f) => f.base).filter((b): b is string => !!b))],
     runs: s.map((f) => f.run),
