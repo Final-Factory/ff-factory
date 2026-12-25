@@ -59,7 +59,8 @@ test('w11194: what an earlier removal left of a closed worker, locked, goes on t
   const w = world(t);
   w.age();
   w.lock([[w.objects, ''], [path.join(w.priv, 'note'), ''], [w.git, w.read], [w.priv, w.read]]);
-  if (win && refused(w.objects)) await assert.rejects(removeTree(w.priv), /EPERM|EACCES/, 'this account may not delete in it');
+  if (!refused(w.objects)) return t.skip('this account is refused nothing');
+  if (win) await assert.rejects(removeTree(w.priv), /EPERM|EACCES/, 'this account may not delete in it');
   const p = await w.plan();
   assert.deepEqual(p.items.map((i) => i.path), [w.dir], JSON.stringify(p.closedKept));
   const ran = await runCleanup(p.items, w.guard);
@@ -110,9 +111,10 @@ test('w11194: what is locked on purpose inside a locked folder survives the remo
   fs.mkdirSync(sub);
   fs.mkdirSync(plain);
   const deny = '(D;;0x10000;;;WD)'.concat(w.read);
-  w.lock([[file, deny], [sub, deny], [plain, w.read], [w.priv, w.read]]);
+  w.lock([[w.objects, ''], [file, deny], [sub, deny], [plain, w.read], [w.priv, w.read]]);
+  if (!refused(w.objects)) return t.skip('this account is refused nothing');
   await assert.rejects(removeTree(w.priv, process.platform, w.unlock));
-  if (!w.log.some((l) => /gave this account full rights/.test(l))) return t.skip('this account is refused nothing');
+  assert.match(w.log.join('\n'), /gave this account full rights/);
   assert.deepEqual([file, sub, plain].map((p) => fs.existsSync(p)), [true, true, false], w.log.join('\n'));
 });
 
