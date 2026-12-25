@@ -268,20 +268,37 @@ test('w11250: a commit made or a branch deleted while loose files are copied kee
   c.pushOn();
   fs.writeFileSync(path.join(c.dir, 'notes.md'), 'n');
   const to = path.join(c.root, 'ffa-a');
-  const retire = (at: number, what: () => void) => {
+  const retire = (at: number, what: () => void, git = c.base) => {
     let n = 0;
     const places = async () => (++n === at && what(), []);
-    return new LightFolders({ root: () => c.root, git: c.withGithub(c.github), places }).remove('agent1', { retire: true, loose: { to, warn: false } });
+    return new LightFolders({ root: () => c.root, git: c.withGithub(c.github, git), places }).remove('agent1', { retire: true, loose: { to, warn: false } });
   };
   // The programs are read just before the copy, and again after everything was checked a second time.
   const tip = sh(c.bare, 'rev-parse', 'w770-work');
   await assert.rejects(retire(1, () => sh(c.bare, 'update-ref', '-d', 'refs/heads/w770-work')), /holds what a new clone would lack/);
   sh(c.bare, 'update-ref', 'refs/heads/w770-work', tip);
   await assert.rejects(retire(2, () => void sh(c.repo, 'commit', '-q', '--allow-empty', '-m', 'late')), /changed while it was checked/);
+  sh(c.repo, 'reset', '-q', '--soft', c.sha);
+  // The very last look at the repositories: the loose files were looked at before it.
+  let last = false;
+  const late: GitRun = async (cwd, a, env) => {
+    if (last && a[0] === 'worktree') fs.writeFileSync(path.join(c.dir, 'notes.md'), 'newer');
+    return c.base(cwd, a, env);
+  };
+  await assert.rejects(retire(2, () => void (last = true), late), /changed while/);
+  assert.equal(fs.readFileSync(path.join(c.dir, 'notes.md'), 'utf8'), 'newer');
   assert.deepEqual(fs.readdirSync(to), [], 'a refusal leaves no copy');
   assert.ok(fs.existsSync(path.join(c.dir, 'notes.md')) && fs.existsSync(c.repo));
-  sh(c.repo, 'reset', '-q', '--soft', c.sha);
   assert.match(await retire(0, () => {}), /^Deleted .*1 file\(s\) outside any repository, copied to/);
+});
+
+test('w11250: a folder whose state cannot be read stays, and one failed reading is tried again', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  const failing = (times: number): GitRun => async (cwd, a, env) => (a.join(' ') === 'ls-files -s -v' && times-- > 0 ? { code: 1, stdout: '', stderr: 'timed out', timedOut: true } : c.base(cwd, a, env));
+  for (const o of [{ over: true as const }, { retire: true }]) await assert.rejects(c.remove(c.withGithub(c.github, failing(99)), o), (e: Error) => e.message.endsWith(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+  assert.match(await c.remove(c.withGithub(c.github, failing(1))), /^Deleted/);
 });
 
 test('w11250: more saved commits than one check asks about are done at the next, and missing ones get a mark', async (t) => {

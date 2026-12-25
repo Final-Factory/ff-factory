@@ -933,7 +933,7 @@ export class LightFolders {
     });
     const over = !!o.over && !o.retire && !o.force;
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.
-    const mark = o.force ? undefined : await folderMark(p, git);
+    const mark = o.force ? undefined : ((await folderMark(p, git)) ?? (await folderMark(p, git)));
     const cleared = !!o.saved && !o.retire && mark === o.saved;
     if (over && !cleared) await this.refuseUnsaved(id, p, git, mark);
     const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, git, undefined, !!o.retire);
@@ -957,6 +957,8 @@ export class LightFolders {
       }
     };
     const unchanged = async () => {
+      // Without a mark nobody can tell whether something was written meanwhile.
+      if (!mark && (over || o.retire)) throw new Error(`delete refused: light folder ${id} could not be read to the end; ${UNCHECKED}`);
       if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted`);
     };
     await stillListed();
@@ -997,6 +999,8 @@ export class LightFolders {
         if (last.unread || last.hidden.length || scanRepos(p).repos.join() !== repos || typeof end === 'string' || end.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         // The loose files' look says nothing of a commit or a file in a repository.
         await unchanged();
+        const still = looseState(p, last.loose);
+        if (typeof still === 'string' || still.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         const now = o.busy?.() ?? 0;
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
