@@ -2061,6 +2061,8 @@ second, never a line from the middle. The questions
 "did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`) are answered from a look a second
 thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
 about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
+A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an
+edit of logins, keys, devices or account sharing starts from the file as it is now, so it never writes over what `fffctl` just wrote.
 Command-line tools and tests write in place; `FF_WRITE_THREAD=off` in the portal's environment makes the portal do so too.
 Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
 reports and timed runs; reading a changed file once, and a chat's transcript when it is first opened; starting an agent. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.

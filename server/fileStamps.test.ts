@@ -46,6 +46,16 @@ serveChecks({ ...FILE_LOOKS, keys: (files) => { const k = FILE_LOOKS.keys(files)
   fs.rmSync(path.join(d, 'stall'));
   await hung;
   assert.equal(s.key(f), mine);
+  // fresh() waits for a look begun after it, not for the one under way
+  fs.writeFileSync(path.join(d, 'stall'), '');
+  const old = s.look();
+  await new Promise((r) => setTimeout(r, 200)); // the thread took its look, and hangs
+  fs.writeFileSync(f, 'by another process');
+  const asked = [s.fresh(), s.fresh()];
+  fs.rmSync(path.join(d, 'stall'));
+  await old;
+  await Promise.all(asked);
+  assert.equal(s.key(f), statKey(f));
   assert.deepEqual((await s.names(d)).sort(), ['thread.mjs', 'users.json']);
   assert.deepEqual(await s.names(path.join(d, 'none')), []);
 });

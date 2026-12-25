@@ -43,7 +43,7 @@ export class FileStamps {
   private readonly lane: ReturnType<typeof checkLane<FileLooks>>;
   private readonly known = new Map<string, { key: string; at: number }>();
   private timer?: NodeJS.Timeout;
-  private looking = false;
+  private looking?: Promise<void>;
 
   constructor(thread: URL = new URL('./fileStampThread.ts', import.meta.url)) {
     this.lane = checkLane<FileLooks>(thread, 'the file-look thread', 'w11167');
@@ -77,9 +77,22 @@ export class FileStamps {
   }
 
   /** One look at every known file; one at a time, so a stalled disk gathers none. */
-  async look(): Promise<void> {
-    if (this.looking || !this.known.size) return;
-    this.looking = true;
+  look(): Promise<void> {
+    if (this.looking || !this.known.size) return Promise.resolve();
+    return (this.looking = this.lookNow());
+  }
+
+  /**
+   * Resolves once every known file was looked at by a look begun after this call, off the event loop: for an ask that must
+   * see what another process wrote just before it (a sign-in right after fffctl made the login).
+   */
+  async fresh(): Promise<void> {
+    if (!this.timer) return;
+    await this.looking;
+    await (this.looking ?? this.look());
+  }
+
+  private async lookNow(): Promise<void> {
     const asked = [...this.known];
     const at = performance.now();
     try {
@@ -93,7 +106,7 @@ export class FileStamps {
       for (const [f, was] of asked) if (this.known.get(f) === was) this.known.delete(f);
       console.warn(`file looks: ${(e as Error).message}`);
     } finally {
-      this.looking = false;
+      this.looking = undefined;
     }
   }
 

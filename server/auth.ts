@@ -4,6 +4,7 @@ import type http from 'node:http';
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import type { UserInfo, UserRole } from '../shared/types.ts';
 import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { fileStamps, forgetKey } from './fileStamps.ts';
 import { clientAddress } from './clientAddress.ts';
 import { isProbeLogin } from './probeChat.ts';
 import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
@@ -491,7 +492,7 @@ export class Auth {
    */
   setGrants(username: string, grants: Grants) {
     const g = checkGrants(grants);
-    const all = this.users();
+    const all = this.latest().users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
     const rec: UserRecord = { ...old };
@@ -532,7 +533,7 @@ export class Auth {
   async setUser(username: string, password: string, profile: UserProfile = {}, grants?: Grants) {
     if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username)) throw new Error('username: 2-32 letters, digits, . _ -');
     if (password.length < 12) throw new Error('password must be at least 12 characters');
-    const all = this.users();
+    const all = this.latest().users();
     // w8913: "hub" is the name the hub signs its own calls to a cell with (cellIdentity.ts HUB_USER); no new login takes it.
     const old = all.find((u) => u.username === username);
     if (username.toLowerCase() === 'hub' && !old) throw new Error('username: "hub" is reserved');
@@ -564,7 +565,7 @@ export class Auth {
    * portal at their next use (user(), w7486), not here.
    */
   setProfile(username: string, profile: UserProfile) {
-    const all = this.users();
+    const all = this.latest().users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
     const p = checkProfile(profile);
@@ -581,7 +582,7 @@ export class Auth {
    * keys it removed (never a key: only their hashes are kept) and how many sessions it ended.
    */
   deleteUser(username: string): { keys: string[]; sessions: number; devices: number } {
-    const all = this.users();
+    const all = this.latest().users();
     const old = all.find((u) => u.username === username);
     if (!old) throw new Error(`no login "${username}"`);
     const owns = (u: UserRecord) => (!this.isCell && this.portalOnly ? portalRole(u) === 'owner' : projectRole(u, this.project) === 'owner');
@@ -608,7 +609,7 @@ export class Auth {
   writeHubPeople(people: { userId: string; displayName: string; role: UserRole }[]): { removed: string[]; changed: boolean } {
     if (!this.signedUser) throw new Error('only a cell takes its people from the hub');
     this.keepPreCellLogins();
-    const before = this.users();
+    const before = this.latest().users();
     const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
     const removed = before.filter((u) => projectRole(u, this.project) && !people.some((p) => p.userId === u.username)).map((u) => u.username);
     const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
@@ -713,6 +714,15 @@ export class Auth {
     return path.join(path.dirname(this.usersFile), 'api-keys.json');
   }
 
+  /**
+   * Before a change to these files: looks at them now, since the last look (fileStamps.ts) may be older than what fffctl
+   * just wrote, and a change made from an older copy would write over it.
+   */
+  private latest(): this {
+    for (const f of [this.usersFile, this.peopleFile, this.keysFile, this.linksFile]) forgetKey(f);
+    return this;
+  }
+
   private keys(): ApiKeyRecord[] {
     return readJsonCached<ApiKeyRecord[]>(this.keysFile, { check: checkArray }) ?? [];
   }
@@ -729,7 +739,7 @@ export class Auth {
     if (user !== undefined && !this.users().some((u) => u.username === user)) throw new Error(`no login "${user}" to bind the key to`);
     const key = `ffsb_${randomBytes(32).toString('base64url')}`;
     const sha256 = createHash('sha256').update(key).digest('hex');
-    const keys = this.keys().filter((k) => k.name !== name);
+    const keys = this.latest().keys().filter((k) => k.name !== name);
     keys.push({ name, sha256, createdAt: new Date().toISOString(), ...(user ? { user } : {}), ...(scope ? { scope } : {}) });
     writeJsonDurable(this.keysFile, keys, { indent: 2 });
     return key;
@@ -755,7 +765,7 @@ export class Auth {
   }
 
   revokeApiKey(name: string) {
-    const keys = this.keys();
+    const keys = this.latest().keys();
     writeJsonDurable(this.keysFile, keys.filter((k) => k.name !== name), { indent: 2 });
     return keys.some((k) => k.name === name);
   }
@@ -843,10 +853,13 @@ export class Auth {
     // Count the attempt as a failure up front, for the address and the name; a success takes it back.
     this.addressFailures.fail(addr);
     this.userFailures.fail(username);
-    const user = this.users().find((u) => u.username === username);
     this.hashing++;
+    let user: UserRecord | undefined;
     let valid = false;
     try {
+      // A login, password or device fffctl changed a moment ago counts at once.
+      await fileStamps.fresh();
+      user = this.users().find((u) => u.username === username);
       // Before the dummy hash is ready, wait for it: a made-up hash would answer faster (or throw).
       valid = await verifyPassword(password, user?.hash ?? (await this.dummyHash));
     } finally {
@@ -1103,7 +1116,7 @@ export class Auth {
    * password picks their own, and no password passes through a chat). Replaces any earlier link of that login.
    */
   mintPasswordLink(username: string, ttlMs = LINK_TTL_MS): { token: string; expires: number } {
-    if (!this.users().some((u) => u.username === username)) throw new Error(`no login "${username}"`);
+    if (!this.latest().users().some((u) => u.username === username)) throw new Error(`no login "${username}"`);
     const token = randomBytes(32).toString('base64url');
     const expires = Date.now() + ttlMs;
     writeJsonDurable(this.linksFile, [...this.links().filter((l) => l.username !== username), { sha256: sha(token), username, expires }]);
@@ -1114,6 +1127,7 @@ export class Auth {
   async usePasswordLink(req: http.IncomingMessage, token: string, password: string): Promise<{ ok: true; username: string; cookie: string; deviceCookie?: string } | { ok: false; status: number; error: string }> {
     const ip = this.clientIp(req);
     if (this.addressThrottled(ip)) return THROTTLED;
+    await fileStamps.fresh(); // the link may be a moment old
     const all = this.links();
     const hit = all.find((l) => l.sha256 === sha(token));
     if (!hit) {
