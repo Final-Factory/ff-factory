@@ -2058,8 +2058,8 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     against a new use of it. It compiles nothing. Function signatures are left out (17 or more false flags a day).
   - *What a flag costs:* one more gate run, at most once per pull request on each route, never a refusal for good. `ff-pr merge`
     (`machine/clashGate.ts`, local git) exits 3 and says to run `ff-pr push --merge-base` and wait on CI again. Merge on green
-    allows one recheck above `ciFreshRecheckMax` (none when that is 0). An error, a CI hold, a red-trunk fix or an older
-    daemon merges as before.
+    allows one recheck above `ciFreshRecheckMax` (none when that is 0). An error, a CI hold or an older daemon merges as
+    before; so does a `revert-<n>` branch, and on merge on green a red-trunk fix.
   - *Log:* `clash check: flagged route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> types=<T,...>` in the portal's journal, one
     line per flag; `clash check: not checked` when it could not tell.
   - *Instant-off switch:* config key `ciClashCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
