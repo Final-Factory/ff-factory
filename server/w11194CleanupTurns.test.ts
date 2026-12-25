@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { borrowedBySaid, Borrowers, gitWalk } from './borrowers.ts';
-import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, whyInShort, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
 import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
 import { SHUT_MS, ShutRounds, clearShut, openShut, settleShut, shutHelper, type ShutFoldersDeps } from '../machine/shutFolders.ts';
@@ -102,16 +102,32 @@ test('w11194: a daemon that starts again before every pass, and stops within one
       },
     });
   };
-  for (let i = 0; i < 3; i++) assert.equal((await one()).judged, 1);
+  assert.match(passLine(await one()), /why they stay: 3: not judged yet/, 'the first was cut off, the others wait');
+  for (let i = 1; i < 3; i++) assert.equal((await one()).judged, 1);
   assert.deepEqual([...judged].sort(), ['a', 'b', 'c'], 'three clones, three passes');
   const p = await w.pass();
   assert.equal(p.judged + p.unchanged, 3);
   assert.ok(p.unchanged >= 1 && p.judged >= 1, passLine(p));
   const q = await w.pass({ user: async () => assert.fail('an unchanged clone is not judged') });
   assert.deepEqual([q.clones, q.judged, q.unchanged, q.waiting, q.removed], [3, 0, 3, 0, 0]);
+  assert.deepEqual([q.why, q.unknown], [[['its origin is not known to be a private GitHub repository, so its work cannot be pushed there', 3]], undefined], 'the line counts why, for the unchanged ones too');
   w.s.later += VERDICT_MS;
   assert.equal((await w.pass()).judged, 3, 'a verdict counts for six hours');
   for (const c of w.clones) assert.ok(fs.existsSync(path.join(c, '.git')));
+});
+
+test('w11194: the reasons in the line of a pass leave out names, sizes and numbers', () => {
+  const c = "a closed worker's clone F:\\tmp\\ffa-1\\x (0.10 GB, 2 commits on no remote)";
+  for (const [said, short] of [
+    [`${c} stays: another clone lives off it (F:\\a b)`, 'another clone lives off it'],
+    [`${c} stays: 7 uncommitted changes`, 'N uncommitted changes'],
+    [`${c} stays: its work could not be saved: no network; and more`, 'its work could not be saved'],
+    [`${c} stays: F:\\a b\\y has work too, and could not be marked to stay`, 'another one with work could not be marked to stay'],
+    [`a closed worker's clone x stays for this pass, and is asked again on the next: git did not run`, 'git could not be asked'],
+    ['would save to a rescue branch and remove x', 'it would be saved and removed'],
+    ['', "nothing in it is on no remote, so the closed workers' own rule decides"],
+  ] as const)
+    assert.equal(whyInShort(said), short);
 });
 
 test('w11194: a verdict no longer counts once the clone, or what proved its work saved, changes', async (t) => {

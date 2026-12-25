@@ -308,20 +308,35 @@ async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Pro
 /**
  * w11194: the push puts commits on the remote that another clone or worktree of the worker may stand on too. They were all that kept
  * its uncommitted edits from the closed workers' own rule, so each with work gets the mark first, in its own git folder: a worktree's
- * record or a separate git folder may be outside the worker's folder, but never outside the install folder. Answers which could not have it.
+ * record or a separate git folder may be outside the worker's folder, but never outside the install folder. Answers which could not have it:
+ * one whose git folder goes with `dir` (a worktree renamed by hand), is behind a link or cannot be read, or is another folder's.
  */
 async function markOthers(dir: string, session: string, dirs: readonly string[], root: string): Promise<string | undefined> {
   for (const c of new Set(dirs)) {
     if (norm(c) === norm(dir) || !inside(c, session)) continue;
+    // A bare repository has no edits to lose.
+    if (!fs.lstatSync(path.join(c, '.git'), { throwIfNoEntry: false })) continue;
     const marks = rescueMarkDirs(c);
     const g = marks[0]!;
-    // With no git folder git can say nothing of it, before the push or after: the push changes nothing for it.
-    if (!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory() || marks.some((m) => fs.existsSync(path.join(m, RESCUE_BEGUN)))) continue;
+    const real = (await realOf(g)) ?? g;
+    const goes = inside(g, dir) || inside(real, (await realOf(dir)) ?? dir);
+    if (!goes && marks.some((m) => fs.existsSync(path.join(m, RESCUE_BEGUN)))) continue;
+    // Nothing kept it before the push, so the push takes nothing from it.
     if (!(await unpushedWorkWhy(c, 60_000, 0, session))) continue;
-    if (!(await startCheck('sweep', 'trulyWithin', g, root))) return c;
+    if (goes || !fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory() || !(await startCheck('sweep', 'trulyWithin', g, root))) return c;
+    // A plain copy of a live worker's worktree names that one's record.
+    if (!inside(real, (await realOf(session)) ?? session) && !(await namesBack(g, c))) return c;
     fs.writeFileSync(path.join(g, RESCUE_BEGUN), '', { flag: 'wx' });
   }
   return undefined;
+}
+
+/** Whether the worktree record `g` is the one of the checkout at `c`. */
+async function namesBack(g: string, c: string): Promise<boolean> {
+  const to = await fs.promises.readFile(path.join(g, 'gitdir'), 'utf8').catch(() => '');
+  if (!to.trim()) return false;
+  const named = path.dirname(path.resolve(g, to.trim()));
+  return norm((await realOf(named)) ?? named) === norm((await realOf(c)) ?? c);
 }
 
 /** w11177: in a clone's git folder once GitHub refused its work for good: the hash of the cloneState it refused. */
@@ -384,8 +399,30 @@ export interface ClosedClonesPass {
   waiting: number;
   /** Why none could be removed: folders that could not be looked at for clones that need these. */
   held?: string;
+  /** Why the ones judged so far stay, most frequent first, by what was last said of each; the ones used too lately are not in it. */
+  why?: [string, number][];
+  /** Of these, the ones nothing was ever said of. */
+  unknown?: number;
   ms: number;
 }
+
+/** What was said of a clone, without what is its own: its name, sizes, numbers and other folders. For counting. */
+export function whyInShort(said: string): string {
+  if (!said) return "nothing in it is on no remote, so the closed workers' own rule decides";
+  if (said.includes(' stays for this pass, and is asked again on the next: ')) return 'git could not be asked';
+  const at = said.indexOf(' stays: ');
+  if (at < 0) return 'it would be saved and removed';
+  const why = said.slice(at + ' stays: '.length);
+  if (why.includes(' has work too, and could not be marked to stay')) return 'another one with work could not be marked to stay';
+  return why.replace(/(?: \(|: |; ).*$/s, '').replace(/\d+/g, 'N').slice(0, 160);
+}
+/** Reasons named in the pass's line; the rest are counted together. */
+const WHY_MAX = 12;
+const whyLine = ({ why = [], unknown = 0 }: ClosedClonesPass) => {
+  const rest = why.slice(WHY_MAX).reduce((n, [, k]) => n + k, 0);
+  const all = [...why.slice(0, WHY_MAX).map(([w, k]) => `${k}: ${w}`), ...(rest ? [`${rest}: other reasons`] : []), ...(unknown ? [`${unknown}: not judged yet`] : [])];
+  return all.length ? `; why they stay: ${all.join('; ')}` : '';
+};
 
 /**
  * What is said of a clone, and how long it counts. `by`: the clone it rests on. `held`: only a folder that could not be looked at
@@ -407,7 +444,7 @@ interface Stamp {
 
 /** A pass in words, for the log. */
 export const passLine = (p: ClosedClonesPass) =>
-  `closed workers' unpushed clones: ${p.clones} found, ${p.judged} judged, ${p.removed} removed, ${p.unchanged} unchanged since they were judged, ${p.young} used too lately, ${p.waiting} left for the next pass, in ${(p.ms / 60_000).toFixed(1)} min${p.held ? `; none is removed while not every folder can be looked at for clones that need them: ${p.held}` : ''}`;
+  `closed workers' unpushed clones: ${p.clones} found, ${p.judged} judged, ${p.removed} removed, ${p.unchanged} unchanged since they were judged, ${p.young} used too lately, ${p.waiting} left for the next pass, in ${(p.ms / 60_000).toFixed(1)} min${p.held ? `; none is removed while not every folder can be looked at for clones that need them: ${p.held}` : ''}${whyLine(p)}`;
 
 /**
  * One pass. Answers the clones removed (or, without `act`, that would be tried). Never throws. The clone whose last turn is longest
@@ -427,6 +464,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
   const due: { dir: string; session: string; since: number }[] = [];
   /** Unchanged since they were judged, but only a folder that could not be looked at kept them. */
   const heldBack: typeof due = [];
+  /** All found that were not used too lately, for the reasons they stay. */
+  const old = new Set<string>();
   const young = (used: number) => now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS);
   for (const session of await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root)) {
     if (!d.still(session)) continue;
@@ -448,6 +487,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         p.clones++;
         const used = lastUsed(dir);
         const item = { dir, session, since: ledger.turn(dir, now()) ?? used };
+        if (!young(used)) old.add(dir);
         if (young(used)) p.young++;
         else if (!(await ledger.fresh(dir, now(), how))) due.push(item);
         else if (ledger.held(dir)) heldBack.push(item);
@@ -485,6 +525,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         continue;
       }
       if (young(used)) {
+        old.delete(dir);
         p.young++;
         continue;
       }
@@ -511,6 +552,14 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     ledger.save();
   }
   p.removed = d.act ? done.length : 0;
+  if (d.act) for (const { dir } of done) old.delete(dir);
+  const why = new Map<string, number>();
+  for (const dir of old) {
+    const said = ledger.said(dir);
+    if (said === undefined) p.unknown = (p.unknown ?? 0) + 1;
+    else why.set(whyInShort(said), (why.get(whyInShort(said)) ?? 0) + 1);
+  }
+  p.why = [...why].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   p.ms = now() - began;
   if (p.clones) d.passed?.(p);
   return done;
