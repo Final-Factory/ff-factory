@@ -2524,7 +2524,9 @@ takes such work".
     what git sees, except what a finished worker's runs leave: `*.log` files, build output, a checkout a clean-up emptied, and
     commits whose merge into the trunk as it is now changes no file (`git merge-tree`; a squash-merged branch the remote
     deleted). A conflict, a change the trunk took back, or one the branch's own later commit took out again still counts (a
-    removal inside a file the branch also changed otherwise is not seen). In doubt it counts.
+    removal inside a file the branch also changed otherwise is not seen). What was compared is remembered
+    while the daemon runs, for the same remote, and stands only while the trunk still has that commit and has not touched the
+    files since, so a change taken back counts again. In doubt it counts.
   - *The mark.* The refusal ends with `[unsaved <mark>]` and a list of files with sizes and commits. The mark
     (`machine/folderState.ts`) is a hash of every file's path, size and time, and of each repository's HEAD, branches, tags,
     stashes, index and worktrees: any change gives another, but for an edit that keeps a file's size and time. It is taken before the check, so what is written meanwhile is not in it. What

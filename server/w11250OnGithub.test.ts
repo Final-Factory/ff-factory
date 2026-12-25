@@ -552,13 +552,16 @@ function bareClone(t: { after: (f: () => void) => void }) {
   const gone = [...Array(60).keys()].flatMap((i) => [`delete refs/heads/merged${i}`, `delete refs/heads/squashed${i}`]);
   execFileSync('git', ['-C', remote, 'update-ref', '--stdin'], { input: gone.join('\n') + '\n' });
   const ran: string[][] = [];
+  const at: { url: string; stopAfter?: number } = { url: 'https://example.com/o/r.git' };
   const git: GitRun = async (cwd, a, env) => {
     ran.push(a);
-    if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://example.com/o/r.git\n', stderr: '' };
+    if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: `${at.url}\n`, stderr: '' };
+    // A comparison that fails is not remembered, as one there was no time for.
+    if (at.stopAfter !== undefined && a.includes('merge-tree') && count(ran, 'merge-tree') > at.stopAfter) return { code: 128, stdout: '', stderr: '' };
     return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   };
   const remove = (checkMs?: number) => new LightFolders({ root: () => root, git, places: async () => [], ...(checkMs === undefined ? {} : { checkMs }) }).remove('agent1', { over: true });
-  return { root, remote, dir, bare, ran, remove, git };
+  return { root, remote, dir, bare, ran, remove, git, at };
 }
 
 const count = (ran: string[][], what: string) => ran.filter((a) => a.includes(what)).length;
@@ -608,8 +611,47 @@ test('w11250: a check goes on from what the last one compared, and only while th
   c.ran.length = 0;
   await assert.rejects(c.remove(0), (e: Error) => !/commit\(s\)/.test(e.message) && !e.message.includes(UNCHECKED));
   assert.equal(count(c.ran, 'merge-tree'), 0);
+  // It takes one of them back: that one counts again, whatever was compared before, and the others need no new comparison.
+  const kept = sh(c.remote, 'rev-parse', 'main');
+  const less = sh(c.remote, 'ls-tree', 'main').split('\n').filter((l) => !l.endsWith('\tsquashed7')).join('\n') + '\n';
+  const without = execFileSync('git', ['-C', c.remote, 'mktree', '--missing'], { input: less, encoding: 'utf8' }).trim();
+  sh(c.remote, 'update-ref', 'refs/heads/main', sh(c.remote, 'commit-tree', '-p', 'main', '-m', 'back', without));
+  c.ran.length = 0;
+  await assert.rejects(c.remove(), (e: Error) => /: 1 commit\(s\) its remotes do not have now/.test(e.message) && e.message.endsWith(UNCHECKED));
+  assert.equal(count(c.ran, 'merge-tree'), 1);
+  await assert.rejects(c.remove(), (e: Error) => /: 1 commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
+  sh(c.remote, 'update-ref', 'refs/heads/main', kept);
+  await assert.rejects(c.remove(), (e: Error) => !/commit\(s\)/.test(e.message));
   // It is forced back: nobody has the work now.
   sh(c.remote, 'update-ref', 'refs/heads/main', first);
   await assert.rejects(c.remove(0), (e: Error) => /commit\(s\) its remotes do not have now/.test(e.message) && e.message.endsWith(UNCHECKED));
   await assert.rejects(c.remove(), (e: Error) => /commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
+});
+
+test('w11250: what was compared with one remote says nothing about a clone of another', async (t) => {
+  const c = bareClone(t);
+  await assert.rejects(c.remove(), (e: Error) => !/commit\(s\)/.test(e.message));
+  // The same commits, but the default branch of this remote never had them.
+  c.at.url = 'https://example.com/o/other.git';
+  sh(c.remote, 'update-ref', 'refs/heads/main', sh(c.remote, 'rev-list', '--max-parents=0', 'main'));
+  // With a mark at once: nothing remembered had to be taken back first.
+  await assert.rejects(c.remove(), (e: Error) => /commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
+});
+
+test('w11250: of commits compared before, the longest ago is compared first', async (t) => {
+  const c = bareClone(t);
+  sh(c.remote, 'update-ref', 'refs/heads/main', sh(c.remote, 'rev-list', '--max-parents=0', 'main'));
+  const order = () => c.ran.filter((a) => a.includes('merge-tree')).map((a) => a.at(-1)!);
+  await assert.rejects(c.remove(), /commit\(s\) its remotes do not have now/);
+  const first = order();
+  assert.ok(first.length > 2);
+  // The next check gets only as far as the first ones.
+  c.at.stopAfter = 2;
+  c.ran.length = 0;
+  await assert.rejects(c.remove(), /commit\(s\) its remotes do not have now/);
+  assert.deepEqual(order().slice(0, 2), first.slice(0, 2));
+  c.at.stopAfter = undefined;
+  c.ran.length = 0;
+  await assert.rejects(c.remove(), /commit\(s\) its remotes do not have now/);
+  assert.equal(order()[0], first[2]);
 });
