@@ -3131,7 +3131,8 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
 type LogOff = (line: string) => void;
 const unkept = (log: LogOff, what: string) => (e: Error) => log(`clean-up: ${what} could not be kept: ${e.message} (w11127)`);
 
-/** passMarkerFile for the daemon: written and cleared on the small-file thread, in order (w11127: one write held BEAST's daemon for 6.8 s). */
+/** passMarkerFile for the daemon: written and cleared on the small-file thread, in order (w11127: one write held BEAST's daemon for 6.8 s).
+ * The thread never makes `dir`: a late write must not bring back a removed one. */
 export function passMarkerOffLoop(dir: string, log: LogOff): NonNullable<CleanupRunnerDeps['marker']> {
   return {
     load: passMarkerFile(dir).load,
@@ -3140,9 +3141,25 @@ export function passMarkerOffLoop(dir: string, log: LogOff): NonNullable<Cleanup
   };
 }
 
-/** staleAtFile for the daemon, written on the small-file thread. */
+/**
+ * staleAtFile for the daemon, written on the small-file thread. The first one of a new install is written at once, with its
+ * folder: the read fence's label pass goes by which of the daemon's files are there.
+ */
 export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof staleAtFile> {
-  return { load: staleAtFile(dir).load, save: (at) => void startCheck('notes', 'saveStaleAt', dir, at).catch(unkept(log, "the stale rules' last turn")) };
+  const file = staleAtFile(dir);
+  let first = false;
+  return {
+    load: () => {
+      const at = file.load();
+      first = at === undefined;
+      return at;
+    },
+    save: (at) => {
+      if (first) file.save(at);
+      else void startCheck('notes', 'saveStaleAt', dir, at).catch(unkept(log, "the stale rules' last turn"));
+      first = false;
+    },
+  };
 }
 
 /** appendCleanupLog for the daemon, on the small-file thread, one entry after the other (w11127: one append took 7.6 s). */

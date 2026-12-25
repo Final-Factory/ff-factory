@@ -1,4 +1,5 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
+import fs from 'node:fs';
 import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
@@ -55,10 +56,10 @@ const CHECKS = {
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),
   looseState,
-  savePassMarker: (dir: string, m: PassMarker) => passMarkerFile(dir).save(m),
+  savePassMarker: (dir: string, m: PassMarker) => void (fs.existsSync(dir) && passMarkerFile(dir).save(m)),
   clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
-  saveStaleAt: (dir: string, at: number) => staleAtFile(dir).save(at),
-  appendCleanupLog,
+  saveStaleAt: (dir: string, at: number) => void (fs.existsSync(dir) && staleAtFile(dir).save(at)),
+  appendCleanupLog: (dir: string, entry: object) => void (fs.existsSync(dir) && appendCleanupLog(dir, entry)),
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

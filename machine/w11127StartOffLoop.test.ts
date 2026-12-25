@@ -502,16 +502,17 @@ test("w11127: the test-history look, the clean-up's own files and a loose copy's
   const sent: string[] = [];
   const spool = new TestHistorySpool({ root, places: () => [], send: (m) => (sent.push(m.type), true), log: () => {}, alive: () => false });
   const said: string[] = [];
-  const marker = passMarkerOffLoop(root, (l) => said.push(l));
+  const say = (l: string) => void said.push(l);
+  const marker = passMarkerOffLoop(root, say);
   const loose = path.join(root, 'notes.md');
   fs.writeFileSync(loose, 'x');
   const { value, made } = await fileCallsOnLoop(t, root, async () => {
     const n = await spool.tick();
     marker.save({ startedAt: 1, trigger: 'hourly' });
     marker.save({ startedAt: 1, trigger: 'hourly', step: 'cap', stepAt: 2 });
-    staleAtOffLoop(root, (l) => said.push(l)).save(3);
-    appendCleanupLogOffLoop(root, { a: 1 }, (l) => said.push(l));
-    appendCleanupLogOffLoop(root, { b: 2 }, (l) => said.push(l));
+    staleAtOffLoop(root, say).save(3);
+    appendCleanupLogOffLoop(root, { a: 1 }, say);
+    appendCleanupLogOffLoop(root, { b: 2 }, say);
     const state = await startCheck('sweep', 'looseState', root, ['notes.md']);
     // The lane answers in order: this one is after every write above.
     await startCheck('notes', 'isLink', root);
@@ -527,6 +528,17 @@ test("w11127: the test-history look, the clean-up's own files and a loose copy's
   marker.clear();
   await startCheck('notes', 'isLink', root);
   assert.equal(marker.load(), undefined);
+  const gone = path.join(root, 'daemon');
+  const stale = staleAtOffLoop(gone, say);
+  assert.equal(stale.load(), undefined);
+  stale.save(3);
+  assert.equal(staleAtOffLoop(gone, say).load(), 3, "a new install's first turn is there at once, as the label pass needs it");
+  fs.rmSync(gone, { recursive: true });
+  passMarkerOffLoop(gone, say).save({ startedAt: 1, trigger: 'hourly' });
+  stale.save(4);
+  appendCleanupLogOffLoop(gone, { a: 1 }, say);
+  await startCheck('notes', 'isLink', root);
+  assert.equal(fs.existsSync(gone), false, 'a late write does not bring back a removed folder');
 });
 
 test("w11127: a clone's config is not read on the event loop when its unpushed work is asked for", async (t) => {
