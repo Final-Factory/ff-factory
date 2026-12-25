@@ -134,7 +134,7 @@ test('w6949 (CI test install): a machine is reproduced from its config: a bare d
   try {
     const file = path.join(dir, 'cfg', 'machine.json');
     // The machine as it is: its daemon.json, seeded into a file, as the first enforcing update does.
-    const live = { ...fenced, sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn' };
+    const live = { ...fenced, sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', ownTemp: 'warn', helperHeal: 'warn' };
     const first = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
     // The repair (w7076) is its own test's (w7076 real files): a fenced worker's temp folder on Windows fails it.
     assert.deepEqual((await machineConfigWrite(file, first, live, { repair: async () => [] })).length, 1);
@@ -454,7 +454,7 @@ const lowHere = async (t: { skip: (m: string) => void }, file: string) => {
 };
 // unitySlotsDir and voice too: daemonJson takes the first from the options, not the carry, and reads the second from the
 // daemon.json in place (w7001 review).
-const machineDaemon = { sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', helperHeal: 'warn', unitySlotsDir: path.join(os.tmpdir(), 'w7001-slots'), voice: { enabled: true, model: 'small.en' } };
+const machineDaemon = { sandboxIdleStopMinutes: 5, freezeWatch: 6, longRuns: 3, workerCaps: 'enforce', slotFence: 'warn', ownTemp: 'warn', helperHeal: 'warn', unitySlotsDir: path.join(os.tmpdir(), 'w7001-slots'), voice: { enabled: true, model: 'small.en' } };
 
 test('w7001 (CI test install): a fresh install into a folder holding only a machine config file writes the daemon.json an update converges to, and a second run changes nothing', async (t) => {
   const dir = tmp('fresh');

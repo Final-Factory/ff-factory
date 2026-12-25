@@ -43,6 +43,7 @@
 // (VBCSCompiler, MSBuild nodes, bee) while it still uses CPU, since another worker's build may be using it; anything
 // before the portal's welcome since the daemon started (until then who is live or waited for is not known). Every end is
 // logged with what, why and whose, and told to the portal.
+import { isOwnTempLauncher } from './ownTemp.ts';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -718,7 +719,7 @@ export class LeftoverReaper {
     const cliEnv = unread.length ? await d.envOf(unread).catch(() => new Map<number, ProcEnv>()) : new Map<number, ProcEnv>();
     const owner = new Map<number, string>();
     for (const p of procs) {
-      if (p.pid <= 0 || self.has(p.pid) || prog(p) === 'claude') continue;
+      if (p.pid <= 0 || self.has(p.pid) || prog(p) === 'claude' || isOwnTempLauncher(prog(p))) continue;
       const e = env.get(p.pid);
       if (e?.run || forPerson(e)) continue;
       const kind = kindOf(p, d.platform, topBatch);
@@ -1960,6 +1961,8 @@ export function ownLeftovers(session: string, procs: Proc[], env: Map<number, Pr
     if (born !== undefined && parentBorn !== undefined && parentBorn > born + 2_000) continue;
     chain.add(p.pid);
   }
+  // w11505: on Windows the agent process may be the own-temp launcher, with claude as its only child: that is the agent too.
+  for (const p of procs) if (chain.has(p.ppid) && isOwnTempLauncher(byPid.get(p.ppid)?.name)) chain.add(p.pid);
   const out = new Set<number>();
   const skip = new Set<number>();
   const sub = (root: number, into: Set<number>) => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkSystemTempWrite, isSystemTemp, systemTempWrites, tmpWriteHook, tmpWriteMessage, type TmpWriteContext } from './tmpWriteFence.ts';
+import { OWN_TEMP_VAR, checkOtherTempWrite, checkSystemTempWrite, closedTempHint, closedTempHook, inOtherTemp, isSystemTemp, otherTempWrites, systemTempWrites, tmpWriteHook, tmpWriteMessage, type TmpWriteContext } from './tmpWriteFence.ts';
 import { sandboxGuard } from './guard.ts';
 
 // The three OSes' worker folders, as their daemons set them (FF_WORKER_ROOT, TMPDIR, the sandbox).
@@ -334,4 +334,69 @@ test('w8269: a git command that writes, run after cd into a system temp folder, 
   }
   // with -C the folder -C names is judged (w6040), once
   assert.deepEqual(paths('cd /tmp && git -C /tmp/ff switch -c x', LINUX), ['/tmp/ff']);
+});
+
+test("w11505: a shell write into the temp root outside the worker's own folder is seen on every OS; its own, its sandbox and the shared names pass", () => {
+  const other = (cmd: string, ctx: TmpWriteContext) => otherTempWrites(cmd, ctx).length;
+  for (const [ctx, tmp] of [[LINUX, '/home/biscuit/ffw/tmp'], [MAC, '/Users/ben/ffw/tmp']] as const) {
+    for (const bad of [`echo x > ${tmp}/ffa-9/a`, `mkdir -p ${tmp}/p5`, `cp a.txt ${tmp}/agent15/`, `cd ${tmp} && echo x > note`, `git clone -q https://github.com/a/b ${tmp}/b`, 'echo x > "$TMPDIR/../p5"', `rm -rf ${tmp}/ffa-9/x`])
+      assert.ok(other(bad, ctx) > 0, bad);
+    for (const ok of ['echo x > "$TMPDIR/a"', `echo x > ${ctx.temp}/a`, 'echo x > ./tmp/a', `cat ${tmp}/ffa-9/a`, `ls ${tmp}`, `echo x >> ${tmp}/bench-status/s`, 'echo x > /home/other/tmp/ffa-9/a', `echo x > ${tmp}/editor-${ctx.sandbox!.split('/').pop()}/a`])
+      assert.equal(other(ok, ctx), 0, ok);
+  }
+  for (const bad of ['echo x > V:/ffw/tmp/agent15/a', 'mkdir -p /v/ffw/tmp/agent15', 'echo x > "v:\\FFW\\tmp\\ffa-9\\a"']) assert.ok(other(bad, WIN) > 0, bad);
+  assert.ok(other('Set-Content -Path V:\\ffw\\tmp\\p5\\a -Value x', { ...WIN, shell: 'PowerShell' }) > 0);
+  for (const ok of ['echo x > V:/ffw/tmp/ffa-3/a', 'echo x > V:/ffw/tmp/unity/a', 'cat V:/ffw/tmp/ffa-9/a']) assert.equal(other(ok, WIN), 0, ok);
+});
+
+test('w11505: inOtherTemp judges nothing for a worker with no folder of its own (the system-temp fallback)', () => {
+  assert.equal(inOtherTemp('/tmp/x', { temp: '/tmp' }), false);
+  assert.equal(inOtherTemp('/r/tmp/x', { temp: undefined }), false);
+  assert.equal(inOtherTemp('/r/tmp/ffa-2/x', { temp: '/r/tmp/ffa-1' }), true);
+  assert.equal(inOtherTemp('/r/tmp/ffa-12/x', { temp: '/r/tmp/ffa-1' }), true, 'a longer name is another folder');
+  assert.equal(inOtherTemp('/r/tmp', { temp: '/r/tmp/ffa-1' }), true, 'the root itself: a copy into it lands beside the folders');
+});
+
+test('w11505: the refusal names the own folder and asks nobody', () => {
+  const m = checkOtherTempWrite('echo x > /Users/ben/ffw/tmp/p5', MAC);
+  assert.match(m!, /^Refused: .*\/Users\/ben\/ffw\/tmp\/p5/);
+  assert.match(m!, /Your temp folder is \/Users\/ben\/ffw\/tmp\/ffa-2:/);
+  assert.match(m!, /nobody needs to be asked/);
+});
+
+test('w11505: the guard refuses only under "on", for shell, Write and Edit', async () => {
+  const base = { sandboxId: 'slot1', sandboxPath: MAC.sandbox!, protectedPaths: ['/Users/ben/ffw/repo'], workerRoot: MAC.root, home: MAC.home, tmpWriteEnforce: true };
+  const run = async (mode: string | undefined, tool_name: string, tool_input: object) => {
+    const g = sandboxGuard({ ...base, env: { ...MAC.env, ...(mode ? { [OWN_TEMP_VAR]: mode } : {}) } } as Parameters<typeof sandboxGuard>[0]);
+    return JSON.stringify(await g({ hook_event_name: 'PreToolUse', tool_name, tool_input, cwd: MAC.sandbox } as never, 't', { signal: new AbortController().signal }));
+  };
+  const cmd = { command: 'echo x > /Users/ben/ffw/tmp/p5/a' };
+  assert.match(await run('on', 'Bash', cmd), /own temp folder/);
+  for (const m of ['warn', undefined]) assert.doesNotMatch(await run(m, 'Bash', cmd), /"deny"/);
+  assert.match(await run('on', 'Edit', { file_path: '/Users/ben/ffw/tmp/ffa-9/a', old_string: 'a', new_string: 'b' }), /Your temp folder is \/Users\/ben\/ffw\/tmp\/ffa-2/);
+  assert.match(await run('on', 'Write', { file_path: '/Users/ben/ffw/tmp/ffa-9/a', content: 'a' }), /[Yy]our (own )?temp folder/);
+  assert.doesNotMatch(await run('on', 'Write', { file_path: '/Users/ben/ffw/tmp/ffa-2/a', content: 'a' }), /"deny"/);
+});
+
+test('w11505: under "warn" the hook notes and logs the write; without the setting it says nothing', async () => {
+  const logs: string[] = [];
+  const hook = (mode?: string) => tmpWriteHook({ root: MAC.root, temp: MAC.temp, sandbox: MAC.sandbox, session: 's1', env: { ...MAC.env, ...(mode ? { [OWN_TEMP_VAR]: mode } : {}) }, log: (l: string) => void logs.push(l) } as Parameters<typeof tmpWriteHook>[0]);
+  const input = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'mkdir /Users/ben/ffw/tmp/p5' }, cwd: MAC.sandbox } as never;
+  const o = { signal: new AbortController().signal };
+  assert.deepEqual(await hook()(input, 't', o), {});
+  assert.deepEqual(logs, []);
+  assert.match(JSON.stringify(await hook('warn')(input, 't', o)), /Warn-only for now/);
+  assert.match(logs.join(), /own temp \(w11505, warn\): s1 Bash: .*\/tmp\/p5/);
+});
+
+test("w11505: a refusal by the OS in another temp place gets a line naming the own folder; other failures get none", async () => {
+  assert.match(closedTempHint('mktemp: mkstemp failed on /var/folders/ab/cd/T/tmp.x: Operation not permitted', MAC)!, /Your temp folder is \/Users\/ben\/ffw\/tmp\/ffa-2/);
+  assert.match(closedTempHint("PermissionError: [Errno 13] Permission denied: 'V:\\\\ffw\\\\tmp\\\\ffa-9\\\\a'", WIN)!, /ffa-3/);
+  assert.equal(closedTempHint('cat: /Users/ben/secret: Operation not permitted', MAC), undefined);
+  assert.equal(closedTempHint('ls: /tmp/x: No such file or directory', MAC), undefined);
+  assert.equal(closedTempHint('/Users/ben/ffw/tmp/ffa-2/a: Permission denied', MAC), undefined);
+  const h = closedTempHook({ temp: MAC.temp, sandbox: MAC.sandbox });
+  const o = { signal: new AbortController().signal };
+  assert.match(JSON.stringify(await h({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', error: 'touch: /private/tmp/x: Operation not permitted' } as never, 't', o)), /ffa-2/);
+  assert.deepEqual(await h({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', error: 'exit 1' } as never, 't', o), {});
 });

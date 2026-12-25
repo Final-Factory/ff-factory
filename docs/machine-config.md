@@ -457,6 +457,9 @@ The read also found:
   on m5, and writeLock, transcriptLock and editorTmpdir on biscuit.
 - workerSsh is `refuse` on all four machines read, so `refuse` is its standard.
 - slotFence is warn on biscuit and m5.
+- w11505 (lothsahn asked for enforcement on every computer) moved two standards past this read: slotFence is `on` on macOS
+  and Linux, and editorTmpdir is `on` wherever it acts (macOS and Linux). ownTemp (every OS) has the standard `warn`; its
+  default is `off`.
 
 ### The standard value
 

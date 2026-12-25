@@ -60,6 +60,11 @@ import { ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SC
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
+import { isOwnTempCommand, isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
+import { ownTempHelper, type OwnTempFence } from './ownTempWin.ts';
+import { TEMP_AUDIT_MS, auditPlaces, tempAudit } from './tempAudit.ts';
+import { installMktempShim } from './mktempShim.ts';
+import { OWN_TEMP_VAR } from '../server/tmpWriteFence.ts';
 import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleSlotCacheFloor, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
 import { makeSharedLockDirs } from './sharedLockPaths.ts';
@@ -668,6 +673,12 @@ export interface DaemonConfig {
    * daemon process; set remotely by `ops_worker machine_update slot_fence`.
    */
   slotFence?: 'off' | 'warn' | 'on';
+  /**
+   * w11505: a sandbox worker's temp files only in its own `<root>/tmp/ffa-<session>`, on every OS (machine/ownTemp.ts,
+   * docs/worker-fence.md "Own temp folder only"): "warn" tells the worker and counts, "on" refuses. Off when unset; decided
+   * once per daemon process; set remotely by `ops_worker machine_update own_temp`.
+   */
+  ownTemp?: 'off' | 'warn' | 'on';
   /**
    * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, every
    * OS. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent in its
@@ -1819,6 +1830,7 @@ export class Daemon {
     const real = !makeSession && !poolDeps && !testRun;
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     const machineReal = real && !cfg.parentAdmission;
+    this.realRun = real;
     if (machineReal) this.freshProcs = () => realUnityDeps(platform).procs();
     if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
       this.runnerAdopter = new RunnerAdopt(realRunnerAdoptDeps({ machine: cfg.id, root: cfg.root, appDir: appDirOfConfig(cfg), procs: () => pd.procs(), freshProcs: () => realUnityDeps(platform).procs(), log: (line) => log(line) }));
@@ -4483,6 +4495,7 @@ export class Daemon {
     if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('parentReport', () => this.reportToParent(this.welcomed && this.ws?.readyState === WebSocket.OPEN)), 15_000));
     this.startGuard();
     this.startSlotFence();
+    this.startOwnTemp();
     this.startWorkerIsolation();
     // w3731: a revoke whose grace timer the daemon before this one held still ends its helper if the helper ignored it.
     if (this.cfg.root) {
@@ -4596,6 +4609,8 @@ export class Daemon {
       // w7004 step 6e: wanted or not from the computer's PATH, pointed at the pinned python when there is one, so the retry
       // of a failed write (retryShimWrite) after a late hit points it there too and never removes it.
       installPythonShim(bin, process.env.PATH, undefined, undefined, () => this.agentPythonDir());
+      // w11505: macOS's mktemp ignores TMPDIR unless told a folder; this one names it.
+      installMktempShim(bin, process.env.PATH);
       // ffu-slot (w3764): a worker's ffu checkout with a warm cargo target, leased from <install>/ffu-sandboxes.
       installFfuSlotShim(bin, cleanupFactsFile(appDirOfConfig(this.cfg)), FFU_SLOTS_DEFAULT_MAX, node);
       return bin;
@@ -7130,7 +7145,9 @@ export class Daemon {
     const uv = spec.sandbox ? sandboxUvEnv({ ...process.env, ...spec.env }, this.cfg.root) : {};
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
-    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(fence ? { fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...this.agentTempEnv(info.id, !!spec.sandbox), ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
+    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence);
+    return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
   /**
@@ -7542,6 +7559,49 @@ export class Daemon {
   private slotNoLayerLogged = false;
   private slotNotEnforcedLogged = false;
   private slotGateMade = new Set<string>();
+  /** Only a real daemon (no test session factory, pool or run) builds the launcher and reads the machine's temp folders. */
+  private realRun = false;
+  /** w11505: the Windows launcher's exe, built at the start while ownTemp is wanted; undefined until it is, or when it cannot be. */
+  private ownTempExe?: string;
+  private startOwnTemp(): void {
+    const mode = ownTempMode(this.cfg.ownTemp);
+    const line = ownTempLine(mode);
+    if (line) log(line);
+    if (mode === 'off' || !this.realRun) return;
+    if (process.platform === 'win32')
+      void ownTempHelper(appDirOfConfig(this.cfg), log)
+        .then((exe) => {
+          this.ownTempExe = exe;
+          if (exe) log(`own temp: the launcher is ready (${path.basename(exe)})`);
+        })
+        .catch((e) => log(`own temp: the launcher could not be built: ${(e as Error).message}`));
+    const look = () =>
+      void tempAudit({
+        mode,
+        file: path.join(appDirOfConfig(this.cfg), 'temp-audit.json'),
+        places: () => auditPlaces({ tempRoot: this.cfg.tempDir, system: !this.cfg.parentAdmission }),
+        log,
+        send: (text) => {
+          const entry = { at: new Date().toISOString(), trigger: 'temp audit', cutOff: true, removed: 0, freedBytes: 0, text };
+          appendCleanupLogOffLoop(appDirOfConfig(this.cfg), entry, log);
+          this.out({ type: 'cleanup_log', entry });
+        },
+      }).catch((e) => log(`temp audit: ${(e as Error).message}`));
+    look();
+    this.timers.push(setInterval(this.timerFn('tempAudit', look), TEMP_AUDIT_MS));
+  }
+
+  /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */
+  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
+    const mode = sandbox ? ownTempMode(this.cfg.ownTemp) : 'off';
+    if (mode === 'off' || !isOwnTempDir(temp, this.cfg.tempDir)) return { env: {}, ...(fence ? { fence } : {}) };
+    return {
+      env: { [OWN_TEMP_VAR]: mode },
+      ...(fence ? { fence: mode === 'on' && process.platform === 'darwin' ? { ...fence, darwinTempClosed: true } : fence } : {}),
+      ...(mode === 'on' && this.ownTempExe ? { ownTemp: { exe: this.ownTempExe, tempRoot: this.cfg.tempDir!, own: temp! } } : {}),
+    };
+  }
+
   private startSlotFence(): void {
     const asked = slotFenceSetting(this.cfg.slotFence);
     const line = slotFenceLine(asked);
@@ -9163,7 +9223,11 @@ export class Daemon {
     if (!this.hosted) return undefined;
     try {
       const procs = await this.procs();
-      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => treeOf(c.pid, procs).slice(1));
+      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => {
+        // w11505: behind the own-temp launcher the claude is the launcher's child.
+        const roots = isOwnTempCommand(c.cmd) ? procs.filter((p) => p.ppid === c.pid && p.pid !== c.pid) : [c];
+        return roots.flatMap((r) => treeOf(r.pid, procs).slice(1));
+      });
       if (!below.length) return new Map();
       const facts = await inspectProcs(machinePlatformOf(process.platform), [...new Set(below)]);
       return new Map(facts.filter((f) => f.cpuMs !== undefined).map((f) => [`${f.pid}@${f.startedAt ?? ''}`, f.cpuMs!]));

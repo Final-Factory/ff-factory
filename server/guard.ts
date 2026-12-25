@@ -7,7 +7,7 @@ import { checkGitBashPathInPowerShell } from './gitBashPath.ts';
 import { daemonShell, daemonToolProblem, type DaemonReads } from './daemonReads.ts';
 import { readTargets } from './secretGuard.ts';
 import { checkOffDriveScan, checkOutsideRootDelete } from './rootFence.ts';
-import { checkSystemTempWrite, gitBashTmpSync } from './tmpWriteFence.ts';
+import { OWN_TEMP_VAR, checkOtherTempWrite, checkSystemTempWrite, gitBashTmpSync, inOtherTemp, otherTempMessage } from './tmpWriteFence.ts';
 import { junctionRmLogLine, junctionRmMessage, junctionRmRefusal, junctionRmScan, junctionRmUnfinishedNote } from './junctionRmWarn.ts';
 import { headBranch, isUrgentBranch } from './releaseHandBack.ts';
 import fs from 'node:fs';
@@ -438,6 +438,17 @@ export function sandboxGuard(opts: {
         }
         if (tmp) return deny(tmp);
       }
+      // w11505: under ownTemp "on", no write into another folder of the workers' temp root. The OS fences refuse it too; this
+      // answers first, with the right folder named. A bug in it lets the command run, as above.
+      if (opts.env?.[OWN_TEMP_VAR] === 'on') {
+        let other: string | undefined;
+        try {
+          other = checkOtherTempWrite(cmd, { root: opts.workerRoot, temp: opts.env.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
+        } catch {
+          other = undefined;
+        }
+        if (other) return deny(other);
+      }
       let flat = flatten(cmd);
       if (cloneGrant && cloneNames) {
         // The granted clone: each command naming it must be an allowed form. What is left, with the clone's own name taken
@@ -476,6 +487,8 @@ export function sandboxGuard(opts: {
           const other = slotWriteRefusal(path.dirname(target), opts.session, tool);
           if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return deny(other);
         }
+        // w11505: an edit or a write in another folder of the workers' temp root.
+        if (opts.env?.[OWN_TEMP_VAR] === 'on' && inOtherTemp(target, { temp: opts.env.TMPDIR, sandbox: opts.sandboxPath })) return deny(otherTempMessage([target], opts.env.TMPDIR, 'refuse'));
         // w3257: no new file outside the sandbox and the worker's own temp folder (a probe at a guessed path stays behind).
         if (tool === 'Write' && opts.workerRoot && opts.env?.TMPDIR) {
           const root = opts.workerRoot;

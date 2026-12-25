@@ -142,15 +142,23 @@ static class FfJob
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32NextW(IntPtr snap, ref ProcessEntry e);
 
     // Each running process's parent, from one snapshot.
+    // The own-temp launchers among them (w11505, winOwnTemp.cs): one started by the host has the host's claude as its child.
+    static readonly HashSet<uint> launchers = new HashSet<uint>();
+
     static Dictionary<uint, uint> Parents()
     {
+        launchers.Clear();
         var map = new Dictionary<uint, uint>();
         IntPtr snap = CreateToolhelp32Snapshot(0x2, 0);
         if (snap == new IntPtr(-1)) return map;
         try
         {
             var e = new ProcessEntry { dwSize = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
-            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e)) map[e.th32ProcessID] = e.th32ParentProcessID;
+            for (bool ok = Process32FirstW(snap, ref e); ok; ok = Process32NextW(snap, ref e))
+            {
+                map[e.th32ProcessID] = e.th32ParentProcessID;
+                if (e.szExeFile != null && e.szExeFile.StartsWith("ffowntemp-", StringComparison.OrdinalIgnoreCase)) launchers.Add(e.th32ProcessID);
+            }
         }
         finally
         {
@@ -245,6 +253,9 @@ static class FfJob
                     uint parent;
                     // A pid missing from the snapshot started after it (it may be the host's new claude): spared, as toolsToEnd does.
                     if (p == host || !allowed.Contains(p) || !parents.TryGetValue(p, out parent) || parent == host) continue;
+                    // w11505: the claude behind the host's own-temp launcher is the host's claude too.
+                    uint above;
+                    if (launchers.Contains(parent) && parents.TryGetValue(parent, out above) && above == host) continue;
                     IntPtr h = OpenProcess(Terminate | QueryLimited, false, p);
                     if (h == IntPtr.Zero) continue;
                     // The pid may have been reused by a process outside the job since the list was read.

@@ -247,7 +247,7 @@ const { spawn } = require('child_process');
 const claudes = [];
 require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
   if (!l.startsWith('claude ')) return;
-  const c = spawn(process.execPath, ['-e', ${JSON.stringify(CLAUDE_PRELUDE)} + l.slice(7)], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const c = spawn(process.env.W11505_LAUNCHER || process.execPath, [...(process.env.W11505_LAUNCHER ? ['-e', "const c = require('child_process').spawn(process.execPath, process.argv.slice(1), { stdio: 'inherit' }); c.on('spawn', () => console.log('behind ' + c.pid)); c.on('exit', (n) => process.exit(n ?? 1))", '--'] : []), '-e', ${JSON.stringify(CLAUDE_PRELUDE)} + l.slice(7)], { stdio: ['pipe', 'pipe', 'ignore'] });
   claudes.push(c);
   c.stdout.on('data', (d) => process.stdout.write(d));
   console.log('claude ' + c.pid);
@@ -268,8 +268,8 @@ setInterval(() => undefined, 1000);
 /** A tool that starts `n` sleepers, saying each pid. */
 const SLEEPERS = (n: number) => `const { spawn } = require('child_process'); for (let i = 0; i < ${n}; i++) { try { const p = spawn(process.execPath, ['-e', 'setInterval(() => 0, 1000)'], { stdio: 'ignore' }); p.on('error', () => console.log('refused')); if (p.pid) console.log('tool ' + p.pid); } catch { console.log('refused'); } } setInterval(() => 0, 1000);`;
 
-async function withHost(fn: (h: { proc: ChildProcess; lines: string[]; claude: (code: string) => void; until: (re: RegExp, ms?: number) => Promise<string> }) => Promise<void>) {
-  const proc = spawn(process.execPath, ['-e', HOST], { stdio: ['pipe', 'pipe', 'ignore'] });
+async function withHost(fn: (h: { proc: ChildProcess; lines: string[]; claude: (code: string) => void; until: (re: RegExp, ms?: number) => Promise<string> }) => Promise<void>, env: NodeJS.ProcessEnv = {}) {
+  const proc = spawn(process.execPath, ['-e', HOST], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, ...env } });
   const lines: string[] = [];
   proc.stdout!.on('data', (d: Buffer) => lines.push(...String(d).split('\n').filter(Boolean)));
   const until = async (re: RegExp, ms = 30_000) => {
@@ -500,6 +500,32 @@ test('Windows: the job refuses a fork bomb past its process cap and the tools ar
   } finally {
     // the helper is in appDir(), removed after all
   }
+});
+
+// w11505: with ownTemp "on" the host starts ffowntemp-<hash>.exe, which starts claude: a cap hit must spare both (winJob.cs).
+test('Windows: a claude behind the own-temp launcher goes on when a cap ends its tools', { skip: process.platform !== 'win32', timeout: 120_000 }, async () => {
+  const app = appDir();
+  const launcher = path.join(app, 'ffowntemp-test.exe');
+  fs.copyFileSync(process.execPath, launcher);
+  await withHost(
+    async (h) => {
+      const hits: CapHit[] = [];
+      const stop = await startWorkerCaps({ caps: { memoryBytes: 64 * GiB, processes: 9, tasks: 0, tempBytes: 1e12 }, mode: 'enforce', appDir: app, onCap: (x) => hits.push(x), log: () => undefined, hostPid: h.proc.pid });
+      try {
+        h.claude(SLEEPERS(20));
+        const first = Number((await h.until(/^claude \d+/)).split(' ')[1]);
+        const behind = Number((await h.until(/^behind \d+/)).split(' ')[1]);
+        await h.until(/^refused$/);
+        const hit = await capHit(hits);
+        assert.ok(hit.ended >= 4, JSON.stringify(hit));
+        assert.equal(alive(first), true, 'the launcher goes on');
+        assert.equal(alive(behind), true, 'its claude goes on');
+      } finally {
+        await stop();
+      }
+    },
+    { W11505_LAUNCHER: launcher },
+  );
 });
 
 test("Windows: the job refuses memory past the tree's cap and the tools are ended", { skip: process.platform !== 'win32', timeout: 120_000 }, async () => {
