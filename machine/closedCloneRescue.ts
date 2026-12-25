@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
-import { Borrowers, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
-import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
+import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
+import { hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, type CloneMemo, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
+import { CLONE_NOTE, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
 import { startCheck } from '../server/startChecks.ts';
+import { CloneLedger, SOON_MS, VERDICT_MS, cloneStamp } from './cloneLedger.ts';
 
 /**
  * w10337: the git clones of workers whose requests all closed, kept with no age limit because a commit or stash in them is on no
@@ -27,8 +28,6 @@ export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'on';
 /** Unused this long, or this long while the disk is low, before it goes. */
 export const CLOSED_CLONE_MS = 24 * 3600_000;
 export const CLOSED_CLONE_LOW_MS = 6 * 3600_000;
-/** A clone unchanged since it was judged is judged again after this long. */
-const MEMO_MS = 6 * 3600_000;
 
 /** daemon.json `closedCloneRescueMode`: "on" saves and removes, "warn" only logs, "off" does neither (the way back). Unset is "on". A value it does not know is "warn". */
 export function closedCloneMode(v: unknown): ClosedCloneMode {
@@ -52,25 +51,38 @@ export function notSaved(r: MoveRescueCheckout): string | undefined {
   return r.dirty || r.unpushed || r.others?.length ? 'nothing was saved' : undefined;
 }
 
-/** The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or fetch from it. */
-export async function dependents(dir: string, all: readonly string[]): Promise<string[]> {
-  const realOf = (p: string) => fs.promises.realpath(p).catch(() => undefined);
-  const dirs = [dir, await realOf(dir)];
-  const inDir = async (p: string) => [p, await realOf(p)].some((x) => x && dirs.some((d) => d && inside(x, d)));
+const realOf = (p: string) => fs.promises.realpath(p).catch(() => undefined);
+/** Every folder the repository `o` borrows from, lives in or fetches from, as written and by its real path. */
+async function needsOf(o: string): Promise<string[]> {
   const text = (p: string) => fs.promises.readFile(p, 'utf8');
+  const config = await text(path.join(o, '.git', 'config')).catch((e) => ((e as NodeJS.ErrnoException).code === 'ENOENT' ? text(path.join(o, 'config')).catch(() => '') : ''));
+  const urls = [...config.matchAll(/^\s*(?:url|worktree)\s*=\s*"?([^"\n]+)/gim)].flatMap((m) => {
+    const u = m[1]!.trim();
+    return [path.resolve(o, u.replace(/^file:\/\//i, '')), localRemotePath(u, o) ?? []].flat();
+  });
+  const lent = await lenders(o).catch((e) => {
+    throw new Error(`whether ${o} lives off it could not be read: ${reason(e)}`);
+  });
+  const out: string[] = [];
+  for (const p of [...lent, ...urls]) out.push(p, (await realOf(p)) ?? p);
+  return out;
+}
+
+/**
+ * The clones and worktrees among `all` that `dir` cannot go without breaking: they borrow its objects, live in its git folder or
+ * fetch from it. `known`: what each needs, read once for all the clones a pass judges.
+ */
+export async function dependents(dir: string, all: readonly string[], known = new Map<string, Promise<string[]>>()): Promise<string[]> {
+  const dirs = [dir, (await realOf(dir)) ?? dir];
   const out: string[] = [];
   for (const o of all) {
     if (inside(o, dir) || needsNothing(o)) continue;
-    const config = await text(path.join(o, '.git', 'config')).catch((e) => ((e as NodeJS.ErrnoException).code === 'ENOENT' ? text(path.join(o, 'config')).catch(() => '') : ''));
-    const urls = [...config.matchAll(/^\s*(?:url|worktree)\s*=\s*"?(?:file:\/\/)?([^"\n]+)/gim)].map((m) => path.resolve(o, m[1]!.trim()));
-    const lent = await lenders(o).catch((e) => {
-      throw new Error(`whether ${o} lives off it could not be read: ${reason(e)}`);
-    });
-    for (const p of [...lent, ...urls])
-      if (await inDir(p)) {
-        out.push(o);
-        break;
-      }
+    let needs = known.get(o);
+    if (!needs) {
+      known.set(o, (needs = needsOf(o)));
+      needs.catch(() => known.delete(o)); // the next clone asks again
+    }
+    if ((await needs).some((p) => dirs.some((d) => inside(p, d)))) out.push(o);
   }
   return out;
 }
@@ -114,6 +126,33 @@ function writeMark(dir: string, name: string, text = ''): string {
   fs.rmSync(p, { force: true });
   fs.writeFileSync(p, text, { flag: 'wx' });
   return p;
+}
+
+/** Gives a clone renamed for its delete its own name again, unless something else has it by now. */
+async function putBack(doomed: string, dir: string): Promise<boolean> {
+  if (fs.lstatSync(dir, { throwIfNoEntry: false })) return false;
+  if (!(await fs.promises.rename(doomed, dir).then(() => true, () => false))) return false;
+  fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
+  return true;
+}
+
+/** Renamed for its delete, but the daemon stopped before the end of it: somebody may have worked in it under that name since. */
+const cutShort = (dir: string) => hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK));
+
+/** Gives such a clone its own name again. Answers what stopped it: a clone made from it under the name it has now would lose its objects. */
+async function undoRename(doomed: string, borrowers: Borrowers): Promise<string | undefined> {
+  const lent = await borrowers.of(doomed);
+  if (lent?.by.length) return lent.why;
+  return (await putBack(doomed, withoutCleanSuffix(doomed))) ? undefined : 'it could not be given its own name back';
+}
+
+/** Gives the clones in a worker's folder `temp` their names back when a pass stopped in the middle of their delete. */
+export async function putBackClones(temp: string, borrowers: Borrowers, log: (line: string) => void): Promise<void> {
+  for (const dir of await clonesIn(temp)) {
+    if (!cutShort(dir)) continue;
+    const why = await undoRename(dir, borrowers);
+    log(`${dir}, renamed for its delete, ${why ? `keeps that name: ${why}` : 'has its own name again'}`);
+  }
 }
 
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
@@ -177,143 +216,298 @@ export interface ClosedClonesDeps {
   settle?: boolean;
   /** The look for clones that borrow from another, shared with the delete rules (w11049). */
   borrowers?: Borrowers;
-  seen?: CloneMemo;
+  /** What was said of each clone, and when each had its turn (w11194). */
+  ledger?: CloneLedger;
+  /** Removes the empty ones of folders that cannot be listed, and answers those (shutFolders.ts). */
+  clearShut?: (dirs: readonly string[]) => Promise<string[]>;
+  /** Told what the pass did, when there was any clone. */
+  passed?: (p: ClosedClonesPass) => void;
   now?: () => number;
-  /** No clone is begun past this time: the next pass goes on. */
+  /** No clone but the pass's first is begun past this time: the next pass goes on. */
   until?: number;
 }
 
-/** One pass. Answers the clones removed (or, without `act`, that would be tried). Never throws. */
+export interface ClosedClonesPass {
+  /** The closed workers' clones found, and of these: used too lately to be judged, and unchanged since a verdict that still counts. */
+  clones: number;
+  young: number;
+  unchanged: number;
+  judged: number;
+  removed: number;
+  /** Due, but left for the next pass. */
+  waiting: number;
+  /** Why none could be removed: folders that could not be looked at for clones that need these. */
+  held?: string;
+  ms: number;
+}
+
+/**
+ * What is said of a clone, and how long it counts. `by`: the clone it rests on. `held`: only a folder that could not be looked at
+ * keeps it, so it is judged again once all can be. `again`: it rests on what may be over any moment, so the next pass asks again.
+ * `soon`: it may be over in a while, or never.
+ */
+interface Said {
+  by?: string;
+  held?: boolean;
+  again?: boolean;
+  soon?: boolean;
+}
+type Say = (said: string, o?: Said) => void;
+/** What the clone's verdict is kept against. `again`: this step changed the clone itself; `held`: nothing else had, before that. */
+interface Stamp {
+  holds: () => Promise<boolean>;
+  again: (held: boolean) => Promise<void>;
+}
+
+/** A pass in words, for the log. */
+export const passLine = (p: ClosedClonesPass) =>
+  `closed workers' unpushed clones: ${p.clones} found, ${p.judged} judged, ${p.removed} removed, ${p.unchanged} unchanged since they were judged, ${p.young} used too lately, ${p.waiting} left for the next pass, in ${(p.ms / 60_000).toFixed(1)} min${p.held ? `; none is removed while not every folder can be looked at for clones that need them: ${p.held}` : ''}`;
+
+/**
+ * One pass. Answers the clones removed (or, without `act`, that would be tried). Never throws. The clone whose last turn is longest
+ * ago goes first, and each pass judges at least one, so with N clones due every one has its turn within N passes, however often the
+ * daemon starts again (w11194).
+ */
 export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: string; bytes: number }[]> {
   const done: { dir: string; bytes: number }[] = [];
   const now = d.now ?? Date.now;
   const late = () => d.until !== undefined && now() > d.until;
-  const seen: CloneMemo = d.seen ?? new Map();
-  for (const dir of seen.keys()) if (!fs.existsSync(path.join(dir, '.git'))) seen.delete(dir);
-  const say = (dir: string, line: string) => {
-    if (line && seen.get(dir)?.said !== line) d.log(line);
-    seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
-  };
+  const began = now();
+  const ledger = d.ledger ?? new CloneLedger();
+  await ledger.prune();
+  const how = d.act ? 'on' : 'warn';
   const borrowers = d.borrowers ?? new Borrowers({ roots: () => [d.root, ...d.tempRoots] });
+  const p: ClosedClonesPass = { clones: 0, young: 0, unchanged: 0, judged: 0, removed: 0, waiting: 0, ms: 0 };
+  const due: { dir: string; session: string; since: number }[] = [];
+  /** Unchanged since they were judged, but only a folder that could not be looked at kept them. */
+  const heldBack: typeof due = [];
+  const young = (used: number) => now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS);
   for (const session of await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root)) {
-    if (late()) break;
     if (!d.still(session)) continue;
     for (const dir of await clonesIn(session)) {
-      if (late()) break;
       try {
-        if (d.act && hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK)) && (await startCheck('sweep', 'trulyWithin', dir, d.root)) && !d.guard(dir)) {
-          await removeTree(dir);
+        if (d.act && cutShort(dir)) {
+          if (d.guard(dir) || !(await startCheck('sweep', 'trulyWithin', dir, d.root))) continue;
+          // Nothing is deleted on its mark: the next passes judge it from the start, as one that just had its turn.
+          const why = await undoRename(dir, borrowers);
+          d.log(`the closed worker's clone ${dir}, renamed for a delete that was cut short, ${why ? `stays: ${why}` : 'has its own name again and is judged anew'}`);
+          if (!why) ledger.begin(withoutCleanSuffix(dir), now());
           continue;
         }
-        let used = lastUsed(dir);
-        const memo = seen.get(dir);
-        if (norm(dir) === norm(session) || hasCleanSuffix(dir) || now() - used < (d.low ? CLOSED_CLONE_LOW_MS : CLOSED_CLONE_MS)) continue;
-        if (memo && memo.used === used && now() - memo.at < MEMO_MS) continue;
-        // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
-        const work = await unpushedWorkWhy(dir, 60_000, 0, session);
-        // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
-        if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
-          say(dir, `a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`);
-          seen.get(dir)!.used = -1;
-          continue;
-        }
-        if (work && d.act && d.settle !== false && (await refusedBefore(dir))) {
-          // Said when it was refused: remembered without a line, here and after each restart.
-          seen.set(dir, { used, at: now(), said: seen.get(dir)?.said ?? '' });
-          continue;
-        }
-        const bytes = work ? await d.size(dir) : 0;
-        if (!work) {
-          say(dir, '');
-          continue;
-        }
-        const what = `a closed worker's clone ${dir} (${(bytes / 1e9).toFixed(2)} GB, ${work})`;
-        const stays = (why: string) => say(dir, `${what} stays: ${why}`);
-        // Any clone in the install folder may borrow from this one, so all of them are looked for, once a pass.
-        const every = await borrowers.repos();
-        const inner = await gitWalk([dir]);
-        // The stopped-worker rule took its files out (pausedClones.ts): they come back first, so all below sees the whole clone.
-        const emptied = fs.existsSync(path.join(dir, CLONE_NOTE));
-        const user0 = (await dependents(dir, every.dirs))[0];
-        const odd =
-          d.guard(dir) ??
-          structureWhy(dir) ??
-          (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : inner.cut || every.cut ? `not every folder could be looked at for clones that need it: ${inner.cut ?? every.cut}` : user0 ? `another clone lives off it (${user0})` : undefined) ??
-          (emptied ? undefined : await lookWhy(dir)) ??
-          (await wouldMiss(dir, session, d.lfs ?? hasLfs));
-        if (odd) {
-          stays(odd);
-          continue;
-        }
-        if ((await d.isPrivate(dir)) !== true) {
-          stays('its origin is not known to be a private GitHub repository, so its work cannot be pushed there');
-          continue;
-        }
-        const busy = await d.user(session);
-        if (busy) {
-          stays(`a running process names its folder (${busy.slice(0, 160)})`);
-          continue;
-        }
-        if (!d.act) {
-          say(dir, `would save to a rescue branch and remove ${what}`);
-          done.push({ dir, bytes });
-          continue;
-        }
-        if (!d.still(session)) break;
-        if (emptied) {
-          await restoreFiles(dir, d.user);
-          const other = await lookWhy(dir);
-          if (other) {
-            stays(other);
-            continue;
-          }
-          used = lastUsed(dir);
-        }
-        if (lastUsed(dir) !== used) {
-          stays('it was used meanwhile');
-          continue;
-        }
-        writeMark(dir, RESCUE_BEGUN);
-        used = lastUsed(dir);
-        const state = await cloneState(dir);
-        const held = (await stashes(dir)).split('\n').filter(Boolean);
-        const r = await d.rescue(dir, session);
-        // There was work, or it would not be here: a rescue that found none to push did not see it (w11050). But one left unfinished
-        // is all that `work` says when a remote has the rest by now, and wouldMiss() found nothing it lacks.
-        const unsaved = notSaved(r) ?? (r.rescue || work === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
-        if (unsaved) {
-          const forGood = d.settle !== false && !!r.rescue?.refused && (await cloneState(dir)) === state;
-          if (forGood) writeMark(dir, REFUSED_MARK, stateHash(state));
-          stays(`its work could not be saved: ${unsaved}${forGood ? '; GitHub refuses it for good, so it is not pushed again until what it holds changes' : ''}`);
-          continue;
-        }
-        // The push took a while: whatever was written since is not in it.
-        const ignored = await ignoredWhy(dir);
-        const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
-        const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
-        const user = await d.user(session);
-        const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
-        const lent = why ? undefined : await borrowers.of(dir); // a clone made while the push ran
-        if (why || lent) {
-          stays(why ?? lent!.why);
-          continue;
-        }
-        const mark = writeMark(dir, SAVED_MARK);
-        let refused = '';
-        const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
-        if (doomed === dir) {
-          fs.rmSync(mark, { force: true });
-          stays(`it could not be renamed${refused}`);
-          continue;
-        }
-        const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
-        d.log(`removing ${what}; its work is on ${refs}`);
-        await removeTree(doomed);
-        done.push({ dir, bytes });
+        if (norm(dir) === norm(session) || hasCleanSuffix(dir)) continue;
+        p.clones++;
+        const used = lastUsed(dir);
+        const item = { dir, session, since: ledger.turn(dir, now()) ?? used };
+        if (young(used)) p.young++;
+        else if (!(await ledger.fresh(dir, now(), how))) due.push(item);
+        else if (ledger.held(dir)) heldBack.push(item);
+        else p.unchanged++;
       } catch (e) {
         d.log(`the closed worker's clone ${dir} could not be judged: ${reason(e)}`);
       }
     }
   }
+  if (due.length || heldBack.length) {
+    // Any clone in the install folder may borrow from one of these, so all of them are looked for, once a pass. While one may be
+    // missing none of these can go; each is judged all the same, so that what else keeps it is known.
+    let every = await borrowers.repos().catch((e): GitWalk => ({ dirs: [], cut: reason(e) }));
+    if (every.shut && d.act && d.clearShut) {
+      await borrowers.cleared(await d.clearShut(every.shut).catch((e) => (d.log(`folders that cannot be listed could not be judged: ${reason(e)}`), []))).catch(() => {});
+      every = await borrowers.repos().catch((e): GitWalk => ({ dirs: [], cut: reason(e) }));
+    }
+    if (every.cut) {
+      p.held = every.cut;
+      p.unchanged += heldBack.length;
+    } else due.push(...heldBack);
+    due.sort((a, b) => a.since - b.since || (a.dir < b.dir ? -1 : 1));
+    p.waiting = due.length;
+    const needs = new Map<string, Promise<string[]>>();
+    for (const { dir, session } of due) {
+      if (p.judged && late()) break;
+      p.waiting--;
+      // The ones before it took a while: it may be in use again.
+      let used: number;
+      try {
+        used = lastUsed(dir);
+      } catch (e) {
+        d.log(`the closed worker's clone ${dir} could not be judged: ${reason(e)}`);
+        continue;
+      }
+      if (young(used)) {
+        p.young++;
+        continue;
+      }
+      p.judged++;
+      ledger.begin(dir, now());
+      let verdict: ({ said: string } & Said) | undefined;
+      const say: Say = (said, o = {}) => {
+        if (said && ledger.said(dir) !== said) d.log(said);
+        verdict = { said, ...o };
+      };
+      try {
+        let was = await cloneStamp(dir);
+        // This step's own marks change the clone too: they alone must not make it look changed, or a refused push is tried each pass.
+        const stamp: Stamp = {
+          holds: async () => was !== undefined && (await cloneStamp(dir)) === was,
+          again: async (held) => void (was = held ? await cloneStamp(dir) : undefined),
+        };
+        await judge(dir, session, used, every, needs, say, stamp);
+        if (verdict) await ledger.keep(dir, verdict.said, verdict.again ? undefined : was, verdict.soon ? now() - VERDICT_MS + SOON_MS : now(), how, verdict);
+      } catch (e) {
+        d.log(`the closed worker's clone ${dir} could not be judged: ${reason(e)}`);
+      }
+    }
+    ledger.save();
+  }
+  p.removed = d.act ? done.length : 0;
+  p.ms = now() - began;
+  if (p.clones) d.passed?.(p);
   return done;
+
+  /** `used`: when it was last used, read when its age was checked; any use since keeps it. */
+  async function judge(dir: string, session: string, used: number, every: GitWalk, needs: Map<string, Promise<string[]>>, say: Say, stamp: Stamp): Promise<void> {
+    if (!d.still(session)) return;
+    // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
+    const work = await unpushedWorkWhy(dir, 60_000, 0, session);
+    // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
+    if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
+      say(`a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`, { again: true });
+      return;
+    }
+    if (work && d.act && d.settle !== false && (await refusedBefore(dir))) {
+      // Said when it was refused: remembered without a line, here and after each restart.
+      say(ledger.said(dir) ?? '');
+      return;
+    }
+    const bytes = work ? await d.size(dir) : 0;
+    if (!work) {
+      say('');
+      return;
+    }
+    const what = `a closed worker's clone ${dir} (${(bytes / 1e9).toFixed(2)} GB, ${work})`;
+    const stays = (why: string, o?: Parameters<Say>[1]) => say(`${what} stays: ${why}`, o);
+    const unseen = (cut: string) => stays(`not every folder could be looked at for clones that need it: ${cut}`, { held: true });
+    const inner = await gitWalk([dir]);
+    // The stopped-worker rule took its files out (pausedClones.ts): they come back first, so all below sees the whole clone.
+    const emptied = fs.existsSync(path.join(dir, CLONE_NOTE));
+    // One found by what was read once for the pass is read again: it may have gone since, and this clone need not wait for it.
+    let unread: string | undefined;
+    const user0 = await dependents(dir, every.dirs, needs).then((u) => (u.length ? dependents(dir, u) : u)).then((u) => u[0], (e) => ((unread = reason(e)), undefined));
+    const odd =
+      d.guard(dir) ??
+      structureWhy(dir) ??
+      (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
+      (emptied ? undefined : await lookWhy(dir)) ??
+      (await wouldMiss(dir, session, d.lfs ?? hasLfs));
+    if (odd) {
+      stays(odd, { by: user0 });
+      return;
+    }
+    const hidden = await d.isPrivate(dir);
+    if (hidden !== true) {
+      stays('its origin is not known to be a private GitHub repository, so its work cannot be pushed there', { soon: hidden === undefined });
+      return;
+    }
+    const busy = await d.user(session);
+    if (busy) {
+      stays(`a running process names its folder (${busy.slice(0, 160)})`, { again: true });
+      return;
+    }
+    const cut = inner.cut ?? every.cut ?? unread;
+    if (cut) {
+      unseen(cut);
+      return;
+    }
+    if (!d.act) {
+      say(`would save to a rescue branch and remove ${what}`);
+      done.push({ dir, bytes });
+      return;
+    }
+    if (!d.still(session)) return;
+    // Read again: what each clone needs was read once for the pass, and the look may be old by now.
+    const live = await borrowers.repos();
+    if (live.cut) {
+      unseen(live.cut);
+      return;
+    }
+    const user1 = (await dependents(dir, live.dirs))[0];
+    if (user1) {
+      stays(`another clone lives off it (${user1})`, { by: user1 });
+      return;
+    }
+    if (emptied) {
+      await restoreFiles(dir, d.user);
+      const other = await lookWhy(dir);
+      if (other) {
+        stays(other);
+        return;
+      }
+      used = lastUsed(dir);
+    }
+    const unchanged0 = await stamp.holds();
+    if (lastUsed(dir) !== used) {
+      stays('it was used meanwhile');
+      return;
+    }
+    writeMark(dir, RESCUE_BEGUN);
+    await stamp.again(unchanged0);
+    used = lastUsed(dir);
+    const state = await cloneState(dir);
+    const held = (await stashes(dir)).split('\n').filter(Boolean);
+    const r = await d.rescue(dir, session);
+    // There was work, or it would not be here: a rescue that found none to push did not see it (w11050). But one left unfinished
+    // is all that `work` says when a remote has the rest by now, and wouldMiss() found nothing it lacks.
+    const unsaved = notSaved(r) ?? (r.rescue || work === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
+    if (unsaved) {
+      const forGood = d.settle !== false && !!r.rescue?.refused && (await cloneState(dir)) === state;
+      if (forGood) {
+        const unchanged = await stamp.holds();
+        writeMark(dir, REFUSED_MARK, stateHash(state));
+        await stamp.again(unchanged);
+      }
+      stays(`its work could not be saved: ${unsaved}${forGood ? '; GitHub refuses it for good, so it is not pushed again until what it holds changes' : ''}`);
+      return;
+    }
+    // A clone made while the push ran. This may look through the whole install folder, so it comes before the checks below.
+    const lent = await borrowers.of(dir);
+    if (lent) {
+      stays(lent.why, lent.by.length ? { by: lent.by[0] } : { held: true });
+      return;
+    }
+    // The push and the look took a while: whatever was written since is not in it.
+    const unchanged1 = await stamp.holds();
+    const ignored = await ignoredWhy(dir);
+    const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
+    const same = !ignored && lastUsed(dir) === used && (await cloneState(dir)) === state;
+    const user = await d.user(session);
+    const why = user ? `a running process names its folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : !same || lastUsed(dir) !== used ? 'it was used while its work was saved' : d.still(session) ? undefined : 'its worker was resumed';
+    if (why) {
+      stays(why, { again: true });
+      return;
+    }
+    writeMark(dir, SAVED_MARK); // nothing between the checks above and the rename
+    let refused = '';
+    const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
+    if (doomed === dir) {
+      fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
+      await stamp.again(unchanged1);
+      stays(`it could not be renamed${refused}`);
+      return;
+    }
+    // A clone made from it since the look above wrote nothing here. Under its new name none can be made any more, so this answer holds.
+    const late = await borrowers.of(doomed, dir);
+    // An edit deep in the clone while the processes were listed shows only here.
+    // One git at a time: one still running in the clone would refuse the rename back.
+    const edited = late ? undefined : await cloneState(doomed).then((s) => (s === state ? ignoredWhy(doomed) : 'it was used while its work was saved')).catch(reason);
+    const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
+    if (back) {
+      // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
+      stays((await putBack(doomed, dir)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
+      return;
+    }
+    const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
+    d.log(`removing ${what}; its work is on ${refs}`);
+    await removeTree(doomed);
+    done.push({ dir, bytes });
+  }
 }

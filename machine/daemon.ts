@@ -91,7 +91,9 @@ import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
-import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
+import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
+import { CloneLedger } from './cloneLedger.ts';
+import { clearShut, shutHelper } from './shutFolders.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
@@ -2920,6 +2922,8 @@ export class Daemon {
           passOpts.step?.('library seed', {}, soFar());
           await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
+          // Those the last look met, whoever asked for it: no look is made for this.
+          if (!opts.dryRun) await this.borrowers.cleared(await this.clearShutFolders(this.borrowers.shut())).catch((e) => log(`clean-up: folders that cannot be listed could not be judged: ${(e as Error).message} (w11194)`));
           passOpts.step?.('stopped workers\' clones', {}, soFar());
           before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
           passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
@@ -3778,7 +3782,17 @@ export class Daemon {
     return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
   }
 
-  private readonly closedCloneSeen: CloneMemo = new Map();
+  /** What was said of each closed worker's clone, and when each had its turn, kept across restarts (w11194). */
+  private closedCloneLedger?: CloneLedger;
+  /** What was found of the folders that cannot be listed (machine/shutFolders.ts). */
+  private readonly shutAsked = new Map<string, string>();
+
+  /** Removes the empty ones of folders that cannot be listed: one holds back every folder with a repository, a light agent folder too (w11194). */
+  private async clearShutFolders(dirs: readonly string[]): Promise<string[]> {
+    const root = this.cfg.root;
+    if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
+    return clearShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked });
+  }
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
   private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
@@ -3788,6 +3802,9 @@ export class Daemon {
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const token = async () => (await this.machineGhRead()).GH_TOKEN;
     const until = Date.now() + 5 * 60_000;
+    const appDir = appDirOfConfig(this.cfg);
+    const say = (line: string) => log(`clean-up: ${line} (w11194)`);
+    this.closedCloneLedger ??= new CloneLedger(path.join(appDir, 'closed-clone-judged.json'), say);
     const done = await sweepClosedClones({
       root,
       tempRoots: this.agentTempRoots(),
@@ -3843,8 +3860,11 @@ export class Daemon {
       log: (line) => log(`clean-up: ${line} (w10337)`),
       act: mode === 'on' && !dryRun,
       borrowers: this.borrowers,
-      seen: this.closedCloneSeen,
       settle: this.rescueRefusals() === 'on',
+      // A dry run takes no clone's turn.
+      ledger: dryRun ? undefined : this.closedCloneLedger,
+      clearShut: (dirs) => this.clearShutFolders(dirs),
+      passed: (p) => say(passLine(p)),
       until,
     }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
     return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
@@ -3854,7 +3874,8 @@ export class Daemon {
   private readonly pausedCloneSeen: CloneMemo = new Map();
 
   /** Puts the files of one session's clones back, and tells its worker of each that failed. */
-  private restoreClonesOf(id: string, temp: string): Promise<number> {
+  private async restoreClonesOf(id: string, temp: string): Promise<number> {
+    await putBackClones(temp, this.borrowers, (line) => log(`agent ${id}: ${line} (w11194)`)).catch((e) => log(`agent ${id}: clones renamed for their delete could not be looked for: ${(e as Error).message} (w11194)`));
     return restoreClones(temp, (dir) => this.folderUser(dir), (line) => log(`agent ${id}: ${line} (w10337)`), (line) => this.hostSessions.get(id)?.note(line));
   }
 

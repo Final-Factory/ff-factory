@@ -133,6 +133,11 @@ async function lendersOf(repo: string): Promise<string[]> {
     for (const p of [d, path.join(d, 'objects'), path.join(d, 'refs')]) {
       const r = await real(p);
       if (r) out.push(r);
+      else {
+        // A link to where a lender was before it was renamed for its delete.
+        const to = await fs.promises.readlink(p).catch(() => undefined);
+        if (to) out.push(path.resolve(path.dirname(p), to));
+      }
     }
     out.push(...(await alternates(path.join(d, 'objects'))));
     const config = await read(path.join(d, 'config'));
@@ -154,8 +159,17 @@ export interface GitWalk {
   store?: boolean;
   /** Linked folders outside `tops`: only they and the folders directly in them were looked at. */
   outside?: string[];
-  /** Why a clone may be missing from `dirs`: the first folder that could not be read, or the limit that ran out. */
+  /** Why a clone may be missing from `dirs`: the folders that could not be read, or the limit that ran out. */
   cut?: string;
+  /** The folders this user may not list. `other`: what else `cut` names; without it, only a clone in one of these can be missing. */
+  shut?: string[];
+  other?: string;
+}
+
+/** `GitWalk.cut`, from its two parts. */
+function cutOf(shut: readonly string[], other?: string): string | undefined {
+  const named = shut.length ? `${shut[0]} could not be read (no right to list it)${shut.length > 1 ? `, nor could ${shut.length - 1} more (${shut.slice(1, 5).join(', ')}${shut.length > 5 ? ', ...' : ''})` : ''}` : undefined;
+  return other && named ? `${other}; ${named}` : other ?? named;
 }
 
 /**
@@ -169,6 +183,7 @@ export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: nu
   const dirs: string[] = [];
   let store = false;
   let cut: string | undefined;
+  const shut: string[] = [];
   const queue: [string, number][] = tops.map((t) => [t, o.depth ?? Infinity]);
   const realTops = o.links ? (await Promise.all(tops.map((t) => real(t).catch(() => undefined)))).filter((t): t is string => !!t) : [];
   const linked = new Set<string>();
@@ -196,7 +211,9 @@ export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: nu
       names = await readdir(dir);
     } catch (e) {
       // Gone since its parent was listed, or another user's own folder in the system's temp folder.
-      if (!absent(e) && !(await othersTemp(dir))) cut ??= `${dir} could not be read (${code(e)})`;
+      if (absent(e) || (await othersTemp(dir))) return;
+      if (denied(e)) shut.push(dir);
+      else cut ??= `${dir} could not be read (${code(e)})`;
       return;
     } finally {
       asked.delete(dir);
@@ -231,7 +248,9 @@ export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: nu
   clearTimeout(timer);
   if (late) for (const d of asked) stuck.add(key(d));
   if (late) cut ??= `the look took over ${ms < 60_000 ? `${ms / 1000} s` : `${Math.round(ms / 60_000)} min`}${asked.size ? ` (${[...asked][0]} gave no answer)` : ''}`;
-  return { dirs: [...dirs], ...(store ? { store } : {}), ...(outside.length ? { outside } : {}), ...(cut ? { cut } : {}) };
+  const other = cut;
+  const all = cutOf(shut.sort(), other);
+  return { dirs: [...dirs], ...(store ? { store } : {}), ...(outside.length ? { outside } : {}), ...(all ? { cut: all } : {}), ...(shut.length ? { shut: [...shut] } : {}), ...(other ? { other } : {}) };
 }
 
 /** Folders whose listing has not answered yet, from any look. */
@@ -264,7 +283,8 @@ export interface Borrowed {
 
 /** Who borrows from whom in the install folder, looked up once for all that a pass removes. */
 export class Borrowers {
-  private look?: { at: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string }> };
+  private look?: { at: number; found: Promise<{ roots: string[]; dirs: string[]; borrowers: string[]; cut?: string; shut: string[]; other?: string }> };
+  private last?: { shut: string[] };
   private readonly d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void };
   constructor(d: { roots: () => (string | undefined)[]; now?: () => number; walk?: typeof gitWalk; log?: (line: string) => void }) {
     this.d = d;
@@ -272,8 +292,23 @@ export class Borrowers {
 
   /** Every repository in the install folder, with why one may be missing. */
   async repos(): Promise<GitWalk> {
-    const { dirs, cut } = await this.found();
-    return { dirs, ...(cut ? { cut } : {}) };
+    const { dirs, cut, shut } = await this.found();
+    return { dirs, ...(cut ? { cut } : {}), ...(shut.length ? { shut: [...shut] } : {}) };
+  }
+
+  /** The folders the last look could not list, however long ago that was. Looks for nothing. */
+  shut(): string[] {
+    return [...(this.last?.shut ?? [])];
+  }
+
+  /** `gone`: folders that could not be listed and were empty, since the file system let them be removed (machine/shutFolders.ts). No clone was in them. */
+  async cleared(gone: readonly string[]): Promise<void> {
+    if (!gone.length) return;
+    if (this.last) this.last.shut = this.last.shut.filter((s) => !gone.includes(s));
+    if (!this.look) return;
+    const f = await this.look.found;
+    f.shut = f.shut.filter((s) => !gone.includes(s));
+    f.cut = cutOf(f.shut, f.other);
   }
 
   private found() {
@@ -283,7 +318,7 @@ export class Borrowers {
       this.look = look;
       // Its age counts from its end: a look that took longer than LOOK_MS still serves the items after it.
       void look.found.then(
-        () => (look.at = now()),
+        (f) => ((look.at = now()), (this.last = f)),
         () => (this.look = undefined),
       );
     }
@@ -296,19 +331,20 @@ export class Borrowers {
     // By real path: a root that is a link in another root is not walked with it.
     const at = await Promise.all(all.map(async (r) => (await timed(real(r), REPO_MS).catch(() => undefined)) ?? r));
     const roots = all.filter((_, i) => !at.some((x, j) => (key(x) === key(at[i]!) ? j < i : inside(at[i]!, x))));
-    const { dirs, cut: missed, outside } = await (this.d.walk ?? gitWalk)(roots, { links: true });
-    let cut = roots.length ? missed : 'the install folder is not known';
+    const { dirs, cut: missed, shut = [], other: missing, outside } = await (this.d.walk ?? gitWalk)(roots, { links: true });
+    let other = !roots.length ? 'the install folder is not known' : shut.length ? missing : missed;
     const borrowers: string[] = [];
     await eachOf(dirs, async (r) => {
       try {
         if (Date.now() - began > 2 * WALK_MS) throw new Error('the look ran out of time');
         if ((await lenders(r)).length) borrowers.push(r);
       } catch (e) {
-        cut ??= `${r} could not be read (${code(e)})`;
+        other ??= `${r} could not be read (${code(e)})`;
       }
     });
+    const cut = cutOf(shut, other);
     this.d.log?.(`clean-up: looked for clones that borrow another's objects in ${((Date.now() - began) / 1000).toFixed(0)} s: ${dirs.length} repositories, ${borrowers.length} that borrow${cut ? `; not all could be looked at, so every folder with a repository stays until that is put right: ${cut}` : ''}${outside ? `; ${outside.length} linked folders outside the install folder were looked at one level deep (${outside.slice(0, 5).join(', ')})` : ''} (w11049)`);
-    return { roots, dirs, borrowers, ...(cut ? { cut } : {}) };
+    return { roots, dirs, borrowers, cut, shut, other };
   }
 
   /** The worktrees elsewhere of the repositories at `dirs`: each names its own, so one outside the install folder counts too. */
@@ -349,7 +385,7 @@ export class Borrowers {
       const { roots, borrowers, cut } = await this.found();
       const at = [p, (await real(p)) ?? p];
       const inP = (x: string) => at.some((d) => inside(x, d));
-      // git records real paths, and there is nothing at `was` now.
+      // There is nothing at `was` now, and a clone may name it by a link on the way there.
       const wasAt = was ? [was, await realUp(was)] : [];
       const here = (x: string) => {
         const w = wasAt.find((d) => inside(x, d));
@@ -362,7 +398,8 @@ export class Borrowers {
           // Read again: it may be gone, or repacked, since the look.
           for (const l of await lenders(b)) {
             const r = await real(l);
-            if (!wasAt.some((d) => inside(l, d)) && (r === undefined || !(inP(l) || inP(r)))) continue;
+            const far = wasAt.length ? await realUp(l) : l;
+            if (!wasAt.some((d) => inside(l, d) || inside(far, d)) && (r === undefined || !(inP(l) || inP(r)))) continue;
             by.push(b);
             break;
           }
