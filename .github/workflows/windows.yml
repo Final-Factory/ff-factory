@@ -64,6 +64,8 @@ on:
       - 'server/w11008RareClones.test.ts'
       - 'server/w11008DamagedClones.test.ts'
       - 'server/test/rareClones.fixtures.ts'
+      - 'server/w11265TestReposAside.test.ts'
+      - 'machine/testReposAside.ts'
       - 'server/w11022LocalRemotes.test.ts'
       - 'server/w11039GitFailsOnce.test.ts'
       - 'server/w11039GitNotRun.test.ts'
