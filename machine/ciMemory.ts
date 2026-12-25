@@ -42,6 +42,24 @@ export function liveCiMemory(root: string | undefined, id: string): string {
 /** Compiles and links only: a live ffu server, a client or a running test keeps going. */
 export const COMPILE_TOOL_RE = /^(cargo|cargo-clippy|rustc|clippy-driver|rustdoc|link|lld|ld|ld\.lld|ld64\.lld|rust-lld|lld-link|cc)$/;
 
+const GB = 1024 ** 3;
+
+/**
+ * w11439: the free memory figure CiMemory queues worker builds against. On Windows, allocation failures happen at the
+ * commit ceiling (CommitLimit), not physical RAM (os.freemem), so use free commit charge when available (matching
+ * ffu's build_gate.py); fall back to mem.availGB off Windows or when the commit read is unavailable.
+ */
+export function ciMemoryAvailGB(
+  platform: NodeJS.Platform,
+  mem: { availGB: number } | undefined,
+  commit: { committedBytes: number; limitBytes: number } | undefined,
+): number | undefined {
+  if (platform === 'win32' && commit && commit.limitBytes > 0) {
+    return Math.max(0, (commit.limitBytes - commit.committedBytes) / GB);
+  }
+  return mem?.availGB;
+}
+
 export interface CiMemoryDeps {
   /** The marks now, or none (off): read at every look, so a change holds at once. */
   settings: () => CiMemorySettings | null | undefined;

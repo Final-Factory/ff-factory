@@ -202,7 +202,7 @@ import { LOOK_MS, TicketLook } from './ticketLook.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
+import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
 import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, nightlyQuietHolder, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
@@ -2131,7 +2131,7 @@ export class Daemon {
     const ciMemory = new CiMemory({
       settings: () => (machineReal ? ciMemoryMarks(this.ciMemoryNow()) : undefined),
       ciJobs: () => this.runningCiJobs(),
-      availGB: () => this.memSnapshot()?.availGB,
+      availGB: () => ciMemoryAvailGB(platform, this.memSnapshot(), commitNow()),
       now: () => Date.now(),
     });
     this.benchQuiet = new BenchQuiet({
