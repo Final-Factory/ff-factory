@@ -1932,6 +1932,9 @@ test('w754: w750 as it happened: block on A, a hold, the hold lifted with A stil
   await watch.tick();
   assert.deepEqual([store.work.get('w3')!.status, store.work.get('w3')!.blocked], ['new', undefined]);
   await until('the dispatcher is told to start it', () => heard(dispatcher().info.id, '[ledger] w3').some((e) => /is unblocked: it waited on w2 finishing/.test(e.text)));
+  // Wait for w4's initial turn in pc/alpha to finish before starting w3 there (w1607 refuses extra_agent beside a mid-turn worker).
+  const w4Session = store.work.get('w4')!.sessionIds[0]!;
+  await until('w4 finishes its first turn', () => store.sessions.get(w4Session)!.status === 'idle');
   // Now it starts without an override.
   const ok = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Release it', title: 'w3: release', work_id: 'w3', override_duplicate: 'not a repeat of w4', extra_agent: true });
   assert.equal(ok.isError, false, ok.text);

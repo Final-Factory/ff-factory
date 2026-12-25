@@ -13,7 +13,7 @@ const env = { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM:
 const as = (who: string, mail: string) => ({ ...env, GIT_AUTHOR_NAME: who, GIT_AUTHOR_EMAIL: mail, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: mail });
 const TESTER = as('t', 't@x');
 const PERSON = as('Lothsahn', '10092359+Lothsahn@users.noreply.github.com');
-const git = (cwd: string, a: string[], e: NodeJS.ProcessEnv = TESTER) => execFileSync('git', a, { cwd, env: e, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (cwd: string, a: string[], e: NodeJS.ProcessEnv = TESTER) => execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...a], { cwd, env: e, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const put = (p: string, s = 'x') => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));
 
 /** Every file under `dir` with its bytes. */

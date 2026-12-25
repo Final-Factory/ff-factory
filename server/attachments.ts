@@ -115,6 +115,8 @@ export class AttachmentStore {
   private readonly writing = new Set<string>();
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
   private readonly grants = new Map<string, Map<string, number>>();
+  /** w11377: attachment ids temporarily pinned while an in-flight clean-up delete relies on them (prune skips them). */
+  private readonly pinned = new Map<string, number>();
   private readonly config: () => Partial<AttachmentConfig> | undefined;
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
@@ -308,6 +310,44 @@ export class AttachmentStore {
   }
 
   /**
+   * w11377: the newest non-player record whose content has this SHA-256 and size, AND whose stored blob exists on disk
+   * with that exact size, or undefined. Packed game players expire sooner (PLAYER_RETENTION_DAYS), so they never count.
+   */
+  savedBySha(sha256: string, size: number): AttachmentRecord | undefined {
+    const sha = String(sha256 ?? '').toLowerCase();
+    if (!SHA256.test(sha) || !Number.isInteger(size) || size < 0) return undefined;
+    let best: AttachmentRecord | undefined;
+    for (const r of this.records.values()) {
+      if (r.sha256 !== sha || r.size !== size) continue;
+      if (r.publishedPlayer || playerAttachmentOf(r.name)) continue;
+      if (!best || r.createdAt >= best.createdAt) best = r;
+    }
+    if (!best) return undefined;
+    try {
+      const st = fs.statSync(this.blobPath(sha), { throwIfNoEntry: false });
+      return st?.isFile() && st.size === size ? best : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** w11377: pin attachment ids against prune() while an in-flight delete relies on them; call the returned function in finally. */
+  pin(ids: string[]): () => void {
+    const uniq = [...new Set(ids)];
+    for (const id of uniq) this.pinned.set(id, (this.pinned.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of uniq) {
+        const n = (this.pinned.get(id) ?? 0) - 1;
+        if (n <= 0) this.pinned.delete(id);
+        else this.pinned.set(id, n);
+      }
+    };
+  }
+
+  /**
    * What these worker sessions published (w2417), oldest first: a record that names its session, or an older one whose
    * source names it (`worker "<title>" (<session id> ...)`, Agents.publisher before the session field).
    */
@@ -415,7 +455,7 @@ export class AttachmentStore {
       for (const r of [...this.records.values()]) {
         // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
         const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
-        if (!kept.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
+        if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
           this.records.delete(r.id);
           records++;
         }

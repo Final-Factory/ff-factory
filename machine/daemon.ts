@@ -10130,7 +10130,10 @@ export class Daemon {
         const reply = (p: Promise<string>) =>
           void p.then(
             (text) => this.send({ type: 'sandbox_result', id: msg.id, ok: true, text }),
-            (err) => this.send({ type: 'sandbox_result', id: msg.id, ok: false, text: (err as Error).message }),
+            (err) => {
+              const e = err as Error & { looseFiles?: import('../server/machineProtocol.ts').LooseFileHash[]; onlyLoose?: boolean };
+              this.send({ type: 'sandbox_result', id: msg.id, ok: false, text: e.message, ...(e.looseFiles?.length ? { looseFiles: e.looseFiles } : {}), ...(e.onlyLoose ? { onlyLoose: true } : {}) });
+            },
           );
         // w5924: a light agent folder (an id agent1, agent2, ...): a plain folder, no worktree, no Library, no editor.
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
@@ -10141,7 +10144,7 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
             }));

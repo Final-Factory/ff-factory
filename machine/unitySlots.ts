@@ -2117,7 +2117,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     // The holder is a detached process of its own (it outlives this call and the agent's shell); it writes the request.
     const id = `${Date.now().toString(36)}-h-${randomBytes(3).toString('hex')}`;
     const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, '__hold', id, String(o.count), labelOf(o), String(o.ttlMs), ...o.projects.flatMap((p) => ['--project', p])];
-    const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...env, FF_UNITY_SLOTS: dir } });
+    const child = spawn(process.execPath, args, { ...detachedSpawnOpts(), stdio: 'ignore', env: { ...env, FF_UNITY_SLOTS: dir } });
     child.unref();
     const answer = path.join(dir, `hold-${id}.json`);
     for (;;) {
@@ -2234,6 +2234,18 @@ interface JobFile {
 }
 
 /**
+ * w11317: spawn options for `unity-slot acquire` and `unity-slot run --detach`.
+ * On Windows, `detached: true` makes libuv pass `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` instead of
+ * `CREATE_NO_WINDOW`, stripping the child's console so every console-subsystem grandchild at Low integrity
+ * allocates a new console and leaks a DCOM-activated `OpenConsole.exe -Embedding` process. Omitting `detached`
+ * on Windows lets `windowsHide: true` pass `CREATE_NO_WINDOW` (giving grandchildren a hidden console to inherit),
+ * while `child.unref()` still lets the spawned child outlive the short-lived `unity-slot` CLI process.
+ */
+export function detachedSpawnOpts(platform: NodeJS.Platform = process.platform): { detached?: true; windowsHide: true } {
+  return platform === 'win32' ? { windowsHide: true } : { detached: true, windowsHide: true };
+}
+
+/**
  * w4740 (r290, w4488 on LothDesktop, 2026-11-17): a build started as `unity-slot run` in a background task queued 1 h 50 min
  * for a slot and was killed with its task at Claude Code's 2 h limit, 10 min into the build: the queue's time counts
  * toward the task's. `run --detach` runs the same `run` in a process of its own (its own session or process group, not the
@@ -2253,9 +2265,8 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
   let pid: number | undefined;
   try {
     const child = spawn(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, ...args], {
-      detached: true,
+      ...detachedSpawnOpts(),
       stdio: ['ignore', fd, fd],
-      windowsHide: true,
       env: { ...env, FF_UNITY_SLOT_JOB: id, FF_UNITY_SLOTS: dir },
     });
     child.unref();

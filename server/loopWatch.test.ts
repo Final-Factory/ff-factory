@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LOOP_BEAT_MS, LOOP_SUMMARY_MS, LoopWatch, PageBeat, beatWasLate, linkBeat, loopLabel, loopRun } from './loopWatch.ts';
+import { LOOP_BEAT_MS, LOOP_DIAG_MS, LOOP_SUMMARY_MS, LoopWatch, PageBeat, beatWasLate, formatBlockResources, linkBeat, loopLabel, loopRun, parsePsi, readLinuxPsi, type BlockResourceSnapshot } from './loopWatch.ts';
 
 test('w1377: beatWasLate tells a timer the event loop held up from one on time', () => {
   assert.equal(beatWasLate(20_000, 0, 20_000), false, 'on time');
@@ -11,7 +11,7 @@ test('w1377: beatWasLate tells a timer the event loop held up from one on time',
 test('w1377: the loop watch logs a stall once, with its length, and /api/health reads the last minute\'s worst lag', () => {
   let t = 0;
   const lines: string[] = [];
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l) });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: null });
   const beat = (ms: number) => {
     t += ms;
     w.beat();
@@ -38,7 +38,7 @@ test('w1377: the loop watch logs a stall once, with its length, and /api/health 
 test('w2044: a block of 1 s is logged, and every 10 minutes a line says the worst block, stall or not', () => {
   let t = 0;
   const lines: string[] = [];
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l) });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: null });
   const beat = (ms: number) => {
     t += ms;
     w.beat();
@@ -62,7 +62,7 @@ test('w2044: a block of 1 s is logged, and every 10 minutes a line says the wors
 test('w3855: the start before the portal listens gets its own line, not "blocked"; a block after it still does', () => {
   let t = 100_000;
   const lines: string[] = [];
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l) });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: null });
   // the module's one synchronous run: 1.6 s from the watch to listening (37afae31's start, 2026-11-09 15:10:59)
   t += 1600;
   w.started();
@@ -87,7 +87,7 @@ test('w4926: the daemon judges the portal only on a beat that came on time, so i
 test('w4926: the daemon\'s loop watch names the daemon and logs only blocks of its own threshold', () => {
   let t = 0;
   const lines: string[] = [];
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), who: 'the daemon', stallLogMs: 5000 });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), who: 'the daemon', stallLogMs: 5000, sampleResources: null });
   t += LOOP_BEAT_MS + 3000;
   w.beat();
   assert.deepEqual(lines, [], 'a 3 s block is under the 5 s line');
@@ -101,7 +101,7 @@ test('w5973: the stall line names the labelled run that held the loop longest, e
   let t = 0;
   let clock = 0;
   const lines: string[] = [];
-  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), who: 'the daemon', stallLogMs: 5000 });
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), who: 'the daemon', stallLogMs: 5000, sampleResources: null });
   // A quick timer, then the 30 s gh fetch, then another quick one: the line names the long one, with its own time.
   loopRun('timer pool.tick', () => (clock += 20), () => clock);
   loopRun('link bench_ticket', () => (clock += 30_000), () => clock);
@@ -180,4 +180,63 @@ test('w10772: a page whose ping never left the portal is not dropped for its sil
   while (!dropped && rounds < 20) round(), rounds++;
   assert.equal(dropped, 1);
   assert.ok(rounds >= 5 && rounds <= 8, `dropped after ${rounds} rounds`);
+});
+
+test('w11383: parsePsi and readLinuxPsi read cumulative microsecond pressure totals', () => {
+  assert.deepEqual(
+    parsePsi('some avg10=0.10 avg60=0.05 avg300=0.01 total=123456\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7890\n'),
+    { someUs: 123456, fullUs: 7890 },
+  );
+  assert.deepEqual(parsePsi('some avg10=1.00 avg60=0.50 avg300=0.20 total=50000\n'), { someUs: 50000 });
+  assert.equal(parsePsi('not psi text'), undefined);
+
+  const files: Record<string, string> = {
+    '/proc/pressure/cpu': 'some avg10=0.00 avg60=0.00 avg300=0.00 total=100000\n',
+    '/proc/pressure/memory': 'some avg10=0.00 avg60=0.00 avg300=0.00 total=200000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=50000\n',
+  };
+  const psi = readLinuxPsi((p) => {
+    if (!(p in files)) throw new Error('ENOENT');
+    return files[p];
+  });
+  assert.deepEqual(psi, {
+    cpu: { someUs: 100000 },
+    memory: { someUs: 200000, fullUs: 50000 },
+  });
+});
+
+test('w11383: a block of 5 s or more logs process CPU, major faults, context switches and host PSI deltas over the block', () => {
+  let t = 0;
+  const lines: string[] = [];
+  const snaps: BlockResourceSnapshot[] = [
+    // Initial snapshot at construction
+    { userCpuUs: 1_000_000, sysCpuUs: 500_000, majorFaults: 2, voluntaryCtx: 100, involuntaryCtx: 20, psi: { cpu: { someUs: 10_000 }, memory: { someUs: 20_000, fullUs: 5_000 }, io: { someUs: 30_000, fullUs: 10_000 } } },
+    // Normal beat (no block)
+    { userCpuUs: 1_200_000, sysCpuUs: 600_000, majorFaults: 2, voluntaryCtx: 110, involuntaryCtx: 25, psi: { cpu: { someUs: 15_000 }, memory: { someUs: 20_000, fullUs: 5_000 }, io: { someUs: 30_000, fullUs: 10_000 } } },
+    // Short 3 s block (< LOOP_DIAG_MS): no resource line
+    { userCpuUs: 2_000_000, sysCpuUs: 700_000, majorFaults: 3, voluntaryCtx: 120, involuntaryCtx: 30, psi: { cpu: { someUs: 20_000 }, memory: { someUs: 25_000, fullUs: 5_000 }, io: { someUs: 35_000, fullUs: 10_000 } } },
+    // Long 34.9 s block (>= LOOP_DIAG_MS): diffed against the preceding beat only
+    { userCpuUs: 3_250_000, sysCpuUs: 34_100_000, majorFaults: 15, voluntaryCtx: 165, involuntaryCtx: 210, psi: { cpu: { someUs: 140_000 }, memory: { someUs: 525_000, fullUs: 205_000 }, io: { someUs: 65_000, fullUs: 20_000 } } },
+  ];
+  let idx = 0;
+  const w = new LoopWatch({ now: () => t, log: (l) => lines.push(l), sampleResources: () => snaps[Math.min(idx++, snaps.length - 1)] });
+  t += LOOP_BEAT_MS;
+  w.beat();
+  t += LOOP_BEAT_MS + (LOOP_DIAG_MS - 2000);
+  w.beat();
+  assert.equal(lines.filter((l) => l.startsWith('event loop: resources')).length, 0, 'blocks under 5 s do not log OS resources');
+
+  t += LOOP_BEAT_MS + 34_900;
+  w.beat();
+  const diag = lines.find((l) => l.startsWith('event loop: resources'));
+  assert.equal(
+    diag,
+    'event loop: resources over 34.9 s block: user 1.25 s, sys 33.40 s, majflt 12, ctx 45 vol/180 invol; PSI cpu some 120 ms, memory some 500 ms/full 200 ms, io some 30 ms/full 10 ms',
+  );
+  // Also works cleanly without PSI (e.g. macOS/Windows).
+  const noPsi = formatBlockResources(
+    6000,
+    { userCpuUs: 100_000, sysCpuUs: 200_000, majorFaults: 0, voluntaryCtx: 10, involuntaryCtx: 5 },
+    { userCpuUs: 600_000, sysCpuUs: 500_000, majorFaults: 4, voluntaryCtx: 20, involuntaryCtx: 8 },
+  );
+  assert.equal(noPsi, 'event loop: resources over 6.0 s block: user 0.50 s, sys 0.30 s, majflt 4, ctx 10 vol/3 invol');
 });

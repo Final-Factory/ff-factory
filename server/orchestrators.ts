@@ -7430,7 +7430,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * handed back when it is unblocked), and a worker in a turn is told once now; a stopped one is not woken (a wake is what
    * re-ran the cancelled CI on 2026-12-03): it hears of the hold in its one wake after the hold clears (afterHold).
    */
-  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true, readCancelled = false, isMassMerged?: (g: WorkBlocker) => boolean): { held: string[]; told: string[] } {
+  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true, readCancelled = false, isMassMerged?: (g: WorkBlocker) => boolean, cancelIdOf?: (g: WorkBlocker) => string | undefined): { held: string[]; told: string[] } {
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
@@ -7470,11 +7470,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         at: w.ciHeld?.hold === h.id ? w.ciHeld.at : now,
         gates: [
           ...kept,
-          ...aside.map(({ read: _read, ...g }): WorkBlocker => ({
-            ...g,
-            ...(readCancelled ? { heldCancelled: true as const } : {}),
-            ...(isMassMerged?.(g) ? { massMerged: true as const } : {}),
-          })),
+          ...aside.map(({ read: _read, ...g }): WorkBlocker => {
+            const cid = readCancelled ? cancelIdOf?.(g) : undefined;
+            return {
+              ...g,
+              ...(readCancelled ? { heldCancelled: true as const } : {}),
+              ...(cid ? { heldCancelId: cid } : {}),
+              ...(isMassMerged?.(g) ? { massMerged: true as const } : {}),
+            };
+          }),
         ],
       };
       const refs = aside.map((g) => g.ref!);
@@ -7502,7 +7506,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * unreadable) is given back at once with its worker's other set-aside waits, without afterHold: the verdicts of this look
    * then wake its worker as if it had never been held. A hold never delays a real result. Returns request id to what was done.
    */
-  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | 'merged' | undefined = () => undefined, at?: number): [string, string][] {
+  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | 'merged' | undefined = () => undefined, at?: number, cancelIdOf?: (g: WorkBlocker) => string | undefined): [string, string][] {
     const did: [string, string][] = [];
     const nowIso = new Date(at ?? this.now().getTime()).toISOString();
     for (const w of [...this.store.work.values()]) {
@@ -7524,9 +7528,18 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           }
         } else if (!g.heldCancelled && r === 'cancelled') {
           g.heldCancelled = true;
+          const cid = cancelIdOf?.(g);
+          if (cid) g.heldCancelId = cid;
           changed = true;
+        } else if (g.heldCancelled && !g.heldCancelId && r === 'cancelled') {
+          const cid = cancelIdOf?.(g);
+          if (cid) {
+            g.heldCancelId = cid;
+            changed = true;
+          }
         } else if (g.heldCancelled && r === 'running') {
           delete g.heldCancelled;
+          delete g.heldCancelId;
           g.at = nowIso;
           changed = true;
         }
@@ -7537,7 +7550,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const setters = [...new Set(c.gates.filter(ready).map((g) => g.by))].filter((by) => gates.some((g) => g.ciHold === c.hold && g.by === by));
       if (!setters.length) continue;
       // An earlier hold's afterHold goes: this wait was held again since, and its re-run window is that hold's no more.
-      const back = c.gates.filter((g) => setters.includes(g.by) && !gates.some((x) => sameGate(x, g))).map(({ heldCancelled, afterHold: _ah, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? nowIso : g.at }));
+      const back = c.gates.filter((g) => setters.includes(g.by) && !gates.some((x) => sameGate(x, g))).map(({ heldCancelled, heldCancelId: _hc, afterHold: _ah, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? nowIso : g.at }));
       const next = [...gates.filter((g) => !(g.ciHold === c.hold && setters.includes(g.by))), ...back];
       const rest = c.gates.filter((g) => !setters.includes(g.by));
       w.ciHeld = rest.length ? { ...c, gates: rest } : undefined;
@@ -7594,7 +7607,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
    * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
    */
-  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string; merged?: true } | undefined): [string, string][] {
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string; merged?: true; cancelId?: string; text?: string } | undefined): [string, string][] {
     const did: [string, string][] = [];
     // w9701: a request's holds first, then FF Factory's trunk-red one (a wait is kept by one hold).
     for (const { h } of this.allCiHolds().sort((a, b) => Number(!a.w) - Number(!b.w))) {
@@ -7613,7 +7626,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         return g.afterHold?.hold !== h.id && (!!r.cancelled || broke(r, g));
       };
       const isMerged = (g: WorkBlocker) => massWaitingTrunk && !!(g.ref ? ci(g.ref, g.head, g) : undefined)?.merged;
-      for (const id of this.applyCiHold(h, caught, !h.cleared, isMerged).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : massWaitingTrunk ? ' or its PR merged in the mass merge' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
+      const cancelIdOf = (g: WorkBlocker) => {
+        const r = g.ref ? ci(g.ref, g.head, g) : undefined;
+        return r?.cancelled ? (r.cancelId ?? r.text) : undefined;
+      };
+      for (const id of this.applyCiHold(h, caught, !h.cleared, isMerged, cancelIdOf).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : massWaitingTrunk ? ' or its PR merged in the mass merge' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
     }
     return did;
   }
@@ -7714,7 +7731,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // Only the waits of a worker whose stand-in is still there: one whose own blocked_on replaced it moved on.
       // w9701: a trunk hold's held runs tested the old trunk: with nothing else to wait on, the worker is woken now, once, to
       // merge the trunk and push (afterHoldText), not given back a wait on runs that are moot.
-      const back = h && waitsForTrunk(h) && !left.length ? [] : c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
+      const back = h && waitsForTrunk(h) && !left.length ? [] : c.gates.filter((g) => mine.some((m) => m.by === g.by) && !left.some((x) => sameGate(x, g))).map(({ heldCancelled, heldCancelId: _hc, ...g }): WorkBlocker => ({ ...g, at: heldCancelled ? now.toISOString() : g.at, afterHold: { at: now.toISOString(), hold: c.hold, text: clip(text, 400) } }));
       const next = [...left, ...back];
       w.ciHeld = undefined;
       if (!next.length) {
