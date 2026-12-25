@@ -2655,9 +2655,11 @@ export class Agents {
   /** Whether `machineId`'s workers ask timed_place before an exclusive timing ticket (w1969): a big computer's do. */
   timedAskFor(machineId: string) {
     const target = placeId(machineId);
-    const place = this.placesPass?.places
-      ? this.placesPass.places.find((p) => p.id === target)
-      : this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.machines.withLiveCounts(() => this.placesWork(target)[0])));
+    const place = this.places !== Agents.prototype.places
+      ? this.places().find((p) => p.id === target)
+      : this.placesPass?.places
+        ? this.placesPass.places.find((p) => p.id === target)
+        : this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.machines.withLiveCounts(() => this.placesWork(target)[0])));
     return timedAskMark(place);
   }
 
