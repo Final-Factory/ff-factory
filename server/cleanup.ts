@@ -1365,7 +1365,7 @@ export class RepoVerdictCache {
  * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
  */
 export class FailedLeftoverCache {
-  private entries = new Map<string, { mtimeMs: number; at: number }>();
+  private entries = new Map<string, { mtimeMs: number; at: number; refused?: boolean }>();
   private loaded = false;
   private dirty = false;
   private readonly file?: string;
@@ -1381,21 +1381,22 @@ export class FailedLeftoverCache {
     this.loaded = true;
     if (!this.file) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown }>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown }>;
       if (!raw || typeof raw !== 'object') return;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at });
+        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
       }
     } catch {
       // missing or unreadable: start fresh
     }
   }
 
-  async shouldSkip(p: string, now = Date.now()): Promise<boolean> {
+  /** `short`: disk space is short, so one that may only have been in use is tried again (w11194). */
+  async shouldSkip(p: string, now = Date.now(), short = false): Promise<boolean> {
     this.load();
     const key = norm(p);
     const hit = this.entries.get(key);
-    if (!hit) return false;
+    if (!hit || (short && hit.refused)) return false;
     if (now < hit.at || now - hit.at >= this.ttlMs) {
       this.entries.delete(key);
       this.dirty = true;
@@ -1416,7 +1417,7 @@ export class FailedLeftoverCache {
     this.load();
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!st) return;
-    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now });
+    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now, ...(code === 'ENOTEMPTY' ? {} : { refused: true }) });
     this.dirty = true;
   }
 
@@ -2614,7 +2615,7 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now))) {
+        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;

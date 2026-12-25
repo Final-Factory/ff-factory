@@ -1269,7 +1269,7 @@ folders, only inside the worker install folder"), and the next look for clones g
 folders in it and those of git's files that say whose objects a clone borrows. Only on temp folders whose real path is inside the install folder: in the workers'
 temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or `pytest-of-…`. Never where another account is the owner, where an entry denies
 somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
-was asked about, with how many were opened in it, and each that stays with the reason. On Windows it may read them then, not delete in them: what is left of such a delete is tried again once it changed or a day later. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
+was asked about, with how many were opened in it, and each that stays with the reason. On Windows it may read them then, not delete in them: what is left of such a delete is tried again once it changed, a day later, or while the disk is short. Nothing on another disk, or mounted in the install folder, is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
 rights than the parent folder gives.
 
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no

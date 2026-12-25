@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { looksSecret } from '../server/cleanup.ts';
 import { inside } from '../server/borrowers.ts';
+import { mountOps, mountsUnder, parseMountinfo } from '../server/deadMounts.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { csHelperAsync } from './csHelper.ts';
 import { reason } from './pausedClones.ts';
@@ -126,6 +127,21 @@ const readable = (p: string) =>
     (e) => !refused(e),
   );
 
+/**
+ * Whether a folder at a real path inside `root` is on the install folder's own disk, with nothing mounted between them: a person's own
+ * files may be mounted in a worker's temp folder. A bind mount has the device of what it shows, so Linux is asked for its mounts too;
+ * where it does not say, no is the answer. On Windows a mount is a link, which the helper refuses.
+ */
+async function ownDisk(root: string): Promise<(p: string, dev: number) => boolean> {
+  if (process.platform === 'win32') return () => true;
+  const real = await fs.promises.realpath(root);
+  const { dev } = await fs.promises.stat(real);
+  const all = parseMountinfo(await mountOps.mountinfo());
+  const points = mountsUnder(real, all).map((m) => m.point).filter((m) => m !== real);
+  if (process.platform === 'linux' && !all.length) return () => false;
+  return (p, its) => its === dev && !points.some((m) => p === m || inside(p, m));
+}
+
 const run = promisify(execFile);
 /** Linux's O_PATH, which Node does not name: a handle on the thing itself, for which no right to read it is needed. */
 const O_PATH = 0o10000000;
@@ -163,25 +179,36 @@ async function letRead(p: string): Promise<string> {
  * account the right to read those of `dirs`, folders it could not list and that are not empty, and what is locked in them: every
  * folder, and of the files only those that say whose objects a clone borrows. Only temp folders whose real path is inside `root`,
  * that this account owns, and that nothing guards; read access alone, for this account alone; links are never followed. Answers
- * the folders of `dirs` that can be listed now. They are not known to be harmless: the next look for clones goes into them. Never throws.
+ * the folders that can be listed now. They are not known to be harmless: the next look for clones goes into them. Never throws.
  */
 export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Promise<string[]> {
   const now = d.now ?? Date.now;
   const asked = d.asked ?? new Map<string, string>();
   const until = now() + OPEN_MS;
   const opened: string[] = [];
+  let own: Awaited<ReturnType<typeof ownDisk>> | undefined;
   const stays = (p: string, why: string) => {
     if (asked.get(`read ${p}`) !== why) d.log(`${p}, which cannot be read, stays so: ${why}`);
     asked.set(`read ${p}`, why);
   };
-  for (const top of dirs) {
+  for (const dir of dirs) {
     if (now() > until) break;
     let given = 0;
+    let top = dir;
     try {
-      const st = await fs.promises.lstat(top);
+      // Off Windows a folder may be listed and not passed through: then what is in it cannot be asked about, and it is the locked one.
+      let st = await fs.promises.lstat(top).catch((e) => (refused(e) ? undefined : Promise.reject(e)));
+      while (!st && inside(path.dirname(top), d.root)) {
+        top = path.dirname(top);
+        st = await fs.promises.lstat(top).catch((e) => (refused(e) ? undefined : Promise.reject(e)));
+      }
+      if (!st) {
+        stays(dir, 'nothing can be asked about it');
+        continue;
+      }
       if (!st.isDirectory() || now() - st.mtimeMs < SHUT_MS) continue;
       // Refused for good, and unchanged since: else those at the front would take every call's time.
-      const refusal = `refused ${st.mtimeMs}`;
+      const refusal = `refused ${st.ctimeMs}`; // a change of its owner or rights counts
       if (asked.get(`open ${top}`) === refusal) continue;
       const temp = d.tempRoots.some((t) => inside(top, t) && !inside(t, top)) || path.relative(d.root, top).split(path.sep).some((n) => TEMP_NAME.test(n));
       if (!inside(top, d.root) || !temp) {
@@ -202,6 +229,12 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
         stays(top, 'it is in a folder that looks like a secret');
         continue;
       }
+      own ??= await ownDisk(d.root);
+      if (!own(at, st.dev)) {
+        stays(top, 'it is on another disk, or on something mounted in the install folder');
+        continue;
+      }
+      const mine = own;
       const guarded = (p: string) => {
         const why = d.guard(path.join(top, path.relative(at, p)));
         if (why) stays(p, why);
@@ -229,6 +262,7 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
           let names: fs.Dirent[];
           try {
             names = await fs.promises.readdir(x.p, { withFileTypes: true });
+            if (process.platform !== 'win32') await fs.promises.access(x.p, fs.constants.X_OK);
           } catch (e) {
             if (code(e) === 'ENOENT') return;
             if (!refused(e)) stays(x.p, `it could not be listed (${code(e)})`);
@@ -242,7 +276,7 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
             const p = path.join(x.p, n.name);
             // Of git's own folders, those with nothing but commits and branch names in them tell nothing of a lender.
             if (n.isDirectory()) {
-              if ((!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p)).dev === st.dev)) next.push({ p, git }); // no other disk mounted in it
+              if ((!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p).then((s) => mine(p, s.dev), () => false)))) next.push({ p, git });
             } else if (n.isFile() && (n.name === '.git' || (git && GIT_FILES.has(n.name))) && !(await readable(p))) files.push(p);
           }
         };

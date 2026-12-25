@@ -10,6 +10,7 @@ import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type Close
 import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
 import { SHUT_MS, clearShut, openShut, settleShut, shutHelper, type ShutFoldersDeps } from '../machine/shutFolders.ts';
+import { mountOps } from './deadMounts.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com', GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' };
@@ -584,7 +585,7 @@ test('w11194: a locked temp folder is looked into, and a clone found in it keeps
   assert.deepEqual([p.held, p.judged], [undefined, 2], l.log.join('\n'));
   assert.deepEqual((await l.borrowers.of(w.clones[0]!))!.by, [path.join(deep, 'borrower')], 'the look goes into it');
   assert.equal(await l.borrowers.of(w.clones[1]!), undefined, 'and the other is held back no more');
-  assert.match(l.log.join('\n'), /gave this account the right to read .*tmp_x and 1 more in it/);
+  assert.match(l.log.join('\n'), /gave this account the right to read 2 locked folders and git files at .*tmp_x,/);
   assert.ok(fs.existsSync(path.join(shut, 'plain')) && fs.existsSync(path.join(deep, 'plain')), 'nothing in it was touched');
 });
 
@@ -650,6 +651,31 @@ test('w11194: the right that is added is to read, for this account alone, and a 
     fs.unlinkSync(path.join(w.root, 'second'));
     await openShut([dir], l.deps);
     assert.deepEqual([mode(dot), mode(path.join(dir, 'x', 'config'))], [0o600, 0], 'of the files only git\'s');
+    // Listed but not passed through: what is in it cannot be asked about, so it is the locked one.
+    const listed = at('listed');
+    fs.mkdirSync(path.join(listed, 'in'), { recursive: true });
+    fs.chmodSync(path.join(listed, 'in'), 0o300);
+    fs.chmodSync(listed, 0o600);
+    assert.deepEqual(await openShut([path.join(listed, 'in')], l.deps), [listed]);
+    assert.deepEqual([mode(listed), mode(path.join(listed, 'in'))], [0o700, 0o700]);
+    if (process.platform !== 'linux') return;
+    // Something mounted in the install folder may be a person's own files, on this very disk too; and unknown mounts count as one.
+    const real = fs.realpathSync(at('listed'));
+    const line = (p: string) => `36 35 98:0 / ${p} rw - ext4 /dev/sda1 rw`;
+    for (const [mounts, want] of [[line(path.dirname(real)), 0o300], [line(real), 0o300], [line(path.join(real, 'in')), 0o700], ['', 0o300], [line('/'), 0o700]] as const) {
+      fs.chmodSync(listed, 0o300);
+      fs.chmodSync(path.join(real, 'in'), 0o300);
+      const was = mountOps.mountinfo;
+      mountOps.mountinfo = async () => mounts;
+      try {
+        await openShut([listed], l.deps);
+      } finally {
+        mountOps.mountinfo = was;
+      }
+      assert.equal(mode(listed), want, mounts);
+      if (want === 0o700) assert.equal(mode(path.join(real, 'in')), mounts === line('/') ? 0o700 : 0o300, mounts);
+      fs.chmodSync(listed, 0o700);
+    }
     return;
   }
   const ps = (s: string) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', s], { windowsHide: true, encoding: 'utf8' }).trim();
