@@ -19,6 +19,8 @@ on:
       - '**/*.ps1'
       - 'machine/**'
       - 'server/noFollowDelete.test.ts'
+      - 'server/ownTempDelete.test.ts'
+      - 'server/ownTempDelete.ts'
       - 'server/checkLane.ts'
       - 'server/pipedChild.ts'
       - 'server/planUsage.ts'
