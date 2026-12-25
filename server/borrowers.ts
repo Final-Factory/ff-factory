@@ -270,8 +270,8 @@ const LOOK_MS = 2 * 60_000;
 /** Where workers make their clones: <root>/tmp/<session>/<clone>, <root>/sandboxes/agent-work/<agent>/<clone>, and Claude Code's scratchpad in a session's folder. */
 const FRESH_DEPTH = 7;
 
-/** Claude Code's own copy of a file edit, for its diff view: it holds no work, and goes with its worker's temp folder. */
-const EDIT_DIFF = /[\\/]claude-[^\\/]+[\\/]bash-edit-diff[\\/][^\\/]+$/i;
+/** Claude Code's own copy of a file edit, for its diff view: it holds no work, and goes with its worker's temp folder. `claude-1000`, or `claude` on Windows and in a worker's own temp folder. */
+const EDIT_DIFF = /[\\/]claude(?:-[^\\/]+)?[\\/]bash-edit-diff[\\/][^\\/]+$/i;
 const goingAway = (p: string) => goesAway(p) || /^\.trash-agent\d+-\d+$/.test(path.basename(p));
 /** Being removed already, itself or a folder it is in, or a copy for a diff view: what it borrows need not stay for it. */
 export function needsNothing(p: string): boolean {

@@ -198,7 +198,14 @@ test('w11049: Claude Code\'s copies for its diff view and folders on their way o
   borrow(w.lender, path.join(diff, '123-456'));
   fs.mkdirSync(path.join(w.other, 'x.ffclean-1'));
   borrow(w.lender, path.join(w.other, 'x.ffclean-1', 'c'));
+  // Where a worker has its own temp folder there is no user id in the name (w10897: this kept beast/agent14).
+  const own = path.join(w.other, 'claude', 'bash-edit-diff');
+  fs.mkdirSync(own, { recursive: true });
+  borrow(w.lender, path.join(own, '123-456'));
   assert.equal(await w.borrowers.of(w.lender), undefined);
+  // Any other clone in that folder still borrows.
+  borrow(w.lender, path.join(w.other, 'claude', 'mine'));
+  assert.match((await new Borrowers({ roots: () => [w.install] }).of(w.lender))!.why, /borrows its git objects/);
 });
 
 test('w11049: FF Factory\'s own leftovers and a light folder keep a lender too', async (t) => {
