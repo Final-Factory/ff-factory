@@ -5147,7 +5147,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
     if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
-    return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want)} now (their pool setting), so it restarts there before this turn (w1717)`;
+    return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want, true)} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
   /**
@@ -5186,7 +5186,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (out) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
     const on = this.tokenOwner?.(i.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
-    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person)} now, so it restarts there before this message (w1717)`;
+    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person, true)} now, so it restarts there before this message (w1717)`;
   }
 
   /**
@@ -5264,7 +5264,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
-    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person)} now (w1717)`;
+    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person, true)} now (w1717)`;
   }
 
   /** w10805: called on the hub whenever a user's pool or model list preference changes so cells receive PUT /internal/user-prefs immediately. */

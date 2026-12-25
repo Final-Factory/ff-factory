@@ -266,11 +266,11 @@ test('w9590: stopped Claude worker resumes on Antigravity/Gemini with hand-off w
   assert.notEqual(s.info.sdkSessionId, oldSdk, 'new conversation on agy runtime (cannot resume Claude id)');
 
   const results = store.readTranscript(id).filter((e) => e.kind === 'result').map((e) => e.text).join('\n');
-  assert.match(results, /Handover \(w9590\): ben's Claude pool is held.*runs on gemini-4-neon/);
+  assert.match(results, /Handover \(w9590\): ben's Claude pool: held.*runs on gemini-4-neon/);
   assert.match(results, /\[unblocked\] Carry on with w9398\./);
 
   const wLog = store.work.get('w9398')!.log.join('\n');
-  assert.match(wLog, /model switch \(w8703\): worker \S+ moved from opus to gemini-4-neon: ben's Claude pool is held.*\(w9590\); a new conversation, opened with a hand-off/);
+  assert.match(wLog, /model switch \(w8703\): worker \S+ moved from opus to gemini-4-neon: ben's Claude pool: held.*\(w9590\); a new conversation, opened with a hand-off/);
 
   // When Ben's Claude pool frees up again, the worker STAYS on gemini-4-neon (no context-losing bounce back).
   env.setClaude(meter(5, 10), meter(5, 10));

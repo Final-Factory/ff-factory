@@ -625,7 +625,7 @@ test('a live idle worker follows a pool setting change at its next message (w171
   assert.match(move('token:loth-fp') ?? '', /runs on lothsahn's Claude pool and lothsahn's work runs on ben's Claude pool now \(their pool setting\), so it restarts there before this turn \(w1717\)/);
   assert.equal(move('token:ben-fp'), undefined, 'already on the picked pool');
   agents.setPool('lothsahn', 'self', page('Ben'));
-  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on the portal pool for lothsahn now/);
+  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on the portal pool now/);
 });
 
 test("all of a person's billing follows their pool setting (w1717): their orchestrator and the ops worker's jobs for them too, and vice versa", (t) => {
@@ -665,7 +665,7 @@ test("a live idle orchestrator moves to its person's picked pool at its next mes
   assert.equal(move(loth, 'running'), undefined, 'never mid-turn: a message during the turn reaches it');
   assert.equal(move({ ...loth, account: 'token:ben-fp' }), undefined, 'already on the picked pool');
   agents.setPool('lothsahn', 'self', page('Lothsahn'));
-  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names the portal pool for lothsahn now/);
+  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names the portal pool now/);
   // the dispatcher (pinned to no token) runs on the system payer's pool, so it follows the payer's setting
   const payer = (agents as unknown as { identity: Identity }).identity.systemPayer().userId;
   const other = payer === 'ben' ? 'lothsahn' : 'ben';

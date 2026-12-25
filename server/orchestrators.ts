@@ -9826,7 +9826,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!stale.length) continue;
       const to = usagePool(pool);
       if (!to) continue;
-      const theirs = poolWords(pool, who);
+      const theirs = poolWords(pool, who, true);
       const was = gatesName(stale, now.getTime());
       if (!to.serves) {
         // The new pool is held too: the gate follows the setting, and clears on that pool's room or its first reset.

@@ -82,7 +82,7 @@ test("w8685: a worker held on ben's pool at its limit starts on lothsahn's own p
   const w1 = store.work.get('w1')!;
   assert.equal(w1.status, 'active', 'the stale gate is gone');
   assert.equal(w1.blocked, undefined);
-  assert.match(w1.log.join('\n'), /unblocked.*vault-ben-1 …CAAA's usage limit cleared \(lothsahn's work runs on their own Claude pool now \(their pool setting\), which has room \(w8685\)\)/);
+  assert.match(w1.log.join('\n'), /unblocked.*vault-ben-1 …CAAA's usage limit cleared \(lothsahn's work runs on the portal pool now \(their pool setting\), which has room \(w8685\)\)/);
   assert.match(agents.waker.pending(a.id)?.note ?? '', /^w1 is unblocked: /, 'its worker is resumed by the change itself');
   (agents.waker as unknown as { fire(id: string, tries: number): void }).fire(a.id, 0);
   await until('the parked message and the resume reach it', () => delivered(env, a.id, 'Fix the Test Runner failure on #1552.') && delivered(env, a.id, 'w1 is unblocked: '), 30_000);
@@ -103,7 +103,7 @@ test("w8685: when the pool the setting changes to is held too, the request's blo
   assert.equal(w1.status, 'blocked');
   assert.equal(w1.blocked?.ref, LOTH_TOKEN, "the ledger names the pool he runs on now, not ben's");
   assert.equal(w1.blocked?.until, POOL_HELD_UNTIL);
-  assert.match(w1.blocked?.what ?? '', /^lothsahn's Claude pool: held \(lothsahn's work runs on their own pool now/);
+  assert.match(w1.blocked?.what ?? '', /^lothsahn's Claude pool: held \(lothsahn's work runs on the portal pool now/);
   assert.match(w1.log.join('\n'), /its usage blocker moved from vault-ben-1 …CAAA's usage limit.* to vault-lothsahn-1 …EAAA's usage limit.*, which is held too \(w8685\)/);
   assert.equal(agents.waker.pending(a.id), undefined, 'nothing is resumed onto a held pool');
   // Ben's pool frees: no longer his pool, so nothing moves.

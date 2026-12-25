@@ -178,6 +178,7 @@ test('w11462: what is stored means what it did: no key, "self", "pool" and the o
 test('w11462: own-first and a pin are never named as a person', () => {
   assert.equal(poolWords(OWN_FIRST, 'ben'), "ben's own accounts first");
   assert.equal(poolWords('ben', 'ben'), 'the portal pool for ben');
+  assert.equal(poolWords('ben', 'ben', true), 'the portal pool');
   assert.equal(poolWords('vault:ben-max', 'ben'), "the account ben's setting pins, ben-max");
   assert.equal(poolWords('lothsahn', 'ben'), "lothsahn's Claude pool");
 });

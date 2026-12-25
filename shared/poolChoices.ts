@@ -71,13 +71,13 @@ export const poolText = (c: PoolChoice): string => `"${c.label}" (${c.value})`;
 
 /**
  * Whose accounts a pool preference names, inside a sentence ("runs on …", "… is used up"): `pool` as Agents.poolOf gives it
- * (the person's own login for the portal pool). Never "own-first's pool", as if the choice were a person.
+ * (the person's own login for the portal pool). `named`: the sentence has named the person already. Never "own-first's pool", as if the choice were a person.
  */
-export function poolWords(pool: string | undefined, person: string | undefined): string {
+export function poolWords(pool: string | undefined, person: string | undefined, named = false): string {
   if (!pool) return "nobody's pool";
   const v = poolValue(pool, person ?? '');
-  const whose = person ? `${person}'s` : 'their';
-  if (v === PORTAL_POOL) return person ? `the portal pool for ${person}` : 'the portal pool';
+  const whose = person && !named ? `${person}'s` : 'their';
+  if (v === PORTAL_POOL) return person && !named ? `the portal pool for ${person}` : 'the portal pool';
   if (v === OWN_FIRST) return `${whose} own accounts first`;
   if (v.startsWith(PIN_PREFIX)) return `the account ${whose} setting pins, ${v.slice(PIN_PREFIX.length)}`;
   return `${v}'s Claude pool`;
