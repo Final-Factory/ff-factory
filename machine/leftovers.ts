@@ -575,7 +575,7 @@ export interface Ended {
   session?: string;
   /** The ones that ended. */
   pids: number[];
-  /** w1983: the ones still running after SIGKILL, tried again after LEFTOVER.STUCK_RETRY_MS. */
+  /** w1983: the ones still running after SIGKILL, or let be after SIGTERM (w11174), tried again after LEFTOVER.STUCK_RETRY_MS. */
   stuck?: number[];
   line: string;
 }
@@ -1152,7 +1152,10 @@ export class LeftoverReaper {
           // Start times read from ps's elapsed seconds move by a second or two.
           return rows.some((p) => p.pid === pid && p.cmd === cmd) && at !== undefined && Math.abs(at - facts.get(pid)!.startedAt!) <= 3_000;
         });
-        return { rows, left: notClosed(session) ? [] : left };
+        const open = notClosed(session);
+        // Closed without a break: even a moment open between two looks starts the clock again.
+        if (open) this.nodeClosed.delete(session);
+        return { rows, left: open ? [] : left };
       };
       const { rows: fresh, left } = await same(items);
       const cmdNow = new Map(fresh.map((p) => [p.pid, p.cmd]));
@@ -1215,18 +1218,23 @@ export class LeftoverReaper {
       else letBe.add(x);
     }
     await d.sleep(LEFTOVER.TERM_WAIT_MS);
-    const after = await d.procs().catch(() => [] as Proc[]);
+    const after = await d.procs().catch(() => undefined);
     const runsIn = (rows: Proc[]) => (x: (typeof order)[number]) => rows.some((p) => p.pid === x.c.p.pid && p.cmd === x.c.p.cmd);
     // One that is gone went with its child, or by itself.
-    for (const x of [...letBe]) if (!runsIn(after)(x)) letBe.delete(x);
-    const left = order.filter((x) => !letBe.has(x) && runsIn(after)(x));
+    if (after) for (const x of [...letBe]) if (!runsIn(after)(x)) letBe.delete(x);
+    const left = order.filter((x) => !letBe.has(x) && runsIn(after ?? [])(x));
+    // Signalled once, then let be: it waits as long as a stuck one, so a check that keeps failing sends no signal each look.
+    const paused = new Set<(typeof order)[number]>();
+    const killed = new Set<(typeof order)[number]>();
     const refused = new Map<number, string>();
     for (const x of left) {
       const { c } = x;
       if (!(await mine(x))) {
         letBe.add(x);
+        paused.add(x);
         continue;
       }
+      killed.add(x);
       const why = await d.kill(c.p.pid, 'SIGKILL');
       if (why) refused.set(c.p.pid, why);
     }
@@ -1235,7 +1243,7 @@ export class LeftoverReaper {
     let stuck: typeof left = [];
     if (left.length) {
       await d.sleep(LEFTOVER.TERM_WAIT_MS);
-      const last = await d.procs().catch(() => after);
+      const last = await d.procs().catch(() => after ?? []);
       // Gone since its last look: ended after all.
       for (const x of [...letBe]) if (!runsIn(last)(x)) letBe.delete(x);
       stuck = left.filter((x) => !letBe.has(x) && runsIn(last)(x));
@@ -1261,17 +1269,17 @@ export class LeftoverReaper {
     const first = order[0].c;
     const whose = first.session ? `worker ${first.session}${first.sandbox ? ` (sandbox ${first.sandbox})` : ''}` : 'no worker';
     const gone = order.filter((x) => !stuck.includes(x) && !letBe.has(x));
-    const forced = left.filter((x) => gone.includes(x)).length;
+    const forced = gone.filter((x) => killed.has(x)).length;
     const list = gone.map(({ c }) => what(c));
     const notEnded = stuck.map(({ c }) => `${what(c)}${refused.get(c.p.pid) ? ` (${refused.get(c.p.pid)!.slice(0, 160)})` : ''}`);
     const endedText = gone.length ? `ended ${gone.length} process(es) left by ${whose}: ${list.slice(0, 8).join(', ')}${list.length > 8 ? `, and ${list.length - 8} more` : ''}` : '';
     const stuckText = stuck.length ? `could not end ${stuck.length} process(es) left by ${whose}, still running after SIGKILL: ${notEnded.slice(0, 8).join(', ')}; tried again in ${LEFTOVER.STUCK_RETRY_MS / MIN} min` : '';
-    const letText = letBe.size ? `let be ${letBe.size} process(es) of ${whose}, still running: ${[...letBe].map(({ c }) => what(c)).slice(0, 8).join(', ')}; it or its worker changed, or could not be looked at again, so the next look judges it` : '';
+    const letText = letBe.size ? `let be ${letBe.size} process(es) of ${whose}, still running: ${[...letBe].map(({ c }) => what(c)).slice(0, 8).join(', ')}; it or its worker changed, or could not be looked at again, so a later look judges it` : '';
     const text = `${[endedText, stuckText, letText].filter(Boolean).join('; ')}. Why: ${order[0].why}${forced ? `; ${forced} needed SIGKILL` : ''}.`;
     d.log(`leftovers: ${text} Command lines: ${order.map(({ c }) => `[${c.p.pid}] ${c.p.cmd.slice(0, 160)}`).join(' | ')}`);
     d.onEvent(text);
     await d.afterKill?.().catch(() => undefined);
-    return { session: group.startsWith('orphan:') ? undefined : group, pids: gone.map(({ c }) => c.p.pid), ...(stuck.length ? { stuck: stuck.map(({ c }) => c.p.pid) } : {}), line: text };
+    return { session: group.startsWith('orphan:') ? undefined : group, pids: gone.map(({ c }) => c.p.pid), ...(stuck.length + paused.size ? { stuck: [...stuck, ...[...paused].filter((x) => letBe.has(x))].map(({ c }) => c.p.pid) } : {}), line: text };
   }
 }
 

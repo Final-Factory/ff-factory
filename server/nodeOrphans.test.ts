@@ -250,6 +250,66 @@ test('w11174: a worker that comes back between two signals: its other program is
   assert.deepEqual(m.st.signals, ['SIGTERM 3745231', 'SIGTERM 3745131'], 'not shelved for an hour, and SIGTERM first');
 });
 
+test('w11174: a worker open for a moment between two looks starts its 20 minutes again', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end', grace: 20 * MIN });
+  const kill = m.reaper['d'].kill;
+  m.reaper['d'].kill = async (pid, sig) => {
+    m.st.open.set('8d8cbd98', 'it is on a request that is not closed');
+    return kill(pid, sig);
+  };
+  await m.looks(23);
+  assert.deepEqual(m.st.signals, ['SIGTERM 3745231']);
+  m.st.open.clear();
+  await m.looks(18);
+  assert.deepEqual(m.st.signals, ['SIGTERM 3745231']);
+  await m.looks(5);
+  assert.deepEqual(m.st.signals, ['SIGTERM 3745231', 'SIGTERM 3745131']);
+});
+
+test('w11174: a program that ignores SIGTERM and then fails its check gets no SIGKILL, and no signal each look', async () => {
+  const m = machine(LINUX, [lone(LINUX)], { mode: 'end' });
+  const { inspect } = m.reaper['d'];
+  let blind = false;
+  m.reaper['d'].kill = async (pid, sig) => {
+    m.st.signals.push(`${sig} ${pid}`);
+    blind = true;
+  };
+  m.reaper['d'].inspect = async (pids) => (blind ? [] : inspect(pids));
+  for (let i = 0; i < 40; i++) {
+    blind = false;
+    await m.looks(1);
+  }
+  assert.deepEqual(m.st.signals, ['SIGTERM 500']);
+  assert.equal(m.st.events.length, 1);
+  assert.match(m.st.events[0]!, /^let be 1 process.*pid 500/);
+});
+
+test('w11174: a listing that fails after SIGTERM does not call a program ended that was let be', async () => {
+  const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
+  const { kill, procs } = m.reaper['d'];
+  m.reaper['d'].kill = async (pid, sig) => {
+    m.st.open.set('8d8cbd98', 'the portal is not connected');
+    return kill(pid, sig);
+  };
+  m.reaper['d'].sleep = async () => {
+    m.reaper['d'].procs = async () => {
+      m.reaper['d'].procs = procs;
+      throw new Error('ps failed');
+    };
+  };
+  await m.looks(6);
+  assert.match(m.st.events[0]!, /^ended 1 process.*3745231; let be 1 process.*3745131/);
+});
+
+test('w11174: mode end says so when the last check drops a tree: a new program came in below it', async () => {
+  const m = machine(LINUX, [lone(LINUX)], { mode: 'end' });
+  const { procs } = m.reaper['d'];
+  m.reaper['d'].freshProcs = async () => [...(await procs()), { pid: 501, ppid: 500, cmd: 'new' }];
+  await m.looks(6);
+  assert.deepEqual(m.st.signals, []);
+  assert.equal(m.st.logs.filter((x) => /kept pid 500 .*changed while it was looked at/.test(x)).length, 1);
+});
+
 test('w11174: one that fails its check before SIGTERM is not SIGKILLed when the check passes again', async () => {
   const m = machine(LINUX, orphans(LINUX), { mode: 'end' });
   const kill = m.reaper['d'].kill;
