@@ -49,6 +49,7 @@
 # --rust-build-jobs N (w5768, docs/worker-caps.md) sets daemon.json rustBuildJobs, every OS: a whole number from 1 to 256 caps the parallel rustc and linker jobs of every worker the daemon starts (CARGO_BUILD_JOBS, FF_RUST_BUILD_JOBS), 0 clears it (the default: unset, cargo's own default); takes effect for each worker started after the update;
 # --ffu-take-sweep off|warn|on (w8623) sets daemon.json ffuTakeSweepMode (w8544: ffu-slot take's stale-unit sweep), --ffu-first-sweep off|warn|on daemon.json ffuFirstSweepMode (w8522: the cleanup first step's sweep of the ffu slots) and --dead-slot-cache off|warn|on daemon.json deadSlotCacheMode (w8594: a dead slot cache), every OS: warn (the daemon's default) only logs what would go, on deletes, off is the way back; takes effect at the daemon's next start; --ffu-take-admission off|warn|on (w8726) sets daemon.json ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS): on (the default, w10363) makes a take wait (exit 4) when the disk cannot hold the slot's cold build, warn only logs "would wait", off is the way back; takes effect at the daemon's next start;
 # --runner-target-cap off|warn|on (w8741) sets daemon.json runnerTargetMode (w6291: an idle FFU CI runner's cargo target, stale units then the 24 GB cap), every OS: off (the daemon's default) leaves it, warn only logs what would go, on deletes; takes effect at the daemon's next start;
+# --small-leavings off|warn|on (w11366) sets daemon.json smallLeavingsMode (w11175: small leavings of gone sandboxes, tools and runs) and --player-cache off|warn|on sets daemon.json playerCacheMode (w11176: shared player cache entries by the rule ff-leftovers shares), every OS: warn (the daemon's default) only logs what would go, on deletes, off is the way back; takes effect at the daemon's next start;
 # --helper-heal off|warn|on (w6913) sets daemon.json helperHeal: the helper baseline report (here the slot config and the portal's key where an sshd runs, which every update writes again, so no prompt; off silences it);
 # --read-log off|warn (w6599, w7025) sets daemon.json readLog: warn (the default) logs what workers open outside the work folder and refuses nothing, off is the way back; on Linux an install or update run at a terminal also adds the read log's root unit (ffw-readlog.service) in one sudo prompt, and one without a terminal never runs sudo;
 # --machine-config warn|enforce (w6949, w7007) sets daemon.json machineConfig: whether every update takes this machine's config file over daemon.json (docs/machine-config.md);
@@ -128,6 +129,8 @@ while [ $# -gt 0 ]; do
     --dead-slot-cache) case "${2:-}" in off|warn|on) DEADSLOTCACHE=$2 ;; *) echo "--dead-slot-cache is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-take-admission) case "${2:-}" in off|warn|on) FFUTAKEADMISSION=$2 ;; *) echo "--ffu-take-admission is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --runner-target-cap) case "${2:-}" in off|warn|on) RUNNERTARGETCAP=$2 ;; *) echo "--runner-target-cap is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --small-leavings) case "${2:-}" in off|warn|on) SMALLLEAVINGS=$2 ;; *) echo "--small-leavings is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --player-cache) case "${2:-}" in off|warn|on) PLAYERCACHE=$2 ;; *) echo "--player-cache is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --helper-heal) case "${2:-}" in off|warn|on) HELPERHEAL=$2 ;; *) echo "--helper-heal is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-tmpdir) case "${2:-}" in on|off) ETMP=$2 ;; *) echo "--editor-tmpdir is on or off, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --editor-fence) case "${2:-}" in true|false) EFENCE=$2 ;; *) echo "--editor-fence is true or false, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -358,6 +361,8 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${DEADSLOTCACHE:-}" ] || UARGS+=(--dead-slot-cache "$DEADSLOTCACHE")
   [ -z "${FFUTAKEADMISSION:-}" ] || UARGS+=(--ffu-take-admission "$FFUTAKEADMISSION")
   [ -z "${RUNNERTARGETCAP:-}" ] || UARGS+=(--runner-target-cap "$RUNNERTARGETCAP")
+  [ -z "${SMALLLEAVINGS:-}" ] || UARGS+=(--small-leavings "$SMALLLEAVINGS")
+  [ -z "${PLAYERCACHE:-}" ] || UARGS+=(--player-cache "$PLAYERCACHE")
   [ -z "${MCONFIG:-}" ] || UARGS+=(--machine-config "$MCONFIG")
   [ -z "${MCWRITERS:-}" ] || UARGS+=(--machine-config-writers "$MCWRITERS")
   [ -z "${MSTANDARD:-}" ] || UARGS+=(--machine-standard "$MSTANDARD")
