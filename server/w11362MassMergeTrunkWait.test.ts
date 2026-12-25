@@ -253,7 +253,7 @@ test('w11362 watch: batch-merged PRs wait on pending trunk check (even after bui
     { id: 502, name: 'check (Windows)', conclusion: 'success', steps: [{ name: buildStep, conclusion: 'success' }] },
   ]);
   await s.run(11, 14);
-  assert.deepEqual(s.wakes, [], 'nobody wakes on build-only');
+  assert.equal(s.wakes.length, 0, 'nobody wakes on build-only');
   const w200 = s.store.work.get('w200')!;
   assert.deepEqual([w200.status, w200.ciHeld, w200.blocked?.kind], ['blocked', undefined, 'ci'], 'w11474: only unmerged w200 is back in the CI queue');
   assert.equal(s.store.work.get('w100')!.status, 'blocked', 'merged w100 waits for full trunk check');
