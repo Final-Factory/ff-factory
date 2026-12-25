@@ -50,6 +50,7 @@ import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
+import { sweepEnded } from './heavyWork.ts';
 import { slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
@@ -98,7 +99,7 @@ import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf
 import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
+import { WORK_SETTINGS, WORK_SETTING_DEFAULTS, kindBarOf, untilText, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
@@ -173,7 +174,7 @@ import { isDecision, isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
@@ -1135,7 +1136,7 @@ export class Agents {
         // A move is a placement (w1643): only to a computer that takes every request it serves.
         // w7548: FFU work prefers a computer with an ffu build slot to take.
         // w11267: nor to one whose settings bar any of it (moveWorker refuses that).
-        return pickComputer(this.places().filter((p) => p.id !== placeId(from) && !open.some((w) => barredWorkOf(workBarsOf(p.id), w, '', p.id))), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isFfuCargoWork(w) && !w.pair)), kind)?.pick.id;
+        return pickComputer(heavyLetIn(open, this.places()).filter((p) => p.id !== placeId(from) && !open.some((w) => barredWorkOf(workBarsOf(p.id), w, '', p.id))), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), lowestPriority(open)), open.map((w) => w.id)), open.some((w) => isFfuCargoWork(w) && !w.pair)), kind)?.pick.id;
       },
       move: (id, to, why) => this.moveWorker(id, to, why),
       // w1668: an urgent release builds in its computer's slot1: its builder is moved there first.
@@ -1256,7 +1257,7 @@ export class Agents {
       // noBuildWork; GPU work under noGpuWork; load tests under noLoadTests) is not resumed there.
       barredWork: (info) => {
         const bar = this.workBarOfWorker(info, info.machineId);
-        if (!bar) this.orchestrators?.noteLoadTestResume(info, this.workIdsOf(info));
+        if (!bar) this.orchestrators?.noteYesResume(info, this.workIdsOf(info));
         return bar;
       },
       reserved: (id) => this.builds.seats(id),
@@ -5771,7 +5772,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const parts = WORK_SETTINGS.map((k) => {
       const e = m?.workSettings?.[k];
       const on = !!workSettingOf(placeId(id), k);
-      if (e) return `${k} ${on ? 'ON' : 'off'} (set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why})`;
+      if (e) return `${k} ${on ? 'ON' : 'off'} (set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z${untilText(e) ? `, ${untilText(e)}` : ''}: ${e.why})`;
       const d = Object.hasOwn(WORK_SETTING_DEFAULTS, placeId(id)) ? WORK_SETTING_DEFAULTS[placeId(id)]![k] : undefined;
       return d ? `${k} ON (default: ${d})` : `${k} off`;
     });
@@ -5882,12 +5883,51 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
+   * w11267: when a noNewHeavyWork being switched on lifts itself: at `until`, or when `until_request` closes; from the
+   * dispatcher that gives neither, when the request it was asked for on closes. A setting nobody ends would outlive its reason,
+   * so a person's orchestrator must name one. Throws when neither can be told.
+   */
+  private heavyWorkEnds(a: { work_id?: string; until?: string; until_request?: string }, person: string | undefined): { until?: string; untilRequest?: string } {
+    const no = (why: string) => new Error(`machine_settings: ${why}. Nothing was changed.`);
+    const out: { until?: string; untilRequest?: string } = {};
+    if (a.until?.trim()) {
+      const at = /(?:Z|[+-]\d\d:?\d\d)$/i.test(a.until.trim()) ? Date.parse(a.until.trim()) : NaN;
+      if (!Number.isFinite(at)) throw no(`until takes an ISO time with its zone (2026-12-25T15:00:00Z), not "${a.until}"`);
+      if (at <= (this.orchestrators?.now() ?? new Date()).getTime()) throw no(`until ${a.until} is past`);
+      out.until = new Date(at).toISOString();
+    }
+    const id = (a.until_request?.trim() || (person || out.until ? '' : a.work_id?.trim()) || '').toLowerCase();
+    if (id) {
+      const w = this.store.work.get(id);
+      if (!w) throw no(`until_request ${id}: no such request here`);
+      if (!isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
+      out.untilRequest = w.id;
+    }
+    if (!out.until && !out.untilRequest) throw no('noNewHeavyWork needs an end: until (an ISO time) or until_request (the request it is for); it lifts itself then');
+    return out;
+  }
+
+  /** w11267: each minute, the settings whose end has come are taken off their computers, and queued work is looked at again. */
+  liftEndedSettings(): void {
+    for (const m of [...this.store.machines.values()]) {
+      const r = sweepEnded(m, (e) => this.machines.settingEnd(e));
+      if (!r) continue;
+      this.machines.update(m.id, { workSettings: r.left });
+      this.machines.pushBenchPrioritiesTo(m.id);
+      for (const { key, why, entry } of r.ended) {
+        console.log(`[machines] ${m.id} ${key} lifted by itself: ${why} (it was set by ${entry.by}: ${entry.why}; w11267)`);
+        this.orchestrators?.capacityMayHaveFreed(`${m.id}'s ${key} lifted by itself: ${why}`);
+      }
+    }
+  }
+
+  /**
    * w8509: set, clear or read machine `a.machine`'s work settings (machine_settings). `value` on or off sets an entry with
    * who, why and when, kept on the machine record (it persists across portal restarts); default removes the entry so the
    * default holds again. It steers only new work, from the next placement on: no running worker is ended or moved by it.
    * Throws on a refusal. Answers the live read-back.
    */
-  machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string; work_id?: string }, by: string, person?: string): string {
+  machineSettings(arg: { machine: string; setting?: MachineSettingKey; value?: number | string; why?: string; work_id?: string; until?: string; until_request?: string }, by: string, person?: string): string {
     const mm = this.machines;
     const m = mm.require(placeId(arg.machine));
     if (arg.setting === undefined && arg.value === undefined) return [this.agentLimitLine(m.id), this.folderLimitLine(m.id), this.ffuSlotCountLine(m.id), this.ciMemoryLine(m.id), this.workSettingsLine(m.id)].join('\n');
@@ -5900,11 +5940,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (value !== 'on' && value !== 'off' && value !== 'default') throw new Error(`machine_settings: ${arg.setting} takes on, off or default, not "${arg.value}"; a number goes with agentLimit or ${FFU_SLOT_SETTING} only`);
     const a = { setting: arg.setting, value, why: arg.why };
     if (a.setting === 'noNewHeavyWork') by += this.heavyWorkRight(person, arg.work_id);
+    const ends = a.setting === 'noNewHeavyWork' && a.value === 'on' ? this.heavyWorkEnds(arg, person) : {};
+    if (a.setting !== 'noNewHeavyWork' && (arg.until || arg.until_request)) throw new Error(`machine_settings: until and until_request go with noNewHeavyWork only; ${a.setting} holds until it is changed. Nothing was changed.`);
     const was = !!workSettingOf(m.id, a.setting);
     const rest = { ...(m.workSettings ?? {}) };
     delete rest[a.setting];
     const at = (this.orchestrators?.now() ?? new Date()).toISOString();
-    const next = a.value === 'default' ? rest : { ...rest, [a.setting]: { on: a.value === 'on', why: a.why!.trim(), by, at } };
+    const next = a.value === 'default' ? rest : { ...rest, [a.setting]: { on: a.value === 'on', why: a.why!.trim(), by, at, ...ends } };
     mm.update(m.id, { workSettings: Object.keys(next).length ? next : undefined });
     // w9771: push updated workBars/noTimedRuns to the daemon immediately so its shell guard enforces changes without waiting a minute.
     mm.pushBenchPrioritiesTo(m.id);
@@ -6726,7 +6768,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // view, a player build or timed work on the computers that come first for it.
     const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
     // w8509 second review: never a computer whose work settings bar it (startMoved would refuse it, and the restart wait 10 minutes)
-    const places = (workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
+    const places = heavyLetIn([w], workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
     const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, workflows, first);
@@ -12042,8 +12084,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           value: z.union([z.number(), z.string()]).optional().describe(`on or off sets a work setting (an off entry turns a default off); ${FFU_SLOT_SETTING} takes a number from 1 to ${FFU_SLOTS_MOST}, agentLimit one from 1 to 64, ${CI_MEMORY_SETTING} "<pause below>/<go on at>" in GB, or off; default puts the default back (agentLimit: max_sandboxes x max_agents_per_sandbox).`),
           why: z.string().optional().describe("Every change: why, with the person's words quoted when a person asked."),
           work_id: z.string().optional().describe('noNewHeavyWork from the dispatcher: the open request an owner asked for it on.'),
+          until: z.string().optional().describe('noNewHeavyWork on: the ISO time (with zone) it lifts itself.'),
+          until_request: z.string().optional().describe("noNewHeavyWork on: it lifts itself when this request closes (a reopen does not put it back). One of the two is needed; from the dispatcher the default is work_id's."),
         },
-        wrap(async ({ machine, setting, value, why, work_id }) => this.machineSettings({ machine, setting, value, why, work_id }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, ctx.role === 'dispatcher' ? undefined : (ctx.owner?.userId ?? 'nobody'))),
+        wrap(async ({ machine, setting, value, why, work_id, until, until_request }) => this.machineSettings({ machine, setting, value, why, work_id, until, until_request }, ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner?.displayName ?? 'a person'}'s orchestrator`, ctx.role === 'dispatcher' ? undefined : (ctx.owner?.userId ?? 'nobody'))),
       ),
       tool(
         'machine_daemon',
@@ -12606,6 +12650,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           disk_cleanup: z.string().optional().describe('Machine id; "" clears (w3328).'),
           main_clone: z.union([z.string(), z.literal(false)]).optional().describe("A machine id (\"m5\"): grant the request's workers on that machine work in its main clone (quit its editor cleanly, back up, fetch and checkout, reopen Unity; nothing else), as request_work main_clone does. Only your person's own request, never one from the intake, and only in a turn they started with their own words, when they asked for work in that clone. false takes it back. A running worker gets it with its next message (message_agent)."),
           load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('w11163: a machine id: your owner\'s own yes lets this one request\'s load test onto it despite noLoadTests, until it closes. words: their whole message or card answer, verbatim: a plain yes naming (or answering a question that names) the request, computer and load test. false: takes it back, as soon as they say no.'),
+          heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('w11267: the same for its heavy work on a computer whose noNewHeavyWork is on ("May w5 run its heavy work on beast?").'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
           ledger_read: z.boolean().optional().describe("true: the request's workers may list and read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only; never a request from the intake."),
           hold: z
@@ -13375,6 +13420,7 @@ ${fp}`;
         w.report ? `Its result is a ${w.report.kind} report (marked by ${w.report.by}): ${w.reports?.length ? `filed as ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')}` : 'none filed yet; its DONE waits for one'}.` : w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')}.` : '',
         w.mainCloneAccess ? `Its workers on ${w.mainCloneAccess.machine} may work in that machine's main clone (quit the editor, back up, git fetch and checkout, reopen Unity; granted by ${w.mainCloneAccess.by}).` : '',
         w.loadTestYes ? `Its load test may be placed on ${w.loadTestYes.machine} until it closes: ${loadTestYesText(w.loadTestYes)}. Placement only: the worker's command guard still refuses load-test launches.` : '',
+        w.heavyWorkYes ? `Its heavy work may be placed on ${w.heavyWorkYes.machine} until it closes: ${loadTestYesText(w.heavyWorkYes)}.` : '',
         w.conditional?.length ? `Decisions waiting for a fact (w830; carried out by themselves when it is met):\n${w.conditional.map((d) => `  ${conditionalLine(w, d)}`).join('\n')}` : '',
         w.attachments?.length ? attachmentsNote(w.attachments) : '',
         overlaps.length ? `Possible overlaps: ${overlaps.map(overlapLine).join('; ')}.` : 'No overlap with open or recent work.',
@@ -14338,7 +14384,7 @@ ${w.repo ?? ''}
           fittingMachines,
           pickBest: (ids) => {
             const allowed = new Set(ids.map((x) => placeId(x)));
-            const places = (workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
+            const places = heavyLetIn([fresh], workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
             const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
             return p ? { id: p.pick.id, why: p.why } : undefined;
           },

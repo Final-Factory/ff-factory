@@ -1,7 +1,8 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
-import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
+import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type WorkSettingEntry } from '../shared/workSettings.ts';
+import { heavyEndOf } from './heavyWork.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
@@ -683,12 +684,17 @@ export class MachineManager {
   private readonly tokensFile: string;
   private readonly failures = new Map<string, number[]>();
 
+  /** w11267: why a setting with an end is over (server/heavyWork.ts), or undefined while it holds. */
+  settingEnd(e: WorkSettingEntry): string | undefined {
+    return heavyEndOf(e, (id) => this.store.work.get(id), Date.now());
+  }
+
   constructor(cfg: Config, store: Store, sessions: SessionManager) {
     this.cfg = cfg;
     this.store = store;
     this.sessions = sessions;
     // w8509: the work settings read each machine's own entries (machine_settings) over the defaults
-    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings);
+    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings, (e) => this.settingEnd(e));
     sessions.placeFull = (s, queued) => this.placeFull(s, queued);
     this.tokensFile = machineTokensFile(cfg.dataDir);
     this.joins = new JoinCodes(machineJoinsFile(cfg.dataDir));

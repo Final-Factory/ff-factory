@@ -885,12 +885,22 @@ export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): str
   return undefined;
 }
 
-type BarredWork = NonNullable<Parameters<typeof buildWorkOf>[0]> & Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes'>>;
+type BarredWork = NonNullable<Parameters<typeof buildWorkOf>[0]> & Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes' | 'heavyWorkYes'>>;
 
 /** w11163: the owner's yes that lets request `w`'s load test onto computer `id`: recorded on this very request, for this computer, while it is open. */
 export function loadTestYesOf(w: Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes'>> | undefined, id: string | undefined): WorkItem['loadTestYes'] {
-  const yes = w?.loadTestYes;
-  if (!yes || !id || !w.id || yes.request !== w.id || yes.machine.toLowerCase() !== id.trim().toLowerCase()) return undefined;
+  return openYes(w, w?.loadTestYes, id);
+}
+
+/** w11267: the same for its heavy work under noNewHeavyWork. */
+export const heavyWorkYesOf = (w: Partial<Pick<WorkItem, 'id' | 'status' | 'heavyWorkYes'>> | undefined, id: string | undefined): WorkItem['heavyWorkYes'] => openYes(w, w?.heavyWorkYes, id);
+
+/** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every one of `ws` reads as without it. */
+export const heavyLetIn = <P extends { id: string; noNewHeavyWork?: string }>(ws: readonly WorkItem[], places: readonly P[]): P[] =>
+  places.map((p) => (p.noNewHeavyWork && ws.length && ws.every((w) => heavyWorkYesOf(w, p.id)) ? { ...p, noNewHeavyWork: undefined } : p));
+
+function openYes(w: Partial<Pick<WorkItem, 'id' | 'status'>> | undefined, yes: WorkItem['loadTestYes'], id: string | undefined): WorkItem['loadTestYes'] {
+  if (!yes || !w || !id || !w.id || yes.request !== w.id || yes.machine.toLowerCase() !== id.trim().toLowerCase()) return undefined;
   return w.status === 'done' || w.status === 'cancelled' || w.status === 'merged' || w.status === 'rejected' ? undefined : yes;
 }
 
@@ -907,7 +917,7 @@ export const loadTestYesText = (y: NonNullable<WorkItem['loadTestYes']>) => `${y
 /**
  * w8509: the first setting of a computer's (`bars`) that bars `w`, or undefined when it may run there: noBuildWork bars
  * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf). `id`: the computer,
- * so an owner's recorded yes for this request there (w11163) lifts noLoadTests, and only that; without it no yes counts. noNewHeavyWork (w11267) bars heavy work (heavyWorkOf).
+ * so an owner's recorded yes for this request there (w11163) lifts noLoadTests, and only that; without it no yes counts. noNewHeavyWork (w11267) bars heavy work (heavyWorkOf), and an owner's heavy-work yes lifts that one.
  */
 export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefined, text = '', id?: string): WorkBar | undefined {
   if (!bars) return undefined;
@@ -923,7 +933,7 @@ export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefin
     const what = loadWorkOf(w, text);
     if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
   }
-  if (bars.noNewHeavyWork) {
+  if (bars.noNewHeavyWork && !heavyWorkYesOf(w, id)) {
     const what = heavyWorkOf(w, text);
     if (what) return { key: 'noNewHeavyWork', why: bars.noNewHeavyWork, what };
   }

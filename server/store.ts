@@ -485,6 +485,10 @@ export class Store {
       delete w.loadTestYes;
       w.loadTestYesEndedAt = new Date().toISOString();
     }
+    if (w.heavyWorkYes && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') {
+      delete w.heavyWorkYes;
+      w.heavyWorkYesEndedAt = new Date().toISOString();
+    }
     // w6863: a request saved as `new` carries its undecided mark from then (its updatedAt, as the blocker watch would set
     // it), so the watch's next tick (Orchestrators.undecidedBound) has nothing to write. Set by that tick, the mark changed
     // requests nobody touched up to 60 s after they were filed, unseen by any page offline over the tick, which then had

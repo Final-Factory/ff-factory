@@ -237,6 +237,7 @@ function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
     w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')} (read_report).` : '',
     w.mainCloneAccess ? `Grants its workers on ${cleanLine(w.mainCloneAccess.machine, 60)} work in that machine's main clone (set by ${w.mainCloneAccess.by} ${w.mainCloneAccess.at.slice(0, 16).replace('T', ' ')}).` : '',
     w.loadTestYes ? cleanLine(`Its load test may be placed on ${w.loadTestYes.machine} until it closes: ${loadTestYesText(w.loadTestYes)}. Placement only: the worker's command guard still refuses load-test launches.`, 600) : '',
+    w.heavyWorkYes ? cleanLine(`Its heavy work may be placed on ${w.heavyWorkYes.machine} until it closes: ${loadTestYesText(w.heavyWorkYes)}.`, 600) : '',
     w.status === 'blocked' && w.blocked ? `Blocked on ${cleanLine(gatesName(gatesOf(w)), 200)}: ${cleanLine(gatesOf(w).map((g) => g.what).join('; '), 300)} (set by ${w.blocked.by} ${w.blocked.at.slice(0, 16).replace('T', ' ')}; it starts by itself when ${w.alsoBlocked?.length ? 'all of them clear' : 'that clears'}).` : '',
     // w10758: what the last look at those checks said, a pair test that says not to merge by hand among them.
     w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'ci' && g.read) ? `Last CI read: ${gatesOf(w).flatMap((g) => (g.kind === 'ci' && g.read ? [cleanLine(`${g.ref} (${g.read.at.slice(0, 16).replace('T', ' ')}): ${g.read.text}`, 400)] : [])).join('; ')}.` : '',
