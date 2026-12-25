@@ -154,7 +154,11 @@ test('w10337: warn mode, and what is not closed, unused or private, push and rem
 
 test('w10337: a clone stays when the push fails, or when it or its worker came back meanwhile', async (t) => {
   const cases: [string, (w: ReturnType<typeof world>) => void, RegExp][] = [
-    ['a push refused', (w) => fs.renameSync(w.remote, `${w.remote}-gone`), /could not be saved/],
+    ['a push refused', (w) => (w.s.fails = (x) => x.includes('push')), /could not be saved/],
+    ['a remote that is gone', (w) => fs.renameSync(w.remote, `${w.remote}-gone`), /its tracking refs say origin has/],
+    ['a pushed branch its remote dropped since', (w) => (git(w.clone, 'push', '-q', 'origin', 'side'), git(w.remote, 'branch', '-D', 'side')), /1 commit its tracking refs say origin has/],
+    ['a rescue that found nothing to push', (w) => (w.d.rescue = async (dir) => ({ dir, head: 'x', dirty: 0, unpushed: 0 }) as never), /found nothing to push/],
+    ['a commit only a prefetched ref holds', (w) => keepRef(w.clone, 'refs/prefetch/remotes/b/side'), /only a note or a ref of its own/],
     ['used meanwhile', (w) => (w.s.during = () => put(path.join(w.clone, 'late.txt'))), /used while its work was saved/],
     ['a deep file edited meanwhile', (w) => (put(path.join(w.clone, 'd', 'e', 'f.txt'), '1'), (w.s.during = () => put(path.join(w.clone, 'd', 'e', 'f.txt'), '2'))), /used while its work was saved/],
     ['a branch made meanwhile', (w) => (w.s.during = () => git(w.clone, 'branch', 'late', 'HEAD~1')), /used while its work was saved/],
@@ -312,4 +316,16 @@ test('w10337: a mark is never written through a link', { skip: process.platform 
     fs.rmSync(path.join(w.clone, '.git', name));
   }
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me');
+});
+
+test('w11050: a clone whose rescue was cut off goes once its worker has pushed all of it', async (t) => {
+  const w = world(t);
+  git(w.clone, 'stash', 'drop');
+  git(w.clone, 'add', '.');
+  git(w.clone, 'commit', '-qm', 'all');
+  git(w.clone, 'push', '-q', 'origin', 'main', 'side', 'rescue/mine');
+  put(path.join(w.clone, '.git', 'ff-rescue-begun'));
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+  assert.equal(fs.existsSync(w.clone), false);
+  assert.match(w.log.join('\n'), /its work is on its remote, which has all of it/);
 });
