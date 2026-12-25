@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
+import { fileWrites, linesNow } from './writeLane.ts';
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
@@ -622,12 +623,9 @@ export class SpendStore {
 
   /** One line per live turn (w2653), appended: a failure costs the line, never the turn's record. */
   private logTurn(line: TurnLine) {
-    try {
-      fs.mkdirSync(this.turnDir, { recursive: true });
-      fs.appendFileSync(path.join(this.turnDir, `${line.at.slice(0, 7)}.jsonl`), JSON.stringify(line) + '\n');
-    } catch (e) {
-      console.warn(`spend: the turn log missed a turn of ${line.s}: ${(e as Error).message}`);
-    }
+    fileWrites
+      .appendLines(path.join(this.turnDir, `${line.at.slice(0, 7)}.jsonl`), JSON.stringify(line) + '\n')
+      .catch((e: Error) => console.warn(`spend: the turn log missed a turn of ${line.s}: ${e.message}`));
   }
 
   /**
@@ -1546,13 +1544,7 @@ export class SpendStore {
     }
     const needle = `"s":${JSON.stringify(sessionId)}`;
     for (const f of files) {
-      let text = '';
-      try {
-        text = fs.readFileSync(path.join(this.turnDir, f), 'utf8');
-      } catch {
-        continue;
-      }
-      for (const line of text.split('\n')) {
+      for (const line of (linesNow(path.join(this.turnDir, f)) ?? '').split('\n')) {
         if (!line.includes(needle)) continue;
         try {
           const t = JSON.parse(line) as TurnLine;

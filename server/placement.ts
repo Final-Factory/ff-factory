@@ -139,6 +139,11 @@ export interface Computer {
    * and unfitWhy keeps pair runs, timed runs, Live view, player builds and window work off it. CPU agent and FFU work go there.
    */
   noGpuWork?: string;
+  /**
+   * Why it takes no new heavy work (w11267; the noNewHeavyWork setting): it never has room for game work (busyReasons), FFU
+   * work passes it over (pickComputer) and unfitWhy keeps other heavy work off it. Work that needs only an agent slot goes there.
+   */
+  noNewHeavyWork?: string;
   /** When its daemon dropped, while it is offline (Machine.lastSeen, w2048): a short drop is a blip, a long one an outage. */
   offlineSince?: string;
   /**
@@ -452,6 +457,8 @@ export function busyReasons(p: Computer): string[] {
   if (p.noBuildWork) out.push(`it takes no build or test work (${p.noBuildWork})`);
   // w8509: and GPU work (its Unity editor)
   else if (p.noGpuWork) out.push(`it takes no GPU work, and game work runs a Unity editor (${p.noGpuWork})`);
+  // w11267: nor new heavy work, which game work is
+  else if (p.noNewHeavyWork) out.push(`it takes no new heavy work (${p.noNewHeavyWork})`);
   if (p.midTurn >= p.maxAgents) out.push(`${p.midTurn} agents mid-turn of ${p.maxAgents}`);
   else {
     const swamped = swampedWhy(p);
@@ -585,7 +592,7 @@ export function slotsOf(p: Computer, kind: NeedKind): number {
 }
 
 /** What decides which work can run on `p` (RoomNow.fit, shared/capacity.ts unfitWhy). */
-export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.noLoadTests ? { noLoadTests: p.noLoadTests } : {}), ...(p.noGpuWork ? { noGpuWork: p.noGpuWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
+export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.noNewHeavyWork ? { noNewHeavyWork: p.noNewHeavyWork } : {}), ...(p.noLoadTests ? { noLoadTests: p.noLoadTests } : {}), ...(p.noGpuWork ? { noGpuWork: p.noGpuWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork ? { ffuSlotFree: true } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
 
 /**
  * Whether pair run `w` could ever get all its legs at once (w3530): pairRoom over every computer that is online and not held
@@ -873,6 +880,12 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     }
   }
   if (prefs.ffu) {
+    // w11267: nor FFU work on one that takes no new heavy work; other agent work still goes there.
+    const no = places.filter((p) => p.noNewHeavyWork);
+    if (no.length) {
+      const p = pickComputer(places.filter((x) => !x.noNewHeavyWork), last, prefs, kind, workflows, live);
+      return p && { pick: p.pick, why: `${p.why}; ${no.map((x) => x.id).join(', ')} left out: no new heavy work there (w11267)` };
+    }
     // w7548/w10073: count free ffu build slots (and disk admission) as capacity before placing FFU work.
     // A computer whose ffu build slots are all held or blocked on disk admission (ffuSlotsFull) is excluded
     // so new FFU work queues instead of starting workers that idle waiting for a slot. Unknown (no report) stays.

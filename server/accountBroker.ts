@@ -11,7 +11,8 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage } from '../shared/types.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { modelListProblem, normalizeModelTiers, type ModelListKind } from '../shared/modelPriority.ts';
 import type { TokenOutMark, TokenRefusal } from './usage.ts';
 
@@ -400,11 +401,8 @@ export class CellAccountBroker {
     this.setInMemory(p);
     const next = JSON.stringify(p);
     if (prev !== next) {
-      try {
-        writeJsonDurable(this.file, p, { indent: 2 });
-      } catch {
-        // best-effort persistence; in-memory state is authoritative
-      }
+      // best-effort persistence; in-memory state is authoritative
+      saveJsonSoon(this.file, p, { indent: 2 });
       return true;
     }
     return false;

@@ -40,7 +40,7 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
       const r = reports.get(p.id);
       // w8420/w10073: a computer that takes no build/test work or is under FFU disk admission (cargoShort) is never offered as a move target;
       // its report stays so a worker waiting there for a slot is still offered a move off it.
-      const eligible = !p.noBuildWork && !p.cargoShort;
+      const eligible = !p.noBuildWork && !p.noNewHeavyWork && !p.cargoShort; // w11267: an ffu move is new heavy work
       return { id: p.id, online: p.online, room: hasAgentRoom(p) && eligible, ...(p.ffuSlotFree && eligible ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}) };
     }),
     now,

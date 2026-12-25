@@ -851,11 +851,11 @@ test('w11172: a check that fetches limits the threads and mapped packs of the in
   c.sh(other, 'push', '-q', 'origin', 'HEAD:main');
   commit(c.repo, 'mine.txt');
   const trace = path.join(c.root, 'trace.json');
-  const git: GitRun = async (cwd, a) => {
+  const git: GitRun = async (cwd, a, env) => {
     if (a[0] === 'remote' && a[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r\n', stderr: '' };
     // git unpacks a download this small unless told to keep the pack. run() adds the limits (server/gitLimits.ts).
     const seen = a.includes('fetch') ? { GIT_TRACE2_EVENT: trace, GIT_TRACE2_CONFIG_PARAMS: 'pack.threads,core.packedgitlimit,core.packedgitwindowsize' } : {};
-    return run('git', ['-C', cwd, ...(a.includes('fetch') ? ['-c', 'fetch.unpackLimit=1'] : []), ...a], { env: { ...process.env, ...seen } });
+    return run('git', ['-C', cwd, ...(a.includes('fetch') ? ['-c', 'fetch.unpackLimit=1'] : []), ...a], { env: { ...process.env, ...env, ...seen } });
   };
   await onlyHere(c.dir, git, { files: [], commits: [], commitCount: 0, made: [] });
   const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { event: string; sid: string; argv?: string[]; param?: string; value?: string });
@@ -1107,9 +1107,9 @@ function cloned(t: { after: (f: () => void) => void }) {
   sh(repo, 'add', '.');
   sh(repo, 'commit', '-q', '-m', 'one');
   sh(repo, 'push', '-q', '-u', 'origin', 'main');
-  const git: GitRun = async (cwd, args) => {
+  const git: GitRun = async (cwd, args, env) => {
     if (args[0] === 'remote' && args[1] === 'get-url') return { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' };
-    return run('git', ['-C', cwd, ...args], { timeoutMs: 60_000 });
+    return run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   };
   const write = (rel: string, text = 'x') => {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -1563,7 +1563,7 @@ test('w11147: commits that only the remote\'s newest trunk holds are told from c
   let slow = false;
   const git: GitRun = async (cwd, a, env) => {
     // In a clone without all its objects this would download, past the wait after a slow fetch.
-    if (a[0] === 'cat-file' && a[2]?.endsWith('^{commit}')) assert.equal(env?.GIT_NO_LAZY_FETCH, '1', a.join(' '));
+    if (a.includes('cat-file') && a.at(-1)?.endsWith('^{commit}')) assert.equal(env?.GIT_NO_LAZY_FETCH, '1', a.join(' '));
     if (a.includes('fetch')) {
       fetches.push({ args: a });
       if (slow) return { code: -1, stdout: '', stderr: '', timedOut: true };
@@ -1579,13 +1579,14 @@ test('w11147: commits that only the remote\'s newest trunk holds are told from c
   assert.ok(fetches[0]!.args.includes('--filter=tree:0'));
   assert.equal(fs.readFileSync(path.join(c.repo, '.git', 'config'), 'utf8'), config, 'the clone stays a full one');
   assert.throws(() => execFileSync('git', ['-C', c.repo, 'cat-file', '-e', c.sh(c.bare, 'rev-parse', 'main').trim()], { stdio: 'ignore' }), 'nothing of it is left in the clone');
-  // A commit in no trunk: the files are needed to compare with, and the clone gets them only as a whole pack.
+  // A commit in no trunk: what git reads to compare them goes the same way, and the clone gets none of it (w11250).
   commit(c.repo, 'more.txt');
   const objects = path.join(c.repo, '.git', 'objects');
-  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('tmp_ff-fetch-')), ...fs.readdirSync(path.join(objects, 'pack')).filter((n) => /^tmp_|\.keep$/.test(n))];
+  const left = () => [...fs.readdirSync(objects).filter((n) => n.startsWith('tmp_ff-fetch-')), ...(fs.existsSync(path.join(objects, 'pack')) ? fs.readdirSync(path.join(objects, 'pack')) : [])];
+  const before = left();
   assert.match((await onlyHere(c.dir, git, over())).join(), /1 commit\(s\) its remotes do not have now/);
-  assert.equal(c.sh(c.repo, 'cat-file', '-t', `${c.sh(c.bare, 'rev-parse', 'main')}:big.bin`), 'blob');
-  assert.deepEqual(left(), []);
+  assert.throws(() => c.sh(c.repo, 'cat-file', '-e', c.sh(c.bare, 'rev-parse', 'main')), 'nothing of the trunk is in the clone');
+  assert.deepEqual(left(), before);
   commit(other, 'big2.bin');
   c.sh(other, 'push', '-q', c.bare, 'HEAD:main');
   // A remote too slow for that is not asked again at once.
@@ -1597,7 +1598,7 @@ test('w11147: commits that only the remote\'s newest trunk holds are told from c
     assert.equal(o.unchecked, true);
   }
   assert.equal(fetches.length, 1);
-  assert.deepEqual(left(), []);
+  assert.deepEqual(left(), before);
 });
 
 test('w11172: only a downloading git gets the limits, ahead of what its caller sets', () => {

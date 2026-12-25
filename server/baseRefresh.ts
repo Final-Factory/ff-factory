@@ -19,7 +19,8 @@ type Git = (args: string[]) => Promise<RunResult>;
 
 /** One refresh; returns what happened, in a line. */
 export async function refreshBaseClone(basePath: string, ref: string, dataDir: string, git: Git = (args) => run('git', ['-C', basePath, ...args], { timeoutMs: 10 * 60_000 })): Promise<string> {
-  if (!fs.existsSync(path.join(basePath, '.git'))) return `no base clone at ${basePath}`;
+  // Not on the event loop: a stalled disk would hold it (w11167).
+  if (!(await fs.promises.access(path.join(basePath, '.git')).then(() => true, () => false))) return `no base clone at ${basePath}`;
   return withBaseRepoLock(async () => {
     // w7790: origin checked, and its approved URL fetched in the portal's own git folder (server/baseFetch.ts).
     const fetched = await fetchBaseClone({ basePath, dataDir, what: 'the base refresh', timeoutMs: 10 * 60_000 });

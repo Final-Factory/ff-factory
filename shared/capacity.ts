@@ -377,6 +377,8 @@ export interface RoomFit {
   noLoadTests?: string;
   /** Why it takes no GPU work (w8509; the noGpuWork setting): no editor, player, pair leg, player build, window or timed run. */
   noGpuWork?: string;
+  /** w11267: why it takes no new heavy work (the noNewHeavyWork setting): only work that needs just an agent slot (heavyWorkOf). */
+  noNewHeavyWork?: string;
   /** Its Steam client as its daemon reported it (w2459); absent: not reported, which no pair that needs Steam fits. */
   steam?: SteamClient;
   /** Its desktop session (w2459, shared/desktop.ts): a pair run that clicks the game's menus goes only where it is unlocked. */
@@ -702,7 +704,7 @@ export function ffuMissingText(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'tit
   if (!fit || !isFfuCargoWork(w)) return '';
   const on = { 'a free build slot': [] as string[], 'disk space': [] as string[], memory: [] as string[] };
   for (const [id, f] of Object.entries(fit)) {
-    if (f.noBuildWork || held.includes(id) || (needs?.length && !needs.includes(id.toLowerCase()))) continue;
+    if (f.noBuildWork || f.noNewHeavyWork || held.includes(id) || (needs?.length && !needs.includes(id.toLowerCase()))) continue;
     if (f.memShort) on.memory.push(id);
     else if (f.cargoShort || (f.ffuSlotsFull && isFfuDiskWhy(f.ffuSlotsFull))) on['disk space'].push(id);
     else if (f.ffuSlotsFull) on['a free build slot'].push(id);
@@ -892,13 +894,20 @@ export function loadTestYesOf(w: Partial<Pick<WorkItem, 'id' | 'status' | 'loadT
   return w.status === 'done' || w.status === 'cancelled' || w.status === 'merged' || w.status === 'rejected' ? undefined : yes;
 }
 
+/**
+ * w11267: what makes `w` heavy work, which a computer with noNewHeavyWork on takes no more of, by the marks the other settings
+ * read: build and test work (buildWorkOf: a game sandbox, an FFU checkout, a pair run, timed work, a player build, a window),
+ * GPU work, a load test. A request with no mark is the game's (needsOf), so heavy; undefined for work that needs only an agent slot.
+ */
+export const heavyWorkOf = (w: BarredWork | undefined, text = ''): string | undefined => buildWorkOf(w, text) ?? gpuWorkOf(w, text) ?? loadWorkOf(w, text);
+
 /** Who said the yes, when and in what words, for a log line or a read of the request. */
 export const loadTestYesText = (y: NonNullable<WorkItem['loadTestYes']>) => `${y.by}'s own yes of ${y.saidAt.slice(0, 16).replace('T', ' ')} UTC ("${y.words}")`;
 
 /**
  * w8509: the first setting of a computer's (`bars`) that bars `w`, or undefined when it may run there: noBuildWork bars
  * build and test work (buildWorkOf), noGpuWork GPU work (gpuWorkOf), noLoadTests load tests (loadWorkOf). `id`: the computer,
- * so an owner's recorded yes for this request there (w11163) lifts noLoadTests, and only that; without it no yes counts.
+ * so an owner's recorded yes for this request there (w11163) lifts noLoadTests, and only that; without it no yes counts. noNewHeavyWork (w11267) bars heavy work (heavyWorkOf).
  */
 export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefined, text = '', id?: string): WorkBar | undefined {
   if (!bars) return undefined;
@@ -913,6 +922,10 @@ export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefin
   if (bars.noLoadTests && !loadTestYesOf(w, id)) {
     const what = loadWorkOf(w, text);
     if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
+  }
+  if (bars.noNewHeavyWork) {
+    const what = heavyWorkOf(w, text);
+    if (what) return { key: 'noNewHeavyWork', why: bars.noNewHeavyWork, what };
   }
   return undefined;
 }

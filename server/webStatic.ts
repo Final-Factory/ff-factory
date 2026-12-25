@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { acceptsGzip, gzippedFile } from './compress.ts';
+import { fileKey } from './fileStamps.ts';
 import { BUILD_META } from '../shared/freshness.ts';
 
 const TYPES: Record<string, string> = {
@@ -26,21 +27,22 @@ export const IMMUTABLE = 'public, max-age=31536000, immutable';
 /** Kept, but asked about again before each use: an unchanged file costs a 304. */
 export const REVALIDATE = 'no-cache';
 
-const builds = new Map<string, { mtimeMs: number; size: number; html: string; build: string }>();
+const builds = new Map<string, { of: string; html: string; build: string }>();
 
 /** index.html as built, and its build id (a hash of it: it names every hashed bundle); re-read when the file changes. */
 function readIndex(webDir: string): { html: string; build: string } | undefined {
   const file = path.join(webDir, 'index.html');
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(file);
-  } catch {
-    return undefined;
-  }
+  const of = fileKey(file);
+  if (of === 'missing') return undefined;
   const hit = builds.get(file);
-  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit;
-  const html = fs.readFileSync(file, 'utf8');
-  const entry = { mtimeMs: stat.mtimeMs, size: stat.size, html, build: crypto.createHash('sha256').update(html).digest('hex').slice(0, 12) };
+  if (hit && hit.of === of) return hit;
+  let html: string;
+  try {
+    html = fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined; // gone since the last look: a build is replacing it
+  }
+  const entry = { of, html, build: crypto.createHash('sha256').update(html).digest('hex').slice(0, 12) };
   builds.set(file, entry);
   return entry;
 }
