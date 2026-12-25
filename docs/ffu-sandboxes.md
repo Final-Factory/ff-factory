@@ -208,6 +208,10 @@ hour per waiter, w7622). A worker mid-turn cannot be
 moved, so `take --wait` says once, after 20 min in line, to push its branch, start the wait again in the background
 and end its turn, or end it with a wake_me check-in (its place is kept meanwhile).
 
+**No new slot: `noNewHeavyWork`** (w11267). On a computer whose `machine_settings` `noNewHeavyWork` is on, `ffu-slot take` hands a
+worker no new slot and says how to go on without one (exit 3, not 4: there is no line to wait in); the slot it holds stays its
+own ([machines.md](machines.md), "A computer's work settings").
+
 **Waiting asleep: `blocked_on` with `ffu_slot: true`** (w10898, lothsahn). On 2026-12-24 two m3 workers that found both slots held
 opened ffu #3412 and #3413 with code nothing had compiled, so CI was the first compile: a plain error there costs a CI run and
 another after the fix, while ffu's CI queue held about 100 pull requests. A worker with ffu code to compile and no slot free
@@ -224,6 +228,17 @@ now ends its turn on that wait and pushes when it has built, linted and tested.
 - **Mixed versions**: an older daemon ignores the mark, so a resumed worker may find the slot taken and waits again; an older
   portal refuses the call, and the worker uses `take --wait` or wake_me as before.
 Test: `server/w10898SlotWait.test.ts`.
+
+**The worker resumed for a slot goes before the ones still asleep** (w10337). On 2026-12-25 m3's two slots stayed empty for an hour
+with five workers in line: the portal resumed one, the daemon's line put the workers still asleep before it, and none of those could
+take a slot, so the grant ran out after 10 min and the next one met the same refusal. `SessionOwner.slotGranted` now tells the daemon
+who was resumed: it goes past every sleeper, once, and only workers that ask at that moment and are not behind a sleeper themselves,
+or are more urgent, still go before it (those pass the sleepers too). Workers in line are also
+kept on file (24 h at most, counting for nothing) while the link is lost or the facts are old, so a daemon restart costs nobody its
+place, and `cleanup-facts.json` carries no disk lines until the portal's welcome: m3's `daemon.json` said 50 GB against the portal's
+15, and takes were refused for disk after each restart. A released slot that a new worker would be refused says so in `ffu-slot
+list` and `list_sandboxes`: `SET ASIDE` for a worker in line, or `WAITS FOR DISK` with the numbers.
+Test: `server/w10337SlotGrant.test.ts`.
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command

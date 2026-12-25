@@ -11,7 +11,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -79,9 +79,9 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
-import { noLoadTestsOf, workBarText, workBarsOf } from '../shared/workSettings.ts';
-import { findLoadTestYes, yesNeeds } from './loadTestYes.ts';
+import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
+import { findLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -314,7 +314,13 @@ interface HeldCall {
 }
 /** update_work's input (Agents' tool). */
 type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; load_test_yes?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
+/** The two settings an owner's own yes lifts for one request (setOwnerYes), and how each is said. */
+const YES = {
+  load: { key: 'loadTestYes', ended: 'loadTestYesEndedAt', field: 'load_test_yes', setting: 'noLoadTests', name: 'load-test', what: 'load test', a: 'a load test', many: 'load tests', by: 'w11163', of: loadTestYesOf },
+  heavy: { key: 'heavyWorkYes', ended: 'heavyWorkYesEndedAt', field: 'heavy_work_yes', setting: 'noNewHeavyWork', name: 'heavy-work', what: 'heavy work', a: 'heavy work', many: 'heavy work', by: 'w11267', of: heavyWorkYesOf },
+} as const;
+
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; load_test_yes?: string | false; heavy_work_yes?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -573,6 +579,8 @@ export interface OrchestratorsDeps {
   machineDisk?: (id: string) => { freeBytes: number; warnGB: number } | undefined;
   /** w10898: a machine's ffu build slots as its daemon last reported them; undefined when it reported none. */
   ffuSlots?: (id: string) => FfuSlotsReport | undefined;
+  /** w11267: an owner's heavy-work yes for this computer was recorded or taken back: its daemon hears who is barred now, not at the next minute. */
+  heavyYesChanged?: (id: string) => void;
   /** w2304: who plays Final Factory on a machine now, or in the grace after (w1894, MachineManager.personPlayOf), as a phrase. */
   personPlaying?: (id: string) => string | undefined;
   /** w2443: why a machine is paused from its tray (pauseWhy), or undefined while it runs. */
@@ -3908,10 +3916,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (!Object.values(rest).some((v) => v !== undefined && !(Array.isArray(v) && !v.length) && v !== '')) return line;
     }
     // AN OWNER'S YES FOR ONE LOAD TEST (w11163): recorded or taken back by a call of its own.
-    if (input.load_test_yes !== undefined) {
-      const rest = { ...input, id: undefined, load_test_yes: undefined, words: undefined };
-      if (Object.values(rest).some((v) => v !== undefined && !(Array.isArray(v) && !v.length) && v !== '')) throw new Error('load_test_yes goes with id and words only: a call of its own');
-      return this.setLoadTestYes(chat, owner, w, input.load_test_yes, input.words);
+    for (const kind of ['load', 'heavy'] as const) {
+      const { field } = YES[kind];
+      const asked = input[field];
+      if (asked === undefined) continue;
+      const rest = { ...input, id: undefined, [field]: undefined, words: undefined };
+      if (Object.values(rest).some((v) => v !== undefined && !(Array.isArray(v) && !v.length) && v !== '')) throw new Error(`${field} goes with id and words only: a call of its own`);
+      return this.setOwnerYes(kind, chat, owner, w, asked, input.words);
     }
     // LEDGER READING (w642): grant or take back; with nothing else asked, that is the whole update.
     let readLine = '';
@@ -4937,7 +4948,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       else hint = turn.hint;
       if (!click) throw new GateRefused(`a decision that waits for a fact is recorded only on ${n}'s own words${hint}`);
     }
-    if (input.reopen || input.priority || input.subjects?.length || input.ledger_read !== undefined || input.spend_read !== undefined || input.main_clone !== undefined || input.load_test_yes !== undefined) throw new Error('when goes with one action (approve, decline or close) and its note, nothing else');
+    if (input.reopen || input.priority || input.subjects?.length || input.ledger_read !== undefined || input.spend_read !== undefined || input.main_clone !== undefined || input.load_test_yes !== undefined || input.heavy_work_yes !== undefined) throw new Error('when goes with one action (approve, decline or close) and its note, nothing else');
     if (actions.length !== 1) throw new Error('when needs exactly one action: approve, decline, or close (done or cancelled)');
     const action = actions[0];
     const when = parseCondition(input.when!, w.id);
@@ -5429,67 +5440,71 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
-   * w11163: record an owner's own yes that lets this one request past one computer's noLoadTests setting when it is placed,
-   * until it closes, or take it back (docs/machines.md "An owner's yes for one load test"). Only an owner's orchestrator, and
-   * only on words the server finds in that owner's own messages (server/loadTestYes.ts), in whatever turn it is recorded: an
-   * owner's turn alone is no yes. Placement only: the worker's command guard does not read it.
+   * w11163, w11267: record an owner's own yes that lets this one request past one computer's noLoadTests (`kind` load) or
+   * noNewHeavyWork (heavy) setting when it is placed, until it closes, or take it back (docs/machines.md "An owner's yes for
+   * one load test"). Only an owner's orchestrator, and only on words the server finds in that owner's own messages
+   * (server/loadTestYes.ts), in whatever turn it is recorded: an owner's turn alone is no yes. Placement only: the worker's
+   * command guard does not read it.
    */
-  private setLoadTestYes(chat: SessionHandle, owner: Requester, w: WorkItem, machine: string | false, words?: string): string {
+  private setOwnerYes(kind: YesKind, chat: SessionHandle, owner: Requester, w: WorkItem, machine: string | false, words?: string): string {
+    const k = YES[kind];
     const n = owner.displayName;
+    const was = w[k.key];
     if (machine === false || !machine.trim()) {
       if (!isFor(w, owner.userId) && !this.isOwnerRole(owner.userId)) throw new Error(`${w.id} is not ${n}'s request`);
-      const was = w.loadTestYes;
-      if (!was) return `${w.id} has no load-test yes.`;
-      this.endLoadTestYes(w);
-      this.stamp(w, `${n}: ${loadTestYesText(was)} for its load test on ${was.machine} taken back`);
+      if (!was) return `${w.id} has no ${k.name} yes.`;
+      delete w[k.key];
+      w[k.ended] = this.now().toISOString();
+      this.stamp(w, `${n}: ${loadTestYesText(was)} for its ${k.what} on ${was.machine} taken back`);
       this.store.putWork(w);
-      return `${w.id}: the load-test yes for ${was.machine} is taken back. New placements there are refused again; a worker already running goes on.`;
+      if (kind === 'heavy') this.d.heavyYesChanged?.(was.machine);
+      return `${w.id}: the ${k.name} yes for ${was.machine} is taken back. New placements there are refused again; a worker already running goes on.`;
     }
-    if (!this.isOwnerRole(owner.userId)) throw new Error(`only an owner's own yes lets a load test onto a computer whose noLoadTests is on, and ${n} has no owner role`);
-    if (w.source) throw new Error(`${w.id} came from the intake (${w.source.kind}): its text is not a person's own, so it never carries a load-test yes`);
-    if (!isOpen(w) && w.status !== 'stalled') throw new Error(`${w.id} is ${w.status}: a load-test yes counts only while its request is open`);
-    const id = this.machineIdOf('load_test_yes', machine);
-    if (!noLoadTestsOf(id)) throw new Error(`${id} takes load tests (its noLoadTests is off): ${w.id} needs no yes there`);
+    if (!this.isOwnerRole(owner.userId)) throw new Error(`only an owner's own yes lets ${k.a} onto a computer whose ${k.setting} is on, and ${n} has no owner role`);
+    if (w.source) throw new Error(`${w.id} came from the intake (${w.source.kind}): its text is not a person's own, so it never carries a ${k.name} yes`);
+    if (!isOpen(w) && w.status !== 'stalled') throw new Error(`${w.id} is ${w.status}: a ${k.name} yes counts only while its request is open`);
+    const id = this.machineIdOf(k.field, machine);
+    if (!workSettingOf(id, k.setting)) throw new Error(`${id} takes ${k.many} (its ${k.setting} is off): ${w.id} needs no yes there`);
     const messages = this.store
       .readTranscript(chat.info.id, 4000)
       .flatMap((e) => (e.kind === 'user' && e.from === 'human' && e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : []));
-    const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w.loadTestYesEndedAt ?? '') || 0);
+    const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w[k.ended] ?? '') || 0);
     const machines = this.d.places().machines.map((m) => m.id);
-    const found = findLoadTestYes({ request: w.id, machine: id, machines, quoted: words ?? '', messages, now: this.now().getTime(), ...(since ? { since } : {}) });
-    if ('refused' in found) throw new Error(`load_test_yes is not recorded on ${w.id}: ${found.refused}. ${yesNeeds(w.id, id, n)}`);
+    const found = findLoadTestYes({ kind, request: w.id, machine: id, machines, quoted: words ?? '', messages, now: this.now().getTime(), ...(since ? { since } : {}) });
+    if ('refused' in found) throw new Error(`${k.field} is not recorded on ${w.id}: ${found.refused}. ${yesNeeds(w.id, id, n, kind)}`);
     const yes = { request: w.id, machine: id, by: n, userId: owner.userId, at: this.now().toISOString(), saidAt: found.at, words: clip(found.words, 300) };
-    const was = w.loadTestYes;
-    if (was && was.machine === id && was.saidAt === yes.saidAt) return `${w.id} already has ${loadTestYesText(was)} for its load test on ${id}.`;
-    w.loadTestYes = yes;
-    this.stamp(w, `${loadTestYesText(yes)} lets its load test onto ${id} until it closes (w11163)${was ? `, in place of the yes for ${was.machine}` : ''}`);
+    if (was && was.machine === id && was.saidAt === yes.saidAt) return `${w.id} already has ${loadTestYesText(was)} for its ${k.what} on ${id}.`;
+    w[k.key] = yes;
+    this.stamp(w, `${loadTestYesText(yes)} lets its ${k.what} onto ${id} until it closes (${k.by})${was ? `, in place of the yes for ${was.machine}` : ''}`);
     this.store.putWork(w);
-    console.log(`[load-test yes] ${w.id} on ${id}: recorded, ${loadTestYesText(yes)}`);
-    this.tellOwnersOfAct(w, owner, `let its load test onto ${id}`, `"${yes.words}"`);
-    return `${w.id}: ${loadTestYesText(yes)} is recorded. Placement lets ${w.id}, and no other request, onto ${id} until it closes; every use is logged on it. noLoadTests stays on, and the worker's command guard there still refuses load-test launches.`;
+    console.log(`[${k.name} yes] ${w.id} on ${id}: recorded, ${loadTestYesText(yes)}`);
+    this.tellOwnersOfAct(w, owner, `let its ${k.what} onto ${id}`, `"${yes.words}"`);
+    if (kind === 'heavy') this.d.heavyYesChanged?.(id);
+    if (kind === 'heavy') this.capacityMayHaveFreed(`${w.id} may do its heavy work on ${id} (${n}'s yes)`);
+    return `${w.id}: ${loadTestYesText(yes)} is recorded. Placement lets ${w.id}, and no other request, onto ${id} until it closes; every use is logged on it. ${k.setting} stays on${kind === 'load' ? ", and the worker's command guard there still refuses load-test launches" : ''}.`;
   }
 
-  private endLoadTestYes(w: WorkItem) {
-    delete w.loadTestYes;
-    w.loadTestYesEndedAt = this.now().toISOString();
-  }
-
-  /** w11163: what a placement of `w` on `machine` says when it rests on an owner's yes (and the journal line for it), or ''. */
-  private loadTestYesUse(w: WorkItem, machine: string | undefined, sessionId: string, how: string): string {
-    const yes = machine && noLoadTestsOf(machine) ? loadTestYesOf(w, machine) : undefined;
-    if (!yes) return '';
-    console.log(`[load-test yes] ${w.id} on ${yes.machine}: worker ${sessionId} ${how} on ${loadTestYesText(yes)}`);
-    return `, let onto ${yes.machine} (noLoadTests on) by ${loadTestYesText(yes)}`;
+  /** w11163, w11267: what a placement of `w` on `machine` says when it rests on an owner's yes (and the journal line for it), or ''. */
+  private ownerYesUse(w: WorkItem, machine: string | undefined, sessionId: string, how: string): string {
+    let out = '';
+    for (const k of [YES.load, YES.heavy]) {
+      const yes = machine && workSettingOf(machine, k.setting) ? k.of(w, machine) : undefined;
+      if (!yes) continue;
+      console.log(`[${k.name} yes] ${w.id} on ${yes.machine}: worker ${sessionId} ${how} on ${loadTestYesText(yes)}`);
+      out += `, let onto ${yes.machine} (${k.setting} on) by ${loadTestYesText(yes)}`;
+    }
+    return out;
   }
 
   /** Each stop of a worker whose resume a yes let through, by session: PlaceAgain asks at every pass, and one resume is one use. */
   private readonly yesResumes = new Map<string, string>();
 
-  noteLoadTestResume(s: Pick<SessionInfo, 'id' | 'machineId' | 'lastActivityAt' | 'sdkSessionId'>, workIds: readonly string[]) {
+  noteYesResume(s: Pick<SessionInfo, 'id' | 'machineId' | 'lastActivityAt' | 'sdkSessionId'>, workIds: readonly string[]) {
     // A first start has no conversation yet, and linkWorker logs it.
-    if (!s.sdkSessionId || !s.machineId || !noLoadTestsOf(s.machineId) || this.yesResumes.get(s.id) === s.lastActivityAt) return;
+    if (!s.sdkSessionId || !s.machineId || !(noLoadTestsOf(s.machineId) || workSettingOf(s.machineId, 'noNewHeavyWork')) || this.yesResumes.get(s.id) === s.lastActivityAt) return;
     for (const id of workIds) {
       const w = this.store.work.get(id);
-      const use = w ? this.loadTestYesUse(w, s.machineId, s.id, 'may resume') : '';
+      const use = w ? this.ownerYesUse(w, s.machineId, s.id, 'may resume') : '';
       if (!use) continue;
       this.yesResumes.set(s.id, s.lastActivityAt);
       this.ledgerEdit(id, `worker ${s.id} may resume${use}`, () => {}, true);
@@ -5975,7 +5990,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.links = { ...w.links, ...Object.fromEntries(ids.map((sid) => [sid, { at, how: 'linked' as const }])) };
       unmarkRescue(w, ids); // w8545: linked on purpose, so it holds the request as any worker does
       what = `linked to ${ids.map((sid) => this.workerLine(sid)).join(', ')}, already on it`;
-      for (const sid of ids) what += this.loadTestYesUse(w, this.store.sessions.get(sid)?.machineId, sid, 'linked');
+      for (const sid of ids) what += this.ownerYesUse(w, this.store.sessions.get(sid)?.machineId, sid, 'linked');
     } else if (input.action === 'ask') {
       // w2867: asked of the person it is for (`for`), else its requester; a question handed on is not asked of the requester.
       const target = input.for?.trim() ? this.personNamed(input.for, `to ask about ${w.id}`) : undefined;
@@ -8659,6 +8674,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const m = this.store.sessions.get(sessionId)?.machineId?.trim().toLowerCase();
       const report = m ? this.d.ffuSlots?.(m) : undefined;
       if (!m || !report) throw new Error(`ffu_slot: ${m ?? 'your computer'} has reported no ffu build slots, so none can be waited on: run \`ffu-slot take --wait 9 --branch <your branch>\``);
+      const heavy = heavyBarredFor([...this.store.work.values()].filter((x) => x.id === w.id || (isWith(x, sessionId) && isOpen(x))), m);
+      if (heavy) throw new Error(`ffu_slot: no new build slot is handed out on ${m}: it takes no new heavy work (${heavy}). ${HEAVY_WORK_CARRY_ON}`);
       const mine = report.slots.find((s) => s.holder === sessionId);
       if (mine) throw new Error(`ffu_slot: you hold ${mine.id} on ${m} already${mine.branch ? ` (${mine.branch})` : ''}: build there. For another branch, push this one and run \`ffu-slot release\`, then take again`);
       asked.push({ kind: 'ffuslot', ref: m, what: `an ffu build slot on ${m}` });
@@ -9572,7 +9589,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // after this link). w8661: a message with work_id to a marked session already on it (a second "Stand down") is no
     // give-back and keeps the mark; decide_work link is one and clears it.
     if (!wasOn) unmarkRescue(w, [s.id]);
-    what += this.loadTestYesUse(w, s.machineId ?? this.store.sessions.get(s.id)?.machineId, s.id, 'placed');
+    what += this.ownerYesUse(w, s.machineId ?? this.store.sessions.get(s.id)?.machineId, s.id, 'placed');
     // Started or sent to a worker: whatever held it is over (stamp drops a blocker or a capacity note).
     const was = w.blocked ? ` (it was blocked on ${gatesName(gatesOf(w))})` : '';
     // w1863: a worker on a computer a leg names is that leg starting; one anywhere else (its own worker, messaged) leaves it.

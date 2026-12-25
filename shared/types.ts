@@ -859,6 +859,8 @@ export interface FfuSlotView {
   recheck?: boolean;
   /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */
   over?: boolean;
+  /** w10337: released, but a worker not in line would be refused it: set aside for one in line, or no disk for a new build. For people to read; placement counts the line and the disk itself. */
+  waits?: 'line' | 'disk';
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
@@ -2982,6 +2984,9 @@ export interface WorkItem {
   loadTestYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
   /** When its last load-test yes ended (the request closed, or it was taken back): words from before it count no more. */
   loadTestYesEndedAt?: string;
+  /** w11267: the same yes for its heavy work on a computer whose noNewHeavyWork is on (update_work heavy_work_yes). */
+  heavyWorkYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  heavyWorkYesEndedAt?: string;
   /**
    * w3328: its work is freeing disk space on `machine` (a clean-up request): its workers there start past the machine's low-disk
    * gate, down to DISK_CLEANUP_FLOOR_GB free (machine/daemon.ts startRefusal, docs/self-recovery.md "A clean-up request starts

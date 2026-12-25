@@ -1183,6 +1183,7 @@ machines.benchPrioritiesFor = (id) => agents.benchPriorities(id);
 machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
 setInterval(() => machines.pushBenchPriorities(), 60_000).unref();
+setInterval(() => agents.liftEndedSettings(), 60_000).unref(); // w11267: a "no new heavy work" whose end has come
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
 const benchWarner = new BenchWarner({ session: (id) => store.sessions.get(id), send: (id, text) => void sessions.send(id, text, 'system'), log: (line) => console.log(`[bench] ${line}`) });
 machines.onBenchWarnings = (id, warnings) => benchWarner.handle(id, warnings);
@@ -1304,6 +1305,7 @@ setInterval(() => {
 }, 60_000).unref();
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
+machines.timedSent = (id) => attachments.timedResults(id);
 machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
@@ -1851,6 +1853,19 @@ const ciQueue = new CiQueueWatch({
 agents.orchestrators.ciQueueListing = () => ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
+const groupedRecheck = new GroupedRecheck({
+  gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
+  mode: () => cfg.ciGroupedRecheck,
+  mergeBlock: () => cfg.ciPairMergeBlock,
+  file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
+  hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
+  isStillWaiting: (workId, ref, head) => {
+    const w = store.work.get(workId.toLowerCase());
+    if (!w || w.status !== 'blocked') return false;
+    return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
+  },
+});
+agents.mergeRefusal = (q) => groupedRecheck.mergeRefusal(q);
 const blockerWatch = new BlockerWatch({
   store,
   orchestrators: agents.orchestrators,
@@ -1866,17 +1881,7 @@ const blockerWatch = new BlockerWatch({
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
   freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
-  groupedRecheck: new GroupedRecheck({
-    gh: (repo, person) => ghRunner(person, `w10758 grouped recheck on ${repo}`),
-    mode: () => cfg.ciGroupedRecheck,
-    file: isDryRun ? undefined : path.join(cfg.dataDir, 'grouped-recheck.json'),
-    hasIdleRunner: (repo) => ciQueue.hasIdleRunner(repo),
-    isStillWaiting: (workId, ref, head) => {
-      const w = store.work.get(workId.toLowerCase());
-      if (!w || w.status !== 'blocked') return false;
-      return gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase() && g.head?.toLowerCase() === head.toLowerCase());
-    },
-  }),
+  groupedRecheck,
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

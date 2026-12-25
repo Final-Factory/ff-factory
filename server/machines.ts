@@ -1,7 +1,8 @@
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
-import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf } from '../shared/workSettings.ts';
+import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type WorkSettingEntry } from '../shared/workSettings.ts';
+import { heavyEndOf } from './heavyWork.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
@@ -685,12 +686,17 @@ export class MachineManager {
   private readonly tokensFile: string;
   private readonly failures = new Map<string, number[]>();
 
+  /** w11267: why a setting with an end is over (server/heavyWork.ts), or undefined while it holds. */
+  settingEnd(e: WorkSettingEntry): string | undefined {
+    return heavyEndOf(e, (id) => this.store.work.get(id), Date.now());
+  }
+
   constructor(cfg: Config, store: Store, sessions: SessionManager) {
     this.cfg = cfg;
     this.store = store;
     this.sessions = sessions;
     // w8509: the work settings read each machine's own entries (machine_settings) over the defaults
-    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings);
+    setWorkSettingsSource((id) => this.store.machines.get(id)?.workSettings, (e) => this.settingEnd(e));
     sessions.placeFull = (s, queued) => this.placeFull(s, queued);
     this.tokensFile = machineTokensFile(cfg.dataDir);
     this.joins = new JoinCodes(machineJoinsFile(cfg.dataDir));
@@ -1720,6 +1726,8 @@ export class MachineManager {
   benchPrioritiesFor?: (machineId: string) => Record<string, BenchPriority>;
   /** w6381: runs pushBenchPriorities' reads in one placement pass (Agents.placementRead; set by server/index.ts). */
   benchPass?: <T>(fn: () => T) => T;
+  /** w11267: what a machine's daemon is told while its noNewHeavyWork is on (set by Agents). */
+  heavyBarFor?: (machineId: string) => HeavyBar | undefined;
   /** Whether a machine's workers ask timed_place before an exclusive timing ticket (w1969; set by server/index.ts). */
   timedAskFor?: (machineId: string) => TimedAskMark | undefined;
 
@@ -1756,7 +1764,9 @@ export class MachineManager {
     const play = this.personPlayFor?.(id);
     const ask = this.timedAskFor?.(id);
     const { noNewHeavyWork: _own, ...bars } = workBarsOf(id);
-    return { type: 'bench_priorities', sessions, singleWorker: this.singleWorker(id), ...(no ? { noTimedRuns: no } : {}), ...(ask ? { timedAsk: ask } : {}), ...(play ? { personPlay: play } : {}), ...(Object.keys(bars).length ? { workBars: bars } : {}) };
+    // ...but its daemon alone is told which of this portal's workers take no new build slot there (machine/heavyBar.ts).
+    const heavy = this.heavyBarFor?.(id);
+    return { type: 'bench_priorities', sessions, singleWorker: this.singleWorker(id), ...(no ? { noTimedRuns: no } : {}), ...(ask ? { timedAsk: ask } : {}), ...(play ? { personPlay: play } : {}), ...(Object.keys(bars).length ? { workBars: bars } : {}), ...(heavy ? { heavyBar: heavy } : {}) };
   }
 
   /**
@@ -3668,7 +3678,8 @@ export class MachineManager {
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
     const { ids: resumable, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    const timedSent = this.timedSent?.(m.id);
+    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -4975,6 +4986,8 @@ export class MachineManager {
   /** A line from the Mac's Max events file (server/max.ts validates it). */
   maxEvent?: (machineId: string, line: string) => void;
   /** w1946: a play-only machine's daemon said hello with its timed runs, and what it reports of one (server/timedRuns.ts). */
+  /** w11175: a machine's timed runs whose results are stored here (welcome). */
+  timedSent?: (machineId: string) => string[];
   timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;

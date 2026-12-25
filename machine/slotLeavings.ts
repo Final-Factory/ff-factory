@@ -85,7 +85,8 @@ const firstFile = (dir: string): string | undefined => filesIn(dir).next().value
 
 const wordsIn = (dir: string, at: string[]): string | undefined => {
   for (const a of at) {
-    const f = firstFile(path.join(dir, ...a.split('/')));
+    const p = path.join(dir, ...a.split('/'));
+    const f = lstat(p)?.isFile() ? p : firstFile(p);
     if (f) return `it holds ${path.relative(dir, f)}, which may exist only there`;
   }
   return undefined;
@@ -94,15 +95,46 @@ const wordsIn = (dir: string, at: string[]): string | undefined => {
 const claudeWords = (dir: string): string | undefined =>
   isPlainDir(dir) ? wordsIn(dir, fs.readdirSync(dir).filter((n) => CLAUDE_WORDS.test(n))) : undefined;
 
-function homeHeld(dir: string): string | undefined {
-  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n));
+/** What Windows and macOS write into a folder they show: nobody's work. */
+const SHELL_FILE = /^(?:desktop\.ini|\.DS_Store|Thumbs\.db)$/i;
+/** Whether an entry of a home holds nothing of a worker's: a shell folder (Desktop, Documents) with no file in it. */
+function emptyShellFolder(p: string): boolean {
+  if (!isPlainDir(p)) return false;
+  for (const f of filesIn(p)) if (!SHELL_FILE.test(path.basename(f))) return false;
+  return !hasLink(p);
+}
+const hasLink = (dir: string): boolean =>
+  fs.readdirSync(dir, { withFileTypes: true }).some((e) => {
+    const p = path.join(dir, e.name);
+    return e.isSymbolicLink() || isLink(p) || (e.isDirectory() && hasLink(p));
+  });
+
+/** Why a gone sandbox's home may not go (w11175, server/smallLeavings.ts): the rule of a light folder's. Throws when it cannot be read. */
+export const homeHeld = (d: { home: string } | { claude: string }): string | undefined =>
+  'home' in d
+    ? (workerHomeHeld(d.home, true) ?? wordsIn(d.home, ['.config']) ?? madeWork(d.home))
+    : (claudeWords(d.claude) ?? wordsIn(d.claude, CLAUDE_OWN));
+
+/** What a person or a worker writes into a Claude home itself; everything else there is Claude Code's or the daemon's. */
+const CLAUDE_OWN = ['CLAUDE.md', 'CLAUDE.local.md', 'skills', 'commands', 'agents', 'hooks', 'rules', 'output-styles', 'todos', 'tasks'];
+/** Files that are somebody's work wherever they lie: a change not in a repository, a saved game. */
+const WORK_FILE = /\.(?:patch|diff|ffs|ffsave|sav)$/i;
+/** w11175: the first such file under `dir`, as the reason to keep it. Throws when it cannot be read. */
+export function madeWork(dir: string): string | undefined {
+  for (const f of filesIn(dir)) if (WORK_FILE.test(f)) return `it holds ${path.relative(dir, f)}, which may exist only there`;
+  return undefined;
+}
+
+/** `emptyOk`: a folder with no file of a worker's in it counts as nothing (the small leavings' rule, behind its own mode). */
+function workerHomeHeld(dir: string, emptyOk = false): string | undefined {
+  const own = fs.readdirSync(dir).filter((n) => !HOME_MADE.has(n) && !(emptyOk && emptyShellFolder(path.join(dir, n))));
   if (own.length) return `a worker put ${own.slice(0, 5).join(', ')} there, which may exist only there`;
   return claudeWords(path.join(dir, '.claude')) ?? wordsIn(dir, HOME_WORDS);
 }
 
 /** Why a folder may not go, by what kind of place it is in. */
 const KEEP = {
-  home: homeHeld,
+  home: (d: string) => workerHomeHeld(d),
   claude: claudeWords,
   tests: (d: string) => (firstFile(d) ? 'its test runs are not all sent to the portal yet' : undefined),
   gameData: (d: string) => (firstFile(d) ? 'it holds game data (saves, logs)' : undefined),

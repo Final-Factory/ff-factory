@@ -19,6 +19,7 @@ function barOf(p: Computer, hold: string | undefined): string | undefined {
 /** Why its ffu build slots that nobody holds take no new FFU worker now, in a few words, or undefined. */
 function ffuBarOf(p: Computer, bar: string | undefined): string | undefined {
   if (bar) return bar;
+  if (p.noNewHeavyWork) return 'no new heavy work'; // w11267
   if (p.midTurn >= p.maxAgents) return 'no agent slot free';
   if (p.cargoShort) return 'low disk';
   if (!p.ffuSlotsFull) return undefined;

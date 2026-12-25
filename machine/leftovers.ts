@@ -77,6 +77,7 @@ const MIN = 60_000;
  * The limits. Where each comes from:
  * - CLOSED_GRACE_MS (w11174): a guess: how long a worker must have been closed before nodePass ends its programs. It is
  *   long because CPU time does not show an upload or a remote wait.
+ * - LOOK_GAP_MS (w11174): looks are a minute apart, a slow one a few; a longer gap is a computer that slept.
  * - DONE_GRACE_MS: a guess with a margin. The portal stops a worker whose requests are all closed at once (Agents.reapIdle,
  *   every 5 min); nothing comes back for what it left. Two looks a minute apart fit inside it.
  * - STOPPED_GRACE_MS: sourced. The session sweep empties a stopped worker's temp folder after the same 10 min
@@ -98,6 +99,7 @@ const MIN = 60_000;
 export const LEFTOVER = {
   DONE_GRACE_MS: 2 * MIN,
   CLOSED_GRACE_MS: 20 * MIN,
+  LOOK_GAP_MS: 5 * MIN,
   STOPPED_GRACE_MS: 10 * MIN,
   WAKE_GRACE_MS: 10 * MIN,
   ORPHAN_GRACE_MS: 10 * MIN,
@@ -593,6 +595,8 @@ export class LeftoverReaper {
   /** w11174: nodePass's own clocks, apart from the look's: when each session was first seen closed, each process's looks and CPU time, and what SIGKILL did not end. */
   private readonly nodeClosed = new Map<string, number>();
   private nodeLooks = new Map<string, { n: number; cpuMs?: number; at: number; busyAt?: number }>();
+  /** When nodePass last looked: after a gap (the computer slept, its clock was set) its clocks start again. */
+  private nodeLookAt?: number;
   private readonly nodeStuck = new Map<string, number>();
   /** w11174: the ones of the last look that no worker of this daemon started, and the last failure said. */
   private nodeForeign = new Set<string>();
@@ -985,6 +989,13 @@ export class LeftoverReaper {
     }
     const procs = await d.procs();
     const now = d.now();
+    // Hours asleep are neither time closed nor time idle, and what the portal said before them may be old.
+    const gap = this.nodeLookAt === undefined ? 0 : now - this.nodeLookAt;
+    if (gap < 0 || gap > LEFTOVER.LOOK_GAP_MS) {
+      this.nodeClosed.clear();
+      this.nodeLooks.clear();
+    }
+    this.nodeLookAt = now;
     const byPid = new Map(procs.map((p) => [p.pid, p]));
     const isInit = (c: string) => INIT.test(c);
     // Closed, not only stopped: a worker that waits (CI, a person, a check-in, a queued message) comes back to its programs.
@@ -1004,7 +1015,9 @@ export class LeftoverReaper {
       if (d.sparedSessions?.().has(e.session)) return `session ${e.session}, which is spared`;
       // The portal must count that worker as this daemon's. An agent scope names the worker alone, not the root or the daemon.
       if (!d.sessionKnown(e.session)) return `session ${e.session}, which this daemon does not know`;
-      if (e.by === 'scope') return undefined;
+      // What it does say must not name another.
+      const elsewhere = (!!e.root && !!d.root && !sameRoot(e.root, d.root, d.platform)) || (!!e.scope && !!d.scope && e.scope !== d.scope) || (!!e.machine && e.machine.toLowerCase() !== d.machineId.toLowerCase());
+      if (e.by === 'scope') return elsewhere ? `the agent scope of ${e.session}, but another daemon` : undefined;
       if (e.inScope && e.inScope !== e.session) return `session ${e.session}, but it runs in the agent scope of ${e.inScope}`;
       const ours = (!d.root || !!e.root) && sameRoot(e.root, d.root, d.platform) && (!d.scope || e.scope === d.scope) && (!e.machine || e.machine.toLowerCase() === d.machineId.toLowerCase());
       return ours ? undefined : `session ${e.session} of another daemon`;
@@ -1062,13 +1075,15 @@ export class LeftoverReaper {
       const s = c.session!;
       const born = facts.get(c.p.pid)?.startedAt;
       if (born === undefined || !d.ready() || (lookOf(c.p.pid)?.n ?? 0) < LEFTOVER.LOOKS) continue;
-      if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
       // Not before the process itself is as old as the grace: its worker may have run again between two looks and started it.
       const open = notClosed(s);
       if (open) {
+        // Said again should it close after all: a "would end" line stands only while nothing after it takes it back.
+        if (this.nodeOrphanSaid.delete(`${c.p.pid}|${c.p.cmd}|end`)) this.nodeOrphanSaid.delete(`${c.p.pid}|${c.p.cmd}|open`);
         say(c.p, 'open', `its worker ${s} is stopped, not closed: ${open}`);
         continue;
       }
+      if (mode === 'log' && this.nodeOrphanSaid.has(`${c.p.pid}|${c.p.cmd}|end`)) continue;
       const closedAt = this.nodeClosed.get(s) ?? now;
       if (now - Math.max(closedAt, Math.min(born, now)) < (d.closedGraceMs ?? LEFTOVER.CLOSED_GRACE_MS)) continue;
       const stuckAt = this.nodeStuck.get(`${c.p.pid}|${c.p.cmd}`);
@@ -1186,15 +1201,17 @@ export class LeftoverReaper {
       return n;
     };
     const order = [...items].sort((a, b) => depth(b.c.p.pid) - depth(a.c.p.pid));
-    for (const { c } of order) await d.kill(c.p.pid, 'SIGTERM');
+    // One at a time with `recheck`: ending a child can end its parent, whose pid Windows may give to another program while
+    // the next kill waits its turn. The caller looked just before the first.
+    const mine = async (x: (typeof order)[number]) => !recheck || (await recheck([x]).catch(() => [] as typeof order)).includes(x);
+    for (const [i, x] of order.entries()) if (i === 0 || (await mine(x))) await d.kill(x.c.p.pid, 'SIGTERM');
     await d.sleep(LEFTOVER.TERM_WAIT_MS);
     const after = await d.procs().catch(() => [] as Proc[]);
     const left = order.filter(({ c }) => after.some((p) => p.pid === c.p.pid && p.cmd === c.p.cmd));
     const refused = new Map<number, string>();
-    const force = recheck && left.length ? await recheck(left).catch(() => []) : left;
-    for (const { c } of left.filter((x) => !force.includes(x))) refused.set(c.p.pid, 'not forced: it or its worker changed');
-    for (const { c } of force) {
-      const why = await d.kill(c.p.pid, 'SIGKILL');
+    for (const x of left) {
+      const { c } = x;
+      const why = (await mine(x)) ? await d.kill(c.p.pid, 'SIGKILL') : 'not forced: it or its worker changed';
       if (why) refused.set(c.p.pid, why);
     }
     // w1983: what SIGKILL did not end is said so, once, and left for an hour: LothDesktop's watch said "ended" gh pid 24280

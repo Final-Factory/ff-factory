@@ -196,6 +196,9 @@ export function playerSlotRoots(o: { platform: string; home: string; workerRoot?
   });
 }
 
+/** The player slot of a light folder's worker (`agent3-0`). */
+export const AGENT_SLOT = /^agent\d{1,3}-\d+$/i;
+
 /** The slots in `roots` that nobody holds and nothing touched for the untouched window, and leftovers of a removal that failed. */
 export async function planPlayerSlots(o: {
   roots: string[];
@@ -209,6 +212,8 @@ export async function planPlayerSlots(o: {
   /** w9569: when true (low/asked pass) and `procs` is provided, use `lowUntouchedMinutes` (15 min) instead of 24 h. */
   low?: boolean;
   procs?: string[];
+  /** w11175: a light folder's slots too (`agentN-P`): 'on' by the same rule, 'warn' (listed), or not looked at. */
+  agentSlots?: 'off' | 'warn' | 'on';
 }): Promise<OwnLeftoverPlan> {
   const now = o.now ?? Date.now();
   const untouched = o.untouchedHours ?? OWN_LEFTOVER_DEFAULTS.slotUntouchedHours;
@@ -224,7 +229,8 @@ export async function planPlayerSlots(o: {
         if (!neverDelete(p, o.guard)) plan.items.push({ path: p, rule: 'leftover', why: 'left over from an interrupted removal' });
         continue;
       }
-      if (!e.isDirectory() || !/^slot[\w-]*$/i.test(e.name)) continue;
+      const agents = AGENT_SLOT.test(e.name);
+      if (!e.isDirectory() || !(agents ? (o.agentSlots ?? 'off') !== 'off' : /^slot[\w-]*$/i.test(e.name))) continue;
       const inside = (await children(p)).map((c) => c.name);
       // Only a slot that holds something to free: its player copy or trash of an earlier fill.
       if (!inside.some((n) => n === 'player' || n.startsWith('trash-'))) continue;
@@ -253,7 +259,9 @@ export async function planPlayerSlots(o: {
       }
       if (await touchedSince(p, cut)) continue;
       const ageWhy = useLow ? `${lowMinutes} min (the disk is low)` : `${untouched} h`;
-      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${ageWhy}; the next launch fills it again` });
+      const why = `a player slot nobody holds (no live lease), untouched for ${ageWhy}; the next launch fills it again`;
+      if (agents && o.agentSlots === 'warn') plan.listed.push({ path: p, why: `warn-only (smallLeavingsMode warn, w11175): would take ${why}` });
+      else plan.items.push({ path: p, rule: 'player-slot', why });
     }
   }
   return plan;
@@ -538,13 +546,15 @@ export interface OwnLeftoverInputs {
   localWork?: (dir: string) => Promise<boolean>;
   /** w9569: low/asked pass: empty idle player slots after slotLowUntouchedMinutes (15 min) once no process uses them. */
   low?: boolean;
+  /** w11175: daemon.json smallLeavingsMode, for the slots of light folders. */
+  agentSlots?: 'off' | 'warn' | 'on';
   /** w9569: hourly non-low pass: only check idle player slots (skipping worktree/editor walks). */
   slotsOnly?: boolean;
 }
 
 /** Everything this module would remove now, and what it saw and kept. Reads only. */
 export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftoverPlan & { prune: string[] }> {
-  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs });
+  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs, agentSlots: i.agentSlots });
   if (i.slotsOnly || !i.procs) return { ...slots, prune: [] };
   const trees = await planWorktrees({ clones: i.clones, sandboxes: i.sandboxes, busy: i.busy, relax: i.relax, guard: i.guard, procs: i.procs, now: i.now, git: i.git, localWork: i.localWork });
   const walk = { late: false };
@@ -592,13 +602,13 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
 }
 
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
-export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low'> & { procs: () => Promise<string[]>; clock?: () => number }) {
+export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low' | 'agentSlots'> & { procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
     const now = i.clock?.() ?? Date.now();
     if (it.rule === 'leftover') return undefined;
     if (it.rule === 'player-slot') {
       const procs = await i.procs().catch(() => undefined);
-      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now, low: i.low, procs });
+      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now, low: i.low, procs, agentSlots: i.agentSlots });
       return again.items.some((x) => norm(x.path) === norm(it.path)) ? undefined : 'held or used since it was planned';
     }
     const procs = await i.procs().catch(() => undefined);

@@ -44,6 +44,7 @@ on:
       - 'scripts/instance/update-all.ts'
       - 'scripts/instance/register-updater.ps1'
       - 'scripts/join.test.ts'
+      - 'scripts/test-file-times.ts'
       - 'scripts/test-inflight-reporter.ts'
       - 'scripts/test-watchdog.test.ts'
       - 'scripts/test-watchdog.ts'
@@ -62,11 +63,17 @@ on:
       - 'server/cellUpdateLookup.test.ts'
       - 'server/cleanup.test.ts'
       - 'server/w11008RareClones.test.ts'
+      - 'server/w11008DamagedClones.test.ts'
+      - 'server/test/rareClones.fixtures.ts'
       - 'server/w11265TestReposAside.test.ts'
       - 'machine/testReposAside.ts'
+      - 'server/w11194CleanupTurns.test.ts'
+      - 'server/borrowers.ts'
+      - 'server/renameAway.ts'
       - 'server/w11022LocalRemotes.test.ts'
       - 'server/w11039GitFailsOnce.test.ts'
       - 'server/w11039GitNotRun.test.ts'
+      - 'server/w11039GitNotRunPass.test.ts'
       - 'server/w10337PausedClones.test.ts'
       - 'machine/pausedClones.ts'
       - 'machine/moveRescue.ts'
@@ -84,6 +91,8 @@ on:
       - 'server/leftovers.test.ts'
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
+      - 'server/machineDeployWinInstall.test.ts'
+      - 'server/test/machineDeployWin.fixtures.ts'
       - 'server/machineDeployWin.ts'
       - 'server/workerSsh.test.ts'
       - 'server/workerSsh.ts'
@@ -286,7 +295,8 @@ jobs:
           [ -z "$left" ] || { echo "$left" | head -50; echo "::error::the tests changed or left files in the repo (w6864)"; exit 1; }
       - name: Test files' time (the slowest, a file whose process outlives its tests, and a listed file too long for its shard)
         # w7156: on the listed run too. A listed file runs its tests one after another, so one long file sets its shard's
-        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it.
+        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it. Past two
+        # thirds of that the step warns by name and passes (w11306): act then, not on the pull request it turns red.
         if: always()
         shell: bash
         env:

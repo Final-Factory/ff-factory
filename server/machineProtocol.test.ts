@@ -286,6 +286,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w9813 (no bump): `gh_permit`, `gh_done`, `gh_runs` and `gh_jobs` (daemon to portal, new rpc methods for the GitHub throttle
 // and ff-runs). An older portal answers them as unknown and the gh shim runs gh unthrottled (it fails open); an older daemon
 // never sends them.
+// w10758 (no bump): `gh_merge` (daemon to portal, a new rpc method: may this worker merge this pull request by hand). An older
+// portal answers it as unknown and the merge runs as before; an older daemon never sends it.
 // w10137 (no bump): `claudeSmoke` in the hello (optional: an older portal ignores it), `claude_smoke`, sent only to a
 // daemon that offered `claudeSmoke`, answered by `claude_smoke_result`, which an older portal never asks for and drops.
 // w10073 (no bump): `ffuQueued?: number[]` on `welcome` and `resumable` (portal to daemon, optional): priority ranks of
@@ -319,11 +321,17 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+// w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
+// and the daemon then keeps every old timed run (server/smallLeavings.ts).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
+// w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
+// there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
 // w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
-const DECIDED = { protocol: 9, fingerprint: '6de8b14e768f698b' };
+// w10758 (no bump): `gh/merge` (daemon to portal, new, asked by the gh shim): may this worker merge this pull request now. An older
+// daemon or portal does not know the question and the merge goes through, as before.
+const DECIDED = { protocol: 9, fingerprint: '4e292b15f954fc53' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

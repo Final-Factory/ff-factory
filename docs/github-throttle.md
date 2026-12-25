@@ -20,8 +20,8 @@ searches on 12-17.
 
 ```mermaid
 flowchart LR
-  W[worker: gh / ff-pr / ff-runs] -->|gh shim: gh/permit, gh/done| D[machine daemon]
-  D -->|rpc gh_permit / gh_done / gh_runs / gh_jobs| P[portal: GhThrottle per account]
+  W[worker: gh / ff-pr / ff-runs] -->|gh shim: gh/permit, gh/done, gh/merge| D[machine daemon]
+  D -->|rpc gh_permit / gh_done / gh_merge / gh_runs / gh_jobs| P[portal: GhThrottle per account]
   P2[portal's own gh: CI waits, CI queue, merges] -->|throttledRun| P
   P -->|cached run history| W
 ```
@@ -49,6 +49,12 @@ flowchart LR
 - The portal logs a line every 15 minutes: `github throttle, last 15 min (w9813): …` with calls, waits, holds and refusals
   per account and lane, and `github throttle (w9813): <who> waited N s in the <lane> lane …` for each of its own calls that
   waited a minute or more.
+- **The daemons' delete checks take no lease (w11285).** Before a daemon deletes a folder it asks GitHub whether commits are
+  saved (`machine/onGithub.ts`). Those calls stay outside the throttle, by decision: they are one-point GETs made one after another, at most 150 an
+  hour per computer (3% of a login's 5,000), with none for an hour after GitHub refuses one, so they cannot make the
+  burst that the throttle is for. A lease is given to a worker's session and the daemon has none, so it would need a message of its
+  own between portal and daemon; and since the shim fails open, a lease would not limit them when the portal is away, while the cap
+  does. Look again if the cap is raised, or if the 15-minute log line shows refusals while the workers' calls are few.
 
 ## ff-runs: run history without a fan-out
 

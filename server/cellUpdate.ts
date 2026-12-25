@@ -17,19 +17,23 @@ export interface CellInstanceList {
   instances: CellInstanceEntry[];
 }
 
+// w11167: every look below leaves the event loop free. The hub asks all cells of a computer at once, and on 2026-12-25 a slow disk
+// held this lookup's realpath, and with it five portals, for 19 s.
+const exists = (file: string) => fs.promises.access(file).then(() => true, () => false);
+
 const stripBom = (s: string) => s.replace(/^\uFEFF/, '');
 
-function readInstanceList(file: string): CellInstanceList {
-  const parsed = JSON.parse(stripBom(fs.readFileSync(file, 'utf8'))) as CellInstanceList;
+async function readInstanceList(file: string): Promise<CellInstanceList> {
+  const parsed = JSON.parse(stripBom(await fs.promises.readFile(file, 'utf8'))) as CellInstanceList;
   if (parsed?.version !== 1 || !Array.isArray(parsed.instances)) {
     throw new Error(`${file}: expected version 1 instances list`);
   }
   return parsed;
 }
 
-function readInstancePort(inst: CellInstanceEntry): number {
+async function readInstancePort(inst: CellInstanceEntry): Promise<number> {
   const cfgPath = inst.config ?? path.join(inst.dir, 'config.json');
-  const cfg = JSON.parse(stripBom(fs.readFileSync(cfgPath, 'utf8'))) as { port?: number };
+  const cfg = JSON.parse(stripBom(await fs.promises.readFile(cfgPath, 'utf8'))) as { port?: number };
   return cfg.port ?? 8787;
 }
 
@@ -101,10 +105,10 @@ const normPath = (p: string, win: boolean) => {
 };
 
 /** Find the instance entry in `list` corresponding to this cell (by appDir, port, or project name). */
-export function findMatchingInstance(
+export async function findMatchingInstance(
   list: CellInstanceList,
   hint: { project: string; appDir: string; port?: number; platform?: NodeJS.Platform },
-): string | undefined {
+): Promise<string | undefined> {
   const win = (hint.platform ?? process.platform) === 'win32';
   const wantApp = normPath(hint.appDir, win);
   for (const inst of list.instances) {
@@ -114,7 +118,7 @@ export function findMatchingInstance(
   if (hint.port !== undefined) {
     for (const inst of list.instances) {
       try {
-        if (readInstancePort(inst) === hint.port) return inst.name;
+        if ((await readInstancePort(inst)) === hint.port) return inst.name;
       } catch {
         /* config unreadable */
       }
@@ -148,13 +152,7 @@ const askScheduledTask: TaskLookup = () =>
     );
   });
 
-const realPath = (p: string) => {
-  try {
-    return fs.realpathSync.native(p);
-  } catch {
-    return p;
-  }
-};
+const realPath = (p: string) => fs.promises.realpath(p).catch(() => p);
 
 /**
  * The updater's list, looked for in every folder above the cell's: `<folder>/instances/instances.json`, then
@@ -162,17 +160,18 @@ const realPath = (p: string) => {
  * Only a list with an instance whose app folder is this cell's counts: a port or a name alone could be another
  * computer's or a test's list, and would update another folder. `passed` says why each list found was not taken.
  */
-export function findListAbove(hint: LookupHint): { listFile: string; list: CellInstanceList; instance: string } | { passed: string[] } {
+export async function findListAbove(hint: LookupHint): Promise<{ listFile: string; list: CellInstanceList; instance: string } | { passed: string[] }> {
   const win = (hint.platform ?? process.platform) === 'win32';
-  const wantApp = normPath(realPath(hint.appDir), win);
+  const wantApp = normPath(await realPath(hint.appDir), win);
   const passed: string[] = [];
   for (let dir = path.dirname(path.dirname(path.resolve(hint.appDir))); ; dir = path.dirname(dir)) {
     for (const listFile of [path.join(dir, 'instances', 'instances.json'), path.join(dir, 'instances.json')]) {
-      if (!fs.existsSync(listFile)) continue;
+      if (!(await exists(listFile))) continue;
       try {
-        const list = readInstanceList(listFile);
-        const inst = list.instances.find((i) => normPath(realPath(i.app ?? path.join(i.dir, 'app')), win) === wantApp);
-        if (inst) return { listFile, list, instance: inst.name };
+        const list = await readInstanceList(listFile);
+        for (const i of list.instances) {
+          if (normPath(await realPath(i.app ?? path.join(i.dir, 'app')), win) === wantApp) return { listFile, list, instance: i.name };
+        }
         passed.push(`${listFile} does not list this cell`);
       } catch (e) {
         passed.push(`could not read ${listFile}: ${(e as Error).message}`);
@@ -192,7 +191,7 @@ export async function discoverUpdater(hint: LookupHint, askTask: TaskLookup = as
   let node: string | undefined;
   let found: { listFile: string; list: CellInstanceList; instance: string };
 
-  const above = findListAbove(hint);
+  const above = await findListAbove(hint);
   if ('listFile' in above) {
     found = above;
   } else {
@@ -202,16 +201,16 @@ export async function discoverUpdater(hint: LookupHint, askTask: TaskLookup = as
     const task = await askTask();
     if ('why' in task) return fail(task.why);
     const parsed = parseTaskUpdaterArgs(task.args);
-    if (!parsed.listFile || !fs.existsSync(parsed.listFile)) return fail(`the scheduled task's list ${parsed.listFile ?? '(none given)'} does not exist`);
-    if (parsed.script && fs.existsSync(parsed.script)) script = parsed.script;
-    if (parsed.node && fs.existsSync(parsed.node)) node = parsed.node;
+    if (!parsed.listFile || !(await exists(parsed.listFile))) return fail(`the scheduled task's list ${parsed.listFile ?? '(none given)'} does not exist`);
+    if (parsed.script && (await exists(parsed.script))) script = parsed.script;
+    if (parsed.node && (await exists(parsed.node))) node = parsed.node;
     let list: CellInstanceList;
     try {
-      list = readInstanceList(parsed.listFile);
+      list = await readInstanceList(parsed.listFile);
     } catch (e) {
       return fail(`could not read ${parsed.listFile}: ${(e as Error).message}`);
     }
-    const instance = findMatchingInstance(list, hint);
+    const instance = await findMatchingInstance(list, hint);
     if (!instance) return fail(`cell "${hint.project}" (${hint.appDir}) is not listed in ${parsed.listFile}`);
     found = { listFile: parsed.listFile, list, instance };
   }
@@ -223,12 +222,17 @@ export async function discoverUpdater(hint: LookupHint, askTask: TaskLookup = as
       path.join(path.dirname(listFile), 'app', 'scripts', 'instance', 'update-all.ts'),
       path.join(hint.appDir, 'scripts', 'instance', 'update-all.ts'),
     ].filter((c): c is string => !!c);
-    script = candidates.find((f) => fs.existsSync(f));
+    for (const c of candidates) {
+      if (await exists(c)) {
+        script = c;
+        break;
+      }
+    }
   }
   if (!script) return { status: 503, error: `updater not found: update-all.ts not found for ${listFile}` };
 
   const resolvedNode = node ?? (list.nodeDir ? path.join(list.nodeDir, platform === 'win32' ? 'node.exe' : 'node') : process.execPath);
-  return { node: fs.existsSync(resolvedNode) ? resolvedNode : process.execPath, script, listFile, instance };
+  return { node: (await exists(resolvedNode)) ? resolvedNode : process.execPath, script, listFile, instance };
 }
 
 function defaultSpawnDetached(node: string, args: string[], cwd: string): { pid?: number } {
