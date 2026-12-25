@@ -10,7 +10,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { removeTree, renameAway } from './renameAway.ts';
+import { gitDirOf, removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
@@ -669,7 +669,7 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   } catch (e) {
     if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
   }
-  if (!work.length && fs.existsSync(path.join(dir, '.git', RESCUE_BEGUN))) work.push(RESCUE_UNFINISHED);
+  if (!work.length && fs.existsSync(path.join(gitDirOf(dir), RESCUE_BEGUN))) work.push(RESCUE_UNFINISHED);
   return work.length ? work.join(', ') : undefined;
 }
 

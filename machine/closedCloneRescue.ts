@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
-import { SAVED_MARK, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
+import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
-import { CLONE_NOTE, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
+import { CLONE_NOTE, UNDER_WAY, cloneGit, lastUsed, filterWhy, linkWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { CloneLedger, SOON_MS, VERDICT_MS, cloneStamp } from './cloneLedger.ts';
 
@@ -22,6 +22,10 @@ import { CloneLedger, SOON_MS, VERDICT_MS, cloneStamp } from './cloneLedger.ts';
  * w11177: a clone whose push GitHub refuses for good (rescueRefusal.ts) stays, is said once, and is not pushed again until what it
  * holds changes: REFUSED_MARK in its git folder keeps that over a daemon's restart. No file is left out here to get the rest
  * through: the clone goes after the push, and the file with it.
+ *
+ * w11194: a linked worktree of a clone in the same worker's folder goes the same way, before that clone, which its worktrees keep
+ * (biscuit's ffa-c1d2cc02: a merge commit in `ffu`, and edits in its worktree `dt-ffu`). Its branches, stashes and tags are the
+ * clone's, and stay with it; its HEAD and its files are what is saved.
  */
 export type ClosedCloneMode = 'off' | 'warn' | 'on';
 export const CLOSED_CLONE_DEFAULT: ClosedCloneMode = 'on';
@@ -100,7 +104,7 @@ export async function cloneState(dir: string): Promise<string> {
   const files = status.split('\0').filter(Boolean).flatMap((l) => [`${l} ${at(path.join(dir, l.slice(3)))}`]);
   const git = (...a: string[]) => cloneGit(dir, a);
   // A detached HEAD has no name; any other call that fails keeps the clone.
-  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD').catch(() => ''), await git('for-each-ref'), await stashes(dir), at(path.join(dir, '.git', 'index')), ...files].join('\n');
+  return [await git('rev-parse', 'HEAD'), await git('symbolic-ref', '-q', 'HEAD').catch(() => ''), await git('for-each-ref'), await stashes(dir), at(path.join(gitDirOf(dir), 'index')), ...files].join('\n');
 }
 
 const stashes = (dir: string) => cloneGit(dir, ['stash', 'list', '--format=%H']);
@@ -122,7 +126,7 @@ async function ignoredWhy(dir: string): Promise<string | undefined> {
 
 /** Writes a mark in the clone's git folder anew: never through a link somebody put there. */
 function writeMark(dir: string, name: string, text = ''): string {
-  const p = path.join(dir, '.git', name);
+  const p = path.join(gitDirOf(dir), name);
   fs.rmSync(p, { force: true });
   fs.writeFileSync(p, text, { flag: 'wx' });
   return p;
@@ -133,12 +137,67 @@ async function putBack(doomed: string, dir: string, borrowers: Borrowers): Promi
   if (fs.lstatSync(dir, { throwIfNoEntry: false })) return false;
   if (!(await fs.promises.rename(doomed, dir).then(() => true, () => false))) return false;
   borrowers.moved(doomed, dir);
-  fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
+  const g = gitDirOf(dir);
+  // A git that ran in a worktree under its other name may have written that one in its record.
+  const back = path.join(g, 'gitdir');
+  if (g !== path.join(dir, '.git') && norm(path.resolve(g, fs.readFileSync(back, 'utf8').trim())) !== norm(path.join(dir, '.git'))) fs.writeFileSync(back, `${path.join(dir, '.git').replace(/\\/g, '/')}\n`);
+  fs.rmSync(path.join(g, SAVED_MARK), { force: true });
   return true;
 }
 
+/** The repository a linked worktree belongs to: its own record there, the git folder all its worktrees share, and the clone around that. */
+interface LinkedTo {
+  admin: string;
+  common: string;
+  main: string;
+}
+
+/**
+ * w11194: what the worktree at `dir` is linked to, why it stays, or undefined when it is a clone of its own. Only one whose
+ * repository is a clone in the same closed worker's folder, each naming the other, is this rule's: any other may be somebody
+ * else's. In doubt it stays, and its clone with it.
+ */
+async function linkedTo(dir: string, session: string): Promise<LinkedTo | string | undefined> {
+  const dot = path.join(dir, '.git');
+  if (!fs.lstatSync(dot, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const admin = gitDirOf(dir);
+  if (admin === dot) return 'its .git file names no worktree of a clone';
+  const common = path.dirname(path.dirname(admin));
+  const main = path.dirname(common);
+  if (!inside(main, session) || norm(main) === norm(session) || !(await startCheck('sweep', 'trulyWithin', main, session)) || !(await startCheck('sweep', 'trulyWithin', admin, session))) return `it is a worktree of a repository that is not in its worker's folder (${main})`;
+  const st = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
+  if (!st(common)?.isDirectory() || !st(admin)?.isDirectory()) return `the git folder it belongs to is not there (${admin})`;
+  const text = (f: string) => fs.readFileSync(path.join(admin, f), 'utf8').trim();
+  if (norm(path.resolve(admin, text('commondir'))) !== norm(common)) return `its record names another repository (${text('commondir')})`;
+  if (norm(path.resolve(admin, text('gitdir'))) !== norm(dot)) return `its record names another folder (${text('gitdir')})`;
+  const link = linkWhy(main) ?? linkWhy(dir, admin);
+  if (link) return link;
+  if (st(path.join(admin, 'locked'))) return 'it is a locked worktree';
+  if (st(path.join(admin, 'modules')) || st(path.join(common, 'modules'))) return 'it has submodules';
+  const busy = UNDER_WAY.find((f) => st(path.join(admin, f)));
+  if (busy) return `a git operation is under way in it (${busy})`;
+  // refs/bisect, refs/worktree and refs/rewritten are a worktree's own, and may be all that holds a commit.
+  const refs = path.join(admin, 'refs');
+  if (st(refs) && fs.readdirSync(refs, { recursive: true, withFileTypes: true }).some((e) => !e.isDirectory())) return 'it has refs of its own, which the rescue does not push';
+  return { admin, common, main };
+}
+
+/** Takes the worktree renamed to `doomed` out of its clone: first its record, whole or not at all, then the file that names it. What is left is plain files. */
+async function unlink(doomed: string, to: LinkedTo): Promise<void> {
+  const out = path.join(to.common, `ff-worktree-gone-${path.basename(to.admin)}`);
+  await fs.promises.rm(out, { recursive: true, force: true });
+  await fs.promises.rename(to.admin, out);
+  try {
+    await fs.promises.rm(path.join(doomed, '.git'), { force: true });
+  } catch (e) {
+    await fs.promises.rename(out, to.admin);
+    throw e;
+  }
+  await fs.promises.rm(out, { recursive: true, force: true }).catch(() => {}); // it goes with the clone
+}
+
 /** Renamed for its delete, but the daemon stopped before that began: somebody may have worked in it under that name since. */
-const cutShort = (dir: string) => hasCleanSuffix(dir) && fs.existsSync(path.join(dir, '.git', SAVED_MARK));
+const cutShort = (dir: string) => hasCleanSuffix(dir) && fs.existsSync(path.join(gitDirOf(dir), SAVED_MARK));
 
 /** Gives such a clone its own name again. Answers what stopped it: a clone made from it under the name it has now would lose its objects. */
 async function undoRename(doomed: string, borrowers: Borrowers): Promise<string | undefined> {
@@ -166,22 +225,24 @@ export async function putBackClones(temp: string, borrowers: Borrowers, log: (li
 const hasLfs = (dir: string) => cloneGit(dir, ['lfs', 'version'], 15_000).then(() => true, () => false);
 
 /** What the rescue would leave behind without saying so: a commit only a tag, a note or another ref holds, ignored files, or LFS files this machine cannot push. */
-async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>): Promise<string | undefined> {
+async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Promise<boolean>, tree?: LinkedTo): Promise<string | undefined> {
   // The tracking refs of a remote that is a folder, or is no longer in the config, may be the last that hold a commit (w11050).
   const unsaved = await unsavedCounter(dir, 60_000, session);
   // What it pushes: HEAD and the branches, but for what the tracking refs say origin has. Those may be out of date.
+  // Of a worktree, HEAD: the clone it belongs to keeps the branches and every other ref.
   const pushes = ['--not', '--branches', 'HEAD', '--not'];
-  const all = await unsaved('HEAD', '--branches');
-  const left = all && all - (await unsaved('HEAD', '--branches', '--not', '--remotes=origin', '--not'));
+  const own = tree ? ['HEAD'] : ['HEAD', '--branches'];
+  const all = await unsaved(...own);
+  const left = all && all - (await unsaved(...own, '--not', '--remotes=origin', '--not'));
   if (left) return `${left} commit${left === 1 ? '' : 's'} its tracking refs say origin has, and no remote is known to hold now, which the rescue does not push`;
-  const tagged = await unsaved('--tags', ...pushes);
+  const tagged = tree ? 0 : await unsaved('--tags', ...pushes);
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
-  const other = await unsaved('--exclude=refs/stash', '--all', ...pushes);
+  const other = tree ? 0 : await unsaved('--exclude=refs/stash', '--all', ...pushes);
   if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
   const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
   if (kept) return kept;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';
-  const objects = path.join(dir, '.git', 'lfs', 'objects');
+  const objects = path.join(tree?.common ?? path.join(dir, '.git'), 'lfs', 'objects');
   return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
 }
 
@@ -190,8 +251,8 @@ export const REFUSED_MARK = 'ff-rescue-refused';
 const stateHash = (state: string) => createHash('sha256').update(state).digest('hex');
 /** Whether GitHub refused for good exactly what the clone holds now. */
 async function refusedBefore(dir: string): Promise<boolean> {
-  const p = path.join(dir, '.git', REFUSED_MARK);
-  // A worktree's `.git` is a file: lstat throws ENOTDIR for a path under it outside Windows, whatever throwIfNoEntry says.
+  const p = path.join(gitDirOf(dir), REFUSED_MARK);
+  // Under a `.git` file lstat throws ENOTDIR outside Windows, whatever throwIfNoEntry says.
   if (!fs.existsSync(p) || !fs.lstatSync(p).isFile()) return false;
   return fs.readFileSync(p, 'utf8') === stateHash(await cloneState(dir));
 }
@@ -212,8 +273,8 @@ export interface ClosedClonesDeps {
   size: (dir: string) => Promise<number>;
   /** Whether its origin is a private GitHub repository; undefined when it cannot be told. */
   isPrivate: (dir: string) => Promise<boolean | undefined>;
-  /** Saves the checkout to rescue branches (moveRescue.ts rescueCheckout with `save`). */
-  rescue: (dir: string, session: string) => Promise<MoveRescueCheckout>;
+  /** Saves the checkout to rescue branches (moveRescue.ts rescueCheckout with `save`). `commonDir`: the git folder a linked worktree belongs to. */
+  rescue: (dir: string, session: string, commonDir?: string) => Promise<MoveRescueCheckout>;
   /** Whether git-lfs runs here: without it the push leaves LFS files out and still succeeds (server/gitHooks/pre-push). */
   lfs?: (dir: string) => Promise<boolean>;
   log: (line: string) => void;
@@ -380,7 +441,11 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
   async function judge(dir: string, session: string, used: number, every: GitWalk, needs: Map<string, Promise<string[]>>, say: Say, stamp: Stamp): Promise<void> {
     if (!d.still(session)) return;
     // Without such work the closed worker's own rule takes it (installLeftovers.ts closedSession).
-    const work = await unpushedWorkWhy(dir, 60_000, 0, session);
+    const linked0 = await linkedTo(dir, session).catch((e) => `what it is a worktree of could not be read: ${reason(e)}`);
+    const tree = typeof linked0 === 'object' ? linked0 : undefined;
+    // A worktree with nothing to save still keeps its clone from being saved: it goes first. If neither has any, that rule takes both.
+    const own = await unpushedWorkWhy(dir, 60_000, 0, session);
+    const work = own ?? (tree && (await unpushedWorkWhy(tree.main, 60_000, 0, session)) ? `a worktree of the clone ${tree.main}, which has work to save` : undefined);
     // Nothing is known of what it holds: neither this rescue nor the rule touches it, and the next pass asks again.
     if (work && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) {
       say(`a closed worker's clone ${dir} stays for this pass, and is asked again on the next: ${work}`, { again: true });
@@ -407,10 +472,10 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
     const user0 = await dependents(dir, every.dirs, needs).then((u) => (u.length ? dependents(dir, u) : u)).then((u) => u[0], (e) => ((unread = reason(e)), undefined));
     const odd =
       d.guard(dir) ??
-      structureWhy(dir) ??
+      (typeof linked0 === 'string' ? linked0 : tree ? undefined : structureWhy(dir)) ??
       (inner.dirs.some((c) => norm(c) !== norm(dir)) ? 'another clone is inside it' : user0 ? `another clone lives off it (${user0})` : undefined) ??
       (emptied ? undefined : await lookWhy(dir)) ??
-      (await wouldMiss(dir, session, d.lfs ?? hasLfs));
+      (await wouldMiss(dir, session, d.lfs ?? hasLfs, tree));
     if (odd) {
       stays(odd, { by: user0 });
       return;
@@ -461,15 +526,17 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       stays('it was used meanwhile');
       return;
     }
+    // The push may put the last of its clone's commits on the remote, and uncommitted edits alone keep no clone: the mark does.
+    if (tree) writeMark(tree.main, RESCUE_BEGUN);
     writeMark(dir, RESCUE_BEGUN);
     await stamp.again(unchanged0);
     used = lastUsed(dir);
     const state = await cloneState(dir);
-    const held = (await stashes(dir)).split('\n').filter(Boolean);
-    const r = await d.rescue(dir, session);
+    const held = tree ? [] : (await stashes(dir)).split('\n').filter(Boolean); // the clone's, which stays
+    const r = await d.rescue(dir, session, tree?.common);
     // There was work, or it would not be here: a rescue that found none to push did not see it (w11050). But one left unfinished
     // is all that `work` says when a remote has the rest by now, and wouldMiss() found nothing it lacks.
-    const unsaved = notSaved(r) ?? (r.rescue || work === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
+    const unsaved = notSaved(r) ?? (r.rescue || !own || own === RESCUE_UNFINISHED ? undefined : 'the rescue found nothing to push') ?? (held.every((s) => r.others?.some((o) => o.sha === s)) ? undefined : 'not every stash was saved');
     if (unsaved) {
       const forGood = d.settle !== false && !!r.rescue?.refused && (await cloneState(dir)) === state;
       if (forGood) {
@@ -504,7 +571,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       let refused = '';
       const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
       if (doomed === dir) {
-        fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
+        fs.rmSync(path.join(gitDirOf(dir), SAVED_MARK), { force: true });
         await stamp.again(unchanged1);
         stays(`it could not be renamed${refused}`);
         return;
@@ -515,7 +582,8 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       // An edit deep in the clone while the processes were listed shows only here: its state is read last.
       // One git at a time: one still running in the clone would refuse the rename back.
       const edited = late ? undefined : await ignoredWhy(doomed).then(async (w) => w ?? ((await cloneState(doomed)) === state ? undefined : 'it was used while its work was saved')).catch(reason);
-      const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
+      let back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
+      if (!back && tree) back = await unlink(doomed, tree).then(() => undefined, (e) => `its record in its clone could not be removed (${reason(e)})`);
       if (back) {
         // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
         stays((await putBack(doomed, dir, borrowers)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
@@ -524,7 +592,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
       d.log(`removing ${what}; its work is on ${refs}`);
       // Gone before the first file is: half a clone, should the daemon stop now, is never given its name back.
-      fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
+      if (!tree) fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
       await removeTree(doomed);
       done.push({ dir, bytes });
     } finally {

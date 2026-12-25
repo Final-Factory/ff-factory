@@ -27,9 +27,25 @@ export function hasCleanSuffix(p: string): boolean {
 /** In a clone's git folder from right before that rename until its delete (machine/closedCloneRescue.ts): one that keeps it gets its own name back. */
 export const SAVED_MARK = 'ff-renamed-for-delete';
 
+/**
+ * The git folder that holds the marks, the index and the HEAD of the checkout at `dir`: `<dir>/.git`, or for a linked worktree its
+ * own `<repository>/.git/worktrees/<id>`, which its `.git` file names (w11194). Any other `.git` file is not followed.
+ */
+export function gitDirOf(dir: string): string {
+  const dot = path.join(dir, '.git');
+  try {
+    if (!fs.lstatSync(dot).isFile()) return dot;
+    const to = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dot, 'utf8'))?.[1];
+    const g = to ? path.resolve(dir, to) : dot;
+    return path.basename(path.dirname(g)) === 'worktrees' && path.basename(path.dirname(path.dirname(g))) === '.git' ? g : dot;
+  } catch {
+    return dot;
+  }
+}
+
 /** Whether `p` was renamed for its delete and will not come back. */
 export function goesAway(p: string): boolean {
-  return hasCleanSuffix(p) && !fs.existsSync(path.join(p, '.git', SAVED_MARK));
+  return hasCleanSuffix(p) && !fs.existsSync(path.join(gitDirOf(p), SAVED_MARK));
 }
 
 /** The name `p` is renamed to before its delete: one `.ffclean-<now>` suffix, never more. */

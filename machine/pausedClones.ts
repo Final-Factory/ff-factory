@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { norm, within } from '../server/cleanup.ts';
-import { hasCleanSuffix } from '../server/renameAway.ts';
+import { gitDirOf, hasCleanSuffix } from '../server/renameAway.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { clonesIn } from './moveRescue.ts';
@@ -38,7 +38,7 @@ export function pausedClonesModeLine(v: unknown): string {
 }
 
 /** Files in the git folder that say an operation is under way. */
-const UNDER_WAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock'];
+export const UNDER_WAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock'];
 
 export const cloneGit = (dir: string, args: string[], timeout = 60_000, input?: string) =>
   new Promise<string>((resolve, reject) =>
@@ -70,16 +70,15 @@ export const sameFolder = (a: string, b: string) => norm(real(a) ?? a) === norm(
 
 /** When the clone was last used: its git folder's own files and its first level. Reading a clone's state writes none of them. */
 export function lastUsed(dir: string): number {
-  const g = path.join(dir, '.git');
-  // A worktree's `.git` is a file: nothing is under it to look at, and the judge says so in its own words.
+  const g = gitDirOf(dir);
+  // Nothing is under a `.git` file that names no worktree's git folder.
   const inGit = !!fs.lstatSync(g, { throwIfNoEntry: false })?.isDirectory();
   const at = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0;
   return Math.max(at(dir), ...(inGit ? ['index', 'HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', path.join('logs', 'HEAD')] : []).map((f) => at(path.join(g, f))), ...fs.readdirSync(dir).map((n) => at(path.join(dir, n))));
 }
 
 /** A link in the git folder, or in its `info`, where this rule and closedCloneRescue.ts write: what it leads to is not theirs. */
-function linkWhy(dir: string): string | undefined {
-  const g = path.join(dir, '.git');
+export function linkWhy(dir: string, g = path.join(dir, '.git')): string | undefined {
   for (const f of [g, path.join(g, 'info')]) {
     const l = fs.existsSync(f) && fs.lstatSync(f).isDirectory() ? fs.readdirSync(f, { withFileTypes: true }).find((e) => e.isSymbolicLink()) : undefined;
     if (l) return `a file or folder in its git folder is a link (${l.name})`;

@@ -71,6 +71,7 @@ on:
       - 'machine/testReposAside.ts'
       - 'server/w11194CleanupTurns.test.ts'
       - 'server/w11194KnownFolders.test.ts'
+      - 'server/w11194Worktrees.test.ts'
       - 'server/borrowers.ts'
       - 'server/renameAway.ts'
       - 'server/w11022LocalRemotes.test.ts'

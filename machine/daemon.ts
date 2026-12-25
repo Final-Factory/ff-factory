@@ -3920,7 +3920,7 @@ export class Daemon {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
         return originPrivateAs(await token())(url, 15_000).catch(() => undefined);
       },
-      rescue: async (dir, session) => {
+      rescue: async (dir, session, commonDir) => {
         const id = idOf(session);
         const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`);
         const bad = scratchProblem(scratch);
@@ -3952,7 +3952,7 @@ export class Daemon {
               objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
               rescueBranches: true,
             },
-            { dir, label: `closed worker's clone ${path.basename(dir)}` },
+            { dir, label: `closed worker's clone ${path.basename(dir)}`, ...(commonDir ? { commonDir } : {}) },
           );
         } finally {
           const left = removeScratch(scratch);
