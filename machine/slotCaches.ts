@@ -42,6 +42,7 @@ import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCo
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
 import { isDeadWatchName, isLink, linkSame } from "../server/fsLink.ts";
 import type { ProcPlace } from "../server/procPlaces.ts";
+import { startCheck } from "../server/startChecks.ts";
 
 export type SharedLockSetting = "off" | "warn" | "on";
 
@@ -194,6 +195,34 @@ export interface SlotMarker {
    */
   linked?: string[];
 }
+
+/**
+ * The folder checks of make() and eachUvClone(), each run whole on a thread (server/startChecks.ts, w11127): one realpath of
+ * them held BEAST's daemon for up to 43 s. w6212 B2: cache/slots is worker-writable; the daemon writes and deletes only in a
+ * plain folder where it should be.
+ */
+export function madeSlotCacheDir(root: string, sandbox: string): boolean {
+  const dir = slotCacheDir(root, sandbox);
+  fs.mkdirSync(dir, { recursive: true });
+  if (!plainDirAt(dir, root, path.relative(root, dir))) return false;
+  fs.mkdirSync(slotAuditDir(root, sandbox), { recursive: true });
+  return true;
+}
+
+/** Whether `dir` is a plain folder below `root`, a link (or below one, or no folder), or not there. */
+export function plainFolderLook(dir: string, root: string): "none" | "link" | "plain" {
+  if (!fs.existsSync(dir) && !isLinkAt(dir)) return "none";
+  return plainDirAt(dir, root, path.relative(root, dir)) ? "plain" : "link";
+}
+
+/** The names in cache/slots, sorted; undefined when it is a link or no plain folder. */
+export function slotCacheNames(root: string): string[] | undefined {
+  const top = slotCachesRoot(root);
+  const look = plainFolderLook(top, root);
+  return look === "link" ? undefined : look === "none" ? [] : fs.readdirSync(top).sort();
+}
+
+export const hasSlotMarker = (dir: string): boolean => !!readMarker(dir);
 
 export function readMarker(dir: string): SlotMarker | undefined {
   try {
@@ -1358,11 +1387,10 @@ export class SlotCaches {
     if (this.d.setting === "off") return [];
     const root = this.d.root;
     const top = slotCachesRoot(root);
-    let names: string[];
+    let names: string[] | undefined;
     try {
-      if (!fs.existsSync(top) && !isLinkAt(top)) return [];
-      if (!plainDirAt(top, root, path.relative(root, top))) return [`slot caches: ${top} is a link or not a plain folder from ${root}, so no sandbox's uv clone was filled (w8101)`];
-      names = fs.readdirSync(top).sort();
+      names = await startCheck("soon", "slotCacheNames", root);
+      if (!names) return [`slot caches: ${top} is a link or not a plain folder from ${root}, so no sandbox's uv clone was filled (w8101)`];
     } catch (e) {
       return [`slot caches: could not list ${top}, so no sandbox's uv clone was filled: ${(e as Error).message} (w8101)`];
     }
@@ -1372,15 +1400,16 @@ export class SlotCaches {
       if (!okSandboxId(id)) continue;
       const slot = slotCacheDir(root, id);
       const dir = path.join(slot, "uv");
-      if (!readMarker(slot)) continue;
+      if (!(await startCheck("soon", "hasSlotMarker", slot))) continue;
       if (!first && this.waiters > 0) await new Promise((r) => setTimeout(r, 600));
       first = false;
       try {
         const line = await around(() =>
           this.exclusive(`filling ${id}'s uv clone`, waitMs, async () => {
             if (this.pruningUv(id)) return `slot caches: ${id}: its uv clone is being pruned, so it was not filled; its next clone gets the package (w8101)`;
-            if (!fs.existsSync(dir) && !isLinkAt(dir)) return undefined;
-            if (!plainDirAt(dir, root, path.relative(root, dir))) return `slot caches: ${id}: its uv clone ${dir} is a link or not a plain folder from ${root}, so it was not filled (w8101)`;
+            const look = await startCheck("soon", "plainFolderLook", dir, root);
+            if (look === "none") return undefined;
+            if (look === "link") return `slot caches: ${id}: its uv clone ${dir} is a link or not a plain folder from ${root}, so it was not filled (w8101)`;
             return f(dir, id);
           }),
         );
@@ -1813,11 +1842,8 @@ export class SlotCaches {
    */
   async make(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     const dir = slotCacheDir(this.d.root, sandbox);
-    fs.mkdirSync(dir, { recursive: true });
-    // w6212 B2: cache/slots is worker-writable; the daemon writes and deletes only in a plain folder where it should be.
-    if (!plainDirAt(dir, this.d.root, path.relative(this.d.root, dir)))
+    if (!(await startCheck("soon", "madeSlotCacheDir", this.d.root, sandbox)))
       throw new Error(`${dir} is a link or junction, or lies below one; its clones are left alone (w6212)`);
-    fs.mkdirSync(slotAuditDir(this.d.root, sandbox), { recursive: true });
     const seedRoot = sharedCacheDir(this.d.root);
     const t0 = this.now();
     let merged = 0;

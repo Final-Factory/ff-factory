@@ -83,7 +83,7 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
 tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
 
-The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`): So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`).
+The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
@@ -102,6 +102,7 @@ is a `file checks:` line in daemon.log with its number of file calls and its lon
 a program, has a thread of its own too (`server/planUsage.ts`; it held the loop 12.7 s, 2026-12-25 03:34Z). New start-up or timer code that
 calls `realpath` goes through one of them. Code that `ff-leftovers` runs as well (`unpushedWorkWhy` and what it calls) uses
 `fs.promises` instead: that command ends when it is done, and a check thread would keep it.
+So are the GitHub App tokens' files (`saveGhAppTokens`: the daemon keeps the last tokens in memory for a run that starts meanwhile) and the file reads of Windows' helper check (`readHelperBaseline`). The folder checks of the sandboxes' cache clones and the machine config's look each minute run there as well; the daemon's other small files (the ffu slot count, an agent host's `daemon.signalled`, `saved-on-github.txt`, Max's events, the Unity slot mailbox) are read and written with `fs.promises`.
 
 **Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
 `server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program

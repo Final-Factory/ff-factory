@@ -181,7 +181,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
@@ -3689,8 +3689,8 @@ export class Daemon {
    * folder: C:. A worker root install whose folders are all gone measures its root's drive (V:\), never the home folder's; a
    * drive that is not attached has no figure, and the host guard says the drive is gone.
    */
-  private diskPath(): string {
-    for (const p of [this.cfg.repoPath, this.sandboxRoot(), this.cfg.root]) if (p && fs.existsSync(p)) return p;
+  private async diskPath(): Promise<string> {
+    for (const p of [this.cfg.repoPath, this.sandboxRoot(), this.cfg.root]) if (p && (await fs.promises.access(p).then(() => true, () => false))) return p;
     return this.cfg.root ? path.parse(path.resolve(this.cfg.root)).root : HOME;
   }
 
@@ -4927,17 +4927,20 @@ export class Daemon {
       }
       const tail = new FileTail(file, (line) => this.out({ type: 'max_event', line }), offset === undefined ? { fromStart: true } : { offset });
       let saved = offset;
+      let busy = false;
       this.timers.push(
         setInterval(this.timerFn('maxTail.poll', () => {
-          tail.poll();
-          if (tail.position !== saved) {
-            saved = tail.position;
-            try {
-              fs.writeFileSync(offsetFile, String(saved));
-            } catch {
-              /* read again after a restart: the portal drops duplicates */
-            }
-          }
+          if (busy) return;
+          busy = true;
+          void tail
+            .pollLater()
+            .then(async () => {
+              if (tail.position === saved) return;
+              saved = tail.position;
+              await fs.promises.writeFile(offsetFile, String(saved));
+            })
+            .catch(() => undefined) // read again after a restart: the portal drops duplicates
+            .finally(() => void (busy = false));
         }), 3000),
       );
     }
@@ -5254,10 +5257,12 @@ export class Daemon {
    * after this daemon is up (scripts/worker/worker.ts machineConfigWrite), so the hello's report is from before the write
    * and list_machines said "no config file yet" until the next reconnect. A report that could not be read is not sent.
    */
-  sendMachineConfig() {
+  async sendMachineConfig(): Promise<void> {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
-    const report = this.machineConfigReport();
-    if (!report) return;
+    const [sent, trust] = [this.machineConfigKey, this.mcTrust];
+    const report = await this.machineConfigLook();
+    // One sent, or a check done, during the look knows more than it does: the next look compares again.
+    if (!report || sent !== this.machineConfigKey || trust !== this.mcTrust || this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
     const key = JSON.stringify(report);
     if (key === this.machineConfigKey) return;
     this.machineConfigKey = key;
@@ -5450,18 +5455,35 @@ export class Daemon {
    */
   private machineConfigReport(recheck = true) {
     try {
-      const { unchecked, ...r } = this.mcIo.report({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust });
-      // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
-      if (recheck && unchecked) this.checkMachineConfigTrust();
-      return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
+      return this.machineConfigRead(this.mcIo.report(this.mcAsk()), recheck);
     } catch (e) {
       log(`machine config (w6949): ${(e as Error).message}`);
       return undefined;
     }
   }
 
+  /** machineConfigReport for the minute's timer, its two files read off the event loop (w11127: one look took 20.4 s on BEAST). */
+  private async machineConfigLook() {
+    try {
+      return this.machineConfigRead(await this.mcIo.look(this.mcAsk()), true);
+    } catch (e) {
+      log(`machine config (w6949): ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
+  private mcAsk() {
+    return { configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust };
+  }
+
+  private machineConfigRead({ unchecked, ...r }: ReturnType<typeof readMachineConfigReport>, recheck: boolean) {
+    // w7076: a file in either mode is checked for who else may write it; an enforcing one for its trust as well.
+    if (recheck && unchecked) this.checkMachineConfigTrust();
+    return { ...r, ...(this.mcWriteError ? { writeError: this.mcWriteError } : {}), ...(this.mcPortalSeq !== undefined ? { portalSeq: this.mcPortalSeq } : {}) };
+  }
+
   /** w7080: the machine config file's read, trust check and portal write; a test replaces them (machine/w7080DaemonPortalSeq.test.ts). */
-  mcIo = { report: readMachineConfigReport, trust: machineConfigTrust, write: writeMachineConfigPortal };
+  mcIo = { report: readMachineConfigReport, look: (o: Parameters<typeof readMachineConfigReport>[0]) => startCheck('notes', 'readMachineConfigReport', o), trust: machineConfigTrust, write: writeMachineConfigPortal };
   /** w7002: why the portal's last values were not written into the file (machine_config_portal), sent in the report. */
   private mcWriteError?: string;
   /** w7002 review 4: the seq of the last machine_config_portal this daemon is done with, sent in the report. */
@@ -5781,7 +5803,7 @@ export class Daemon {
         // w9700: each process's CPU time at the last sample, so a Windows sample's CPU is the 10-minute average
         winCpuStatePath: path.join(appDirOfConfig(this.cfg), 'logs', 'usage-cpu-state.txt'),
         getHostStats: async () =>
-          this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(this.diskPath()),
+          this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.diskPath().then((p) => this.probes.stats(p)),
         getProcs: () => procs,
         getDaemon: (other) => this.daemonMeter.take(other),
         getUnity: () => this.slots.report(),
@@ -5824,7 +5846,7 @@ export class Daemon {
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
-      const stats = await this.probes.stats(this.diskPath());
+      const stats = await this.probes.stats(await this.diskPath());
       this.lastStats = { stats, at: Date.now() };
       this.voice?.onStats();
       if (this.ws?.readyState !== WebSocket.OPEN) return;
@@ -5864,7 +5886,9 @@ export class Daemon {
     if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
-    void readFfuSlotsReport({ root: this.cfg.root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root), sizes: this.ffuSizes, log })
+    const root = this.cfg.root;
+    void liveFfuSlotMaxLater(root)
+      .then((max) => readFfuSlotsReport({ root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max, sizes: this.ffuSizes, log }))
       .then(async (r) => {
         this.ffuReport = r;
         void this.ffuUpkeep.look();
