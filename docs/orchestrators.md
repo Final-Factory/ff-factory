@@ -1850,8 +1850,10 @@ it holds:
   is one the break was read on, does not wake its worker. A failure of the worker's own still wakes it at once.
 - Queued and running PR gate runs are cancelled. That frees runners; their result was already known. A run created
   before the first one seen failing on the break is spared: it may be on the trunk before the break.
-- Never cancelled, and never held: a pull request that changes the broken file, or has `fixes-trunk` in its title or
-  labels (the fix, `isFix`); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
+- Never cancelled, and never held: a pull request linked to an open red-trunk request (or a revert branch), one that
+  changes the broken file, or one with `[fixes-trunk]` in its title or the `fixes-trunk` label that is tied to an open
+  red-trunk request (by its `Request:`/`Part of:` line, title id, or branch name, so an ordinary PR cannot bypass a hold
+  just by adding `[fixes-trunk]`, w11438); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
 - Merging is never blocked. The hold cancels and holds CI only; it never touches branch protection or merge queues.
 
 - One other pull request run goes through as a **probe** (w10270, `pickProbe`): created after the newest failure, one
@@ -1921,9 +1923,12 @@ The runbook, in order:
    the green and near-green ffu PRs"). Before the first merge it calls `ci_hold` with `mode: "mass-merge"`, `repo`,
    `request` (the batch request) and `why` (the operator's words quoted), in the operator's own turn or with `words`.
    The tool answers "Started mass merge wNNNN.hN … Held now: …".
-3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo, as under any hold. It cancels
-   every queued or running PR run except the batch request's own gates, and cancels the trunk's own runs (ffu: `ci`,
-   `mainhash` and `culprit` on `main`) started after the hold. Releases are never touched.
+3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo except recognised trunk repairs
+   (w11438). It cancels every queued or running PR run except the batch request's own gates and recognised trunk repairs
+   (linked to an open red-trunk request, a revert branch, or marked `[fixes-trunk]` / `fixes-trunk` label and tied to an
+   open red-trunk request, a blamed merged-in-batch request, or the batch request itself while its trunk check is red),
+   and cancels the trunk's own runs (ffu: `ci`, `mainhash` and `culprit` on `main`) started after the hold. Releases are
+   never touched.
 4. **Batch worker**: merges the batch oldest first, with `gh pr merge --merge` (not `ff-pr merge`, which waits for
    green CI that is now cancelled). It skips any PR that conflicts and lists it. A batch worker never merges a second
    batch under the same hold.
@@ -1935,8 +1940,11 @@ The runbook, in order:
    waking at merge time (w11362): its worker does not queue for a build slot to re-test `main` alone.
 7. **Batch worker** (or a worker the orchestrator files): if the trunk check fails, FF Factory wakes only the merged PR
    workers whose PR or tests the failure points to (their PR files, failing test names, or explicit PR blame); the other
-   merged PRs keep waiting until the trunk is green. The batch worker (or blamed workers) fixes the trunk in a pull
-   request titled with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
+   merged PRs keep waiting until the trunk is green. The batch worker (or blamed workers, or a red-trunk request's
+   worker) fixes the trunk in a pull request titled with `[fixes-trunk]` (or with the `fixes-trunk` label) tied to that
+   request. That PR's CI runs through the mass merge hold on the same terms as a trunk-red hold (w11438), and if a PR
+   becomes a recognised repair only after its CI run was already cancelled, FF Factory's CI queue restarts its CI
+   automatically even while the hold is active. It merges on green. Repeat until the check passes.
 8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk, unmerged held PRs are woken once, a
    minute apart, to run `ff-pr push --merge-base`, while merged-in-batch PRs keep waiting until the full trunk check
    passes. When the full trunk check passes, FF Factory wakes each merged PR's worker once with the passing trunk commit
@@ -2037,8 +2045,10 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   - *Instant-off switch:* config key `ciOnceGreenFirst` (owner-only, read live): `"on"` (default) or `"off"`, the rules before.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
-- **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue there: it holds back
-  and admits nothing while the hold does its own cancels and give-backs.
+- **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue for ordinary PRs (it
+  holds back and admits none while the hold does its own cancels and give-backs), except that a recognised trunk repair
+  whose CI run was cancelled (e.g. before it was linked to its red-trunk request) is still admitted and restarted
+  automatically by the queue, hold or no hold (w11438).
 - **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
   before. Once the queue's looks have failed for an hour with no good one between (GitHub refusing it; `QUEUE_STALE_MS`,
   w10845), a held-back wait reads as a plain cancel again, and its worker is woken to re-run it. A slow look is not a

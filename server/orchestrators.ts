@@ -6999,6 +6999,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const activeRed = this.allCiHolds().filter(({ h }) => !h.cleared && h.kind === 'trunk-red' && h.repo.toLowerCase() === r);
     const activeFixReqs = new Set(activeRed.map(({ h }) => h.trunk?.fixRequest).filter((x): x is string => !!x));
     for (const { h } of activeRed) if (h.trunk?.fixPr) prs.add(h.trunk.fixPr);
+    // w11438: requests blamed by an active red mass-merge trunk check are also fixing a red trunk.
+    for (const { h } of this.allCiHolds()) {
+      if (h.kind === 'mass-merge' && h.repo.toLowerCase() === r && h.trunkCheck?.state === 'red') {
+        for (const id of h.trunkCheck.blamedRequests ?? []) activeFixReqs.add(id);
+      }
+    }
     const repoMatches = (w: WorkItem) => {
       if (w.repo) return w.repo.toLowerCase() === r;
       // Without w.repo, check if its gates or PRs reference another repo exclusively; if any matches r or none set, allow.
@@ -7025,7 +7031,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       requestIds.add(w.id);
       queue.push(w);
     };
-    for (const w of this.store.work.values()) if (isRedTrunkTracker(w)) addWork(w);
+    for (const w of this.store.openWork.values()) if (isRedTrunkTracker(w)) addWork(w);
     // Walk up to 3 hops of `request` / `pr` / `ci` gates and `relatedIds` linked to an open red-trunk tracker
     // (including reverse links from open frantic requests whose relatedIds/notes/brief cite a red-trunk tracker).
     for (let depth = 0; depth < 3 && queue.length; depth++) {
@@ -7047,7 +7053,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           if (target && !workClosed(target) && repoMatches(target)) addWork(target);
         }
       }
-      for (const cand of this.store.work.values()) {
+      for (const cand of this.store.openWork.values()) {
         if (seen.has(cand.id) || workClosed(cand) || cand.priority !== 'frantic' || !repoMatches(cand)) continue;
         if ((cand.relatedIds ?? []).some((rid) => batchIds.has(rid.toLowerCase()))) {
           addWork(cand);
@@ -7199,6 +7205,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** w10234: PR numbers linked to a trunk-red hold's fix request OR any open red-main fix in `h.repo` (never cancelled/held). */
   trunkFixPrs(h: CiHold): number[] {
     const out = new Set<number>([...this.openRedMainFixes(h.repo).prs, ...this.holdFixPrs(h)]);
+    return [...out];
+  }
+
+  /** w11438: open request ids fixing a red trunk in `h.repo` (plus the mass-merge holder when its trunk check is red). */
+  trunkFixRequests(h: CiHold): string[] {
+    const out = new Set<string>(this.openRedMainFixes(h.repo).requestIds);
+    if (h.trunk?.fixRequest) {
+      const w = this.store.work.get(h.trunk.fixRequest);
+      if (w && !workClosed(w)) out.add(w.id);
+    }
+    if (h.kind === 'mass-merge' && h.trunkCheck?.state === 'red') {
+      const holder = this.store.work.get(holderOf(h));
+      if (holder && !workClosed(holder)) out.add(holder.id);
+    }
     return [...out];
   }
 
@@ -7447,7 +7467,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
-    const trunkFixPrSet = h.kind === 'trunk-red' ? new Set(this.trunkFixPrs(h)) : undefined;
+    const exemptTrunkFixes = h.kind === 'trunk-red' || h.kind === 'mass-merge';
+    const trunkFixPrSet = exemptTrunkFixes ? new Set(this.trunkFixPrs(h)) : undefined;
     // w10866: one for the requests up to the next one held, whose changed waits and history are read again.
     let facts = this.trunkFixFacts(h.repo);
     const holdsById = new Map(this.allCiHolds().map((x) => [x.h.id, x.h]));
@@ -7455,8 +7476,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (w.status !== 'blocked' || !w.blocked) continue;
       // The request the hold serves runs its own CI (its PRs are the ones going first; a stand-in gate on them would park it).
       if (w.id === holderOf(h)) continue;
-      // w10234: a trunk-red hold never holds a request fixing a failure on trunk (or its PRs), whatever test the hold is about.
-      if (h.kind === 'trunk-red' && this.isTrunkFixWork(w, h.repo, undefined, undefined, facts)) continue;
+      // w10234 / w11438: neither a trunk-red hold nor a mass-merge hold ever holds a request fixing a failure on trunk (or its PRs).
+      if (exemptTrunkFixes && this.isTrunkFixWork(w, h.repo, undefined, undefined, facts)) continue;
       // One kept by another hold (one still giving its waits back, or of another repo) is left to it: one record a request.
       // w11362: when a new active hold starts on the same repo, adopt unmerged waiters still sitting in an older cleared
       // hold's stagger queue so they stay held under the new hold (and if merged in the new batch, wait on its trunk check).
@@ -7478,7 +7499,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         continue;
       }
       const gates = gatesOf(w);
-      if (h.kind === 'trunk-red' && gates.some((g) => g.kind === 'ci' && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && trunkFixPrSet?.has(numOfRef(g.ref) ?? -1))))) continue;
+      if (exemptTrunkFixes && gates.some((g) => g.kind === 'ci' && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && trunkFixPrSet?.has(numOfRef(g.ref) ?? -1))))) continue;
       // A worker's waits are set aside only when its whole wait is CI in the repo, every one caught (`only`): a stand-in beside
       // another gate of the same worker would keep that gate's clearing (a failure) from waking it. One that waits on more is
       // woken as ever, and told of the hold (heldNote); so is one whose CI already failed on another gate (failedBeside).
@@ -7541,6 +7562,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | 'merged' | undefined = () => undefined, at?: number, cancelIdOf?: (g: WorkBlocker) => string | undefined): [string, string][] {
     const did: [string, string][] = [];
     const nowIso = new Date(at ?? this.now().getTime()).toISOString();
+    const holdsById = new Map(this.allCiHolds().map((x) => [x.h.id, x.h]));
+    const factsByRepo = new Map<string, TrunkFixFacts>();
+    const isNowTrunkFix = (w: WorkItem, holdId: string): boolean => {
+      const h = holdsById.get(holdId);
+      if (!h || (h.kind !== 'trunk-red' && h.kind !== 'mass-merge')) return false;
+      const r = h.repo.toLowerCase();
+      let facts = factsByRepo.get(r);
+      if (!facts) {
+        facts = this.trunkFixFacts(h.repo);
+        factsByRepo.set(r, facts);
+      }
+      if (this.isTrunkFixWork(w, h.repo, undefined, undefined, facts)) return true;
+      return (w.ciHeld?.gates ?? []).some((g) => g.kind === 'ci' && !g.massMerged && (isRevertBranch(g.mergeOnGreen?.headRef) || (g.ref && facts!.fixes().prs.has(numOfRef(g.ref) ?? -1))));
+    };
     for (const w of [...this.store.openWork.values()]) {
       const c = w.ciHeld;
       if (!c || w.status !== 'blocked' || !w.blocked) continue;
@@ -7577,7 +7612,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         }
       }
       if (changed) this.store.putWork(w);
-      const ready = (g: WorkBlocker) => g.kind === 'ci' && !!g.ref && wouldWake(w, g);
+      const trunkFixNow = isNowTrunkFix(w, c.hold);
+      const ready = (g: WorkBlocker) => g.kind === 'ci' && !!g.ref && (wouldWake(w, g) || (trunkFixNow && !g.massMerged));
       const gates = gatesOf(w);
       const setters = [...new Set(c.gates.filter(ready).map((g) => g.by))].filter((by) => gates.some((g) => g.ciHold === c.hold && g.by === by));
       if (!setters.length) continue;
@@ -7588,7 +7624,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.ciHeld = rest.length ? { ...c, gates: rest } : undefined;
       w.blocked = next[0];
       w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
-      const why = `CI hold ${c.hold}: its CI on ${back.map((g) => g.ref).join(', ')} finished or changed while held (not only cancelled): its wait is back now, as without a hold`;
+      const why = trunkFixNow
+        ? `CI hold ${c.hold}: ${w.id} is a recognised trunk repair; its CI wait on ${back.map((g) => g.ref).join(', ')} is released from the hold so its CI runs immediately`
+        : `CI hold ${c.hold}: its CI on ${back.map((g) => g.ref).join(', ')} finished or changed while held (not only cancelled): its wait is back now, as without a hold`;
       this.stamp(w, why);
       this.store.putWork(w);
       did.push([w.id, why]);

@@ -14,7 +14,7 @@ import type { Runner } from './githubTokens.ts';
 import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
 import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
 import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, commitTouchesFile, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
-import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, isFix, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, hasFixMark, isFix, isRevertBranch, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, prMatchesFixRequest, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
@@ -43,6 +43,8 @@ export interface TrunkHoldsLedger {
   ensureTrunkFix?: (h: CiHold, c: RepoCi) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
   /** w10234: PR numbers currently linked to any open red-main fix in h.repo (never cancelled or held). */
   trunkFixPrs?: (h: CiHold) => number[];
+  /** w11438: open request ids fixing a red trunk in h.repo (ties `[fixes-trunk]` PRs to an open red-main request before they are linked). */
+  trunkFixRequests?: (h: CiHold) => string[];
   /** w10234: PR numbers linked to this hold's own fixRequest/fixPr, or to a request naming its test (w10270): their merge clears it. */
   holdFixPrs?: (h: Pick<CiHold, 'repo' | 'trunk'>) => number[];
   /** w10270: raise or file one fix request for a test that fails now and then (no hold is set for it). */
@@ -74,8 +76,8 @@ export class TrunkWatch {
   private lastLook = new Map<string, number>();
   /** run id → its first build error, or null: not a build break (read once a run). */
   private read = new Map<number, BuildFailure | null>();
-  /** `${repo}#${pr}@${head}` → whether that pull request is the trunk's fix (it changes the broken file or is marked). */
-  private fixes = new Map<string, boolean>();
+  /** `${repo}#${pr}@${head}` → cached PR facts read for hold-bypass checks (`through`). */
+  private prFixFacts = new Map<string, { files: string[]; labels: string[]; title: string; body?: string; head?: string; branch?: string }>();
   /** w10234: run id → GitHub Actions created_at ISO (cached so each run is fetched at most once). */
   private runCreated = new Map<number, string>();
   /** w10270: whether a trunk commit's or a pull request head's diff names a test, by `<commit or pr@head> <test>` (read once). */
@@ -784,6 +786,13 @@ export class TrunkWatch {
       }
       const reasons = blameMergedPr(failed, { number: w.pr, files: info?.files ?? [], title: info?.title ?? '' }, { title: w.title, brief: w.brief });
       if (!reasons.length) continue;
+      if (h.trunkCheck) {
+        const prev = h.trunkCheck.blamedRequests ?? [];
+        if (!prev.includes(w.id)) {
+          h.trunkCheck.blamedRequests = [...prev, w.id].slice(-50);
+          this.d.ledger.saveCiHold(h);
+        }
+      }
       this.d.ledger.wakeMassMergeBlamed?.(h.id, w.id, massMergeRedText(h, c.trunk, w.ref, failed, reasons, w.hadMergeOnGreen));
       woke++;
       this.log(`${h.id}: ${c.trunk} check run ${failed.run} failed; woke blamed ${w.id} (${w.ref}: ${reasons[0]})`);
@@ -791,19 +800,36 @@ export class TrunkWatch {
     if (!woke) this.log(`${h.id}: ${c.trunk} check run ${failed.run} failed (${failed.summary}); 0 of ${waiters.length} merged PRs matched, all keep waiting`);
   }
 
-  private async through(gh: Runner, c: RepoCi, h: CiHold, r: ActionsRun, own: ReadonlySet<number>): Promise<boolean> {
+  private async through(gh: Runner, c: RepoCi, h: CiHold, r: ActionsRun, own: ReadonlySet<number>, fixReqs: ReadonlySet<string> | undefined): Promise<boolean> {
     const n = prOfRun(r);
     if (n === undefined) return false;
     if (own.has(n)) return true;
-    if (h.kind !== 'trunk-red' || !h.trunk) return false;
+    if (isRevertBranch(r.head_branch)) return true;
+    if (h.kind !== 'trunk-red' && h.kind !== 'mass-merge') return false;
+    if (h.kind === 'trunk-red' && !h.trunk) return false;
+    // w11438: a `[fixes-trunk]` PR passes through a mass-merge hold on the same terms as a trunk-red hold, tied to an
+    // open red-main request so an ordinary PR cannot bypass a hold just by putting `[fixes-trunk]` in its title. When
+    // no open red-main request exists during a mass-merge hold, skip the PR read altogether.
+    if (h.kind === 'mass-merge' && fixReqs && fixReqs.size === 0) return false;
     const key = `${c.repo}#${n}@${r.head_sha ?? ''}`;
-    if (!this.fixes.has(key)) {
+    if (!this.prFixFacts.has(key)) {
       // Unreadable: let it run (a fix held by a failed read would keep the trunk broken).
-      const fix = await prFacts(gh, c, n).then((p) => isFix(h.trunk!, p), () => true);
-      this.fixes.set(key, fix);
-      if (this.fixes.size > 2000) this.fixes = new Map([...this.fixes].slice(-1000));
+      const facts = await prFacts(gh, c, n).catch(() => null);
+      if (facts === null) return true;
+      this.prFixFacts.set(key, facts);
+      if (this.prFixFacts.size > 2000) this.prFixFacts = new Map([...this.prFixFacts].slice(-1000));
     }
-    return this.fixes.get(key)!;
+    const p = this.prFixFacts.get(key)!;
+    const branch = p.branch ?? r.head_branch;
+    if (isRevertBranch(branch)) return true;
+    if (h.kind === 'trunk-red' && h.trunk) {
+      if (h.trunk.fixPr && n === h.trunk.fixPr) return true;
+      if (h.trunk.file && p.files.some((f) => f.replace(/\\/g, '/') === h.trunk!.file)) return true;
+      if (!hasFixMark(p)) return false;
+      return fixReqs ? prMatchesFixRequest({ body: p.body, title: p.title, branch }, fixReqs) : true;
+    }
+    if (!hasFixMark(p)) return false;
+    return fixReqs ? prMatchesFixRequest({ body: p.body, title: p.title, branch }, fixReqs) : true;
   }
 
   private async cancel(gh: Runner, c: RepoCi, holds: CiHold[]) {
@@ -811,8 +837,9 @@ export class TrunkWatch {
     const done = new Set<number>();
     for (const h of holds) {
       const own = new Set([...h.prs, ...this.d.ledger.ciHoldThrough(h), ...(this.d.ledger.trunkFixPrs?.(h) ?? [])]);
+      const fixReqs = this.d.ledger.trunkFixRequests ? new Set(this.d.ledger.trunkFixRequests(h).map((id) => id.toLowerCase())) : undefined;
       const pass = new Set<number>();
-      for (const r of runs) if (r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow && (await this.through(gh, c, h, r, own))) pass.add(r.id);
+      for (const r of runs) if (r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow && (await this.through(gh, c, h, r, own, fixReqs))) pass.add(r.id);
       const plan = cancelPlan(h, c, runs, () => false);
       // w10270: a trunk-red hold lets one other run through, to see whether the trunk is still broken. Never beside a mass merge.
       if (h.kind === 'trunk-red' && h.trunk && holds.length === 1) {
