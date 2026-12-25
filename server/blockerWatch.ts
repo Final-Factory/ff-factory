@@ -213,11 +213,11 @@ export class BlockerWatch {
   /** w1094: since when this portal has read each pull request's checks as finished. */
   private readonly ciDoneAt = new Map<string, number>();
   /**
-   * w7945 (reviews 8, 9): when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head and the
-   * cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel set
-   * after that by the same setter (the worker read the log and blocked again, as its note says) is held like any cancel.
-   * A re-run (a new attempt, or the reading seen running) is a new cancel, and wakes again. In memory: after a portal
-   * restart such a re-blocked wait wakes its worker once more.
+   * w7945 (reviews 8, 9) / w11371: when each ranLong cancel was first read on a wait, keyed by who set the wait, ref@head
+   * and the cancel itself (cancelId: its runs and attempts). Its worker is woken for it once; a CI wait on that same cancel
+   * set after that by the same setter (the worker read the log and blocked again, as its note says) is held like any cancel.
+   * A re-run (a new attempt, or the reading seen running) is a new cancel, and wakes again. Persisted in store.settings.ranLongSeen
+   * so a portal restart during a hold never re-wakes already-held or re-blocked waits.
    */
   private readonly ranLongSeen = new Map<string, number>();
   /** w1094: requests the sweep has said are still Blocked on finished CI ("<id>@<ref>"), so it says each once. */
@@ -258,6 +258,12 @@ export class BlockerWatch {
 
   constructor(d: BlockerWatchDeps) {
     this.d = d;
+    const saved = d.store.settings?.ranLongSeen;
+    if (saved) {
+      for (const [k, v] of Object.entries(saved)) {
+        if (typeof v === 'number' && Number.isFinite(v)) this.ranLongSeen.set(k, v);
+      }
+    }
   }
 
   private now() {
@@ -667,20 +673,49 @@ export class BlockerWatch {
       const heldFacts = this.facts(ci, pr, health);
       const tickNow = this.now();
       const seenKey = (g: WorkBlocker, r: CiState) => `${g.by}|${ciKey(g.ref!, g.head)}|${r.cancelId ?? r.text}`;
+      let ranLongDirty = false;
       for (const w of blocked) {
-        for (const g of [...gatesOf(w), ...(w.ciHeld?.gates ?? [])]) {
+        for (const g of w.ciHeld?.gates ?? []) {
           const r = g.kind === 'ci' && g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
-          if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(seenKey(g, r))) this.ranLongSeen.set(seenKey(g, r), tickNow);
+          if (!r?.done || !r.cancelled || !r.ranLong) continue;
+          const k = seenKey(g, r);
+          const cid = r.cancelId ?? r.text;
+          // w11371: a gate already held as heldCancelled for this cancelId (or legacy heldCancelled with no heldCancelId yet)
+          // was already caught before a restart: seed ranLongSeen strictly before g.at so it stays held across restarts.
+          if (g.heldCancelled && (!g.heldCancelId || g.heldCancelId === cid)) {
+            const beforeAt = Math.min(tickNow, (Date.parse(g.at) || tickNow) - 1);
+            const cur = this.ranLongSeen.get(k);
+            if (cur === undefined || cur > beforeAt) {
+              this.ranLongSeen.set(k, beforeAt);
+              ranLongDirty = true;
+            }
+          } else if (!this.ranLongSeen.has(k)) {
+            this.ranLongSeen.set(k, tickNow);
+            ranLongDirty = true;
+          }
+        }
+        for (const g of gatesOf(w)) {
+          const r = g.kind === 'ci' && g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+          if (r?.done && r.cancelled && r.ranLong && !this.ranLongSeen.has(seenKey(g, r))) {
+            this.ranLongSeen.set(seenKey(g, r), tickNow);
+            ranLongDirty = true;
+          }
         }
       }
       for (const [key, t] of this.ranLongSeen) {
         const r = ci.get(key.split('|')[1]);
-        if (tickNow - t > 86_400_000 || (r && !r.done)) this.ranLongSeen.delete(key);
+        if (tickNow - t > 86_400_000 || (r && !r.done)) {
+          this.ranLongSeen.delete(key);
+          ranLongDirty = true;
+        }
       }
-      // A ranLong cancel is held only for a wait its setter set after it was first read on one of theirs (woken once already).
+      if (ranLongDirty) this.d.store.putSettings?.({ ranLongSeen: Object.fromEntries(this.ranLongSeen) });
+      // A ranLong cancel is held only for a wait its setter set after it was first read on one of theirs (woken once already),
+      // or a wait already held in w.ciHeld as heldCancelled for the same cancelId (w11371: survives portal restarts).
       const heldCancel = (r: CiState | undefined, g: WorkBlocker) => {
         if (!r?.done || !r.cancelled) return false;
         if (!r.ranLong) return true;
+        if (g.heldCancelled && (!g.heldCancelId || g.heldCancelId === (r.cancelId ?? r.text))) return true;
         const seen = g.ref ? this.ranLongSeen.get(seenKey(g, r)) : undefined;
         // Strictly after: a wait given back in this look (its `at` is now) is not caught again in it.
         return seen !== undefined && (Date.parse(g.at) || 0) > seen;
@@ -703,9 +738,13 @@ export class BlockerWatch {
         if (isMergedCi(r, hl)) return 'merged';
         return heldCancel(r, g) ? 'cancelled' : r && !r.done && !r.none ? 'running' : undefined;
       };
+      const cancelIdOf = (g: WorkBlocker): string | undefined => {
+        const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+        return r?.done && r.cancelled ? (r.cancelId ?? r.text) : undefined;
+      };
       // This look's clock (review 10): a wait given back now is stamped tickNow, never a later millisecond that heldCancel
       // would take for a re-block after the cancel was seen.
-      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow) ?? []) did.set(id, why);
+      for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow, cancelIdOf) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
       // A pull request that conflicts or closed unmerged is not caught: its verdict wakes its worker with what to do.
       // w11362: a PR merged during an active mass-merge hold is passed as `{ done: true, merged: true }` so ciHoldCatch holds it on the trunk check.
