@@ -2601,7 +2601,7 @@ takes such work".
     lists at that moment. So the branch may move on elsewhere, and a change it took back, or a forced branch, is compared again
     (but not a deletion whose file came back under another name: no content is at stake).
     "It is in there" is not kept when the branch has a changed file under another name; "it is not" is worked out again after 7 days;
-    what git could not tell, and a commit with several merge bases, is never kept. The daemon keeps the last 5,000 used in `compared-with-trunk.txt`, beside
+    what git could not tell, and a commit with several merge bases, is never kept. The daemon keeps the last 5,000 in `compared-with-trunk.txt`, beside
     `saved-on-github.txt`. After a change to the comparison itself, change `RULE` there, which voids the older answers.
     A check that ran out of time but compared a commit for the first time says "asked again later", as when GitHub is still to be asked.
     Which of the clone's refs hold a commit GitHub is asked about is read from one list of its commits, not with `for-each-ref --contains`, which took 3 s for each of them in a clone with 3,000 branches.

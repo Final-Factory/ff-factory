@@ -216,7 +216,8 @@ test('w11527: a file mode or a submodule that the default branch took back count
   mode(c.repo, '+');
   sh(c.repo, 'checkout', '-q', '-f', '-b', 'module', 'origin/main');
   module(c.repo, '2'.repeat(40));
-  sh(c.repo, 'checkout', '-q', '-f', 'main');
+  // Where .gitmodules is, so that its `ignore = all` applies.
+  sh(c.repo, 'checkout', '-q', '-f', '--detach', 'origin/main');
   mode(c.full, '+');
   module(c.full, '2'.repeat(40));
   push();
@@ -248,6 +249,33 @@ test('w11527: a commit with several merge bases is compared each time', async (t
     const r = await c.check();
     assert.deepEqual([r.found, r.compared], ['', [sha]]);
   }
+});
+
+test('w11527: a check that only compared again what moved does not say it is asked again later', async (t) => {
+  const c = folder(t);
+  for (const n of [1, 2, 3, 4]) c.branch(`b${n}`, { f: `${n}\n` });
+  const now = performance.now.bind(performance);
+  let ahead = 0;
+  t.mock.method(performance, 'now', () => now() + ahead);
+  c.atSecond(() => (ahead += 60 * 60_000));
+  const said: boolean[] = [];
+  for (let i = 0; i < 2; i++) {
+    c.trunk({ f: `trunk ${i}\n` });
+    const { found } = await c.check(performance.now() + 30 * 60_000);
+    assert.match(found, /ran out of time before it had seen to every commit/);
+    said.push(found.includes(GITHUB_LATER));
+  }
+  assert.deepEqual(said, [true, false]);
+});
+
+test('w11527: a damaged ref does not keep the others from being read', async (t) => {
+  const c = folder(t);
+  const sha = c.branch('w900-b', { f: '1\n' });
+  fs.writeFileSync(path.join(c.repo, '.git/refs/remotes/origin/w1'), '');
+  await c.check(undefined, async () => ({ status: 200, body: [] }));
+  const list = c.ran.find((a) => a.includes('rev-list') && a.includes('--parents') && a.includes('--branches') && a.includes('--remotes'));
+  assert.ok(list);
+  assert.ok(sh(c.repo, ...list.slice(list.indexOf('rev-list'))).includes(sha));
 });
 
 test('w11527: which branches hold a commit GitHub is asked about is read once for all of them', async (t) => {

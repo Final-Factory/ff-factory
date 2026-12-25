@@ -234,7 +234,7 @@ function refsHolding(repo: string, git: GitRun): RefsWith {
   const read = async (): Promise<{ rows: { tip: string; row: string }[]; children: Map<string, string[]> }> => {
     const kinds = ['refs/heads', 'refs/remotes', SCANNED];
     const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname) %(upstream)', ...kinds]);
-    const all = await git(repo, ['rev-list', '--parents', '--branches', '--remotes', `--glob=${SCANNED}*`], { GIT_NO_LAZY_FETCH: '1' });
+    const all = await git(repo, ['rev-list', '--ignore-missing', '--parents', '--branches', '--remotes', `--glob=${SCANNED}*`], { GIT_NO_LAZY_FETCH: '1' });
     const children = new Map<string, string[]>();
     if (refs.code !== 0 || all.code !== 0) return { rows: [], children };
     for (const l of lines(all.stdout)) {
