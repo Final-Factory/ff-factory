@@ -13,8 +13,8 @@
 import type { Runner } from './githubTokens.ts';
 import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
 import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
-import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
-import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, isFix, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, commitTouchesFile, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
+import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, isFix, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
@@ -201,6 +201,13 @@ export class TrunkWatch {
         }
         this.d.ledger.putRepoCiHold(red);
         this.log(trunkHoldLine(red));
+        // w11447: check once more against the trunk's tip right after setting a hold; clear at once if the fix is already in.
+        const alreadyWhy = await this.clearIfFixedOnTip(gh, c, red, now);
+        if (alreadyWhy) {
+          this.d.ledger.clearCiHold(red, alreadyWhy);
+          this.log(`cleared ${red.id}: ${alreadyWhy}`);
+          red = undefined;
+        }
       }
     }
     // 3. Mass merge: its trunk check, and its clearing (also keeps watching a built-only cleared hold until a full green run or hold end, even if 0 merged PRs remain).
@@ -282,9 +289,22 @@ export class TrunkWatch {
   }
 
   /**
-   * w10270: the newest fix of a break that is on the trunk since it began: a merged pull request linked to it
-   * (holdFixPrs), or, for a test, a trunk commit whose diff names the test. By when it landed, so a request's older merged
-   * pull requests never read as this break's fix.
+   * w11447: whether failure `f` ran on a trunk that already contains `commit` (a newer change to the failing test's file or
+   * a merged `[fixes-trunk]` fix for it). Uses git ancestry when `f.base` and `commit.sha` are known, else compares the
+   * run's creation time (`failMs`) against when `commit` landed on the trunk (`commit.ms`).
+   */
+  private async failureContains(gh: Runner, c: RepoCi, f: TestFailure, failMs: number, commit: { sha?: string; ms: number }): Promise<boolean> {
+    if (f.base && commit.sha) {
+      const has = await commitContains(gh, c, commit.sha, f.base).catch(() => undefined);
+      if (has !== undefined) return has;
+    }
+    return failMs > commit.ms;
+  }
+
+  /**
+   * w10270, w11447: the newest fix of a break that is on the trunk since it began: a merged pull request linked to it
+   * (holdFixPrs), a trunk commit whose diff names the test, or a merged `[fixes-trunk]` commit on the trunk whose message or
+   * changed files match the break. By when it landed on the trunk, so older merged pull requests never read as this break's fix.
    */
   private async landedFix(gh: Runner, c: RepoCi, brk: TrunkBreak, fixPrs: readonly number[]): Promise<{ ms: number; sha?: string; pr?: number } | undefined> {
     const since = Date.parse(brk.since ?? '') || 0;
@@ -294,14 +314,61 @@ export class TrunkWatch {
       const ms = Date.parse(m?.mergedAt ?? '') || 0;
       if (m?.merged && ms > since && ms > (best?.ms ?? 0)) best = { ms, pr, ...(m.sha ? { sha: m.sha } : {}) };
     }
-    const word = testNameNeedles(brk.test).shortName;
-    if (word.length < 6 || !since) return best;
+    const { shortName: word, modName } = testNameNeedles(brk.test);
+    const fileNorm = brk.file ? brk.file.replace(/\\/g, '/') : '';
+    if (!since || (word.length < 6 && !fileNorm)) return best;
     for (const k of (await trunkCommits(gh, c, new Date(since).toISOString()).catch(() => [])).slice(0, 40)) {
       const ms = Date.parse(k.date) || 0;
       if (ms <= Math.max(since, best?.ms ?? 0)) break;
-      if (await this.diffNames(k.sha, word, () => commitNames(gh, c, k.sha, word))) return { ms, sha: k.sha };
+      const msg = (k.message ?? '').toLowerCase();
+      const isMarked = msg.includes(`[${FIX_MARK}]`);
+      const prNum = isMarked ? Number(/merge pull request #(\d+)/i.exec(k.message ?? '')?.[1] ?? 0) || undefined : undefined;
+      if (isMarked) {
+        if ((word.length >= 6 && msg.includes(word)) || (modName.length >= 6 && msg.includes(modName)) || (fileNorm && msg.includes(fileNorm.toLowerCase()))) {
+          return { ms, sha: k.sha, ...(prNum ? { pr: prNum } : {}) };
+        }
+        if (fileNorm && (await this.diffNames(k.sha, `file:${fileNorm}`, () => commitTouchesFile(gh, c, k.sha, fileNorm)))) {
+          return { ms, sha: k.sha, ...(prNum ? { pr: prNum } : {}) };
+        }
+      }
+      if (word.length >= 6 && (await this.diffNames(k.sha, word, () => commitNames(gh, c, k.sha, word)))) {
+        return { ms, sha: k.sha, ...(prNum ? { pr: prNum } : {}) };
+      }
     }
     return best;
+  }
+
+  /**
+   * w11447: check a trunk-red hold against the trunk's tip for a fix already landed (file change or merged `[fixes-trunk]`
+   * fix after the failing runs) and return the clearing reason if so. Used both right when a hold is set and inside trunkFacts.
+   */
+  private async tipFixFacts(gh: Runner, c: RepoCi, h: CiHold, tip: string | undefined, fixPrs: readonly number[]): Promise<{ fixMerged?: { pr?: number; sha?: string }; fileFixedOnTrunk?: { file: string; sha: string; date: string } }> {
+    const brk = h.trunk;
+    if (!brk) return {};
+    const base = brk.bases[brk.bases.length - 1];
+    const failAfterMs = Date.parse(brk.latestFailAt ?? brk.since ?? h.at) || 0;
+    const landed = await this.landedFix(gh, c, brk, fixPrs);
+    const baseLacksFix = !!(landed?.sha && base && base !== tip && !(await commitContains(gh, c, landed.sha, base).catch(() => true)));
+    const fixMerged = landed && (landed.ms > failAfterMs || baseLacksFix) ? { ...(landed.pr ? { pr: landed.pr } : {}), ...(landed.sha ? { sha: landed.sha } : {}) } : undefined;
+    let fileFixedOnTrunk: { file: string; sha: string; date: string } | undefined;
+    if (brk.file) {
+      const latest = await latestFileCommit(gh, c, brk.file).catch(() => undefined);
+      const latestMs = latest ? (Date.parse(latest.date) || 0) : 0;
+      const baseLacksLatest = !!(latest && base && base !== tip && !(await commitContains(gh, c, latest.sha, base).catch(() => true)));
+      if (latest && (latestMs > failAfterMs || baseLacksLatest)) {
+        fileFixedOnTrunk = { file: brk.file, sha: latest.sha, date: latest.date };
+      }
+    }
+    return { ...(fixMerged ? { fixMerged } : {}), ...(fileFixedOnTrunk ? { fileFixedOnTrunk } : {}) };
+  }
+
+  private async clearIfFixedOnTip(gh: Runner, c: RepoCi, h: CiHold, now: number): Promise<string | undefined> {
+    if (!h.trunk) return undefined;
+    const tip = await trunkTip(gh, c).catch(() => undefined);
+    const fixPrs = [...new Set([...(h.trunk.fixPr ? [h.trunk.fixPr] : []), ...(this.d.ledger.holdFixPrs?.(h) ?? [])])];
+    const tipFix = await this.tipFixFacts(gh, c, h, tip, fixPrs);
+    if (!tipFix.fixMerged && !tipFix.fileFixedOnTrunk) return undefined;
+    return trunkHoldClears(h, { now, ...(tip ? { tip } : {}), ...tipFix });
   }
 
   /**
@@ -367,18 +434,20 @@ export class TrunkWatch {
       if (times.length) Object.assign(b, { since: new Date(Math.min(...times)).toISOString(), latestFailAt: new Date(Math.max(...times)).toISOString() });
       return b;
     };
+    const latestMs = latest ? (Date.parse(latest.date) || 0) : 0;
     let current: TestFailure[] = [];
     for (const f of mine) {
       if (minTestAtMs && ms(f) <= minTestAtMs) continue;
-      if (latest && f.base && !(await commitContains(gh, c, latest.sha, f.base).catch(() => true))) continue;
-      if (latest && !f.base && ms(f) < (Date.parse(latest.date) || 0)) continue;
+      if (latest && !(await this.failureContains(gh, c, f, ms(f), { sha: latest.sha, ms: latestMs }))) continue;
       current.push(f);
     }
     let brk = detect(current);
     const fixPrs = brk ? (this.d.ledger.holdFixPrs?.({ repo: c.repo, trunk: brk }) ?? []) : [];
     const fix = brk ? await this.landedFix(gh, c, brk, fixPrs) : undefined;
     if (fix) {
-      current = current.filter((f) => ms(f) > fix.ms);
+      const kept: TestFailure[] = [];
+      for (const f of current) if (await this.failureContains(gh, c, f, ms(f), fix)) kept.push(f);
+      current = kept;
       brk = detect(current);
     }
     if (!brk) {
@@ -538,24 +607,14 @@ export class TrunkWatch {
     const tip = await trunkTip(gh, c);
     const base = h.trunk?.bases[h.trunk.bases.length - 1];
     const changedSinceBase = base && base !== tip ? await changedFiles(gh, c, base, tip) : [];
-    // A fix that landed after the newest failing run was created (a run that failed later shows it did not fix it).
-    const failAfterMs = Date.parse(h.trunk?.latestFailAt ?? h.trunk?.since ?? h.at) || 0;
     const fixPrs = [...new Set([...(h.trunk?.fixPr ? [h.trunk.fixPr] : []), ...(this.d.ledger.holdFixPrs?.(h) ?? [])])];
-    const landed = h.trunk ? await this.landedFix(gh, c, h.trunk, fixPrs) : undefined;
-    const fixLanded = landed && landed.ms > failAfterMs ? { ...(landed.pr ? { pr: landed.pr } : {}), ...(landed.sha ? { sha: landed.sha } : {}) } : undefined;
-    // w10234: for test-break holds, also clear if trunk's tip passes the test or changed the broken file after the failing runs
+    // w10234, w11447: check against trunk's tip for a newer file change or merged `[fixes-trunk]` fix after the failing runs
     // (covers fixes that merged before the hold was set as well as after).
+    const { fixMerged: fixLanded, fileFixedOnTrunk } = await this.tipFixFacts(gh, c, h, tip, fixPrs);
     let testPassedOnTrunk: PassEvidence | undefined;
     let passes: TestPass[] = [];
     let ofFix: (p: TestPass) => boolean = () => false;
-    let fileFixedOnTrunk: { file: string; sha: string; date: string } | undefined;
     if (h.trunk?.kind === 'test' && h.trunk.test) {
-      if (h.trunk.file) {
-        const latest = await latestFileCommit(gh, c, h.trunk.file).catch(() => undefined);
-        if (latest && (Date.parse(latest.date) || 0) > failAfterMs) {
-          fileFixedOnTrunk = { file: h.trunk.file, sha: latest.sha, date: latest.date };
-        }
-      }
       const got = await this.passesOf(gh, c, h.trunk, h.trunk.since ?? h.at, fixPrs);
       passes = got.passes;
       ofFix = got.ofFix;
