@@ -247,6 +247,43 @@ async function heldBy(repo: string, git: GitRun, shas: string[], by: string[]): 
   return new Set(shas.filter((sha) => !lacks.has(sha)));
 }
 
+/**
+ * Which of `shas` a tip of `tips` holds, and which tip (the first of them that does), and those of `tips` the others lead down to, the newest first: read
+ * from one list of the clone's commits, where two calls for each commit took minutes (w11250: a bare clone with 149 unlisted
+ * branches). git confirms what is held. Undefined when git could not say.
+ */
+async function holders(repo: string, git: GitRun, shas: string[], tips: string[]): Promise<{ by: Map<string, string>; below: string[] } | undefined> {
+  const r = await git(repo, ['rev-list', '--parents', '--all'], { GIT_NO_LAZY_FETCH: '1' });
+  if (r.code !== 0) return undefined;
+  const parents = new Map<string, string[]>();
+  for (const l of lines(r.stdout)) {
+    const [sha, ...up] = l.split(' ');
+    parents.set(sha!, up);
+  }
+  if (!shas.every((sha) => parents.has(sha))) return undefined;
+  /** Marks what `from` leads down to and is not marked yet. */
+  const walk = (from: string, marked: Map<string, string>): void => {
+    const next = [from];
+    for (let sha = next.pop(); sha; sha = next.pop()) {
+      if (marked.has(sha) || !parents.has(sha)) continue;
+      marked.set(sha, from);
+      next.push(...parents.get(sha)!);
+    }
+  };
+  const under = new Map<string, string>();
+  for (const tip of tips) walk(tip, under);
+  const by = new Map(shas.flatMap((sha) => (under.has(sha) ? [[sha, under.get(sha)!] as const] : [])));
+  const held = [...by.keys()];
+  for (let i = 0; i < held.length; i += SHAS_AT_ONCE) {
+    const some = held.slice(i, i + SHAS_AT_ONCE);
+    if (!(await allHeldBy(repo, git, some, [...new Set(some.map((sha) => by.get(sha)!))]))) return undefined;
+  }
+  const above = new Map<string, string>();
+  for (const sha of shas) if (!by.has(sha)) walk(sha, above);
+  const known = new Set(tips);
+  return { by, below: [...parents.keys()].filter((sha) => above.has(sha) && known.has(sha)) };
+}
+
 /** Whether `by` holds all of `shas`. */
 async function allHeldBy(repo: string, git: GitRun, shas: string[], by: string[]): Promise<boolean> {
   const r = by.length ? await git(repo, ['rev-list', '--count', ...shas, '--not', ...by.slice(0, SHAS_AT_ONCE)], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
@@ -308,6 +345,7 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
  */
 export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Unsaved, walked = !!over): Promise<string[]> {
   const found: string[] = [];
+  const stores: Stores = new Map();
   const scan = scanRepos(dir);
   // `walked` goes with onlyHere, whose walk has no depth and finds the clones and unreadable folders itself.
   if (!walked) for (const d of scan.unsure) found.push(`${path.relative(dir, d) || '.'}: could not be searched to the end for clones (too deep or unreadable)`);
@@ -324,7 +362,7 @@ export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Uns
     const changed = !over ? entries : isEmptied(repo, entries) ? [] : await withoutLeftovers(repo, git, entries);
     if (changed.length) why.push(`${changed.length} uncommitted or untracked file(s)`);
     if (over) over.files = over.files.concat(changed.map((e) => path.join(path.relative(dir, repo), e.slice(3))));
-    if (!walked) why.push(...(await notOnRemotesNow(repo, git)));
+    if (!walked) why.push(...(await notOnRemotesNow(repo, git, undefined, stores)));
     const stash = await git(repo, ['stash', 'list']);
     if (stash.code !== 0) {
       why.push('its stashes could not be read');
@@ -445,10 +483,13 @@ const UNFINISHED = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_H
 /** Commits given to one git call: Windows takes 32,767 characters of command line. */
 const SHAS_AT_ONCE = 300;
 
+/** What a check has asked the remotes about already, by the git folder that a clone and its linked worktrees share. */
+type Stores = Map<string, Set<string>>;
+
 /** What of `repo` its network remotes do not have NOW, or []: commits, and what refs to anything else name (an annotated tag, a file). */
-async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promise<string[]> {
+async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved, stores?: Stores): Promise<string[]> {
   const texts: string[] = [];
-  const why = await commitsNotOnRemotes(repo, git, texts, over);
+  const why = await commitsNotOnRemotes(repo, git, texts, over, stores);
   // Apart from the commits: `over.made` dates those only.
   return [...(why ? [why] : []), ...(texts.length ? [`${texts.length} tag(s) with a text of their own, or refs to a file, its remotes do not have now: ${texts.slice(0, 5).join(', ')}`] : [])];
 }
@@ -460,7 +501,7 @@ async function notOnRemotesNow(repo: string, git: GitRun, over?: Unsaved): Promi
  * one (w11250: it may have been forced back since, or come from another store). Every ref of its own counts as work, as branches do.
  * `texts` gets the refs whose object is no commit and is on no remote: a saved commit does not save those (w11285).
  */
-async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], over?: Unsaved): Promise<string | undefined> {
+async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], over?: Unsaved, stores?: Stores): Promise<string | undefined> {
   const unread = 'its commits could not be compared with its remotes';
   const unchecked = (why: string): string => {
     if (over) over.unchecked = true;
@@ -472,6 +513,16 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
   const commits = await ownCommits(repo, git);
   const tracked = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/remotes']);
   if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !own || !commits || tracked.code !== 0) return unchecked(unread);
+  const all = [...new Set([...commits, ...(head.code === 0 ? [head.stdout.trim()] : [])])];
+  // A clone and its linked worktrees have the same refs: what was found there is said once, or was nothing.
+  const shared = stores && (await git(repo, ['rev-parse', '--git-common-dir']));
+  if (shared?.code === 0 && shared.stdout.trim()) {
+    const store = path.resolve(repo, shared.stdout.trim());
+    const was = stores!.get(store);
+    const here = [...all, ...own.map((x) => `${x.ref} ${x.object}`)];
+    if (was && here.every((x) => was.has(x))) return undefined;
+    stores!.set(store, new Set([...(was ?? []), ...here]));
+  }
   const listed = new Set<string>();
   const there: Listed[] = [];
   /** Each default branch as last fetched (`at`) and as listed now. */
@@ -500,7 +551,6 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     if (listed.has(r.object)) git.relied?.(repo, r.object);
     else texts.push(r.ref);
   }
-  const all = [...new Set([...commits, ...(head.code === 0 ? [head.stdout.trim()] : [])])];
   for (const sha of all) if (listed.has(sha)) git.relied?.(repo, sha);
   let mine = all.filter((sha) => !listed.has(sha));
   if (!mine.length) return undefined;
@@ -508,7 +558,14 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
   let doubt: string | undefined;
   let known = [...new Set([...trunks.map((t) => t.at), ...commits, ...lines(tracked.stdout)])].filter((sha) => listed.has(sha));
   // More than one call takes (a clone that fetched every pull request, w10897): git tells which of them are about each of `mine`.
-  if (known.length > SHAS_AT_ONCE && mine.length <= SHAS_AT_ONCE) {
+  const trunksListed = trunks.map((t) => t.at).filter((sha) => listed.has(sha));
+  const graph = known.length > SHAS_AT_ONCE ? await holders(repo, git, mine, [...new Set([...trunksListed, ...known])]) : undefined;
+  if (graph) {
+    for (const tip of graph.by.values()) git.relied?.(repo, tip);
+    mine = mine.filter((sha) => !graph.by.has(sha));
+    if (!mine.length) return undefined;
+    known = [...new Set([...trunksListed, ...graph.below, ...known])];
+  } else if (known.length > SHAS_AT_ONCE && mine.length <= SHAS_AT_ONCE) {
     const those = async (how: '--contains' | '--merged', sha: string): Promise<string[]> => {
       const r = await git(repo, ['for-each-ref', how, sha, '--format=%(objectname)'], { GIT_NO_LAZY_FETCH: '1' });
       return r.code === 0 ? lines(r.stdout).filter((x) => listed.has(x)) : [];
@@ -516,6 +573,11 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     const left: string[] = [];
     const below = new Set<string>();
     for (const sha of mine) {
+      if (outOfTime(git)) {
+        doubt ??= NO_TIME;
+        left.push(sha);
+        continue;
+      }
       const holds = (await those('--contains', sha))[0];
       if (holds) git.relied?.(repo, holds);
       else {
@@ -525,7 +587,7 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     }
     mine = left;
     if (!mine.length) return undefined;
-    known = [...new Set([...trunks.map((t) => t.at).filter((sha) => listed.has(sha)), ...below, ...known])];
+    known = [...new Set([...trunksListed, ...below, ...known])];
   }
   known = known.slice(0, SHAS_AT_ONCE);
   for (const sha of known) git.relied?.(repo, sha);
@@ -552,7 +614,9 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     // `mine` has the newest first, and one that is saved answers for those below it.
     // GitHub says whether a branch holds a commit, where a shallow clone could tell only from history it lacks.
     if (!doubt) {
-      const asked = await savedOnGithub(repo, git, mine, known, there);
+      // One found to be in the default branch is not asked about: whether it still is, is looked at below. One found not to be comes last.
+      const order = !over ? mine : [...mine.filter((sha) => !compared.has(sha)), ...mine.filter((sha) => compared.get(sha)?.nothing === false)];
+      const asked = await savedOnGithub(repo, git, order, known, there);
       known.unshift(...asked.saved);
       if (asked.saved.length && (await accounted(known))) return undefined;
       doubt = asked.why;
@@ -575,13 +639,44 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
       const left: string[] = [];
       const seen = await heldBy(repo, g, mine, known);
       const held = seen?.size && (await allHeldBy(repo, g, [...seen], known)) ? seen : undefined;
-      for (const sha of mine) {
+      const newest = trunk?.has ?? [];
+      // Whether a tip compared with earlier is still in the default branch, so what was in it then still is.
+      const still = new Map<string, boolean>();
+      const inTrunk = async (tip: string): Promise<boolean> => {
+        if (!still.has(tip)) {
+          let is = newest.includes(tip);
+          for (const now of is ? [] : newest) is ||= (await g(repo, ['merge-base', '--is-ancestor', tip, now], { GIT_NO_LAZY_FETCH: '1' })).code === 0;
+          still.set(tip, is);
+        }
+        return still.get(tip)!;
+      };
+      let further = false;
+      for (const sha of [...mine.filter((x) => !compared.has(x)), ...mine.filter((x) => compared.has(x))]) {
         // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
         if (held ? held.has(sha) : !outOfTime(git) && seen?.size !== 0 && (await allHeldBy(repo, g, [sha], known))) continue;
+        const was = compared.get(sha);
+        if (was?.nothing) {
+          // All of them: which one had the changes is not kept.
+          let holds = true;
+          for (const tip of was.trunks) holds &&= await inTrunk(tip);
+          if (holds) continue;
+          if (newest.length) compared.delete(sha);
+          // GitHub was not asked about it this time.
+          doubt ??= `its default branch no longer has what it was compared with; ${GITHUB_LATER}`;
+        }
         if (outOfTime(git)) {
-          doubt ??= NO_TIME;
+          if (was?.nothing !== false || performance.now() - was.at > COMPARED_MS) doubt ??= further ? `${NO_TIME}; ${GITHUB_LATER}` : NO_TIME;
           left.push(sha);
-        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+          continue;
+        }
+        let failed = false;
+        const nothing = await addsNothing(repo, g, sha, newest, () => (failed = true));
+        if (failed) doubt ??= 'its changes could not be compared with its default branch';
+        else if (newest.length) {
+          remember(sha, nothing, newest);
+          further ||= !was;
+        }
+        if (!nothing) left.push(sha);
       }
       mine = left;
     }
@@ -722,6 +817,21 @@ async function keptAllItChanged(repo: string, git: GitRun, sha: string, trunk: s
   return names(each.stdout).every((n) => kept.has(n));
 }
 
+/** What `addsNothing` answered for a commit and the trunks it was asked about, so that the next check of a folder with many gets further. */
+const compared = new Map<string, { nothing: boolean; trunks: string[]; at: number }>();
+const COMPARED = 5000;
+/** How long a commit whose changes are not in the trunk need not be compared again when there is no time for it. */
+const COMPARED_MS = 24 * 60 * 60_000;
+export const forgetCompared = (): void => compared.clear();
+const remember = (sha: string, nothing: boolean, trunks: string[]): void => {
+  compared.delete(sha);
+  compared.set(sha, { nothing, trunks, at: performance.now() });
+  for (const k of compared.keys()) {
+    if (compared.size <= COMPARED) break;
+    compared.delete(k);
+  }
+};
+
 /** What a check of a finished worker's folder (w10896) found unsaved. */
 export interface Unsaved {
   /** Paths in the folder. */
@@ -811,6 +921,7 @@ export async function onlyHere(
 ): Promise<string[]> {
   const { repos } = scanRepos(dir);
   const found: string[] = [];
+  const stores: Stores = new Map();
   const { loose: rawFiles, hidden, unread: blind } = await looseFiles(dir, repos, over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5, over ? isLog : undefined);
   const files = filterLoose ? await filterLoose(rawFiles, !!blind) : rawFiles;
   if (over) {
@@ -850,7 +961,7 @@ export async function onlyHere(
     if (n) n < 0 ? unread('its worktrees could not be read') : say(`it has ${n} linked worktree(s)`);
     const url = await git(repo, ['remote', 'get-url', 'origin']);
     if (url.code !== 0 || !isNetworkRemote(url.stdout.trim())) say('its origin is not a remote it can be cloned from again');
-    for (const why of await notOnRemotesNow(repo, git, over)) say(why);
+    for (const why of await notOnRemotesNow(repo, git, over, stores)) say(why);
   }
   return found;
 }

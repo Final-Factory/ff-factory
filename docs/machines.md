@@ -2547,6 +2547,10 @@ takes such work".
     These calls take no lease of the shared throttle ([github-throttle.md](github-throttle.md)).
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
     further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
+    A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
+    holds which commit is read from one list of its commits. What a comparison found is remembered until the daemon restarts, so the next
+    check gets further: "in the default branch" counts only while that branch still holds the tip it was compared with, "not in it" is
+    compared again when there is time. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

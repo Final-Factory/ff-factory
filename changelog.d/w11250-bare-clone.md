@@ -1,0 +1,1 @@
+- Clean-up of finished agents' folders (w11250): a clone with hundreds of branches its remote no longer lists (lothdesktop's agent9) is checked in far fewer git calls: once for all its linked worktrees, and with one list of its commits instead of two calls for each. A check that runs out of time goes on from there at the next sweep.
