@@ -13183,7 +13183,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           answers_question: z
             .union([z.number().int().min(1).max(6), z.literal('all')])
             .optional()
-            .describe('Which question of the [needs you] wait this note answers (w6925): its number as first asked (1 = first; numbers stay fixed as others are answered), or "all" for every one still open. Goes to the worker whose question it is.'),
+            .describe('Which question of the [needs you] wait this note answers (w6925): its number as first asked (it stays fixed), or "all" for every one still open. Goes to the worker whose question it is.'),
           approve: z.literal(true).optional().describe('An intake request that needs a human (list_work status needs_human): your person, a reviewer, approves it in their own words now. Never on your own.'),
           decline: z.literal(true).optional().describe('The same, declined (a note says why).'),
           when: z
@@ -13201,12 +13201,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('A machine id: your owner\'s own yes lets its load test in despite noLoadTests until it closes. words: their whole message or card answer, verbatim, naming (or answering one naming) request, computer and load test. false: takes it back.'),
           heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('The same for "heavy work" (noNewHeavyWork).'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
-          ledger_read: z.boolean().optional().describe("true: the request's workers may list and read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only; never a request from the intake."),
+          ledger_read: z.boolean().optional().describe("true: its workers may read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only, never the intake's."),
           hold: z
             .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(10).optional(), scope: z.enum(['everything', 'agents']).optional() })
             .optional()
-            .describe("A machine hold (or lift) your person asked for, their words in words; scope agents keeps its CI runners going (default everything; on a held machine it changes only that); say held only once its read-back says HELD."),
-          report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541: its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one in this turn (w5223); false takes it back.'),
+            .describe("A machine hold (or lift) your person asked for, their words in words; scope agents: its CI runners go on; say held only once its read-back says HELD."),
+          report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one this turn; false takes it back.'),
           subjects: z
             .array(z.string())
             .max(50)
