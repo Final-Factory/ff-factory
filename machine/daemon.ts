@@ -716,7 +716,7 @@ export interface DaemonConfig {
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
-  /** w11317: daemon.json `openConsoleMode`, Windows: 'log' (default, log-only dry run), 'end' (reap proven orphans), or 'off'. */
+  /** w11317: daemon.json `openConsoleMode`, Windows: 'end' (default, reap proven orphans), 'log' (log-only dry run), or 'off'. */
   openConsoleMode?: 'off' | 'log' | 'end';
   /**
    * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
@@ -1955,7 +1955,7 @@ export class Daemon {
       afterKill: () => this.slots.tick(),
       personPlay: () => this.personSettings.enabled,
       nodeOrphans: () => nodeOrphanMode(process.env.FF_NODE_ORPHANS, cfg.id),
-      openConsoleMode: () => cfg.openConsoleMode ?? 'log',
+      openConsoleMode: () => cfg.openConsoleMode ?? 'end',
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
