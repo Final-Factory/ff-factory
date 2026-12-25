@@ -2128,7 +2128,9 @@ test('w10644: legacy restart without inFlight in ops-worker.json synthesizes rec
     isOldProcessAlive: () => false,
   });
   ops.start(0, { cutOff: cutOff.find((i) => i.id === OPS_ID), pollMs: 10 });
-  await new Promise((r) => setTimeout(r, 100));
+  for (const end = Date.now() + 5_000; told.length < 1 && Date.now() < end; ) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
   assert.equal(told.length, 1, 'legacy cut-off task retried and delivered');
   assert.ok(store2.readTranscript(OPS_ID, 50).some((e) => e.kind === 'user' && e.text.includes('check biscuit logs') && e.text.includes('[portal restart recovery]')));
   ops.close();

@@ -206,7 +206,7 @@ test('w11317: OpenConsoleTracker requires age >= 5m and 2 idle looks >= 60s apar
   );
 });
 
-test('w11317: LeftoverReaper openConsolePass defaults to log-only dry run, passes daemon tempDir, and logs every probed PID', async () => {
+test('w11317: LeftoverReaper openConsolePass in log mode runs dry-run probe, passes daemon tempDir, and logs every probed PID', async () => {
   let now = 1_700_000_000_000;
   const killed: number[] = [];
   const logs: string[] = [];
@@ -223,6 +223,7 @@ test('w11317: LeftoverReaper openConsolePass defaults to log-only dry run, passe
     platform: 'win32',
     machineId: 'lothdesktop',
     root: 'V:\\ffw',
+    openConsoleMode: () => 'log',
     procs: async () => procs,
     freshProcs: async () => procs,
     envOf: async () => new Map(),
@@ -264,14 +265,14 @@ test('w11317: LeftoverReaper openConsolePass defaults to log-only dry run, passe
 
   now += 70_000;
   const ended = await reaper.look();
-  assert.deepEqual(killed, [], 'default log-only mode must not kill anything');
+  assert.deepEqual(killed, [], 'log-only mode must not kill anything');
   assert.deepEqual(ended, []);
   assert.ok(seenTempDir && /tmp-daemon$/i.test(seenTempDir), `expected daemon tempDir, got ${seenTempDir}`);
   assert.ok(logs.some((l) => l.includes('OpenConsole.exe -Embedding (log, w11317): probed 3, would end 1, spared 2 (condrv=1, vis=0, unreadable=1, missing=0)')));
   assert.ok(logs.some((l) => l.includes('pid=4001 ok vw=0 cd=0 files=2') && l.includes('pid=4002 ok vw=0 cd=1 files=3') && l.includes('pid=4003 unreadable vw=0 cd=0 files=3 (dup=1,type=0,name=0)')));
 });
 
-test('w11317: LeftoverReaper openConsolePass in end mode logs probes then ends only proven orphans', async () => {
+test('w11317: LeftoverReaper openConsolePass defaults to end mode, logs probes, and ends only proven orphans', async () => {
   let now = 1_700_000_000_000;
   const killed: number[] = [];
   const logs: string[] = [];
@@ -290,7 +291,6 @@ test('w11317: LeftoverReaper openConsolePass in end mode logs probes then ends o
     platform: 'win32',
     machineId: 'lothdesktop',
     root: 'V:\\ffw',
-    openConsoleMode: () => 'end',
     procs: async () => procs,
     freshProcs: async () => procs,
     envOf: async () => new Map(),

@@ -1026,7 +1026,7 @@ export class LeftoverReaper {
    */
   private async openConsolePass(procs: Proc[], now: number): Promise<Ended[]> {
     const d = this.d;
-    const mode: OpenConsoleMode = d.openConsoleMode ? d.openConsoleMode() : 'log';
+    const mode: OpenConsoleMode = d.openConsoleMode ? d.openConsoleMode() : 'end';
     if (mode === 'off') return [];
     const cands = openConsoleCandidates(procs);
     if (!cands.length) {

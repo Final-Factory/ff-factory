@@ -102,8 +102,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   playerCacheMode: '"warn"',
   // w11175: the same.
   smallLeavingsMode: '"warn"',
-  // w11317: unset reads log (dry-run probe of orphaned OpenConsole.exe -Embedding, machine/leftovers.ts).
-  openConsoleMode: '"log"',
+  // w11317: unset reads end (reap proven orphaned OpenConsole.exe -Embedding, machine/leftovers.ts).
+  openConsoleMode: '"end"',
   machineStandard: '"heal"',
 };
 
