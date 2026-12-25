@@ -786,7 +786,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
      **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
      agents still start there. Set it, never a note on a request, when an owner asks for that: automatic placement reads no
-     notes. The dispatcher passes the owner's open request as `work_id`; turn it `off` when the reason is gone.
+     notes. The dispatcher passes the owner's open request as `work_id`; it lifts itself when that request closes, or give
+     `until` (a time) or `until_request`. For one request that must run there anyway, ask an owner on a card ("May w123 run its
+     heavy work on m5?"); their orchestrator records their words with `update_work` `heavy_work_yes`.
      An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
      ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`
      `load_test_yes` and `words` (w11163; machines.md, "An owner's yes for one load test"). The dispatcher cannot record one.

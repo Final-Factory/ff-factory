@@ -23,7 +23,7 @@ import type { TimedRunOrder, TimedRunReport } from '../shared/timedRun.ts';
 import type { BenchHourRow } from '../shared/benchHours.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { HeavyBar, WorkBars } from '../shared/workSettings.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
@@ -421,7 +421,7 @@ export type ToDaemon =
    * Each worker's request priority on this machine (w1628), for its bench queue: the daemon writes it to
    * <root>/daemon/bench.queue/priorities.json (w5545), which the game repo's scripts/bench/bench_queue.py reads at every decision.
    */
-  | { type: 'bench_priorities'; sessions: Record<string, BenchPriority>; singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark; personPlay?: { enabled: boolean; graceMinutes: number; who?: string }; workBars?: WorkBars }
+  | { type: 'bench_priorities'; sessions: Record<string, BenchPriority>; singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark; personPlay?: { enabled: boolean; graceMinutes: number; who?: string }; workBars?: WorkBars; heavyBar?: HeavyBar }
   /**
    * A clean-up pass now (the orchestrator asked); answered by a `cleanup` report. With `id`, also by a `cleanup_result`
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
@@ -721,7 +721,7 @@ export type FromDaemon =
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */
   // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), which no MCP tool has.
-  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs'; args: Record<string, unknown>; rescue?: string }
+  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_merge' | 'gh_runs' | 'gh_jobs'; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
   | { type: 'image'; sessionId: string; id: string; mediaType: string; data: string }

@@ -31,8 +31,8 @@ export interface LightFolderCapConfig {
  * started as fast as one resumed in its old one, and spent a median of 0 s (ffu) and 9 s (ff-factory) on the missing clone.
  */
 export const LIGHT_EARLY_DEFAULT: LightModes = 'on';
-/** `loose` when unset. */
-export const LIGHT_LOOSE_DEFAULT: LightCapMode = 'warn';
+/** `loose` when unset: on for m3 first, which had two folders kept by loose files alone on 2026-12-24; the rest follow once it is seen to work. */
+export const LIGHT_LOOSE_DEFAULT: LightModes = { default: 'warn', m3: 'on' };
 
 /** The least a derived limit is: a computer set to run one or two agents still keeps some waiting workers' folders. */
 export const LIGHT_CAP_FLOOR = 4;

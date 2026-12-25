@@ -443,6 +443,11 @@ export interface Config {
    */
   ciGroupedRecheck?: 'off' | 'on';
   /**
+   * w10758 (server/groupedRecheck.ts mergeRefusal, machine/ghMergeCheck.ts): refuse a worker's merge by hand of a pull
+   * request held for a pair test ("on" unset = refused; "off" = such merges run again at once). Read live.
+   */
+  ciPairMergeBlock?: 'off' | 'on';
+  /**
    * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
    * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
    */

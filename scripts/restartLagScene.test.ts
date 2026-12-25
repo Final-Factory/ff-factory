@@ -138,11 +138,11 @@ test('w3843: a release pass longer than 5 s reads the ledger\'s live state once,
   try {
     quietly(() => {
       const s = restartScene({ sessions: 600, work: 300, queue: 4, pressure: 0, now: NOW, dir });
-      const agents = s.agents as unknown as { workLive: () => unknown; liveForWait: (now: number) => unknown; waitOn: (i: SessionInfo) => unknown; placeAgain: PlaceAgain };
+      const agents = s.agents as unknown as { workLiveForWaits: (also?: unknown) => unknown; liveForWait: (now: number) => unknown; waitOn: (i: SessionInfo) => unknown; placeAgain: PlaceAgain };
       let reads = 0;
       let asks = 0;
-      const workLive = agents.workLive.bind(agents);
-      agents.workLive = () => (reads++, workLive());
+      const read = agents.workLiveForWaits.bind(agents);
+      agents.workLiveForWaits = (also) => (reads++, read(also));
       const liveForWait = agents.liveForWait.bind(agents);
       agents.liveForWait = (now: number) => (asks++, liveForWait(now));
       // A slow host: every clock read is 6 s after the last.

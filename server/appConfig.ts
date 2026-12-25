@@ -117,6 +117,8 @@ export const SETTABLE_KEYS = [
   'ciDeathSpiralAlert',
   // w10758: grouped repeat check (K=2) for already-green PRs needing pre-merge freshness rechecks ("off" unset; "on" enables, "off" disables at once).
   'ciGroupedRecheck',
+  // w10758: refuse a worker's merge by hand of a pull request held for a pair test ("on" unset; "off" lets it run at once).
+  'ciPairMergeBlock',
   // w10758: limit early conflict checks to the front N held-back PRs ("off" unset = uncapped; "on" = front 5; integer 1..50).
   'ciEarlyConflictFront',
   // w10758: cap on automatic pre-merge freshness rechecks per (request, PR) (integer 0..5; unset = 2; null puts back 2).
@@ -272,7 +274,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciGroupedRecheck', 'ciPairMergeBlock', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'lightFolderCap', 'folderSaves']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -752,6 +754,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
       throw new Error('ciGroupedRecheck is "on" (grouped K=2 repeat check for already-green PRs needing pre-merge freshness rechecks) or "off" (disabled at once; default); null puts back "off" (w10758)');
+    }
+    case 'ciPairMergeBlock': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciPairMergeBlock is "on" (a worker\'s merge by hand of a pull request held for a pair test is refused; default) or "off" (it runs, at once); null puts back "on" (w10758)');
     }
     case 'ciEarlyConflictFront': {
       if (value === undefined || value === null) return undefined;
@@ -1370,6 +1377,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciOnceGreenFirst') cfg.ciOnceGreenFirst = v as 'off' | 'on' | undefined;
   else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
   else if (key === 'ciGroupedRecheck') cfg.ciGroupedRecheck = v as 'off' | 'on' | undefined;
+  else if (key === 'ciPairMergeBlock') cfg.ciPairMergeBlock = v as 'off' | 'on' | undefined;
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
   else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'privacyGuards') {
