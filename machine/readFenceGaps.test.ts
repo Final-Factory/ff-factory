@@ -15,7 +15,7 @@ import { seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { readLockArgs } from './writeLock.ts';
 import { ensureReadBackDirs, readFenceProbeTargets } from './readFence.ts';
 import { NO_READ_UP, READ_BACK, noReadUpTargets, relabelInside, relabelScript, type LabelTarget } from './lowIntegrity.ts';
-import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, windowsReadVerdict } from './readFenceWin.ts';
+import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, revertLabels, windowsReadVerdict } from './readFenceWin.ts';
 import { personFile } from './personPlay.ts';
 import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
@@ -231,6 +231,37 @@ test('w5957 N7: on probes the real paths and, on a lockout, takes the labels off
   assert.match(lines.at(-1)!, /labels are off again/);
   const crashed = await probeReadFenceWin({ ...base, run: async () => ({ code: 1, stdout: '', stderr: 'boom' }), openLabels: async () => true });
   assert.deepEqual([crashed.blocks, crashed.reverted], [true, true], 'a probe that could not run counts as a lockout in on');
+});
+
+test("w10942: a lockout revert leaves another install's closed paths labelled, and says which", async () => {
+  const own: LabelTarget[] = [
+    { path: 'F:\\ff-child\\daemon', sddl: NO_READ_UP.dir },
+    { path: 'F:\\ff-child\\secrets', sddl: NO_READ_UP.dir },
+    { path: 'F:\\ff-child\\daemon\\logs', sddl: READ_BACK.dir },
+  ];
+  const others: LabelTarget[] = [
+    { path: 'F:\\w\\secrets', sddl: NO_READ_UP.dir },
+    { path: 'F:\\w\\Secrets\\machine-token', sddl: NO_READ_UP.file },
+    { path: 'C:\\Users\\u\\.claude\\.credentials.json', sddl: NO_READ_UP.file },
+  ];
+  const keep = ['F:/w/secrets/', 'C:\\Users\\u\\.claude\\.credentials.json'];
+  assert.deepEqual(revertLabels([...own, ...others], keep), { open: own, kept: others.map((x) => x.path) });
+  assert.deepEqual(revertLabels(own, []), { open: own, kept: [] }, 'nothing to keep: every label comes off, as before');
+  // A folder whose name only starts the same is not inside the kept one.
+  const sibling = { path: 'F:\\w\\secrets-old', sddl: NO_READ_UP.dir };
+  assert.deepEqual(revertLabels([sibling], keep).kept, []);
+  // A kept folder that holds a given-back target could lock a worker out: it is opened like the rest.
+  const backInside = [others[0], { path: 'F:\\w\\secrets\\read-me', sddl: READ_BACK.dir }];
+  assert.deepEqual(revertLabels(backInside, keep), { open: backInside, kept: [] });
+
+  const lines: string[] = [];
+  let opened: readonly LabelTarget[] | undefined;
+  const t = { closed: ['F:\\ff-child\\secrets', 'F:\\w\\secrets'], open: ['F:\\ff-child\\daemon\\logs'] };
+  const base = { mode: 'on' as const, labels: [...own, ...others], t, mirrorDir: 'E:\\m', skip: () => false, setLabels: async () => assert.fail('on never labels a mirror'), run: fakeRun(() => true, []), log: (l: string) => void lines.push(l) };
+  // No Low node copy: the probe cannot run, which counts as a lockout (what a child daemon without its Low copies meets).
+  const w = await probeReadFenceWin({ ...base, keepClosed: keep, openLabels: async (l) => ((opened = l), true) });
+  assert.deepEqual([w.blocks, w.reverted, opened], [true, true, own]);
+  assert.ok(lines.some((l) => /3 closed path\(s\) of another install keep their No-Read-Up label/.test(l) && l.includes('F:\\w\\secrets')), lines.join('\n'));
 });
 
 test('w5968: relabelInside walks only the closed folders off the system drive, skips read-backs, and fails on any path it could not set', async () => {
