@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { norm, within } from '../server/cleanup.ts';
 import { hasCleanSuffix } from '../server/renameAway.ts';
-import { gitExecFile } from '../server/safeGit.ts';
+import { gitExecFile, NO_GIT_REWRITES } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { clonesIn } from './moveRescue.ts';
 
@@ -42,7 +42,7 @@ const UNDER_WAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'
 
 export const cloneGit = (dir: string, args: string[], timeout = 60_000, input?: string) =>
   new Promise<string>((resolve, reject) =>
-    gitExecFile(['--no-optional-locks', '-C', dir, ...args], { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, ...(input === undefined ? {} : { input }) }, (e, out) => (e ? reject(e) : resolve(String(out).trimEnd()))),
+    gitExecFile(['--no-optional-locks', '-C', dir, ...args], { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...NO_GIT_REWRITES }, ...(input === undefined ? {} : { input }) }, (e, out) => (e ? reject(e) : resolve(String(out).trimEnd()))),
   );
 const git = cloneGit;
 /** What went wrong, in git's own words when it said any (the first line of the error is only the command). */
@@ -115,7 +115,7 @@ export async function lookWhy(dir: string): Promise<string | undefined> {
 /** A file as this daemon's git would check it out now. The git fence decodes as UTF-8, so the file is read the same way. */
 const checkedOut = (dir: string, file: string) =>
   new Promise<string>((resolve, reject) =>
-    gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
+    gitExecFile(['--no-optional-locks', '-C', dir, 'cat-file', '--filters', `:${file}`], { encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, ...NO_GIT_REWRITES } }, (e, out) => (e ? reject(e) : resolve(String(out)))),
   );
 
 /** Each file named with the git filter its attributes give it, those without one left out. */

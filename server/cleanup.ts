@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitExecFile, isScanTimeout } from './safeGit.ts';
+import { gitExecFile, isScanTimeout, NO_GIT_REWRITES } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
@@ -709,7 +709,8 @@ const callGit: typeof gitExecFile = (args, opts, cb) => {
   const e = gitFault?.(args);
   if (e) setImmediate(() => cb(e, '', String((e as { stderr?: unknown }).stderr ?? '')));
   // In English whatever the machine speaks: what git refuses is told by its words (heldBack).
-  else gitExecFile(args, { ...opts, env: { ...(opts.env ?? process.env), LANGUAGE: 'en' } }, cb);
+  // w11424: ignore grafts and replace refs when judging saved work.
+  else gitExecFile(args, { ...opts, env: { ...(opts.env ?? process.env), ...NO_GIT_REWRITES, LANGUAGE: 'en' } }, cb);
 };
 
 const RETRY_MS = 100;
@@ -1131,6 +1132,9 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       const stash = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/stash')).trim();
       const stashes = stash ? (await run(['--git-dir', gd], 'log', '-g', '--format=%H', 'refs/stash')).trim().split('\n').length : 0;
       if (stashes) n.push(`${stashes} ${stashes === 1 ? 'stash' : 'stashes'}`);
+      // w11424: a local replace ref in a submodule git folder (including deinit'ed ones under .git/modules) is work only this clone has.
+      const replaces = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
+      if (replaces.length) n.push(`${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces[0]}) on no remote`);
       if (n.length && proof.cut) n.push(GIT_NOT_RUN);
       if (n.length) work.push(`${name}: ${n.join(', ')}`);
     }, gd);
@@ -1963,7 +1967,11 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
   const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
   const notHead = head ? [`^${head}`] : [];
   const refsOf = ['--single-worktree', '--exclude=refs/stash', '--all'];
-  if (!Number(await git('rev-list', '--count', ...refsOf, '--not', ...proof.not, ...(head ? ['HEAD'] : [])))) return undefined;
+  const hasCommits = Number(await git('rev-list', '--count', ...refsOf, '--not', ...proof.not, ...(head ? ['HEAD'] : [])));
+  // w11424: a local replace ref (`refs/replace/*`) is work only this clone has, even when its target is already on a remote or other commits are verified below.
+  const localReplaces = (await git('for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
+  const replaceWhy = localReplaces.length ? `${localReplaces.length} replace ref${localReplaces.length === 1 ? '' : 's'} (${localReplaces[0]}) on no remote` : undefined;
+  if (!hasCommits) return replaceWhy;
   try {
     const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(*objectname)')).split(/\r?\n/).filter(Boolean);
     const { urls, have } = await remoteTipsNow(dir, proof, timeoutMs, {
@@ -1972,7 +1980,7 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
     });
     const known = [...notHead, ...have.map((s) => `^${s}`)].join(NL) + NL;
     const lacking = new Set((await gitWithInput(dir, ['rev-list', ...refsOf, '--not', ...proof.not, '--stdin'], known, timeoutMs)).split(NL).filter(Boolean));
-    if (!lacking.size) return undefined;
+    if (!lacking.size) return replaceWhy;
     for (const line of refs) {
       const [ref, own, peeled] = line.trim().split(' ') as [string, string, string?];
       const sha = peeled || own;
@@ -1983,7 +1991,7 @@ async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string
       const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', ...proof.not, '--stdin'], known, timeoutMs));
       return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : ref.startsWith('refs/tags/') ? `tag ${ref.slice('refs/tags/'.length)}` : ref} on no remote`;
     }
-    return undefined;
+    return replaceWhy;
   } catch (e) {
     return `commits of another branch or a tag on no known remote${gitDidNotRun(e) ? ` (${GIT_NOT_RUN})` : ''}`;
   }

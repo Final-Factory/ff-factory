@@ -178,6 +178,9 @@ async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Pro
   if (tagged) return `${tagged} commit${tagged === 1 ? '' : 's'} only a tag holds, which the rescue does not push`;
   const other = await unsaved('--exclude=refs/stash', '--all', ...pushes);
   if (other) return `${other} commit${other === 1 ? '' : 's'} only a note or a ref of its own holds, which the rescue does not push`;
+  // w11424: moveRescue pushes HEAD, branches and stashes only, never refs/replace/*; keep the clone if it holds any replace ref.
+  const replaces = (await cloneGit(dir, ['for-each-ref', '--format=%(refname)', 'refs/replace'])).split(/\r?\n/).filter(Boolean);
+  if (replaces.length) return `it holds ${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces.slice(0, 3).join(', ')}), which the rescue does not push`;
   const kept = (await ignoredWhy(dir)) ?? (await filterWhy(dir));
   if (kept) return kept;
   if (await cloneGit(dir, ['config', '--get', 'lfs.storage']).catch(() => '')) return 'it keeps its LFS files in another folder';

@@ -45,7 +45,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { limitDownload } from '../server/gitLimits.ts';
-import { gitSpawnSync, splitGlobal } from '../server/safeGit.ts';
+import { gitSpawnSync, NO_GIT_REWRITES, splitGlobal } from '../server/safeGit.ts';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
 import { MEDIUM_AGENT_VAR } from './mediumFolders.ts';
 import { cmdlinePartialView } from './procView.ts';
@@ -946,7 +946,7 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   if (!fs.existsSync(wt)) return undefined;
   // --no-optional-locks: a plain status rewrites the index, which slotLastUsed reads as the holder's own use (w5885)
   // w7089: in its own work tree and git folder, not one its config names (server/checkoutPin.ts).
-  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
+  const pin = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
   const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, pin);
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   if (st.out.trim()) return `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)`;
@@ -965,7 +965,7 @@ export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
   dropLeftoverPointer(wt);
-  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) });
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   return st.out.trim() ? `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)` : undefined;
 }
@@ -979,7 +979,7 @@ export function editedAt(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
   if (!fs.existsSync(path.join(wt, '.git'))) return 0;
   dropLeftoverPointer(wt);
-  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)));
+  const st = d.git(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'], wt, { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) });
   if (st.code !== 0) return 0;
   const parts = st.out.split('\0');
   let newest = 0;
@@ -1839,7 +1839,7 @@ export function crlfCopies(eolOut: string): string[] {
  */
 function lfCheckout(d: FfuSlotDeps, id: string): number {
   const wt = slotCheckout(d.root, id);
-  const pin = readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
+  const pin = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
   const ls = d.git(['ls-files', '--eol', '-z'], wt, pin);
   if (ls.code !== 0) return 0;
   const files = crlfCopies(ls.out);
@@ -3255,9 +3255,12 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
   if (isWorktree(wt)) return; // its branches and stashes are the shared clone's, which stays
   const pin = checkoutPin({ dir: wt, commonDir: repo }, slotStores(d.root));
   if (pin.warning && d.pinMode === 'enforce') throw new Error(pinRefusal(pin.warning, 'the slot was not removed'));
-  const lines = (args: string[], what: string) => must(d.git(args, wt, pin.env), what).split('\n').map((l) => l.trim()).filter(Boolean);
+  const env = { ...NO_GIT_REWRITES, ...pin.env };
+  const lines = (args: string[], what: string) => must(d.git(args, wt, env), what).split('\n').map((l) => l.trim()).filter(Boolean);
+  const replaces = lines(['for-each-ref', '--format=%(refname)', 'refs/replace'], 'git for-each-ref');
+  if (replaces.length) throw new Error(`its checkout has ${replaces.length} replace ref(s) (${replaces[0]}), which slot retirement does not rescue`);
   const tips = lines(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], 'git for-each-ref').map((l) => ({ sha: l.split(' ')[0]!, from: l.slice(l.indexOf(' ') + 1) }));
-  const stashed = d.git(['rev-parse', '--verify', '--quiet', 'refs/stash'], wt, pin.env).code === 0;
+  const stashed = d.git(['rev-parse', '--verify', '--quiet', 'refs/stash'], wt, env).code === 0;
   if (stashed) tips.push(...lines(['log', '-g', '--format=%H', 'refs/stash'], 'git stash list').map((sha) => ({ sha, from: 'a stash' })));
   for (const { sha, from } of tips) {
     if (!lines(['rev-list', '-n', '1', sha, '--not', '--remotes'], 'git rev-list').length) continue;
@@ -3794,7 +3797,7 @@ export function slotGitEnv(args: string[], env: NodeJS.ProcessEnv = process.env)
   if (args[splitGlobal(args).sub] !== 'push') add.push(['core.hooksPath', import.meta.filename], ['maintenance.auto', 'false']);
   if (talksToOrigin(args)) add.push(['credential.interactive', 'never'], ['http.lowSpeedLimit', '1000'], ['http.lowSpeedTime', '30']);
   const n = Number(env.GIT_CONFIG_COUNT ?? 0) || 0;
-  const out: NodeJS.ProcessEnv = { ...env, ...(talksToOrigin(args) ? NO_PROMPT : {}), GIT_CONFIG_COUNT: String(n + add.length) };
+  const out: NodeJS.ProcessEnv = { ...env, ...NO_GIT_REWRITES, ...(talksToOrigin(args) ? NO_PROMPT : {}), GIT_CONFIG_COUNT: String(n + add.length) };
   add.forEach(([k, v], i) => {
     out[`GIT_CONFIG_KEY_${n + i}`] = k;
     out[`GIT_CONFIG_VALUE_${n + i}`] = v;
