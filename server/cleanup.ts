@@ -913,6 +913,12 @@ export async function clonesInside(dir: string, skip: string[] = [], entries = I
 
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 
+/** w10337: a repository without an object, and nothing beside its `.git`: what a delete cut short leaves. Files beside it may be somebody's work. */
+export async function emptyRepo(repo: string): Promise<boolean> {
+  const names = await fs.promises.readdir(repo).catch(() => undefined);
+  return !!names && (isBareRepo(repo) || names.every((n) => n === '.git')) && noObjects(repo);
+}
+
 /** Whether `repo` holds no object, so no commit: an empty `.git` file, or a repository a test on Windows left half deleted. Stops at the first object. */
 async function noObjects(repo: string): Promise<boolean> {
   try {
@@ -3886,8 +3892,8 @@ export function describeShortfall(s: CleanupSummary): string {
       ? ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896), and on Windows it reads, measures and deletes only on the install drive ${root.slice(0, 2).toUpperCase()}, never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"): nothing on C: is measured or named here, and a worker never looks there; it reports what it freed in the folder and what is still short.`
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
   // w10337: a released build slot kept only for its settle time is no warm cache: clean-up takes it within minutes.
-  // Nor is a slot target without cargo's tag, which the rules do not judge or only list.
-  const warm = (s.held ?? []).filter((h) => !/kept: written or released |kept: it has no CACHEDIR\.TAG|warn-only \(ffuUntaggedTargetMode/.test(h.why));
+  // Nor is a slot target without cargo's tag, which the rules do not judge or only list, or one kept for git work in it.
+  const warm = (s.held ?? []).filter((h) => !/kept: written or released |kept: it has no CACHEDIR\.TAG|kept: a git repo in it |warn-only \(ffuUntaggedTargetMode/.test(h.why));
   const heldBytes = warm.reduce((n, h) => n + h.bytes, 0);
   const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
   const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);

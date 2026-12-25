@@ -446,3 +446,54 @@ test('w11362: ci_hold lift ends a builtOnly mass-merge hold whose full trunk che
   await s.run(8, 9);
   assert.ok(s.wakes.some((w) => w.sid === 's100'), 'merged waiter wakes when builtOnly hold is lifted');
 });
+
+test('w11362: new mass-merge hold adopts older cleared hold stagger waiters and pauses older stagger releases', async (t) => {
+  const s = await setup(t);
+  s.store.putWork(s.item('w11338'));
+  // Two unmerged PRs held by batch 1 (w11338.h1): w200 will be merged in batch 2, w201 stays unmerged.
+  s.waiter('w200', 's200', FFU, 3347, 'head200');
+  s.waiter('w201', 's201', FFU, 3572, 'head201');
+  s.o.ciHold(s.handle(LOTH), { repo: FFU, request: 'w11338', why: 'mass merge batch 1', mode: 'mass-merge' });
+  await s.run(1, 2);
+  s.o.ciHold(s.handle(LOTH), { merged: 'w11338.h1' });
+  s.gh.tip = '84df3c82bfb4';
+  s.gh.run(80, { status: 'completed', conclusion: 'success', head_sha: '84df3c82bfb4', created_at: at(3 * MIN) });
+  await s.run(4, 5);
+  // Both w200 and w201 are still in w11338.h1's stagger queue (or w200 released once at t=5; keep w201 + add w202).
+  // Actually let's check: first stagger release happens on the first ciHoldsPass after clear; set releasedAt on h1 to simulate mid-stagger.
+  const h1 = s.store.work.get('w11338')!.ciHolds![0];
+  assert.ok(h1.cleared, 'h1 cleared on green run 80');
+
+  // Re-seed two fresh waiters still in h1's stagger queue (as happens with 75 unmerged PRs mid-stagger when batch 2 starts).
+  s.waiter('w202', 's202', FFU, 3348, 'head202');
+  s.waiter('w203', 's203', FFU, 3573, 'head203');
+  const w202 = s.store.work.get('w202')!;
+  const w203 = s.store.work.get('w203')!;
+  w202.ciHeld = { hold: 'w11338.h1', at: at(1 * MIN), gates: [w202.blocked!] };
+  w202.blocked = { kind: 'pr', ref: `${FFU}#3348`, what: 'held by h1', at: at(1 * MIN), by: 's202', ciHold: 'w11338.h1' };
+  w203.ciHeld = { hold: 'w11338.h1', at: at(1 * MIN), gates: [w203.blocked!] };
+  w203.blocked = { kind: 'pr', ref: `${FFU}#3573`, what: 'held by h1', at: at(1 * MIN), by: 's203', ciHold: 'w11338.h1' };
+  s.store.putWork(w202);
+  s.store.putWork(w203);
+
+  // Batch 2 (w11338.h2) starts: it adopts w202 and w203 from h1's stagger queue.
+  s.o.ciHold(s.handle(LOTH), { repo: FFU, request: 'w11338', why: 'mass merge batch 2', mode: 'mass-merge' });
+  assert.equal(s.store.work.get('w202')!.ciHeld?.hold, 'w11338.h2', 'w202 adopted by h2');
+  assert.equal(s.store.work.get('w203')!.ciHeld?.hold, 'w11338.h2', 'w203 adopted by h2');
+
+  // Also test the live-upgrade case: a waiter left on h1's stagger queue when h2 is already active must NOT be staggered out while h2 is active.
+  s.waiter('w204', 's204', FFU, 3574, 'head204');
+  const w204 = s.store.work.get('w204')!;
+  w204.ciHeld = { hold: 'w11338.h1', at: at(1 * MIN), gates: [w204.blocked!] };
+  w204.blocked = { kind: 'pr', ref: `${FFU}#3574`, what: 'held by h1', at: at(1 * MIN), by: 's204', ciHold: 'w11338.h1' };
+  s.store.putWork(w204);
+
+  // Advance well past CI_HOLD_STAGGER_MS while h2 is active: neither w203 nor w204 wakes.
+  s.wakes.length = 0;
+  // Merge w202 in batch 2: it must be marked massMerged under h2 instead of waking.
+  s.health[`${FFU}#3348`] = { state: 'merged', head: 'head202' };
+  s.ci[`${FFU}#3348`] = { done: true, merged: true, text: `${FFU}#3348 is merged` };
+  await s.run(20, 21);
+  assert.equal(s.wakes.filter((w) => ['s202', 's203', 's204'].includes(w.sid)).length, 0, 'none of h2-adopted or h1-stagger waiters wake while h2 is active');
+  assert.equal(s.store.work.get('w202')!.ciHeld?.gates[0].massMerged, true, 'adopted w202 merged in batch 2 is marked massMerged on h2');
+});

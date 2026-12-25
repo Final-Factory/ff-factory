@@ -121,12 +121,13 @@ export function reposIn(dir: string, depth = SCAN_DEPTH): string[] {
   return scanRepos(dir, depth).repos;
 }
 
-/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. */
-export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void };
+/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. `until`: when a check starts on no further commit (CHECK_MS). */
+export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void; until?: number };
 const noRewrites = (git: GitRun): GitRun =>
   Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, ...env }), {
     ...(git.github ? { github: git.github } : {}),
     ...(git.relied ? { relied: git.relied } : {}),
+    ...(git.until !== undefined ? { until: git.until } : {}),
   });
 const realGit: GitRun = Object.assign(
   (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES, ...env } }),
@@ -237,6 +238,32 @@ async function likelyRefs(repo: string, git: GitRun, sha: string, remote: Listed
 }
 
 /**
+ * How long a delete's check goes on to further commits: well below the 10 min the portal waits for the answer (server/machines.ts
+ * deleteLightFolder), so the refusal arrives and names its cause (w11250: beast's agent17 was only ever "did not answer").
+ */
+export const CHECK_MS = 5 * 60_000;
+const NO_TIME = 'the check ran out of time before it had seen to every commit';
+/** When a check that starts now is out of time, by a clock nobody sets. */
+const checkUntil = (ms = CHECK_MS): number => performance.now() + ms;
+const outOfTime = (git: GitRun): boolean => git.until !== undefined && performance.now() >= git.until;
+
+/** Those of `shas` that `by` holds, asked in one call: one each took minutes on a slow computer. Undefined when git could not say. */
+async function heldBy(repo: string, git: GitRun, shas: string[], by: string[]): Promise<Set<string> | undefined> {
+  if (!by.length) return new Set();
+  if (shas.length > SHAS_AT_ONCE) return undefined;
+  const r = await git(repo, ['rev-list', ...shas, '--not', ...by.slice(0, SHAS_AT_ONCE)], { GIT_NO_LAZY_FETCH: '1' });
+  if (r.code !== 0) return undefined;
+  const lacks = new Set(lines(r.stdout));
+  return new Set(shas.filter((sha) => !lacks.has(sha)));
+}
+
+/** Whether `by` holds all of `shas`. */
+async function allHeldBy(repo: string, git: GitRun, shas: string[], by: string[]): Promise<boolean> {
+  const r = by.length ? await git(repo, ['rev-list', '--count', ...shas, '--not', ...by.slice(0, SHAS_AT_ONCE)], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
+  return r?.code === 0 && r.stdout.trim() === '0';
+}
+
+/**
  * Which of `shas` GitHub has on a branch or pull request now (w11250), those that `known` or another already holds left out.
  * `why`: it could not be asked about them all. One it has on none it was led to counts as unsaved, so then its own limits are no doubt.
  */
@@ -251,18 +278,27 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
   };
   let asked = 0;
   let missing = false;
-  for (const sha of shas) {
-    const by = [...saved, ...known].slice(0, SHAS_AT_ONCE);
-    const left = by.length ? await git(repo, ['rev-list', '--count', sha, '--not', ...by], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
-    if (left?.code === 0 && left.stdout.trim() === '0') continue;
+  let further = false;
+  let held = await heldBy(repo, git, shas, known);
+  let heldFor = 0;
+  for (const [i, sha] of shas.entries()) {
+    if (held && heldFor < saved.length) {
+      held = await heldBy(repo, git, shas.slice(i), [...saved, ...known]);
+      heldFor = saved.length;
+    }
+    if (held ? held.has(sha) : !outOfTime(git) && (await allHeldBy(repo, git, [sha], [...saved, ...known]))) continue;
     if (asked >= MAX_COMMITS || calls >= MAX_CALLS) return { saved, ...(missing ? {} : { why: `there are more commits than GitHub is asked about at one check; ${GITHUB_LATER}` }) };
+    // What GitHub said is kept, so the next check gets further. One that got no further would not end by itself.
+    if (outOfTime(git)) return { saved, why: further ? `${NO_TIME}; ${GITHUB_LATER}` : NO_TIME };
     const before = calls;
     let has = false;
     for (const r of on) {
+      const start = calls;
       const a = await onGithub(ask, r.slug!, sha, r.refs, await likelyRefs(repo, git, sha, r));
       // What stops one question stops the next.
       if (a.why) return { saved, why: `GitHub could not be asked: ${a.why}` };
       if (!a.saved) continue;
+      further ||= calls > start;
       git.relied?.(repo, a.tip);
       saved.push(sha);
       has = true;
@@ -557,7 +593,16 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], r
     if (trunk && needed.some((t) => canFetchFrom(t.name) && !trunk.has.includes(t.now))) doubt ??= 'the newest commit of its default branch could not be read';
     if (over && mine.length <= SHAS_AT_ONCE) {
       const left: string[] = [];
-      for (const sha of mine) if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+      const seen = await heldBy(repo, g, mine, known);
+      const held = seen?.size && (await allHeldBy(repo, g, [...seen], known)) ? seen : undefined;
+      for (const sha of mine) {
+        // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
+        if (held ? held.has(sha) : !outOfTime(git) && seen?.size !== 0 && (await allHeldBy(repo, g, [sha], known))) continue;
+        if (outOfTime(git)) {
+          doubt ??= NO_TIME;
+          left.push(sha);
+        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+      }
       mine = left;
     }
     if (!mine.length) return undefined;
@@ -649,7 +694,7 @@ async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name
       // After a download that ran out of time git may read only what is here.
       const here = late() || !!more?.GIT_NO_LAZY_FETCH;
       const r = await git(cwd, [...conf, ...(here ? [] : lazy), ...args], { ...env, ...(here ? { GIT_NO_LAZY_FETCH: '1' } : {}), ...more });
-      if (r.timedOut) for (const k of keys) tooLong.set(k, Date.now() + FETCH_AGAIN_MS);
+      if (r.timedOut && !here) for (const k of keys) tooLong.set(k, Date.now() + FETCH_AGAIN_MS);
       return r;
     };
     for (const { now, name } of tips) {
@@ -859,6 +904,8 @@ interface LightOptions {
   onChange?: () => void;
   /** The look for clones that borrow git objects from another (w11049). */
   borrowers?: Pick<Borrowers, 'of'>;
+  /** Instead of CHECK_MS, for tests. */
+  checkMs?: number;
 }
 
 /** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
@@ -1010,6 +1057,7 @@ export class LightFolders {
       Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
         ...(asIs.github ? { github: asIs.github } : {}),
         relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
+        ...(o.force ? {} : { until: checkUntil(this.o.checkMs) }),
       }),
     );
     const over = !!o.over && !o.retire && !o.force;
@@ -1066,6 +1114,8 @@ export class LightFolders {
         // What changed or came while they were copied is in the folder only. Asked before the move: a folder moved aside that could not be moved back would be deleted as trash.
         const repos = scanRepos(p).repos.join();
         const files: string[] = [];
+        // The look for borrowing clones and the copy took their own time.
+        if (git.until !== undefined) git.until = checkUntil(this.o.checkMs);
         const since = [...(await unsavedWork(p, git, undefined, true)), ...(await onlyHere(p, git, undefined, files))];
         if (since.length) throw lack(since);
         const after = await startCheck('sweep', 'looseState', p, files);
