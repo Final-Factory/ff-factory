@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { INSTALL_LEFTOVER_DEFAULTS, ffuSlotBusyNow, ffuUntaggedTargetModeLine, isSlotCargoTarget, runnerFirstSettings } from './installLeftovers.ts';
 import { describeShortfall, type CleanupGuard } from './cleanup.ts';
 import { judgeFfuSlotPath, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
-import { NOW, TAG, ffuItems, plan, rel, target, unitTargetWithIncremental } from './ffuSlotsTestKit.ts';
+import { GIT_ENV, NOW, TAG, ffuItems, plan, rel, target, unitTargetWithIncremental } from './ffuSlotsTestKit.ts';
 
 const procs = [{ pid: 1, ppid: 0, cmd: '/sbin/init' }];
 
@@ -194,6 +195,7 @@ test('w10337: a target.ffclean-* a failed delete left goes; one just renamed, or
   const left = mk(`target.ffclean-${NOW - 2 * 3600_000}`);
   const twice = mk(`target.ffclean-${NOW - 3 * 3600_000}.ffclean-${NOW - 2 * 3600_000}`);
   const fresh = mk(`target.ffclean-${NOW - 60_000}`);
+  const ahead = mk(`target.ffclean-${NOW + 60_000}`); // renamed after the pass began
   const freshGone = mk(`target.gone-${NOW - 60_000}`);
   const used = mk(`target.ffclean-${NOW - 4 * 3600_000}`);
   const list = [...procs, { pid: 42, ppid: 1, cmd: path.join(used, 'debug', 'ffu') }];
@@ -201,7 +203,7 @@ test('w10337: a target.ffclean-* a failed delete left goes; one just renamed, or
   assert.deepEqual(r.items.filter((i) => i.rule === 'ffu-slot-gone-target').map((i) => i.path).sort(), [left, twice].sort());
   const facts = factsOf(root);
   const ctx: SlotContext = { host: 'h', alive: () => true, procs: list.map((x) => x.cmd), procList: list, places: async () => [] };
-  for (const [d, want] of [[left, 'delete'], [twice, 'delete'], [fresh, 'keep'], [freshGone, 'keep'], [used, 'keep']] as const) assert.equal((await judgeFfuSlotPath(d, facts, NOW, ctx))?.verdict, want, path.basename(d));
+  for (const [d, want] of [[left, 'delete'], [twice, 'delete'], [fresh, 'keep'], [ahead, 'keep'], [freshGone, 'keep'], [used, 'keep']] as const) assert.equal((await judgeFfuSlotPath(d, facts, NOW, ctx))?.verdict, want, path.basename(d));
 });
 
 test('w10337: `ff-leftovers` judges an untagged slot target as the daemon does', async (t) => {
@@ -215,4 +217,42 @@ test('w10337: `ff-leftovers` judges an untagged slot target as the daemon does',
   assert.equal((await judgeFfuSlotPath(p, facts, NOW, ctx([...procs, { pid: 42, ppid: 1, cmd: path.join(p, 'debug', 'ffu') }])))?.verdict, 'keep');
   fs.rmSync(path.join(p, 'debug', '.cargo-lock'));
   assert.match((await judgeFfuSlotPath(p, facts, NOW, ctx(procs)))?.why ?? '', /not provably build output/);
+});
+
+test('w10337: a slot target, tagged or not, or a set-aside one, with unsaved git work in it stays and is named', async (t) => {
+  const run = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, env: GIT_ENV, stdio: 'pipe' });
+  for (const kind of ['untagged', 'tagged', 'set aside'] as const) {
+    const { root, p } = slot1(t);
+    if (kind === 'tagged') fs.writeFileSync(path.join(p, 'CACHEDIR.TAG'), TAG);
+    const dir = kind === 'set aside' ? path.join(path.dirname(p), `target.ffclean-${NOW - 2 * 3600_000}`) : p;
+    if (dir !== p) fs.renameSync(p, dir);
+    const age = () => {
+      const old = (NOW - 2 * 3600_000) / 1000;
+      for (const f of [...(fs.readdirSync(dir, { recursive: true }) as string[]).map((n) => path.join(dir, n)).reverse(), dir]) fs.utimesSync(f, old, old);
+    };
+    const remote = path.join(root, 'remote.git');
+    const wt = path.join(dir, 'debug', 'wt');
+    run(root, 'init', '-q', '--bare', remote);
+    run(root, 'clone', '-q', remote, wt);
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'x');
+    run(wt, 'add', '-A');
+    run(wt, 'commit', '-qm', 'x');
+    age();
+    for (const o of kind === 'set aside' ? [{ low: true, critical: true, procs }] : [FLOOR, { low: true, critical: true, procs }]) {
+      const r = await plan(root, { ...o, askGit: true });
+      assert.deepEqual(r.items.filter((i) => i.path === dir && !i.members), [], kind);
+      assert.match(r.held!.filter((h) => h.path === dir).map((h) => h.why).join('\n'), /kept: a git repo in it holds work/, kind);
+    }
+    run(wt, 'push', '-q', 'origin', 'HEAD');
+    age();
+    assert.ok((await plan(root, { low: true, critical: true, procs, askGit: true })).items.some((i) => i.path === dir && !i.members), `${kind}: the control, all pushed`);
+  }
+});
+
+test('w10337: a slot state that cannot be read at the delete keeps the target', async (t) => {
+  const { root, p } = slot1(t);
+  const it = (await plan(root, { low: true, critical: true, procs })).items.find((i) => i.path === p)!;
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), '{"slots": [');
+  const guard = () => ({ root, inUse: () => false, refusal: () => undefined }) as unknown as CleanupGuard;
+  assert.match((await ffuSlotBusyNow(root, async () => procs, guard, () => NOW, async () => [], async () => procs)(it)) ?? '', /could not be read again/);
 });

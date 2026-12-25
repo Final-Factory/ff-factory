@@ -5,7 +5,7 @@ import { isLink } from './fsLink.ts';
 import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
-import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, goneSlotTargetAt, isCargoTarget, isGoneSlotTarget, isSlotCargoTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
+import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, goneSlotTargetFresh, isCargoTarget, isGoneSlotTarget, isSlotCargoTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { judgePlayerCache } from './playerCacheRule.ts';
@@ -504,8 +504,7 @@ async function goneSlotTargetRow(p: string, id: string, slot: string, name: stri
   const last = await newestTopWrite(dir);
   if (!last) return row('keep', `${what}: its write times could not be read`);
   if (last > now - settle * 60_000) return row('keep', `${what}: written ${agoMin(now - last)} ago, within the ${settle} min settle time`);
-  const renamed = goneSlotTargetAt(dir);
-  if (renamed <= now && renamed > now - settle * 60_000) return row('keep', `${what}: renamed ${agoMin(now - renamed)} ago, within the ${settle} min settle time (its delete may still run)`);
+  if (goneSlotTargetFresh(dir, now, settle * 60_000)) return row('keep', `${what}: renamed within the ${settle} min settle time (its delete may still run)`);
   const inside = norm(p) === norm(dir) ? '' : `inside ${what}: `;
   return row('delete', `${inside}${what}: no running process uses ${name} itself and nothing in it was written for ${settle} min (w10361)`);
 }

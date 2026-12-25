@@ -529,7 +529,10 @@ export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sc
 export const GONE_SLOT_TARGET = /^target\.gone-\d+$|^target(?:\.ffclean-\d+)+$/i;
 
 /** w10337: when a GONE_SLOT_TARGET was renamed, from its name: the rename leaves the old write times, so they do not show it. */
-export const goneSlotTargetAt = (dir: string): number => Number(/-(\d+)$/.exec(path.basename(dir))?.[1] ?? 0);
+const goneSlotTargetAt = (dir: string): number => Number(/-(\d+)$/.exec(path.basename(dir))?.[1] ?? 0);
+
+/** w10337: renamed within the settle time, so its delete may still run or give it its name back. A stamp just ahead of `now` counts: a pass's `now` is its start. */
+export const goneSlotTargetFresh = (dir: string, now: number, settleMs: number): boolean => Math.abs(now - goneSlotTargetAt(dir)) < settleMs;
 
 /** w10361: true when `dir` is a non-link GONE_SLOT_TARGET folder inside an ffu slot (with or without CACHEDIR.TAG). */
 export function isGoneSlotTarget(dir: string): boolean {
@@ -824,8 +827,10 @@ export function ffuSlotBusyNow(
       const pList = await freshProcs().catch(() => undefined);
       const why = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
       if (why) return `since the plan: ${why}`;
+      const settleMs = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000;
+      if (goneSlotTargetFresh(it.path, now(), settleMs)) return 'renamed for its delete within the settle time';
       const newest = await newestTopWrite(it.movedTo ?? it.path);
-      if (newest > now() - INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000) return `since the plan: written ${agoText(now() - newest)} ago, within the settle time`;
+      if (newest > now() - settleMs) return `since the plan: written ${agoText(now() - newest)} ago, within the settle time`;
       return undefined;
     }
     // w10361: replaced tool copy (tools/*.old-*, cache/uv-old-*) checked again right before removal.
@@ -852,7 +857,9 @@ export function ffuSlotBusyNow(
     if (!root) return 'no install root to read the slot state again';
     let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
-      slot = (it.ffuSlot.strict ? readSlotStateStrict : readSlotState)(root).slots.find((x) => x.id === it.ffuSlot!.id);
+      // w10337: an unreadable state never reads as "nobody holds a slot"; only one that was never written does.
+      const none = !it.ffuSlot.strict && !fs.existsSync(path.join(root, FFU_SLOTS_DIR, 'slots.json'));
+      slot = (none ? readSlotState : readSlotStateStrict)(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
       return `the slot state could not be read again (${(e as Error).message})`;
     }
@@ -2321,6 +2328,15 @@ export async function planInstallLeftovers(o: {
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
     const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
+    // w10337: a clone or worktree someone made inside a target is not build output: work in it that no remote has keeps the folder.
+    const workInside = async (dir: string): Promise<string | undefined> => {
+      const { repos, unread } = await reposUnder(dir);
+      for (const { repo } of repos) {
+        const work = await localWork(repo, dir);
+        if (work) return `a git repo in it holds work no remote has, or could not be judged (${repo}${typeof work === 'string' ? `: ${work}` : ''})`;
+      }
+      return unread && `a git repo in it may hold work: not every folder in it could be searched (${unread})`;
+    };
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
     const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
@@ -2408,9 +2424,12 @@ export async function planInstallLeftovers(o: {
           if (await runsFromDir(gone, gone, eps, await places())) continue;
           if (await linkOnPath(root, gone, true)) continue;
           const newest = await newestTopWrite(gone);
-          const renamed = goneSlotTargetAt(gone);
-          // Its delete may still run, or give it its name back.
-          if (!newest || newest > now - settleMs || (renamed <= now && renamed > now - settleMs)) continue;
+          if (!newest || newest > now - settleMs || goneSlotTargetFresh(gone, now, settleMs)) continue;
+          const work = await workInside(gone);
+          if (work) {
+            if (o.heldMinBytes !== Infinity) held.push({ path: gone, bytes: await sizeOf(gone), why: `an ffu slot's set-aside target kept: ${work}` });
+            continue;
+          }
           const bytes = await sizeOf(gone);
           items.set(gone, {
             path: gone,
@@ -2505,6 +2524,9 @@ export async function planInstallLeftovers(o: {
       // w8522: in the second part (scope 'ffu-slots-sweep', firstSweep), planned after the first part's removal, these whole
       // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
       // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
+      const keptForWork = async (work: string) => {
+        if (o.heldMinBytes !== Infinity) held.push({ path: target, bytes: await sizeOf(target), why: `an ffu slot's cargo target kept: ${work}` });
+      };
       if (firstOnly) {
         const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
@@ -2514,7 +2536,15 @@ export async function planInstallLeftovers(o: {
           if (!firstSweep) continue;
         } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${slotSettleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
-        if (!firstSweep || items.has(target)) continue;
+        if (items.has(target)) {
+          const work = await workInside(target);
+          if (work) {
+            items.delete(target);
+            await keptForWork(work);
+          }
+          continue;
+        }
+        if (!firstSweep) continue;
       }
       // Without the nested targets that go in this pass, so they never cost a released slot its warm target at the cap.
       const bytes = (await sizeOf(target)) - [...(nested.get(target)?.values() ?? [])].reduce((sum, n) => sum + n.bytes, 0);
@@ -2523,7 +2553,9 @@ export async function planInstallLeftovers(o: {
       const inc = await sizeOf(incremental);
       // w8522: a whole target carries the slot's mark, so one taken between the plan and its delete stays (w10337: in every pass,
       // not only the first step).
-      const whole = (why: string) => {
+      const whole = async (why: string) => {
+        const work = await workInside(target);
+        if (work) return keptForWork(work);
         items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } });
         if (firstOnly) sweptFirst.add(target);
       };
@@ -2543,7 +2575,7 @@ export async function planInstallLeftovers(o: {
       };
       const idleFor = now - newest;
       if (!kept && idleFor > s.ffuSlotIdleDays * DAY) {
-        whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`);
+        await whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`);
         continue;
       }
       let swept = { bytes: 0, incrementalBytes: 0 };
@@ -2591,11 +2623,11 @@ export async function planInstallLeftovers(o: {
         else if (trimMode && (await warmest(countUntagged)) === e.name) {
           trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
           await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
-        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest(countUntagged)}) is the machine's warm one (w8942)` : ''}`);
+        } else await whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest(countUntagged)}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
         if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);
-        else if (!kept) whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
+        else if (!kept) await whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
         else trim(`the disk is low and nothing in it was written for ${settleMs / 60_000} min (${kept})`);
       }
       // w5499: ffu slots build with incremental off (machine/ffuSlots.ts writeSlotCargoConfig), so a slot's incremental cache is

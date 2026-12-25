@@ -809,7 +809,12 @@ A slot's own `target/` without cargo's CACHEDIR.TAG (w10337) is judged like a ta
 profile folder with `.cargo-lock`, or a tagged target. Cargo tags only a folder it makes itself: `check_snapshot_compat.sh`, run
 first in a slot whose target is gone, makes `target/` as the parent of `target/compat-base`. daemon.json `ffuUntaggedTargetMode`:
 `on` (the default), `warn` (a pass lists what would go; a mistyped value too), or `off` (the way back, at the next daemon start: kept, as before
-w10337). A kept one is named in a low pass's log. A `target.ffclean-<ms>` a failed delete left in a slot goes like a `target.gone-<ms>`.
+w10337). A kept one is named in a low pass's log. A `target.ffclean-<ms>` a failed delete left in a slot goes like a `target.gone-<ms>`,
+whatever this switch says (the clean-up made that name itself). On a machine with `machineConfig: "enforce"` set the switch in the machine config
+file too, as for `ffuNestedTargetMode` above. `ff-leftovers check` judges by the default, not by daemon.json.
+
+A slot's whole target, tagged or not, or a set-aside one stays when a clone or worktree in it holds work no remote has (w10337); the
+log names it.
 
 **Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
 - **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.
