@@ -83,25 +83,34 @@ test('w11317: usage history formats and sanitizes OpenConsole.exe and conhost.ex
 test('w11317: openConsoleCandidates selects only DcomLaunch OpenConsole.exe -Embedding with no children', () => {
   const procs: Proc[] = [
     { pid: 1744, ppid: 700, name: 'svchost.exe', cmd: 'C:\\WINDOWS\\system32\\svchost.exe -k DcomLaunch -p' },
+    // Non-elevated ffprocs/WMI returns cmd: "" for SYSTEM-owned svchost.exe
+    { pid: 1745, ppid: 700, name: 'svchost.exe', cmd: '' },
+    // Readable non-DcomLaunch svchost.exe is rejected
+    { pid: 1746, ppid: 700, name: 'svchost.exe', cmd: 'C:\\WINDOWS\\system32\\svchost.exe -k netsvcs -p' },
     { pid: 2000, ppid: 1000, name: 'WindowsTerminal.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\WindowsTerminal.exe"' },
     // Candidate: DcomLaunch + -Embedding + no children
     { pid: 3001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
+    // Candidate: non-elevated svchost.exe (cmd === "") + -Embedding + no children
+    { pid: 3006, ppid: 1745, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
     // Spared: normal Windows Terminal tab (--headless --server, parent WindowsTerminal)
     { pid: 3002, ppid: 2000, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" --headless --width 120 --height 30 --server 0x100' },
     // Spared: has a live child
     { pid: 3003, ppid: 1744, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
     { pid: 3004, ppid: 3003, name: 'cmd.exe', cmd: 'cmd.exe' },
-    // Spared: parent is not DcomLaunch
+    // Spared: parent is not DcomLaunch (WindowsTerminal or readable non-DcomLaunch svchost)
     { pid: 3005, ppid: 2000, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
+    { pid: 3007, ppid: 1746, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
   ];
-  assert.equal(isOpenConsoleEmbedding(procs[2]), true);
-  assert.equal(isOpenConsoleEmbedding(procs[3]), false);
+  assert.equal(isOpenConsoleEmbedding(procs[4]), true);
+  assert.equal(isOpenConsoleEmbedding(procs[6]), false);
   assert.equal(isDcomLaunchParent(procs[0]), true);
-  assert.equal(isDcomLaunchParent(procs[1]), false);
+  assert.equal(isDcomLaunchParent(procs[1]), true);
+  assert.equal(isDcomLaunchParent(procs[2]), false);
+  assert.equal(isDcomLaunchParent(procs[3]), false);
   const cands = openConsoleCandidates(procs);
   assert.deepEqual(
     cands.map((p) => p.pid),
-    [3001],
+    [3001, 3006],
   );
 });
 
