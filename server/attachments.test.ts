@@ -430,3 +430,19 @@ test('w9241: linkAttachmentsInTree wraps bare att_ ids outside links and code wi
   assert.equal(p.children!.find((c) => c.tagName === 'code')!.children!.length, 1, 'inline code untouched');
   assert.equal(p.children!.find((c) => c.tagName === 'a')!.children!.length, 1, 'existing link untouched');
 });
+
+test('w11175: the timed runs whose results are stored, by the archive name, until retention deletes them', async (t) => {
+  const { store, clock } = setup(t);
+  const stored = async (name: string, source: string) => {
+    const u = store.begin({ name, size: 7, sha256: sha(Buffer.from('results')), source } as Parameters<typeof store.begin>[0]);
+    await store.append(u.uploadId, 0, Readable.from([Buffer.from('results')]));
+  };
+  await stored('timed-tr_71f0a0562c.tar.gz', 'timed run tr_71f0a0562c on lothdesktop');
+  await stored('timed-tr_2.tar.gz', 'timed run tr_2 on m3');
+  await upload(store, 'timed-tr_3.tar.gz', Buffer.from('a person sent it'));
+  await upload(store, 'my-timed-tr_other.tar.gz', Buffer.from('a file'));
+  assert.deepEqual(store.timedResults('lothdesktop'), ['tr_71f0a0562c']);
+  clock.now += 31 * DAY;
+  store.prune();
+  assert.deepEqual(store.timedResults('lothdesktop'), []);
+});

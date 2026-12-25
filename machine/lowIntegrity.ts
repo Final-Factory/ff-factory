@@ -1348,6 +1348,36 @@ export class LowCopies {
   }
 
   /**
+   * w11175: the old copies in `tools/low` that prune would take, written over an hour ago: prune runs only when a copy is made,
+   * so one in use then (LothLaptop: 986 MB) stayed until the next. None before this run has made its first copy.
+   */
+  oldCopies(now = Date.now()): string[] {
+    if (!this.copies.size) return [];
+    const dir = lowToolsDir(this.root);
+    const settled = (p: string) => {
+      try {
+        const st = fs.lstatSync(p);
+        return st.isFile() && Math.max(st.mtimeMs, st.ctimeMs, st.birthtimeMs) < now - 3_600_000;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      return fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => !this.copies.has(p) && !this.busy.has(p) && settled(p));
+    } catch {
+      return [];
+    }
+  }
+
+  /** w11175: tries the old copies again, off the event loop; Windows refuses one that still runs. Answers what went. */
+  async retryOld(now = Date.now()): Promise<string[]> {
+    const old = this.oldCopies(now);
+    if (!old.length) return [];
+    const kept = await this.driveAsync(this.removeCopies(old));
+    return old.filter((p) => !kept.has(p));
+  }
+
+  /**
    * w6321: removes these copies; answers the ones still there, each with why. Node 22's unlink (libuv) opens a file for
    * FILE_WRITE_ATTRIBUTES as well as DELETE, which a read-only copy's access list (OWNER RIGHTS:(RX)) refuses, so it
    * answers EPERM (measured on LothDesktop: Node 22.17.1 EPERM, Node 24.22.1 removes it); .NET's File.Delete
