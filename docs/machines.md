@@ -799,7 +799,8 @@ it running, mid-turn or idle. The next daemon takes it back.
     the worker must have been closed for 20 minutes without a break (`LEFTOVER.CLOSED_GRACE_MS`), which the daemon says
     (`sessionNotClosed`) only while the portal is connected and has told it which workers may come back: none on an open or
     waiting request, with a check-in, or in `mayReturn` (`server/machines.ts` `mayReturnOf`: a standing agent, a queued
-    message, a cut-off turn, a build's pause), and no agent host that may still run. Before SIGTERM, and again before
+    message, a cut-off turn, a build's pause), and no agent host that may still run. Both clocks
+    start again after 5 minutes without a look (the computer slept). Before each SIGTERM and each
     SIGKILL, a fresh listing must show the same tree (command and start time) and the worker still closed, or it waits for
     the next look; `log` makes the first of these checks too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log

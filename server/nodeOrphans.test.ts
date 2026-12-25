@@ -251,6 +251,7 @@ const keptCases: [string, P[], Parameters<typeof machine>[2]?][] = [
   ['work below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'cc1', env: env('gone1'), busy: 5_000 }]],
   ['a helper of no session below it', [lone(LINUX), { pid: 501, ppid: 500, cmd: 'helper' }]],
   ['an agent scope of another worker', [lone(LINUX, { env: { ...env('gone1'), inScope: 'live1' } })]],
+  ['an agent scope, but another computer named', [lone(LINUX, { env: { session: 'gone1', by: 'scope', machine: 'elsewhere' } })]],
   ['a session this daemon does not know', [lone(LINUX, { env: env('stranger') })]],
 ];
 test('w11174: kept in mode end by any one of its kin, its scope or its work', async () => {
@@ -356,6 +357,60 @@ test('w11174: a worker given work again just before SIGTERM, or between it and S
     await b.looks(9);
     assert.deepEqual(b.st.signals, back ? ['SIGTERM 500'] : ['SIGTERM 500', 'SIGKILL 500']);
   }
+});
+
+test('w11174: hours asleep count neither as closed nor as idle', async () => {
+  const m = machine(LINUX, [lone(LINUX, { busy: 30_000 })], { mode: 'end' });
+  await m.looks(2);
+  // Asleep: the clock moves, the program does no work.
+  const inspect = (m.reaper as unknown as { d: LeftoverDeps }).d;
+  const real = inspect.inspect;
+  const slept = 8 * 60 * MIN;
+  inspect.inspect = async (pids) => (await real(pids)).map((f) => ({ ...f, cpuMs: f.cpuMs! - (30_000 * slept) / MIN }));
+  m.st.now += slept;
+  await m.looks(30);
+  assert.deepEqual(m.st.signals, [], 'at work before and after');
+  const idle = machine(LINUX, [lone(LINUX)], { mode: 'end', grace: 0 });
+  await idle.looks(15);
+  idle.st.now += slept;
+  await idle.looks(19);
+  assert.deepEqual(idle.st.signals, [], 'closed for 20 minutes awake, from the wake on');
+  await idle.looks(6);
+  assert.deepEqual(idle.st.signals, ['SIGTERM 500']);
+});
+
+test('w11174: an agent scope names the owner only while nothing else the program says names another install', async () => {
+  for (const [said, ended] of [[{}, true], [{ root: '/home/u/ffw', scope: 'hub' }, true], [{ root: '/home/u/other' }, false], [{ scope: 'dev' }, false]] as const) {
+    const m = machine(LINUX, [lone(LINUX, { env: { session: 'gone1', by: 'scope', ...said } })], { mode: 'end', root: '/home/u/ffw', scope: 'hub' });
+    await m.looks(15);
+    assert.deepEqual(m.st.signals, ended ? ['SIGTERM 500'] : [], JSON.stringify(said));
+  }
+});
+
+test('w11174: a pid given to another program while the kills run one after another is not signalled', async () => {
+  for (const hit of ['SIGTERM', 'SIGKILL']) {
+    const m = machine(WIN, orphans(WIN), { mode: 'end' });
+    const d = (m.reaper as unknown as { d: LeftoverDeps }).d;
+    d.kill = (pid, sig) => {
+      m.st.signals.push(`${sig} ${pid}`);
+      if (sig !== hit) return;
+      // The child ends, its parent with it, and the parent's pid goes to another program.
+      m.st.procs = m.st.procs.filter((p) => p.pid !== 3745131 && p.pid !== 3745231).concat({ pid: 3745131, ppid: 4, cmd: 'notepad.exe', name: 'notepad.exe' });
+    };
+    await m.looks(12);
+    assert.deepEqual(m.st.signals, hit === 'SIGTERM' ? ['SIGTERM 3745231'] : ['SIGTERM 3745231', 'SIGTERM 3745131', 'SIGKILL 3745231']);
+  }
+});
+
+test('w11174: mode log takes "would end" back when the work is opened again, and says it anew when it closes', async () => {
+  const m = machine(LINUX, [lone(LINUX)], { mode: 'log' });
+  const said = () => m.st.logs.map((x) => (x.includes('would end') ? 'end' : /stopped, not closed/.test(x) ? 'open' : 'other')).filter((x) => x !== 'other');
+  await m.looks(12);
+  m.st.open.set('gone1', 'it has a check-in set');
+  await m.looks(5);
+  m.st.open.delete('gone1');
+  await m.looks(12);
+  assert.deepEqual(said(), ['end', 'open', 'end']);
 });
 
 test('w11174: with nothing that says a worker is closed, nothing is ended', async () => {
