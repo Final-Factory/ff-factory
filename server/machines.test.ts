@@ -2635,14 +2635,14 @@ test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of
   t.after(cleanup);
   const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
   const id = s.info.id;
-  const at = new Date().toISOString();
+  const at = new Date(Date.now() - 31 * 60_000).toISOString();
   const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
   store.putWork(w);
   const d = daemon();
   const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
   const why = () => inner.notErasable(id);
   const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
-  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!inner.mayReturn);
+  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!inner.mayReturn, 20_000);
   assert.match(why() ?? '', /does not say that its worker said DONE/, 'closed, but it never said DONE');
 
   Object.assign(s.info, { eraseTold: true, saidDone: { at, on: ['w9004'] } });

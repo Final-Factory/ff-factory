@@ -448,8 +448,8 @@ export class Borrowers {
   }
 
   /**
-   * The walk for clones made since the look. w11194: with `share` one that ended under SHARE_MS ago serves again: a pass that
-   * erases twenty finished workers' folders makes one or two of them, not twenty of up to a minute each.
+   * The walk for clones made since the look. w11194: with `share` one that ended under SHARE_MS ago serves again, for a
+   * first answer only: the one that counts is asked after the folder's rename, with a walk of its own (cleanup.ts runCleanup).
    */
   private async freshWalk(roots: string[], share: boolean): Promise<Awaited<ReturnType<typeof gitWalk>>> {
     const now = this.d.now ?? Date.now;

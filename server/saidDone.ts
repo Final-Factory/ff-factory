@@ -10,7 +10,8 @@ import type { SessionInfo, WorkItem } from '../shared/types.ts';
  * All of this must hold, else the folder keeps the check:
  *  - its process was started with the instruction that says so (SessionInfo.eraseTold, set where the process starts);
  *  - its LAST turn is the one that said DONE (SessionInfo.saidDone, set as a turn ends and cleared by the next one);
- *  - every request it is or was on closed as done, with a DONE of its own on it since the last reopen. A cancelled or
+ *  - that was ERASE_AFTER_MS ago or longer, and no turn of it is open;
+ *  - every request it is or was on closed as done, with a DONE of its own on it since the last reopen that was not refused. A cancelled or
  *    rejected request, one the ledger clean-up or a person closed without its DONE, one it was moved off, and one the
  *    ledger no longer holds all leave the check on.
  *
@@ -23,6 +24,9 @@ export const TEMP_ERASED_RULE = 'Your temp folder is ERASED about 30 minutes aft
 
 /** How long a said DONE is passed on: a computer off for longer keeps the check for that folder, and the list stays short. */
 export const SAID_DONE_MS = 7 * 24 * 60 * 60_000;
+
+/** The time its instructions name: a worker that waited an hour for CI before its DONE has a folder untouched for as long already. */
+export const ERASE_AFTER_MS = 30 * 60_000;
 
 /** Whether `sid` is or ever was a worker of `w`. */
 const everOn = (w: WorkItem, sid: string): boolean => w.sessionIds.includes(sid) || !!w.movedOff?.[sid];
@@ -44,11 +48,12 @@ export function saidDoneNow(sid: string, work: Iterable<WorkItem>, began: number
 }
 
 /** Whether the worker's temp folder goes with no check for unsaved work: told so, said DONE itself, and all its requests closed on that. */
-export function mayErase(s: Pick<SessionInfo, 'id' | 'kind' | 'eraseTold' | 'saidDone'> | undefined, work: { get(id: string): WorkItem | undefined }, now = Date.now()): boolean {
-  if (!s || s.kind !== 'worker' || !s.eraseTold || !s.saidDone?.on.length) return false;
-  if (!(now - Date.parse(s.saidDone.at) < SAID_DONE_MS)) return false;
+export function mayErase(s: Pick<SessionInfo, 'id' | 'kind' | 'eraseTold' | 'saidDone' | 'turnOpenSince'> | undefined, work: { get(id: string): WorkItem | undefined }, now = Date.now()): boolean {
+  if (!s || s.kind !== 'worker' || !s.eraseTold || !s.saidDone?.on.length || s.turnOpenSince) return false;
+  const ago = now - Date.parse(s.saidDone.at);
+  if (!(ago >= ERASE_AFTER_MS && ago < SAID_DONE_MS)) return false;
   return s.saidDone.on.every((id) => {
     const w = work.get(id);
-    return !!w && w.status === 'done' && !w.movedOff?.[s.id] && !!doneOf(w)[s.id];
+    return !!w && w.status === 'done' && !w.movedOff?.[s.id] && !!doneOf(w)[s.id] && !doneOf(w)[s.id]!.refused;
   });
 }

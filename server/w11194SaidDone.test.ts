@@ -9,11 +9,13 @@ import { Borrowers } from './borrowers.ts';
 import { runCleanup, type CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
-import { mayErase, SAID_DONE_MS } from './saidDone.ts';
+import { ERASE_AFTER_MS, mayErase, SAID_DONE_MS } from './saidDone.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
 
 const MIN = 60_000;
+/** The daemon's question, answered: nobody uses it and its worker is not back. */
+const free = async () => undefined;
 const who = { GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com' };
 const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env: { ...process.env, ...who, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
@@ -51,7 +53,7 @@ test('w11194: a worker that said DONE itself loses its whole folder, unpushed wo
   const whole = p.items.filter((i) => i.saidDone);
   assert.deepEqual(whole.map((i) => i.path), [said.dir]);
   assert.match(whole[0]!.why, /said DONE itself/);
-  await runCleanup(p.items, w.guard);
+  await runCleanup(p.items, w.guard, free);
   assert.ok(!fs.existsSync(said.dir), 'erased');
   assert.ok(fs.existsSync(path.join(not.clone, '.git', 'HEAD')), 'the clone of the worker that said nothing keeps the check');
 });
@@ -85,7 +87,7 @@ test('w11194: a clone another live clone borrows from, or whose worktree is else
   w.age(lender.dir, 45);
   w.age(main.dir, 45);
   const p = await w.plan([lender.dir, main.dir], [lender.dir, main.dir]);
-  const run = await runCleanup(p.items, w.guard);
+  const run = await runCleanup(p.items, w.guard, free);
   assert.ok(fs.existsSync(path.join(lender.clone, '.git', 'HEAD')), 'the lender stays');
   assert.ok(fs.existsSync(path.join(main.clone, '.git', 'HEAD')), 'the owner of the worktree stays');
   assert.equal(git(path.join(live, 'borrower'), 'log', '--format=%s'), 'unpushed work');
@@ -108,7 +110,7 @@ test('w11194: a worker resumed between the plan and the delete gets its folder b
   assert.match(run.failed[0]!.why, /resumed/);
 });
 
-test('w11194: several erased folders share one walk for new clones', async (t) => {
+test('w11194: several erased folders share the first walk for new clones, and each has one of its own after its rename', async (t) => {
   const w = world(t);
   const dirs = ['0000af01', '0000af02', '0000af03'].map((id) => w.session(id).dir);
   const other = w.session('0000af09').clone;
@@ -121,15 +123,15 @@ test('w11194: several erased folders share one walk for new clones', async (t) =
     },
   });
   const p = await w.plan(dirs, dirs);
-  await runCleanup(p.items, { ...w.guard, borrowers });
+  await runCleanup(p.items, { ...w.guard, borrowers }, free);
   assert.deepEqual(dirs.filter((d) => fs.existsSync(d)), []);
   assert.ok(fs.existsSync(other));
-  assert.ok(listed <= 2, `the look and one walk for the three, not one each: ${listed}`);
+  assert.ok(listed <= 5, `the look, one walk for the three and one each, not two each: ${listed}`);
 });
 
 test('w11194: who may be erased: told so, its own DONE on every request, all closed as done, lately', () => {
   const at = '2026-12-25T20:00:00.000Z';
-  const now = Date.parse(at) + MIN;
+  const now = Date.parse(at) + ERASE_AFTER_MS;
   const s = { id: 's1', kind: 'worker', eraseTold: true, saidDone: { at, on: ['w1', 'w2'] } } as Pick<SessionInfo, 'id' | 'kind' | 'eraseTold' | 'saidDone'>;
   const item = (id: string, over: object = {}) => ({ id, status: 'done', sessionIds: ['s1'], done: { s1: { at } }, ...over }) as unknown as WorkItem;
   const ask = (over: object = {}, who: object = {}, when = now) => mayErase({ ...s, ...who }, new Map([['w1', item('w1')], ['w2', item('w2', over)]]), when);
@@ -137,10 +139,65 @@ test('w11194: who may be erased: told so, its own DONE on every request, all clo
   for (const status of ['cancelled', 'rejected', 'active', 'blocked', 'question', 'stalled', 'merged']) assert.equal(ask({ status }), false, status);
   assert.equal(ask({ done: {} }), false, 'closed without its own DONE');
   assert.equal(ask({ movedOff: { s1: { at } } }), false, 'moved off it');
+  assert.equal(ask({ done: { s1: { at, refused: true } } }), false, 'its DONE was refused');
+  assert.equal(ask({}, {}, now - 1), false, 'under 30 minutes after it');
+  assert.equal(ask({}, { turnOpenSince: at }), false, 'in a turn again');
   assert.equal(ask({}, { eraseTold: undefined }), false, 'never told');
   assert.equal(ask({}, { saidDone: undefined }), false, 'its last turn said no DONE');
   assert.equal(ask({}, { kind: 'standing' }), false, 'no worker');
   assert.equal(ask({}, {}, now + SAID_DONE_MS), false, 'a week later');
   assert.equal(mayErase(s, new Map([['w1', item('w1')]]), now), false, 'a request the ledger no longer holds');
   assert.equal(mayErase(undefined, new Map(), now), false);
+});
+
+test('w11194: while one folder in it is written to, all of it stays, the unpushed clone beside it too', async (t) => {
+  const w = world(t);
+  const s = w.session('0000b001');
+  fs.mkdirSync(path.join(s.dir, 'run'));
+  fs.writeFileSync(path.join(s.dir, 'run', 'log'), 'x');
+  const p = await w.plan([s.dir], [s.dir]);
+  assert.deepEqual(p.items.map((i) => i.path), []);
+  assert.equal(git(s.clone, 'log', '--format=%s'), 'unpushed work');
+});
+
+test('w11194: a clone that starts to borrow from it while another folder goes is seen', async (t) => {
+  const w = world(t);
+  const [one, two] = [w.session('0000b101'), w.session('0000b102')];
+  const live = path.join(w.temp, 'ffa-0000b103');
+  fs.mkdirSync(live);
+  const p = await w.plan([one.dir, two.dir], [one.dir, two.dir]);
+  await runCleanup(p.items, w.guard, async (it) => {
+    // After the first walk, right before the second folder's rename.
+    if (it.path === two.dir && !it.movedTo && !fs.existsSync(one.dir) && !fs.existsSync(path.join(live, 'b'))) git(live, 'clone', '-q', '--shared', two.clone, 'b');
+    return undefined;
+  });
+  assert.ok(fs.existsSync(path.join(live, 'b')), 'the clone was made in the middle of the pass');
+  assert.equal(git(path.join(live, 'b'), 'log', '--format=%s'), 'unpushed work');
+  assert.ok(fs.existsSync(two.clone));
+});
+
+test('w11194: a worker whose start made its folder again finds the old content in it', async (t) => {
+  const w = world(t);
+  for (const [id, own] of [['0000b201', false], ['0000b202', true]] as const) {
+    const s = w.session(id);
+    const p = await w.plan([s.dir], [s.dir]);
+    const run = await runCleanup(p.items, w.guard, async (it) => {
+      if (!it.movedTo) return undefined;
+      fs.mkdirSync(s.dir);
+      if (own) fs.writeFileSync(path.join(s.dir, 'new'), 'x');
+      return 'its session was resumed';
+    });
+    const [n] = fs.readdirSync(s.dir).filter((x) => x.startsWith('before-clean-up-'));
+    assert.equal(!!n, own, run.failed[0]?.why);
+    assert.equal(git(path.join(s.dir, n ?? '', 'clone'), 'log', '--format=%s'), 'unpushed work');
+    assert.deepEqual(fs.readdirSync(w.temp).filter((x) => x.includes('ffclean')), []);
+  }
+});
+
+test('w11194: with nobody to ask whether its worker is back, it stays', async (t) => {
+  const w = world(t);
+  const s = w.session('0000b301');
+  const run = await runCleanup((await w.plan([s.dir], [s.dir])).items, w.guard);
+  assert.ok(fs.existsSync(s.clone));
+  assert.match(run.failed[0]!.why, /cannot be asked/);
 });

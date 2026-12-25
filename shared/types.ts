@@ -2965,8 +2965,9 @@ export interface WorkItem {
    * the full text of that worker's DONE reports on it, newest last (the last 4000 characters), which a refused DONE is
    * checked against again when its PRs change (w515; absent on DONEs recorded before). `leg`: a `LEG DONE: <id>` (w2972), one
    * leg of a fan-out finished: that worker is no longer on it, but nothing closes the request on it (requestDonesOf).
+   * `refused`: it was not accepted, and the request may close later on somebody else's word (w11194, server/saidDone.ts).
    */
-  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true }>;
+  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true; refused?: true }>;
   /**
    * A hand-off request's last worker report in full (w3105): a timed leg, a pair run's leg, one another request is Blocked on
    * the report of, or one whose report has a `For wNNN:` line. A session's `lastResult` keeps only 1200 characters

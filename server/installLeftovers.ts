@@ -1951,6 +1951,15 @@ export async function planInstallLeftovers(o: {
     for (const x of tops) if ((await mtimeOf(x)) >= at) return true;
     return false;
   };
+  /** w11194: whether nothing in `p` was written since `at`: a folder too big, or locked, to read whole is asked part by part, and at last by its top. */
+  const agedWhole = async (p: string, base: string, at: number): Promise<boolean> => {
+    const touched = await touchedWhy(p, at);
+    if (!touched) return true;
+    if (touched === 'changed') return false;
+    if (!(await splits(p, base))) return !(await topTouched(p, at));
+    for (const e of await children(p)) if (!(await agedWhole(path.join(p, e.name), base, at))) return false;
+    return true;
+  };
   /** Why `p` must stay, or undefined; `list`: worth showing a person; `split`: the rest of what is in it may still go. */
   const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false, erase = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
     if (!within(p, root)) return { why: 'outside the install folder', list: false };
@@ -1959,13 +1968,13 @@ export async function planInstallLeftovers(o: {
     if (rel.some((seg) => NEVER_SEGMENT.test(seg))) return { why: 'a Library, Assets, .git or similar folder', list: false };
     const no = neverDelete(p, relaxed(base));
     if (no) return { why: no, list: false };
+    // w11194: its worker said DONE. The folder goes whole or not at all: taken apart, a clone would go beside a program that
+    // still writes its log in the next folder.
+    if (erase) return (await agedWhole(p, base, now - (untouchedMs ?? 0))) ? undefined : { why: 'changed recently', list: false };
     const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
-    // w11194: its worker said DONE. What cannot be aged entry by entry is taken apart as far as it goes, then judged by its top.
-    if (erase && touched && !(await splits(p, base)) && !(await topTouched(p, now - untouchedMs!))) return undefined;
     if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
-    if (erase) return undefined;
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
     const { repos, unread } = await reposUnder(p);
     for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {

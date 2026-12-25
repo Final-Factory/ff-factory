@@ -2379,7 +2379,7 @@ test('PR #2042 review: the kept tail keeps the still-open line when a long Learn
 
 test('w11194: a turn that says DONE is kept on the session for its temp folder; a refused one, a cancelled request, a close by hand and a reopen keep the check', async (t) => {
   const { request, worker, o, store } = setup(t);
-  const may = (id: string) => mayErase(store.sessions.get(id), store.work);
+  const may = (id: string) => mayErase(store.sessions.get(id), store.work, Date.now() + 31 * 60_000);
   const told = { eraseTold: true } as const;
   request('w1', { sessionIds: ['s1'], prs: [] });
   request('w2', { sessionIds: ['s1'], prs: [] });
@@ -2396,6 +2396,24 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   request('w3', { sessionIds: ['s3'], prs: [{ repo: REPO, number: 12, state: 'open', via: 'line' }] });
   o.workerTurnEnded(worker('s3', told), 'Done.\nDONE: w3\nLearned: nothing new');
   assert.equal(may('s3'), false, 'refused: its pull request is open');
+  const w3 = store.work.get('w3')!;
+  assert.equal(w3.done?.s3?.refused, true);
+  w3.status = 'done';
+  store.putWork(w3);
+  assert.equal(may('s3'), false, 'closed by hand after its DONE was refused');
+
+  request('w8', { sessionIds: ['s8'], prs: [{ repo: REPO, number: 13, state: 'open', via: 'line' }] });
+  o.workerTurnEnded(worker('s8', told), 'Done.\nDONE: w8\nLearned: nothing new');
+  store.work.get('w8')!.prs![0]!.state = 'merged';
+  assert.equal(o.recheckDone('w8', 'its pull request merged'), true);
+  assert.equal(may('s8'), true, 'the DONE that was refused closed it after all');
+
+  request('w9', { sessionIds: ['s9'], prs: [] });
+  const s9 = worker('s9', told);
+  o.workerTurnEnded(s9, 'The follow-up is half written, not pushed.\nw9: still open: the follow-up');
+  o.workerTurnEnded(s9, 'Merged on green CI.\nDONE: w9\nLearned: nothing new', { mergedOnGreen: true });
+  assert.equal(store.work.get('w9')!.status, 'done');
+  assert.equal(may('s9'), false, 'a report left for the merge is not its last turn');
 
   request('w4', { sessionIds: ['s4'], prs: [] });
   request('w5', { sessionIds: ['s4'], prs: [], status: 'cancelled' });

@@ -3817,7 +3817,9 @@ export class Daemon {
     const why = this.notErasable(of.id);
     if (why) return why;
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return (it.movedTo ? await procNaming(await cmds(), it.path) : undefined) ?? (await this.folderUser(it.movedTo ?? it.path));
+    return (it.movedTo ? await procNaming(await cmds(), it.path) : undefined) ?? (await this.folderUser(it.movedTo ?? it.path))
+      // Reading the processes took up to seconds: its worker may be back since.
+      ?? this.notErasable(of.id);
   }
 
   private readonly closedKeptLog = new ClosedKeptLog((line) => log(line));

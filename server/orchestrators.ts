@@ -10172,7 +10172,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.supersededMarkers(s, text);
     this.doneMarkers(s, text, undefined, o.mergedOnGreen);
     this.legDoneMarkers(s, text);
-    this.noteSaidDone(s, began);
+    // A report left for the merge was written turns ago: it says nothing of what the worker did since (w11194).
+    if (!o.mergedOnGreen) this.noteSaidDone(s, began);
     this.mergedMentions(s, text);
     const wrapped = this.wrapUpAnswers(s, text);
     const open = stillOpenIn(text);
@@ -10880,6 +10881,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   private refuseDone(w: WorkItem, s: SessionInfo, problem: string, refused: string[]) {
     refused.push(`${w.id}: ${problem}`);
     this.stamp(w, `worker ${s.id} said DONE, refused: ${problem}`);
+    // w11194: no word that its temp folder may go. Its next DONE, or recheckDone, takes this back.
+    const said = w.done?.[s.id];
+    if (said) said.refused = true;
     this.store.putWork(w);
   }
 
@@ -11012,6 +11016,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // A worker turn that ended in an error or an interrupt after that DONE (w1870): the ledger cleanup resumes or escalates it.
     const tr = this.lastTurnTrouble(w);
     if (tr && (Date.parse(tr.t.turnAt) || 0) > (Date.parse(last.at) || 0)) return false;
+    delete last.refused;
     this.closeOnDone(w, sid, last.report, `worker ${sid} said DONE at ${last.at.slice(11, 16)} UTC and was refused then; ${why}`);
     return true;
   }

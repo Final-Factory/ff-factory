@@ -1243,12 +1243,14 @@ sent as `saidDone` with the resumable list), and the nightly and hourly passes t
 with no look at what git holds. All of this must be true, else the checks below decide as before:
 
 - its process was started with that instruction (an older folder counts once its worker is started again with it);
-- its last turn is the one that said DONE, less than 7 days ago;
-- every request it was on closed as done with its own DONE on it. One that was cancelled, rejected, moved to another worker, or closed by a person
+- its last turn is the one that said DONE, over 30 minutes and less than 7 days ago; a report filed by merge on green is no such turn;
+- every request it was on closed as done with its own DONE on it, one that was not refused. One that was cancelled, rejected, moved to another worker, or closed by a person
   or the ledger clean-up without its DONE keeps the check, and so does a worker that crashed.
 
 A folder still stays while another clone outside it borrows its objects, a worktree of it is elsewhere, a process uses it, or a
-request or check-in waits for its session; each is asked again right before the delete. Agent work folders (`agent-work`) keep
+request or check-in waits for its session. Each is asked again once the folder is renamed, right before the delete, and a yes puts it
+back; if its worker's start made the folder again, the old content is moved into it as `before-clean-up-<n>`. The folder goes whole or
+not at all: while anything in it was written in the last 30 minutes, all of it stays. Agent work folders (`agent-work`) keep
 their check. A request reopened after the erase starts with an empty temp folder and what was pushed.
 
 **The files of a stopped worker's clone go too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held

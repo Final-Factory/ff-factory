@@ -2763,6 +2763,11 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `refused: ${no}` });
       return;
     }
+    // w11194: such a folder goes unchecked, so nothing is taken on trust when nobody can be asked whether its worker is back.
+    if (it.saidDone && !busyNow) {
+      out.failed.push({ path: it.path, why: 'kept: it cannot be asked whether its worker is back' });
+      return;
+    }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
     if (busy === SPACE_BACK || busy === TURNED_OFF) return; // enough went, or the rule was turned off: the rest stay by design, no failure
@@ -2777,7 +2782,9 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `kept: ${kept}` });
       return;
     }
-    await removeRenamed(it, out, failedLeftovers, busyNow, guard.unlock);
+    // w11194: asked again once it is renamed, when no new clone can borrow from it under its name any more; the size walk took time.
+    const ask: BusyNow | undefined = !it.saidDone ? busyNow : async (x) => (x.movedTo ? (await guard.borrowers?.of(x.movedTo, x.path))?.why : undefined) ?? (await busyNow?.(x));
+    await removeRenamed(it, out, failedLeftovers, ask, guard.unlock);
   });
   failedLeftovers?.save();
   return out;
@@ -2834,6 +2841,16 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   if (doomed === it.path) return undefined;
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
+  // w11194: the start of its worker made the folder again. Under its own name the copy would go as a leftover, unchecked, with
+  // the work in it, so it takes the new one's place, or goes into it.
+  if (it.saidDone) {
+    await fs.promises.rmdir(it.path).catch(() => {});
+    if (await fs.promises.lstat(it.path).catch(() => undefined)) {
+      const into = path.join(it.path, `before-clean-up-${Date.now()}`);
+      const moved = await fs.promises.rename(doomed, into).then(() => true, () => false);
+      if (moved) return `kept: ${busy}; its folder was made again, so what was in it is now in ${into}`;
+    }
+  }
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
