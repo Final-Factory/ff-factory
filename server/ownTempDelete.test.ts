@@ -19,7 +19,9 @@ for (const d of [`${tmp}/ffc/.git`, `${tmp}/branch`, `${tmp}/main`, `${tmp}/a b`
 const link = (to: string, at: string) => fs.symlinkSync(to, at, process.platform === 'win32' ? 'junction' : undefined);
 link(other, `${tmp}/out`);
 link(sandbox, `${tmp}/box`);
+fs.mkdirSync(`${root}/gone`); // Windows makes no junction to a missing folder
 link(`${root}/gone`, `${tmp}/dangling`);
+fs.rmdirSync(`${root}/gone`);
 
 const posix = { skip: process.platform === 'win32' && 'Windows refuses every such delete (its own test below)' };
 const RULES = ['Bash(git push --force *)', 'Bash(rm -rf *)'];

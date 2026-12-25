@@ -1,9 +1,9 @@
 /** w11491: anything unsaved in a light folder kept only for where its repositories are keeps it, with no "would delete". */
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bareAndTrees, commit, edit, MODES, put, sh, sideBySide, type C } from './w11491PlacedTestKit.ts';
+import { bareAndTrees, commit, edit, MODES, put, sh, SIDE_BY_SIDE, type C } from './w11491PlacedTestKit.ts';
 
 const UNSAVED: [string, (c: C) => void][] = [
   ['a commit in a worktree', (c) => commit(c.w1, 'mine')],
@@ -24,7 +24,7 @@ const UNSAVED: [string, (c: C) => void][] = [
   }],
   ['a file beside the repositories', (c) => put(c.dir, 'notes.md')],
 ];
-sideBySide(() => {
+describe('w11491', SIDE_BY_SIDE, () => {
   for (const [what, make] of UNSAVED)
     test(`w11491: ${what} keeps the folder, with no "would delete"`, async (t) => {
       const c = bareAndTrees(t);

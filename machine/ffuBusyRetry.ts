@@ -55,6 +55,8 @@ export interface FfuBusyRetryDeps {
   size: (items: CleanupItem[]) => Promise<{ path: string; bytes: number; rule: string; why: string }[]>;
   /** A clean-up pass is running: the tick waits for the next one (the pass judges the same slots itself). */
   passRunning: () => boolean;
+  /** w10337: a timed run is on and the drive has room for it (as for a pass): nothing is planned or removed beside it. */
+  held?: () => Promise<boolean>;
   log: (line: string) => void;
   /** One entry for cleanup-log.jsonl and the portal's copy (portal_logs cleanup). */
   record: (entry: Record<string, unknown>) => void;
@@ -126,6 +128,7 @@ export class FfuBusyRetry {
     if (!root) return undefined;
     this.ticking = true;
     try {
+      if (await this.d.held?.()) return undefined;
       const slots = this.watched();
       const plan = await this.d.plan(slots);
       const stillBusy = new Set(busySlotsOf(plan.held, root));
@@ -152,7 +155,8 @@ export class FfuBusyRetry {
       }
       // w6304 point 4: the plan can take minutes, and an hourly pass may have started meanwhile. It judges the same slots
       // itself (and notes them again), so nothing is removed beside it: the slots stay watched for the next tick.
-      if (this.d.passRunning()) return { slots, planned: items.length, removed: 0, deferred: true };
+      // So may a timed run have (w10337).
+      if (this.d.passRunning() || (await this.d.held?.())) return { slots, planned: items.length, removed: 0, deferred: true };
       const run = await this.d.remove(items);
       // Removed and no longer kept: done. Still kept (written within the settle time, say): watched until the next pass.
       for (const id of acted) if (!stillBusy.has(id) && !run.failed.some((f) => slotOf(f.path) === id)) this.watch.delete(id);

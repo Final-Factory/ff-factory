@@ -1012,6 +1012,25 @@ export function isReadOnlyCopy(icaclsOut: string): boolean {
 }
 
 /**
+ * w11516: whether icacls shows `account` holds Full Control on a folder itself (non-IO, for FILE_DELETE_CHILD so
+ * read-only copies and `.part` files can be renamed and removed) and inherited by new files (OI, for WRITE_OWNER).
+ * Exported for tests.
+ */
+export function hasAccountDirFull(icaclsStdout: string, account: string): boolean {
+  const esc = account.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|\\s)${esc}:((?:\\([^)]*\\))+)(?:\\s|$)`, 'gmi');
+  let onDir = false;
+  let onFiles = false;
+  for (const m of icaclsStdout.matchAll(re)) {
+    const flags = m[1].toUpperCase();
+    if (!flags.includes('(F)') || flags.includes('(N)')) continue;
+    if (!flags.includes('(IO)')) onDir = true;
+    if (flags.includes('(OI)')) onFiles = true;
+  }
+  return onDir && onFiles;
+}
+
+/**
  * The PowerShell that locks a new copy in one call (w5904): the read-only access list (readOnlyGrants' entries, the
  * account by the daemon's own SID) and the Low label are set together by SetNamedSecurityInfoW, on the `.part` while it
  * is still Medium, so a Low worker never sees it labelled Low and writable: icacls sets them in two calls, and a write
@@ -1166,6 +1185,9 @@ export class LowCopies {
   private copies = new Map<string, { source: string; readOnly: boolean }>();
   /** w5877: set when `tools/low` is not Medium (folderCheck): then it is swept before every run. */
   private folderOpen = false;
+  /** w11516: log the one-time `tools/low` Full grant once, and stop retrying if `icacls /grant` itself fails. */
+  private dirGrantSaid = false;
+  private dirGrantFailed = false;
   private sources = new Map<string, { key: string; hash: string }>();
 
   private root: string;
@@ -1327,8 +1349,9 @@ export class LowCopies {
       const ps = yield powershell(lockCopyScript(part));
       const locked = ps.code === 0 && /^ok$/m.test(ps.stdout);
       // w11516: when the lock needed a self-grant on `.part` for WRITE_OWNER, `tools/low` itself also lacks Full
-      // (FILE_DELETE_CHILD), without which later daemon runs could not delete read-only copies (OWNER RIGHTS:(RX)).
-      let dirNeedsFull = locked && /^granted$/m.test(ps.stdout);
+      // (FILE_DELETE_CHILD), without which renaming the now read-only `.part` (OWNER RIGHTS:(RX)) fails with EPERM.
+      // Grant Full on `tools/low` BEFORE `renameSync`, and again in the `icacls` fallback if that needed a self-grant.
+      if (locked && /^granted$/m.test(ps.stdout)) yield* this.grantDirFull(dir);
       if (!locked) {
         // w11516: prefer `err <n>` from stdout over PowerShell CLIXML progress noise in stderr.
         const why = /^err \d+/m.exec(ps.stdout)?.[0] || (ps.stderr || ps.stdout).trim().slice(-200) || 'no answer';
@@ -1341,16 +1364,12 @@ export class LowCopies {
         if (r.code !== 0 && this.account && /access is denied/i.test(r.stderr + r.stdout)) {
           const full = yield { cmd: 'icacls', args: [copy, '/grant', `${this.account}:F`] };
           if (full.code === 0) {
-            dirNeedsFull = true;
+            yield* this.grantDirFull(dir);
             r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
           }
         }
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(-300));
         g = this.account ? (yield { cmd: 'icacls', args: [copy, ...readOnlyGrants(this.account)] }) : undefined;
-      }
-      if (dirNeedsFull && this.account && !this.folderOpen) {
-        const dg = yield { cmd: 'icacls', args: [dir, '/grant', `${this.account}:(OI)(CI)F`] };
-        if (dg.code === 0) this.say(`worker integrity: gave ${this.account} Full on ${dir}, which setting labels and removing read-only copies needs (WRITE_OWNER, FILE_DELETE_CHILD) (w11516)`);
       }
       const now = yield { cmd: 'icacls', args: [copy] };
       if (now.code !== 0 || !isExplicitLow(now.stdout)) throw new Error(`it is not labelled Low (${(now.stderr || now.stdout).trim().slice(-200)})`);
@@ -1478,6 +1497,20 @@ export class LowCopies {
     return kept;
   }
 
+  /** w11516: grants `this.account:(OI)(CI)F` on a Medium `tools/low` folder for WRITE_OWNER inheritance and FILE_DELETE_CHILD. */
+  private *grantDirFull(dir: string): Generator<Step, void, Ran> {
+    if (!this.account || this.folderOpen || this.dirGrantFailed) return;
+    const dg = yield { cmd: 'icacls', args: [dir, '/grant', `${this.account}:(OI)(CI)F`] };
+    if (dg.code === 0) {
+      if (!this.dirGrantSaid) {
+        this.dirGrantSaid = true;
+        this.say(`worker integrity: gave ${this.account} Full on ${dir}, which setting labels and removing read-only copies needs (WRITE_OWNER, FILE_DELETE_CHILD) (w11516)`);
+      }
+    } else {
+      this.dirGrantFailed = true;
+    }
+  }
+
   /**
    * w5838 re-review (w5877): whether `tools/low` really is Medium. If labelLow could not keep it so, a Low worker can plant
    * a DLL beside the copies at any time, so the folder is swept before every run too, with a WARNING once.
@@ -1487,6 +1520,10 @@ export class LowCopies {
     const open = r.code !== 0 || isLabelledLow(r.stdout);
     if (open && !this.folderOpen) this.say(`worker integrity: WARNING: ${dir} is not labelled Medium, so Low workers may write it; it is swept before every run of a copy (w5838)`);
     this.folderOpen = open;
+    // w11516: a fresh root on a drive whose ACL grants only Authenticated Users:(M) (e.g. BEAST's F:\ff-wingman\tools\low)
+    // lacks an explicit `<account>:(OI)(CI)F` ACE, so neither setting Low labels (WRITE_OWNER) nor renaming/removing
+    // read-only copies or stranded `.part` files (FILE_DELETE_CHILD) can succeed until `tools/low` has Full.
+    if (!open && this.account && !hasAccountDirFull(r.stdout, this.account)) yield* this.grantDirFull(dir);
   }
 
   /** Whether `copy` has these bytes; a copy that cannot be read (a folder, a locked file planted at its name) has not. */
