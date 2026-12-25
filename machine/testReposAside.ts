@@ -52,6 +52,8 @@ export const GIT_CALLS_PER_PASS = 100;
 export const FAILED_MS = 24 * 3600_000;
 /** One that something around it keeps (another clone needs it, a protected name beside it): the look for such clones walks the whole install. */
 export const NEEDED_MS = 6 * 3600_000;
+/** The next look at what stays: the same moment for all of them, so those found at different hours share one walk of the install. */
+const nextLook = (now: number) => (Math.floor(now / NEEDED_MS) + 1) * NEEDED_MS;
 /** Git folders in one repository: always less than a pass may ask, so none waits for ever. */
 const GIT_FOLDERS_MAX = 20;
 
@@ -314,7 +316,7 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
     if (m.said !== line) d.log(line);
     seen.set(dir, { ...m, said: line });
   };
-  await dropOld(d, now, seen, phase());
+  await dropOld(d, now, seen, phase);
   const late = phase();
   let cutShort = false;
   const sessions = await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root);
@@ -380,9 +382,10 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
 
 /**
  * Those of `found` nothing else needs: a repository that only others going with it, or set aside before it, fetch from may go.
- * `forGood`: they are deleted, not moved, so a clone somebody made beside them in the aside folder counts too.
+ * `forGood`: they are deleted, not moved, so a clone somebody made beside them in the aside folder counts too. `was`: where it was
+ * before it was set aside; a clone elsewhere that still names that place needs it as well.
  */
-async function free<T extends { dir: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void, forGood = false): Promise<T[]> {
+async function free<T extends { dir: string; was?: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void, forGood = false): Promise<T[]> {
   const every = await (d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots] })).repos();
   let cut = every.cut;
   const needed: { by: string; at: string[] }[] = [];
@@ -399,7 +402,7 @@ async function free<T extends { dir: string }>(d: TestReposDeps, found: T[], say
     }
   const now = d.now ?? Date.now;
   if (cut) {
-    for (const f of found) remember(d, f.dir, { later: now() + NEEDED_MS });
+    for (const f of found) remember(d, f.dir, { later: nextLook(now()) });
     for (const f of found) say(f.dir, `a closed worker's test repository ${f.dir} stays: not every folder could be looked at for clones that need it: ${cut}`);
     return [];
   }
@@ -409,10 +412,10 @@ async function free<T extends { dir: string }>(d: TestReposDeps, found: T[], say
     const goes = (o: string) => left.some((f) => inside(o, f.dir) || inside(o, real.get(f.dir)!));
     const stay = needed.filter((n) => !goes(n.by));
     const next = left.filter((f) => {
-      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!)));
+      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!) || (!!f.was && !inside(n.by, aside) && inside(p, f.was))));
       if (by) {
         say(f.dir, `a closed worker's test repository ${f.dir} stays: another clone needs it (${by.by})`);
-        remember(d, f.dir, { later: now() + NEEDED_MS });
+        remember(d, f.dir, { later: nextLook(now()) });
       }
       return !by;
     });
@@ -485,7 +488,7 @@ async function fit(d: TestReposDeps, found: Found[], say: (dir: string, line: st
       (total + f.bytes > ASIDE_MAX_BYTES ? `${asideRoot(d.root)} is full` : undefined);
     if (why) {
       say(f.dir, `a closed worker's test repository ${f.dir} stays: ${why}`);
-      remember(d, f.dir, { later: (d.now ?? Date.now)() + NEEDED_MS });
+      remember(d, f.dir, { later: nextLook((d.now ?? Date.now)()) });
       continue;
     }
     total += f.bytes;
@@ -513,7 +516,7 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
     // Whatever the reason, not tried again for NEEDED_MS: each try costs a walk of the whole install (free).
     const stays = (why: string) => {
       say(f.dir, `${what} stays: ${why}`);
-      remember(d, f.dir, { later: now() + NEEDED_MS });
+      remember(d, f.dir, { later: nextLook(now()) });
     };
     try {
       const no = d.guard(f.dir);
@@ -582,7 +585,9 @@ const GOING = 'going';
  * Deletes what was set aside over ASIDE_KEEP_MS ago and is unchanged since. It stays when somebody worked in it, when a repository is
  * at its old place again, and when its note cannot be read. A note alone stays as long as the repository put back does.
  */
-async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, late: () => boolean): Promise<void> {
+async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, phase: () => () => boolean): Promise<void> {
+  let late = phase();
+  let walked = false;
   const say = (dir: string, line: string) => {
     if (memo.get(dir)?.said !== line) d.log(line);
     memo.set(dir, { state: '', ...memo.get(dir), said: line });
@@ -634,8 +639,15 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
         continue;
       }
       // A `git clone --shared` somebody made of it takes its objects from here. The walk is shared by all of a pass.
-      if (names.includes(REPO) && !(await free(d, [{ dir }], say, true)).length) continue;
-      // The walk can take minutes: somebody may have started to use it since.
+      if (names.includes(REPO)) {
+        const began = now();
+        const goes = await free(d, [{ dir, was: note.from }], say, true);
+        // The walk can take minutes: the processes are listed again after it, and its time is not the removals', or a slow walk
+        // would let one go a pass.
+        if (now() - began > 1000) user = undefined;
+        if (!walked) [walked, late] = [true, phase()];
+        if (!goes.length) continue;
+      }
       const using = await userNow();
       if (using) {
         say(dir, `the test repository set aside in ${dir} stays: ${using}`);
@@ -643,7 +655,9 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       }
       const doomed = await renameAway(dir);
       // Looked at again under its new name, where nobody who knew the old one still writes.
-      const last = await changed(doomed).catch((e) => reason(e));
+      // All of the entry: a file or a clone put beside the repository during the walk goes back with it.
+      const more = await fs.promises.readdir(doomed).then((l) => l.find((n) => !names.includes(n)), reason);
+      const last = more ? `something was put beside it meanwhile (${more})` : await changed(doomed).catch((e) => reason(e));
       if (last) {
         if (doomed !== dir) await fs.promises.rename(doomed, dir);
         say(dir, `the test repository set aside in ${dir} stays: ${last}`);
@@ -655,7 +669,7 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       d.log(`removed the test repository set aside in ${dir} (from ${note.from}), kept for ${ASIDE_KEEP_MS / 24 / 3600_000} days`);
     } catch (e) {
       say(dir, `the test repository set aside in ${dir} stays: ${reason(e)}`);
-      memo.set(dir, { state: '', ...memo.get(dir), later: now() + NEEDED_MS });
+      memo.set(dir, { state: '', ...memo.get(dir), later: nextLook(now()) });
     }
   }
 }

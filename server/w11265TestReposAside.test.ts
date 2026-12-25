@@ -460,3 +460,71 @@ test('before an old one is deleted: a clone made beside it, a walk cut short and
   await w.pass();
   assert.ok(!fs.existsSync(lender), w.log.join('\n'));
 });
+
+test('a file or a clone put beside the repository, and a process started, while the install is walked keep an old one', async (t) => {
+  const w = world(t);
+  w.repo('r');
+  const old = (await w.pass())[0]!.to!;
+  const entry = path.dirname(old);
+  const during = (ms: number, fn: () => void) => ({ repos: async () => ((w.s.now += ms), fn(), { dirs: [] }) }) as unknown as Borrowers;
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  await w.pass({ borrowers: during(0, () => put(path.join(entry, 'notes.txt'), 'work')) });
+  assert.equal(fs.readFileSync(path.join(entry, 'notes.txt'), 'utf8'), 'work');
+  assert.ok(fs.existsSync(old));
+  assert.match(w.log.join('\n'), /put beside it meanwhile \(notes\.txt\)/);
+  fs.rmSync(path.join(entry, 'notes.txt'));
+  await w.pass({ borrowers: during(0, () => git(entry, ['clone', '-q', '--shared', old, 'mine'])) });
+  assert.equal(git(path.join(entry, 'mine'), ['log', '--format=%s']), 'one');
+  fs.rmSync(path.join(entry, 'mine'), { recursive: true, force: true });
+  // Shorter than the half minute a process list is otherwise good for.
+  await w.pass({ borrowers: during(20_000, () => (w.s.user = 'node work')) });
+  assert.ok(fs.existsSync(old));
+  w.s.user = undefined;
+  await w.pass();
+  assert.ok(!fs.existsSync(entry), w.log.join('\n'));
+});
+
+test('an old one stays while a clone elsewhere names the place it was at', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const old = (await w.pass())[0]!.to!;
+  const other = path.join(w.root, 'other');
+  git(w.root, ['init', '-q', other]);
+  put(path.join(other, '.git', 'objects', 'info', 'alternates'), `${path.join(dir, '.git', 'objects').replace(/\\/g, '/')}\n`);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  await w.pass();
+  assert.ok(fs.existsSync(old));
+  assert.match(w.log.join('\n'), /another clone needs it/);
+  fs.rmSync(other, { recursive: true, force: true });
+  w.s.now += NEEDED_MS;
+  await w.pass();
+  assert.ok(!fs.existsSync(old), w.log.join('\n'));
+});
+
+test('a slow walk of the install does not leave the old ones to one a pass, and those that stay are looked at together', async (t) => {
+  const w = world(t);
+  for (const n of ['a', 'b', 'c']) w.repo(n);
+  const all = (await w.pass()).map((x) => x.to!);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  let walks = 0;
+  // As Borrowers does: one walk, remembered for the pass.
+  const slow = { repos: async () => (walks++ || (w.s.now += 5 * 60_000), { dirs: [] }) } as unknown as Borrowers;
+  await w.pass({ borrowers: slow, phaseMs: 2 * 60_000 });
+  assert.ok(all.every((p) => !fs.existsSync(p)), w.log.join('\n'));
+
+  // Two that cannot go, found an hour apart: both are tried again in the same pass.
+  w.s.now = (Math.floor(w.s.now / NEEDED_MS) + 1) * NEEDED_MS + 1000;
+  let cuts = 0;
+  const cut = { repos: async () => (cuts++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
+  w.repo('d');
+  await w.pass({ borrowers: cut });
+  w.repo('e');
+  w.s.now += 3600_000;
+  await w.pass({ borrowers: cut });
+  assert.equal(cuts, 2);
+  for (let i = 0; i < 6; i++) {
+    w.s.now += 3600_000;
+    await w.pass({ borrowers: cut });
+  }
+  assert.equal(cuts, 3);
+});
