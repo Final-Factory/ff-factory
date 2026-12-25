@@ -321,6 +321,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+// w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
+// and the daemon then keeps every old timed run (server/smallLeavings.ts).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
 // w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
@@ -329,7 +331,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
 // w10758 (no bump): `gh/merge` (daemon to portal, new, asked by the gh shim): may this worker merge this pull request now. An older
 // daemon or portal does not know the question and the merge goes through, as before.
-const DECIDED = { protocol: 9, fingerprint: 'c52952e87bbca0dc' };
+const DECIDED = { protocol: 9, fingerprint: '4e292b15f954fc53' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -129,6 +129,7 @@ const MACHINE_WIDE_OFF = {
   deadSlotCacheMode: 'off',
   idleSlotCacheFloorMode: 'off',
   playerCacheMode: 'off',
+  smallLeavingsMode: 'off',
 } as const;
 
 /**

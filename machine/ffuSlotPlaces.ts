@@ -77,13 +77,37 @@ export function mergePlaces(base: string, waiters: readonly FfuWaiter[]): FfuWai
 /** How old the portal's word may be and still keep a sleeping worker's place (the clean-up facts' own freshness). */
 const SLEEP_FACTS_MS = 15 * 60_000;
 
+const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!facts?.connected && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
+
 /**
  * w10898: whether the portal says this session sleeps in the slot line (SessionOwner.slotWait: its blocked_on for a slot, or its
  * resume for one a few minutes ago). It counts as asking: its place is kept, and the slot it is resumed for goes to nobody
  * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume.
  */
 export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
-  !!facts?.connected && !!facts.owners?.[session]?.slotWait && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
+  sleepKnown(facts, now) && !!facts?.owners?.[session]?.slotWait;
+
+/**
+ * w10337: whether the portal resumed this session for a free slot minutes ago and it has taken none since (held, or given back):
+ * it goes before the workers still asleep in line, once.
+ */
+export function grantedSlot(facts: CleanupFacts | undefined, st: FfuSlotState, session: string, now: number): boolean {
+  const at = sleepsInLine(facts, session, now) ? Date.parse(facts?.owners?.[session]?.slotGranted ?? '') : NaN;
+  if (!at) return false;
+  const since = (iso: string | undefined) => (Date.parse(iso ?? '') || 0) >= at;
+  return !st.slots.some((s) => (s.freedFrom === session && since(s.freedAt)) || (s.holder === session && since(s.takenAt))) && !st.released?.some((r) => r.session === session && since(r.at));
+}
+
+/** How long a waiter the portal's word is missing for is kept on file: it counts for nothing until that word is back. */
+const UNSURE_KEEP_MS = 24 * 3_600_000;
+
+/**
+ * w10337: the waiters to keep on file beside `line` while the link is lost or the facts are old: each may be asleep in line. Every
+ * daemon restart wrote the line without them, so they came back behind workers that asked later (m3, 2026-12-25, 7b5541d5).
+ * Only one the portal last said sleeps there, or while it has not said yet: a worker that left keeps no place.
+ */
+export const unsureWaiters = (facts: CleanupFacts | undefined, all: readonly FfuWaiter[], line: readonly FfuWaiter[], now: number): FfuWaiter[] =>
+  sleepKnown(facts, now) ? [] : all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && (!facts?.owners || !!facts.owners[w.session]?.slotWait) && !line.some((x) => x.session === w.session));
 
 /** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
 export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {

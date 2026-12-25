@@ -339,3 +339,16 @@ test('w11250: a clean clone behind its default branch goes in every mode, though
     assert.match(await c.remove(down, o), /^Deleted/);
   }
 });
+
+test('w11285: of branches stacked on each other GitHub is asked about the newest, which answers for the rest', async (t) => {
+  const c = shallow(t);
+  for (let i = 1; i <= 24; i++) {
+    // A second apart, after the clone's first own commit, as in real work.
+    const at = new Date(Date.now() + i * 1000 + 1000).toISOString();
+    execFileSync('git', ['-C', c.repo, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'commit', '-q', '--allow-empty', '-m', `s${i}`], { env: { ...process.env, GIT_COMMITTER_DATE: at } });
+    sh(c.repo, 'branch', `s${i}`);
+  }
+  c.pushOn();
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+  assert.ok(c.calls.length <= 4, `${c.calls.length} calls`);
+});

@@ -33,6 +33,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createOnly, isLink, presentAt, removeLink } from './fsLink.ts';
+import { hasCleanSuffix } from './renameAway.ts';
 import { startCheck } from './startChecks.ts';
 import { startProgram, type PipedChild } from './pipedChild.ts';
 import { execFileOffThread } from './spawnThread.ts';
@@ -970,7 +971,7 @@ export function slotHomesIn(workerDir: string): string[] {
   try {
     return fs
       .readdirSync(path.join(workerDir, SLOT_HOMES_CHILD), { withFileTypes: true })
-      .filter((e) => e.isDirectory() && slotClaudeDir(workerDir, e.name))
+      .filter((e) => e.isDirectory() && !hasCleanSuffix(e.name) && slotClaudeDir(workerDir, e.name)) // w11175: not one being removed
       .map((e) => e.name)
       .sort();
   } catch {

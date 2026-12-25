@@ -258,7 +258,7 @@ test('w11147: the mark is asked for only by the finder', () => {
 
 const SHA = 'a'.repeat(40);
 function cutOff(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-files-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-files-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const clone = path.join(root, 'agent1', 'r');
   const pack = path.join(clone, '.git', 'objects', 'pack');
