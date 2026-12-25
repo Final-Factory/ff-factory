@@ -328,7 +328,16 @@ function Request-FFSupervisorStop([string]$Why) {
     try {
       [pscustomobject]@{ id = $id; why = $Why; at = $at.ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding utf8
       # Swapped in, never deleted first: a supervisor that read no file at its start would take this id as already seen.
-      if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+      # Retry on sharing violation when a live supervisor's Read-Stop holds $to open (w6862).
+      for ($i = 0; $i -lt 20; $i++) {
+        try {
+          if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+          break
+        } catch {
+          if ($i -eq 19) { throw }
+          Start-Sleep -Milliseconds 50
+        }
+      }
     } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }
   $at

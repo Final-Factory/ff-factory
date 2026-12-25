@@ -671,6 +671,8 @@ test('w1378: a worker waiting on a person reaches that person’s orchestrator o
   assert.equal(heard(ben.id, '[needs you]').length, 1, 'one message per question');
   assert.equal(heard(ben.id, '[dispatch]').length, dispatched, 'and no [dispatch] question beside it');
 
+  // Wait for the [needs you] harness turn to finish before toggling lastFrom (a running turn's turnStarter overrides lastFrom).
+  await until('Ben’s chat is idle', () => ben.status === 'idle' && !ben.turnOpenSince);
   // A note in a turn that is not Ben's (a relayed report) does not answer for him.
   chat(BEN).lastFrom = 'system';
   await call(ben, 'update_work', { id: 'w1', note: 'the worker says it is ready' });
