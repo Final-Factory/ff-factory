@@ -6,7 +6,7 @@
 // Three rules decide what a machine may differ in:
 // - Sizing (agents, editors, sandboxes, disk thresholds, a cache trim's kept builds): never compared (w6603).
 // - OS capability: a switch that acts on one OS only (OS_KEYS) is compared only on that OS.
-// - A machine's role (ROLE_KEYS): winCiFirst acts on LothDesktop only (WIN_CI_FIRST) and runnerPriority never enforces on
+// - A machine's role (ROLE_KEYS): winCiFirst is controlled per Windows machine by daemon.json `winCiFirst` (w11403) and runnerPriority never enforces on
 //   BEAST (runnerPriority.ts), so the value is left to the machine. ffuCacheShare is a prototype on LothDesktop alone
 //   (w8814) until lothsahn decides its rollout.
 // Everything else is drift: two machines of one OS on different values, or one machine off the standard.

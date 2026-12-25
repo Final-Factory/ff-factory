@@ -164,7 +164,7 @@ import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, stal
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
 import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
-import { useWinProcs } from './winProcs.ts';
+import { useWinProcs, winProcs } from './winProcs.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
@@ -232,7 +232,7 @@ import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, r
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
-import { WIN_CI_FIRST, WinCiFirst, machineBusyMs, readLowered, writeLoweredOffLoop } from './ciFirstWin.ts';
+import { WinCiFirst, machineBusyMs, readLowered, winCiFirstSettings, writeLoweredOffLoop } from './ciFirstWin.ts';
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
@@ -2749,9 +2749,9 @@ export class Daemon {
       }),
       log: (line) => log(line),
     });
-    // w6110: on Windows the agents' processes go below the CI runners' jobs by priority class (machine/ciFirstWin.ts)
+    // w6110 / w11403: on Windows, one CI-first rule for every computer, controlled by daemon.json `winCiFirst` (off/warn/enforce)
     this.winCiFirst = new WinCiFirst({
-      settings: machineReal && process.platform === 'win32' ? WIN_CI_FIRST[cfg.id.toLowerCase()] : undefined,
+      settings: winCiFirstSettings(process.platform, machineReal),
       procs: () => pd.procs(),
       census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
@@ -2762,10 +2762,12 @@ export class Daemon {
       // w6217: the env of orphaned trees (a tool whose shell exited) names the session that started it
       envOf: real ? (pids) => readEnvs('win32', pids, { ci: true }) : undefined,
       root: cfg.root,
+      sandboxRoot: () => this.sandboxRoot(),
       self: process.pid,
       mode: cfg.winCiFirst,
       held: () => !!(this.timedHolderHere() ?? this.personHolder()),
       setPriority: (pid, priority) => setPriorityOf(pid, priority),
+      setIoPriority: real && process.platform === 'win32' ? (pids, level) => winProcs()?.setIoPriority(pids, level) ?? Promise.resolve([]) : undefined,
       // no worker root, no record: enforce then lowers nothing (nothing a restart could undo)
       record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLoweredOffLoop(cfg.root!, l) } : undefined,
       now: () => Date.now(),
@@ -4929,21 +4931,30 @@ export class Daemon {
       const tail = new FileTail(file, (line) => this.out({ type: 'max_event', line }), offset === undefined ? { fromStart: true } : { offset });
       let saved = offset;
       let busy = false;
-      this.timers.push(
-        setInterval(this.timerFn('maxTail.poll', () => {
-          if (busy) return;
-          busy = true;
-          void tail
-            .pollLater()
-            .then(async () => {
-              if (tail.position === saved) return;
-              saved = tail.position;
-              await fs.promises.writeFile(offsetFile, String(saved));
-            })
-            .catch(() => undefined) // read again after a restart: the portal drops duplicates
-            .finally(() => void (busy = false));
-        }), 3000),
-      );
+      let again = false;
+      const runPoll = () => {
+        if (busy) {
+          again = true;
+          return;
+        }
+        busy = true;
+        void tail
+          .pollLater()
+          .then(async () => {
+            if (tail.position === saved) return;
+            saved = tail.position;
+            await fs.promises.writeFile(offsetFile, String(saved));
+          })
+          .catch(() => undefined) // read again after a restart: the portal drops duplicates
+          .finally(() => {
+            busy = false;
+            if (again && !this.stopped) {
+              again = false;
+              runPoll();
+            }
+          });
+      };
+      this.timers.push(setInterval(this.timerFn('maxTail.poll', runPoll), 3000));
     }
   }
 
