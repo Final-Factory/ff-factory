@@ -279,6 +279,7 @@ import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } 
 import { PINNED_RUST } from '../server/rustPin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
+import { keepAncestorsIn } from './onGithub.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
 import { saveCellSecret } from './cellSecrets.ts';
@@ -10447,6 +10448,8 @@ if (isMainModule(import.meta.filename)) {
   if (movedClaude) log(movedClaude);
   // server/launch.ts keeps the public identity's gitconfig in the daemon's folder.
   process.env.FF_APP_DIR = appDirOfConfig(cfg);
+  // What GitHub proved of commits in kept folders outlives a restart (w11250).
+  keepAncestorsIn(path.join(appDirOfConfig(cfg), 'saved-on-github.txt'));
   // The real daemon answers the machine's own Unity slots mailbox, where scripts look (a worker root keeps its own,
   // inside it, w5377); what the daemon starts finds the same one.
   cfg.unitySlotsDir ??= slotsDir();

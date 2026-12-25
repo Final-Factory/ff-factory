@@ -12,8 +12,10 @@
  *
  * Only "this commit is an ancestor of that one" is remembered. It can never stop being true, and it is used only while a
  * remote still lists that tip, so a branch deleted or forced back since proves nothing. That a commit was not found, or that
- * a branch exists, is asked anew each time.
+ * a branch exists, is asked anew each time. The daemon keeps what is remembered in a file of its own folder (`keepAncestorsIn`):
+ * a check stops after MAX_COMMITS, and one that forgot at each restart never got through a clone with many commits.
  */
+import fs from 'node:fs';
 import { run } from '../server/proc.ts';
 import { GITHUB_LATER } from '../shared/folderState.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
@@ -85,14 +87,47 @@ export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, pe
 
 /** `<commit> <tip it is an ancestor of>`, oldest first. */
 const ancestors = new Set<string>();
-const remember = (sha: string, tip: string): void => {
-  ancestors.add(`${sha} ${tip}`);
+let kept: string | undefined;
+const add = (pair: string): void => {
+  ancestors.add(pair);
   for (const k of ancestors) {
     if (ancestors.size <= REMEMBERED) break;
     ancestors.delete(k);
   }
 };
-export const forgetAncestors = (): void => ancestors.clear();
+const remember = (sha: string, tip: string): void => {
+  add(`${sha} ${tip}`);
+  try {
+    // Starts with a line end too, so a line that a crash cut off spoils no other.
+    if (kept) fs.appendFileSync(kept, `\n${sha} ${tip}\n`);
+  } catch {
+    // It is asked again after a restart.
+  }
+};
+/** Forgets all, and which file it was kept in. */
+export const forgetAncestors = (): void => {
+  ancestors.clear();
+  kept = undefined;
+};
+
+/** Reads what an earlier daemon remembered in `file`, a file no worker can write, and keeps the rest there from now on. */
+export function keepAncestorsIn(file: string): void {
+  kept = file;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  const all = text.split('\n').filter(Boolean);
+  for (const l of all) if (/^[0-9a-f]{40} [0-9a-f]{40}$/.test(l)) add(l);
+  if (all.length <= REMEMBERED) return;
+  try {
+    fs.writeFileSync(file, [...ancestors].join('\n') + '\n');
+  } catch {
+    // It stays long until a later start.
+  }
+}
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
 
@@ -112,12 +147,12 @@ export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: 
   if (pulls.status === 422) return { saved: false };
   if (pulls.status !== 200 || !Array.isArray(pulls.body)) return { saved: false, why: `it does not show ${slug} to this computer's login` };
   const tips = new Set<string>();
-  const add = (ref: string): void => {
+  const compareWith = (ref: string): void => {
     const tip = refs.get(ref);
     if (tip && pushedRef(ref) && /^[0-9a-f]{40}$/.test(tip) && tips.size < MAX_TIPS) tips.add(tip);
   };
-  for (const p of pulls.body.map(obj)) if (Number.isInteger(p.number)) add(`refs/pull/${p.number as number}/head`);
-  for (const ref of also) add(ref);
+  for (const p of pulls.body.map(obj)) if (Number.isInteger(p.number)) compareWith(`refs/pull/${p.number as number}/head`);
+  for (const ref of also) compareWith(ref);
   for (const tip of tips) {
     // One commit a page, and the second page: the answer's own fields are the same and it lists no files.
     const r = await ask(`repos/${slug}/compare/${tip}...${sha}?per_page=1&page=2`);
