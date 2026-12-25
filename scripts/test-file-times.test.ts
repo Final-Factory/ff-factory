@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { addEvent, check, lingerS, type FileTime } from './test-file-times.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 const cwd = path.resolve('/repo');
 const abs = (f: string) => path.join(cwd, f);
@@ -44,4 +47,24 @@ test('w7031: with --max-wall the check fails on a file that takes longer in all,
   assert.deepEqual(long.map((f) => f.file), ['server/supervisorWin.test.ts']);
   assert.match(text, /server\/supervisorWin\.test\.ts: 244 s in all \(limit 150 s\)\..*split it/);
   assert.deepEqual(check(rows, 45, 15).long, [], 'off unless asked: the Windows full run has a 185 s file');
+});
+
+test('w11306: a file past two thirds of --max-wall is a warning that names it and its time, and fails nothing', (t) => {
+  const rows: FileTime[] = [
+    { file: 'server/over.test.ts', wallMs: 180_100, testsMs: 180_000 },
+    { file: 'server/atLimit.test.ts', wallMs: 180_000, testsMs: 179_000 },
+    { file: 'server/near.test.ts', wallMs: 136_000, testsMs: 135_000 },
+    { file: 'server/fine.test.ts', wallMs: 120_000, testsMs: 119_000 },
+  ];
+  const { long, near } = check(rows, 45, 15, 180);
+  assert.deepEqual(long.map((f) => f.file), ['server/over.test.ts']);
+  assert.deepEqual(near.map((f) => f.file), ['server/atLimit.test.ts', 'server/near.test.ts']);
+  assert.deepEqual(check(rows, 45, 15).near, [], 'no limit, no warning');
+
+  const json = path.join(tmpDir('ff-w11306-', t), 'times.json');
+  fs.writeFileSync(json, JSON.stringify(rows.slice(2)));
+  // It exits 0 (execFileSync throws otherwise).
+  const out = execFileSync(process.execPath, [path.join(import.meta.dirname, 'test-file-times.ts'), '--check', json, '--max-wall', '180'], { encoding: 'utf8' });
+  assert.match(out, /^::warning file=server\/near\.test\.ts::136 s in all, near the 180 s limit/m);
+  assert.doesNotMatch(out, /::error|::warning file=server\/fine/);
 });
