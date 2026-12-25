@@ -24,6 +24,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
+import { LET_GO, PLACES_SLICE, runSliced, type Steps } from './slices.ts';
 import { COMPACTING, isMidTurn, type AutoCompaction, type SessionHandle, type SessionManager } from './sessions.ts';
 import { Occupancy } from './machineCensus.ts';
 import { CENSUS_FRESH_MS, CensusWatch, censusOf, type PortalCounted, type PortalSeen } from './agentCensus.ts';
@@ -1743,6 +1744,47 @@ export class MachineManager {
   /** Whether a machine's workers ask timed_place before an exclusive timing ticket (w1969; set by server/index.ts). */
   timedAskFor?: (machineId: string) => TimedAskMark | undefined;
 
+  private benchPushing = false;
+  private benchPushAgain = false;
+
+  /**
+   * w11384: pushBenchPriorities() one connected machine per event-loop turn (as the 1-minute interval runs it). Each
+   * machine reads inside its own benchPass and posts outside it, so no placement memo spans a yield; overlapping asks
+   * coalesce into one follow-up pass.
+   */
+  async pushBenchPrioritiesSliced(): Promise<void> {
+    if (this.benchPushing) {
+      this.benchPushAgain = true;
+      return;
+    }
+    this.benchPushing = true;
+    try {
+      const ids = [...this.links.keys()];
+      const pass = this.benchPass ?? (<T>(fn: () => T) => fn());
+      const self = this;
+      await runSliced(
+        (function* (): Steps<void> {
+          for (const id of ids) {
+            if (!self.links.has(id)) continue;
+            const msg = pass(() => {
+              const sessions = self.benchPrioritiesFor?.(id);
+              return sessions ? self.benchPrioritiesMsg(id, sessions) : undefined;
+            });
+            if (msg && self.links.has(id)) self.post(id, msg, false);
+            yield LET_GO;
+          }
+        })(),
+        PLACES_SLICE.ms,
+      );
+    } finally {
+      this.benchPushing = false;
+      if (this.benchPushAgain) {
+        this.benchPushAgain = false;
+        setImmediate(() => void this.pushBenchPrioritiesSliced());
+      }
+    }
+  }
+
   /** Send every connected daemon its workers' request priorities for its bench queue (w1628): at connect and each minute. */
   pushBenchPriorities() {
     // w6381: every machine's priorities read in one placement pass (benchPass), then sent: one pass per machine held the
@@ -2702,9 +2744,9 @@ export class MachineManager {
       const d = this.daemonOnly.get(mid);
       return !!d && now - d.at < CENSUS_FRESH_MS && d.agents.has(sid);
     };
-    for (const s of this.sessions.sessions.values()) {
+    const check = (s: SessionHandle) => {
       const mid = s.info.machineId;
-      if (!mid || (only !== undefined && mid !== only)) continue;
+      if (!mid || (only !== undefined && mid !== only)) return;
       const sb = s.info.machineSandbox;
       if (runs(s)) run(row(mid), sb);
       else if (sb !== '' && this.heldStart(s) && !daemonHas(mid, s.info.id)) {
@@ -2712,6 +2754,21 @@ export class MachineManager {
         c.held++;
         c.heldBySandbox.set(sb, (c.heldBySandbox.get(sb) ?? 0) + 1);
       }
+    };
+    // w11384: in large stores (~15k sessions), only active, starting, or queued sessions can be mid-turn, starting, or heldStart.
+    if (this.sessions.sessions.size <= 500) {
+      for (const s of this.sessions.sessions.values()) check(s);
+    } else {
+      const seen = new Set<string>();
+      const visit = (id: string) => {
+        if (seen.has(id)) return;
+        seen.add(id);
+        const s = this.sessions.sessions.get(id);
+        if (s) check(s);
+      };
+      for (const id of this.store.activeSessions.keys()) visit(id);
+      for (const id of this.starting.keys()) visit(id);
+      for (const id of this.sessions.queuedSessionIds()) visit(id);
     }
     for (const [mid, d] of this.daemonOnly) {
       if ((only !== undefined && mid !== only) || now - d.at >= CENSUS_FRESH_MS) continue;
