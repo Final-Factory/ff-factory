@@ -1460,6 +1460,22 @@ daemon handler. The save copies a worker puts in the game's saves folder are out
 them; the rule lets a worker remove exactly the files named `<its temp folder's name>-<name>.zip` there
 (`ffa-ee5b82dc-w913-test.zip`), and a save with any other name is a person's.
 
+**Where the computer's owner blocks forced deletes (w11186).** An owner's own Claude settings may hold a deny rule such as
+`Bash(rm -rf *)`; `carrySettings` copies those settings into the workers' Claude folders, and Claude Code applies a deny rule
+before the session's answer, before bypass mode and over a hook's `allow`, with no reason ("Permission to use Bash with
+command ... has been denied."). Ben, whose rule it is on m3, on 2026-12-25: "Yes, let workers delete inside their own temp
+folder only, and keep my block everywhere else." So the rule stays in every settings file, and the guard
+(`server/ownTempDelete.ts`, from `server/guard.ts`) reads a sandbox worker's Bash delete that such a rule blocks. Proven to be
+strictly inside the session's own `ffa-` folder with links followed, it is handed on as a delete by name from the real parent
+folder, `(cd -P '<parent>' && [ "$(/bin/pwd -P)" = '<parent>' ] ... && rm -r -f -- './<name>')`, which the rule's text does not match and
+which follows no link put on the path after the check. Anything else is refused with the reason and what to do. Proven means:
+each path written from `$TMPDIR`, `$TMP` or `$TEMP` or in full; no wildcard, other variable, `..`, link leading out or trailing
+slash; and nothing else in the command but deletes and a few plain commands that look (`ls`, `du`, `echo`, `git status`,
+`ff-leftovers` ...), with no substitution, group, escape or redirect to a file. On Windows the
+refusal names the `rd` form the folder rules ask for there (Git Bash's `rm` deletes through a junction). On a computer without
+such a rule nothing changes.
+The daemon log line is `w11186 own temp delete let past the owner's rule`. Tests: `server/ownTempDelete.test.ts`.
+
 **Tests**: `server/tempDelete.test.ts` (the w901, w907 and w883 commands allowed, every escape refused, a real junction),
 `server/agentSession.test.ts` (the session answers an in-folder delete, asks for an outside one), `server/sessionSweep.test.ts`
 (the two steps, the grace, a returning session, a process that names the folder, a live session, a clone with local work),
