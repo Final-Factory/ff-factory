@@ -124,7 +124,8 @@ test('w11194: a worktree stays whole when it is not certain that all of it is sa
     ['an ignored file', (w) => (put(path.join(w.main, '.git', 'info', 'exclude'), 'secrets.env\n'), put(path.join(w.tree, 'secrets.env'))), /dt-ffu .*not pushed \(secrets\.env\)/],
     ['a ref of its own', (w) => git(w.tree, 'update-ref', 'refs/worktree/mine', 'HEAD'), /dt-ffu .*refs of its own/],
     ['locked meanwhile', (w) => (w.s.during = () => git(w.main, 'worktree', 'lock', w.tree)), /dt-ffu .*locked worktree/],
-    ['a file only staged', (w) => (git(w.tree, 'checkout', '-qf', '--detach', 'origin/main'), fs.rmSync(path.join(w.tree, 'note.txt')), put(path.join(w.tree, 'plan.txt')), git(w.tree, 'add', 'plan.txt'), fs.rmSync(path.join(w.tree, 'plan.txt'))), /dt-ffu .*staged changes/],
+    ['a file only staged', (w) => (git(w.tree, 'checkout', '-qf', '--detach', 'origin/main'), fs.rmSync(path.join(w.tree, 'note.txt')), put(path.join(w.tree, 'plan.txt')), git(w.tree, 'add', 'plan.txt'), fs.rmSync(path.join(w.tree, 'plan.txt'))), /dt-ffu .*staged version of a file/],
+    ['a file only staged, on a commit to push', (w) => (put(path.join(w.tree, 'plan.txt')), git(w.tree, 'add', 'plan.txt'), fs.rmSync(path.join(w.tree, 'plan.txt'))), /dt-ffu .*staged version of a file/],
     ['a merge under way', (w) => put(path.join(admin(w), 'MERGE_HEAD')), /dt-ffu .*under way in it \(MERGE_HEAD\)/],
     ['a record of another folder', (w) => put(path.join(admin(w), 'gitdir'), `${w.root}/elsewhere/.git\n`), /dt-ffu .*names another folder/],
     ['a record that cannot be taken out', (w) => {
@@ -169,6 +170,18 @@ test('w11194: what one worktree pushed leaves no other folder without protection
     put(path.join(w.main, '.git', 'info', 'exclude'), 'secrets.env\n');
     put(path.join(b, 'secrets.env'));
     assert.deepEqual((await sweepClosedClones(w.d)).map((x) => x.dir), [w.tree], w.log.join('\n'));
+    assert.equal(await unpushedWorkWhy(b), RESCUE_UNFINISHED);
+  });
+  await t.test('another clone on the same commit', async (t2) => {
+    const w = world(t2);
+    const b = path.join(w.session, 'other');
+    git(w.root, 'clone', '-q', w.remote, b);
+    git(b, 'pull', '-q', w.main, 'main');
+    put(path.join(b, '.git', 'info', 'exclude'), 'secrets.env\n');
+    put(path.join(b, 'secrets.env'));
+    put(path.join(b, 'only-b.txt'));
+    const gone = (await sweepClosedClones(w.d)).map((x) => x.dir);
+    assert.ok(gone.includes(w.tree) && !gone.includes(b), w.log.join('\n'));
     assert.equal(await unpushedWorkWhy(b), RESCUE_UNFINISHED);
   });
   await t.test('a plain copy of it, which shares its record', async (t2) => {
