@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { MachineRollout, ROLLOUT_FILE, ROLLOUT_LIMITS, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
+import { MachineRollout, UPDATING_MS, ROLLOUT_FILE, ROLLOUT_LIMITS, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
 import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
@@ -1033,12 +1033,12 @@ test('w5516: a daemon that comes back on another commit than the verified one is
 
 test('w11250: a computer counts as updating from before its update is sent until it is over, and not while it waits its turn', async () => {
   const during: boolean[][] = [];
-  const w = world([mac('pc', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : (during.push([r.updating('pc'), r.updating('nobody')]), { report: { log: 'After: ok' }, after: { online: true, daemon: NEW.slice(0, 12) } })) })]);
+  const w = world([mac('pc', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : (during.push([r.updating('pc'), r.updating('nobody')]), w.advance(UPDATING_MS), during.push([r.updating('pc')]), { report: { log: 'After: ok' }, after: { online: true, daemon: NEW.slice(0, 12) } })) })]);
   const r = w.make();
   assert.equal(r.updating('pc'), false);
   w.verify();
   await r.tick();
-  assert.deepEqual(during, [[true, false]]);
+  assert.deepEqual(during, [[true, false], [false]], 'one that hangs does not hold the sweep for good');
   assert.equal(r.updating('pc'), false);
 });
 

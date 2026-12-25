@@ -2502,7 +2502,7 @@ takes such work".
 - **Not while the daemon is updated (w11250).** A deploy restarts the portal, whose first sweep came seconds after the rollout
   had begun to update lothdesktop's daemon. The daemon restarted minutes later, the check was lost with it, and agent9 was
   "kept: did not answer in 10 minutes" after six deploys in a row on 2026-12-25. The sweep now passes over a computer whose
-  rollout status is `updating` (`MachineRollout.updating`) and asks at the first pass after it. A call whose computer lost its
+  rollout status is `updating` (`MachineRollout.updating`, 30 minutes at most) and asks at the first pass after it. A call whose computer lost its
   link while it ran says so when it times out (`its daemon restarted or its link dropped meanwhile`), and that folder is asked
   about again after an hour, not six. Tests: `server/lightFolders.test.ts`, `server/machineRollout.test.ts`.
 - **Workers that left a folder id (w6993).** A folder id is reused (the first free one), and the store keeps every worker
