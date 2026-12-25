@@ -367,6 +367,7 @@ test('w10897: a clone of every branch is judged by commands that fit a Windows c
   sh(c.repo, 'worktree', 'add', '-q', '--detach', path.join(c.root, 'elsewhere'), kept);
   sh(c.repo, 'checkout', '-q', '--detach', 'b7');
   assert.match((await lacks()).join(), /1 commit\(s\) on no remote branch/, 'only the HEAD of a worktree elsewhere holds it');
+  sh(c.repo, 'checkout', '-q', '--detach', kept);
   sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${kept}:refs/heads/kept`);
   assert.deepEqual(await lacks(), [], 'and it is saved once pushed');
 });
