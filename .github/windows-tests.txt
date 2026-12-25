@@ -141,5 +141,6 @@ server/w11194LockedTemp.test.ts | machine/shutFolders.ts, machine/winShutFolder.
 server/w11194Worktrees.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesKept.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesHeld.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
+server/w11491PlacedPaths.test.ts | machine/lightFolders.ts, server/w11491PlacedTestKit.ts | git names a worktree and its repository with forward slashes and a drive letter, compared with the paths NTFS gives (w11491)
 server/w11194WorktreeSiblings.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194KnownFolders.test.ts | server/borrowers.ts | the folders known to hold no clone, told by their Windows paths, and a worktree in one (w11194)
