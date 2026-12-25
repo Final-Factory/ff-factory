@@ -171,6 +171,7 @@ import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupF
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
+import { closeGrantedWindows } from './terminalOneTimeClose.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
 import { McpEditorList } from './mcpEditorList.ts';
@@ -1916,6 +1917,8 @@ export class Daemon {
         log: (line) => log(line),
       });
     }
+    // w11484: the terminal windows lothsahn said may be closed, by handle; a paused computer closes them too (it is no new work)
+    if (machineReal && platform === 'win32') void closeGrantedWindows({ machine: cfg.id, ...(cfg.root ? { root: cfg.root } : {}), log: (line) => log(line) });
     this.leftovers = new LeftoverReaper({
       platform,
       machineId: cfg.id,
