@@ -10,7 +10,7 @@
  *   the pid of no process now (a .keep a person or a tool made says something else, and stays);
  * - nothing touched it for STALE_MS;
  * - no git that reads from a remote runs on this computer, whoever's (the caller asks: machine/abandonedGit.ts);
- * - it lies in the clone itself: `.git`, `objects` and `pack` are real folders, no link and no worktree's.
+ * - it lies in the clone itself: `.git`, `objects` and `pack` are real folders, no link and no worktree's, and no folder above is a link.
  * A complete pack is never one.
  */
 import fs from 'node:fs';
@@ -43,7 +43,7 @@ export const SKIP: ReadonlySet<string> = new Set(['node_modules', 'target', 'Lib
 /** Deeper than any folder a worker makes; 3 kept beast/agent16 for eight readable files five levels down (w10897). */
 export const SCAN_DEPTH = 3;
 
-/** The clones in each of `agentWork`'s folders, wherever the delete check looks for them (scanRepos, machine/lightFolders.ts), which fetches into each (w11285). */
+/** The clones in each of `agentWork`'s folders, wherever the delete check looks for them (scanRepos, machine/lightFolders.ts), which fetches into each (w11285). As real paths. */
 export async function lightClones(agentWork: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (d: string, left: number, cache = false): Promise<void> => {
@@ -61,6 +61,7 @@ export async function lightClones(agentWork: string): Promise<string[]> {
     }
   };
   if (!(await realDir(agentWork))) return out;
+  agentWork = await realpath(agentWork);
   for (const a of await readdir(agentWork)) {
     const dir = path.join(agentWork, a);
     if (await realDir(dir)) await walk(dir, SCAN_DEPTH);
@@ -68,12 +69,14 @@ export async function lightClones(agentWork: string): Promise<string[]> {
   return out;
 }
 
+/** `clone` as lightClones names it: a worker may put a link in place of a folder above it since, and what lies behind that is not looked at. */
 export async function leftFiles(clone: string, o: { now: number; host: string; alive(pid: number): boolean }): Promise<LeftFile[]> {
   const objects = path.join(clone, '.git', 'objects');
   const pack = path.join(objects, 'pack');
   for (const d of [path.join(clone, '.git'), objects]) if (!(await realDir(d))) return [];
   const out: LeftFile[] = [];
   const real = await realpath(objects);
+  if (real !== objects) return [];
   const stale = (f: LeftFile): void => void (o.now - f.at >= STALE_MS && out.push(f));
   if (await realDir(pack)) {
     const names = await readdir(pack);

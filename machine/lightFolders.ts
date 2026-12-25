@@ -126,31 +126,33 @@ export const bareRemote = (url: string): string => url.replace(/^([a-z]+:\/\/).*
 /** Refs that are a remote's copy, or that another check reads (the stash). A name with no / at its end is that one ref. Every other ref counts as work: a backup, a note, a tag. */
 const NOT_OWN = ['refs/remotes/', 'refs/prefetch/', 'refs/stash'];
 
-interface OwnRef {
+interface TextRef {
   ref: string;
   /** The object it names. */
   object: string;
-  /** The commit it leads to; undefined for a ref to a file or a folder. */
-  commit?: string;
-  /** The object is no commit: an annotated tag has a text of its own, a file its bytes, and no branch that is pushed holds those. */
-  own: boolean;
 }
 
-/** `repo`'s own refs, or undefined when they could not be read. */
-async function ownRefs(repo: string, git: GitRun): Promise<OwnRef[] | undefined> {
-  const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(objecttype) %(refname) %(*objecttype) %(*objectname)']);
+/** `repo`'s own refs to what is no commit: an annotated tag has a text of its own, a file its bytes, and no branch that is pushed holds those. Or undefined when they could not be read. A broken one is left out without a word: ownCommits fails for it. */
+async function textRefs(repo: string, git: GitRun): Promise<TextRef[] | undefined> {
+  const r = await git(repo, ['for-each-ref', '--format=%(objectname) %(objecttype) %(refname)']);
   if (r.code !== 0) return undefined;
-  const out: OwnRef[] = [];
+  const out: TextRef[] = [];
   for (const l of lines(r.stdout)) {
-    const [object, type, ref, leadsTo, led] = l.split(' ');
+    const [object, type, ref] = l.split(' ');
     if (!object || !type || !ref) return undefined;
     if (NOT_OWN.some((p) => (p.endsWith('/') ? ref.startsWith(p) : ref === p))) continue;
-    const data = (t?: string) => t === 'blob' || t === 'tree';
-    // A tag of a tag: git finds the commit from the tag itself.
-    const commit = type === 'tag' && leadsTo === 'commit' ? led : data(type) || data(leadsTo) ? undefined : object;
-    out.push({ ref, object, own: type !== 'commit', ...(commit ? { commit } : {}) });
+    if (type !== 'commit') out.push({ ref, object });
   }
   return out;
+}
+
+/**
+ * The commits `repo`'s own refs, its HEAD and the HEADs of its linked worktrees lead to, or undefined when one cannot be read. `for-each-ref`
+ * will not do: it passes over a ref whose file a crash left empty, and knows no worktree's detached HEAD (w11285).
+ */
+async function ownCommits(repo: string, git: GitRun): Promise<string[] | undefined> {
+  const r = await git(repo, ['rev-list', '--no-walk', ...NOT_OWN.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all']);
+  return r.code === 0 ? lines(r.stdout) : undefined;
 }
 
 /** What a remote lists now: each ref's commit, and its default branch. `slug`: it is on GitHub. */
@@ -418,9 +420,10 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
   };
   const head = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']);
   const remotes = await git(repo, ['remote']);
-  const local = await ownRefs(repo, git);
+  const own = await textRefs(repo, git);
+  const commits = await ownCommits(repo, git);
   const tracked = await git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/remotes']);
-  if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !local || tracked.code !== 0) return unchecked(unread);
+  if ((head.code !== 0 && head.code !== 1) || remotes.code !== 0 || !own || !commits || tracked.code !== 0) return unchecked(unread);
   const listed = new Set<string>();
   const there: Listed[] = [];
   /** Each default branch as last fetched (`at`) and as listed now. */
@@ -445,11 +448,10 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
       if (now) tips.push({ now, name });
     }
   }
-  for (const r of local.filter((x) => x.own)) {
+  for (const r of own) {
     if (listed.has(r.object)) git.relied?.(repo, r.object);
     else texts.push(r.ref);
   }
-  const commits = local.flatMap((r) => r.commit ?? []);
   const all = [...new Set([...commits, ...(head.code === 0 ? [head.stdout.trim()] : [])])];
   for (const sha of all) if (listed.has(sha)) git.relied?.(repo, sha);
   let mine = all.filter((sha) => !listed.has(sha));

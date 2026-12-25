@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { lightClones } from '../machine/gitLeftFiles.ts';
+import { leftFiles, lightClones, removeLeft, STALE_MS } from '../machine/gitLeftFiles.ts';
 import { canFetchFrom, LIGHT_DIR, LightFolders, onlyHere, reposIn, type GitRun } from '../machine/lightFolders.ts';
 import { copyLoose, dropCopy, looseState } from '../machine/looseCopy.ts';
 import { pinnedOps } from './fsLink.ts';
@@ -102,6 +102,54 @@ test('w11285: a commit only an annotated tag holds is counted beside the tag, an
   sh(c.repo, 'tag', '-a', 'v1', '-m', 'x');
   sh(c.repo, 'checkout', '-q', 'main');
   assert.deepEqual(await onlyHere(c.dir, c.git), ['r: 1 commit(s) its remotes do not have now', 'r: 1 tag(s) with a text of their own, or refs to a file, its remotes do not have now: refs/tags/v1']);
+});
+
+test('w11285: a ref whose file a crash spoilt keeps the folder in every mode, and a spoilt copy of the remote\'s does not', async (t) => {
+  const c = cloned(t);
+  sh(c.repo, 'checkout', '-q', '-b', 'w2');
+  const sha = commit(c.repo, 'mine');
+  sh(c.repo, 'checkout', '-q', 'main');
+  const heads = path.join(c.repo, '.git', 'refs', 'heads');
+  const spoilt: [string, string][] = [['w2', ''], ['w2', '\0'.repeat(41)], ['w2', `${'0'.repeat(40)}\n`], ['w2 2', `${sha}\n`]];
+  for (const [name, text] of spoilt) {
+    fs.rmSync(path.join(heads, 'w2'), { force: true });
+    fs.writeFileSync(path.join(heads, name), text);
+    for (const o of [{}, { retire: true }, { over: true as const }]) await assert.rejects(c.remove(o), /its commits could not be compared with its remotes/, JSON.stringify([name, text, o]));
+    fs.rmSync(path.join(heads, name));
+  }
+  fs.writeFileSync(path.join(c.repo, '.git', 'refs', 'remotes', 'origin', 'w9'), '');
+  assert.match(await c.remove(), /^Deleted/);
+});
+
+test('w11285: a plain delete keeps a commit only a linked worktree\'s HEAD names, its folder there or not', async (t) => {
+  const c = cloned(t);
+  const wt = path.join(c.root, 'wt');
+  sh(c.repo, 'worktree', 'add', '-q', '--detach', wt);
+  commit(wt, 'mine');
+  await assert.rejects(c.remove(), /r: 1 commit\(s\) its remotes do not have now/);
+  fs.rmSync(wt, { recursive: true });
+  await assert.rejects(c.remove(), /r: 1 commit\(s\) its remotes do not have now/);
+});
+
+test('w11285: a folder above a clone that became a link since leads the look nowhere else', async (t) => {
+  const root = tmp(t);
+  const work = path.join(root, 'agent-work');
+  const pack = (d: string) => path.join(d, 'c', '.git', 'objects', 'pack');
+  const mid = path.join(work, 'agent1', 'mid');
+  const away = path.join(root, 'away');
+  for (const d of [mid, away]) {
+    fs.mkdirSync(pack(d), { recursive: true });
+    fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), 'x');
+  }
+  const o = { now: Date.now() + 2 * STALE_MS, host: 'h', alive: () => false };
+  const [clone] = await lightClones(work);
+  const left = await leftFiles(clone!, o);
+  assert.equal(left.length, 1);
+  fs.renameSync(mid, `${mid}-x`);
+  fs.symlinkSync(away, mid, 'junction');
+  assert.deepEqual(await leftFiles(clone!, o), []);
+  assert.deepEqual([...(await removeLeft(clone!, left, o)).values()], ['kept: it changed']);
+  assert.ok(fs.existsSync(path.join(pack(away), 'tmp_pack_abcdef')));
 });
 
 test('w11285: the look for what cut-off fetches left reaches every clone the delete check fetches into', async (t) => {

@@ -2418,7 +2418,7 @@ takes such work".
     under assume-unchanged or skip-worktree, an unfinished rebase or merge, linked worktrees, an origin that is no network
     remote, and commits the remotes do not have now, on any ref, tags among them (asked with `git ls-remote`; a remote-tracking ref alone
     is not believed), and annotated tags and refs to a file or folder that no remote lists, though their commits are saved: a tag's text is in no
-    branch (w11285). A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
+    branch (w11285). A ref whose file a crash spoilt keeps the folder too, as does a commit only a linked worktree's HEAD names. A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
