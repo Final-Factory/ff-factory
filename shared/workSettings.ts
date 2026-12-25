@@ -13,7 +13,7 @@
  *   work and headless agent work still go there.
  * - noNewHeavyWork (w11267): nothing new that builds or tests FFU or Unity, opens an editor, plays or takes timings
  *   (shared/capacity.ts heavyWorkOf); agents whose work needs only an agent slot still start there, by themselves too. Off
- *   everywhere by default. It holds only this portal's own project's work: each project's portal keeps its own machine
+ *   everywhere by default. It ends at a time or with a request (`until`, `untilRequest`) by itself. It holds only this portal's own project's work: each project's portal keeps its own machine
  *   records, so another project's work on the same computer never reads it.
  */
 export const WORK_SETTINGS = ['noBuildWork', 'noLoadTests', 'noGpuWork', 'noNewHeavyWork'] as const;
@@ -25,6 +25,10 @@ export interface WorkSettingEntry {
   why: string;
   by: string;
   at: string;
+  /** w11267, noNewHeavyWork only: when it lifts itself (ISO time). With `untilRequest` too, whichever comes first. */
+  until?: string;
+  /** w11267, noNewHeavyWork only: the request whose close lifts it. */
+  untilRequest?: string;
 }
 export type WorkSettingsRecord = Partial<Record<WorkSettingKey, WorkSettingEntry>>;
 
@@ -49,10 +53,22 @@ export const WORK_SETTING_DEFAULTS: Record<string, WorkBars> = {
 };
 
 let source: ((id: string) => WorkSettingsRecord | undefined) | undefined;
+let ended: ((e: WorkSettingEntry) => string | undefined) | undefined;
 
-/** Where the machines' own entries are read from (server/machines.ts MachineManager sets it to its store). */
-export function setWorkSettingsSource(fn: ((id: string) => WorkSettingsRecord | undefined) | undefined): void {
+/**
+ * Where the machines' own entries are read from (server/machines.ts MachineManager sets it to its store), and why an entry
+ * with an end is over (server/heavyWork.ts heavyEndOf), or undefined while it holds. Asked at every read, so an ended entry
+ * bars nothing even before the sweep takes it off the record.
+ */
+export function setWorkSettingsSource(fn: ((id: string) => WorkSettingsRecord | undefined) | undefined, endOf?: (e: WorkSettingEntry) => string | undefined): void {
   source = fn;
+  ended = endOf;
+}
+
+/** w11267: how long an entry holds, in words ("until 2026-12-25 09:00 UTC or until w5 closes, whichever is first"), or ''. */
+export function untilText(e: Pick<WorkSettingEntry, 'until' | 'untilRequest'>): string {
+  const ends = [...(e.until ? [`until ${e.until.slice(0, 16).replace('T', ' ')} UTC`] : []), ...(e.untilRequest ? [`until ${e.untilRequest} closes`] : [])];
+  return ends.length > 1 ? `${ends.join(' or ')}, whichever is first` : (ends[0] ?? '');
 }
 
 const idOf = (m: { id: string } | string | undefined) => (typeof m === 'string' ? m : m?.id)?.toLowerCase();
@@ -62,7 +78,8 @@ export function workSettingOf(m: { id: string } | string | undefined, key: WorkS
   const id = idOf(m);
   if (!id) return undefined;
   const e = source?.(id)?.[key];
-  if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}; ${key === 'noNewHeavyWork' ? 'w11267' : 'w8509'})` : undefined;
+  if (e?.on && ended?.(e)) return undefined;
+  if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}${untilText(e) ? `, ${untilText(e)}` : ''}; ${key === 'noNewHeavyWork' ? 'w11267' : 'w8509'})` : undefined;
   return Object.hasOwn(WORK_SETTING_DEFAULTS, id) ? WORK_SETTING_DEFAULTS[id]![key] : undefined;
 }
 
@@ -96,8 +113,8 @@ const KIND_WHAT: Record<WorkKind, string> = {
 /** The settings that bar each kind. */
 const KIND_BARRED_BY: Record<WorkKind, readonly WorkSettingKey[]> = {
   game: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
-  // w11267: noNewHeavyWork is not here: an editor start is asked for by a worker already there, which goes on
-  editor: ['noBuildWork', 'noGpuWork'],
+  // w11267: a new editor takes a new Unity slot; one that is up already goes on (Agents.editorBarOf)
+  editor: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
   players: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
   // w8509 review: a timed run times one game player (GPU work); it is no load test, so BEAST (noLoadTests) keeps them.
   timed: ['noBuildWork', 'noGpuWork', 'noNewHeavyWork'],
@@ -139,5 +156,28 @@ export const settingSays = (key: WorkSettingKey) => SETTING_SAYS[key];
 /** w11163: how an owner's yes for one load test is recorded, in every noLoadTests refusal. */
 export const LOAD_TEST_YES_HOW = "An owner can let one request's load test onto it with their own yes, which their orchestrator records (update_work load_test_yes with their words; w11163)";
 
+/** w11267: how an owner lets one request's heavy work through, in every noNewHeavyWork refusal. */
+export const HEAVY_WORK_YES_HOW = "It waits for another computer, or for the setting's end. An owner can let one request's heavy work onto it with their own yes, which their orchestrator records (update_work heavy_work_yes with their words)";
+
 /** The one refusal line for work a machine's setting bars (w8420, w8509). */
-export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : b.key === 'noNewHeavyWork' ? '. It waits for another computer, or until an owner turns the setting off (machine_settings)' : ''}`;
+export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : b.key === 'noNewHeavyWork' ? `. ${HEAVY_WORK_YES_HOW}` : ''}`;
+
+/**
+ * w11267: what a computer's daemon is told while its noNewHeavyWork is on: why, when it ends at the latest, and which of this
+ * portal's workers there take no new build slot. Its own field of the message, never one of the bars other projects' daemons read.
+ */
+export interface HeavyBar {
+  why: string;
+  until?: string;
+  sessions: string[];
+}
+
+/** w11267: what a worker already on such a computer does when it needs a new build slot there. */
+export const HEAVY_WORK_CARRY_ON = 'A slot you hold stays yours. Carry on without a new one: commit and push your branch and let CI build and test it (say in the pull request that nothing was built here), or, when the work needs builds of its own, push and end your turn with a report that it needs another computer (the dispatcher moves it with stop_agent move_to)';
+
+/** w11267: a computer's noNewHeavyWork in plain words for its row on the dashboard, or undefined when it is off or its time is over. */
+export function heavyWorkLine(m: { workSettings?: WorkSettingsRecord } | undefined, now: number): string | undefined {
+  const e = m?.workSettings?.noNewHeavyWork;
+  if (!e?.on || (e.until && Date.parse(e.until) <= now)) return undefined;
+  return `No new heavy work here (${untilText(e) || 'until an owner lifts it'}): ${e.why.trim() || 'no reason given'}. Set by ${e.by}. Light agents still start.`;
+}

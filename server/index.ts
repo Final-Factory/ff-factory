@@ -1183,6 +1183,7 @@ machines.benchPrioritiesFor = (id) => agents.benchPriorities(id);
 machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
 setInterval(() => machines.pushBenchPriorities(), 60_000).unref();
+setInterval(() => agents.liftEndedSettings(), 60_000).unref(); // w11267: a "no new heavy work" whose end has come
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
 const benchWarner = new BenchWarner({ session: (id) => store.sessions.get(id), send: (id, text) => void sessions.send(id, text, 'system'), log: (line) => console.log(`[bench] ${line}`) });
 machines.onBenchWarnings = (id, warnings) => benchWarner.handle(id, warnings);

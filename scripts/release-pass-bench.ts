@@ -29,6 +29,7 @@ for (let i = 0; i < W; i++) {
 const self: any = Object.create(Agents.prototype);
 self.store = { work, sessions, machines: mach };
 self.workLive = () => new Map();
+self.workLiveForWaits = () => new Map();
 self.liveHub = undefined;
 const deps: any = {
   sessions: () => sessions.values(),

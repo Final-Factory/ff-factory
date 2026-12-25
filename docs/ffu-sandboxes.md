@@ -208,6 +208,10 @@ hour per waiter, w7622). A worker mid-turn cannot be
 moved, so `take --wait` says once, after 20 min in line, to push its branch, start the wait again in the background
 and end its turn, or end it with a wake_me check-in (its place is kept meanwhile).
 
+**No new slot: `noNewHeavyWork`** (w11267). On a computer whose `machine_settings` `noNewHeavyWork` is on, `ffu-slot take` hands a
+worker no new slot and says how to go on without one (exit 3, not 4: there is no line to wait in); the slot it holds stays its
+own ([machines.md](machines.md), "A computer's work settings").
+
 **Waiting asleep: `blocked_on` with `ffu_slot: true`** (w10898, lothsahn). On 2026-12-24 two m3 workers that found both slots held
 opened ffu #3412 and #3413 with code nothing had compiled, so CI was the first compile: a plain error there costs a CI run and
 another after the fix, while ffu's CI queue held about 100 pull requests. A worker with ffu code to compile and no slot free

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { agentsLine } from '../../../shared/fleet';
 import { benchGlance } from '../../../shared/benchGlance';
 import { playGlance } from '../../../shared/personPlay';
+import { heavyWorkLine } from '../../../shared/workSettings';
 import { runnerHoldText } from '../../../shared/runnerHold';
 import { machineKind, type AppState, type Machine } from '../../../shared/types';
 import { api, type JoinAnswer } from '../api';
@@ -94,6 +95,12 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         </div>
       )}
       {m.status === 'error' && <div className="banner banner-error">{m.statusDetail ?? 'Error'}</div>}
+      {/* w11267: machine_settings noNewHeavyWork */}
+      {heavyWorkLine(m, now) && (
+        <div className="banner" data-testid="machine-no-heavy">
+          {heavyWorkLine(m, now)}
+        </div>
+      )}
       {/* w5555: its daemon holds every sandbox worker so none starts unfenced; placement sends work elsewhere. */}
       {m.fence?.state === 'failed' && (
         <div className="banner banner-error">

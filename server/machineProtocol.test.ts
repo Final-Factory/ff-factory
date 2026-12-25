@@ -323,11 +323,13 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
+// w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
+// there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
 // w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
 // w10758 (no bump): `gh/merge` (daemon to portal, new, asked by the gh shim): may this worker merge this pull request now. An older
 // daemon or portal does not know the question and the merge goes through, as before.
-const DECIDED = { protocol: 9, fingerprint: '84a5f25d674f1511' };
+const DECIDED = { protocol: 9, fingerprint: 'c52952e87bbca0dc' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
