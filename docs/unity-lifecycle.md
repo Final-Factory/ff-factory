@@ -234,7 +234,8 @@ the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the
   - *The count.* `<root>/ffu-sandboxes/build-gate`, the claims folder of ffu's `build_gate.py`: every CI step and worker
     step it admits writes there what it may still take. The daemon writes one claim for all its Unity, only for what they have
     yet to grow into (peak less held, until 30 minutes old), since CI's gate waits up to 20 minutes on claims. Workers'
-    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held).
+    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held;
+    a cargo that compiles nothing, such as `cargo fmt` or `cargo metadata`, counts nothing).
   - *The start.* It writes its claim, looks again, and only then starts, one start at a time: two starts at once, or a start
     and a CI step, never count on the same memory.
   - *It does not fit.* `unity start` answers "Queued (w10901)" with the free and the needed memory, holds no slot, and
