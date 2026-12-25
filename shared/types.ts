@@ -3790,12 +3790,14 @@ export interface CiQueueEntry {
   ref: string;
   /** The head commit whose run was held back (moved to the new head when FF Factory merged the trunk in). */
   head: string;
-  /** The run cancelled (re-run on admission when the branch already holds the trunk's tip). */
+  /** The run cancelled (re-run on admission when the branch already holds the trunk's tip); 0: not known, read on admission. */
   run: number;
   /** When it joined the queue: its run's creation, kept through re-pushes, so it keeps its place by age. */
   since: string;
   /** Why it is held back: 'queue' (no free runner), or a hold's id that cancelled it. */
   why: string;
+  /** w11474: its run failed on a break of the trunk a hold waited out: that result is moot, and a fresh run is started all the same. */
+  moot?: true;
   /** Set when admitted: its run was re-run or the trunk merged in, and its new run is let through. */
   admittedAt?: string;
   /** How it was started: 'rerun', or 'merged' (the trunk merged in on GitHub; `head` then names the new head once read). */
@@ -3839,6 +3841,8 @@ export interface CiQueueCancel {
   at: string;
   /** w11352: why FF Factory cancelled it: 'queue' (absent) or a CI hold's id (e.g. 'ffu-trunk-5'). */
   why?: string;
+  /** w11474: not cancelled but failed, on the trunk's break (CiQueueEntry.moot). */
+  moot?: true;
   /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
   attempt?: number;
 }

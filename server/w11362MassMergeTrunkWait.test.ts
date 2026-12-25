@@ -244,7 +244,7 @@ test('w11362 watch: batch-merged PRs wait on pending trunk check (even after bui
   assert.deepEqual(s.gh.dispatched, ['ci.yml@main']);
   assert.equal(s.wakes.length, 0, 'merged PRs keep waiting while trunk check is pending');
 
-  // Trunk run 50 builds & lints (in_progress tests): unmerged w200 wakes to merge main & push,
+  // Trunk run 50 builds & lints (in_progress tests): unmerged w200 goes back into the CI queue (w11474),
   // while merged PRs w100, w101, w102 STILL wait for the full trunk check to pass!
   s.gh.run(50, { status: 'in_progress', conclusion: null, head_sha: '8dff38b11482', created_at: at(8 * MIN) });
   const buildStep = 'Run tools/ci-runners/build_gate.sh cargo test --workspace --all-features --locked --lib --bins --tests --no-run';
@@ -253,8 +253,9 @@ test('w11362 watch: batch-merged PRs wait on pending trunk check (even after bui
     { id: 502, name: 'check (Windows)', conclusion: 'success', steps: [{ name: buildStep, conclusion: 'success' }] },
   ]);
   await s.run(11, 14);
-  assert.deepEqual(s.wakes.map((w) => w.sid), ['s200'], 'only unmerged w200 wakes on build-only');
-  assert.match(s.wakes[0].note, /ff-pr push --merge-base/);
+  assert.equal(s.wakes.length, 0, 'nobody wakes on build-only');
+  const w200 = s.store.work.get('w200')!;
+  assert.deepEqual([w200.status, w200.ciHeld, w200.blocked?.kind], ['blocked', undefined, 'ci'], 'w11474: only unmerged w200 is back in the CI queue');
   assert.equal(s.store.work.get('w100')!.status, 'blocked', 'merged w100 waits for full trunk check');
   assert.equal(s.store.work.get('w101')!.status, 'blocked', 'merged w101 waits for full trunk check');
   assert.equal(s.store.work.get('w102')!.status, 'blocked', 'merged w102 waits for full trunk check');
