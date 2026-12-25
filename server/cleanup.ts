@@ -2296,13 +2296,15 @@ async function childrenNotLinks(dir: string): Promise<string[]> {
 
 /**
  * w11194: whether `dir` is an object folder (`objects/ab`) of a repository of which nothing else is left: no HEAD, no ref, no log, so
- * nothing names a commit in it. What a removal left behind that could not list these: 83 on BEAST, 2026-12-25.
+ * nothing names a commit in it, and no file beside its `.git`. What a removal left behind that could not list these: 83 on BEAST,
+ * 2026-12-25.
  */
 async function lostRepoObjects(dir: string): Promise<boolean> {
   const objects = path.dirname(dir);
   const git = path.dirname(objects);
   if (!/^[0-9a-f]{2}$/.test(path.basename(dir)) || path.basename(objects) !== 'objects' || path.basename(git) !== '.git') return false;
-  return (await fs.promises.readdir(git).catch(() => [] as string[])).join() === 'objects';
+  const only = async (d: string) => (await fs.promises.readdir(d).catch(() => [] as string[])).join();
+  return (await only(git)) === 'objects' && (await only(path.dirname(git))) === '.git';
 }
 
 /**

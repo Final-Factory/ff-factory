@@ -1,7 +1,8 @@
 /** w11194: a closed worker's temp folder whose rights let this account read and not delete goes, once nothing unsaved is in it; one locked on purpose stays. */
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -95,9 +96,67 @@ test('w11194: only a locked folder in the temp folders is opened, and never one 
   const before = [deny, out, target].map(rights);
   if ((await w.unlock!(w.priv)) === 0) return t.skip('this account is refused nothing');
   assert.deepEqual([deny, out, target].map(rights), before);
-  assert.match(rights(plain), /\(F\)/);
+  assert.match(rights(plain), /WDAC/);
   assert.match(w.log.join('\n'), /deny: its rights deny somebody something/);
   for (const [p, tempRoots] of [[out, [w.temp]], [w.temp, [w.temp]], [out, []]] as const) assert.equal(await unlockDoomed(p, { ...w.deps, tempRoots: [...tempRoots] }), 0);
   assert.equal(await unlockDoomed(path.join(w.priv, 'link'), w.deps), 0);
   assert.deepEqual([out, target].map(rights), before.slice(1));
+});
+
+test('w11194: what is locked on purpose inside a locked folder survives the removal of that folder', { skip: !win && 'mode bits have no such lock' }, async (t) => {
+  const w = world(t);
+  const [file, sub, plain] = [path.join(w.priv, 'kept.txt'), path.join(w.priv, 'kept'), path.join(w.priv, 'plain')];
+  fs.writeFileSync(file, 'x');
+  fs.mkdirSync(sub);
+  fs.mkdirSync(plain);
+  const deny = '(D;;0x10000;;;WD)'.concat(w.read);
+  w.lock([[file, deny], [sub, deny], [plain, w.read], [w.priv, w.read]]);
+  await assert.rejects(removeTree(w.priv, process.platform, w.unlock));
+  if (!w.log.some((l) => /gave this account full rights/.test(l))) return t.skip('this account is refused nothing');
+  assert.deepEqual([file, sub, plain].map((p) => fs.existsSync(p)), [true, true, false], w.log.join('\n'));
+});
+
+test('w11194: a file beside the .git of a lost repository keeps its locked objects from being passed over', async (t) => {
+  const w = world(t);
+  fs.writeFileSync(path.join(w.git, '..', 'notes.txt'), 'x');
+  w.age();
+  w.lock([[w.objects, '']]);
+  if (!refused(w.objects)) return t.skip('this user lists every folder');
+  assert.equal(await touchedWhy(w.dir, Date.now() - 1000), 'unreadable');
+});
+
+test('w11194: a removal that is refused deep in a tree says so within seconds', async (t) => {
+  const w = world(t);
+  const deep = path.join(w.dir, 'a', 'b', 'c', 'd', 'e');
+  fs.mkdirSync(deep, { recursive: true });
+  fs.writeFileSync(path.join(deep, 'f'), 'x');
+  w.lock([[path.join(deep, 'f'), ''], [deep, w.read]]);
+  const at = Date.now();
+  const said = await removeTree(path.join(w.dir, 'a'), 'win32').then(() => undefined, (e: NodeJS.ErrnoException) => e.code);
+  if (!said) return t.skip('this account is refused nothing');
+  assert.match(said, /EPERM|EACCES/);
+  assert.ok(Date.now() - at < 20_000, `${Date.now() - at} ms`);
+});
+
+test('w11194: a helper that fails half way leaves its grants said in the log', async (t) => {
+  const w = world(t);
+  let n = 0;
+  const helper = async (paths: string[]) => {
+    if (n++) throw new Error('gone');
+    return paths.map(() => 'granted');
+  };
+  await assert.rejects(unlockDoomed(w.dir, { ...w.deps, helper }), /gone/);
+  assert.match(w.log.join('\n'), /full rights on 1 locked folder at .*, so that it can be deleted/);
+});
+
+test('w11194: a folder a process stands in for a moment still goes', async (t) => {
+  const w = world(t);
+  const deep = path.join(w.dir, 'a', 'b', 'c');
+  fs.mkdirSync(deep, { recursive: true });
+  const child = spawn(process.execPath, ['-e', "process.stdout.write('up'); setTimeout(() => {}, 1200)"], { cwd: deep, stdio: ['ignore', 'pipe', 'ignore'] });
+  const gone = once(child, 'exit');
+  await once(child.stdout!, 'data');
+  await removeTree(path.join(w.dir, 'a'));
+  assert.equal(fs.existsSync(path.join(w.dir, 'a')), false);
+  await gone;
 });

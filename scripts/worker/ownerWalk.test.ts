@@ -97,13 +97,17 @@ test("w11194: a private temp folder the walk gives from another account opens to
   fs.mkdirSync(a);
   execFileSync('icacls', [a, '/setowner', '*S-1-5-32-544', '/Q']);
   execFileSync('icacls', [a, '/inheritance:r', '/grant', '*S-1-3-4:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q']);
-  const rights = () => sddl([a])[0].replace(/^.*?D:[A-Z]*/, '');
+  // Made in it afterwards: its entry for its owner comes from the folder above.
+  const sub = path.join(a, 'in');
+  fs.mkdirSync(sub);
+  const rights = () => sddl([a, sub]).map((x) => x.replace(/^.*?D:[A-Z]*/, ''));
   const before = rights();
+  const theirs = (await notOwnedBy(ME, [a, sub])).length;
   const r = await ownerWalk(ME, [{ path: a, recursive: true }], () => {});
-  assert.deepEqual({ ok: r.ok, given: r.given, failed: r.failed }, { ok: true, given: 1, failed: [] }, JSON.stringify(r));
-  assert.deepEqual(await notOwnedBy(ME, [a]), []);
-  assert.match(before, /;;;OW\)/);
-  assert.equal(rights(), before);
+  assert.deepEqual({ ok: r.ok, given: r.given, failed: r.failed }, { ok: true, given: theirs, failed: [] }, JSON.stringify(r));
+  assert.deepEqual(await notOwnedBy(ME, [a, sub]), []);
+  for (const x of before) assert.match(x, /;;;OW\)/);
+  assert.deepEqual(rights(), before);
 });
 
 test('w8156: ownerWalk on NTFS reads every entry of a tree and nothing behind a junction; a dry run changes nothing', { skip: !isWin }, async (t) => {

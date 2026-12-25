@@ -10,7 +10,8 @@
 // account is the owner, no entry denies anybody anything (a lock set on purpose), and a file has no second name elsewhere.
 // `full` (lothsahn's yes, 2026-12-25): the same with full rights, for what the clean-up has judged and is deleting. Only where this
 // account is refused what a delete needs: what it may remove already is left as it is. node's delete of a file asks for its
-// attributes too, so the right to remove what is in its folder is not enough (measured).
+// attributes too, so the right to remove what is in its folder is not enough (measured); nor is that right given, since it would
+// remove what is in the folder and locked on purpose. Each entry is judged by its own list.
 // Usage: ffshutfolder.exe [read|full]   with one full path a line on stdin, UTF-8; answers one status a line, in the same order
 using System;
 using System.IO;
@@ -56,9 +57,10 @@ static class FfShutFolder
     const uint ATTRIBUTE_DIRECTORY = 0x10;
     const int READ = 0x120089; // FILE_GENERIC_READ
     const int READ_FOLDER = 0x1200A9; // and to pass through it
-    const int FULL = 0x1F01FF;
+    // Full rights but one, FILE_DELETE_CHILD: with it a folder's entries go whatever their own lists say, one locked on purpose too.
+    const int FULL = 0x1F01BF;
     const uint REMOVE_IT = 0x10180; // DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES
-    const uint EMPTY_IT = 0x100E1; // DELETE, and in it: list, pass through, remove; and FILE_READ_ATTRIBUTES
+    const uint EMPTY_IT = 0x100A1; // DELETE, and in it: list, pass through; and FILE_READ_ATTRIBUTES
 
     const uint DELETE = 0x10000;
     const uint SHARE_ALL = 7;
