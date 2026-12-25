@@ -228,6 +228,6 @@ test('w7548 P3: a pair run\'s move is placed without the ffu slot preference', (
   assert.ok('move' in mixed && mixed.move.to === 'lothdesktop', JSON.stringify(mixed));
   // Room: an FFU pair run's room is never cut by the slots (roomForWork and the shares skip the pass).
   const r = roomNow([LOTH, M5]);
-  const pair = item('w7546', '2026-12-01T22:00:00.000Z', { pair: { legs: 1 } });
+  const pair = item('w7546', '2026-12-01T22:00:00.000Z', { pair: { legs: 2 } });
   assert.deepEqual(roomForWork(r, pair).ids.sort(), ['lothdesktop', 'm5']);
 });

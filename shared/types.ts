@@ -2774,6 +2774,8 @@ export interface WorkPair {
   legsSaid?: true;
   /** A leg takes timing measurements (exclusive bench tickets): never on a computer that takes no timed runs (m5, w1861). */
   timed?: boolean;
+  /** w11350: this pair run closed without running the check (preflight refusal, platform blocker, etc.), so it does not count as a result. */
+  didNotRun?: boolean;
   /** When its legs started together, and where: leg 1 (the host) first. */
   started?: { at: string; legs: { session: string; sandbox: string }[] };
   /**
@@ -3650,6 +3652,8 @@ export interface WorkBlocker {
    * this one): that gate's reason. A repo-wide CI hold never sets this worker's CI aside, and its wake names the failure.
    */
   failedBeside?: string;
+  /** w11350: pair run(s) whose report gate cleared without running the check while this worker still waited on this gate. */
+  pairDidNotRunBeside?: string[];
   /**
    * w7945: CI waits of the same worker that already cleared with their runs only cancelled while it still waited on this
    * one (their pull request refs): its wake, when this gate clears, says they were cancelled, and whether a hold holds them.
