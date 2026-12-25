@@ -708,8 +708,8 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /**
    * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
-   * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). warn (the default): log it; on: move it
-   * whole to <root>/backups/closed-test-repos, where it goes after 30 days; off: neither. Takes effect at the next start.
+   * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). on (the default): move it
+   * whole to <root>/backups/closed-test-repos, where it goes after 30 days; warn: only log it; off: neither. Takes effect at the next start.
    */
   testReposAsideMode?: 'off' | 'warn' | 'on';
   /**

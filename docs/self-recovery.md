@@ -1259,8 +1259,8 @@ one of those objects. A new file or an edit, a link, a lock, a git operation und
 beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
 `<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
 restores every byte (one put back, moved or copied, is not taken again). After 30 days it is deleted if nothing in it changed. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
-git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `warn` (the default)
-logs `clean-up: would set aside …`, `on` does it, `off` does neither.
+git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `on` (the default)
+moves them, `warn` (or a value it does not know) only logs `clean-up: would set aside …`, `off` does neither.
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair

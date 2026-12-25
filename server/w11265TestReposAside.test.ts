@@ -103,7 +103,7 @@ test('warn only says what would be moved, once, and off is off', async (t) => {
   assert.ok(fs.existsSync(dir));
   assert.ok(!fs.existsSync(path.join(w.root, 'backups')));
   assert.equal(w.log.filter((l) => l.startsWith('would set aside')).length, 1);
-  assert.deepEqual([undefined, 'on', ' ON ', 'off', 'warn', 'true', true].map(testReposMode), ['warn', 'on', 'on', 'off', 'warn', 'warn', 'warn']);
+  assert.deepEqual([undefined, 'on', ' ON ', 'off', 'warn', 'true', true].map(testReposMode), ['on', 'on', 'on', 'off', 'warn', 'warn', 'warn']);
 });
 
 test('one real commit among test ones keeps the repository, on a branch or lost', async (t) => {

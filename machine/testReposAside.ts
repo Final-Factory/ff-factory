@@ -27,7 +27,7 @@ import { reason } from './pausedClones.ts';
  * whole. Whatever cannot be read, is locked, is in use, or answers late stays where it is. Every OS.
  */
 export type TestReposMode = 'off' | 'warn' | 'on';
-export const TEST_REPOS_DEFAULT: TestReposMode = 'warn';
+export const TEST_REPOS_DEFAULT: TestReposMode = 'on';
 /** Untouched this long before it is moved. */
 export const TEST_REPO_IDLE_MS = 24 * 3600_000;
 /** Kept this long after the move. */
@@ -60,7 +60,7 @@ const GIT_FOLDERS_MAX = 20;
 /** Test identities whose address can reach nobody: a reserved domain, or a domain of one letter with no dot (`t <t@x>`). */
 const TEST_ONLY = /^[^<>]{0,40}<[^<>@\s]{1,20}@(?:[a-z]|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>$/i;
 
-/** daemon.json `testReposAsideMode`: "on" moves them aside, "warn" (unset, or a value it does not know) only logs, "off" does neither. */
+/** daemon.json `testReposAsideMode`: "on" (unset) moves them aside, "warn" (or a value it does not know) only logs, "off" does neither. */
 export function testReposMode(v: unknown): TestReposMode {
   if (v === undefined) return TEST_REPOS_DEFAULT;
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
