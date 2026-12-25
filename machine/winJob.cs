@@ -11,7 +11,7 @@
 // stdout: {"event":"ready"}, then {"event":"memory","pid":N}, {"event":"processes","active":N} (enforce only),
 // {"event":"killed","n":N[,"why":"..."]} and {"event":"stat","active":N,"peak":B}.
 // stdin: "pids" answers {"event":"pids","pids":[...]}, the job's processes now. "kill-tools <host pid> <pid>..." ends only the
-// listed pids, each still in the job and neither the host nor one of its own children (its claude): the tools its agent ran, a
+// listed pids, each still in the job and neither the host nor one of its own children (its claude, or the own-temp launcher and the claude behind it, w11505): the tools its agent ran, a
 // runaway among them, less the ones the daemon spares (UnityMCP, a program started for a person; w5766). With no list it ends
 // nothing. It ends nothing when the process snapshot is empty or lacks the host (then the host's own children cannot be told
 // from the tools), and skips a pid that is no longer in the job (a reused pid). "count" says how many processes the job holds;

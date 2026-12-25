@@ -29,7 +29,7 @@ test('w11505: what the shim hands the real mktemp', { skip: process.platform ===
   fs.writeFileSync(real, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', { mode: 0o755 });
   const shim = path.join(d, 'mktemp');
   fs.writeFileSync(shim, mktempShimText(real), { mode: 0o755 });
-  const ask = (args: string[], tmp: string | undefined = own) => spawnSync(shim, args, { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', ...(tmp ? { TMPDIR: tmp } : {}) } }).stdout.split('\n').slice(0, -1);
+  const ask = (args: string[], tmp: string | undefined = own) => spawnSync(shim, args, { encoding: 'utf8', env: { FF_OWN_TEMP: 'on', PATH: '/usr/bin:/bin', ...(tmp ? { TMPDIR: tmp } : {}) } }).stdout.split('\n').slice(0, -1);
   const X = 'XXXXXXXXXX';
   assert.deepEqual(ask([]), [`${own}/tmp.${X}`]);
   assert.deepEqual(ask(['-d'], `${own}/`), ['-d', `${own}/tmp.${X}`]);
@@ -49,7 +49,7 @@ test('w11505: the real macOS mktemp through the shim makes its files in TMPDIR',
   const d = dir();
   assert.equal(installMktempShim(d, '/usr/bin'), 'written');
   for (const args of [[], ['-d'], ['-d', '-t', 'foo'], ['-t', 'foo'], ['-qd']]) {
-    const r = spawnSync(path.join(d, 'mktemp'), args, { encoding: 'utf8', env: { ...process.env, TMPDIR: d } });
+    const r = spawnSync(path.join(d, 'mktemp'), args, { encoding: 'utf8', env: { ...process.env, FF_OWN_TEMP: 'warn', TMPDIR: d } });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(path.dirname(r.stdout.trim()), d, args.join(' '));
     assert.equal(fs.statSync(r.stdout.trim()).isDirectory(), args.some((a) => a.includes('d')));

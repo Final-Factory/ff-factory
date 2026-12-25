@@ -21,25 +21,33 @@ export interface OwnTempFence {
   exe: string;
   tempRoot: string;
   own: string;
+  /** The worker's sandbox: its next worker may change what this one moves there from its temp folder. */
+  sandbox?: string;
+  /** Whether workers run at Low integrity here (the daemon's Low fence is up): the launcher keeps to that, it never adds it. */
+  low?: boolean;
 }
 
 /** The launcher's arguments before the program and its own. */
-export const ownTempArgs = (f: OwnTempFence): string[] => [f.tempRoot, f.own, SHARED_TEMP.join(','), 'low', '--'];
+export const ownTempArgs = (f: OwnTempFence): string[] => [f.tempRoot, f.own, SHARED_TEMP.join(','), f.sandbox ?? '-', f.low ? 'low' : 'keep', '--'];
 
 /** winOwnTemp.cs's exe in `<appDir>/bin`, built on first use off the event loop; undefined after a log line when it cannot be. */
 export const ownTempHelper = (appDir: string, log: (s: string) => void): Promise<string | undefined> => csHelperAsync(appDir, OWN_TEMP_SOURCE, OWN_TEMP_LAUNCHER, 'own temp fence: the launcher', log, undefined, undefined, cscOffThread);
 
-export type OwnTempCheck = (exe: string, args: string[]) => { status: number | null; out: string };
+export type OwnTempCheck = (exe: string, args: string[], o: { cwd: string; env: NodeJS.ProcessEnv }) => { status: number | null; out: string };
 
-const realCheck: OwnTempCheck = (exe, args) => {
-  const r = spawnSync(exe, args, { encoding: 'utf8', windowsHide: true, timeout: 20_000 });
+const realCheck: OwnTempCheck = (exe, args, o) => {
+  const r = spawnSync(exe, args, { ...o, encoding: 'utf8', windowsHide: true, timeout: 20_000 });
   return { status: r.status, out: `${r.stderr ?? ''}${r.error ?? ''}` };
 };
 
-/** Whether the launcher can start a program behind the fence: `cmd /c exit 7` must answer 7. Logged when it cannot. */
+/** Whether a program behind the fence starts and writes its temp folder and its sandbox (a file made and deleted in each): it must answer 7. Logged when not. */
 export function ownTempHolds(f: OwnTempFence, log: (s: string) => void, check: OwnTempCheck = realCheck): boolean {
   const cmd = path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
-  const r = check(f.exe, [...ownTempArgs(f), cmd, '/d', '/c', 'exit 7']);
+  const file = `.${path.win32.basename(f.own)}-check`;
+  const touch = `echo x> ${file}&& del ${file}&& `;
+  // The sandbox goes by a variable: a path with spaces in the command would need quotes, which cmd and node read differently.
+  const line = `${touch}${f.sandbox ? `cd /d %FF_OWN_TEMP_BOX%&& ${touch}` : ''}exit 7`;
+  const r = check(f.exe, [...ownTempArgs(f), cmd, '/d', '/c', line], { cwd: f.own, env: { ...process.env, ...(f.sandbox ? { FF_OWN_TEMP_BOX: f.sandbox } : {}) } });
   if (r.status === 7) return true;
   log(`own temp fence: the launcher answered ${r.status} (${r.out.trim().slice(0, 300)}); this worker starts without the fence (w11505)`);
   return false;

@@ -14,6 +14,8 @@ export const REAL_MKTEMP = '/usr/bin/mktemp';
 export const mktempShimText = (real = REAL_MKTEMP) => `#!/bin/sh
 ${MARK}: macOS's own ignores TMPDIR without a template. Written by the machine daemon (machine/mktempShim.ts).
 real=${real}
+# daemon.json ownTemp off (or no worker): macOS's own, as before.
+case "$FF_OWN_TEMP" in warn|on) ;; *) exec "$real" "$@" ;; esac
 [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ] || exec "$real" "$@"
 # A long option (--tmpdir, --version) goes to the real one as it is.
 for a in "$@"; do case "$a" in --) break ;; --*) exec "$real" "$@" ;; esac; done

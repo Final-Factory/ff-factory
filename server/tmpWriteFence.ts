@@ -343,15 +343,18 @@ function writtenBy(verb: string, args: string[]): { raw: string; how: string }[]
 const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path', '--super-prefix']);
 /** git subcommands that write into the repository they run in (`git -C /tmp/x commit`). */
 const GIT_WRITE_SUBS = new Set(['init', 'commit', 'add', 'checkout', 'switch', 'reset', 'merge', 'pull', 'fetch', 'apply', 'am', 'stash', 'rm', 'mv', 'restore', 'rebase', 'cherry-pick', 'revert', 'gc', 'prune', 'repack', 'submodule', 'notes', 'update-ref', 'update-index', 'clean', 'lfs', 'sparse-checkout', 'maintenance']);
+/** Subcommands of those that only read (`git stash list`). */
+const GIT_READ_NEXT: Record<string, readonly string[]> = { stash: ['list', 'show'], notes: ['list', 'show'], submodule: ['status', 'summary'], lfs: ['ls-files', 'status', 'env', 'version'] };
+const gitWritesRepo = (sub: string, next?: string): boolean => GIT_WRITE_SUBS.has(sub) && !(next && GIT_READ_NEXT[sub]?.includes(next));
 /** git worktree add's options that take the next word as their value. */
 const GIT_WORKTREE_VALUE = new Set(['-b', '-B', '--reason', '--orphan']);
 
 /** git's subcommand after its global options, and whether -C named the folder it runs in (w8269). */
-function gitSubcommand(w: string[]): { name: string; dashC: boolean } | undefined {
+function gitSubcommand(w: string[]): { name: string; dashC: boolean; next?: string } | undefined {
   let dashC = false;
   for (let k = 0; k < w.length; k++) {
     const x = w[k];
-    if (!x.startsWith('-')) return { name: x.toLowerCase(), dashC };
+    if (!x.startsWith('-')) return { name: x.toLowerCase(), dashC, next: w[k + 1]?.toLowerCase() };
     if (x === '-C') dashC = true;
     if (GIT_GLOBAL_VALUE.has(x)) k++;
   }
@@ -407,7 +410,7 @@ function gitWrites(w: string[]): { raw: string; how: string }[] {
     const p = rest.filter((x) => !x.startsWith('-'));
     if (p[0]) out.push({ raw: at(p[0]), how: 'git init' });
     else if (base) out.push({ raw: base, how: 'git -C init' });
-  } else if (base && sub && GIT_WRITE_SUBS.has(sub)) out.push({ raw: base, how: `git -C ${sub}` });
+  } else if (base && sub && gitWritesRepo(sub, rest.find((x) => !x.startsWith('-'))?.toLowerCase())) out.push({ raw: base, how: `git -C ${sub}` });
   return out;
 }
 
@@ -527,6 +530,11 @@ function shellWrites(cmd: string, ctx: TmpWriteContext, wanted: (n: string, spel
           dir = t ? resolve(t) : undefined;
           continue;
         }
+        // Back to a folder this reads no further: unknown, never the one just left.
+        if (verb === 'popd' || verb === 'pop-location') {
+          dir = undefined;
+          continue;
+        }
         const payload = args.findIndex((a, k) => SHELL_PAYLOAD_FLAGS.has(unquote(a).toLowerCase()) && k + 1 < args.length);
         if (payload >= 0 && /^(?:bash|sh|zsh|dash|cmd|powershell|pwsh)$/.test(verb) && depth < 3) {
           const was = posixTmp;
@@ -540,7 +548,7 @@ function shellWrites(cmd: string, ctx: TmpWriteContext, wanted: (n: string, spel
         // on LothDesktop, 2026-12-04, that ran in another session's clone. Judged only when no -C (gitWrites took that).
         if (verb === 'git' && dir) {
           const sub = gitSubcommand(args.map(unquote));
-          if (sub && !sub.dashC && GIT_WRITE_SUBS.has(sub.name)) judge(dir, `cd + git ${sub.name}`);
+          if (sub && !sub.dashC && gitWritesRepo(sub.name, sub.next)) judge(dir, `cd + git ${sub.name}`);
         }
       }
     }
@@ -623,8 +631,9 @@ export function closedTempHint(output: string, ctx: Pick<TmpWriteContext, 'temp'
     if (!REFUSED_BY_OS.test(line)) continue;
     for (const m of line.matchAll(/(?:[A-Za-z]:[\\/]|\/)[^\s'"`:;,)\]]+/g)) {
       const n = norm(m[0]);
+      if (/^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/(?!t(?:\/|$))/i.test(n)) continue; // the Darwin cache folder stays open
       if (isSystemTemp(n) ? !inside(n, norm(ctx.temp)) : inOtherTemp(m[0], ctx))
-        return `${m[0]} is outside your own temp folder, so the worker fence refused it. Your temp folder is ${ctx.temp.replace(/\\/g, '/')} ($TMPDIR, $env:TEMP): point the program there (w11505).`;
+        return `${m[0]} is outside your own temp folder, so the worker fence may have refused it. Your temp folder is ${ctx.temp.replace(/\\/g, '/')} ($TMPDIR, $env:TEMP): point the program there (w11505).`;
     }
   }
   return undefined;
@@ -672,8 +681,9 @@ export function tmpWriteHook(o: TmpWriteHookOpts): HookCallback {
 }
 
 /** w11505: the PostToolUseFailure hook of one worker process: what the OS fence refused in a temp place, said with the right folder. */
-export function closedTempHook(o: Pick<TmpWriteHookOpts, 'temp' | 'sandbox'>): HookCallback {
+export function closedTempHook(o: Pick<TmpWriteHookOpts, 'temp' | 'sandbox' | 'env'>): HookCallback {
   return async (input) => {
+    if (o.env?.[OWN_TEMP_VAR] !== 'on') return {};
     if (input.hook_event_name !== 'PostToolUseFailure' || typeof input.error !== 'string') return {};
     const hint = closedTempHint(input.error, o);
     return hint ? { hookSpecificOutput: { hookEventName: 'PostToolUseFailure' as const, additionalContext: hint } } : {};

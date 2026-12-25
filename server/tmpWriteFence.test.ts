@@ -395,8 +395,22 @@ test("w11505: a refusal by the OS in another temp place gets a line naming the o
   assert.equal(closedTempHint('cat: /Users/ben/secret: Operation not permitted', MAC), undefined);
   assert.equal(closedTempHint('ls: /tmp/x: No such file or directory', MAC), undefined);
   assert.equal(closedTempHint('/Users/ben/ffw/tmp/ffa-2/a: Permission denied', MAC), undefined);
-  const h = closedTempHook({ temp: MAC.temp, sandbox: MAC.sandbox });
+  const h = closedTempHook({ temp: MAC.temp, sandbox: MAC.sandbox, env: { [OWN_TEMP_VAR]: 'on' } });
+  for (const mode of ['warn', undefined])
+    assert.deepEqual(await closedTempHook({ temp: MAC.temp, env: { [OWN_TEMP_VAR]: mode } })({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', error: 'touch: /private/tmp/x: Operation not permitted' } as never, 't', { signal: new AbortController().signal }), {}, 'off and warn close nothing');
+  assert.equal(closedTempHint('/var/folders/a/b/C/foo: Operation not permitted', MAC), undefined, 'the cache folder stays open');
   const o = { signal: new AbortController().signal };
   assert.match(JSON.stringify(await h({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', error: 'touch: /private/tmp/x: Operation not permitted' } as never, 't', o)), /ffa-2/);
   assert.deepEqual(await h({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', error: 'exit 1' } as never, 't', o), {});
+});
+
+test('w11505: popd leaves the folder unknown, and git that only reads another worker\'s clone passes', () => {
+  const peer = '/Users/ben/ffw/tmp/ffa-9';
+  assert.equal(checkOtherTempWrite(`pushd ${peer}; ls; popd; echo x > y.txt`, MAC), undefined);
+  for (const c of ['stash list', 'notes show', 'submodule status']) {
+    assert.equal(checkOtherTempWrite(`git -C ${peer}/r ${c}`, MAC), undefined, c);
+    assert.equal(checkOtherTempWrite(`cd ${peer}/r && git ${c}`, MAC), undefined, c);
+  }
+  assert.ok(checkOtherTempWrite(`git -C ${peer}/r stash`, MAC));
+  assert.ok(checkOtherTempWrite(`cd ${peer}/r && git stash pop`, MAC));
 });

@@ -7146,7 +7146,7 @@ export class Daemon {
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
     const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
-    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence);
+    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
     return { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
   }
 
@@ -7592,13 +7592,14 @@ export class Daemon {
   }
 
   /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */
-  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
+  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined, cwd?: string): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
     const mode = sandbox ? ownTempMode(this.cfg.ownTemp) : 'off';
     if (mode === 'off' || !isOwnTempDir(temp, this.cfg.tempDir)) return { env: {}, ...(fence ? { fence } : {}) };
+    if (mode === 'on' && process.platform === 'win32' && !this.ownTempExe) log(`own temp: ${path.basename(temp!)} starts without the fence: the launcher is not built (yet)`);
     return {
       env: { [OWN_TEMP_VAR]: mode },
       ...(fence ? { fence: mode === 'on' && process.platform === 'darwin' ? { ...fence, darwinTempClosed: true } : fence } : {}),
-      ...(mode === 'on' && this.ownTempExe ? { ownTemp: { exe: this.ownTempExe, tempRoot: this.cfg.tempDir!, own: temp! } } : {}),
+      ...(mode === 'on' && this.ownTempExe ? { ownTemp: { exe: this.ownTempExe, tempRoot: this.cfg.tempDir!, own: temp!, ...(cwd ? { sandbox: cwd } : {}), low: !!this.low } } : {}),
     };
   }
 

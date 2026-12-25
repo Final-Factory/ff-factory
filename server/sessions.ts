@@ -1160,7 +1160,7 @@ export class AgentSession implements SessionHandle {
       const slotNote = root ? [ffuSlotBuildHook({ root, session: env?.FF_SESSION_ID || this.info.id, env })] : [];
       // w6008: and is told when its shell wrote into /tmp or another system temp folder outside ffw (server/tmpWriteFence.ts, warn-only).
       const tmpNote = tmpWriteHook({ root, temp: this.tempDir, sandbox: this.cwd, env, session: env?.FF_SESSION_ID || this.info.id });
-      options.hooks = { ...options.hooks, PostToolUse: [...(options.hooks?.PostToolUse ?? []), { hooks: [watch, capNotesHook(), ...slotNote, tmpNote] }], PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), { hooks: [closedTempHook({ temp: this.tempDir, sandbox: this.cwd })] }] };
+      options.hooks = { ...options.hooks, PostToolUse: [...(options.hooks?.PostToolUse ?? []), { hooks: [watch, capNotesHook(), ...slotNote, tmpNote] }], PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), { hooks: [closedTempHook({ temp: this.tempDir, sandbox: this.cwd, env: options.env })] }] };
     }
     this.costBase = this.info.costUsd;
     // The conversation goes on in a new process (w1484): its history stays in its categories when its tally was kept, or is rebuilt

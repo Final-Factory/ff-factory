@@ -1,7 +1,7 @@
 // w11505: starts a sandbox worker's program so that it, and everything it starts, can write one folder of the worker temp
 // root: its own. Windows only (machine/ownTempWin.ts builds and runs it; docs/worker-fence.md "Own temp folder only").
 //
-//   own-temp.exe <temp root> <own folder> <shared folder names, comma separated or -> <low|keep> -- <program> <arguments>
+//   own-temp.exe <temp root> <own folder> <shared folder names, comma separated or -> <its sandbox or -> <low|keep> -- <program> <arguments>
 //
 // All workers are one Windows user at one Low label, so neither tells two of them apart. The token does: it is this
 // process's own, write-restricted (CreateRestrictedToken, no privilege or admin needed) to a list of SIDs, one of them made
@@ -9,6 +9,10 @@
 // SID of the list. The list holds what every other folder grants (the user, Authenticated Users, Everyone, the logon), but
 // not BUILTIN\Users, the one group the temp root is granted to; so a write in the root passes only where the own SID is
 // granted, which is the own folder. A program outside this launcher (the daemon, an editor) is not restricted.
+//
+// A file moved out of the own folder keeps its access list. So that the sandbox's next worker can still change a file this one
+// moved into the sandbox, what is made in the own folder (not the folder itself) also grants a SID of the sandbox's path, which
+// every worker of that sandbox holds. Elsewhere on the machine such a file is read, deleted or replaced, not changed in place.
 //
 // Exit code: the program's. 250: it could not be started this way, and nothing was started (the caller starts it plainly).
 using System;
@@ -92,27 +96,28 @@ static class OwnTemp {
   static int Main(string[] a) {
     IntPtr hp = IntPtr.Zero;
     try {
-      if (a.Length < 6 || a[4] != "--") throw new Exception("usage: own-temp <temp root> <own folder> <shared|-> <low|keep> -- <program> <arguments>");
+      if (a.Length < 7 || a[5] != "--") throw new Exception("usage: own-temp <temp root> <own folder> <shared|-> <sandbox|-> <low|keep> -- <program> <arguments>");
       string root = Path.GetFullPath(a[0]), own = Path.GetFullPath(a[1]);
       if (!string.Equals(Path.GetDirectoryName(own), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw new Exception(own + " is not a folder of " + root);
       if ((File.GetAttributes(own) & FileAttributes.ReparsePoint) != 0) throw new Exception(own + " is a link");
-      string sid = SidOf(own);
+      string sid = SidOf(own), box = a[3] == "-" ? null : SidOf(a[3]);
       Guard(root, "");
       if (a[2] != "-") foreach (string n in a[2].Split(',')) {
         string d = Path.Combine(root, n);
         if (!Directory.Exists(d)) Directory.CreateDirectory(d);
         if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;OICI;FA;;;AU)");
       }
-      Guard(own, "(A;OICI;FA;;;" + sid + ")");
+      Guard(own, "(A;OICI;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")"));
 
       IntPtr tok, rtok;
       Ok(OpenProcessToken(GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, out tok), "OpenProcessToken");
       List<string> names = OwnSids(tok);
       names.AddRange(new string[] { "S-1-1-0", "S-1-5-11", "S-1-5-12", sid });
+      if (box != null) names.Add(box);
       SidAttr[] rs = new SidAttr[names.Count];
       for (int i = 0; i < rs.Length; i++) Ok(ConvertStringSidToSidW(names[i], out rs[i].sid), "ConvertStringSidToSid");
       Ok(CreateRestrictedToken(tok, 0x8, 0, IntPtr.Zero, 0, IntPtr.Zero, rs.Length, rs, out rtok), "CreateRestrictedToken");
-      if (a[3] == "low") {
+      if (a[4] == "low") {
         SidAttr low = new SidAttr(); low.attr = 0x20;
         Ok(ConvertStringSidToSidW("S-1-16-4096", out low.sid), "ConvertStringSidToSid");
         Ok(SetTokenInformation(rtok, 25, ref low, Marshal.SizeOf(typeof(SidAttr)) + GetLengthSid(low.sid)), "SetTokenInformation");

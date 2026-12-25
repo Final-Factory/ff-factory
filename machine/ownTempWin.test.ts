@@ -32,8 +32,13 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   assert.ok(exe, rows.join('\n'));
   const git = path.join(root, 'git');
   sh('robocopy', ['C:\\Program Files\\Git', git, '/E', '/MT:16', '/NFL', '/NDL', '/NJH', '/NJS', '/NP']);
-  const OWN = own, SIB = sib;
-  for (const o of [OWN, SIB]) assert.ok(ownTempHolds({ exe, tempRoot: tmp, own: o }, (l) => rows.push(l)), rows.join('\n'));
+  const OWN = own, SIB = sib, MATE = path.join(tmp, 'ffa-mate'); // MATE: a later worker of OWN's sandbox
+  const boxA = path.join(root, 'sandboxes', 'a b'), boxB = path.join(root, 'sandboxes', 'b');
+  for (const d of [MATE, boxA, boxB]) fs.mkdirSync(d, { recursive: true });
+  const fenceOf = (o: string, low = true) => ({ exe: exe!, tempRoot: tmp, own: o, sandbox: o === SIB ? boxB : boxA, low });
+  for (const o of [OWN, SIB, MATE]) assert.ok(ownTempHolds(fenceOf(o), (l) => rows.push(l)), rows.join('\n'));
+  assert.ok(ownTempHolds(fenceOf(OWN, false), (l) => rows.push(l)), `with the Low fence off: ${rows.join('\n')}`);
+  assert.equal(ownTempHolds({ ...fenceOf(OWN), sandbox: path.join(tmp, 'ffa-sib') }, () => undefined), false, 'a sandbox it cannot write is told before the start');
   const launcher = path.join(kit, 'run.ps1');
   fs.writeFileSync(launcher, USERRUN);
   const lowLauncher = path.join(kit, 'low.ps1');
@@ -42,7 +47,7 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   const run = (who: string | null, line: string) => {
     const mine = who ?? own;
     const cmd = path.join(kit, `c${++n}.txt`), out = path.join(kit, `o${n}.txt`);
-    const fence = who ? `"${exe}" ${ownTempArgs({ exe, tempRoot: tmp, own: who }).join(' ')} ` : '';
+    const fence = who ? `"${exe}" ${ownTempArgs(fenceOf(who)).map((a) => (/ /.test(a) ? `"${a}"` : a)).join(' ')} ` : '';
     fs.writeFileSync(cmd, `${fence}"${process.env.SystemRoot}\\System32\\cmd.exe" /d /s /c "${line}"`);
     const env = { ...process.env, PATH: `${path.join(git, 'cmd')};${process.env.PATH ?? process.env.Path}`, TEMP: mine, TMP: mine, TMPDIR: mine, USERPROFILE: prof, HOME: prof, LOCALAPPDATA: path.join(prof, 'Local'), APPDATA: path.join(prof, 'Roaming'), DOTNET_CLI_HOME: prof, DOTNET_NOLOGO: '1' };
     const r = sh('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', who ? launcher : lowLauncher, cmd, out, mine], env);
@@ -95,6 +100,12 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   t('a worker of today writes sibling (the gap)', 'ok', null, `echo x> ${sib}\\t.txt`);
   t('sibling still writes its own', 'ok', SIB, `echo x> ${sib}\\s.txt`);
   t('the shared editor temp folder', 'ok', OWN, `echo x> ${tmp}\\unity\\a.txt`);
+  // A file keeps its access list when it is moved: out of the temp folder and into the sandbox, the next worker there edits it.
+  t('move a file and a folder into the sandbox', 'ok', OWN, `echo x> ${own}\\mv.txt && mkdir ${own}\\mvd && move ${own}\\mv.txt ${shared}\\mv.txt && move ${own}\\mvd ${shared}\\mvd`);
+  t("the sandbox's next worker appends to the moved file", 'ok', MATE, `echo y>> ${shared}\\mv.txt`);
+  t("the sandbox's next worker writes in the moved folder", 'ok', MATE, `echo y> ${shared}\\mvd\\f`);
+  t("the sandbox's next worker makes a file in the first one's temp folder", 'no', MATE, `echo y> ${own}\\mate.txt`);
+  t("another sandbox's worker replaces the moved file", 'ok', SIB, `echo z> ${sib}\\new.txt && move /y ${sib}\\new.txt ${shared}\\mv.txt`);
   t('exit code passes', 'ok', OWN, `"${process.env.SystemRoot}\\System32\\cmd.exe" /c exit 0`);
   let gone = 'erased';
   try { fs.writeFileSync(path.join(own, 'daemon'), 'x'); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (e) { gone = `erase failed: ${String(e)}`; bad.push('daemon erase'); }
@@ -106,7 +117,8 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
 
 test('the launcher line: the temp root, the own folder, the shared names, Low, then the program', () => {
   const f = { exe: 'D:\\d\\bin\\ffowntemp-1.exe', tempRoot: 'D:\\ffw\\tmp', own: 'D:\\ffw\\tmp\\ffa-1' };
-  assert.deepEqual(ownTempArgs(f), [f.tempRoot, f.own, SHARED_TEMP.join(','), 'low', '--']);
+  assert.deepEqual(ownTempArgs(f), [f.tempRoot, f.own, SHARED_TEMP.join(','), '-', 'keep', '--'], 'no Low fence on this computer: none added');
+  assert.deepEqual(ownTempArgs({ ...f, sandbox: 'D:\\ffw\\sandboxes\\s1', low: true }), [f.tempRoot, f.own, SHARED_TEMP.join(','), 'D:\\ffw\\sandboxes\\s1', 'low', '--']);
   const ran: string[][] = [];
   const run = ((c: string, a: string[]) => (ran.push([c, ...a]), {})) as unknown as typeof spawn;
   ownTempSpawn(f, { run, check: () => ({ status: 7, out: '' }) })('claude.exe', ['--resume', 'x'], {});

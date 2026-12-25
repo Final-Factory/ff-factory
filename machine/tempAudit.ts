@@ -27,6 +27,17 @@ export function nameShape(n: string): string {
     .slice(0, 60);
 }
 
+/** Programs whose temp names may be told: anything else in a system temp folder may be a person's own file (w11505 review). */
+const KNOWN = /^(xcrun_db|TemporaryItems|\.LINKS|\.X11|\.ICE|claude|node|npm|tsx|v8|clr-debug-pipe|dotnet|CoreFx|MSBuild|VBCS|NuGet|\.NET|Unity|ilpp|Bee|rust|cargo|sccache|uv|pip|pytest|playwright|puppeteer|\.org\.chromium|scoped_dir|gh|go-build|cc|clang|ffa|ffu|ffmpeg|systemd|snap|ssh|vscode|orca|w\d{3,5})(?=$|[^A-Za-z])/i;
+
+/** nameShape for a folder a person uses too: a shape that is all placeholders, a known program, or `<other>`. */
+export function systemShape(n: string): string {
+  const s = nameShape(n);
+  if (s === 'com.apple.*' || /^(tmp|[._#-]|<\w+>)+$/.test(s)) return s;
+  const k = KNOWN.exec(n);
+  return k ? `${k[1]}*` : '<other>';
+}
+
 /** Whether a name of the worker temp root is one that belongs there: a session's folder, an editor's, or a shared one. */
 export const expectedInRoot = (n: string): boolean => /^(ffa|editor)-/i.test(n) || (SHARED_TEMP as readonly string[]).includes(n.toLowerCase());
 
@@ -89,7 +100,11 @@ export async function tempAudit(d: TempAuditDeps): Promise<string | undefined> {
     compared++;
     const had = new Set(before);
     const by = new Map<string, number>();
-    for (const n of names[p.dir]!) if (!had.has(n)) by.set(nameShape(n), (by.get(nameShape(n)) ?? 0) + 1);
+    for (const n of names[p.dir]!) {
+      if (had.has(n)) continue;
+      const s = p.root ? nameShape(n) : systemShape(n);
+      by.set(s, (by.get(s) ?? 0) + 1);
+    }
     const count = [...by.values()].reduce((a, b) => a + b, 0);
     fresh += count;
     const top = [...by].sort((a, b) => b[1] - a[1]).slice(0, 12);

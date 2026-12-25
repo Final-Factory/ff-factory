@@ -1267,8 +1267,9 @@ worker carries on without asking anybody.
 own token that is write-restricted (`CreateRestrictedToken`, which needs no admin right and changes nothing on the system). Windows
 then allows a write only when the access list grants it to the user and also to one of the token's restricting SIDs. One of
 those is made from the own folder's path, and only that folder grants it. The launcher sets the access lists of the temp
-root and the own folder; nothing outside the worker root is touched. The daemon tries the launcher before each start
-(`ownTempHolds`). When it does not work there, the daemon logs it and starts claude without it: a worker is never held up.
+root and the own folder; nothing outside the worker root is touched. It keeps the integrity level workers have on that computer. Before
+each start the worker's agent host tries it: a program behind it must write the own folder and the sandbox (`ownTempHolds`). When that fails,
+the host logs it and starts claude without it, and so does the daemon while the launcher is not built: a worker is never held up.
 
 **What stays open, and why**
 
@@ -1289,10 +1290,15 @@ root and the own folder; nothing outside the worker root is touched. The daemon 
 - Windows: a folder made with an access list of its own (Python's `mkdtemp`) inside another worker's folder does not
   take the folder's list, so it stays writable to a process that knows its path.
 - Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
+- Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
+  change it; other workers can read, delete or replace it, but not change it in place. Agents that share a sandbox can for
+  that reason change each other's temp files, though not make new ones at the top of each other's folder.
+- Windows: the temp root grants the computer's local users full control, as the marker the token leaves out. Under a user
+  profile, the folders above it decide who gets that far.
 - A Gemini worker gets the same fences; its hooks give no notes.
 
 **The audit** (`machine/tempAudit.ts`): every hour the daemon lists the temp root and the system temp folder, read only, and
-counts what is new and is not an `ffa-*` folder or an exception above. The first look is the baseline. New items go to the clean-up log
+counts what is new and is not an `ffa-*` folder or an exception above. In the system folder only known programs are named; the rest is `<other>`, since it may be a person's. The first look is the baseline. New items go to the clean-up log
 with the shape of their names: `portal_logs source=cleanup machine=<id>`, trigger "temp audit". It writes there when something is new, else every six hours.
 
 **The way back**: `ops_worker machine_update own_temp=off`, then new workers start without it.

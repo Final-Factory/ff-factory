@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { isOwnTempCommand, isOwnTempDir, isOwnTempLauncher, ownTempLine, ownTempMode } from './ownTemp.ts';
-import { TEMP_AUDIT_MS, expectedInRoot, nameShape, tempAudit } from './tempAudit.ts';
+import { TEMP_AUDIT_MS, expectedInRoot, nameShape, systemShape, tempAudit } from './tempAudit.ts';
 import { ownLeftovers } from './leftovers.ts';
 
 test('w11505: only warn and on are modes; a typo is off', () => {
@@ -35,6 +35,15 @@ test("w11505: ff-leftovers on Windows, its walk up cut short: the claude behind 
   const env = new Map([11, 12, 13, 14, 15, 20].map((n) => [n, { session: 's' }]));
   const got = ownLeftovers('s', procs as never, env as never, 20, 'win32').map((x) => (typeof x === 'number' ? x : (x as { pid: number }).pid)).sort((a, b) => a - b);
   assert.deepEqual(got, [13, 14]);
+});
+
+test("w11505: a person's own file in a system temp folder is counted, never named", () => {
+  assert.equal(systemShape('Smith contract draft.docx'), '<other>');
+  assert.equal(systemShape('ghost-story.txt'), '<other>');
+  assert.equal(systemShape('claude-501'), 'claude*');
+  assert.equal(systemShape('node-compile-cache'), 'node*');
+  assert.equal(systemShape('1b2c3d4e.x1z'), '<rand>.<rand>');
+  assert.equal(systemShape('tmpab12cd_9'), 'tmp<rand>');
 });
 
 test('w11505: names are reported by shape', () => {
@@ -70,6 +79,6 @@ test('w11505: the audit: a baseline, then what is new by folder, kept across res
   delete there['/t'];
   assert.match((await look())!, /\/t: not read \(EACCES\)/);
   there['/t'] = [...t, 'z'];
-  assert.match((await look())!, /\/t: 1 new \(z x1\)/, 'compared with its last list');
+  assert.match((await look())!, /\/t: 1 new \(<other> x1\)/, 'compared with its last list');
   assert.equal(await tempAudit({ mode: 'off', file: '', places: async () => [], log: () => {}, send: () => {} }), undefined);
 });
