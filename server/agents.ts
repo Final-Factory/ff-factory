@@ -14473,8 +14473,16 @@ ${w.repo ?? ''}
     // w11141: the checks above and the start below held the loop in one run (0.8 s of a 1.0 s block on 2026-12-25), so others
     // go first here. The request stays claimed (w10922); the plan and finish check the sandbox, seat, pin and workers again.
     const wasOpen = !!w && isOpen(w);
-    await new Promise<void>((go) => setImmediate(go));
+    const othersFirst = () => new Promise<void>((go) => setImmediate(go));
+    await othersFirst();
     computers.again();
+    if (cargoOn && !w!.pair) {
+      // The ffu build slot is asked again from a fresh reading (w11318), and others go first once more before the start: the two
+      // made one 1.4 s run (2026-12-25). This start's claim on the slot holds it meanwhile; all else is checked again below.
+      noFfuSlot(true);
+      await othersFirst();
+      computers.again();
+    }
     const nowW = w && this.store.work.get(w.id);
     if (wasOpen && !(nowW && isOpen(nowW))) throw new Error(`${w!.id} was closed (${nowW?.status ?? 'gone'}) while this start_agent was under way: nothing was started.`);
     const awayNow = pinOn ? this.awayProblem(pinOn, nowW) : undefined;
@@ -14486,7 +14494,7 @@ ${w.repo ?? ''}
     const agentSeat = !!a.extra_agent || needs === 'agent';
     const switchTo = a.branch?.trim() ? { branch: a.branch.trim() } : undefined;
     const plan = this.planForNewWork(a.sandbox, a.machine, w?.id ?? nextId, w?.source, agentSeat, switchTo);
-    const finish = (handed: { note: string; branch?: string }): string => {
+    const finish = (handed: { note: string; branch?: string }, slotSeen = false): string => {
       if (w) {
         const underWay = this.startUnderWay(w.id, 'agent');
         if (underWay) throw new Error(startedAlready(w.id, underWay));
@@ -14499,7 +14507,7 @@ ${w.repo ?? ''}
         if (pinErr) throw new Error(pinErr);
       }
       noSeat(); // again: other starts may have taken the seat while this one waited for its folder or sandbox
-      noFfuSlot(true); // w11318: again: a slot report or other start may have filled ffu build slots while waiting for folder/sandbox
+      if (!slotSeen) noFfuSlot(true); // w11318: again: a slot report or other start may have filled ffu build slots while waiting for folder/sandbox
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
@@ -14538,7 +14546,7 @@ ${w.repo ?? ''}
       // Nothing to switch: held over the same microtasks as before w5278 (it awaited prepareForNewWork), so w2548's hold is seen.
       await null;
       await null;
-      return finish(plan);
+      return finish(plan, true);
     }
     if (role !== 'dispatcher') {
       const handed = await plan.pending;
