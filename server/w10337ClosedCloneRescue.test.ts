@@ -5,7 +5,9 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, REFUSED_MARK, SAVED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_LOW_MS, CLOSED_CLONE_MS, REFUSED_MARK, closedCloneMode, dependents, notSaved, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { SAVED_MARK } from './renameAway.ts';
+import { CloneLedger } from '../machine/cloneLedger.ts';
 import { removeFiles } from '../machine/pausedClones.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
 import { unpushedWorkWhy } from '../server/cleanup.ts';
@@ -127,9 +129,9 @@ test('w10337: warn mode, and what is not closed, unused or private, push and rem
     assert.deepEqual([w.s.rescues, w.branches()], [0, []]);
     return r.length;
   };
-  const seen = new Map();
-  assert.equal(await left({ act: false, seen }), 1);
-  assert.equal(await left({ act: false, seen }), 0, 'judged once in a while');
+  const ledger = new CloneLedger();
+  assert.equal(await left({ act: false, ledger }), 1);
+  assert.equal(await left({ act: false, ledger }), 0, 'judged once in a while');
   assert.equal(w.log.length, 1);
   assert.match(w.log[0]!, /would save to a rescue branch and remove/);
   w.s.closed = false;
@@ -243,7 +245,7 @@ test('w10337: a clone that cannot be renamed stays without its mark, and the nex
   assert.match(w.log.join('\n'), /stays: it could not be renamed/);
 });
 
-test('w10337: a delete cut short is finished by a later pass', async (t) => {
+test('w10337: a delete cut short starts from the beginning in a later pass', async (t) => {
   const w = world(t);
   const half = `${w.clone}.ffclean-1`;
   fs.renameSync(w.clone, half);
@@ -253,8 +255,18 @@ test('w10337: a delete cut short is finished by a later pass', async (t) => {
   await sweepClosedClones({ ...w.d, act: false });
   assert.ok(fs.existsSync(half));
   await sweepClosedClones(w.d);
-  assert.ok(!fs.existsSync(half));
+  assert.ok(!fs.existsSync(half) && fs.existsSync(path.join(w.clone, 'new.txt')), 'nothing goes on the mark alone');
   assert.equal(w.s.rescues, 0);
+  assert.equal((await sweepClosedClones(w.d)).length, 1, w.log.join('\n'));
+  assert.equal(w.s.rescues, 1);
+});
+
+test('w11194: a clone whose config names its own path as core.worktree is not pushed, for it could not be renamed', async (t) => {
+  const w = world(t);
+  git(w.clone, 'config', 'core.worktree', w.clone);
+  assert.equal((await sweepClosedClones(w.d)).length, 0);
+  assert.equal(w.s.rescues, 0);
+  assert.match(w.log.join('\n'), /core\.worktree/);
 });
 
 test('w10337: the clones that need another one', async (t) => {

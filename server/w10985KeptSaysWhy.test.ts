@@ -142,7 +142,7 @@ test('w10985: one line for each worker, and one that just finished never takes t
 function bareDaemon(root: string) {
   const lines: string[] = [];
   const d = Object.create(Daemon.prototype) as Record<string, unknown>;
-  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
+  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), hostSessions: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
   for (const [k, value] of Object.entries(fields)) Object.defineProperty(d, k, { value, writable: true });
   return { lines, d: d as unknown as { noteNotRemoved(i: { path: string; why: string }[]): void; noteFfuBusy(p: object): object; resumable: Set<string> } };
 }

@@ -104,6 +104,8 @@ export async function lookWhy(dir: string): Promise<string | undefined> {
   // core.worktree can name another folder: git would take that one's files.
   const top = await git(dir, ['rev-parse', '--show-toplevel']);
   if (!(await startCheck('sweep', 'sameFolder', top, dir))) return `its git folder belongs to another folder (${top})`;
+  // Even its own path: under another name, as closedCloneRescue.ts gives it, git would no longer find its files.
+  if (await git(dir, ['config', '--get', 'core.worktree']).catch(() => '')) return 'its git config names a folder for its files (core.worktree)';
   if ((await git(dir, ['config', '--get', 'core.sparseCheckout']).catch(() => '')) === 'true') return 'it has a sparse checkout of its own';
   // Told to look away from a file, git would take an edited one for an unchanged one.
   const hidden = lines(await git(dir, ['ls-files', '-v'])).find((l) => !l.startsWith('H '));
