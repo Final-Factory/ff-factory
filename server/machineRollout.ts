@@ -134,6 +134,11 @@ export interface RolloutHost {
   agents(id: string): { id: string; title: string }[];
   /** What its daemon reported alive in a hello at or after `since` (epoch ms), or undefined when it has said none since. */
   liveAtHello(id: string, since: number): ReadonlySet<string> | undefined;
+  /**
+   * w11146: whether the portal itself stopped this agent's process at or after `since` (epoch ms): idle too long, its request
+   * closed, a person's stop. Such an agent is missing from the new daemon's hello, and the update did not end it.
+   */
+  stoppedByPortal?(id: string, since: number): boolean;
   /** Run a command on it over the portal's ssh. */
   ssh(target: string, remote: string, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }>;
   /** Whether its connected daemon updates over its own link (w1596): then ssh is not used for it. */
@@ -195,6 +200,8 @@ export interface MachineOutcome {
   agentsBefore?: number;
   adopted?: number;
   ended?: { id: string; title: string }[];
+  /** w11146: how many of them the portal itself stopped meanwhile (idle, or their request closed): not ended by the update. */
+  portalStopped?: number;
   /** The adoption could not be checked (the daemon said no hello after the update). */
   adoptionUnknown?: boolean;
   /** Settings the installer changed although none was asked for (a `~ key: before -> after` line). */
@@ -332,6 +339,18 @@ export function linkReportSummary(r: Pick<LinkUpdateReport, 'id' | 'log' | 'sett
   const head = settings.length ? ['Settings changed (daemon.json; everything else carried):', ...settings] : ['Settings: none changed (every setting carried).'];
   const at = rest.findIndex((l) => /^(Credential:|The portal sees|The portal does not)/.test(l));
   return { summary: at < 0 ? [...rest, ...head] : [...rest.slice(0, at), ...head, ...rest.slice(at)], settings, ...(devDrive ? { devDrive } : {}) };
+}
+
+/** The lines of an installer's summary that say what runs after it. */
+const RUNS_NOW = /^(After:|The portal sees|The portal does not)/;
+
+/**
+ * w11146: an update's summary once the machine was put back: without the update's own word on what runs now, which the
+ * rollback undid, and with the rollback's. BEAST's entry of 2026-12-24 said "rolled back to 28ea3b221" and "After: daemon
+ * 6c8ac4b64" at once.
+ */
+function putBackSummary(update: string[] | undefined, rollback: string[] = []): string[] {
+  return [...(update ?? []).filter((l) => !RUNS_NOW.test(l)), ...rollback.filter((l) => RUNS_NOW.test(l)).map((l) => `rollback: ${l}`)];
 }
 
 /** The `~ key: before -> after` lines of an installer run: settings it changed. A rollout names none, so any is a surprise. */
@@ -864,6 +883,7 @@ export class MachineRollout {
     const to = this.verifiedOf(m.id);
     console.log(`machine rollout: ${m.id}: Claude smoke FAILED (${err}); rolling back to ${to?.slice(0, 9) ?? 'unknown'}`);
     let rolledBack = false;
+    let said: string[] = [];
     let why: string | undefined;
     if (!to) {
       why = `the portal has no record of an earlier verified commit for it${before ? ` (its daemon said it ran ${before.slice(0, 9)}, which alone is not enough)` : ''}`;
@@ -873,6 +893,7 @@ export class MachineRollout {
         try {
           if (!host.linkRollback) throw new Error('this portal sends no rollback over the link');
           const rb = await host.linkRollback(m.id, to);
+          said = linkReportSummary(rb).summary;
           if (!rb.ok) why = rb.note ?? `its update job failed (exit ${rb.exit})`;
           else {
             const now = await this.daemonOn(m.id, to);
@@ -886,6 +907,7 @@ export class MachineRollout {
       } else if (!this.isLinkOnly() && !host.noSsh?.(m.id)) {
         try {
           const rb = await host.ssh(m.target, this.installCommand(m, sha, to), this.lim.installMs);
+          said = installerSummary(`${rb.stdout}\n${rb.stderr}`);
           rolledBack = rb.code === 0 || (await this.waitOnline(m.id));
           if (!rolledBack) why = `the installer ended with exit ${rb.code} and its daemon is offline`;
         } catch (e) {
@@ -896,7 +918,7 @@ export class MachineRollout {
         why = 'it takes no update over its link now, and none is sent over ssh';
         o.rollback = 'failed';
       }
-      if (rolledBack) o.after = host.daemon(m.id) ?? to;
+      if (rolledBack) Object.assign(o, { after: host.daemon(m.id) ?? to, summary: putBackSummary(o.summary, said) });
     } else {
       why = 'the earlier verified commit recorded for it is the deployed one';
       o.rollback = 'failed';
@@ -940,7 +962,7 @@ export class MachineRollout {
     if (o.status === 'ok' && !o.checkDue && o.smoke?.ok && !o.smoke.skipped && old && !sameCommit(old, sha) && sameCommit(host.daemon(m.id), old)) {
       // A rollback the portal had stopped waiting for went through after the check that passed.
       const first = o.firstCheck ? `Claude smoke check failed (${o.firstCheck}); it passed when looked at again, and then its rollback to ${old.slice(0, 9)} went through` : `it passed its check, and then went back to ${old.slice(0, 9)}`;
-      Object.assign(o, { status: 'failed', rollback: 'ok', after: host.daemon(m.id), note: first });
+      Object.assign(o, { status: 'failed', rollback: 'ok', after: host.daemon(m.id), note: first, summary: putBackSummary(o.summary) });
       for (const k of ['firstCheck', 'smoke', 'told'] as const) delete o[k];
       console.log(`machine rollout: ${m.id}: ${o.note}`);
       return;
@@ -958,7 +980,7 @@ export class MachineRollout {
       if (!runs || !to || !sameCommit(runs, to)) return;
       // Its rollback went through after the portal stopped waiting for it.
       delete o.rollbackError;
-      Object.assign(o, { rollback: 'ok', after: runs, note: `Claude smoke check failed (${o.smoke?.error ?? 'unknown error'}); rolled back to ${to.slice(0, 9)}, seen later` });
+      Object.assign(o, { rollback: 'ok', after: runs, note: `Claude smoke check failed (${o.smoke?.error ?? 'unknown error'}); rolled back to ${to.slice(0, 9)}, seen later`, summary: putBackSummary(o.summary) });
       delete o.told;
       console.log(`machine rollout: ${m.id}: its rollback to ${to.slice(0, 9)} did go through`);
       return;
@@ -1232,20 +1254,22 @@ export class MachineRollout {
       o.adoptionUnknown = true;
       return;
     }
-    const ended = before.filter((a) => !live!.has(a.id));
-    Object.assign(o, { adopted: before.length - ended.length, ended });
+    const gone = before.filter((a) => !live!.has(a.id));
+    const ended = gone.filter((a) => !this.d.host.stoppedByPortal?.(a.id, since));
+    Object.assign(o, { adopted: before.length - gone.length, ended, portalStopped: gone.length - ended.length });
   }
 
   private line(id: string, o: MachineOutcome): string {
     const sums = (o.summary ?? []).map((l) => `    ${l}`);
+    const stopped = o.portalStopped ? `${o.portalStopped} stopped by FF Factory itself meanwhile (idle, or their work was over)` : '';
     const agents =
       o.agentsBefore === undefined
         ? ''
         : o.adoptionUnknown
           ? ` ${o.agentsBefore} agent(s) were alive before; the daemon has not said hello since, so whether they were adopted is unchecked.`
           : o.ended?.length
-            ? ` AGENTS THAT ENDED (${o.ended.length} of ${o.agentsBefore}): ${o.ended.map((a) => `${a.id} "${clip(a.title, 60)}"`).join(', ')}; the portal resumes the mid-turn ones, an idle one comes back on its next message.`
-            : ` Agents: ${o.adopted ?? 0} of ${o.agentsBefore} adopted by the new daemon, none ended.`;
+            ? ` AGENTS THAT ENDED (${o.ended.length} of ${o.agentsBefore}): ${o.ended.map((a) => `${a.id} "${clip(a.title, 60)}"`).join(', ')}; the portal resumes the mid-turn ones, an idle one comes back on its next message.${stopped ? ` Apart from these, ${stopped}.` : ''}`
+            : ` Agents: ${o.adopted ?? 0} of ${o.agentsBefore} adopted by the new daemon, ${stopped ? `${stopped}, ` : ''}none ended by the update.`;
     const limits = o.status === 'ok' || o.status === 'failed' ? (o.settingsChanged?.length ? ` SETTINGS CHANGED although none was asked for: ${o.settingsChanged.join('; ')}.` : ' Limits unchanged.') : '';
     const smoke = o.smoke && !o.smoke.skipped
       ? o.smoke.ok

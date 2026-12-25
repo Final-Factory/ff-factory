@@ -223,9 +223,9 @@ export function compileCacheEnv(
  * the own copy is not placed: no pairs, so no file, and the runners build without the cache. The cleared pairs of `off` and
  * an empty list pass as they are; the slots keep compileCacheEnv's, checked whole by pinnedSccacheReady.
  */
-export function runnerPairs(pairs: [string, string][], own: () => string | undefined): [string, string][] {
+export async function runnerPairs(pairs: [string, string][], own: () => string | undefined | Promise<string | undefined>): Promise<[string, string][]> {
   if (!pairs.some(([k, v]) => k === 'FF_SCCACHE' && v)) return pairs;
-  const exe = own();
+  const exe = await own();
   if (!exe) return [];
   return pairs.map(([k, v]) => (k === 'FF_SCCACHE' ? [k, exe] : [k, v]));
 }

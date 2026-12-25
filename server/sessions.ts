@@ -212,6 +212,16 @@ export function setQueryForTesting(q: typeof query) {
   runQuery = q;
 }
 
+/**
+ * w11193: how long a turn left open for a message its agent has not read yet waits for the agent to take it up, before it
+ * ends as any other (AgentSession.keepUnread).
+ */
+const UNREAD_WAIT_MS = 30_000;
+let unreadWaitMs = UNREAD_WAIT_MS;
+export function setUnreadWaitForTesting(ms: number = UNREAD_WAIT_MS) {
+  unreadWaitMs = ms;
+}
+
 /** How long a launch waited for its turn to run, and how many launches were waiting or running when it was asked for (w5931). */
 export interface LaunchWait {
   waitedMs: number;
@@ -473,6 +483,8 @@ export interface SessionHandle {
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
+  /** w11146: when the portal last stopped it on purpose (epoch ms; 0: never since the portal started); agents on machines only. */
+  readonly stoppedAt?: number;
   decide(requestId: string, allow: boolean, message?: string): boolean;
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;
@@ -507,6 +519,8 @@ export interface AutoCompaction {
 /** What 'turnEnd' carries besides the session and its text (w535): set when the turn was a compaction, and whose. */
 export interface TurnEndMeta {
   compaction?: CompactionTrigger;
+  /** The same end again (w11193): the turn kept open for a waiting message ended without it. Nobody is told twice. */
+  again?: true;
 }
 
 /**
@@ -733,6 +747,14 @@ export class AgentSession implements SessionHandle {
    * notices (a [worker update], a [dispatch], a [ledger] line, a check-in) join without it. Cleared with turnStarter.
    */
   private relayedInTurn = false;
+  /** w11193: this process's results name the messages they answered, so one no result named was not answered. */
+  private listsAnswers = false;
+  /** w11193: a result came since the last idle (or the process's start). */
+  private resultSinceIdle = false;
+  /** w11193: a turn that ended leaves messages unread: what its listeners send now waits as it would in the next one's. */
+  private seating = false;
+  /** w11193: the message the turn was kept open for (keepUnread), and the timer that ends it if the agent never takes it up. */
+  private kept?: { uuid: string; timer?: NodeJS.Timeout };
   /** Stopped or interrupted by a person or the orchestrator since its last message: a restart leaves it alone. */
   private stoppedOnPurpose = false;
   private graceTimer?: NodeJS.Timeout;
@@ -813,6 +835,88 @@ export class AgentSession implements SessionHandle {
     this.outstanding.clear();
     this.turnStarter = undefined;
     this.relayedInTurn = false;
+    this.unkeep();
+  }
+
+  private unkeep() {
+    clearTimeout(this.kept?.timer);
+    this.kept = undefined;
+  }
+
+  /** The first message still waiting starts the next turn (w607), relayed (w5507) when a third party's relayed text waits behind theirs (w5896). */
+  private seatNext(): boolean {
+    const next = this.outstanding.entries().next();
+    if (!next.done) this.turnStarter = { uuid: next.value[0], from: next.value[1].from };
+    this.relayedInTurn = !next.done && [...this.outstanding].some(([u, x]) => u !== next.value[0] && x.from !== 'human' && !!x.relay);
+    return !next.done;
+  }
+
+  /**
+   * The agent said idle. That is the end of its turn, but not always of what was sent: a message sent as the turn ends is
+   * read after it (Claude Code sends the idle first), and agy says idle after each message with the rest still queued.
+   * w11193: lothsahn's click on Ben's question arrived 157 ms before a turn's result, this idle forgot it, the harness
+   * messages held for that turn opened "the next one", and the click's own turn counted as the harness's: the answer was
+   * filed as a note that answers nothing. So an orchestrator's messages that no result named keep their turn, in order.
+   */
+  private turnIdle() {
+    // Said again before the agent took up what the turn is open for: nothing new ended (the timer bounds the wait).
+    if (this.kept?.timer) return;
+    const unread = this.info.kind === 'orchestrator' && this.listsAnswers && this.resultSinceIdle && this.outstanding.size > 0;
+    this.resultSinceIdle = false;
+    this.endTurn(unread);
+  }
+
+  private endTurn(unread: boolean, again = false) {
+    if (unread) this.seatNext();
+    else this.clearOutstanding();
+    // w5914: a shell command still waiting (a background subagent's, w5869) has nobody to read its answer now.
+    this.denyShellPending(TURN_ENDED_WHILE_WAITING);
+    this.nudged.clear();
+    this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
+    this.store.flushSoon?.();
+    this.seating = unread;
+    try {
+      // Between the turns: an orchestrator at the hard limit compacts here (w9025), ahead of the messages that wait.
+      this.emitTurnEnd(this.lastTurnText, again);
+    } finally {
+      this.seating = false;
+    }
+    if (unread && this.q && this.seatNext()) {
+      // The harness's own turn is next: what was held for the person's goes now, behind it, not after all that comes later.
+      if (this.turnStarter?.from !== 'human') {
+        this.flushHeld();
+        this.seatNext();
+      }
+      this.keepUnread();
+    } else this.flushHeld();
+  }
+
+  /** w11193: the next turn is open for the message that waits (turnStarter), until its result, or until the agent shows no sign of it. */
+  private keepUnread() {
+    this.costAtTurnOpen = this.info.costUsd;
+    this.resetTurnBudget();
+    this.update({ status: this.pending.size ? 'waiting_permission' : 'running', turnOpenSince: new Date().toISOString() });
+    this.store.flushSoon?.();
+    const q = this.q;
+    const wait = () => {
+      const timer = setTimeout(() => {
+        if (this.q !== q || this.kept?.timer !== timer) return;
+        if (this.compacting) return wait();
+        console.log(`sessions: ${this.info.id}: its agent took up none of the ${this.outstanding.size} waiting message(s) in ${secs(unreadWaitMs)}: the turn ends (w11193)`);
+        this.endTurn(false, true);
+      }, unreadWaitMs);
+      timer.unref?.();
+      this.kept = { uuid: this.turnStarter!.uuid, timer };
+    };
+    this.unkeep();
+    wait();
+  }
+
+  /** w11193: the agent works again, so it took up what the turn is open for. */
+  private tookUp() {
+    if (!this.kept?.timer) return;
+    clearTimeout(this.kept.timer);
+    this.kept.timer = undefined;
   }
 
   /** w5931: the turn ended (or its process did): the harness messages held for it go now, the first opening a turn of its own. */
@@ -847,7 +951,7 @@ export class AgentSession implements SessionHandle {
     // joins their turn: a relay about them (the rest of the FFBox turn that carried their own words, w831) or their own act
     // (`joins`: a reaction they clicked, which the transcript must show at once).
     const theirs = (relay || joins) && !!requestedBy && this.outstanding.get(this.turnStarter?.uuid ?? '')?.requestedBy?.userId === requestedBy.userId;
-    if (from !== 'human' && !theirs && this.info.kind === 'orchestrator' && this.q && this.info.turnOpenSince && this.turnStarter?.from === 'human') {
+    if (from !== 'human' && !theirs && this.info.kind === 'orchestrator' && this.q && (this.info.turnOpenSince || this.seating) && this.turnStarter?.from === 'human') {
       this.held.push({ text, from, uuid, images, requestedBy, attachments, ...(relay ? { relay } : {}) });
       return uuid;
     }
@@ -871,6 +975,9 @@ export class AgentSession implements SessionHandle {
 
   /** The message goes to the process (send, or a held one at its turn's end, w5931); `built`: shown and in the tally already. */
   private deliver(text: string, from: 'human' | 'orchestrator' | 'system', uuid: string, images: ImageInput[], requestedBy: Requester | undefined, attachments: DeliveredAttachment[], relay: boolean, built?: Held['built']): string {
+    // w11193: the message that starts an orchestrator's process opens its turn: a turn whose process ended lends nothing to the next one's (a
+    // report that came after a crash in a person's turn ran as theirs), and the new process never read what was left of it.
+    if (!this.q && this.info.kind === 'orchestrator') this.clearOutstanding();
     const opensTurn = !this.info.turnOpenSince || !this.turnStarter;
     // A coordinator's turn runs on its own model or the routine one (w1158): chosen before its message reaches the process.
     const pick = this.pickModel?.(this.info, from, text, opensTurn);
@@ -878,7 +985,10 @@ export class AgentSession implements SessionHandle {
     // w8996: a process on agy answers on its Gemini model: the Claude per-turn models are not its
     else if (pick && pick.model !== this.liveModel && !this.agyRun) this.switchModel(pick.model, pick.kind);
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
-    if (opensTurn) this.turnStarter = { uuid, from };
+    if (opensTurn) {
+      this.turnStarter = { uuid, from };
+      this.relayedInTurn = false;
+    }
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
     // marks the turn relayed, so a gate reserved for their own words asks for those words (turnRelayed), and says so to
     // the agent at its end. w5896 (lothsahn: "when other messages come in it doesn't override the setting"): FF Factory's
@@ -1013,6 +1123,8 @@ export class AgentSession implements SessionHandle {
   }
 
   private start(model?: string) {
+    this.listsAnswers = false; // the new process has said nothing yet (w11193)
+    this.resultSinceIdle = false;
     this.input = new InputQueue();
     this.abort = new AbortController();
     const base = this.makeOptions(this.info);
@@ -1124,7 +1236,11 @@ export class AgentSession implements SessionHandle {
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
         // w9304: after a lost conversation nothing goes again from here (a new process would resume nothing): the portal
         // sends its unanswered messages again behind a hand-off, or (the loop guard) the failure waits for a person.
-        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack);
+        // w11193: the turn was only kept open for a message: it was never read, however the process ended.
+        const neverRead = !!this.kept?.timer;
+        if (neverRead && !this.abort?.signal.aborted) crashed ??= 'it exited';
+        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack || neverRead);
+        this.unkeep();
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;
@@ -1135,7 +1251,9 @@ export class AgentSession implements SessionHandle {
         this.events.emit('ended', this);
         if (unread.length) this.sendAgainAfterCrash(unread, crashed!, !!fellBack);
         // w5931: what was held for the turn it ended in goes to a new process, as it would have to this one.
-        if (this.held.length && !this.stoppedOnPurpose) {
+        // w11193: unless their message sent again just now has the turn: it waits for that one's end.
+        const theirs = unread.length > 0 && !!this.q && this.turnStarter?.from === 'human';
+        if (this.held.length && !this.stoppedOnPurpose && !theirs) {
           this.info.turnOpenSince = undefined;
           this.flushHeld();
         }
@@ -1182,6 +1300,8 @@ export class AgentSession implements SessionHandle {
 
   private handle(m: SDKMessage) {
     const id = this.info.id;
+    const subagents = (m.type === 'assistant' || m.type === 'stream_event') && !!m.parent_tool_use_id; // says nothing of the agent itself
+    if (((m.type === 'assistant' || m.type === 'stream_event') && !subagents) || m.type === 'result' || (m.type === 'system' && m.subtype === 'session_state_changed' && m.state !== 'idle')) this.tookUp();
     switch (m.type) {
       case 'system':
         if (m.subtype === 'init') {
@@ -1198,15 +1318,7 @@ export class AgentSession implements SessionHandle {
           if (m.state === 'running') this.update({ status: 'running' });
           else if (m.state === 'requires_action') this.update({ status: 'waiting_permission' });
           else if (m.state === 'idle') {
-            // Idle means the input queue is drained: everything sent has been answered.
-            this.clearOutstanding();
-            // w5914: a shell command still waiting (a background subagent's, w5869) has nobody to read its answer now.
-            this.denyShellPending(TURN_ENDED_WHILE_WAITING);
-            this.nudged.clear();
-            this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
-            this.store.flushSoon?.();
-            this.emitTurnEnd(this.lastTurnText);
-            this.flushHeld();
+            this.turnIdle();
           }
         } else if (m.subtype === 'status') {
           // A /compact (w518): Claude Code says whether it failed.
@@ -1330,6 +1442,8 @@ export class AgentSession implements SessionHandle {
         }
         this.firstResult = false;
         const answered = m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
+        this.resultSinceIdle = true;
+        if (answered.length) this.listsAnswers = true;
         // A /compact's own result (w518) is no turn: its cost counts, but it leaves no reply and keeps the last report.
         if (answered.length && answered.every((u) => this.compactUuids.has(u))) {
           for (const u of answered) this.compactUuids.delete(u);
@@ -1351,15 +1465,19 @@ export class AgentSession implements SessionHandle {
         // A message queued behind this one is a turn of its own in the same CLI turn (w2007): its budget starts here.
         this.resetTurnBudget();
         const text = m.subtype === 'success' ? m.result : `stopped: ${m.subtype}`;
-        for (const u of answered) this.outstanding.delete(u);
+        // w11193: the turn was kept open for a message and this result passed it over: it was read before, or never will be.
+        // A result that names none is a turn the CLI started itself (a background task's): the messages still wait.
+        const passed = answered.length && this.kept && !answered.includes(this.kept.uuid) ? [this.kept.uuid] : [];
+        if (answered.length) this.unkeep();
+        // An error that names none may be the end of any of them: the idle after it clears them all, as it did before w11193.
+        this.resultSinceIdle = answered.length > 0 || (m.subtype === 'success' && !m.is_error);
+        // Until then a harness message behind a click whose turn it may have ended is not read as the person's.
+        const behind = this.kept && !this.resultSinceIdle ? [...this.outstanding].find(([, x]) => x.from !== 'human') : undefined;
+        if (behind) this.turnStarter = { uuid: behind[0], from: behind[1].from };
+        for (const u of [...answered, ...passed]) this.outstanding.delete(u);
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
-        if (this.turnStarter && answered.includes(this.turnStarter.uuid)) {
-          const next = this.outstanding.entries().next();
-          if (!next.done) this.turnStarter = { uuid: next.value[0], from: next.value[1].from };
-          // The next turn is relayed (w5507) when a third party's relayed text waits in it behind theirs (w5896).
-          this.relayedInTurn = !next.done && [...this.outstanding].some(([u, x]) => u !== next.value[0] && x.from !== 'human' && !!x.relay);
-        }
+        if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
         this.store.append(id, {
           kind: 'result',
           ok: m.subtype === 'success' && !m.is_error,
@@ -1706,9 +1824,9 @@ export class AgentSession implements SessionHandle {
   }
 
   /** The turn ended: 'turnEnd' with its text, and whose compaction it was when it was one (w535). */
-  private emitTurnEnd(text: string) {
+  private emitTurnEnd(text: string, again = false) {
     void this.sealNow(this.sealGen, false);
-    const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : {};
+    const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : again ? { again } : {};
     this.compactTurn = undefined;
     this.events.emit('turnEnd', this, text, meta);
   }

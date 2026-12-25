@@ -95,6 +95,58 @@ export function summarizeProfile(p: CpuProfile, top = 6, within?: [number, numbe
   return { totalMs: Math.round(totalMs), self: list(self), under: list(under) };
 }
 
+/** Calls named on a block's path line, and the least share of the block one needs to be on it (blockPath). */
+const PATH_CALLS = 45;
+const PATH_SHARE = 0.12;
+
+/**
+ * w11141: who called what in a span, from its samples: our functions as nested calls with their seconds ("a 4.6 > b 4.5 > [c 2.4 |
+ * d 1.6]"), the heaviest first, calls under PATH_SHARE of the span left out. `under` names the four most used functions, which for
+ * placement are the memo wrappers every caller goes through: a 4.7 s block of the send queue on 2026-12-24 named four of those
+ * and not what asked for the computers some fifty times. '' when no sample of the span ran our code.
+ */
+export function blockPath(p: CpuProfile, within: [number, number]): string {
+  type Call = { fn: string; ms: number; calls: Map<string, Call> };
+  const byId = new Map(p.nodes.map((n) => [n.id, n]));
+  const parent = new Map<number, number>();
+  for (const n of p.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+  const root: Call = { fn: '', ms: 0, calls: new Map() };
+  const samples = p.samples ?? [];
+  const deltas = p.timeDeltas ?? [];
+  let at = 0;
+  for (let i = 0; i < samples.length; i++) {
+    at += (deltas[i] ?? 0) / 1000;
+    if (at < within[0] || at > within[1]) continue;
+    const stack: string[] = [];
+    for (let a: number | undefined = samples[i]; a !== undefined; a = parent.get(a)) {
+      const f = byId.get(a)?.callFrame;
+      if (f && ours(f)) stack.push(where(f));
+    }
+    if (!stack.length) continue;
+    const ms = (deltas[i + 1] ?? SAMPLE_US) / 1000;
+    root.ms += ms;
+    let c = root;
+    for (const fn of stack.reverse()) {
+      if (fn === c.fn) continue; // it called itself
+      let next = c.calls.get(fn);
+      if (!next) c.calls.set(fn, (next = { fn, ms: 0, calls: new Map() }));
+      next.ms += ms;
+      c = next;
+    }
+  }
+  let left = PATH_CALLS;
+  const say = (c: Call): string => {
+    const parts: string[] = [];
+    for (const k of [...c.calls.values()].filter((x) => x.ms >= root.ms * PATH_SHARE).sort((a, b) => b.ms - a.ms)) {
+      if (left-- <= 0) break;
+      const deeper = say(k);
+      parts.push(`${k.fn.replace(/ \((?:server|shared|machine)\/(.*)\)$/, ' $1')} ${(k.ms / 1000).toFixed(1)}${deeper ? ` > ${deeper}` : ''}`);
+    }
+    return parts.length > 1 ? `[${parts.join(' | ')}]` : (parts[0] ?? '');
+  };
+  return say(root);
+}
+
 /**
  * w9235: how busy the main loop was between two calls of `take`, and which of our functions kept it busy: every sample goes to
  * the function of ours nearest to the running code, so the shares add up and a wrapper does not hide what it called.
@@ -324,6 +376,9 @@ export class StallProfiler {
       for (const [at, l] of blocks.sort((a, b) => b[1] - a[1]).slice(0, BLOCK_LINES)) {
         const b = summarizeProfile(p, 4, [[at - l - from, at - from]]);
         this.log(`stall profile: block of ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()}. Own time: ${fmt(b.self)}. In ${this.whose} functions: ${fmt(b.under)}`);
+        // A line of its own, so a search for the blocks a function led still reads the line above only.
+        const calls = blockPath(p, [at - l - from, at - from]);
+        if (calls) this.log(`stall profile: calls in the ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()}: ${calls}`);
       }
       await fs.promises.mkdir(this.dir, { recursive: true });
       await fs.promises.writeFile(path.join(this.dir, `stall-${new Date(from).toISOString().replace(/[:.]/g, '-')}.cpuprofile`), JSON.stringify(p));

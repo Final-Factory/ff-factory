@@ -5511,7 +5511,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!this.isOwnerRole(by.userId)) throw new Error(`${refused}; only an owner closes or reopens another person's request, or adds a note to another owner's`);
     if (input.priority) throw new Error(`${refused}: its priority stays its people's to change`);
     if (input.question_for) throw new Error(`${refused}: its question stays with whoever it waits on (between owners, an owner moves it in their own turn: w3606)`);
-    if (!input.close && !input.reopen) return this.noteForOther(chat, by, w, input.note);
+    if (!input.close && !input.reopen) return this.noteForOther(chat, by, w, input.note, input.words);
     if (input.close && input.reopen) throw new Error('close or reopen, not both');
     // Between owners (w677, Lothsahn: "I don't want that guard between me and ben"): another owner's request closes or
     // reopens as one's own does, on the orchestrator's judgment in any turn (a timer, a [ledger cleanup] follow-up). A
@@ -5565,8 +5565,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // w3606 / w10806: any project owner may answer/move questions, reprioritize, or set/lift a hold on another person's
     // request (owner or member) in their own words, with attribution recorded and the requester's orchestrator notified.
     if (!this.isOwnerRole(by.userId)) return false;
-    const open = !['done', 'cancelled'].includes(w.status) && (w.status === 'question' || !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered));
-    const answer = !!input.note?.trim() && open && !input.priority && !input.question_for && !input.hold;
+    const answer = !!input.note?.trim() && this.asksSomething(w) && !input.priority && !input.question_for && !input.hold;
     if (!answer && !input.priority && !input.question_for && !input.hold) return false;
     const whose = `${names(w.requesters)}'s`;
     const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : input.hold ? 'changes its hold' : 'answers its question';
@@ -5579,6 +5578,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     if (input.priority && input.question_for) throw new Error('question_for stands alone (a note giving the reason is fine): it hands the open question on and keeps the request open');
     return true;
+  }
+
+  /** Whether a question on the request waits for an answer: the dispatcher's, a flag, or a worker's [needs you]. */
+  private asksSomething(w: WorkItem): boolean {
+    return !['done', 'cancelled'].includes(w.status) && (w.status === 'question' || !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered));
   }
 
   /** The words of the person's own message that opened this turn (w3606), clipped; the orchestrator's note when none is found. */
@@ -5609,7 +5613,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * the filings limit, like a note on one's own request. A member's request (its filer's role) takes no other person's
    * notes.
    */
-  private noteForOther(chat: SessionHandle, by: Requester, w: WorkItem, text?: string): string {
+  private noteForOther(chat: SessionHandle, by: Requester, w: WorkItem, text?: string, words?: string): string {
     const whose = `${names(w.requesters)}'s`;
     const note = text?.trim();
     if (!note) throw new Error(`${w.id} is ${whose} request, not ${by.displayName}'s: another owner may add a note to it, or close or reopen it (with a note saying why)`);
@@ -5618,8 +5622,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (problem) throw new Error(problem);
     this.spend(chat, by, `note on ${w.id}`);
     const own = (chat.turnFrom ?? chat.lastFrom) === 'human';
+    // w11193: a note that leaves an open question open says so, and what would have answered it: the orchestrator told
+    // lothsahn "Your yes is recorded" of one that answered nothing.
+    const left = this.asksSomething(w);
     w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: by.displayName, text: note.slice(0, 2000) }].slice(-20);
-    this.stamp(w, `note by ${by.displayName} (an owner, on ${whose} request)${own ? '' : ' (not in a turn of theirs)'}: ${note}`);
+    this.stamp(w, `note by ${by.displayName} (an owner, on ${whose} request)${own ? '' : ' (not in a turn of theirs)'}${left ? ' (its open question is not answered by it)' : ''}: ${note}`);
     if (own) this.takeOver(w, by, `${by.displayName} added a note`);
     this.store.putWork(w);
     const sent = this.noteToWorkers(w, by, note);
@@ -5634,7 +5641,7 @@ Tell them in a line; nothing to do unless they say so.`,
     );
     this.gatherForDispatcher(by, updateNotice(w, by, `a note on ${whose} request from ${by.displayName}, an owner (w677): ${note}
 It changes nothing else: it answers no question asked of ${names(w.requesters)} and starts nothing; act on it as ${names(w.requesters)}'s brief allows.${to}`));
-    return `Noted on ${w.id} (${whose} request). ${names(w.requesters)}'s orchestrator and the dispatcher are told.${to} It stays ${whose}: its status, priority and questions are theirs.`;
+    return `Noted on ${w.id} (${whose} request). ${names(w.requesters)}'s orchestrator and the dispatcher are told.${to} It stays ${whose}: its status, priority and questions are theirs.${left ? ` IT DID NOT ANSWER THE QUESTION OPEN ON IT, which still waits${this.turnOwnWords(chat, words).hint || `: in ${by.displayName}'s own turn a note answers it when it is sent alone (no assign_to)`}. Never tell ${by.displayName} that it is answered; if the note is their answer, send it again so that it counts.` : ''}`;
   }
 
   /** A note from another owner, to the workers on the request now (w677); a stopped one reads it in the request's notes when handed it again. */

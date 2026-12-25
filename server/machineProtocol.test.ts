@@ -321,7 +321,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
 // w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
 // and the daemon then keeps every old timed run (server/smallLeavings.ts).
-const DECIDED = { protocol: 9, fingerprint: '2e88067a34a90ad2' };
+// w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
+// with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
+const DECIDED = { protocol: 9, fingerprint: '65f8a3411a071d3e' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

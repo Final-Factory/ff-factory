@@ -13,7 +13,7 @@ import { tokenPipeOptions } from './tokenPipe.ts';
 /** Default model alias for smoke sessions (w10137: always an alias, never a hardcoded model version id). */
 export const CLAUDE_SMOKE_MODEL_DEFAULT = 'sonnet';
 
-/** Default end-to-end timeout for a smoke session (ms). */
+/** Default time limit of a smoke session's first try (ms). */
 export const CLAUDE_SMOKE_TIMEOUT_MS = 60_000;
 
 /**
@@ -24,8 +24,20 @@ export const CLAUDE_SMOKE_TIMEOUT_MS = 60_000;
  */
 export const CLAUDE_VERSION_TRIES_MS: readonly number[] = [30_000, 60_000];
 
-/** The most the version check takes; who waits for a smoke check allows this beside the session's own limit (machines.ts smokeClaude). */
-export const CLAUDE_VERSION_BUDGET_MS = CLAUDE_VERSION_TRIES_MS.reduce((a, b) => a + b, 0);
+/** The most the version check takes. */
+const CLAUDE_VERSION_BUDGET_MS = CLAUDE_VERSION_TRIES_MS.reduce((a, b) => a + b, 0);
+
+/**
+ * The limits of the session's tries, as multiples of its `timeoutMs` (w11146). One try of 70 s put BEAST back to its older code
+ * on 2026-12-24 (22:03Z): the session had started and named its model, its disks were 100% busy, and no answer came in time.
+ * Only a time-out is tried again: a session that answers with an error, or ends by itself, fails at once.
+ */
+const CLAUDE_SESSION_TRIES: readonly number[] = [1, 2];
+
+/** The most a whole smoke check takes when its session is given `sessionMs` (who waits for one: machines.ts smokeClaude). */
+export function claudeSmokeBudgetMs(sessionMs: number): number {
+  return CLAUDE_VERSION_BUDGET_MS + CLAUDE_SESSION_TRIES.reduce((a, b) => a + b, 0) * sessionMs;
+}
 
 export interface ClaudeSmokeResult {
   ok: boolean;
@@ -54,7 +66,7 @@ export interface ClaudeSmokeOptions {
   rootDir?: string;
   /** Explicit path to an isolated staging SDK's `sdk.mjs` to dynamically import instead of the running process's SDK. */
   sdkModulePath?: string;
-  /** End-to-end timeout in ms (default: 60s). */
+  /** Time limit of the session's first try in ms (default: 60s); one that times out gets a second, longer one (CLAUDE_SESSION_TRIES). */
   timeoutMs?: number;
   /** The time limit of each try of `claude --version` (tests; default CLAUDE_VERSION_TRIES_MS). */
   versionTriesMs?: readonly number[];
@@ -244,58 +256,62 @@ export async function runClaudeSmoke(opts: ClaudeSmokeOptions = {}): Promise<Cla
     };
   }
 
-  const abort = new AbortController();
-  const timeoutMs = opts.timeoutMs ?? CLAUDE_SMOKE_TIMEOUT_MS;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    abort.abort();
-  }, timeoutMs);
-  timer.unref();
-
+  const limits = CLAUDE_SESSION_TRIES.map((x) => x * (opts.timeoutMs ?? CLAUDE_SMOKE_TIMEOUT_MS));
   let modelId: string | undefined;
   let resultError: string | undefined;
-  try {
-    const q = queryFn({
-      prompt: 'Reply with OK',
-      options: {
-        model: opts.model ?? CLAUDE_SMOKE_MODEL_DEFAULT,
-        cwd: opts.cwd ?? rootDir,
-        settingSources: [],
-        persistSession: false,
-        maxTurns: 1,
-        tools: [],
-        abortController: abort,
-        env,
-        ...(opts.queryFn ? {} : tokenPipeOptions()),
-        pathToClaudeCodeExecutable: exe,
-      },
-    });
-    for await (const msg of q) {
-      if (msg.type === 'system' && 'subtype' in msg && msg.subtype === 'init') {
-        const m = (msg as { model?: unknown }).model;
-        if (typeof m === 'string' && m.trim()) modelId = m.trim();
-      } else if (msg.type === 'assistant') {
-        const m = (msg as { message?: { model?: unknown } }).message?.model;
-        if (typeof m === 'string' && m.trim()) modelId = m.trim();
-      } else if (msg.type === 'result') {
-        if ('is_error' in msg && msg.is_error) {
-          const errs = 'errors' in msg && Array.isArray(msg.errors) ? msg.errors.filter((x): x is string => typeof x === 'string') : [];
-          const res = 'result' in msg && typeof msg.result === 'string' ? msg.result : '';
-          resultError = errs.join('; ') || res || `session ended with ${msg.subtype}`;
+  for (const [i, timeoutMs] of limits.entries()) {
+    modelId = undefined;
+    resultError = undefined;
+    let answered = false;
+    let timedOut = false;
+    const abort = new AbortController();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort.abort();
+    }, timeoutMs);
+    timer.unref();
+    try {
+      const q = queryFn({
+        prompt: 'Reply with OK',
+        options: {
+          model: opts.model ?? CLAUDE_SMOKE_MODEL_DEFAULT,
+          cwd: opts.cwd ?? rootDir,
+          settingSources: [],
+          persistSession: false,
+          maxTurns: 1,
+          tools: [],
+          abortController: abort,
+          env,
+          ...(opts.queryFn ? {} : tokenPipeOptions()),
+          pathToClaudeCodeExecutable: exe,
+        },
+      });
+      for await (const msg of q) {
+        if (msg.type === 'system' && 'subtype' in msg && msg.subtype === 'init') {
+          const m = (msg as { model?: unknown }).model;
+          if (typeof m === 'string' && m.trim()) modelId = m.trim();
+        } else if (msg.type === 'assistant') {
+          const m = (msg as { message?: { model?: unknown } }).message?.model;
+          if (typeof m === 'string' && m.trim()) modelId = m.trim();
+        } else if (msg.type === 'result') {
+          answered = true;
+          if ('is_error' in msg && msg.is_error) {
+            const errs = 'errors' in msg && Array.isArray(msg.errors) ? msg.errors.filter((x): x is string => typeof x === 'string') : [];
+            const res = 'result' in msg && typeof msg.result === 'string' ? msg.result : '';
+            resultError = errs.join('; ') || res || `session ended with ${msg.subtype}`;
+          }
+          break;
         }
-        break;
       }
+    } catch (e) {
+      if (!timedOut && !modelId) resultError = (e as Error).message;
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
     }
-  } catch (e) {
-    if (timedOut) {
-      resultError = `smoke session timed out after ${Math.round(timeoutMs / 1000)} s`;
-    } else if (!modelId) {
-      resultError = (e as Error).message;
-    }
-  } finally {
-    clearTimeout(timer);
-    abort.abort();
+    // An answer, or any end of its own before the limit, is the verdict; only a session stopped at the limit is tried again.
+    if (answered || !timedOut) break;
+    resultError = `smoke session timed out after ${limits.slice(0, i + 1).map((ms) => `${Math.round(ms / 1000)} s`).join(', then after ')} (${modelId ? 'it had started, no answer came' : 'it never started'})`;
   }
 
   const durationMs = Math.max(0, now() - started);

@@ -32,14 +32,14 @@ function placeOwn(appDir: string, bytes: string) {
   return l.exe;
 }
 
-test('runnerPairs: FF_SCCACHE becomes the own copy; none placed, no pairs; off and nothing pass as they are', () => {
+test('runnerPairs: FF_SCCACHE becomes the own copy; none placed, no pairs; off and nothing pass as they are', async () => {
   const pairs: [string, string][] = [['FF_SCCACHE', '/w/tools/sccache-0.20.1/sccache'], ['FF_COMPILE_CACHE_DIR', '/w/cache'], ['FF_COMPILE_CACHE_GB', '10'], ['FF_COMPILE_CACHE_URL', '']];
-  assert.deepEqual(runnerPairs(pairs, () => '/w/daemon/tools/sccache-0.20.1/sccache'), [['FF_SCCACHE', '/w/daemon/tools/sccache-0.20.1/sccache'], ...pairs.slice(1)]);
-  assert.deepEqual(runnerPairs(pairs, () => undefined), [], 'no own copy: no file for the runners');
+  assert.deepEqual(await runnerPairs(pairs, () => '/w/daemon/tools/sccache-0.20.1/sccache'), [['FF_SCCACHE', '/w/daemon/tools/sccache-0.20.1/sccache'], ...pairs.slice(1)]);
+  assert.deepEqual(await runnerPairs(pairs, () => undefined), [], 'no own copy: no file for the runners');
   const off: [string, string][] = pairs.map(([k]) => [k, '']);
   let asked = 0;
-  assert.deepEqual(runnerPairs(off, () => (asked++, undefined)), off, 'off clears the file as before');
-  assert.deepEqual(runnerPairs([], () => (asked++, '/x')), []);
+  assert.deepEqual(await runnerPairs(off, () => (asked++, undefined)), off, 'off clears the file as before');
+  assert.deepEqual(await runnerPairs([], () => (asked++, '/x')), []);
   assert.equal(asked, 0, 'the own copy is looked at only while the cache is on');
 });
 
@@ -85,7 +85,7 @@ test('a swapped and restamped tools/ program never reaches a runner\'s env file:
 test('the daemon writes the runners\' files from runnerPairs with its own copy', () => {
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
   // w10397: the pairs as before, the port read off the event loop
-  assert.match(src, /if \(!this\.runnerCacheSafe\(\)\) return \[\];\s+const pairs = withRunnerFence\(runnerPairs\(compileEnv\(\), runnerSccache\), process\.platform, FF_LANDLOCK\);/);
+  assert.match(src, /if \(!this\.runnerCacheSafe\(\)\) return \[\];\s+const pairs = withRunnerFence\(await runnerPairs\(compileEnv\(\), runnerSccache\), process\.platform, FF_LANDLOCK\);/);
   assert.match(src, /return withRunnerPort\(pairs, root, \{ port: \(k\) => runnerPorts\.get\(k\) \}, process\.platform\);/);
   assert.match(src, /const runnerSccache = daemonOwnSccache\(appDirOfConfig\(cfg\),/);
 });

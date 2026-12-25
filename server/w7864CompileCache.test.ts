@@ -2437,8 +2437,8 @@ test('realBreakerDeps (stand-in program): a server is the slot\'s with the remot
   assert.deepEqual(await d.inspect(slot(sock)), { remote: true }, 'a slot at its holder\'s socket (a port on Windows) is looked at the same way');
   assert.equal(await listening(sock), true);
   assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => undefined, dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} }).inspect(slot(remote)), undefined, 'no sccache placed');
-  assert.equal(d.url(), 'http://c:1');
-  assert.equal(realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
+  assert.equal(await d.url(), 'http://c:1');
+  assert.equal(await realBreakerDeps({ root: dir, fence: noFence, sccache: () => exe, dir: () => undefined, url: () => 'http://c:1', slots: () => [], log: () => {} }).url(), undefined, 'the cache off: nothing to watch');
 });
 
 test('realBreakerDeps (stand-in program): dropRemote rewrites the slot\'s conf file local-only, stops the server and leaves the marker, and starts nothing: the daemon never runs --start-server (it is not inside the fence a build is)', { ...posixOnly }, async (t) => {
