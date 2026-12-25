@@ -7,8 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, FIRST_SUMMARY_MS, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_SUMMARY_MS, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
+import { childConfig } from '../machine/childDaemons.ts';
+import type { DaemonConfig } from '../machine/daemon.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import type { Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
@@ -400,4 +402,15 @@ test('w11147: run() marks the git it starts, and no other program, with the daem
   const git = await run('git', ['-c', `alias.w=!echo "$${DAEMON_GIT_ENV}"`, 'w']);
   if (git.code === 0) assert.equal(git.stdout.trim(), '/w root');
   else assert.match(git.stderr, /refused/);
+});
+
+test("a project's own daemon looks for its own git, though its leftover reaper is off", () => {
+  const parent = { portalUrl: 'https://x', id: 'beast', token: 't', root: 'F:\\ffw', repoPath: 'F:\\ffw\\repo' } as DaemonConfig;
+  const child = childConfig(parent, 'math-factory', 2, 'F:\\ff-math-factory');
+  assert.equal(child.leftovers, false);
+  assert.equal(abandonedGitNotLooked(child), undefined);
+  assert.match(abandonedGitNotLooked({ leftovers: true }) ?? '', /no install folder/);
+  // The timer itself: behind the finder alone, never behind `leftovers` again.
+  const timer = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8').split('\n').find((l) => l.includes("timerFn('abandonedGit.tick'"));
+  assert.match(timer ?? '', /if \(this\.abandonedGit\) this\.timers/);
 });
