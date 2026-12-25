@@ -46,7 +46,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, type QueryArgs } from './testHistory.ts';
+import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
 import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
@@ -1862,6 +1862,7 @@ const blockerWatch = new BlockerWatch({
     gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`),
     testFailures: (repo, since) => recentPrGateTestFailures(testHistory, repo, since),
     testPasses: (repo, test, since) => recentTestPasses(testHistory, repo, test, since),
+    trunkTestFailures: (repo, runId) => trunkRunTestFailures(testHistory, repo, runId),
     testBreakSince: store.settings.trunkTestWatchSince,
   }),
   // w9702 / w10758: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.

@@ -1930,14 +1930,20 @@ The runbook, in order:
 5. **Batch worker**: after the last merge, tells its orchestrator "batch merged". **Orchestrator**: calls `ci_hold` with
    `merged: "wNNNN.hN"`. No operator words are needed for this step.
 6. **FF Factory**: dispatches the trunk's check once (ffu: `ci.yml` on `main`), at the trunk's tip. If that check fails,
-   it dispatches again only when a new commit lands on the trunk.
-7. **Batch worker** (or a worker the orchestrator files): if the check fails, fixes the trunk in a pull request titled
-   with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
-8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk (or passes whole), the hold
-   clears. Each held worker is woken once, a
-   minute apart, to run `ff-pr push --merge-base`. The orchestrator checks that `ci_hold` (no arguments) shows the hold
-   cleared, then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and
-   workers woken.
+   it dispatches again only when a new commit lands on the trunk. While the mass merge hold is on the repo, or its full
+   trunk check has not finished, any request whose PR the batch merged waits on that hold's full trunk check instead of
+   waking at merge time (w11362): its worker does not queue for a build slot to re-test `main` alone.
+7. **Batch worker** (or a worker the orchestrator files): if the trunk check fails, FF Factory wakes only the merged PR
+   workers whose PR or tests the failure points to (their PR files, failing test names, or explicit PR blame); the other
+   merged PRs keep waiting until the trunk is green. The batch worker (or blamed workers) fixes the trunk in a pull
+   request titled with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
+8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk, unmerged held PRs are woken once, a
+   minute apart, to run `ff-pr push --merge-base`, while merged-in-batch PRs keep waiting until the full trunk check
+   passes. When the full trunk check passes, FF Factory wakes each merged PR's worker once with the passing trunk commit
+   and run as its CI evidence (so it completes any after-merge steps and reports DONE without taking a build slot), and
+   any merge-on-green request that left its after-merge report closes by itself with no model turn. A PR merged outside a
+   mass-merge batch still wakes as usual. The orchestrator checks that `ci_hold` (no arguments) shows the hold cleared,
+   then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and workers woken.
 
 Checks before moving on: after step 2, `ci_hold` lists the hold and the queued runs fall (`gh run list --status queued`).
 After step 5, the hold reads "checking". Never set a second mass merge on a repo that already has one. The hold lapses

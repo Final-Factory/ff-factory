@@ -1971,6 +1971,31 @@ export async function recentPrGateTestFailures(h: TestHistory, repo: string, sin
 }
 
 /**
+ * w11362: failing tests recorded in test_history for a specific trunk CI run (`ci_run`), read off-loop via allApart.
+ * Used by TrunkWatch when a mass-merge trunk check fails to wake only the merged PRs pointed to by the failure.
+ */
+export async function trunkRunTestFailures(h: TestHistory, repo: string, ciRun: number): Promise<{ test: string; file?: string }[]> {
+  const rows = await allApart(
+    h.file,
+    `SELECT t.name AS test_name, f.message
+       FROM failures f
+       JOIN runs r ON f.run_id = r.id
+       JOIN tests t ON f.test_id = t.id
+      WHERE r.repo = ? AND r.ci_run = ?
+      LIMIT 200`,
+    [repo, ciRun],
+  );
+  const out: { test: string; file?: string }[] = [];
+  for (const row of rows) {
+    const msg = String(row.message ?? '');
+    const file = extractRepoFileFromFailure(msg);
+    const name = String(row.test_name ?? '');
+    for (const test of testsOfFailure(name, msg)) out.push({ test, ...(file ? { file } : {}) });
+  }
+  return out;
+}
+
+/**
  * w10234: recent passing runs of `test` in `repo` since `sinceIso` (master-batch and pr-gate), read off-loop via allApart.
  * Used by TrunkWatch to avoid false holds when main already passes the test and to clear holds once main passes it.
  */
