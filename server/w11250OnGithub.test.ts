@@ -321,7 +321,11 @@ test('w11250: more saved commits than one check asks about are done at the next,
     c.commit(c.full, `later-${n}`);
   }
   sh(c.full, 'push', '-q', 'origin', ...names);
+  // The daemon starts again before each check, as beast's did.
+  const restart = () => (forgetAncestors(), keepAncestorsIn(path.join(c.root, 'saved.txt')));
+  restart();
   await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  restart();
   assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
 });
 

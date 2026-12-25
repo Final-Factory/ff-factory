@@ -110,7 +110,7 @@ export const forgetAncestors = (): void => {
   kept = undefined;
 };
 
-/** Reads what an earlier daemon remembered in `file`, a file no worker can write, and keeps the rest there from now on. */
+/** Reads what an earlier daemon remembered in `file`, which belongs in the daemon's own folder (closed to fenced workers), and keeps the rest there from now on. */
 export function keepAncestorsIn(file: string): void {
   kept = file;
   let text: string;
