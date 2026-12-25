@@ -5,11 +5,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitRun } from '../machine/lightFolders.ts';
-import { bareAndTrees, edit, MODES, put, sh, WOULD, type C } from './w11491PlacedTestKit.ts';
+import { bareAndTrees, edit, MODES, put, sh, sideBySide, WOULD, type C } from './w11491PlacedTestKit.ts';
 
 /** What only the further look sees: the refusal must name it. */
 const STAYS: [string, (c: C) => void, RegExp][] = [
-  ['a worktree outside the folder', (c) => void sh(c.bare, 'worktree', 'add', '-q', '--detach', path.join(c.root, 'out'), 'main'), /its worktree at \S*out is outside this folder/],
   ['a worktree that is gone', (c) => {
     sh(c.bare, 'worktree', 'add', '-q', '--detach', path.join(c.dir, 'w3'), 'main');
     fs.rmSync(path.join(c.dir, 'w3'), { recursive: true });
@@ -24,102 +23,98 @@ const STAYS: [string, (c: C) => void, RegExp][] = [
   }, /its record of the worktree out names no repository that was checked/],
   ['a spoilt stash in the bare repository', (c) => fs.writeFileSync(path.join(c.bare, 'refs', 'stash'), ''), /r\.git: its stashes could not be read/],
 ];
-for (const [what, make, why] of STAYS)
-  test(`w11491: ${what} keeps the folder and is named`, async (t) => {
+sideBySide(() => {
+  for (const [what, make, why] of STAYS)
+    test(`w11491: ${what} keeps the folder and is named`, async (t) => {
+      const c = bareAndTrees(t);
+      make(c);
+      for (const o of MODES) {
+        const text = await c.refused(o);
+        assert.doesNotMatch(text, /would delete/);
+        assert.match(text, /Warn-only \(w11491\): it would stay: /);
+        assert.match(text, why);
+      }
+    });
+
+  test('w11491: a lone bare repository is checked like a clone: its branch, its stash, its origin', async (t) => {
     const c = bareAndTrees(t);
-    make(c);
+    for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
+    for (const o of MODES) assert.match(await c.refused(o), WOULD);
+    c.s.down = true;
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: its remote origin did not answer/);
+    c.s.down = false;
+    c.s.url = c.far;
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: its origin is not a remote/);
+    c.s.url = 'https://example.com/o/r.git';
+    const sha = sh(c.bare, '-c', 'user.name=t', 'commit-tree', '-m', 'mine', '-p', 'main', 'main^{tree}');
+    sh(c.bare, 'update-ref', 'refs/heads/mine', sha);
+    for (const o of [{ retire: true }]) assert.match(await c.refused(o), /it would stay: r\.git: 1 commit\(s\) its remotes do not have now/);
+    sh(c.bare, 'update-ref', '-d', 'refs/heads/mine');
+    sh(c.bare, 'update-ref', 'refs/stash', sha);
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: it has a stash/);
+  });
+
+  test('w11491: a clone and a worktree inside another clone are judged for what is in them', async (t) => {
+    const c = bareAndTrees(t);
+    for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
+    fs.rmSync(c.bare, { recursive: true });
+    const r = path.join(c.dir, 'r');
+    execFileSync('git', ['clone', '-q', c.far, r], { stdio: 'ignore' });
+    sh(r, 'worktree', 'add', '-q', '--detach', path.join(r, 'trees', 'w1'), 'main');
+    execFileSync('git', ['clone', '-q', c.far, path.join(r, 'build', 'in')], { stdio: 'ignore' });
+    for (const o of MODES) assert.match(await c.refused(o), WOULD, JSON.stringify(o));
+    // Its git looks at another folder, so its status says nothing of this one.
+    sh(path.join(r, 'build', 'in'), 'config', 'core.worktree', c.seed);
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: git does not take this folder for its checkout/);
+    sh(path.join(r, 'build', 'in'), 'config', '--unset', 'core.worktree');
+    put(r, 'trees', 'w1', 'new.txt');
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]trees[\\/]w1: 1 uncommitted or untracked/);
+    fs.rmSync(path.join(r, 'trees', 'w1', 'new.txt'));
+    put(r, 'build', 'in', '.env');
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: ignored file/);
+    fs.rmSync(path.join(r, 'build', 'in', '.env'));
+    put(r, 'trees', 'beside.txt');
+    for (const o of MODES) assert.doesNotMatch(await c.refused(o), /would delete|would stay/, 'a file beside them is the outer clone\'s own finding');
+    fs.rmSync(path.join(r, 'trees', 'beside.txt'));
+    // A submodule with a git folder of its own: the clone around it names its commit.
+    sh(r, 'update-index', '--add', '--cacheinfo', `160000,${sh(r, 'rev-parse', 'HEAD')},build/in`);
+    sh(r, 'commit', '-q', '-m', 'sub');
+    sh(r, 'push', '-q', 'origin', 'HEAD:main');
+    for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: the repository around it has/);
+  });
+
+  test('w11491: what a delete asks last is asked too, and a check out of time says so', async (t) => {
+    const c = bareAndTrees(t);
     for (const o of MODES) {
-      const text = await c.refused(o);
-      assert.doesNotMatch(text, /would delete/);
-      assert.match(text, /Warn-only \(w11491\): it would stay: /);
-      assert.match(text, why);
+      assert.match(await c.refused(o, { places: async () => undefined }), /it would stay: the programs running in it could not be read/);
+      assert.match(await c.refused(o, {}, () => 1), /it would stay: a program or an agent runs in it/);
+      assert.match(await c.refused(o, { borrowers: { of: async () => ({ why: 'a clone elsewhere borrows from it' }) as never } }), /it would stay: a clone elsewhere borrows from it/);
+      assert.match(await c.refused(o, { checkMs: 0 }), /it would stay: the check ran out of time/);
+      let asked = 0;
+      const git: GitRun = async (cwd, a, env) => {
+        // The branch goes from the remote while the folder is checked.
+        if (a[0] === 'ls-remote' && !a.includes('--symref') && ++asked) return { code: 0, stdout: '', stderr: '' };
+        return c.git(cwd, a, env);
+      };
+      assert.match(await c.refused(o, { git }), /it would stay: .*a branch of its remotes moved while it was checked/);
+      assert.ok(asked);
     }
   });
 
-test('w11491: a worktree of a repository outside the folder keeps it', async (t) => {
-  const c = bareAndTrees(t);
-  sh(c.seed, 'worktree', 'add', '-q', '--detach', path.join(c.dir, 'w3'), 'main');
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: w3: the repository it belongs to is outside this folder/);
-});
-
-test('w11491: a lone bare repository is checked like a clone: its branch, its stash, its origin', async (t) => {
-  const c = bareAndTrees(t);
-  for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
-  for (const o of MODES) assert.match(await c.refused(o), WOULD);
-  c.s.down = true;
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: its remote origin did not answer/);
-  c.s.down = false;
-  c.s.url = c.far;
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: its origin is not a remote/);
-  c.s.url = 'https://example.com/o/r.git';
-  const sha = sh(c.bare, '-c', 'user.name=t', 'commit-tree', '-m', 'mine', '-p', 'main', 'main^{tree}');
-  sh(c.bare, 'update-ref', 'refs/heads/mine', sha);
-  for (const o of [{ retire: true }]) assert.match(await c.refused(o), /it would stay: r\.git: 1 commit\(s\) its remotes do not have now/);
-  sh(c.bare, 'update-ref', '-d', 'refs/heads/mine');
-  sh(c.bare, 'update-ref', 'refs/stash', sha);
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r\.git: it has a stash/);
-});
-
-test('w11491: a clone and a worktree inside another clone are judged for what is in them', async (t) => {
-  const c = bareAndTrees(t);
-  for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
-  fs.rmSync(c.bare, { recursive: true });
-  const r = path.join(c.dir, 'r');
-  execFileSync('git', ['clone', '-q', c.far, r], { stdio: 'ignore' });
-  sh(r, 'worktree', 'add', '-q', '--detach', path.join(r, 'trees', 'w1'), 'main');
-  execFileSync('git', ['clone', '-q', c.far, path.join(r, 'build', 'in')], { stdio: 'ignore' });
-  for (const o of MODES) assert.match(await c.refused(o), WOULD, JSON.stringify(o));
-  // Its git looks at another folder, so its status says nothing of this one.
-  sh(path.join(r, 'build', 'in'), 'config', 'core.worktree', c.seed);
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: git does not take this folder for its checkout/);
-  sh(path.join(r, 'build', 'in'), 'config', '--unset', 'core.worktree');
-  put(r, 'trees', 'w1', 'new.txt');
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]trees[\\/]w1: 1 uncommitted or untracked/);
-  fs.rmSync(path.join(r, 'trees', 'w1', 'new.txt'));
-  put(r, 'build', 'in', '.env');
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: ignored file/);
-  fs.rmSync(path.join(r, 'build', 'in', '.env'));
-  put(r, 'trees', 'beside.txt');
-  for (const o of MODES) assert.doesNotMatch(await c.refused(o), /would delete|would stay/, 'a file beside them is the outer clone\'s own finding');
-  fs.rmSync(path.join(r, 'trees', 'beside.txt'));
-  // A submodule with a git folder of its own: the clone around it names its commit.
-  sh(r, 'update-index', '--add', '--cacheinfo', `160000,${sh(r, 'rev-parse', 'HEAD')},build/in`);
-  sh(r, 'commit', '-q', '-m', 'sub');
-  sh(r, 'push', '-q', 'origin', 'HEAD:main');
-  for (const o of MODES) assert.match(await c.refused(o), /it would stay: r[\\/]build[\\/]in: the repository around it has/);
-});
-
-test('w11491: what a delete asks last is asked too, and a check out of time says so', async (t) => {
-  const c = bareAndTrees(t);
-  for (const o of MODES) {
-    assert.match(await c.refused(o, { places: async () => undefined }), /it would stay: the programs running in it could not be read/);
-    assert.match(await c.refused(o, {}, () => 1), /it would stay: a program or an agent runs in it/);
-    assert.match(await c.refused(o, { borrowers: { of: async () => ({ why: 'a clone elsewhere borrows from it' }) as never } }), /it would stay: a clone elsewhere borrows from it/);
-    assert.match(await c.refused(o, { checkMs: 0 }), /it would stay: the check ran out of time/);
+  test('w11491: a further look that takes too long ends with the check\'s time, and the refusal still comes', async (t) => {
+    const c = bareAndTrees(t);
     let asked = 0;
-    const git: GitRun = async (cwd, a, env) => {
-      // The branch goes from the remote while the folder is checked.
-      if (a[0] === 'ls-remote' && !a.includes('--symref') && ++asked) return { code: 0, stdout: '', stderr: '' };
-      return c.git(cwd, a, env);
-    };
-    assert.match(await c.refused(o, { git }), /it would stay: .*a branch of its remotes moved while it was checked/);
-    assert.ok(asked);
-  }
-});
+    let end = (): void => undefined;
+    const slow = new Promise<undefined>((done) => (end = () => done(undefined)));
+    t.after(() => end());
+    // The look for borrowing clones never answers. By the clock of the check, not of this test: a slow computer runs out before it.
+    assert.match(await c.refused({ over: true }, { checkMs: 20_000, borrowers: { of: () => (asked++, slow) } }), /holds what a new clone would lack .*it would stay: the check ran out of time/s);
+    assert.ok(asked <= 1);
+  });
 
-test('w11491: a further look that takes too long ends with the check\'s time, and the refusal still comes', async (t) => {
-  const c = bareAndTrees(t);
-  let asked = 0;
-  let end = (): void => undefined;
-  const slow = new Promise<undefined>((done) => (end = () => done(undefined)));
-  t.after(() => end());
-  // The look for borrowing clones never answers. By the clock of the check, not of this test: a slow computer runs out before it.
-  assert.match(await c.refused({ over: true }, { checkMs: 20_000, borrowers: { of: () => (asked++, slow) } }), /holds what a new clone would lack .*it would stay: the check ran out of time/s);
-  assert.ok(asked <= 1);
-});
-
-test('w11491: a plain delete says nothing of it and decides as before', async (t) => {
-  const c = bareAndTrees(t);
-  edit(c.w1);
-  assert.match(await c.refused({}), /holds work its remotes lack \(w1: 1 uncommitted or untracked file\(s\)\); nothing was deleted$/);
+  test('w11491: a plain delete says nothing of it and decides as before', async (t) => {
+    const c = bareAndTrees(t);
+    edit(c.w1);
+    assert.match(await c.refused({}), /holds work its remotes lack \(w1: 1 uncommitted or untracked file\(s\)\); nothing was deleted$/);
+  });
 });

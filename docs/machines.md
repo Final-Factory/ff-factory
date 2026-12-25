@@ -2448,7 +2448,7 @@ takes such work".
     `Warn-only (w11491): would delete it: ...` and what was checked, or `it would stay: <the first reason>`. The folder stays
     either way; no setting deletes for this yet. Whatever else keeps a folder is said as before, with no further look. The
     look ends with the check's 5 min. "changed while it was checked" the first time is mostly git's own: `git status` in a
-    bare repository's worktree writes its index, which lies in the folder; the next check finds it settled. Tests: `server/w11491PlacedRepos.test.ts`, `server/w11491PlacedNamed.test.ts`.
+    bare repository's worktree writes its index, which lies in the folder; the next check finds it settled. Tests: `server/w11491PlacedRepos.test.ts`, `server/w11491PlacedNamed.test.ts`, `server/w11491PlacedPaths.test.ts`.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
     `deleting` and no new folder gets it.

@@ -76,7 +76,7 @@ on:
       - 'server/w11194Worktrees.test.ts'
       - 'server/w11194WorktreesKept.test.ts'
       - 'server/w11194WorktreesHeld.test.ts'
-      - 'server/w11491PlacedNamed.test.ts'
+      - 'server/w11491PlacedPaths.test.ts'
       - 'server/w11491PlacedTestKit.ts'
       - 'server/w11194WorktreeSiblings.test.ts'
       - 'scripts/worktreeWorldTestKit.ts'

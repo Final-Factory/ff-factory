@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { describe } from 'node:test';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { run } from './proc.ts';
@@ -21,6 +22,12 @@ export const commit = (dir: string, file: string) => {
 };
 export const WOULD = /nothing was deleted\. Warn-only \(w11491\): would delete it: /;
 export const MODES: Mode[] = [{ over: true }, { retire: true }];
+
+/** Well over the check's own 5 min: on a busy computer git alone takes a second to start, and the tests are not about that limit. */
+const BUSY_MS = 60 * 60_000;
+
+/** The tests `define` makes, two at a time: each has a folder of its own and mostly waits for git. */
+export const sideBySide = (define: () => void): void => void describe('w11491', { concurrency: 2 }, define);
 
 /** Light folder `agent1`: a bare clone `r.git` with linked worktrees `w1` (on a pushed branch) and `w2` (detached), as lothdesktop/agent9. */
 export function bareAndTrees(t: T) {
@@ -58,7 +65,7 @@ export function bareAndTrees(t: T) {
   /** The refusal's words. The folder must be whole afterwards. */
   const refused = async (o: Mode, more: Partial<ConstructorParameters<typeof LightFolders>[0]> = {}, busy?: () => number): Promise<string> => {
     const had = fs.readdirSync(dir, { recursive: true }).length;
-    const e = await new LightFolders({ root: () => root, git, places: async () => [], ...more }).remove('agent1', { ...o, ...(busy ? { busy } : {}) }).then(
+    const e = await new LightFolders({ root: () => root, git, places: async () => [], checkMs: BUSY_MS, ...more }).remove('agent1', { ...o, ...(busy ? { busy } : {}) }).then(
       (text) => assert.fail(`deleted: ${text}`),
       (x: Error) => x,
     );
