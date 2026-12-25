@@ -35,7 +35,7 @@ test('w11267: every kind of heavy work is kept off the computer, with the settin
   }
   assert.equal(unfitWhy(work({ repo: 'Final-Factory/ff-factory' }) as W, 'm5', fit), undefined);
   const bar = barredWorkOf({ noNewHeavyWork: WHY }, work({ repo: FFU }) as W, '', 'm5')!;
-  assert.match(workBarText('m5', bar), /work that needs only an agent slot still goes there\. It waits for another computer, or until an owner turns the setting off/);
+  assert.match(workBarText('m5', bar), /work that needs only an agent slot still goes there\. It waits for another computer, or for the setting's end\. An owner can let one request/);
 });
 
 test('w11267: placement picks another computer for game and FFU work, none when there is no other, and the computer itself for light work', () => {
@@ -152,7 +152,8 @@ test('w11267: only an owner sets or lifts it: their own orchestrator, or the dis
   await refused(e.set('on', { work_id: 'w5' }), /no owner asked for w5/);
   await refused(e.set('on', {}, e.chat(CARA).info), /an owner's to set or lift/);
   assert.equal(workSettingOf('pc', 'noNewHeavyWork'), undefined);
-  const ben = await e.set('on', {}, e.chat(BEN).info);
+  await refused(e.set('on', {}, e.chat(BEN).info), /needs an end: until .* or until_request/);
+  const ben = await e.set('on', { until: '2999-01-01T00:00:00Z' }, e.chat(BEN).info);
   assert.equal(ben.isError, false, ben.text);
   assert.match(e.store.machines.get('pc')!.workSettings!.noNewHeavyWork!.by, /Ben's orchestrator/);
   for (const value of ['off', 'default']) await refused(e.set(value, {}, e.chat(CARA).info), /an owner's to set or lift/);

@@ -264,6 +264,8 @@ import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEv
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
+import { writeHeavyBar } from './heavyBar.ts';
+import type { HeavyBar } from '../shared/workSettings.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
@@ -5885,6 +5887,16 @@ export class Daemon {
     }
   }
 
+  /** w11267: which of the portal's workers take no new build slot here (noNewHeavyWork): kept in its file, which every ffu-slot run and the Unity slots read. */
+  private keepHeavyBar(bar: HeavyBar | undefined): void {
+    if (!this.cfg.root) return;
+    try {
+      if (writeHeavyBar(this.cfg.root, this.cfg.project ?? 'hub', bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
+    } catch (e) {
+      log(`no new heavy work: could not keep it: ${(e as Error).message}; the portal still places no heavy work here (w11267)`);
+    }
+  }
+
   /** w10899: the portal's slot count for this computer: kept in its file, which every ffu-slot run reads, and reported at once. */
   private keepFfuSlotCount(sent: unknown): void {
     const root = this.cfg.root;
@@ -9741,6 +9753,7 @@ export class Daemon {
         this.benchMarks = msg.sessions;
         this.benchSent = { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars };
         this.benchPriorities();
+        this.keepHeavyBar(msg.heavyBar);
         // w1894: this machine's machines.personPlay, kept for a restart before the portal answers
         if (msg.personPlay && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
           this.personSettings = { enabled: !!msg.personPlay.enabled, graceMinutes: Number(msg.personPlay.graceMinutes) || GRACE_MIN, ...(msg.personPlay.who ? { who: String(msg.personPlay.who).slice(0, 40) } : {}) };

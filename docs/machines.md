@@ -2646,16 +2646,34 @@ which reads no notes. While it is on:
   resumes in it, since work it has not pushed may be there; one on heavy work that gave its sandbox up resumes on another
   computer, and so does a start that had not begun when it went on. One that is pinned there, or is a timed leg, waits until
   it is off. A new session for its request (`session: "new"`) is a new start, so it is refused. A timed run still queued for
-  the computer fails and says to call `timed_run` again, as with the other settings. Until part two of w11267, a worker already there can still take a free ffu or Unity build slot.
+  the computer fails and says to call `timed_run` again, as with the other settings.
 - It holds this portal's own project only. Every project's portal has its own machine records, and `benchPrioritiesMsg` leaves
   it (and a timed-run refusal it causes) out of what the daemon hears, whose file the daemons of other projects read too. To
   cover two projects, set it in each portal. CI runners are not touched (`ci_runners`).
 - Only a person with the owner role sets or lifts it (`Agents.heavyWorkRight`): through their own orchestrator, or by the
   dispatcher with `work_id`, an open request an owner asked for; the entry records both. The machine record names no owner of its own.
-- It is off everywhere by default and has no end of its own yet: it holds until `off` or `default`.
+- No new build slot is handed out there. The portal wakes a worker asleep in the computer's ffu slot line and tells it why and
+  how to go on: push the branch and let CI build and test it, or push and ask for another computer. `blocked_on` with
+  `ffu_slot` is refused the same way. The daemon hears which of this portal's workers are barred (`heavyBar` in
+  `bench_priorities`, kept in `<root>/no-new-heavy-work.<project>.json`, `machine/heavyBar.ts`), so `ffu-slot take` and a Unity
+  batch run are refused a **new** slot with the same words, and the `unity` and `live_view` tools start no new editor. A slot a
+  worker holds stays its own, an editor that is up may be restarted, a worker whose editor or run holds a Unity slot may take more, and a session no portal named is refused nothing. An older daemon ignores the field and goes on handing out slots.
+  A file the portal has not refreshed for a day bars nobody. A worker that needs another computer says so in its report; the dispatcher
+  moves it (`stop_agent move_to`).
+- It ends by itself (`server/heavyWork.ts`): at `until`, or when `until_request` closes, whichever is first. One of them is
+  needed to switch it on; the dispatcher's default is its `work_id`. A request merged into another counts until that one closes. One that
+  is reopened does not put the setting back: set it again. The end is read from the record and the ledger at each use, so a
+  portal restart changes nothing; each minute the ended entry is taken off and queued work is looked at again. `off` and
+  `default` lift it at once. An entry set before this (w11267 part two) has no end and holds until it is lifted.
+- An owner can let one request's heavy work onto the computer, urgent work that fits nowhere else for example: "An owner's yes"
+  below, with `heavy_work_yes` and the question "May w123 run its heavy work on m5?". It covers that request's placement and
+  its worker's build slots there until it closes. Pins, pair legs and timed runs still go elsewhere.
+- The computer's row and page on the dashboard say it with the reason, who set it and its end; a held request names it in why it waits.
+- It is off everywhere by default.
 
-On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`. Tests:
-`server/w11267NoNewHeavyWork.test.ts`.
+On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`, with
+`until: "2026-12-25T15:00:00Z"` or `until_request: "w11226"` for another end. Tests: `server/w11267NoNewHeavyWork.test.ts`,
+`server/w11267HeavyWorkEnds.test.ts`.
 
 The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
 `on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
@@ -2673,7 +2691,7 @@ off elsewhere). The first is at least 6 and the gap at least 2. It is kept as `M
 `ci_memory` when it changes and at every connect. The daemon uses it from its next look, keeps it in
 `<worker root>/ci-memory.json` for a restart, and reports the marks it uses in its stats, which the read-back shows.
 
-**An owner's yes for one load test** (w11163). Where a computer has noLoadTests on, an owner can still let one request's
+**An owner's yes for one load test** (w11163; for noNewHeavyWork the same with `heavy_work_yes` and "heavy work", w11267). Where a computer has noLoadTests on, an owner can still let one request's
 load test be placed there. They say so in their own words in their orchestrator's chat, by answering a card or by writing a
 message that names the request, the computer and the load test. Their orchestrator then calls **`update_work`** with
 `id`, `load_test_yes: "<computer>"` and `words` (their words, verbatim), and nothing else in that call. The portal looks
