@@ -8,7 +8,10 @@
 // `read` (lothsahn's yes, 2026-12-25): gives this account the right to read each path, a folder or a file, and nothing more: one
 // entry added to its own list of rights, all others kept as they are, none of it inherited by what is inside. Only where this
 // account is the owner, no entry denies anybody anything (a lock set on purpose), and a file has no second name elsewhere.
-// Usage: ffshutfolder.exe [read]   with one full path a line on stdin, UTF-8; answers one status a line, in the same order
+// `full` (lothsahn's yes, 2026-12-25): the same with full rights, for what the clean-up has judged and is deleting. Only where this
+// account is refused what a delete needs: what it may remove already is left as it is. node's delete of a file asks for its
+// attributes too, so the right to remove what is in its folder is not enough (measured).
+// Usage: ffshutfolder.exe [read|full]   with one full path a line on stdin, UTF-8; answers one status a line, in the same order
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -42,6 +45,8 @@ static class FfShutFolder
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool SetKernelObjectSecurity(IntPtr handle, uint what, byte[] descriptor);
 
+    const int NOT_A_DIRECTORY = unchecked((int)0xC0000103);
+    const int ACCESS_DENIED = unchecked((int)0xC0000022);
     const uint OWNER = 1;
     const uint DACL = 4;
     const uint READ_CONTROL = 0x20000;
@@ -51,6 +56,9 @@ static class FfShutFolder
     const uint ATTRIBUTE_DIRECTORY = 0x10;
     const int READ = 0x120089; // FILE_GENERIC_READ
     const int READ_FOLDER = 0x1200A9; // and to pass through it
+    const int FULL = 0x1F01FF;
+    const uint REMOVE_IT = 0x10180; // DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES
+    const uint EMPTY_IT = 0x100E1; // DELETE, and in it: list, pass through, remove; and FILE_READ_ATTRIBUTES
 
     const uint DELETE = 0x10000;
     const uint SHARE_ALL = 7;
@@ -99,10 +107,23 @@ static class FfShutFolder
     static string Hex(int status) { return "0x" + status.ToString("X8"); }
 
     // Every check and the change are on the one open handle, so nothing can be put in its place between them.
-    static string LetRead(string path, WindowsIdentity me)
+    static string Let(string path, WindowsIdentity me, bool full)
     {
         IntPtr handle;
-        int status = Open(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_OPEN_FOR_BACKUP_INTENT, out handle);
+        int status;
+        if (full)
+        {
+            status = Open(path, REMOVE_IT, 0, out handle);
+            if (status == 0)
+            {
+                NtClose(handle);
+                status = Open(path, EMPTY_IT, FILE_DIRECTORY_FILE, out handle);
+                if (status == 0) NtClose(handle);
+                if (status == 0 || status == NOT_A_DIRECTORY) return "has-it";
+            }
+            if (status != ACCESS_DENIED) return Hex(status);
+        }
+        status = Open(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_OPEN_FOR_BACKUP_INTENT, out handle);
         if (status != 0) return Hex(status);
         try
         {
@@ -119,7 +140,7 @@ static class FfShutFolder
             if (sd.Owner == null || !(sd.Owner.Equals(me.User) || sd.Owner.Equals(me.Owner))) return "not-owner";
             RawAcl acl = sd.DiscretionaryAcl;
             if (acl == null) return "no-list";
-            int mask = folder ? READ_FOLDER : READ;
+            int mask = full ? FULL : folder ? READ_FOLDER : READ;
             int at = acl.Count;
             for (int i = 0; i < acl.Count; i++)
             {
@@ -142,7 +163,8 @@ static class FfShutFolder
     static int Main(string[] args)
     {
         bool read = args.Length == 1 && args[0] == "read";
-        if (args.Length != 0 && !read) return 2;
+        bool full = args.Length == 1 && args[0] == "full";
+        if (args.Length != 0 && !read && !full) return 2;
         WindowsIdentity me = WindowsIdentity.GetCurrent();
         TextReader input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         TextWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
@@ -151,7 +173,7 @@ static class FfShutFolder
         {
             if (line.Length < 4 || line[1] != ':' || line[2] != '\\') { output.WriteLine("not-a-full-path"); continue; }
             string said;
-            try { said = read ? LetRead(line, me) : Hex(Remove(line)); }
+            try { said = read || full ? Let(line, me, full) : Hex(Remove(line)); }
             catch (Exception e) { said = e.GetType().Name; }
             output.WriteLine(said);
         }
