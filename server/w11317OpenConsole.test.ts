@@ -1,0 +1,202 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { checkWinDetachedConsole } from './winDetachedConsoleGuard.ts';
+import {
+  isDcomLaunchParent,
+  isOpenConsoleEmbedding,
+  isProvenOrphanedOpenConsole,
+  openConsoleCandidates,
+  OpenConsoleTracker,
+  parseOpenConsoleInspect,
+} from '../machine/openConsoleOrphans.ts';
+import { LeftoverReaper } from '../machine/leftovers.ts';
+import type { Proc } from '../machine/unity.ts';
+import type { ProcFacts } from '../machine/unityReaper.ts';
+import { formatUsageSampleLine, sanitizeUsageSample } from '../shared/usageHistory.ts';
+import { winUsageScript } from '../machine/usageHistory.ts';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+test('w11317: checkWinDetachedConsole blocks DETACHED_PROCESS (0x8) without CREATE_NO_WINDOW on Windows', () => {
+  const bad = [
+    'python -c "import subprocess; subprocess.Popen([\'ffu-server.exe\'], creationflags=0x8|0x200)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=0x00000008)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=8)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=520)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=subprocess.DETACHED_PROCESS)"',
+    'python -c "import subprocess; f = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP; subprocess.Popen([\'a.exe\'], creationflags=f)"',
+  ];
+  for (const cmd of bad) {
+    const why = checkWinDetachedConsole(cmd, 'win32');
+    assert.ok(why, `expected refusal for: ${cmd}`);
+    assert.match(why, /w11317/);
+    assert.match(why, /CREATE_NO_WINDOW/);
+    assert.equal(checkWinDetachedConsole(cmd, 'linux'), undefined, 'non-Windows should not be blocked');
+  }
+
+  const ok = [
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=0x08000000|0x200)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=0x4000)"',
+    'python -c "import subprocess; subprocess.Popen([\'a.exe\'], creationflags=0x80)"',
+    'git status',
+  ];
+  for (const cmd of ok) {
+    assert.equal(checkWinDetachedConsole(cmd, 'win32'), undefined, `expected pass for: ${cmd}`);
+  }
+});
+
+test('w11317: startProgram in server/pipedChild.ts defaults windowsHide to true', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'server', 'pipedChild.ts'), 'utf8');
+  assert.match(src, /windowsHide:\s*true,\s*\.\.\.o/);
+});
+
+test('w11317: usage history formats and sanitizes OpenConsole.exe and conhost.exe process counts', () => {
+  const ps = winUsageScript();
+  assert.match(ps, /OpenConsole\.exe/);
+  assert.match(ps, /conhost\.exe/);
+  assert.match(ps, /conprocs\|/);
+
+  const s = sanitizeUsageSample({
+    at: '2026-12-25T03:00:00Z',
+    cpuPct: 50,
+    memTotalBytes: 64 * 2 ** 30,
+    memUsedBytes: 32 * 2 ** 30,
+    memFreeBytes: 32 * 2 ** 30,
+    visibleTerminals: 1,
+    visibleConsoles: 42,
+    openConsoleProcs: 1328,
+    conhostProcs: 146,
+  });
+  assert.ok(s);
+  assert.equal(s.openConsoleProcs, 1328);
+  assert.equal(s.conhostProcs, 146);
+  const line = formatUsageSampleLine('lothdesktop', s);
+  assert.match(line, /terms wt=1 con=42 oc=1328 ch=146/);
+});
+
+test('w11317: openConsoleCandidates selects only DcomLaunch OpenConsole.exe -Embedding with no children', () => {
+  const procs: Proc[] = [
+    { pid: 1744, ppid: 700, name: 'svchost.exe', cmd: 'C:\\WINDOWS\\system32\\svchost.exe -k DcomLaunch -p' },
+    { pid: 2000, ppid: 1000, name: 'WindowsTerminal.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\WindowsTerminal.exe"' },
+    // Candidate: DcomLaunch + -Embedding + no children
+    { pid: 3001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
+    // Spared: normal Windows Terminal tab (--headless --server, parent WindowsTerminal)
+    { pid: 3002, ppid: 2000, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" --headless --width 120 --height 30 --server 0x100' },
+    // Spared: has a live child
+    { pid: 3003, ppid: 1744, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
+    { pid: 3004, ppid: 3003, name: 'cmd.exe', cmd: 'cmd.exe' },
+    // Spared: parent is not DcomLaunch
+    { pid: 3005, ppid: 2000, name: 'OpenConsole.exe', cmd: '"C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\OpenConsole.exe" -Embedding' },
+  ];
+  assert.equal(isOpenConsoleEmbedding(procs[2]), true);
+  assert.equal(isOpenConsoleEmbedding(procs[3]), false);
+  assert.equal(isDcomLaunchParent(procs[0]), true);
+  assert.equal(isDcomLaunchParent(procs[1]), false);
+  const cands = openConsoleCandidates(procs);
+  assert.deepEqual(
+    cands.map((p) => p.pid),
+    [3001],
+  );
+});
+
+test('w11317: parseOpenConsoleInspect and isProvenOrphanedOpenConsole are strictly fail-closed', () => {
+  const parsed = parseOpenConsoleInspect(['3001|ok|0|0', '3002|ok|0|1', '3003|ok|1|0', '3004|unreadable', 'bad|line'].join('\n'));
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3001)), true, '0 visible windows + 0 ConDrv handles => orphaned');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3002)), false, 'has ConDrv handle (live delegated console) => spared');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3003)), false, 'has visible window => spared');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(3004)), false, 'unreadable (other user / elevated) => spared');
+  assert.equal(isProvenOrphanedOpenConsole(parsed.get(9999)), false, 'missing from probe output => spared');
+});
+
+test('w11317: OpenConsoleTracker requires age >= 5m and 2 idle looks >= 60s apart with 0 CPU growth', () => {
+  const tracker = new OpenConsoleTracker();
+  const p: Proc = { pid: 3001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' };
+  const t0 = 1_700_000_000_000;
+  // Too young (2 min old)
+  const youngFacts = new Map<number, ProcFacts>([[3001, { pid: 3001, startedAt: t0 - 2 * 60_000, cpuMs: 120 }]]);
+  assert.deepEqual(tracker.eligible([p], youngFacts, t0), []);
+
+  // Old enough (10 min old), first look
+  const oldFacts = new Map<number, ProcFacts>([[3001, { pid: 3001, startedAt: t0 - 10 * 60_000, cpuMs: 120 }]]);
+  assert.deepEqual(tracker.eligible([p], oldFacts, t0), []);
+
+  // Second look only 30s later: not enough idle span yet
+  assert.deepEqual(tracker.eligible([p], oldFacts, t0 + 30_000), []);
+
+  // CPU grew: resets idle clock
+  const busyFacts = new Map<number, ProcFacts>([[3001, { pid: 3001, startedAt: t0 - 10 * 60_000, cpuMs: 130 }]]);
+  assert.deepEqual(tracker.eligible([p], busyFacts, t0 + 70_000), []);
+
+  // 70s after CPU stabilized at 130ms: eligible!
+  assert.deepEqual(
+    tracker.eligible([p], busyFacts, t0 + 140_000).map((x) => x.pid),
+    [3001],
+  );
+});
+
+test('w11317: LeftoverReaper openConsolePass ends only proven orphans and spares live delegated consoles', async () => {
+  let now = 1_700_000_000_000;
+  const killed: number[] = [];
+  const logs: string[] = [];
+  const procs: Proc[] = [
+    { pid: 100, ppid: 1, name: 'node.exe', cmd: 'node machine/daemon.ts' },
+    { pid: 1744, ppid: 700, name: 'svchost.exe', cmd: 'C:\\WINDOWS\\system32\\svchost.exe -k DcomLaunch -p' },
+    // Orphaned (0 ConDrv, 0 visible windows)
+    { pid: 4001, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+    // Person's live idle cmd.exe delegated to Windows Terminal (1 ConDrv handle)
+    { pid: 4002, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+    // Unreadable (another user / elevated)
+    { pid: 4003, ppid: 1744, name: 'OpenConsole.exe', cmd: '"OpenConsole.exe" -Embedding' },
+  ];
+
+  const reaper = new LeftoverReaper({
+    platform: 'win32',
+    machineId: 'lothdesktop',
+    procs: async () => procs,
+    freshProcs: async () => procs,
+    envOf: async () => new Map(),
+    inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: now - 10 * 60_000, cpuMs: 100 })),
+    inspectOpenConsole: async () =>
+      new Map([
+        [4001, { pid: 4001, ok: true, visibleWindows: 0, conDrvHandles: 0 }],
+        [4002, { pid: 4002, ok: true, visibleWindows: 0, conDrvHandles: 1 }],
+        [4003, { pid: 4003, ok: false, visibleWindows: 0, conDrvHandles: 0 }],
+      ]),
+    sessionLive: () => false,
+    sessionKnown: () => false,
+    resumable: () => false,
+    wakeAt: () => undefined,
+    liveSandboxes: () => new Set(),
+    ready: () => true,
+    slotRoots: () => [],
+    tempRoot: () => 'V:/ffw/tmp',
+    leases: () => [],
+    protectedPaths: () => [],
+    places: () => [],
+    self: () => [100, 1],
+    host: 'lothdesktop',
+    kill: (pid) => {
+      killed.push(pid);
+    },
+    exists: () => false,
+    remove: () => {},
+    sleep: async () => {},
+    now: () => now,
+    log: (l) => logs.push(l),
+    onEvent: () => {},
+  });
+
+  // Look 1: records idle baseline, kills nothing yet
+  await reaper.look();
+  assert.deepEqual(killed, []);
+
+  // Look 2 (70s later, 0 CPU delta): kills ONLY 4001, spares 4002 (ConDrv) and 4003 (unreadable)
+  now += 70_000;
+  const ended = await reaper.look();
+  assert.deepEqual(killed, [4001]);
+  assert.ok(ended.some((e) => e.pids.includes(4001)));
+  assert.ok(logs.some((l) => l.includes('ended 1 orphaned OpenConsole.exe -Embedding')));
+});

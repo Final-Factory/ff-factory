@@ -63,6 +63,14 @@ import type { BusyJob } from '../shared/types.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { mountsIn, unmountOwnFuse, type Mount } from '../server/deadMounts.ts';
 import { above, CI_RUNNER_CMD, DAEMON_CMD, treesOf, withoutDaemonNode, cgroupOf, withOwner, type CiMarks, type NodeOrphanMode } from './nodeOrphans.ts';
+import {
+  inspectOpenConsoleHandles,
+  isOpenConsoleEmbedding,
+  isProvenOrphanedOpenConsole,
+  openConsoleCandidates,
+  OpenConsoleTracker,
+  type OpenConsoleProbeResult,
+} from './openConsoleOrphans.ts';
 import { gamePlayers, isUnityBinary, slotsDir, splitArgs, unityProcesses } from './unitySlots.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
 import { askDaemon, orDaemon, procsMailbox, type ProcsAsk, type ProcsWho } from './procsBroker.ts';
@@ -282,6 +290,10 @@ export interface LeftoverDeps {
   notClosed?(id: string): string | undefined;
   /** w11174: for tests; default LEFTOVER.CLOSED_GRACE_MS. */
   closedGraceMs?: number;
+  /** w11317: inspect Windows `OpenConsole.exe -Embedding` candidates for visible windows and ConDrv handles. */
+  inspectOpenConsole?(pids: number[]): Promise<Map<number, OpenConsoleProbeResult>>;
+  /** w11317: for tests; override open-console idle/age thresholds. */
+  openConsoleOpts?: { minAgeMs?: number; minIdleSpanMs?: number; maxPerPass?: number };
 }
 
 // ---------------------------------------------------------------- the pure decisions
@@ -616,6 +628,9 @@ export class LeftoverReaper {
   private jobCpu = new Map<string, { cpuMs: number; at: number; busyAt?: number; perMin?: number }>();
   private busyJobs: BusyJob[] = [];
   private readonly groupTracker: ShellGroupTracker;
+  /** w11317: tracks idle `OpenConsole.exe -Embedding` DCOM orphans across looks on Windows. */
+  private readonly openConsoleTracker = new OpenConsoleTracker();
+  private openConsoleFailure?: string;
 
   constructor(d: LeftoverDeps) {
     this.d = d;
@@ -970,7 +985,63 @@ export class LeftoverReaper {
         this.nodeFailure = why;
       }
     }
+    if (d.platform === 'win32') {
+      try {
+        out.push(...(await this.openConsolePass(procs, now)));
+        this.openConsoleFailure = undefined;
+      } catch (e) {
+        const why = (e as Error).message;
+        if (why !== this.openConsoleFailure) d.log(`leftovers: OpenConsole.exe -Embedding pass failed, nothing ended: ${why} (w11317)`);
+        this.openConsoleFailure = why;
+      }
+    }
     return out;
+  }
+
+  /**
+   * w11317: end orphaned Windows `OpenConsole.exe -Embedding` DCOM handoff servers proven to hold
+   * 0 visible windows and 0 `\Device\ConDrv` console server handles after >= 5 min age and >= 60 s idle.
+   * Never touches Windows Terminal tabs (`--headless`/`--server`) or live delegated consoles.
+   */
+  private async openConsolePass(procs: Proc[], now: number): Promise<Ended[]> {
+    const d = this.d;
+    const cands = openConsoleCandidates(procs);
+    if (!cands.length) {
+      this.openConsoleTracker.eligible([], new Map(), now, d.openConsoleOpts);
+      return [];
+    }
+    const factsList = await d.inspect(cands.map((p) => p.pid)).catch(() => [] as ProcFacts[]);
+    const facts = new Map(factsList.map((f) => [f.pid, f]));
+    const ready = this.openConsoleTracker.eligible(cands, facts, now, d.openConsoleOpts);
+    if (!ready.length) return [];
+
+    const probe = d.inspectOpenConsole ?? inspectOpenConsoleHandles;
+    const inspected = await probe(ready.map((p) => p.pid));
+    const toKill = ready.filter((p) => isProvenOrphanedOpenConsole(inspected.get(p.pid)));
+    if (!toKill.length) return [];
+
+    // Re-read process list right before ending to avoid acting on a reused PID.
+    const latest = d.freshProcs ? await d.freshProcs().catch(() => undefined) : undefined;
+    const latestByPid = latest ? new Map(latest.map((p) => [p.pid, p])) : undefined;
+
+    const ended: Proc[] = [];
+    for (const p of toKill) {
+      if (latestByPid) {
+        const cur = latestByPid.get(p.pid);
+        if (!cur || !isOpenConsoleEmbedding(cur) || cur.cmd !== p.cmd) continue;
+      }
+      const err = await d.kill(p.pid, 'SIGKILL');
+      if (err) {
+        this.openConsoleTracker.markStuck(p, now);
+      } else {
+        ended.push(p);
+      }
+    }
+    if (!ended.length) return [];
+    const why = 'orphaned OpenConsole.exe -Embedding (0 ConDrv handles, 0 visible windows, idle >= 5m, w11317)';
+    const line = `ended ${ended.length} ${why}`;
+    d.log(`leftovers: ${line}`);
+    return [{ pids: ended.map((p) => p.pid), line }];
   }
 
   /**
