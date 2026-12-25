@@ -75,6 +75,8 @@ on:
       - 'server/w11194CleanupLastLook.test.ts'
       - 'server/w11194LockedTemp.test.ts'
       - 'server/w11194SaidDone.test.ts'
+      - 'server/saidDone.ts'
+      - 'server/installLeftovers.ts'
       - 'scripts/cleanupTurnsTestKit.ts'
       - 'server/w11484TerminalWindows.test.ts'
       - 'server/w11194KnownFolders.test.ts'
