@@ -33,6 +33,7 @@ import {
   startedPinned,
   limitProblem,
   limitsFor,
+  appendWorkLog,
   logLine,
   names,
   normalizeTitle,
@@ -2816,7 +2817,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   private stamp(w: WorkItem, line: string) {
     const now = this.now();
-    w.log = [...w.log, logLine(now, line)].slice(-40);
+    w.log = appendWorkLog(w.log, now, line);
     w.updatedAt = now.toISOString();
     // A capacity note belongs to its status only (w643). Gates (w754) outlive a hold and a person's "go" (new, question):
     // they go when the request starts (active), stalls, closes or is queued for capacity, or the unblock drops them itself.
@@ -2843,7 +2844,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (w.legs && !isOpen(w) && w.status !== 'stalled') {
       const gone = w.legs;
       w.legs = undefined;
-      w.log = [...w.log, logLine(this.now(), `its ${legsName(gone)} never started; dropped as it closed (${w.status})`)].slice(-40);
+      w.log = appendWorkLog(w.log, this.now(), `its ${legsName(gone)} never started; dropped as it closed (${w.status})`);
     }
   }
 
@@ -13050,7 +13051,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       // Only its log changes (not stamp: the audit touches no gate, check-in or updatedAt).
       const now = this.now();
-      w.log = [...w.log, ...lines.map((line) => logLine(now, line))].slice(-40);
+      for (const line of lines) w.log = appendWorkLog(w.log, now, line);
       this.store.putWork(w);
       logged.push(w.id);
     }

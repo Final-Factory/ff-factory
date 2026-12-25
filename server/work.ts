@@ -407,6 +407,33 @@ export const names = (rs: readonly Requester[]) => (rs.length <= 2 ? rs.map((r) 
 /** A log line: "10:02 filed by Lothsahn". */
 export const logLine = (now: Date, text: string) => `${now.toISOString().slice(11, 16)} ${clip(oneLine(text), 300)}`;
 
+const LOG_TIME_RE = /^\d{2}:\d{2} /;
+const LOG_REPEAT_RE = / \(x(\d+)\)$/;
+
+/**
+ * Append a stamped log line to a request's log, keeping at most `max` entries (default 40).
+ * w11361: an identical consecutive line (same clipped body text, regardless of minute stamp)
+ * updates the last entry's timestamp and increments its repeat count (`(x2)`, `(x3)`, …)
+ * instead of appending a new entry, so no loop can wipe a request's history.
+ */
+export function appendWorkLog(log: readonly string[], now: Date, text: string, max = 40): string[] {
+  const body = clip(oneLine(text), 300);
+  const hhmm = now.toISOString().slice(11, 16);
+  if (log.length > 0) {
+    const prev = log[log.length - 1]!;
+    if (LOG_TIME_RE.test(prev)) {
+      const prevRest = prev.slice(6);
+      const m = LOG_REPEAT_RE.exec(prevRest);
+      const prevBody = m ? prevRest.slice(0, m.index) : prevRest;
+      if (prevBody === body) {
+        const count = (m ? Number(m[1]) : 1) + 1;
+        return [...log.slice(0, -1), `${hhmm} ${body} (x${count})`].slice(-max);
+      }
+    }
+  }
+  return [...log, `${hhmm} ${body}`].slice(-max);
+}
+
 /**
  * A live state as the lists say it: "Waiting on input on Ben (…)", "Blocked on w633 finishing (…)", and a Queued
  * request while a computer that could take it has room flagged loudly (w643).
