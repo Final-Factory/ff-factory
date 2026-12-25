@@ -28,13 +28,13 @@ import type { ProcFacts } from './unityReaper.ts';
 export type NodeOrphanMode = 'off' | 'log' | 'end';
 
 /**
- * daemon.json `env` FF_NODE_ORPHANS; default is `end` on every computer (w11355).
- * Anything non-empty other than `off` and `end` is `log`, so a typing error never ends a program;
- * set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back.
+ * daemon.json `env` FF_NODE_ORPHANS; default is `end` on macOS and Linux (w11355), and `log` on Windows until a real
+ * Windows `would end` line is verified. Anything non-empty other than `off` and `end` is `log`, so a typing error never
+ * ends a program; set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back.
  */
-export function nodeOrphanMode(v = process.env.FF_NODE_ORPHANS): NodeOrphanMode {
+export function nodeOrphanMode(v = process.env.FF_NODE_ORPHANS, platform: NodeJS.Platform = process.platform): NodeOrphanMode {
   const s = (v ?? '').trim().toLowerCase();
-  if (!s) return 'end';
+  if (!s) return platform === 'win32' ? 'log' : 'end';
   return s === 'off' || s === 'end' ? s : 'log';
 }
 

@@ -214,10 +214,18 @@ test('w11174: kept while CI marks cannot be read, before the welcome, for the da
   assert.equal(m.st.signals.length, 2);
 });
 
-test('w11174/w11355: unset defaults to end on every computer; explicit unknown values fall back to log', () => {
+test('w11174/w11355: unset defaults to end on macOS and Linux, log on Windows; explicit unknown values fall back to log', () => {
   assert.deepEqual(
-    [undefined, '', '  ', 'END ', 'off', 'log', 'on', 'enforce'].map((v) => nodeOrphanMode(v)),
+    [undefined, '', '  ', 'END ', 'off', 'log', 'on', 'enforce'].map((v) => nodeOrphanMode(v, 'darwin')),
     ['end', 'end', 'end', 'end', 'off', 'log', 'log', 'log'],
+  );
+  assert.deepEqual(
+    [undefined, '', '  '].map((v) => nodeOrphanMode(v, 'linux')),
+    ['end', 'end', 'end'],
+  );
+  assert.deepEqual(
+    [undefined, '', '  ', 'END ', 'off', 'log', 'on'].map((v) => nodeOrphanMode(v, 'win32')),
+    ['log', 'log', 'log', 'end', 'off', 'log', 'log'],
   );
 });
 
@@ -559,7 +567,10 @@ test('w11174: programs of no worker that come and go leave no line each', async 
     m.st.procs = [...m.st.procs.filter((p) => p.pid < 1000), { pid: 1000 + i, ppid: 9212, cmd: `${NODE} step${i}.ts` }];
     await m.looks(1);
   }
-  assert.deepEqual(m.st.logs, []);
+  assert.deepEqual(
+    m.st.logs.filter((x) => !x.includes('): summary: ')),
+    [],
+  );
 });
 
 test('w11174: the look itself decides the same in every mode', async () => {
@@ -1007,4 +1018,14 @@ test('w11355: Windows <root>/tools/node/node.exe is judged by nodePass without s
   const ended = machine(WIN, [testProc, protProc, personProc], { mode: 'end', root: winRoot, scope: 'hub' });
   await ended.looks(9);
   assert.deepEqual(ended.st.signals, ['SIGTERM 549356'], 'nodePass ends Windows tools/node testEnv process in end mode');
+});
+
+test('w11355: nodePass logs a one-line summary on the first pass and once an hour thereafter, even with 0 candidates', async () => {
+  const empty = machine(WIN, [], { mode: 'log' });
+  await empty.looks(5);
+  const summaryLines = () => empty.st.logs.filter((x) => x.includes('FF_NODE_ORPHANS=log): summary:'));
+  assert.equal(summaryLines().length, 1, 'logged once on first pass, not every minute');
+  assert.match(summaryLines()[0]!, /summary: 0 candidate\(s\), 0 stopped-worker, 0 due/);
+  await empty.looks(60);
+  assert.equal(summaryLines().length, 2, 'logged again after an hour');
 });

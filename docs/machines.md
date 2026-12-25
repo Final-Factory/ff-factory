@@ -818,8 +818,7 @@ it running, mid-turn or idle. The next daemon takes it back.
     (command and start time) and its worker still closed. One that fails gets no further signal and is judged anew at a later
     look (after an hour if it had its SIGTERM; 20 minutes closed again if its worker was open); `log` makes the first check too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
-    says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
-    on every OS: `end` (default on every computer, w11355), `log` (`leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    says each reason once, plus a one-line hourly summary (`leftovers: daemon's node (FF_NODE_ORPHANS=...): summary: ...`) so silence never hides whether the check ran. daemon.json `env` `FF_NODE_ORPHANS`: `end` (default on macOS and Linux, w11355), `log` (default on Windows pending a real Windows `would end` verification; `leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
     or `off`. Any other non-empty value falls back to `log`. Set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back; the mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
     program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
