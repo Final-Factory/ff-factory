@@ -642,10 +642,13 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
         continue;
       }
       const doomed = await renameAway(dir);
-      // Looked at again under its new name, where nobody who knew the old one still writes.
-      const last = await changed(doomed).catch((e) => reason(e));
+      // Looked at again under its new name, where nobody who knew the old one still writes or clones from it (w11307).
+      const edited = await changed(doomed).catch((e) => reason(e));
+      const lent = edited || !names.includes(REPO) ? undefined : await d.borrowers?.of(doomed, dir).then((b) => b?.why, reason);
+      const last = edited ?? lent;
       if (last) {
         if (doomed !== dir) await fs.promises.rename(doomed, dir);
+        if (lent) memo.set(dir, { state: '', ...memo.get(dir), later: now() + NEEDED_MS });
         say(dir, `the test repository set aside in ${dir} stays: ${last}`);
         continue;
       }

@@ -460,3 +460,61 @@ test('before an old one is deleted: a clone made beside it, a walk cut short and
   await w.pass();
   assert.ok(!fs.existsSync(lender), w.log.join('\n'));
 });
+
+test('w11307: a shared clone made between the borrower list and renameAway keeps the set-aside repository and restores its name', async (t) => {
+  const w = world(t);
+  w.repo('r');
+  const lender = (await w.pass())[0]!.to!;
+  const entry = path.dirname(lender);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+
+  // Build the cached borrower list before the shared clone exists.
+  const borrowers = new Borrowers({ roots: () => [w.root], now: () => w.s.now });
+  await borrowers.repos();
+  const late = path.join(w.root, 'late-shared');
+  git(w.root, ['clone', '-q', '--shared', lender, late]);
+
+  await w.pass({ borrowers });
+  assert.ok(fs.existsSync(lender), 'set-aside repo was restored to its original name');
+  assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)], 'no .ffclean-* folder left behind');
+  assert.equal(git(late, ['log', '--format=%s']), 'one');
+  git(late, ['fsck', '--full']);
+  assert.match(w.log.join('\n'), /stays: another clone borrows its git objects/);
+  fs.rmSync(late, { recursive: true, force: true });
+
+  // When a folder cannot be inspected during the recheck after renameAway, the original name is restored too.
+  w.s.now += NEEDED_MS + 1000;
+  w.log.length = 0;
+  const unreadable = {
+    repos: async () => ({ dirs: [] }),
+    of: async () => ({ by: [], why: 'it cannot be told whether another clone borrows its git objects: shut could not be read' }),
+  } as unknown as Borrowers;
+  await w.pass({ borrowers: unreadable });
+  assert.ok(fs.existsSync(lender), 'set-aside repo was restored when a folder could not be inspected');
+  assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)]);
+  assert.match(w.log.join('\n'), /stays: it cannot be told whether another clone borrows its git objects/);
+
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    w.s.now += NEEDED_MS + 1000;
+    w.log.length = 0;
+    const shut = path.join(w.root, 'shut');
+    fs.mkdirSync(shut);
+    const b2 = new Borrowers({ roots: () => [w.root], now: () => w.s.now });
+    await b2.repos();
+    fs.chmodSync(shut, 0);
+    try {
+      await w.pass({ borrowers: b2 });
+    } finally {
+      fs.chmodSync(shut, 0o755);
+    }
+    assert.ok(fs.existsSync(lender), 'set-aside repo was restored when fresh walk hit an unreadable folder');
+    assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)]);
+    assert.match(w.log.join('\n'), /stays: it cannot be told whether another clone borrows its git objects: .*shut could not be read/);
+    fs.rmSync(shut, { recursive: true, force: true });
+  }
+
+  // Once the borrower and unreadable folder are gone, the set-aside repository is deleted.
+  w.s.now += NEEDED_MS + 1000;
+  await w.pass();
+  assert.ok(!fs.existsSync(entry), w.log.join('\n'));
+});
