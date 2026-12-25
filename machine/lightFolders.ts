@@ -120,8 +120,8 @@ export function reposIn(dir: string, depth = SCAN_DEPTH): string[] {
   return scanRepos(dir, depth).repos;
 }
 
-/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. */
-export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void };
+/** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. `until`: when a check starts on no further commit (CHECK_MS). */
+export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void; until?: number };
 const realGit: GitRun = Object.assign(
   (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...env } }),
   { github: githubAsker() },
@@ -228,6 +228,14 @@ async function likelyRefs(repo: string, git: GitRun, sha: string, remote: Listed
 }
 
 /**
+ * How long a delete's check goes on to further commits: well below the 10 min the portal waits for the answer (server/machines.ts
+ * deleteLightFolder), so the refusal arrives and names its cause (w11250: beast's agent17 was only ever "did not answer").
+ */
+export const CHECK_MS = 5 * 60_000;
+const NO_TIME = `there are more commits than there was time to check; ${GITHUB_LATER}`;
+const outOfTime = (git: GitRun): boolean => git.until !== undefined && Date.now() >= git.until;
+
+/**
  * Which of `shas` GitHub has on a branch or pull request now (w11250), those that `known` or another already holds left out.
  * `why`: it could not be asked about them all. One it has on none it was led to counts as unsaved, so then its own limits are no doubt.
  */
@@ -247,6 +255,7 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
     const left = by.length ? await git(repo, ['rev-list', '--count', sha, '--not', ...by], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
     if (left?.code === 0 && left.stdout.trim() === '0') continue;
     if (asked >= MAX_COMMITS || calls >= MAX_CALLS) return { saved, ...(missing ? {} : { why: `there are more commits than GitHub is asked about at one check; ${GITHUB_LATER}` }) };
+    if (outOfTime(git)) return { saved, why: NO_TIME };
     const before = calls;
     let has = false;
     for (const r of on) {
@@ -538,7 +547,16 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     if (trunk && needed.some((t) => canFetchFrom(t.name) && !trunk.has.includes(t.now))) doubt ??= 'the newest commit of its default branch could not be read';
     if (over && mine.length <= SHAS_AT_ONCE) {
       const left: string[] = [];
-      for (const sha of mine) if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+      const by = known.slice(0, SHAS_AT_ONCE);
+      for (const sha of mine) {
+        // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
+        const lacks = by.length ? await g(repo, ['rev-list', '--count', sha, '--not', ...by], { GIT_NO_LAZY_FETCH: '1' }) : undefined;
+        if (lacks?.code === 0 && lacks.stdout.trim() === '0') continue;
+        if (outOfTime(git)) {
+          doubt ??= NO_TIME;
+          left.push(sha);
+        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+      }
       mine = left;
     }
     if (!mine.length) return undefined;
@@ -838,6 +856,8 @@ interface LightOptions {
   onChange?: () => void;
   /** The look for clones that borrow git objects from another (w11049). */
   borrowers?: Pick<Borrowers, 'of'>;
+  /** Instead of CHECK_MS, for tests. */
+  checkMs?: number;
 }
 
 /** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
@@ -988,6 +1008,7 @@ export class LightFolders {
     const git: GitRun = Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
       ...(asIs.github ? { github: asIs.github } : {}),
       relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
+      ...(o.force ? {} : { until: Date.now() + (this.o.checkMs ?? CHECK_MS) }),
     });
     const over = !!o.over && !o.retire && !o.force;
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.

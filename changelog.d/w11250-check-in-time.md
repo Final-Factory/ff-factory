@@ -1,0 +1,1 @@
+- Clean-up of finished agents' folders (w11250): a commit GitHub is known to have is no longer compared with the default branch as well, which downloads files and could outlast the portal's 10-minute wait at every sweep. A check that has run 5 minutes starts on no further commit and keeps the folder with that reason.

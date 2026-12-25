@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
+import { CHECK_MS, LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { ancestorsKept, forgetAncestors, githubAsker, githubSlug, keepAncestorsIn, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
 import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
 import { run } from './proc.ts';
@@ -68,7 +68,7 @@ function shallow(t: { after: (f: () => void) => void }) {
     return run('git', ['-C', cwd, ...a], { timeoutMs: 60_000, env: { ...process.env, ...env } });
   };
   const withGithub = (ask: AskGithub, git = base): GitRun => Object.assign((...x: Parameters<GitRun>) => git(...x), { github: ask });
-  const remove = (git: GitRun, o: { over?: true; retire?: boolean } = { over: true }) => new LightFolders({ root: () => root, git, places: async () => [] }).remove('agent1', o);
+  const remove = (git: GitRun, o: { over?: true; retire?: boolean } = { over: true }, checkMs?: number) => new LightFolders({ root: () => root, git, places: async () => [], ...(checkMs === undefined ? {} : { checkMs }) }).remove('agent1', o);
   const objects = path.join(repo, '.git', 'objects');
   const files = () => fs.readdirSync(objects, { recursive: true }).map(String).sort();
   /** The branch as somebody pushed it on: `sha` is below its tip. */
@@ -434,4 +434,25 @@ test('w10897: a clone of every branch is judged by commands that fit a Windows c
   sh(c.repo, 'checkout', '-q', '--detach', kept);
   sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${kept}:refs/heads/kept`);
   assert.deepEqual(await lacks(), [], 'and it is saved once pushed');
+});
+
+test('w11250: a commit GitHub has is not compared with the default branch too, one it lacks is', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'w770-mine', 'HEAD~1');
+  const unsaved = c.commit(c.repo, 'only here');
+  c.ran.length = 0;
+  await assert.rejects(c.remove(c.withGithub(c.github)), (e: Error) => /1 commit\(s\) its remotes do not have now/.test(e.message) && /\[unsaved \w+\]/.test(e.message));
+  assert.deepEqual([...new Set(c.ran.filter((a) => a.includes('merge-tree')).map((a) => a.at(-1)))], [unsaved]);
+});
+
+test('w11250: a check that runs out of time keeps the folder and says so, before the portal stops waiting', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  await assert.rejects(c.remove(c.withGithub(c.github), { over: true }, 0), (e: Error) => /more commits than there was time to check/.test(e.message) && e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  assert.deepEqual(c.calls, []);
+  assert.ok(!c.ran.some((a) => a.includes('merge-tree')));
+  assert.ok(fs.existsSync(c.repo));
+  assert.ok(CHECK_MS <= 5 * 60_000);
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
 });
