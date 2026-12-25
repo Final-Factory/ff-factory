@@ -1,0 +1,462 @@
+/** w11265: a closed worker's throwaway test repository with no remote is set aside whole, and goes after 30 days; real work stays. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ASIDE_KEEP_MS, ASIDE_MAX_BYTES, FAILED_MS, GIT_CALLS_PER_PASS, NEEDED_MS, TEST_REPO_IDLE_MS, asideRoot, readObjects, sweepTestRepos, testReposMode, type TestReposDeps } from '../machine/testReposAside.ts';
+import { Borrowers } from './borrowers.ts';
+import { NO_CONFIG } from './testGitConfig.ts';
+
+const env = { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
+const as = (who: string, mail: string) => ({ ...env, GIT_AUTHOR_NAME: who, GIT_AUTHOR_EMAIL: mail, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: mail });
+const TESTER = as('t', 't@x');
+const PERSON = as('Lothsahn', '10092359+Lothsahn@users.noreply.github.com');
+const git = (cwd: string, a: string[], e: NodeJS.ProcessEnv = TESTER) => execFileSync('git', a, { cwd, env: e, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const put = (p: string, s = 'x') => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));
+
+/** Every file under `dir` with its bytes. */
+function files(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const e of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    const p = path.join(e.parentPath, e.name);
+    if (e.isFile()) out[path.relative(dir, p)] = fs.readFileSync(p, 'latin1');
+  }
+  return out;
+}
+
+function world(t: { after: (fn: () => void) => void }) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w11265-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const session = path.join(root, 'tmp', 'ffa-0a1b2c3d');
+  fs.mkdirSync(session, { recursive: true });
+  const log: string[] = [];
+  const s = { now: Date.now() + 2 * TEST_REPO_IDLE_MS, closed: true, user: undefined as string | undefined, guard: undefined as string | undefined, git: 0, users: 0, during: () => {} };
+  const d: TestReposDeps = {
+    root,
+    tempRoots: [path.join(root, 'tmp')],
+    closed: [session],
+    still: () => s.closed,
+    user: async () => (s.users++, s.user),
+    guard: () => s.guard,
+    log: (l) => log.push(l),
+    act: true,
+    seen: new Map(),
+    read: async (g) => (s.git++, s.during(), readObjects(g)),
+    now: () => s.now,
+  };
+  /** A test's own repository: `git init`, a file, a commit. */
+  const repo = (name: string, more?: (dir: string) => void) => {
+    const dir = path.join(session, name);
+    fs.mkdirSync(dir, { recursive: true });
+    git(dir, ['init', '-q', '-b', 'main']);
+    put(path.join(dir, 'a.txt'), 'one\n');
+    git(dir, ['add', '.']);
+    git(dir, ['commit', '-qm', 'one']);
+    more?.(dir);
+    return dir;
+  };
+  // A new Borrowers each pass: its walk is remembered for two minutes.
+  const pass = (over: Partial<TestReposDeps> = {}) => sweepTestRepos({ ...d, borrowers: new Borrowers({ roots: () => [root] }), ...over });
+  const stays = async (dir: string, why: RegExp) => {
+    log.length = 0;
+    for (const m of d.seen!.values()) (delete m.said, delete m.later); // a line is said once, and what stays is left alone for hours
+    assert.deepEqual(await pass(), []);
+    assert.ok(fs.existsSync(path.join(dir, '.git')), `${dir} is still there`);
+    assert.match(log.join('\n'), why);
+    assert.deepEqual(fs.existsSync(asideRoot(root)) ? fs.readdirSync(asideRoot(root), { recursive: true }).filter((f) => String(f).endsWith('repo')) : [], []);
+  };
+  return { root, session, log, s, d, repo, pass, stays };
+}
+
+test('a throwaway test repository is set aside whole, and moving it back restores every byte', async (t) => {
+  const w = world(t);
+  const dir = w.repo('probe/1/r', (r) => {
+    git(r, ['checkout', '-q', '-b', 'side']);
+    put(path.join(r, 'b.txt'), 'two\n');
+    git(r, ['add', '.']);
+    git(r, ['commit', '-qm', 'two']);
+    put(path.join(r, 'b.txt'), 'stashed\n');
+    git(r, ['stash']);
+  });
+  const before = files(dir);
+  const done = await w.pass();
+  assert.equal(done.length, 1);
+  assert.ok(!fs.existsSync(dir));
+  const to = done[0]!.to!;
+  assert.ok(to.startsWith(path.join(w.root, 'backups', 'closed-test-repos', 'ffa-0a1b2c3d')));
+  const note = JSON.parse(fs.readFileSync(path.join(path.dirname(to), 'moved.json'), 'utf8')) as { from: string };
+  fs.renameSync(to, note.from);
+  assert.deepEqual(files(dir), before);
+  git(dir, ['fsck', '--full', '--strict']);
+  assert.equal(git(dir, ['stash', 'list']).split('\n').length, 1);
+  assert.equal(git(dir, ['show', 'stash@{0}:b.txt']), 'stashed');
+  // Put back by hand, it is not taken again.
+  await w.stays(dir, /somebody put it back/);
+});
+
+test('warn only says what would be moved, once, and off is off', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  assert.deepEqual(await w.pass({ act: false }), [{ dir, bytes: (await w.pass({ act: false }))[0]!.bytes }]);
+  assert.ok(fs.existsSync(dir));
+  assert.ok(!fs.existsSync(path.join(w.root, 'backups')));
+  assert.equal(w.log.filter((l) => l.startsWith('would set aside')).length, 1);
+  assert.deepEqual([undefined, 'on', ' ON ', 'off', 'warn', 'true', true].map(testReposMode), ['warn', 'on', 'on', 'off', 'warn', 'warn', 'warn']);
+});
+
+test('one real commit among test ones keeps the repository, on a branch or lost', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r', (r) => git(r, ['commit', '-q', '--allow-empty', '-m', 'real'], PERSON));
+  await w.stays(dir, /by no test identity/);
+  git(dir, ['reset', '-q', '--hard', 'HEAD~1']);
+  git(dir, ['reflog', 'expire', '--expire=now', '--all']);
+  await w.stays(dir, /by no test identity/);
+});
+
+test('a prototype under a test identity stays', async (t) => {
+  const w = world(t);
+  const code = Array.from({ length: 30 }, (_, i) => `export const step${i} = (x: number) => x + ${i};\n`).join('');
+  const dir = w.repo('proto', (r) => {
+    put(path.join(r, 'src', 'main.ts'), code);
+    git(r, ['add', '.']);
+    git(r, ['commit', '-qm', 'prototype']);
+  });
+  await w.stays(dir, /holds a file of \d+ bytes/);
+  // Also when only its history still holds it.
+  git(dir, ['rm', '-q', 'src/main.ts']);
+  git(dir, ['commit', '-qm', 'gone']);
+  await w.stays(dir, /holds a file of \d+ bytes/);
+});
+
+test('a new file, an ignored one, an edit, and a file put in .git keep it; a carriage return does not', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  put(path.join(dir, 'new.txt'), 'new\n');
+  await w.stays(dir, /new\.txt is an edit or a new file/);
+  put(path.join(dir, '.git', 'info', 'exclude'), 'new.txt\n');
+  await w.stays(dir, /new\.txt is an edit or a new file/);
+  fs.rmSync(path.join(dir, 'new.txt'));
+  put(path.join(dir, 'a.txt'), 'edited\n');
+  await w.stays(dir, /a\.txt is an edit/);
+  put(path.join(dir, 'a.txt'), 'one\r\n');
+  put(path.join(dir, '.git', 'notes.txt'), 'mine');
+  await w.stays(dir, /something git did not put there \(\.git\/notes\.txt\)/);
+  fs.rmSync(path.join(dir, '.git', 'notes.txt'));
+  assert.equal((await w.pass()).length, 1);
+});
+
+test('a remote, a git operation under way, a hook, a link and a broken git folder keep it', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  put(path.join(dir, '.git', 'index.lock'), '');
+  await w.stays(dir, /under way/);
+  fs.rmSync(path.join(dir, '.git', 'index.lock'));
+  put(path.join(dir, '.git', 'hooks', 'pre-commit'), 'x');
+  await w.stays(dir, /git hook of its own/);
+  fs.rmSync(path.join(dir, '.git', 'hooks', 'pre-commit'));
+  fs.symlinkSync(w.root, path.join(dir, 'link'), 'junction');
+  await w.stays(dir, /is a link/);
+  (process.platform === 'win32' ? fs.rmdirSync : fs.unlinkSync)(path.join(dir, 'link'));
+  fs.renameSync(path.join(dir, '.git', 'HEAD'), path.join(w.root, 'HEAD'));
+  await w.stays(dir, /not whole|did not put there/);
+  fs.renameSync(path.join(w.root, 'HEAD'), path.join(dir, '.git', 'HEAD'));
+  git(dir, ['remote', 'add', 'origin', 'https://example.com/a.git']);
+  await w.stays(dir, /^$/); // other rules judge it
+});
+
+test('git that fails, answers late or gives half an answer keeps it, and is asked again a day later', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const bad = async (read: TestReposDeps['read'], why: RegExp) => {
+    assert.deepEqual(await w.pass({ read }), []);
+    assert.ok(fs.existsSync(dir));
+    assert.match(w.log.at(-1)!, why);
+  };
+  await bad(async () => Promise.reject(new Error('git did not answer in time')), /could not be read \(.*in time/);
+  w.s.git = 0;
+  await w.pass();
+  assert.equal(w.s.git, 0, 'not again at once');
+  w.s.now += FAILED_MS + 1000;
+  await bad(async (g) => (await readObjects(g)).slice(0, -3), /cut off/);
+  w.d.seen!.clear();
+  await bad(async () => '', /no commit/);
+  w.d.seen!.clear();
+  assert.equal((await w.pass()).length, 1);
+});
+
+test('in use, guarded, resumed, touched lately or changed meanwhile: it stays', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  w.s.user = 'node watch.js';
+  await w.stays(dir, /a running process names its folder/);
+  w.s.user = undefined;
+  w.s.guard = 'a slot in use';
+  await w.stays(dir, /a slot in use/);
+  w.s.guard = undefined;
+  w.d.seen!.clear();
+  // Written to after git read it, before the move.
+  assert.deepEqual(await w.pass({ user: async () => (put(path.join(dir, 'late.txt'), 'late'), undefined) }), []);
+  assert.match(w.log.at(-1)!, /used meanwhile/);
+  assert.ok(fs.existsSync(path.join(dir, 'late.txt')));
+  fs.rmSync(path.join(dir, 'late.txt'));
+  w.s.now += NEEDED_MS + 1000; // what could not be moved is not tried again for hours
+  assert.deepEqual(await w.pass({ user: async () => ((w.s.closed = false), undefined) }), []);
+  assert.match(w.log.at(-1)!, /resumed/);
+  w.s.closed = true;
+  w.s.now = Date.now();
+  await w.stays(dir, /^$/);
+});
+
+test('a test repository another clone fetches from stays; one only its own superproject needs goes with it', async (t) => {
+  const w = world(t);
+  const s = w.repo('2/s');
+  const sup = w.repo('2/super', (r) => {
+    git(r, ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', s.replace(/\\/g, '/'), 'sub']);
+    git(r, ['commit', '-qm', 'sub']);
+  });
+  const user = path.join(w.root, 'work', 'clone');
+  fs.mkdirSync(path.dirname(user));
+  git(w.root, ['clone', '-q', s, user]);
+  assert.deepEqual((await w.pass()).map((x) => x.dir), [sup]);
+  assert.match(w.log.join('\n'), /another clone needs it/);
+  assert.ok(fs.existsSync(s));
+  fs.rmSync(user, { recursive: true, force: true });
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual((await w.pass()).map((x) => x.dir), [s]);
+});
+
+test('when the look for clones that need it was cut short, it stays', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const borrowers = { repos: async () => ({ dirs: [], cut: 'x could not be read' }) } as unknown as Borrowers;
+  assert.deepEqual(await w.pass({ borrowers }), []);
+  assert.ok(fs.existsSync(dir));
+  assert.match(w.log.at(-1)!, /not every folder could be looked at/);
+});
+
+test('dozens of repositories: git is asked once for each, within the limit of a pass, and never again', async (t) => {
+  const w = world(t);
+  const first = w.repo('many/0');
+  const n = 24;
+  const calls = 15;
+  assert.equal(GIT_CALLS_PER_PASS, 100);
+  for (let i = 1; i < n; i++) fs.cpSync(first, path.join(w.session, 'many', String(i)), { recursive: true });
+  const answer = await readObjects(path.join(first, '.git'));
+  const read = async () => (w.s.git++, answer);
+  assert.equal((await w.pass({ act: false, read, calls })).length, calls);
+  assert.equal(w.s.git, calls);
+  assert.equal(w.s.users, 1, 'the processes are listed once for the folder');
+  assert.match(w.log.join('\n'), /9 repositories with no remote wait for the next pass/);
+  assert.equal((await w.pass({ act: false, read, calls })).length, n);
+  assert.equal(w.s.git, n);
+  assert.equal((await w.pass({ read, calls })).length, n);
+  assert.equal(w.s.git, n, 'a third pass asks git nothing');
+});
+
+test('a full holder takes no more, and nothing in it goes early', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const old = path.join(asideRoot(w.root), 'ffa-9', 'r-1');
+  put(path.join(old, 'moved.json'), JSON.stringify({ from: 'x', at: w.s.now, bytes: ASIDE_MAX_BYTES, state: 'x' }));
+  put(path.join(old, 'repo', 'a'));
+  assert.deepEqual(await w.pass(), []);
+  assert.match(w.log.at(-1)!, /is full/);
+  assert.ok(fs.existsSync(dir) && fs.existsSync(path.join(old, 'repo', 'a')));
+});
+
+test('what was set aside goes after ASIDE_KEEP_MS, unless it was changed, is in use or its note is unreadable', async (t) => {
+  const w = world(t);
+  for (const n of ['a', 'b', 'c']) w.repo(n);
+  const at = Object.fromEntries((await w.pass()).map((x) => [path.basename(x.dir), x.to!]));
+  put(path.join(at.b!, 'work.txt'), 'somebody works here');
+  put(path.join(path.dirname(at.c!), 'moved.json'), 'not json');
+  w.s.now += ASIDE_KEEP_MS - 1000;
+  await w.pass();
+  assert.ok(fs.existsSync(at.a!), 'not before its time');
+  w.s.now += 2000;
+  await w.pass({ act: false });
+  assert.ok(fs.existsSync(at.a!), 'warn removes nothing');
+  w.s.user = 'node x';
+  await w.pass();
+  assert.ok(fs.existsSync(at.a!), 'nor while in use');
+  w.s.user = undefined;
+  await w.pass();
+  assert.ok(!fs.existsSync(path.dirname(at.a!)));
+  assert.ok(fs.existsSync(path.join(at.b!, 'work.txt')));
+  assert.ok(fs.existsSync(at.c!));
+  assert.match(w.log.join('\n'), /stays: it was changed since/);
+});
+
+test('objects git does not list, and text hidden in the git folder, keep it', async (t) => {
+  const w = world(t);
+  // A pack that lost its index, with a person's commit in it: cat-file does not mention it.
+  const lost = path.join(w.root, 'lost');
+  fs.mkdirSync(lost);
+  git(lost, ['init', '-q', '-b', 'main']);
+  git(lost, ['commit', '-q', '--allow-empty', '-m', 'real'], PERSON);
+  git(lost, ['gc', '-q']);
+  const packs = path.join(lost, '.git', 'objects', 'pack');
+  const pack = fs.readdirSync(packs).find((f) => f.endsWith('.pack'))!;
+  const dir = w.repo('r');
+  const at = (...p: string[]) => path.join(dir, '.git', ...p);
+  fs.copyFileSync(path.join(packs, pack), at('objects', 'pack', pack));
+  await w.stays(dir, /has no index/);
+  const idx = fs.readFileSync(path.join(packs, pack.replace(/pack$/, 'idx')));
+  fs.writeFileSync(at('objects', 'pack', pack.replace(/pack$/, 'idx')), idx);
+  await w.stays(dir, /by no test identity/);
+  for (const f of fs.readdirSync(at('objects', 'pack'))) fs.rmSync(at('objects', 'pack', f), { force: true });
+  // A submodule's git folder that lost its HEAD.
+  fs.cpSync(path.join(lost, '.git'), at('modules', 's'), { recursive: true });
+  fs.rmSync(at('modules', 's', 'HEAD'));
+  await w.stays(dir, /something git did not put there \(\.git\/modules\/s\//);
+  fs.rmSync(at('modules'), { recursive: true, force: true });
+  for (const [f, text] of [['info/plan.md', 'plan'], ['COMMIT_EDITMSG', 'x'.repeat(2000)], ['objects/pack/tmp_pack_x', 'x']] as const) {
+    const had = fs.existsSync(at(f)) ? fs.readFileSync(at(f)) : undefined;
+    put(at(f), text);
+    await w.stays(dir, /something git did not put there/);
+    if (had) fs.writeFileSync(at(f), had);
+    else fs.rmSync(at(f));
+  }
+  git(dir, ['gc', '-q']);
+  assert.equal((await w.pass()).length, 1, 'packed by git, it goes');
+});
+
+test('a protected name on the way to it keeps it: with no repository left, the closed worker rule takes the folder whole', async (t) => {
+  const w = world(t);
+  const dir = w.repo('proj/r');
+  put(path.join(w.session, 'proj', '.env'), 'SECRET=1');
+  const guard = (p: string) => (path.basename(p) === '.env' ? 'a protected name' : undefined);
+  assert.deepEqual(await w.pass({ guard }), []);
+  assert.ok(fs.existsSync(dir));
+  assert.match(w.log.at(-1)!, /something protected is beside it/);
+  fs.rmSync(path.join(w.session, 'proj', '.env'));
+  put(path.join(w.session, 'Assets', 'Work.cs'));
+  await w.stays(dir, /something protected is beside it/);
+  // In a folder with no repository, which that rule takes whole today too, it does not matter.
+  fs.mkdirSync(path.join(w.session, 'other'));
+  fs.renameSync(path.join(w.session, 'Assets'), path.join(w.session, 'other', 'Assets'));
+  w.d.seen!.clear();
+  assert.equal((await w.pass()).length, 1);
+});
+
+test('repositories git fails on take no turn from the next one', async (t) => {
+  const w = world(t);
+  for (const n of ['a', 'b']) w.repo(n);
+  const good = w.repo('c');
+  const read = async (g: string) => (g.startsWith(good) ? readObjects(g) : Promise.reject(new Error('late')));
+  assert.deepEqual(await w.pass({ read, calls: 2 }), []);
+  assert.deepEqual((await w.pass({ read, calls: 2 })).map((x) => x.dir), [good]);
+});
+
+test('one put back is never taken again, moved or copied, and written to while it is removed it stays', async (t) => {
+  const w = world(t);
+  const moved = w.repo('moved');
+  const copied = w.repo('copied');
+  const busy = w.repo('busy');
+  const at = Object.fromEntries((await w.pass()).map((x) => [path.basename(x.dir), x.to!]));
+  fs.renameSync(at.moved!, moved);
+  fs.cpSync(at.copied!, copied, { recursive: true, preserveTimestamps: true });
+  for (let i = 0; i < 2; i++) {
+    w.s.now += ASIDE_KEEP_MS + 1000;
+    // The process list is read after the first look at it: a file written then must be seen by the second.
+    assert.deepEqual(await w.pass({ user: async () => (fs.existsSync(at.busy!) && put(path.join(at.busy!, 'late.txt'), 'late'), undefined) }), []);
+    assert.ok(fs.existsSync(moved) && fs.existsSync(copied) && fs.existsSync(at.copied!));
+    assert.equal(fs.readFileSync(path.join(at.busy!, 'late.txt'), 'utf8'), 'late');
+  }
+  assert.ok(!fs.existsSync(busy));
+});
+
+test('old ones are removed with one process listing, and none past the time limit', async (t) => {
+  const w = world(t);
+  for (const n of ['a', 'b', 'c']) w.repo(n);
+  const all = (await w.pass()).map((x) => x.to!);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  w.s.users = 0;
+  await w.pass({ phaseMs: -1 });
+  assert.ok(all.every((p) => fs.existsSync(p)));
+  assert.equal(w.s.users, 0);
+  await w.pass();
+  assert.ok(all.every((p) => !fs.existsSync(p)));
+  assert.equal(w.s.users, 1);
+});
+
+test('a submodule pair that shares its object files goes aside, and both go in the end', async (t) => {
+  const w = world(t);
+  const s = w.repo('1/s');
+  w.repo('1/super', (r) => {
+    git(r, ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', s.replace(/\\/g, '/'), 'sub']);
+    git(r, ['commit', '-qm', 'sub']);
+  });
+  const done = await w.pass();
+  assert.equal(done.length, 2, w.log.join('\n'));
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  // A clone that takes its objects from one of them keeps that one.
+  const shared = path.join(w.root, 'shared');
+  const lender = done.find((x) => x.dir === s)!.to!;
+  git(w.root, ['clone', '-q', '--shared', lender, shared]);
+  await w.pass();
+  assert.deepEqual(done.filter((x) => fs.existsSync(x.to!)).map((x) => x.dir), [s]);
+  fs.rmSync(shared, { recursive: true, force: true });
+  w.s.now += NEEDED_MS + 1000;
+  await w.pass();
+  assert.deepEqual(fs.readdirSync(asideRoot(w.root)), [], w.log.join('\n'));
+});
+
+test('one that stays does not cost a walk of the install on every pass', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  put(path.join(w.session, 'Assets', 'a'));
+  let walks = 0;
+  const borrowers = { repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
+  for (const act of [false, true]) for (let i = 0; i < 2; i++) assert.deepEqual(await w.pass({ act, borrowers }), []);
+  assert.equal(walks, 0);
+  fs.rmSync(path.join(w.session, 'Assets'), { recursive: true });
+  w.s.now += NEEDED_MS + 1000;
+  for (let i = 0; i < 3; i++) assert.deepEqual((await w.pass({ act: false, borrowers })).map((x) => x.dir), [dir]);
+  assert.equal(walks, 1);
+});
+
+test('a move that cannot be made does not cost a walk of the install on every pass', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  let walks = 0;
+  const borrowers = { repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
+  const user = async () => { throw new Error('no process list'); };
+  for (let i = 0; i < 3; i++) assert.deepEqual(await w.pass({ act: i > 0, borrowers, user }), []);
+  assert.equal(walks, 1);
+  assert.match(w.log.join('\n'), /could not be moved \(.*no process list/);
+  w.s.now += NEEDED_MS + 1000;
+  assert.deepEqual((await w.pass({ borrowers })).map((x) => x.dir), [dir]);
+  assert.equal(walks, 2);
+});
+
+test('before an old one is deleted: a clone made beside it, a walk cut short and a process started during the walk keep it', async (t) => {
+  const w = world(t);
+  w.repo('r');
+  const lender = (await w.pass())[0]!.to!;
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  const mine = path.join(path.dirname(path.dirname(lender)), 'mine');
+  git(w.root, ['clone', '-q', '--shared', lender, mine]);
+  await w.pass();
+  assert.equal(git(mine, ['log', '--format=%s']), 'one');
+  assert.match(w.log.join('\n'), /stays: another clone needs it/);
+  fs.rmSync(mine, { recursive: true, force: true });
+
+  let walks = 0;
+  w.s.now += NEEDED_MS + 1000;
+  const cut = { repos: async () => (walks++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
+  for (let i = 0; i < 3; i++) await w.pass({ borrowers: cut });
+  assert.equal(walks, 1);
+  assert.ok(fs.existsSync(lender));
+
+  w.s.now += NEEDED_MS + 1000;
+  // The walk takes a minute, and a process starts in it meanwhile.
+  await w.pass({ borrowers: { repos: async () => ((w.s.now += 60_000), (w.s.user = 'node work'), { dirs: [] }) } as unknown as Borrowers });
+  assert.ok(fs.existsSync(lender));
+  assert.match(w.log.join('\n'), /stays: node work/);
+  w.s.user = undefined;
+  await w.pass();
+  assert.ok(!fs.existsSync(lender), w.log.join('\n'));
+});

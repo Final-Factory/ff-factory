@@ -93,6 +93,7 @@ import { isLightId, LightFolders } from './lightFolders.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, sweepClosedClones } from './closedCloneRescue.ts';
+import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
@@ -705,6 +706,12 @@ export interface DaemonConfig {
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
+   * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). warn (the default): log it; on: move it
+   * whole to <root>/backups/closed-test-repos, where it goes after 30 days; off: neither. Takes effect at the next start.
+   */
+  testReposAsideMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -2031,6 +2038,7 @@ export class Daemon {
     log(deadSlotCacheModeLine(cfg.deadSlotCacheMode));
     log(pausedClonesModeLine(cfg.pausedClonesMode));
     log(closedCloneModeLine(cfg.closedCloneRescueMode));
+    log(testReposModeLine(cfg.testReposAsideMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -2929,6 +2937,8 @@ export class Daemon {
           before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
           passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
           before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
+          passOpts.step?.('closed workers\' test repositories', {}, soFar());
+          await this.sweepTestRepos(opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
         }
         const guard = this.cleanupGuard();
@@ -3803,6 +3813,28 @@ export class Daemon {
   }
 
   private readonly closedCloneSeen: CloneMemo = new Map();
+
+  private readonly testRepoSeen: TestRepoMemo = new Map();
+
+  /** w11265: a closed worker's throwaway test repository with no remote is set aside, then goes (machine/testReposAside.ts has the rule). A move frees nothing, so the pass counts none. */
+  private async sweepTestRepos(dryRun?: boolean): Promise<void> {
+    const root = this.cfg.root;
+    const mode = testReposMode(this.cfg.testReposAsideMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    await sweepTestRepos({
+      root,
+      tempRoots: this.agentTempRoots(),
+      closed: this.closedSessionDirs(),
+      still: (dir) => this.sessionClosed(path.basename(dir).replace(/^ffa-/i, '')),
+      user: (dir) => this.folderUser(dir),
+      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      log: (line) => log(`clean-up: ${line} (w11265)`),
+      act: mode === 'on' && !dryRun,
+      borrowers: this.borrowers,
+      seen: this.testRepoSeen,
+      phaseMs: 2 * 60_000,
+    }).catch((e) => log(`clean-up: closed workers' test repositories could not be judged: ${(e as Error).message}`));
+  }
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
   private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
