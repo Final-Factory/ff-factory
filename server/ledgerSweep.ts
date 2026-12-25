@@ -21,7 +21,8 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { run as runProc } from './proc.ts';
 import { ghRunner } from './githubTokens.ts';
@@ -189,12 +190,7 @@ export class LedgerSweep {
   }
 
   private flush() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('ledger cleanup: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, {}, (e) => console.warn('ledger cleanup: could not save its state:', e.message));
   }
 
   private publish() {

@@ -326,7 +326,7 @@ export type ToDaemon =
    * `agentLimit` (w10894): the same number, meant as it stands: every agent mid-turn takes one slot. A daemon before it
    * doubles maxSessions for itself, so it is only laxer than the portal, which asks its own limit before every start.
    */
-  | { type: 'welcome'; machineId: string; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
+  | { type: 'welcome'; machineId: string; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -336,10 +336,12 @@ export type ToDaemon =
    * `owners` (w1379): each session of the machine with a request not yet closed, with every request it is on and its
    * status (server/resumable.ts ownersOf). The daemon writes it, with its own facts, to the file `ff-leftovers folders`
    * reads, so a clean-up worker's deletes are checked against the ledger. An older daemon ignores it.
+   * `mayReturn` (w11174): sessions that may start again though no request or check-in names them (server/machines.ts
+   * mayReturnOf). A daemon told none by its portal ends no program of a closed worker by nodePass.
    * `lightLimit` (w10895): the machine's limit on light agent folders while they are retired there; what a deleted folder
    * numbered above it left elsewhere is removed (machine/slotLeavings.ts). Absent: nothing more is judged left over.
    */
-  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; ffuQueued?: number[]; lightLimit?: number }
+  | { type: 'resumable'; sessionIds: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * Start the session's process if needed (from `spec`) and send it a message. `attachments` (protocol 7): files the
    * daemon fetches into `<spec.cwd>/Inbox/` first; the message then names where each is, or why it is not.
@@ -372,7 +374,7 @@ export type ToDaemon =
    * comes in `sandboxes` snapshots), delete (returns when it is gone), log (the tail of its editor log).
    */
   | { type: 'sandbox'; id: string; op: 'create'; sandbox: string; branch: string; base: string; seedLibrary: boolean; startUnity: boolean }
-  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string }
+  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string; /** w10897: with `retire`, files outside every repository are copied to the temp folder of this one waiting worker ("warn": the refusal says so). An older daemon ignores both and refuses. */ looseFor?: string; loose?: 'warn' | 'on' }
   | { type: 'sandbox'; id: string; op: 'log'; sandbox: string; lines: number }
   /**
    * Protocol 6: take a worktree that already exists into the pool as it is (the host migration): nothing on disk is

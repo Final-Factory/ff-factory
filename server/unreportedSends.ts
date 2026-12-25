@@ -1,7 +1,8 @@
 // w10691: the messages that start a worker's turn, from when the portal hands one to a machine until the worker's transcript
 // shows it. On 2026-12-23 a check-in left wakes.json and the send queue once it was posted to beast; its daemon ended the
 // new agent host before it had taken the message, and nothing held the message any more, so the worker never came back.
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import type { QueuedSend } from './sessions.ts';
 
 export interface UnreportedSend extends Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments' | 'resumeOf'> {
@@ -75,11 +76,7 @@ export class UnreportedSends {
     this.saving = true;
     queueMicrotask(() => {
       this.saving = false;
-      try {
-        writeJsonDurable(this.file!, { sends: [...this.open.values()] });
-      } catch (e) {
-        console.warn('unreported sends: could not save them:', (e as Error).message);
-      }
+      saveJsonSoon(this.file!, { sends: [...this.open.values()] }, {}, (e) => console.warn('unreported sends: could not save them:', e.message));
     });
   }
 }

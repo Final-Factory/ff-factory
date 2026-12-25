@@ -6,6 +6,7 @@ import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { HOST_ROLES, roleNames, type Config, type HostRole } from './config.ts';
 import { type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type UsageMeter } from '../shared/types.ts';
 import { checkObject, readJsonDurable, SnapshotFile, writeJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { tokenPipeOptions } from './tokenPipe.ts';
 import { agyPlanView } from '../shared/agyPlanView.ts';
@@ -1425,16 +1426,13 @@ export class UsageTracker {
   }
 
   private save() {
-    try {
-      const holds: NonNullable<UsageFile['holds']> = {};
-      const now = Date.now();
-      for (const [k, at] of this.noScope) if (now - at < NO_SCOPE_RETRY_MS) holds[k] = { ...holds[k], noScopeAt: at };
-      for (const [k, at] of this.retryAt) if (at > now) holds[k] = { ...holds[k], retryAt: at };
-      const outs = Object.fromEntries([...this.outs].filter(([, o]) => o.until > now));
-      const refused = Object.fromEntries(this.refusals);
-      writeJsonDurable(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}), ...(Object.keys(refused).length ? { refused } : {}) } satisfies UsageFile);
-    } catch {
-      // not fatal
-    }
+    const holds: NonNullable<UsageFile['holds']> = {};
+    const now = Date.now();
+    for (const [k, at] of this.noScope) if (now - at < NO_SCOPE_RETRY_MS) holds[k] = { ...holds[k], noScopeAt: at };
+    for (const [k, at] of this.retryAt) if (at > now) holds[k] = { ...holds[k], retryAt: at };
+    const outs = Object.fromEntries([...this.outs].filter(([, o]) => o.until > now));
+    const refused = Object.fromEntries(this.refusals);
+    // not fatal
+    saveJsonSoon(this.file, { entries: Object.fromEntries(this.entries), ...(Object.keys(holds).length ? { holds } : {}), ...(Object.keys(outs).length ? { outs } : {}), ...(Object.keys(refused).length ? { refused } : {}) } satisfies UsageFile);
   }
 }

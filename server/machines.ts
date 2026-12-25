@@ -9,7 +9,7 @@ import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
-import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokens, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
+import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokensCached, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
 import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLimits } from './machineJoin.ts';
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
@@ -229,7 +229,7 @@ const START_COUNT_MS = 5 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
-const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}`;
+const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number, mayReturn: string[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}${mayReturn.length ? `|back ${mayReturn.join(',')}` : ''}`;
 
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
@@ -675,6 +675,8 @@ export class MachineManager {
   hooks?: MachineHooks;
   /** w10895: a machine's limit on light agent folders while they are retired there, for its daemon's clean-up. */
   lightLimit?: (m: Machine) => number | undefined;
+  /** w11174: those of these sessions that a coming build paused (server/buildPlans.ts). */
+  buildPaused?: (ids: string[]) => string[];
   /** The attachment store (docs/attachments.md): what daemons may fetch, granted as files are sent to their agents. */
   attachments?: AttachmentStore;
   /** `hash`: the credential hash the link authenticated with (or the portal re-issued since, register): dropRevoked compares it. */
@@ -1748,10 +1750,12 @@ export class MachineManager {
 
   /** The bench_priorities message for one machine: its workers' priorities, whether it hosts one worker, its timed-run refusal (w1861) and its active work settings (w9771). */
   benchPrioritiesMsg(id: string, sessions: Record<string, BenchPriority>): Extract<ToDaemon, { type: 'bench_priorities' }> {
-    const no = this.noTimedRuns(id);
+    // w11267: noNewHeavyWork steers this portal's own starts only. The daemon writes this message to a file that the daemons of
+    // other projects on that computer read too, so neither the setting nor a timed-run refusal it causes is sent.
+    const no = this.noTimedRuns(id, true);
     const play = this.personPlayFor?.(id);
     const ask = this.timedAskFor?.(id);
-    const bars = workBarsOf(id);
+    const { noNewHeavyWork: _own, ...bars } = workBarsOf(id);
     return { type: 'bench_priorities', sessions, singleWorker: this.singleWorker(id), ...(no ? { noTimedRuns: no } : {}), ...(ask ? { timedAsk: ask } : {}), ...(play ? { personPlay: play } : {}), ...(Object.keys(bars).length ? { workBars: bars } : {}) };
   }
 
@@ -1759,11 +1763,12 @@ export class MachineManager {
    * Why a machine takes no timed runs and where they go instead (w1861, noTimedRunsOf): the other machines with sandboxes
    * that take them, online first. Undefined when it takes them.
    */
-  noTimedRuns(id: string): NoTimedRuns | undefined {
+  noTimedRuns(id: string, forDaemon = false): NoTimedRuns | undefined {
     const m = this.store.machines.get(id);
     // w1894: no timed leg starts while a person plays there (it would time their game, and its turn would close nothing new)
     const play = this.personPlayOf(id);
-    const bar = kindBarOf(id, 'timed');
+    const timedBar = kindBarOf(id, 'timed');
+    const bar = forDaemon && timedBar?.key === 'noNewHeavyWork' ? undefined : timedBar;
     const why = (m && noTimedRunsOf(m)) || (bar ? `it ${settingSays(bar.key)}: ${bar.why}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
     if (!why) return undefined;
     const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !kindBarOf(o, 'timed'));
@@ -2838,7 +2843,7 @@ export class MachineManager {
   }
 
   private tokens(): Record<string, string> {
-    return readMachineTokens(this.tokensFile);
+    return readMachineTokensCached(this.tokensFile);
   }
 
   /**
@@ -3661,9 +3666,9 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const { ids: resumable, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    const { ids: resumable, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -3680,7 +3685,22 @@ export class MachineManager {
     const owners = this.ownersOfMachine(m, index);
     const ffuQueued = this.ffuQueuedFor(m.id, index);
     const lightLimit = this.lightLimit?.(m);
-    return { ids, wakes, owners, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit) };
+    const mayReturn = this.mayReturnOf(m);
+    return { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit, mayReturn) };
+  }
+
+  /**
+   * w11174: a machine's sessions that may start again though no open request or check-in names them: a standing agent
+   * between runs, one with a message queued, parked on its pool or not yet shown to have arrived, one a dropped daemon or
+   * a dead host cut off mid-turn, one a build paused. Its daemon ends no program of these (machine/leftovers.ts nodePass).
+   */
+  private mayReturnOf(m: Machine): string[] {
+    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...(this.cutOff.get(m.id)?.sessions ?? []), ...(this.buildPaused?.(m.sessionIds) ?? [])]);
+    const back = (id: string): boolean => {
+      const i = this.store.sessions.get(id);
+      return !!i && (i.kind === 'standing' || waiting.has(id) || this.sessions.hasQueued(id) || !!i.heldSince || (!!i.turnOpenSince && !i.stoppedOnPurpose && !['starting', 'running', 'idle'].includes(i.status)));
+    };
+    return m.sessionIds.filter(back).sort();
   }
 
   /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */
@@ -3743,10 +3763,10 @@ export class MachineManager {
       const m = this.store.machines.get(id);
       if (!m) continue;
       index ??= resumableIndex(this.store.work.values());
-      const { ids, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
+      const { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
-      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
+      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
     }
   }
 
@@ -4855,12 +4875,13 @@ export class MachineManager {
    * Delete a light agent folder (w5924). Its daemon refuses while an agent runs in it, and while a git repository in it holds
    * work its remotes lack (uncommitted or untracked files, unpushed commits, a stash), unless `force` (a person's word). `retire`: its worker still has open work (w10659).
    * `saves` (w10896): its workers are finished, so it refuses everything unsaved, except in the state `cleared` marks.
+   * `loose` (w10897): the one waiting worker whose temp folder takes the files outside every repository.
    */
-  async deleteLightFolder(machineId: string, id: string, force = false, retire = false, saves?: { over: true | 'warn'; cleared?: string }): Promise<string> {
+  async deleteLightFolder(machineId: string, id: string, force = false, retire = false, saves?: { over: true | 'warn'; cleared?: string }, loose?: { session: string; mode: 'warn' | 'on' }): Promise<string> {
     const m = this.requireSandboxDaemon(machineId);
     const sb = this.requireSandbox(m.id, id);
     if (sb.kind !== 'light') throw new Error(`${m.id}/${id} is a game sandbox, not a light folder: delete_sandbox deletes game sandboxes`);
-    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true } : {}), ...(saves ? { over: saves.over, ...(saves.cleared ? { saved: saves.cleared } : {}) } : {}) }, 10 * 60_000);
+    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true, ...(loose ? { looseFor: loose.session, loose: loose.mode } : {}) } : {}), ...(saves ? { over: saves.over, ...(saves.cleared ? { saved: saves.cleared } : {}) } : {}) }, 10 * 60_000);
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id || s.createdAt !== sb.createdAt);
     this.store.putMachine(m);
     return text;

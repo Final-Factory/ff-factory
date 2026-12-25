@@ -6,7 +6,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
 import { PORTAL_ENTRY } from '../shared/masterRoute.ts';
-import { checkObject, readJsonCached, readJsonDurable, statKey, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { fileKey } from './fileStamps.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -401,7 +402,7 @@ export function cellIdProblem(id: string, opts?: { allowFinalFactory?: boolean }
   return undefined;
 }
 
-/** The cell secrets read, by file, with the file's statKey when read. */
+/** The cell secrets read, by file, with the file's fileKey when read. */
 const secretReads = new Map<string, { key: string; value: string }>();
 
 /** A cell secret: 32 random bytes as 64 hex digits (§3.3). */
@@ -417,12 +418,12 @@ export function cellSecret(secretsDir: string, id: string): string {
   const file = path.join(dir, id);
   const read = () => {
     // Read for every request the hub proxies: read again only when the file changed (S2a review L7).
-    const key = statKey(file);
+    const key = fileKey(file);
     const hit = secretReads.get(file);
     if (hit && hit.key === key) return hit.value;
     const s = fs.readFileSync(file, 'utf8').trim();
     if (!CELL_SECRET.test(s)) throw new Error(`${file} is not a cell secret (64 hex digits)`);
-    if (statKey(file) === key) secretReads.set(file, { key, value: s });
+    if (fileKey(file) === key) secretReads.set(file, { key, value: s });
     return s;
   };
   try {

@@ -198,3 +198,11 @@ test('w2417: a worker reads the requests its own wait or waited on (a request ga
   assert.match(readWork(items, ME, {}, new Map()), /They wait or waited on: w31, w32, w33, w34\./);
   assert.throws(() => readWork(items, ME, { id: 'w35' }, new Map()), /w35 is outside what you may read: .*the ones they wait or waited on \(w31, w32, w33, w34\)/);
 });
+
+test('w10758: a blocked request shows what the last look at its CI said', () => {
+  const at = new Date(T0).toISOString();
+  const read = { at, text: 'green; held for a pair test; do not merge it by hand' };
+  const w = item('w10', { sessionIds: [ME], status: 'blocked', blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3453', what: 'CI', by: 'worker s1', at, read } });
+  const out = readWork([w], ME, { id: 'w10' }, NO_LIVE);
+  assert.match(JSON.stringify(out), /Last CI read: Final-Factory\/ffu#3453 \(2026-10-07 12:00\): green; held for a pair test; do not merge it by hand/);
+});

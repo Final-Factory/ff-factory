@@ -264,7 +264,7 @@ import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
 import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
-import { nodeOrphanMode, readCiMarks } from './nodeOrphans.ts';
+import { cgroupOf, nodeOrphanMode, readCiMarks, scopeSession } from './nodeOrphans.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
 import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
@@ -1448,6 +1448,8 @@ export class Daemon {
   private resumable = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
   private owners?: Record<string, SessionOwner>;
+  /** w11174: sessions that may start again though no request or check-in names them; undefined: this portal does not say. */
+  private mayReturn?: Set<string>;
   /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
@@ -1935,7 +1937,9 @@ export class Daemon {
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
-      ownSession: () => process.env.FF_SESSION_ID,
+      // A daemon someone started from an agent's shell sits in that agent's scope, and so does what it starts.
+      ownSession: () => (platform === 'linux' ? scopeSession(cgroupOf(process.pid)) : undefined) ?? process.env.FF_SESSION_ID,
+      notClosed: (id) => this.sessionNotClosed(id),
       pauseEnds: () => this.pauseStop.endsNow(),
       ...leftoverDeps,
     });
@@ -3741,6 +3745,25 @@ export class Daemon {
       return !!w && this.sessionClosed(w.id);
     });
     this.closedKeptLog.note('failed', perWorkerFolder(closed, temps), "a closed worker's folder, not removed:", false);
+  }
+
+  /**
+   * w11174: why worker `id` may still come back to what it left running, or undefined once its work is closed. Stricter than
+   * sessionClosed, for ending programs: only on the portal's word over a link that is up now, and with no check-in, queued
+   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run.
+   */
+  private sessionNotClosed(id: string): string | undefined {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
+    if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
+    if (this.sessionLive(id)) return 'it runs';
+    if (this.owners[id]) return 'it is on a request that is not closed';
+    if (this.resumable.has(id)) return 'a request still waits for it';
+    if (this.wakes.has(id)) return 'it has a check-in set';
+    if (this.mayReturn.has(id)) return 'it may be started again (a queued message, a standing agent, a cut-off turn or a build that paused it)';
+    const host = path.join(this.hostsRoot, id);
+    if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
+    if (this.hosted && fs.existsSync(host) && hostLook(host) !== 'gone') return 'its agent host may still run';
+    return undefined;
   }
 
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
@@ -9669,6 +9692,7 @@ export class Daemon {
         this.resumable = new Set(msg.sessionIds);
         this.lightLimit = msg.lightLimit;
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
+        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
@@ -9683,6 +9707,7 @@ export class Daemon {
         this.lightLimit = msg.lightLimit;
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
+        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
@@ -9930,7 +9955,7 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
             }));

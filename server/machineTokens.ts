@@ -1,7 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkStringMap, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkStringMap, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { forgetKey } from './fileStamps.ts';
 
 /**
  * Each machine's credential (its enrollment credential, docs/vault.md section 3, and docs/machines.md "Auth"): a 256-bit
@@ -74,10 +75,13 @@ export function writeJsonOwned(file: string, value: unknown, owner?: string, gen
     fs.closeSync(fd);
   }
   fs.renameSync(tmp, file);
+  forgetKey(file);
 }
 
 /** Where each machine's credential hash is kept. */
 export const machineTokensFile = (dataDir: string) => path.join(dataDir, 'machine-tokens.json');
+/** The same for a check with every heartbeat and connect (w11167): read again only when the file changed. */
+export const readMachineTokensCached = (file: string) => readJsonCached<Record<string, string>>(file, { check: checkStringMap, mode: 0o600 }) ?? {};
 export const readMachineTokens = (file: string) => readJsonDurable<Record<string, string>>(file, { check: checkStringMap, mode: 0o600 }) ?? {};
 
 /**
