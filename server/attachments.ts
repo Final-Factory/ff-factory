@@ -7,7 +7,8 @@ import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
-import { isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { isObject, readJsonDurable, type Check } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -283,7 +284,8 @@ export class AttachmentStore {
     const { kind, mediaType } = meta.publishedPlayer ? PLAYER_KIND : attachmentKind(meta.name);
     const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), ...(meta.publishedPlayer ? { publishedPlayer: true as const } : {}), createdAt: now, lastUsedAt: now };
     this.records.set(rec.id, rec);
-    this.save();
+    // Wait until index.json carries the new record on disk before returning its attachment id (w11383).
+    await this.save();
     return rec;
   }
 
@@ -405,7 +407,7 @@ export class AttachmentStore {
         changed = true;
       }
     }
-    if (changed) this.save();
+    if (changed) void this.save();
   }
 
   // ---------------------------------------------------------------- handing out
@@ -448,6 +450,12 @@ export class AttachmentStore {
    */
   prune(listed = this.listNow()): { records: number; blobs: number; partials: number } {
     const now = this.now();
+    const records = this.pruneRecords(now);
+    if (records) void this.save();
+    return { records, ...this.pruneFiles(listed, now) };
+  }
+
+  private pruneRecords(now: number): number {
     const days = this.settings.retentionDays;
     let records = 0;
     if (days > 0) {
@@ -460,8 +468,11 @@ export class AttachmentStore {
           records++;
         }
       }
-      if (records) this.save();
     }
+    return records;
+  }
+
+  private pruneFiles(listed: Listed, now: number): { blobs: number; partials: number } {
     const wanted = new Set([...this.records.values()].map((r) => r.sha256));
     let blobs = 0;
     for (const [sub, names] of listed.blobs) {
@@ -487,7 +498,7 @@ export class AttachmentStore {
       for (const [id, until] of g) if (until <= now) g.delete(id);
       if (!g.size) this.grants.delete(m);
     }
-    return { records, blobs, partials };
+    return { blobs, partials };
   }
 
   private listNow(): Listed {
@@ -499,14 +510,19 @@ export class AttachmentStore {
     const names = (dir: string) => fs.promises.readdir(dir).catch((): string[] => []);
     const blobs: Listed['blobs'] = [];
     for (const sub of await names(this.blobDir)) blobs.push([sub, await names(path.join(this.blobDir, sub))]);
-    return this.prune({ blobs, partials: await names(this.partialDir) });
+    const listed: Listed = { blobs, partials: await names(this.partialDir) };
+    const now = this.now();
+    const records = this.pruneRecords(now);
+    // Wait until index.json drops expired records on disk before deleting unreferenced blobs (w11383).
+    if (records) await this.save();
+    return { records, ...this.pruneFiles(listed, now) };
   }
 
   /** Drop these records now (w1946: a timed run's pieces after a few days unused); their files go at the next prune. */
   forget(ids: string[]) {
     let gone = 0;
     for (const id of ids) if (this.records.delete(id)) gone++;
-    if (gone) this.save();
+    if (gone) void this.save();
   }
 
   /** Everything stored: the count and the bytes on disk (system_status). */
@@ -546,8 +562,10 @@ export class AttachmentStore {
     return path.join(this.partialDir, `${uploadId}.json`);
   }
 
-  private save() {
-    writeJsonDurable(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+  private save(): Promise<void> {
+    return fileWrites.writeJson(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 }).catch((e: Error) => {
+      console.warn('attachments: could not save index:', e.message);
+    });
   }
 }
 

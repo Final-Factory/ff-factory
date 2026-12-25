@@ -15,8 +15,10 @@ export const LOOP_BEAT_MS = 1000;
  * for more than about a second (w2044, CONTRIBUTING.md "Performance"), so a block at the target is seen, not only one twice it.
  */
 export const LOOP_STALL_LOG_MS = 1000;
-/** w11383: a block at least this long logs process CPU, major faults, context switches and Linux PSI over the block. */
+/** w11383: a block at least this long logs process CPU, major faults, context switches, Linux PSI and top disk I/O processes. */
 export const LOOP_DIAG_MS = 5000;
+/** w11383: how often to refresh the Linux /proc/<pid>/io baseline asynchronously (off the hot 1 s beat). */
+const PROC_IO_SAMPLE_MS = 10_000;
 /** How often the watch says how the loop did, stall or not: "event loop: worst block 0.2 s in the last 10 min" (w2044). */
 export const LOOP_SUMMARY_MS = 10 * 60_000;
 /** At most one stall line in this long; the longest one in between is in it. */
@@ -212,8 +214,126 @@ export function readBlockResources(): BlockResourceSnapshot {
   };
 }
 
+export type ProcIoEntry = { pid: number; comm: string; readBytes: number; writeBytes: number };
+export type ProcIoSnapshot = { at: number; procs: Map<number, ProcIoEntry>; unreadable: number };
+
+/** Parse Linux /proc/<pid>/io storage-layer read_bytes and write_bytes counters. */
+export function parseProcIo(text: string): { readBytes: number; writeBytes: number } | undefined {
+  let readBytes: number | undefined;
+  let writeBytes: number | undefined;
+  for (const line of text.split('\n')) {
+    const m = /^(read_bytes|write_bytes):\s*(\d+)/.exec(line);
+    if (!m) continue;
+    const v = Number(m[2]);
+    if (!Number.isFinite(v)) continue;
+    if (m[1] === 'read_bytes') readBytes = v;
+    else writeBytes = v;
+  }
+  return readBytes === undefined && writeBytes === undefined ? undefined : { readBytes: readBytes ?? 0, writeBytes: writeBytes ?? 0 };
+}
+
+/** Synchronous /proc/<pid>/io scan (Linux procfs in RAM); called only after a >= LOOP_DIAG_MS block. */
+export function readLinuxProcIoSync(now = Date.now()): ProcIoSnapshot | undefined {
+  if (process.platform !== 'linux') return undefined;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return undefined;
+  }
+  const procs = new Map<number, ProcIoEntry>();
+  let unreadable = 0;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    let ioText: string;
+    try {
+      ioText = fs.readFileSync(`/proc/${name}/io`, 'utf8');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') unreadable++;
+      continue;
+    }
+    const io = parseProcIo(ioText);
+    if (!io) continue;
+    let comm = '?';
+    try {
+      comm = fs.readFileSync(`/proc/${name}/comm`, 'utf8').trim() || '?';
+    } catch {
+      // process may have exited
+    }
+    procs.set(pid, { pid, comm, readBytes: io.readBytes, writeBytes: io.writeBytes });
+  }
+  return { at: now, procs, unreadable };
+}
+
+/** Asynchronous /proc/<pid>/io scan for the periodic 10 s baseline (zero sync syscalls on the event loop). */
+export async function readLinuxProcIoAsync(now = Date.now()): Promise<ProcIoSnapshot | undefined> {
+  if (process.platform !== 'linux') return undefined;
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir('/proc');
+  } catch {
+    return undefined;
+  }
+  const procs = new Map<number, ProcIoEntry>();
+  let unreadable = 0;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    let ioText: string;
+    try {
+      ioText = await fs.promises.readFile(`/proc/${name}/io`, 'utf8');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'EACCES' || code === 'EPERM') unreadable++;
+      continue;
+    }
+    const io = parseProcIo(ioText);
+    if (!io) continue;
+    let comm = '?';
+    try {
+      comm = (await fs.promises.readFile(`/proc/${name}/comm`, 'utf8')).trim() || '?';
+    } catch {
+      // process may have exited
+    }
+    procs.set(pid, { pid, comm, readBytes: io.readBytes, writeBytes: io.writeBytes });
+  }
+  return { at: now, procs, unreadable };
+}
+
+function formatBytesShort(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+/** Name the processes with the most storage-layer disk reads + writes between two /proc/<pid>/io snapshots (w11383). */
+export function formatTopDiskIo(before: ProcIoSnapshot, after: ProcIoSnapshot, max = 3): string {
+  const deltas: { pid: number; comm: string; readBytes: number; writeBytes: number; total: number }[] = [];
+  for (const a of after.procs.values()) {
+    const b = before.procs.get(a.pid);
+    const same = b && b.comm === a.comm;
+    const readBytes = Math.max(0, a.readBytes - (same ? b.readBytes : 0));
+    const writeBytes = Math.max(0, a.writeBytes - (same ? b.writeBytes : 0));
+    const total = readBytes + writeBytes;
+    if (total > 0) deltas.push({ pid: a.pid, comm: a.comm, readBytes, writeBytes, total });
+  }
+  deltas.sort((x, y) => y.total - x.total || x.pid - y.pid);
+  const dtS = Math.max(0, (after.at - before.at) / 1000).toFixed(1);
+  const top = deltas.slice(0, max).map((d) => `${d.comm}(${d.pid}) R ${formatBytesShort(d.readBytes)}/W ${formatBytesShort(d.writeBytes)}`);
+  const unreadable = after.unreadable > 0 ? ` (+${after.unreadable} unreadable)` : '';
+  return `; disk I/O (${dtS} s): ${top.length ? top.join(', ') : 'none'}${unreadable}`;
+}
+
 /** Format the process and host pressure deltas across a long block (>= LOOP_DIAG_MS, w11383). */
-export function formatBlockResources(lagMs: number, before: BlockResourceSnapshot, after: BlockResourceSnapshot): string {
+export function formatBlockResources(
+  lagMs: number,
+  before: BlockResourceSnapshot,
+  after: BlockResourceSnapshot,
+  beforeIo?: ProcIoSnapshot,
+  afterIo?: ProcIoSnapshot,
+): string {
   const userS = Math.max(0, after.userCpuUs - before.userCpuUs) / 1e6;
   const sysS = Math.max(0, after.sysCpuUs - before.sysCpuUs) / 1e6;
   const majflt = Math.max(0, after.majorFaults - before.majorFaults);
@@ -229,7 +349,8 @@ export function formatBlockResources(lagMs: number, before: BlockResourceSnapsho
     psiParts.push(`${key} some ${someMs} ms${full}`);
   }
   const psi = psiParts.length ? `; PSI ${psiParts.join(', ')}` : '';
-  return `event loop: resources over ${(lagMs / 1000).toFixed(1)} s block: user ${userS.toFixed(2)} s, sys ${sysS.toFixed(2)} s, majflt ${majflt}, ctx ${vctx} vol/${ictx} invol${psi}`;
+  const diskIo = beforeIo && afterIo ? formatTopDiskIo(beforeIo, afterIo) : '';
+  return `event loop: resources over ${(lagMs / 1000).toFixed(1)} s block: user ${userS.toFixed(2)} s, sys ${sysS.toFixed(2)} s, majflt ${majflt}, ctx ${vctx} vol/${ictx} invol${psi}${diskIo}`;
 }
 
 export class LoopWatch {
@@ -254,16 +375,47 @@ export class LoopWatch {
   /** w11383: cheap per-beat OS resource snapshot, diffed when a block is at least LOOP_DIAG_MS. */
   private readonly sampleResources?: () => BlockResourceSnapshot | undefined;
   private lastResources?: BlockResourceSnapshot;
+  /** w11383: per-process disk I/O baseline (async every 10 s on Linux, or injected in tests), diffed on >= LOOP_DIAG_MS blocks. */
+  private readonly sampleProcIo?: (() => ProcIoSnapshot | undefined) | null;
+  private procIoTimer?: NodeJS.Timeout;
+  private procIoInFlight = false;
+  private prevProcIo?: ProcIoSnapshot;
+  private lastProcIo?: ProcIoSnapshot;
 
-  constructor(o: { now?: () => number; log?: (line: string) => void; who?: string; stallLogMs?: number; sampleResources?: (() => BlockResourceSnapshot | undefined) | null } = {}) {
+  constructor(
+    o: {
+      now?: () => number;
+      log?: (line: string) => void;
+      who?: string;
+      stallLogMs?: number;
+      sampleResources?: (() => BlockResourceSnapshot | undefined) | null;
+      sampleProcIo?: (() => ProcIoSnapshot | undefined) | null;
+    } = {},
+  ) {
     this.now = o.now ?? Date.now;
     this.log = o.log ?? ((l) => console.warn(l));
     this.who = o.who ?? 'the portal';
     this.stallLogMs = o.stallLogMs ?? LOOP_STALL_LOG_MS;
     this.sampleResources = o.sampleResources === null ? undefined : (o.sampleResources ?? readBlockResources);
+    this.sampleProcIo = o.sampleProcIo;
     this.last = this.now();
     this.summaryFrom = this.last;
     this.lastResources = this.sampleResources?.();
+    if (typeof this.sampleProcIo === 'function') this.lastProcIo = this.sampleProcIo();
+  }
+
+  private refreshProcIo() {
+    if (this.procIoInFlight || process.platform !== 'linux') return;
+    this.procIoInFlight = true;
+    void readLinuxProcIoAsync(this.now())
+      .then((snap) => {
+        if (!snap) return;
+        this.prevProcIo = this.lastProcIo;
+        this.lastProcIo = snap;
+      })
+      .finally(() => {
+        this.procIoInFlight = false;
+      });
   }
 
   start() {
@@ -271,6 +423,11 @@ export class LoopWatch {
     this.lastResources = this.sampleResources?.();
     this.timer = setInterval(() => this.beat(), LOOP_BEAT_MS);
     this.timer.unref();
+    if (this.sampleProcIo === undefined && process.platform === 'linux') {
+      this.refreshProcIo();
+      this.procIoTimer = setInterval(() => this.refreshProcIo(), PROC_IO_SAMPLE_MS);
+      this.procIoTimer.unref();
+    }
     return this;
   }
 
@@ -284,11 +441,15 @@ export class LoopWatch {
     this.log(`startup: ${((now - this.last) / 1000).toFixed(1)} s from the loop watch to listening (w3855)`);
     this.last = now;
     this.lastResources = this.sampleResources?.();
+    if (typeof this.sampleProcIo === 'function') this.lastProcIo = this.sampleProcIo();
+    else if (this.sampleProcIo === undefined && process.platform === 'linux') this.refreshProcIo();
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    if (this.procIoTimer) clearInterval(this.procIoTimer);
+    this.procIoTimer = undefined;
   }
 
   /** One beat (the timer's, or a test's). */
@@ -300,7 +461,17 @@ export class LoopWatch {
     const curResources = this.sampleResources?.();
     this.lastResources = curResources;
     if (lag >= LOOP_DIAG_MS && prevResources && curResources) {
-      this.log(formatBlockResources(lag, prevResources, curResources));
+      let beforeIo: ProcIoSnapshot | undefined;
+      let afterIo: ProcIoSnapshot | undefined;
+      if (this.sampleProcIo !== null) {
+        beforeIo = this.lastProcIo && now - this.lastProcIo.at >= lag ? this.lastProcIo : (this.prevProcIo ?? this.lastProcIo);
+        afterIo = typeof this.sampleProcIo === 'function' ? this.sampleProcIo() : readLinuxProcIoSync(now);
+        if (afterIo) {
+          this.prevProcIo = this.lastProcIo;
+          this.lastProcIo = afterIo;
+        }
+      }
+      this.log(formatBlockResources(lag, prevResources, curResources, beforeIo, afterIo));
     }
     if (lag > 0) this.lags.push([now, lag]);
     while (this.lags.length && now - this.lags[0][0] > LAG_WINDOW_MS) this.lags.shift();

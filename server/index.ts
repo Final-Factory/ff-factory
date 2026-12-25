@@ -5256,6 +5256,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   flushSessionRevs();
   spend.flush();
   usage.flush();
+  fileWrites.settleSync();
   process.exit(0);
 }
 
@@ -6677,10 +6678,13 @@ setTimeout(() => {
       writeResumeFile(cfg.dataDir, { ...f, reason: pending.reason, update: true });
       fs.writeFileSync(path.join(cfg.dataDir, 'update.request'), new Date().toISOString());
       closePageSocketsForRestart();
+      max.close();
+      intake.close();
       store.flush();
       flushSessionRevs();
       spend.flush();
       usage.flush();
+      fileWrites.settleSync();
       process.exit(0);
     }
     agents.resumeAfterRestart(f, cutOff, { head: appHead(), version: appVersion().version }, notes);

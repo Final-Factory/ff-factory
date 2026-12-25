@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { ROLLOUT_LIMITS, linkReportSummary } from './machineRollout.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { MACHINE_ID } from './machineTokens.ts';
@@ -209,11 +210,9 @@ export class CellMachineUpdates {
 
   private save() {
     if (!this.file) return;
-    try {
-      writeJsonDurable(this.file, [...this.jobs.values()], { generations: 0 });
-    } catch (e) {
-      this.d.log(`cell ${this.d.project}: could not save machine update jobs: ${(e as Error).message}`);
-    }
+    saveJsonSoon(this.file, [...this.jobs.values()], { generations: 0 }, (e) => {
+      this.d.log(`cell ${this.d.project}: could not save machine update jobs: ${e.message}`);
+    });
   }
 
   /** Handle POST /internal/machine-update. Validates synchronously and starts the async job. */

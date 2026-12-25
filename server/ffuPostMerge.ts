@@ -36,7 +36,8 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import type { Identity } from './identity.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
@@ -303,16 +304,15 @@ export class FfuPostMergeWatch {
     setImmediate(() => void this.tick());
   }
 
-  private save() {
-    this.data.seen = this.data.seen.slice(-KEEP_SEEN);
-    this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
-    this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('ffu post-merge: could not save its state:', (e as Error).message);
-    }
+  private save(): Promise<void> {
+    if (this.data.seen.length > KEEP_SEEN) this.data.seen.splice(0, this.data.seen.length - KEEP_SEEN);
+    const noticed = (this.data.noticed ??= []);
+    if (noticed.length > KEEP_NOTICED) noticed.splice(0, noticed.length - KEEP_NOTICED);
+    const rerunJobs = (this.data.rerunJobs ??= []);
+    if (rerunJobs.length > KEEP_SEEN) rerunJobs.splice(0, rerunJobs.length - KEEP_SEEN);
+    return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
+      console.warn('ffu post-merge: could not save its state:', e.message);
+    });
   }
 
   /** What one look did, a line each (for the tests and the log). */
@@ -419,9 +419,9 @@ export class FfuPostMergeWatch {
       }
       if (!(await this.route(s, run, verdict, did))) continue;
       this.markSeen(run);
-      this.save();
+      await this.save();
     }
-    this.save();
+    await this.save();
   }
 
   /** Tells whoever the verdict needs; false when that could not be settled yet (a pull request read failed). */
@@ -605,7 +605,7 @@ export class FfuPostMergeWatch {
           console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
           noticed.push(key);
           did.push(`run ${run.id}: cancelled, nobody told`);
-          this.save();
+          await this.save();
         }
         continue;
       }
@@ -637,7 +637,7 @@ export class FfuPostMergeWatch {
           console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): cancelled (no red-main alarm, no bisect)${run.url ? ` Run: ${run.url}` : ''}`);
           noticed.push(key);
           did.push(`run ${run.id}: cancelled, nobody told`);
-          this.save();
+          await this.save();
         }
         continue;
       }
@@ -651,11 +651,16 @@ export class FfuPostMergeWatch {
         for (const { job: j } of infraKills) {
           const attempt = j.runAttempt ?? run.attempt;
           if (j.id && attempt === 1 && !rerunJobs.includes(j.id) && this.gh.rerunJob) {
+            // Wait until the rerun guard is on disk before asking GitHub to rerun the job (w11383).
+            rerunJobs.push(j.id);
+            await this.save();
             try {
               await this.gh.rerunJob(s.repo, j.id);
-              rerunJobs.push(j.id);
               rerunIds.push(j.id);
             } catch (e) {
+              const idx = rerunJobs.lastIndexOf(j.id);
+              if (idx >= 0) rerunJobs.splice(idx, 1);
+              await this.save();
               refused = true;
               console.warn(`ffu post-merge: run ${run.id} job ${j.id}: automatic infra rerun failed: ${(e as Error).message}`);
             }
@@ -685,7 +690,7 @@ export class FfuPostMergeWatch {
         console.log(`ffu post-merge: run ${run.id} (${short(run.sha)}): infrastructure failure (${summary}); no red-main alarm, no bisect${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
         noticed.push(key);
         did.push(`run ${run.id}: infrastructure failure (${infraKills.map((x) => cleanLine(x.job.name, 60)).join(', ')}), no red alarm${rerunIds.length ? `, reran job ${rerunIds.join(', ')}` : ''}`);
-        this.save();
+        await this.save();
         continue;
       }
       const first = realRed[0]!;
@@ -702,7 +707,7 @@ export class FfuPostMergeWatch {
       noticed.push(key);
       this.dueFrom(run);
       did.push(`run ${run.id}: red notice to ${to.map((r) => r.userId).join(', ')}`);
-      this.save();
+      await this.save();
     }
   }
 
@@ -728,7 +733,7 @@ export class FfuPostMergeWatch {
     const until = Math.max(Date.parse(r.createdAt) + CULPRIT_DUE_MS, Date.parse(r.updatedAt) + CULPRIT_LATE_MS);
     if (!Number.isFinite(until) || until <= (this.data.culpritDueUntil ?? 0)) return;
     this.data.culpritDueUntil = until;
-    this.save();
+    void this.save();
   }
 
   /** The ops people (OPS_PEOPLE, else the system payer): their orchestrators hear that a person must look. */
