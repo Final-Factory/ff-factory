@@ -174,7 +174,7 @@ import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shar
 import { isDecision, isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
-import { DECISIONS, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
+import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, heavyBarredFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { SymbolOwners } from './symbolOwners.ts';
@@ -816,11 +816,19 @@ type PairPlan = Map<string, { pair: WorkItem; short?: string }>;
  * into the old sandbox's Inbox only, so the moved text names each by id for fetch_attachment on the new computer.
  */
 /**
- * w6047: a gate resume or a check-in, the old worker's own wait (never a person's answer or note sent as one, personsResume,
- * w2495). A move drops one whose request has no worker to wait any more; everything else it holds is delivered somewhere.
+ * w6047, w11361: a gate resume, a check-in, or an old-worker-only system notice (a finished background-task notice or a
+ * restart notice carrying no unanswered messages) — the old worker's own wait (never a person's answer or note sent as
+ * one, personsResume, w2495). A move drops one whose request has no worker to wait any more; everything else it holds is
+ * delivered somewhere.
  */
 export function ownWait(m: QueuedSend | undefined): boolean {
-  return !!m && !personsResume(m) && (!!m.resumeOf || /^\[wake_me\]/.test(m.text));
+  if (!m || personsResume(m)) return false;
+  if (m.resumeOf || /^\[wake_me\b/.test(m.text)) return true;
+  if (m.from !== 'system') return false;
+  const trimmed = m.text.trim();
+  if (/^<task-notification>/i.test(trimmed) || /^\[background[- ]task\b/i.test(trimmed)) return true;
+  if (/^(?:The app restarted |.*\. The app is back and resumes you now\.)/.test(trimmed) && !/Messages you had not answered yet/.test(trimmed)) return true;
+  return false;
 }
 
 export function movedText(q: Pick<QueuedSend, 'text' | 'attachments'>): string {
@@ -2897,7 +2905,7 @@ export class Agents {
     const cleared = dataDirClearedText(v.commit, v.commits.slice(1));
     const { legacyData: was, ...rest } = now.pair;
     now.pair = { ...rest, dataDirChecked: cleared };
-    now.log = [...now.log, logLine(new Date(), `${by}: ${cleared}; it was marked "${clip(was ?? '', 120)}"`)].slice(-40);
+    now.log = appendWorkLog(now.log, new Date(), `${by}: ${cleared}; it was marked "${clip(was ?? '', 120)}"`);
     this.store.putWork(now);
     if (now !== w) w.pair = now.pair;
     return true;
@@ -6457,6 +6465,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private readonly retireAgain = new Map<string, string>();
   /** w2046: the last stay or wait reason journalled for a worker whose resume did not move, so each is logged once. */
   private readonly roomKept = new Map<string, string>();
+  /** w11361: per-message/request refusal log keys already recorded by leaveToOwners, so a refusal is logged at most once per message. */
+  private readonly leaveLogged = new Set<string>();
   /** w5260: released urgent or frantic workers whose resume found no computer to move to: their resume may pre-empt at a safe point (PlaceAgainDeps.resumePreempt). */
   private readonly roomStuck = new Map<string, string>();
   /** w5942: each request's last move and the computers whose daemon refused a start at its cap, so a request moves at most once per wait. */
@@ -6731,7 +6741,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (this.roomMoving.has(info.id) || this.timedMoving.has(info.id)) return undefined;
     const m = info.machineId!.toLowerCase();
     const { reqs: all, owned, gone } = this.movableWorkOf(info);
-    if (owned.length || gone.length) this.unmemoized(() => this.leaveToOwners(info, owned, gone, hold, !all.length));
+    if (owned.length || gone.length) this.unmemoized(() => this.leaveToOwners(info, owned, gone, hold, !all.length, q));
+    if (q && !all.length && (owned.length || gone.length)) {
+      // w2411, w11361: settle the queued message once so it is not retried on every queue pass.
+      this.timedRuns?.dropped(q.uuid);
+      return true;
+    }
     const pinned = all.filter((w) => namesMachine(this.pinOf(w)?.ids, m));
     for (const w of pinned) this.orchestrators.awayKeptNotice(w, m, a.line, this.pinOf(w)!.why, info.id);
     const reqs = all.filter((w) => !pinned.includes(w));
@@ -7005,10 +7020,21 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private leaveToOwners(info: SessionInfo, owned: WorkItem[], gone: WorkItem[], hold: string, all: boolean, q?: QueuedSend) {
     const at = `${info.machineId}/${info.machineSandbox}`;
+    const msgKey = q ? `q:${q.uuid}` : `s:${info.id}`;
     for (const w of owned) this.orchestrators.moveOff(w, info.id, `not moved (w2079): ${this.otherWorkerOn(w, info, true)}, so no moved copy starts (${hold})`);
-    for (const w of gone) this.orchestrators.noteMove(w.id, `a message for its old worker ${info.id} on ${at} did not move it again (w2079): it was moved off ${w.movedOff![info.id]}`);
+    const goneToLog: WorkItem[] = [];
+    for (const w of gone) {
+      const k = `${msgKey}:${w.id}`;
+      if (this.leaveLogged.has(k)) continue;
+      this.leaveLogged.add(k);
+      if (this.leaveLogged.size > 5000) this.leaveLogged.clear();
+      goneToLog.push(w);
+      this.orchestrators.noteMove(w.id, `a message for its old worker ${info.id} on ${at} did not move it again (w2079): it was moved off ${w.movedOff![info.id]}`);
+    }
     const ids = [...owned, ...gone].map((w) => w.id).join(', ');
-    console.log(`room move: worker ${info.id} on ${at} (${ids}) not moved (w2079): ${[...owned.map((w) => `${w.id}: ${this.otherWorkerOn(w, info, true)}`), ...gone.map((w) => `${w.id}: moved off it already`)].join('; ')}`);
+    if (owned.length || goneToLog.length) {
+      console.log(`room move: worker ${info.id} on ${at} (${ids}) not moved (w2079): ${[...owned.map((w) => `${w.id}: ${this.otherWorkerOn(w, info, true)}`), ...goneToLog.map((w) => `${w.id}: moved off it already`)].join('; ')}`);
+    }
     if (!all) return;
     const to = q ? this.forwardToHeirs(info, [...owned, ...gone], q) : [];
     this.store.append(info.id, { kind: 'system', text: `Not moved (w2079): its requests (${ids}) are with other workers now, so ${to.length ? `the message that waited for it went to ${to.join(', ')} (w5942)` : 'the message that waited for it was not delivered'} and nothing starts for it elsewhere.` });
@@ -7036,7 +7062,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private forwardToHeirs(info: SessionInfo, ws: WorkItem[], q: QueuedSend, pick?: (w: WorkItem) => SessionInfo | undefined): string[] {
     // w6047 (the w6172 review): a person's answer or note that came as a resume always goes (w2495, personsResume).
-    if ((q.resumeOf || /^\[wake_me\]/.test(q.text)) && !personsResume(q)) return [];
+    if (ownWait(q)) return [];
     const at = `${info.machineId}/${info.machineSandbox}`;
     const heirs = new Map<string, { s: SessionInfo; ids: string[] }>();
     for (const w of ws) {
