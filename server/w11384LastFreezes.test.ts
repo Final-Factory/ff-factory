@@ -1,0 +1,318 @@
+// w11384: eliminate the remaining ~1 s portal main-thread freezes (release pass waitLive, bench priorities,
+// countLive / pageCapacity, and liveCounter over dormant sessions). Tests count calls and turns, never wall-clock time.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { setup, setupOnMachine, putRequests, LOTH } from './orchestratorsTestKit.ts';
+import { liveCounter, liveOnAccount } from './secrets.ts';
+import type { BenchPriority, SessionInfo, WorkItem } from '../shared/types.ts';
+
+const dormantWorker = (id: string, machineId: string, sandbox: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
+  id,
+  title: `Old worker ${id}`,
+  kind: 'worker',
+  status: 'stopped',
+  machineId,
+  machineSandbox: sandbox,
+  placeReleased: { at: '2026-12-01T00:00:00.000Z', sandbox, branch: 'main', why: 'done' },
+  turns: 3,
+  sdkSessionId: `sdk-${id}`,
+  permissionMode: 'bypassPermissions',
+  pendingPermissions: [],
+  costUsd: 0,
+  createdAt: '2026-12-01T00:00:00.000Z',
+  lastActivityAt: '2026-12-01T00:00:00.000Z',
+  ...extra,
+});
+
+test('w11384: tickSliced warms waitLive in slices before the per-session loop and never holds withPlacesOnce across a yield', async (t) => {
+  const env = await setupOnMachine(t, {}, { sandboxes: ['alpha'] });
+  const { agents, store } = env;
+  const now = new Date().toISOString();
+  const s: SessionInfo = {
+    id: 'wkr-1',
+    title: 'w1: Test work',
+    kind: 'worker',
+    status: 'stopped',
+    machineId: 'pc',
+    machineSandbox: 'alpha',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  };
+  store.putSession(s);
+  putRequests(store, [{ id: 'w1', title: 'Test work', brief: 'Do it.', status: 'active', sessionIds: ['wkr-1'] }]);
+
+  const a = agents as unknown as {
+    placesPass?: unknown;
+    waitLive?: { at: number; live: Map<string, unknown> };
+    workLiveNow: (...args: unknown[]) => Map<string, unknown>;
+  };
+  a.waitLive = undefined;
+
+  const events: string[] = [];
+  const origWorkLiveNow = a.workLiveNow.bind(agents);
+  a.workLiveNow = (...args: unknown[]) => {
+    events.push(`workLiveNow:${String(args[1] ?? 'read')}`);
+    return origWorkLiveNow(...args);
+  };
+
+  let yielded = 0;
+  let placesOpenOnYield = false;
+  const origSetImmediate = globalThis.setImmediate;
+  t.mock.method(globalThis, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+    yielded++;
+    if (a.placesPass) placesOpenOnYield = true;
+    events.push('yield');
+    return origSetImmediate(fn, ...rest);
+  }) as typeof setImmediate);
+
+  await agents.placeAgain.tickSliced();
+
+  assert.equal(placesOpenOnYield, false, 'withPlacesOnce must never be held across a yield');
+  assert.ok(yielded >= 2, `expected multiple yields during warmWaitLive + releaseSteps, got ${yielded}`);
+  const noneIdx = events.indexOf('workLiveNow:none');
+  const askedIdx = events.indexOf('workLiveNow:asked');
+  assert.ok(noneIdx >= 0, 'warmWaitLive ran step 1 (room=none)');
+  assert.ok(a.waitLive, 'waitLive was populated');
+  if (askedIdx >= 0) {
+    const between = events.slice(noneIdx + 1, askedIdx);
+    assert.ok(between.includes('yield'), 'event loop yielded between workLiveForWaitsSteps step 1 and step 2');
+  }
+
+  // Second tickSliced within 5 s reuses warm waitLive without calling workLiveNow again.
+  events.length = 0;
+  await agents.placeAgain.tickSliced();
+  assert.equal(events.filter((e) => e.startsWith('workLiveNow:')).length, 0, 'fresh waitLive is reused');
+});
+
+test('w11384: countLive and seatsOn match full scan with >500 dormant sessions without scanning them', async (t) => {
+  const env = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
+  const { machines, sessions, store } = env;
+
+  // Populate 550 dormant workers on pc.
+  for (let i = 0; i < 550; i++) {
+    const info = dormantWorker(`dormant-${i}`, 'pc', 'alpha');
+    store.putSession(info);
+    sessions.sessions.set(info.id, { id: info.id, info, live: false, stop() {} } as never);
+  }
+  // Add 1 running worker and 1 held-start worker on pc.
+  const now = new Date().toISOString();
+  const running: SessionInfo = {
+    id: 'run-1',
+    title: 'Running',
+    kind: 'worker',
+    status: 'running',
+    machineId: 'pc',
+    machineSandbox: 'alpha',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  };
+  store.putSession(running);
+  sessions.sessions.set(running.id, { id: running.id, info: running, live: true, stop() {} } as never);
+
+  const held: SessionInfo = {
+    id: 'held-1',
+    title: 'Held start',
+    kind: 'worker',
+    status: 'stopped',
+    machineId: 'pc',
+    machineSandbox: 'beta',
+    turns: 0,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  };
+  store.putSession(held);
+  sessions.sessions.set(held.id, { id: held.id, info: held, live: false, stop() {} } as never);
+  (sessions as unknown as { queue: unknown[] }).queue.push({ id: 'held-1', text: 'hi', at: now, why: 'cap', uuid: 'u-held-1' });
+
+  assert.ok(sessions.sessions.size > 500, 'large store path active');
+  const seats = machines.seatsOn('pc');
+  assert.equal(machines.runningOn('pc'), 1);
+  assert.equal(seats.held, 1);
+  assert.equal(seats.total, 2);
+  assert.equal(seats.inSandbox.get('alpha'), 1);
+  assert.equal(seats.inSandbox.get('beta'), 1);
+});
+
+test('w11384: benchPrioritiesNow matches full scan with >500 dormant sessions including movedAway and followUpOn marks', async (t) => {
+  const env = await setupOnMachine(t, {}, { sandboxes: ['alpha'] });
+  const { agents, store } = env;
+  const now = new Date().toISOString();
+
+  for (let i = 0; i < 550; i++) {
+    store.putSession(dormantWorker(`dormant-${i}`, 'pc', 'alpha'));
+  }
+  const activeWorker: SessionInfo = {
+    id: 'act-1',
+    title: 'w10: Active',
+    kind: 'worker',
+    status: 'running',
+    machineId: 'pc',
+    machineSandbox: 'alpha',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  };
+  store.putSession(activeWorker);
+  putRequests(store, [{ id: 'w10', title: 'Active', brief: 'Work', priority: 'urgent', status: 'active', sessionIds: ['act-1'] }]);
+
+  // A dormant worker with movedAway mark must still appear in benchPriorities via store.benchMarkSessions.
+  const movedWorker = dormantWorker('moved-1', 'pc', 'alpha', {
+    movedAway: { machine: 'pc', to: 'other', at: now },
+  });
+  store.putSession(movedWorker);
+  assert.ok(store.benchMarkSessions.has('moved-1'), 'benchMarkSessions tracks movedAway');
+
+  // A dormant worker with followUpOn mark on a closed request must also appear.
+  const closedReq: WorkItem = {
+    id: 'w9',
+    title: 'Closed',
+    brief: 'Done',
+    priority: 'high',
+    keys: [],
+    requestedBy: LOTH,
+    requesters: [LOTH],
+    humanAsked: true,
+    status: 'done',
+    createdAt: now,
+    updatedAt: now,
+    sessionIds: ['fu-1'],
+    overlaps: [],
+    asks: 0,
+    log: [],
+  } as WorkItem;
+  store.putWork(closedReq);
+  const fuWorker = dormantWorker('fu-1', 'pc', 'alpha', {
+    followUpOn: { id: 'w9', at: now, by: 'lothsahn' },
+  });
+  store.putSession(fuWorker);
+  assert.ok(store.benchMarkSessions.has('fu-1'), 'benchMarkSessions tracks followUpOn');
+
+  assert.ok(store.sessions.size > 500, 'large store path active');
+  const bp = agents.benchPriorities('pc');
+  assert.equal(bp['act-1']?.priority, 'urgent');
+  assert.equal(bp['moved-1']?.priority, 'low');
+  assert.ok(bp['moved-1']?.away?.why.includes('moved to other'));
+  assert.equal(bp['fu-1']?.priority, 'high');
+
+  // Clearing the marks removes them from benchMarkSessions.
+  store.putSession({ ...movedWorker, movedAway: undefined });
+  store.removeSession('fu-1');
+  assert.equal(store.benchMarkSessions.has('moved-1'), false);
+  assert.equal(store.benchMarkSessions.has('fu-1'), false);
+});
+
+test('w11384: pushBenchPrioritiesSliced yields between machines, runs each in benchPass, posts outside it, and skips disconnected links', async (t) => {
+  const { machines } = await setupOnMachine(t);
+  const m = machines as unknown as {
+    links: Map<string, unknown>;
+    post: (id: string, msg: { type: string }, must?: boolean) => void;
+    benchPass?: <T>(fn: () => T) => T;
+    benchPrioritiesFor?: (id: string) => Record<string, BenchPriority>;
+  };
+  // Add a second and third fake connected machine link.
+  m.links.set('m2', m.links.get('pc'));
+  m.links.set('m3', m.links.get('pc'));
+
+  const trace: string[] = [];
+  let inPass = false;
+  m.benchPass = (fn) => {
+    inPass = true;
+    trace.push('pass:enter');
+    try {
+      return fn();
+    } finally {
+      inPass = false;
+      trace.push('pass:exit');
+    }
+  };
+  m.benchPrioritiesFor = (id) => {
+    assert.equal(inPass, true, `${id} read inside benchPass`);
+    trace.push(`read:${id}`);
+    // Simulate m3 disconnecting before its turn arrives.
+    if (id === 'pc') m.links.delete('m3');
+    return {} as Record<string, BenchPriority>;
+  };
+  const post0 = m.post.bind(machines);
+  m.post = (id, msg, must) => {
+    if (msg.type === 'bench_priorities') {
+      assert.equal(inPass, false, `${id} posted outside benchPass`);
+      trace.push(`post:${id}`);
+      return;
+    }
+    post0(id, msg as never, must);
+  };
+
+  let yields = 0;
+  const origSetImmediate = globalThis.setImmediate;
+  t.mock.method(globalThis, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+    assert.equal(inPass, false, 'benchPass must never span a yield');
+    yields++;
+    trace.push('yield');
+    return origSetImmediate(fn, ...rest);
+  }) as typeof setImmediate);
+
+  await machines.pushBenchPrioritiesSliced();
+
+  assert.ok(yields >= 2, `yielded between machines (${yields})`);
+  assert.ok(trace.includes('post:pc'));
+  assert.ok(trace.includes('post:m2'));
+  assert.ok(!trace.includes('read:m3') && !trace.includes('post:m3'), 'disconnected machine skipped after yield');
+  assert.ok(trace.indexOf('post:pc') < trace.indexOf('read:m2'), 'pc posted before m2 read');
+  assert.ok(trace.slice(trace.indexOf('post:pc'), trace.indexOf('read:m2')).includes('yield'), 'yielded between pc and m2');
+});
+
+test('w11384: liveCounter and liveOnAccount over store.activeSessions match full store.sessions', (t) => {
+  const { store } = setup(t);
+  const now = new Date().toISOString();
+  for (let i = 0; i < 550; i++) {
+    store.putSession(dormantWorker(`dormant-${i}`, 'pc', 'alpha', { account: 'token:fp1' }));
+  }
+  store.putSession({
+    id: 'live-1',
+    title: 'Live 1',
+    kind: 'worker',
+    status: 'running',
+    account: 'token:fp1',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  });
+  store.putSession({
+    id: 'live-2',
+    title: 'Live 2',
+    kind: 'worker',
+    status: 'idle',
+    account: 'agy:ben',
+    turns: 1,
+    permissionMode: 'bypassPermissions',
+    pendingPermissions: [],
+    costUsd: 0,
+    createdAt: now,
+    lastActivityAt: now,
+  });
+
+  const fromActive = liveCounter(store.activeSessions.values());
+  const fromAll = liveCounter(store.sessions.values());
+  assert.equal(fromActive('token:fp1'), fromAll('token:fp1'));
+  assert.equal(fromActive('token:fp1'), 1);
+  assert.equal(fromActive('agy:ben'), fromAll('agy:ben'));
+  assert.equal(fromActive('agy:ben'), 1);
+  assert.equal(liveOnAccount(store.activeSessions.values(), 'token:fp1'), liveOnAccount(store.sessions.values(), 'token:fp1'));
+});

@@ -246,6 +246,8 @@ export class Store {
   readonly activeSessions = new Map<string, SessionInfo>();
   /** w10825: sessions with openAsks (for BlockerWatch.personWakes without scanning all historical sessions). */
   readonly openAskSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions with movedAway or followUpOn (for benchPrioritiesNow without scanning ~15k dormant sessions). */
+  readonly benchMarkSessions = new Map<string, SessionInfo>();
   /** w10825: cached UTF-8 pretty JSON per stopped/error session for state.json background writes. */
   private readonly sessionBufCache = new Map<string, Buffer>();
   readonly sessions: Map<string, SessionInfo>;
@@ -303,16 +305,20 @@ export class Store {
         else this.activeSessions.set(id, s);
         if (s.openAsks?.length) this.openAskSessions.set(id, s);
         else this.openAskSessions.delete(id);
+        if (s.movedAway || s.followUpOn) this.benchMarkSessions.set(id, s);
+        else this.benchMarkSessions.delete(id);
       },
       (id) => {
         this.sessionBufCache.delete(id);
         this.activeSessions.delete(id);
         this.openAskSessions.delete(id);
+        this.benchMarkSessions.delete(id);
       },
       () => {
         this.sessionBufCache.clear();
         this.activeSessions.clear();
         this.openAskSessions.clear();
+        this.benchMarkSessions.clear();
       },
     );
     this.work = new IndexedMap<string, WorkItem>(

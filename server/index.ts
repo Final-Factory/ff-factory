@@ -832,9 +832,11 @@ const claudeLending = new ClaudeLending(cfg.dataDir);
 function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Record<string, number> } {
   const liveClaude: Record<string, number> = {};
   const liveAgy: Record<string, number> = {};
-  const counter = liveCounter(store.sessions.values());
+  // w11384: every non-stopped/non-error session is in store.activeSessions (isDormantSession requires stopped|error).
+  const active = [...store.activeSessions.values()];
+  const counter = liveCounter(active);
   const seen = new Set<string>();
-  for (const s of store.sessions.values()) {
+  for (const s of active) {
     if (!s.account || seen.has(s.account)) continue;
     seen.add(s.account);
     if (s.account.startsWith('token:')) {
@@ -1181,7 +1183,7 @@ observeAsk = (sid, e) => agents.orchestrators.observeAsk(sid, e);
 machines.benchPrioritiesFor = (id) => agents.benchPriorities(id);
 machines.benchPass = (fn) => agents.placementRead(fn);
 machines.timedAskFor = (id) => agents.timedAskFor(id);
-setInterval(() => machines.pushBenchPriorities(), 60_000).unref();
+setInterval(() => void machines.pushBenchPrioritiesSliced(), 60_000).unref();
 setInterval(() => agents.liftEndedSettings(), 60_000).unref(); // w11267: a "no new heavy work" whose end has come
 // A holder warned that its bench turn ends (w1832, server/benchWarnings.ts): its worker is messaged once per deadline.
 const benchWarner = new BenchWarner({ session: (id) => store.sessions.get(id), send: (id, text) => void sessions.send(id, text, 'system'), log: (line) => console.log(`[bench] ${line}`) });
@@ -5301,12 +5303,12 @@ if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
-const liveOnKey = (key: string, except?: string) => liveOnAccount(store.sessions.values(), key, except);
+const liveOnKey = (key: string, except?: string) => liveOnAccount(store.activeSessions.values(), key, except);
 /** w6381, w10805: liveOn by fingerprint including cross-cell occupancy from hub broker. */
 const liveOnNow = () => {
   let count: ((key: string, except?: string) => number) | undefined;
   return (fp: string, except?: string) =>
-    (count ??= liveCounter(store.sessions.values()))(`token:${fp}`, except) +
+    (count ??= liveCounter(store.activeSessions.values()))(`token:${fp}`, except) +
     (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0);
 };
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */

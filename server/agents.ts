@@ -1305,6 +1305,7 @@ export class Agents {
           this.holdsPass = undefined;
         }
       },
+      warmWaitLive: () => this.warmWaitLiveSteps(),
       // Uncommitted changes keep no process when its daemon saves them before the release (w656).
       keepLive: (id) => {
         const h = sessions.sessions.get(id);
@@ -1945,7 +1946,7 @@ export class Agents {
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.work.values(), Date.now()).map((w) => ({ ...w, rank: rankOf(w.session) })),
+      waits: slotWaitsOf(this.store.openWork.values(), Date.now()).map((w) => ({ ...w, rank: rankOf(w.session) })),
       report: this.machines.statsOf(machine)?.ffuSlots,
       ...(disk ?? {}),
       rankOf,
@@ -2148,6 +2149,18 @@ export class Agents {
     if (!this.waitLive || (!pass?.held && now - this.waitLive.at > 5000)) this.waitLive = { at: now, live: this.workLiveForWaits((w) => !!w.pair && !w.pair.started && !!w.sessionIds.length) };
     if (pass) pass.held = true;
     return this.waitLive.live;
+  }
+
+  /**
+   * w11384: warms waitLive in slices for PlaceAgain.releaseSteps so liveForWait does not run workLiveForWaits whole
+   * (0.4–0.5 s) inside a single releaseSteps stretch. Each step of workLiveForWaitsSteps runs in its own stretch.
+   */
+  private *warmWaitLiveSteps(): Steps<void> {
+    const now = Date.now();
+    if (this.waitLive && now - this.waitLive.at <= 5000) return;
+    const live = yield* this.workLiveForWaitsSteps((w) => !!w.pair && !w.pair.started && !!w.sessionIds.length);
+    this.waitLive = { at: Date.now(), live };
+    yield LET_GO;
   }
   /** Each released worker's first open request by priority, for resumeOrder, for the rest of this turn of the loop (w2026). */
   private firstOpen?: Map<string, WorkItem>;
@@ -2650,7 +2663,13 @@ export class Agents {
 
   /** Whether `machineId`'s workers ask timed_place before an exclusive timing ticket (w1969): a big computer's do. */
   timedAskFor(machineId: string) {
-    return timedAskMark(this.places().find((p) => p.id === placeId(machineId)));
+    const target = placeId(machineId);
+    const place = this.places !== Agents.prototype.places
+      ? this.places().find((p) => p.id === target)
+      : this.placesPass?.places
+        ? this.placesPass.places.find((p) => p.id === target)
+        : this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(() => this.machines.withLiveCounts(() => this.placesWork(target)[0])));
+    return timedAskMark(place);
   }
 
   /**
@@ -8749,12 +8768,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   private benchPrioritiesNow(machineId: string): Record<string, BenchPriority> {
-    // w2044: one read of the ledger for the whole look (w5341's pair marks reuse it).
-    const ledger = [...this.store.work.values()];
     const out: Record<string, BenchPriority> = {};
     // w7753: built once per ledger revision (Store.workRev), not once per machine each minute (pushBenchPriorities 0.8 s,
     // live and benchPrioritiesNow its top own time at 16:22Z on 2026-12-02).
-    if (this.bySessionKept?.rev !== this.store.workRev) this.bySessionKept = { rev: this.store.workRev, of: this.workBySession(ledger) };
+    if (this.bySessionKept?.rev !== this.store.workRev) this.bySessionKept = { rev: this.store.workRev, of: this.workBySession([...this.store.work.values()]) };
     const bySession = this.bySessionKept.of;
     // w3186: the turns a person approved on this machine, and the worker sessions each one marks
     const now = Date.now();
@@ -8767,7 +8784,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return;
       }
     };
-    for (const info of this.store.sessions.values()) {
+    // w11384: in large stores (~15k sessions), only active sessions, sessions on open work, or sessions with movedAway/followUpOn
+    // can produce a bench priority entry; small stores (tests) scan all sessions directly.
+    let candidates: Iterable<SessionInfo>;
+    if (this.store.sessions.size <= 500) {
+      candidates = this.store.sessions.values();
+    } else {
+      const list: SessionInfo[] = [];
+      const seen = new Set<string>();
+      const add = (info: SessionInfo | undefined) => {
+        if (!info || info.kind !== 'worker' || info.machineId !== machineId || seen.has(info.id)) return;
+        seen.add(info.id);
+        list.push(info);
+      };
+      for (const info of this.store.activeSessions.values()) add(info);
+      for (const info of this.store.benchMarkSessions.values()) add(info);
+      for (const w of this.store.openWork.values()) if (isOpen(w)) for (const id of w.sessionIds) add(this.store.sessions.get(id));
+      candidates = list;
+    }
+    for (const info of candidates) {
       if (info.kind !== 'worker' || info.machineId !== machineId) continue;
       const own = this.openWorkOf(info, bySession);
       // w2660: a follow-up about a closed request attaches the worker's timed work to it, so its "here" reaches this guard
@@ -8817,13 +8852,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w2411: a worker moved off the run's request serves it no more; the run keeps its request's priority
       const mine = info ? this.openWorkOf(info, bySession) : [];
       const open = mine.length ? mine : r.requests.map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w && isOpen(w));
-      const top = open.length ? benchTopPriority(open, info ? servedBy(info.id, ledger) : new Set()) : 'low';
+      const top = open.length ? benchTopPriority(open, info ? servedBy(info.id, bySession.get(info.id) ?? []) : new Set()) : 'low';
       // w4620: a run with no open request counts as low, like every ticket filed without a request priority
       out[r.session] = { ...benchRank(top), requests: open.length ? open.map((w) => w.id) : r.requests, timed: here };
       grantOf(r.session, open);
     }
     this.markBenchGrants(machineId, grants, out, now);
-    this.markPairRaises(out, ledger);
+    this.markPairRaises(out);
     return out;
   }
 
@@ -8833,10 +8868,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * no Unity slot while a leg on another machine holds one goes one level up (server/pairRaise.ts), and a leg here that
    * holds its side while another waits is marked held. A leg's own priority is its pair run's (the request it serves).
    */
-  private markPairRaises(out: Record<string, BenchPriority>, ledger: WorkItem[]) {
+  private markPairRaises(out: Record<string, BenchPriority>) {
     const legs = new Set(Object.keys(out));
     const pairs: PairState[] = [];
-    for (const w of ledger) {
+    for (const w of this.store.openWork.values()) {
       if (!livePair(w)) continue;
       const started = w.pair!.started!;
       if (started.legs.length < 2 || !started.legs.some((l) => legs.has(l.session))) continue;
@@ -10447,14 +10482,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // recently placed on an open FFU request; small stores (tests) scan all handles directly.
     let all: SessionHandle[];
     if (this.sessions.sessions.size <= 500) {
-      all = [...this.sessions.sessions.values()].filter((s) => s.info.kind !== 'orchestrator');
+      all = [...this.sessions.sessions.values()].filter((s) => s.info.kind !== 'orchestrator' && (only === undefined || s.info.machineId === only));
     } else {
       all = [];
       const seen = new Set<string>();
       const add = (id: string) => {
         if (seen.has(id)) return;
         const h = this.sessions.sessions.get(id);
-        if (h && h.info.kind !== 'orchestrator') {
+        if (h && h.info.kind !== 'orchestrator' && (only === undefined || h.info.machineId === only)) {
           seen.add(id);
           all.push(h);
         }
@@ -10496,7 +10531,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
       const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
-      if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.work.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
+      if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length + this.ffuStartingOn(m.id);
       // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
       const freeSbs = new Set<string>();
@@ -13573,7 +13608,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       if (!l) return isOpen(w);
       return !!w.legs?.length || (l.state === 'queued' && (isDecision(w) || !!also?.(w)));
     });
-    if (full.length) for (const [id, l] of this.workLiveNow(full, 'asked')) live.set(id, l);
+    if (full.length) for (const [id, l] of this.withPlacesOnce(() => this.workLiveNow(full, 'asked'))) live.set(id, l);
     return live;
   }
 

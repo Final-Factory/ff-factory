@@ -573,6 +573,8 @@ export interface PlaceAgainDeps {
   soon?: () => void;
   /** Runs a release pass (w2026): AgentManager indexes the requests by worker for its length, so workOver, ciWait and waitOn read a worker's own requests, not all of them. */
   pass?: <T>(run: () => T) => T;
+  /** w11384: warms the waitOn live-state cache in slices before the per-session release loop so waitOn does not hold a stretch for 0.4–0.5 s. */
+  warmWaitLive?: () => Steps<void>;
   /** Why a live idle worker must keep its process, its check-in aside (Agents.keepIdle without the wake), or undefined. */
   keepLive: (id: string) => string | undefined;
   /** Why it keeps its process and sandbox for its Live view while it waits on a person (Agents.liveHold, w1582), or undefined. */
@@ -1075,6 +1077,23 @@ export class PlaceAgain {
     const placed = (s: SessionInfo) => s.kind === 'worker' && !!s.machineId && !!s.machineSandbox;
     let stretch = this.stretch;
     let byId = new Map([...this.d.sessions()].map((s) => [s.id, s]));
+    // w11384: warm waitLive in slices before the per-session loop when any placed worker can reach waitOn/liveHold,
+    // so liveForWait does not run workLiveForWaits whole (0.4–0.5 s) inside one releaseSteps iteration.
+    if (this.d.warmWaitLive) {
+      const now = this.now();
+      const needsWaitLive = [...byId.values()].some((s) => {
+        if (!placed(s)) return false;
+        const m = this.d.machine(s.machineId!);
+        const sb = m?.sandboxes?.find((x) => x.id === s.machineSandbox);
+        if (!m || !sb) return false;
+        if (s.placeReleased && staysReleased(s, this.d.isLive(s.id), now)) return false;
+        return !isLight(sb) || !!s.placeReleased;
+      });
+      if (needsWaitLive) {
+        yield* this.d.warmWaitLive();
+        if (this.closed) return did;
+      }
+    }
     for (const id of [...byId.values()].filter(placed).map((s) => s.id)) {
       yield;
       if (this.closed) return did;
