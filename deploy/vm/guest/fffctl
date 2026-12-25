@@ -726,6 +726,7 @@ declare -A CONF_CHECK=(
   [WATCHDOG_MAX_ATTEMPTS]=int:1:100 [WATCHDOG_HEALTHY_SEC]=int:1:86400 [UPDATE_VERIFY_MIN]=int:1:120
   [UPDATE_VERIFY_SEC]=int-or-empty:10:7200 [RELEASES_KEEP_EXTRA]=int:0:20 [NODE_MAJOR]=int:20:99 [BASE_BRANCH]=ref
   [BACKUP_REMOTE_DIR]=relpath [BACKUP_KEEP]=int:1:365 [BACKUP_INCLUDE_REVIEW]=yesno [BACKUP_TIME]=hhmm
+  [H4_COPY_WRITE_MBPS]=int:0:2000
 )
 # When a change takes effect. Nothing here restarts anything.
 conf_when() {
@@ -737,6 +738,7 @@ conf_when() {
     BASE_BRANCH) echo "at the next base clone refresh (fff-base-refresh)" ;;
     BACKUP_TIME) echo "only at the next fffctl update (its install.sh writes fff-backup.timer from it)" ;;
     BACKUP_*) echo "at the next backup" ;;
+    H4_*) echo "at the next fffctl migrate-h4 dry-run or apply" ;;
   esac
 }
 declare -A CONF_REFUSED=(
