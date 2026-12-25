@@ -190,6 +190,8 @@ test('w5223: reports only when a person asks: an unasked mark holds no DONE, an 
     const id = /Started agent (\w+)/.exec(started.text)![1];
     const h = machines.hooks!.handlersFor(store.sessions.get(id)!, store.machines.get('pc')!);
     files[wid] = await h.file_report!({ title, kind: 'analysis', body: 'Findings.', ...extra });
+    // w11141: a new worker is idle until its first turn is sent; the next game start there waits for that turn's end (w1607).
+    await until(`${wid}'s first turn ends`, () => { const s = store.sessions.get(id)!; return s.turns > 0 && s.status === 'idle'; });
   }
   assert.match(files.w1, /^r1 filed for w1 as a worker note:[\s\S]*Your findings go in your final message/);
   assert.match(files.w2, /^r2 filed for w2, Lothsahn's report/);
@@ -1652,7 +1654,7 @@ test('w5197: two ffu rows that share a file both start, and both workers get the
   const other = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', title: 'Rewards', work_id: 'w5150', prompt: 'Edit crates/ffu-sim/src/sector/rewards.rs.', extra_agent: true });
   assert.doesNotMatch(other.text, /w5197/, other.text);
   // The peer note starts a turn for w5189's worker: let every worker go idle, as a game start needs a free sandbox (w1607).
-  await until('every worker is idle', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting'));
+  await until('every worker is idle', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting' && (x.kind !== 'worker' || x.turns > 0)));
   // Game work is not read at all.
   const before = reads;
   await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Go.', title: 'Game', work_id: 'w4420', extra_agent: true });
@@ -1660,7 +1662,7 @@ test('w5197: two ffu rows that share a file both start, and both workers get the
   // A gh failure starts the row (logged), with no note.
   (agents as unknown as { ffuReads: unknown }).ffuReads = { openPrs: async () => { throw new Error('HTTP 401'); }, hubs: async () => [] };
   putRequests(store, [{ id: 'w4421', repo: 'Final-Factory/ffu', brief: 'crates/ffu-platform/src/lib.rs' }]);
-  await until('every worker is idle again', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting'));
+  await until('every worker is idle again', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting' && (x.kind !== 'worker' || x.turns > 0)));
   const open = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Go.', title: 'Fails open', work_id: 'w4421', extra_agent: true });
   assert.match(open.text, /^Started agent/, open.text);
 });
