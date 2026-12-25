@@ -85,7 +85,8 @@ const firstFile = (dir: string): string | undefined => filesIn(dir).next().value
 
 const wordsIn = (dir: string, at: string[]): string | undefined => {
   for (const a of at) {
-    const f = firstFile(path.join(dir, ...a.split('/')));
+    const p = path.join(dir, ...a.split('/'));
+    const f = lstat(p)?.isFile() ? p : firstFile(p);
     if (f) return `it holds ${path.relative(dir, f)}, which may exist only there`;
   }
   return undefined;
@@ -109,7 +110,20 @@ const hasLink = (dir: string): boolean =>
   });
 
 /** Why a gone sandbox's home may not go (w11175, server/smallLeavings.ts): the rule of a light folder's. Throws when it cannot be read. */
-export const homeHeld = (d: { home: string } | { claude: string }): string | undefined => ('home' in d ? workerHomeHeld(d.home, true) : claudeWords(d.claude));
+export const homeHeld = (d: { home: string } | { claude: string }): string | undefined =>
+  'home' in d
+    ? (workerHomeHeld(d.home, true) ?? wordsIn(d.home, ['.config']) ?? madeWork(d.home))
+    : (claudeWords(d.claude) ?? wordsIn(d.claude, CLAUDE_OWN));
+
+/** What a person or a worker writes into a Claude home itself; everything else there is Claude Code's or the daemon's. */
+const CLAUDE_OWN = ['CLAUDE.md', 'CLAUDE.local.md', 'skills', 'commands', 'agents', 'hooks', 'rules', 'output-styles', 'todos', 'tasks'];
+/** Files that are somebody's work wherever they lie: a change not in a repository, a saved game. */
+const WORK_FILE = /\.(?:patch|diff|ffs|ffsave|sav)$/i;
+/** w11175: the first such file under `dir`, as the reason to keep it. Throws when it cannot be read. */
+export function madeWork(dir: string): string | undefined {
+  for (const f of filesIn(dir)) if (WORK_FILE.test(f)) return `it holds ${path.relative(dir, f)}, which may exist only there`;
+  return undefined;
+}
 
 /** `emptyOk`: a folder with no file of a worker's in it counts as nothing (the small leavings' rule, behind its own mode). */
 function workerHomeHeld(dir: string, emptyOk = false): string | undefined {

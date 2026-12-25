@@ -3659,7 +3659,7 @@ export class MachineManager {
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
     const { ids: resumable, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    const timedSent = this.timedSent?.();
+    const timedSent = this.timedSent?.(m.id);
     return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
@@ -4951,8 +4951,8 @@ export class MachineManager {
   /** A line from the Mac's Max events file (server/max.ts validates it). */
   maxEvent?: (machineId: string, line: string) => void;
   /** w1946: a play-only machine's daemon said hello with its timed runs, and what it reports of one (server/timedRuns.ts). */
-  /** w11175: the timed runs whose results are stored here (welcome). */
-  timedSent?: () => string[];
+  /** w11175: a machine's timed runs whose results are stored here (welcome). */
+  timedSent?: (machineId: string) => string[];
   timedHello?: (machineId: string, active: string[], bootedAt?: string) => void;
   /** w1996: a daemon's exclusive-bench hours (server/benchHoursStore.ts validates them). */
   benchHours?: (machineId: string, rows: unknown) => void;

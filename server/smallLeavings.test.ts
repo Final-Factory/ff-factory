@@ -251,6 +251,28 @@ test("w11175: a timed run whose results the portal does not name is kept and tol
   }
 });
 
+test('w11175: loose work outside a repository is kept and told', async (t) => {
+  const root = made(t);
+  const work = ['tmp/w605-e2e/only-copy.patch', 'tmp/agent9/a/b.diff', 'home/editors/slot4/AppData/LocalLow/Co/Saves/a.ffs', 'home/workers/slot4/.config/tool/own.toml', 'claude/ff-slots/slot4/skills/mine/SKILL.md', 'claude/ff-slots/slot4/CLAUDE.md'];
+  for (const w of work) {
+    put(path.join(root, w));
+    const top = w.split('/').slice(0, w.startsWith('tmp') ? 2 : 3).join('/');
+    age(path.join(root, top), 10 * 24 * HOUR);
+    const l = (await smallLeavings(ask(root))).find((x) => rel(root, x.path) === top);
+    assert.match(l?.held ?? '', /may exist only there/, w);
+    fs.rmSync(path.join(root, w));
+  }
+});
+
+test('w11175: a renamed copy a program still runs from is not taken as a leftover', async (t) => {
+  const root = made(t);
+  const p = path.join(root, 'tmp', 'agent9.ffclean-1790000001000');
+  put(path.join(p, 'x.exe'));
+  const look = (procs: ProcLite[]) => smallLeavingBusyNow(async () => ask(root, { procs }))({ path: p, rule: 'leftover' });
+  assert.ok(await look([{ pid: 7, ppid: 1, cmd: path.join(p, 'x.exe') }]));
+  assert.equal(await look([]), undefined);
+});
+
 test('w11175: a folder whose parent is a link out of the root is left alone', async (t) => {
   const root = made(t);
   const out = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-small-out-')));

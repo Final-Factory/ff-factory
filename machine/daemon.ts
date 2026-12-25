@@ -3189,7 +3189,7 @@ export class Daemon {
         root: this.cfg.root!,
         now: Date.now(),
         slots: this.slotIds(),
-        closed: this.children?.active() || !this.staleCtx ? undefined : new Set(this.staleCtx.closed),
+        closed: this.children?.active() || !this.staleCtx ? undefined : new Set(this.staleCtx.closed.filter((id) => !this.staleCtx!.open.includes(id))),
         sessions: this.children?.hasFullProfile() ? undefined : this.openSessions(),
         procs,
         places: async () => seen,

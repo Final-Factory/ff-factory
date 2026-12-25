@@ -1292,7 +1292,7 @@ setInterval(() => {
 }, 60_000).unref();
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
-machines.timedSent = () => attachments.timedResults();
+machines.timedSent = (id) => attachments.timedResults(id);
 machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the

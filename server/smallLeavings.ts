@@ -6,7 +6,7 @@ import { newestTopWrite, OLD_TOOL_COPY, runsFromDir, type ProcLite } from './ins
 import type { ProcPlace } from './procPlaces.ts';
 import { withoutCleanSuffix } from './renameAway.ts';
 import { requestIdsIn } from './staleOutput.ts';
-import { homeHeld } from '../machine/slotLeavings.ts';
+import { homeHeld, madeWork } from '../machine/slotLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 
 /**
@@ -24,8 +24,8 @@ export const SMALL_LEAVING_RULE = 'small-leaving';
 export const SMALL_LEAVINGS = {
   /** What a gone sandbox left, a lock, an empty folder: untouched this long. */
   goneHours: 24,
-  /** A temp folder named after a request that is not open. */
-  requestDays: 3,
+  /** A temp folder of a closed request or a gone sandbox: as long as the worker temp's own rule gives a loose file (temp-old). */
+  tempDays: 7,
   /** An interrupted removal is taken up again this long after its rename. */
   leftoverMinutes: 60,
   /** A timed run's folder and archive, once the portal says it holds that run's results (a send can fail for good). */
@@ -76,6 +76,15 @@ const lstat = (p: string): fs.Stats | undefined => {
     return undefined;
   }
 };
+
+/** Whether `dir` was read and holds nothing. */
+function readEmpty(dir: string): boolean {
+  try {
+    return !isLink(dir) && !fs.readdirSync(dir).length;
+  } catch {
+    return false;
+  }
+}
 
 /** The entries of `dir`; none when it is a link, missing or unreadable. */
 function names(dir: string): string[] {
@@ -143,7 +152,7 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   };
   const isGone = goneCheck(o);
   /** What an earlier removal renamed aside and could not finish (renameAway.ts), an hour ago. */
-  const cutShort = (n: string) => withoutCleanSuffix(n) !== n && Math.abs(o.now - Number(/(\d+)$/.exec(n)?.[1])) >= R.leftoverMinutes * 60_000;
+  const cutShort = (n: string) => withoutCleanSuffix(n) !== n && o.now - Number(/(\d+)$/.exec(n)?.[1]) >= R.leftoverMinutes * 60_000;
 
   // ---- the homes of a sandbox that no longer exists
   for (const [parent, what] of [[at('claude', 'ff-slots'), 'Claude home'], [at('home', 'workers'), 'worker home'], [at('home', 'editors'), "editor's home"]] as const) {
@@ -169,18 +178,26 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   }
 
   // ---- temp folders named after a sandbox or a request (a session's, ffa-*, has its own rules)
+  const temp = (p: string, why: string, untouchedMs?: number) => {
+    try {
+      const held = madeWork(p);
+      add({ path: p, base: at('tmp'), why, ...(untouchedMs ? { untouchedMs } : {}), ...(held ? { held } : {}) });
+    } catch {
+      // not all of it could be read: kept
+    }
+  };
   for (const n of names(at('tmp'))) {
     const p = at('tmp', n);
     if (/^ffa-/i.test(n) || isLink(p) || !lstat(p)?.isDirectory()) continue;
     const id = withoutCleanSuffix(n).replace(/^editor-/i, '');
     if (PLACE.test(id)) {
       if (withoutCleanSuffix(n) !== n) {
-        if (cutShort(n)) add({ path: p, base: at('tmp'), why: `the temp folder of ${id}, left over from an interrupted removal` });
-      } else if (isGone(id)) add({ path: p, base: at('tmp'), why: `the temp folder of ${id}, which no longer exists`, untouchedMs: gone });
+        if (cutShort(n)) temp(p, `the temp folder of ${id}, left over from an interrupted removal`);
+      } else if (isGone(id)) temp(p, `the temp folder of ${id}, which no longer exists`, R.tempDays * 24 * HOUR);
       continue;
     }
     const ids = /^w\d{2,6}(?:-|$)/i.test(n) ? requestIdsIn(n) : [];
-    if (ids.length && o.closed && ids.every((x) => o.closed!.has(x))) add({ path: p, base: at('tmp'), why: `a temp folder of ${ids.join(', ')}, closed`, untouchedMs: R.requestDays * 24 * HOUR });
+    if (ids.length && o.closed && ids.every((x) => o.closed!.has(x))) temp(p, `a temp folder of ${ids.join(', ')}, closed`, R.tempDays * 24 * HOUR);
   }
 
   // ---- the kept backup of a gone slot's former plugins (claudeHome.ts sweeps these only when the daemon starts)
@@ -213,7 +230,8 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
     const key = n.endsWith('.lock') ? n.slice(0, -'.lock'.length) : '';
     if (!PLAYER_CACHE_ENTRY.test(key) || !o.procs) continue;
     if (cachedBeside(cached, n, key)) continue;
-    if (names(path.join(cache, `${key}.pins`)).length || o.procs.some((p) => p.cmd.includes(key.slice(0, 40)))) continue;
+    const pins = path.join(cache, `${key}.pins`);
+    if ((lstat(pins) && !readEmpty(pins)) || o.procs.some((p) => p.cmd.includes(key.slice(0, 40)))) continue;
     const p = path.join(cache, n);
     if (lstat(p)?.isFile() && oldEntry(p, gone)) add({ path: p, base: cache, why: `the lock of cached player ${key}, which is not there` });
   }
@@ -266,6 +284,13 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
  */
 export function smallLeavingBusyNow(ask: () => Promise<SmallLeavingsAsk>): (it: { path: string; rule: string; movedTo?: string }) => Promise<string | undefined> {
   return async (it) => {
+    if (it.rule === 'leftover') {
+      // A copy the look after a rename kept, taken up by cleanup.ts's own rule for cut-short removals: not while a program is in it.
+      const id = path.basename(withoutCleanSuffix(it.path)).replace(/^editor-/i, '');
+      if (it.movedTo || !(PLACE.test(id) || /^w\d{2,6}(?:-|$)/i.test(id))) return undefined;
+      const o = await ask();
+      return runsFromDir(it.path, it.path, o.procs, await o.places());
+    }
     if (it.rule !== SMALL_LEAVING_RULE) return undefined;
     const o = await ask();
     if (it.movedTo) {

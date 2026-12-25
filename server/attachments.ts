@@ -291,9 +291,12 @@ export class AttachmentStore {
     return this.records.get(String(id ?? '').trim().toLowerCase());
   }
 
-  /** w11175: the timed runs whose results archive is stored here, by its name (timed-<run id>.tar.gz). */
-  timedResults(): string[] {
-    return [...this.records.values()].flatMap((r) => /^timed-(tr_[0-9a-z]+)\.tar\.gz$/i.exec(r.name)?.[1] ?? []);
+  /** w11175: the timed runs whose results archive came from `machineId` and is stored here (timedRuns.ts names both in name and source). */
+  timedResults(machineId: string): string[] {
+    return [...this.records.values()].flatMap((r) => {
+      const id = /^timed-(tr_[0-9a-z]+)\.tar\.gz$/i.exec(r.name)?.[1];
+      return id && r.source === `timed run ${id} on ${machineId}` ? [id] : [];
+    });
   }
 
   /** The newest record whose content has this SHA-256 (w3939: the lab fixtures' cache), or undefined. */
