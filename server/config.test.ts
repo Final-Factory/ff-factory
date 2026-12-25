@@ -131,6 +131,33 @@ test('pruneRetiredConfig (w852): the live config\'s two dead keys come out of th
   assert.equal(fs.readFileSync(`${file}.prev`, 'utf8'), 'untouched');
 });
 
+test('w11336: an old config.json with ciGroupedRecheck and ciPairMergeBlock loads without error and prunes both keys', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-config-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const old = {
+    ...minimal(dir),
+    ciGroupedRecheck: 'on',
+    ciPairMergeBlock: 'off',
+    ciOnceGreenFirst: 'on',
+    ciFreshRecheckMax: 2,
+  };
+  const file = path.join(dir, 'config.json');
+  fs.writeFileSync(file, JSON.stringify(old, null, 2) + '\n');
+  withConfig(t, old);
+  const cfg = loadConfig();
+  assert.deepEqual(cfg.retiredKeys, ['ciGroupedRecheck', 'ciPairMergeBlock']);
+  assert.equal((cfg as unknown as Record<string, unknown>).ciGroupedRecheck, undefined);
+  assert.equal((cfg as unknown as Record<string, unknown>).ciPairMergeBlock, undefined);
+  assert.equal(cfg.ciOnceGreenFirst, 'on');
+  assert.equal(cfg.ciFreshRecheckMax, 2);
+  assert.deepEqual(pruneRetiredConfig(file), { keys: ['ciGroupedRecheck', 'ciPairMergeBlock'] });
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal('ciGroupedRecheck' in after, false);
+  assert.equal('ciPairMergeBlock' in after, false);
+  assert.equal(after.ciOnceGreenFirst, 'on');
+  assert.equal(after.ciFreshRecheckMax, 2);
+});
+
 test('pruneRetiredConfig (w1518): the live config\'s origin/develop base becomes origin/master in the file, config.json.prev keeps it as it was, nothing else moves', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-config-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

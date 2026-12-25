@@ -60,8 +60,6 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciQueueScale: 'off',
   ciOnceGreenFirst: 'off',
   ciDeathSpiralAlert: 'off',
-  ciGroupedRecheck: 'on',
-  ciPairMergeBlock: 'off',
   ciEarlyConflictFront: 5,
   ciFreshRecheckMax: 1,
   lightFolderCap: { machines: { lothdesktop: 20 } },

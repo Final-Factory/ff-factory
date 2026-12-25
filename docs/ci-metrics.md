@@ -129,12 +129,7 @@ Rows from before w10400 hold 0 for that, because actions/cache answers `cache-hi
 kind ffu does: the scoreboard's 0 % was wrong. A mark the API recovered shows only in runs with the `mark=` step (ffu's w10400
 pull request), so in older ones it counts as a miss.
 
-**A grouped repeat check** (w10758, w10798) is one `workflow_dispatch` run on `ff-recheck/<prA>-<prB>-<seq>-<time>` for two already-green
-pull requests. It is a `recheck` with `pr` null: it counts once in the gate totals and in gates per merged PR. The figures joined by
-`pr` (the merge-time breakdown, the last green gate before a main break) do not see it. Its `mark=grouped` sets `cache_hit`, but the
-green-mark hit rate leaves it out, since it looks for no mark.
-
-**The mode of a run** is in a step's name, `green_reuse.py said mode=<reuse|quick|full> mark=<cache|api|grouped|none>`:
+**The mode of a run** is in a step's name, `green_reuse.py said mode=<reuse|quick|full> mark=<cache|api|none>`:
 
 ```sql
 SELECT s.name, j.conclusion, count(*) AS runs, round(sum(j.run_s) / 3600.0, 1) AS runner_h, round(avg(j.run_s) / 60.0, 1) AS mean_min
