@@ -89,7 +89,7 @@ on:
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
       - 'server/machineDeployWinInstall.test.ts'
-      - 'server/machineDeployWinRig.ts'
+      - 'server/test/machineDeployWin.fixtures.ts'
       - 'server/machineDeployWin.ts'
       - 'server/workerSsh.test.ts'
       - 'server/workerSsh.ts'

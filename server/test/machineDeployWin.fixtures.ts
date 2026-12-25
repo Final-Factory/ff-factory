@@ -1,7 +1,7 @@
 /** Shared by the test files that run the portal's Windows scripts for real: machineDeployWin.test.ts and machineDeployWinInstall.test.ts (w11306). */
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import * as win from './machineDeployWin.ts';
+import * as win from '../machineDeployWin.ts';
 
 // Only on a Windows CI runner: these register (and remove) a scheduled task and start a daemon, which a developer's own
 // Windows box (the portal host) must not get from a plain `npm test`.

@@ -12,7 +12,7 @@ import * as win from './machineDeployWin.ts';
 import { bundle, daemonConfig, parseWinProbe } from './machineDeploy.ts';
 import { ROOT } from './config.ts';
 import { powershell } from './testPowershell.ts';
-import { onWindowsCi, runPs, withoutCoverage } from './machineDeployWinRig.ts';
+import { onWindowsCi, runPs, withoutCoverage } from './test/machineDeployWin.fixtures.ts';
 import { tmpDir } from './testTmp.ts';
 
 test('windows (real PowerShell): probe, unpack, npm ci, install into an app_dir, the daemon says hello as win32, stop, uninstall', { skip: !onWindowsCi && 'Windows CI only', timeout: 12 * 60_000 }, async (t) => {

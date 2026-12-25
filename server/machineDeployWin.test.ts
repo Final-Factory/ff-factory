@@ -13,7 +13,7 @@ import { editorBinary, editorLogPath, editorTree, editorsFor, parseWinProcs, rep
 import { powershell } from './testPowershell.ts';
 import { listArchives, maintainLogs } from '../machine/logRetention.ts';
 import { DAEMON_ENDING_MARKER } from '../machine/freezeWatch.ts';
-import { onWindowsCi, runPs, withoutCoverage } from './machineDeployWinRig.ts';
+import { onWindowsCi, runPs, withoutCoverage } from './test/machineDeployWin.fixtures.ts';
 import { tmpDir } from './testTmp.ts';
 import { stopByConfigScript, stopOldScript } from '../scripts/worker/migrate.ts';
 import { startFileText } from '../machine/runnerStart.ts';
