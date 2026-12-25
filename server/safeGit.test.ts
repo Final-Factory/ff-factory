@@ -49,6 +49,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
   'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
   'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
   'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
@@ -138,6 +139,7 @@ const NOT_GIT: Record<string, string> = {
   "server/apfsPrivate.ts|o.python ?? '/usr/bin/python3'": 'python',
   'server/guard.ts|evidencePython(all': 'python (pr_evidence.py)',
   'server/videoPreview.ts|this.ffmpeg[0]': 'ffmpeg',
+  'machine/benchHeldBack.ts|r.python': 'python (bench_queue.py limits --held, w11514)',
   'machine/benchQueue.ts|this.o.python ?? pythonExe(this.o.env': 'python (bench_queue.py)',
   'machine/daemon.ts|cmd[0]': 'caffeinate or powershell (keepAwakeCommand)',
   'machine/playerCache.ts|tarCommand(': 'tar',

@@ -6,6 +6,8 @@ import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
 import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
+import path from 'node:path';
+import { denyRules } from './ownTempDelete.ts';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
@@ -322,6 +324,7 @@ export const CATALOG = {
     brief: z.string().max(6000).optional().describe('What the leg runs, as a new worker on another computer needs it: the branch and the commit of each side, the save, the script and its settings (probe_ab_win.sh rounds), what to report. Needed when it is handed off.'),
     platform: z.enum(['windows', 'mac', 'any']).optional().describe('The OS the leg needs (default any: both sides run on one computer, whichever OS).'),
     machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; never "lothlaptop", which takes no timed run (w8420). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
+    minutes: z.number().positive().max(24 * 60).optional().describe('How many minutes the leg holds the computer in one go, its settle time included. One exclusive turn is at most 30: a longer leg is refused, so split it into legs of 30 or less (w11514).'),
     same_machine: z.string().max(300).optional().describe('Only when its numbers must come from THIS computer (a side of the A/B already ran here, the brief names it): why. It then runs here. A leg that must run on another named computer is machine, not this.'),
     via: z.enum(['leg', 'timed_run']).optional().describe('timed_run: a Windows player A/B (a save played by two builds), built here and timed by a computer that takes timed runs (w1946, w1996); leg: anything else timed, handed to a new worker on a small computer. Unset: timed_run when such a computer is up, and the answer says when to ask again with leg.'),
     request: z.string().max(16).optional().describe('The request ("w1891") it is for, when you serve several; default: the one you are on.'),
@@ -794,6 +797,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       tmpWriteEnforce: g.tmpWriteFence === 'on',
       ffuSlotEnforce: g.ffuSlotFence === 'on',
       junctionRmEnforce: g.junctionRmFence === 'on',
+      // w11186: the computer owner's own block on forced deletes gives way inside this worker's temp folder only.
+      ...(spec.sandbox ? { denyRules: () => denyRules(path.join(agentEnv.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json')) } : {}),
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.ownerOnlyRepos?.length ? { ownerOnlyRepos: g.ownerOnlyRepos } : {}),

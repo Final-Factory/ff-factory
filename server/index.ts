@@ -2,6 +2,8 @@
 import './journalRedactStart.ts';
 // Then (w10982): the Node report the Claude SDK asks for with each query is built once, here.
 import './reportStart.ts';
+import { TerminalRise } from './terminalRise.ts';
+import { readUsageHistory } from './usageHistoryStore.ts';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -222,7 +224,7 @@ import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { portalSpawnMode, useSpawnThread } from './spawnThread.ts';
 import { StallProfiler } from './stallProfile.ts';
-import { drainOf, drainHold } from './machineDrain.ts';
+import { drainOf, runnerStopHold } from './machineDrain.ts';
 
 // The VM's vault key (w5506): the descriptor systemd opened for this service (OpenFile=), read and closed first, before this
 // process starts anything that could inherit it.
@@ -706,8 +708,7 @@ machines.ciGithub = new CiRunnersGithub({ run: () => ghRunner(undefined, 'ci_run
   setInterval(readRunners, CI_RUNNERS_READ_EVERY_MS).unref();
 }
 machines.runnerHoldFor = (id) => {
-  const d = drainOf(store.machines.get(id));
-  return d ? drainHold(d) : cfg.placement?.hold?.[id] || undefined;
+  return runnerStopHold(drainOf(store.machines.get(id)), cfg.placement?.hold?.[id]);
 };
 // w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
 machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });
@@ -751,9 +752,13 @@ machines.processThrottle = (machineId, event) => {
   const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
   void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
 };
+const usageDir = (machineId: string) => path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+// Leftover terminal windows piling up on a Windows machine file their own bug (w11484).
+const terminalRise = new TerminalRise((machineId, sinceMs) => readUsageHistory(usageDir(machineId), { sinceMs, order: 'oldest' }));
 machines.usageSample = (machineId, sample) => {
-  const dir = path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+  const dir = usageDir(machineId);
   void fileWrites.run(dir, 'usageSample', dir, sample).catch(() => {});
+  for (const hit of terminalRise.seen(machineId, sample)) agents.orchestrators.terminalRise(hit);
 };
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {

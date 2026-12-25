@@ -293,6 +293,13 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
+  It also gets `DOTNET_STARTUP_HOOKS`, a small library in `<root>\tools\runner-console` (w11484,
+  `machine/runnerConsoleHook.ts`). To cancel a step the runner gives up its hidden console and never takes it back, so
+  each program its clean-up steps then start opened a visible terminal window: 11 a cancelled FFU gate job, 204 on
+  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. .NET starts
+  no program whose hook file is missing, so the daemon sets the variable only after it built the library and a program of
+  that runner started with it, looks at both on every pass, and empties the variable when either fails. A hook somebody
+  else put in that `.env` stays.
 
 A listener that started without it (macOS: `launchctl print`'s `environment` block lacks it; Windows: it started before
 `.env` last changed) is restarted **once**, and only while idle: no worker under it, its log not busy, not paused by a
@@ -1473,6 +1480,22 @@ lines of text checks with the failing commands as tests; a tool needs a catalog 
 daemon handler. The save copies a worker puts in the game's saves folder are outside the install folder, so no sweep takes
 them; the rule lets a worker remove exactly the files named `<its temp folder's name>-<name>.zip` there
 (`ffa-ee5b82dc-w913-test.zip`), and a save with any other name is a person's.
+
+**Where the computer's owner blocks forced deletes (w11186).** An owner's own Claude settings may hold a deny rule such as
+`Bash(rm -rf *)`; `carrySettings` copies those settings into the workers' Claude folders, and Claude Code applies a deny rule
+before the session's answer, before bypass mode and over a hook's `allow`, with no reason ("Permission to use Bash with
+command ... has been denied."). Ben, whose rule it is on m3, on 2026-12-25: "Yes, let workers delete inside their own temp
+folder only, and keep my block everywhere else." So the rule stays in every settings file, and the guard
+(`server/ownTempDelete.ts`, from `server/guard.ts`) reads a sandbox worker's Bash delete that such a rule blocks. Proven to be
+strictly inside the session's own `ffa-` folder with links followed, it is handed on as a delete by name from the real parent
+folder, `(cd -P '<parent>' && [ "$(/bin/pwd -P)" = '<parent>' ] ... && rm -r -f -- './<name>')`, which the rule's text does not match and
+which follows no link put on the path after the check. Anything else is refused with the reason and what to do. Proven means:
+each path written from `$TMPDIR`, `$TMP` or `$TEMP` or in full; no wildcard, other variable, `..`, link leading out or trailing
+slash; and nothing else in the command but deletes and a few plain commands that look (`ls`, `du`, `echo`, `git status`,
+`ff-leftovers` ...), with no substitution, group, escape or redirect to a file. On Windows the
+refusal names the `rd` form the folder rules ask for there (Git Bash's `rm` deletes through a junction). On a computer without
+such a rule nothing changes.
+The daemon log line is `w11186 own temp delete let past the owner's rule`. Tests: `server/ownTempDelete.test.ts`.
 
 **Tests**: `server/tempDelete.test.ts` (the w901, w907 and w883 commands allowed, every escape refused, a real junction),
 `server/agentSession.test.ts` (the session answers an in-folder delete, asks for an outside one), `server/sessionSweep.test.ts`

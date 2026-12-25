@@ -1665,7 +1665,7 @@ export class MachineManager {
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
       this.runnerHoldSent.set(id, { why, at: now });
-      if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold: its CI runners take jobs'} (w5916)`);
+      if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold on its CI runners (none, or one of agents only, w11510): they take jobs'} (w5916)`);
       this.post(id, { type: 'runner_hold', why }, false);
     }
   }

@@ -1683,6 +1683,17 @@ said them, and optionally `hours` (it lifts by itself) and `except` (requests th
 - `placement(false)` leaves it out, so `machineHold` never holds the resumes of the workers already there: they finish.
 - Work pinned to the computer (`machinePin`, `pin_words`) still starts there (`awayProblem`) and its pair legs too; an automatic move to it (`moveDecision`) waits for the lift. Timed runs read
   `placement(false)` and are not held by it.
+- **Scope: everything, or agents only** (w11510, lothsahn: "continue to not send work but raise CI processes to 3").
+  `scope: everything` (the default) also stops the computer's CI runners, each once its job ends (w5916). `scope: agents`
+  holds agent work exactly the same and leaves the runners to the `ci_runners` counts. Both `hold_machine` and `update_work
+  hold` take it. On a computer already held, hold again with a scope to change only that: the drain is replaced in one
+  write, so the agent hold never lifts, and its `except`, `resumes`, running workers and end stay as they were. Held again
+  with no scope, it keeps the scope it has. The portal decides (`runnerStopHold`, `heldOver` in `server/machineDrain.ts`):
+  an agents-only drain sends the daemon no `runner_hold`, so it works on every OS and daemon version, and at each connect.
+  A config `placement.hold` is always everything and stops the runners even beside an agents-only drain; a pause, a timed
+  run and the CPU and memory gates stop them as before. The scope shows in the hold's words, its read-back,
+  `list_machines` and `ci_runners`. A pause or a coming build shows first and the read-back then adds the person's hold
+  under it, which outlives it. Tests: `server/w11510HoldScope.test.ts`.
 - Recovery needs nobody at the computer: `hold_machine lift`, or `hours`. Before it, such a hold lived only in the
   dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
   (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.
@@ -2808,6 +2819,8 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   mostly code work, to a small computer for a leg of minutes. The moment a worker takes an exclusive ticket is the one signal
   that is always true, so it is where the decision is made. Placement from words stays as w1872 left it; the ask is the
   check that always applies.
+- **At most 30 minutes** (w11514): `timed_place` takes `minutes` and refuses a leg over 30, one exclusive turn; a leg whose line names
+  a longer time without `minutes` ("61 min ffu GTT memory soak", told "here" on 2026-12-24) is asked for the number.
 - **The ask**: before an exclusive timing ticket on a big computer, a worker calls `timed_place` (what, brief, platform,
   same_machine, via; `server/timedAsk.ts` `decideTimedPlace`). It answers **here** for a small computer (at most
   `SMALL_TIMED_MAX_AGENTS`, 4, agent slots: a judgment, since a turn there idles at most 3 others while BEAST's idles 5 and

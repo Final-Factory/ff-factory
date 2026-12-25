@@ -31,7 +31,7 @@ export interface CiRunnerScaleDeps {
   root?: string;
   census(): Promise<RunnerCensus>;
   /** The load gate's state: which listeners it suspended, for the hold or for this setting. */
-  gate(): Pick<LoadGateState, 'suspended'> & { hold?: unknown };
+  gate(): Pick<LoadGateState, 'suspended'> & { hold?: { why?: string; pause?: true } };
   /** The listeners a timed run paused (machine/benchRunners.ts). */
   timedPaused(): Set<number>;
   /** The runner folders installed: each folder of <root>/ffu-runners. */
@@ -147,7 +147,10 @@ export class CiRunnerScale {
         const s = l && gate.suspended.find((p) => p.pid === l.pid);
         const setAside = !this.d.exists(path.join(r.root, '.runner')) && this.d.exists(path.join(r.root, `.runner${SET_ASIDE}`));
         const state: CiRunnerLocal['state'] = l ? (l.busy || census.workers.some((w) => key(w.root) === key(r.root)) ? 'busy' : s || timed.has(l.pid) ? 'suspended' : 'running') : setAside ? 'set-aside' : 'stopped';
-        const by: CiRunnerLocal['by'] = state !== 'suspended' ? undefined : s ? (s.scaled ? 'scaled' : gate.hold ? 'hold' : 'gate') : 'timed';
+        // w11510: a hold and a pause are told apart, and a runner the setting keeps off after a hold let go of it is scaled down
+        const stopper = gate.hold && (gate.hold.pause ? 'pause' : 'hold');
+        const scaled = !!s?.scaled || (!stopper && this.offRoots.has(key(r.root)));
+        const by: CiRunnerLocal['by'] = state !== 'suspended' ? undefined : s ? (scaled ? 'scaled' : (stopper ?? 'gate')) : 'timed';
         const lower = r.name.toLowerCase();
         const word = on.has(lower) ? 'on' : this.offRoots.has(key(r.root)) ? 'off' : undefined;
         const health = this.d.healthOf?.(r.root);

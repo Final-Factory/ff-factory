@@ -1456,3 +1456,73 @@ test('w6479: probeTranscriptLockAsync answers what probeTranscriptLock does', as
   assert.equal(await probeTranscriptLockAsync(process.execPath, projects), probeTranscriptLock(process.execPath, projects));
   assert.match(await probeTranscriptLockAsync(path.join(projects, 'missing.exe'), projects), /^probe failed: /);
 });
+
+test('w11516: lockCopyScript self-grants WRITE_OWNER while Medium on ERROR_ACCESS_DENIED (5) and place grants Full on tools/low', () => {
+  const s = lockCopyScript("F:\\ff-wingman\\tools\\low\\claude-1-2.exe.part");
+  assert.match(s, /SetNamedSecurityInfoW\(path, 1, 0x80000004,/);
+  assert.ok(s.includes('if ($r -eq 5 -and [FfLock]::Grant('), s);
+  assert.ok(s.includes('D:P(A;;FA;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)'), s);
+  assert.ok(s.includes("if ($g) { 'granted' }"), s);
+
+  // One-call lock succeeds after self-grant: place grants Full on tools/low for future WRITE_OWNER + FILE_DELETE_CHILD.
+  const root = tmpDir('lowcopy-w11516-');
+  try {
+    const exe = path.join(root, 'claude.exe');
+    fs.writeFileSync(exe, 'v1');
+    const base = icaclsSync();
+    const granted: string[][] = [];
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'powershell.exe') {
+        const r = base.exec(cmd, args);
+        return { ...r, stdout: 'ok\r\ngranted\r\n' };
+      }
+      if (cmd === 'icacls' && args[1] === '/grant') {
+        granted.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return base.exec(cmd, args);
+    };
+    const said: string[] = [];
+    const copy = new LowCopies(root, (l) => void said.push(l), exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy);
+    assert.deepEqual(granted, [[path.join(root, 'tools', 'low'), '/grant', 'BEAST\\rydin:(OI)(CI)F']]);
+    assert.ok(!said.some((l) => /WARNING/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /gave BEAST\\rydin Full on .*tools[\\/]low.*FILE_DELETE_CHILD/.test(l)), said.join('\n'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11516: fallback icacls grants Full on copy and tools/low when /setintegritylevel returns Access is denied, and logs err 5 over CLIXML', () => {
+  const root = tmpDir('lowcopy-w11516-fb-');
+  try {
+    const exe = path.join(root, 'node.exe');
+    fs.writeFileSync(exe, 'node-bytes');
+    const base = icaclsSync();
+    const fullCopies = new Set<string>();
+    const dirGrants: string[][] = [];
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'powershell.exe') {
+        return { code: 0, stdout: 'err 5\r\n', stderr: '#< CLIXML\r\n<Objs><AV>Preparing modules for first use.</AV></Objs>' };
+      }
+      if (cmd === 'icacls' && args[1] === '/setintegritylevel') {
+        if (!fullCopies.has(args[0])) return { code: 5, stdout: '', stderr: `${args[0]}: Access is denied.` };
+        return base.exec(cmd, args);
+      }
+      if (cmd === 'icacls' && args[1] === '/grant') {
+        if (args[2] === 'BEAST\\rydin:F') fullCopies.add(args[0]);
+        else dirGrants.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return base.exec(cmd, args);
+    };
+    const said: string[] = [];
+    const copy = new LowCopies(root, (l) => void said.push(l), exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy, said.join('\n'));
+    assert.ok(fullCopies.has(copy!), 'copy was granted Full before retrying /setintegritylevel');
+    assert.deepEqual(dirGrants, [[path.join(root, 'tools', 'low'), '/grant', 'BEAST\\rydin:(OI)(CI)F']]);
+    assert.ok(said.some((l) => /could not lock the Low copy .* in one call \(err 5\)/.test(l)), said.join('\n'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
