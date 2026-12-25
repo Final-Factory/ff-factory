@@ -338,3 +338,44 @@ test('w6432: a move off an away computer passes over the computer held for highe
   await settled();
   assert.deepEqual(starts.map((s) => s.to), ['beast']);
 });
+
+test('w10772: the loop goes free between two workers, and each is looked at again before it moves', async (t) => {
+  const { store, agents, online, laptop, worker, gated, starts, settled } = await setup(t);
+  laptop({ lastSeen: ago(6 * MIN) });
+  for (const [id, sid] of [['w2542', 'e6d3dfe1'], ['w2543', 'e6d3dfe2'], ['w2544', 'e6d3dfe3']] as const) {
+    worker(sid);
+    gated(6 * MIN, false, { id, sessionIds: [sid], blocked: { kind: 'machine', ref: 'lunalaptop', what: 'lunalaptop coming back', at: ago(6 * MIN), by: `worker ${sid}` } as never });
+  }
+  const steps = agents.moveAwaySteps(NOW);
+  assert.equal(steps.next().done, false);
+  assert.equal(agents.isMoving('e6d3dfe1'), false, 'the loop is free before the first');
+  assert.equal(steps.next().done, false);
+  assert.equal(agents.isMoving('e6d3dfe1'), true);
+  assert.equal(agents.isMoving('e6d3dfe2'), false, 'one worker a step');
+  // Meanwhile the second request stops waiting for that computer, then the computer comes back.
+  const w = store.work.get('w2543')!;
+  delete w.blocked;
+  w.status = 'active';
+  store.putWork(w);
+  assert.equal(steps.next().done, false);
+  assert.equal(agents.isMoving('e6d3dfe2'), false, 'it waits for that computer no longer');
+  online.add('lunalaptop');
+  const end = steps.next();
+  assert.deepEqual([end.done, end.value], [true, [['w2542', 'moved off lunalaptop (offline 6 min) (w2544)']]]);
+  await settled();
+  assert.equal(starts.length, 1, 'the third stays: its computer is back');
+});
+
+test('w10772: a move reads the computers once, however many computers and requests', async (t) => {
+  const { store, agents, laptop, worker, request } = await setup(t);
+  laptop({ lastSeen: ago(6 * MIN) });
+  const info = worker('e6d3dfe1');
+  const reqs = ['w2542', 'w2543', 'w2544'].map((id) => request({ id, needs: 'agent' } as Partial<WorkItem>));
+  // The whole of places() again, its reading counted.
+  const x = agents as unknown as { places?: unknown; placesNow: () => Computer[]; moveFacts(i: SessionInfo, r: WorkItem[]): MoveFacts };
+  delete x.places;
+  let reads = 0;
+  x.placesNow = () => (reads++, ['lunalaptop', 'lothdesktop', 'm3', 'beast'].map((id) => pcx(id)));
+  x.moveFacts(info, reqs.map((w) => store.work.get(w.id)!));
+  assert.equal(reads, 1);
+});

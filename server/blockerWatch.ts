@@ -102,7 +102,7 @@ export interface BlockerWatchDeps {
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
-  awayMove?: () => [string, string][];
+  awayMove?: () => Generator<void, [string, string][]>;
   /** Whether a message to a session waits in the send queue (for a sandbox, a slot or its machine): its resume is on its way (w1094). */
   queued?: (sessionId: string) => boolean;
   /** Whether a session's wake_me check-in is pending (w2422: a worker that will come back by itself is left be). */
@@ -836,7 +836,8 @@ export class BlockerWatch {
       await breathe();
       for (const [id, what] of this.d.benchResume?.() ?? []) did.set(id, `bench: ${what}`);
       await breathe();
-      for (const [id, what] of this.d.awayMove?.() ?? []) did.set(id, `away: ${what}`);
+      // w10772: the loop goes free between two workers.
+      if (this.d.awayMove) for (const [id, what] of await paced(this.d.awayMove())) did.set(id, `away: ${what}`);
       // Conditional decisions (w830): a person's "close it once #1314 merges", carried out or dropped when the fact is met.
       const decided = [...this.d.store.work.values()].filter((w) => w.conditional?.length);
       for (const w of decided) for (const c of w.conditional!) if (c.when.kind !== 'request_done' && !pr.has(c.when.ref)) pr.set(c.when.ref, await this.prOf(c.when.ref));

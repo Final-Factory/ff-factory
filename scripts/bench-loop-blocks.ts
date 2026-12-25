@@ -282,7 +282,7 @@ if (TICK_ROUNDS > 0) {
     ...(arg('before', 0) > 0 ? {} : { placementOnce: <T>(fn: () => T) => agents.placementRead(fn), placementChanged: () => agents.placementReadChanged() }),
     queued: (id: string) => sm.queued().some((q) => q.id === id),
     benchResume: () => agents.resumeBenchWaits(),
-    awayMove: () => agents.moveAwayWork(),
+    awayMove: () => agents.moveAwaySteps(),
   } as unknown as ConstructorParameters<typeof BlockerWatch>[0]);
   const line = async (label: string, fn: () => unknown) => {
     for (let r = 0; r < TICK_ROUNDS; r++) {
