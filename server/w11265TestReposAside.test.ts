@@ -255,7 +255,7 @@ test('what our own git tests leave goes: a submodule with a filter, a hostile co
 test('when the look for clones that need it was cut short, it stays', async (t) => {
   const w = world(t);
   const dir = w.repo('r');
-  const borrowers = { repos: async () => ({ dirs: [], cut: 'x could not be read' }) } as unknown as Borrowers;
+  const borrowers = { of: async () => undefined, repos: async () => ({ dirs: [], cut: 'x could not be read' }) } as unknown as Borrowers;
   assert.deepEqual(await w.pass({ borrowers }), []);
   assert.ok(fs.existsSync(dir));
   assert.match(w.log.at(-1)!, /not every folder could be looked at/);
@@ -434,7 +434,7 @@ test('one that stays does not cost a walk of the install on every pass', async (
   const dir = w.repo('r');
   put(path.join(w.session, 'Assets', 'a'));
   let walks = 0;
-  const borrowers = { repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
+  const borrowers = { of: async () => undefined, repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
   for (const act of [false, true]) for (let i = 0; i < 2; i++) assert.deepEqual(await w.pass({ act, borrowers }), []);
   assert.equal(walks, 0);
   fs.rmSync(path.join(w.session, 'Assets'), { recursive: true });
@@ -447,7 +447,7 @@ test('a move that cannot be made does not cost a walk of the install on every pa
   const w = world(t);
   const dir = w.repo('r');
   let walks = 0;
-  const borrowers = { repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
+  const borrowers = { of: async () => undefined, repos: async () => (walks++, { dirs: [] }) } as unknown as Borrowers;
   const user = async () => { throw new Error('no process list'); };
   for (let i = 0; i < 3; i++) assert.deepEqual(await w.pass({ act: i > 0, borrowers, user }), []);
   assert.equal(walks, 1);
@@ -471,14 +471,14 @@ test('before an old one is deleted: a clone made beside it, a walk cut short and
 
   let walks = 0;
   w.s.now += NEEDED_MS + 1000;
-  const cut = { repos: async () => (walks++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
+  const cut = { of: async () => undefined, repos: async () => (walks++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
   for (let i = 0; i < 3; i++) await w.pass({ borrowers: cut });
   assert.equal(walks, 1);
   assert.ok(fs.existsSync(lender));
 
   w.s.now += NEEDED_MS + 1000;
   // The walk takes a minute, and a process starts in it meanwhile.
-  await w.pass({ borrowers: { repos: async () => ((w.s.now += 60_000), (w.s.user = 'node work'), { dirs: [] }) } as unknown as Borrowers });
+  await w.pass({ borrowers: { of: async () => undefined, repos: async () => ((w.s.now += 60_000), (w.s.user = 'node work'), { dirs: [] }) } as unknown as Borrowers });
   assert.ok(fs.existsSync(lender));
   assert.match(w.log.join('\n'), /stays: node work/);
   w.s.user = undefined;
@@ -491,7 +491,7 @@ test('a file or a clone put beside the repository, and a process started, while 
   w.repo('r');
   const old = (await w.pass())[0]!.to!;
   const entry = path.dirname(old);
-  const during = (ms: number, fn: () => void) => ({ repos: async () => ((w.s.now += ms), fn(), { dirs: [] }) }) as unknown as Borrowers;
+  const during = (ms: number, fn: () => void) => ({ of: async () => undefined, repos: async () => ((w.s.now += ms), fn(), { dirs: [] }) }) as unknown as Borrowers;
   w.s.now += ASIDE_KEEP_MS + 1000;
   await w.pass({ borrowers: during(0, () => put(path.join(entry, 'notes.txt'), 'work')) });
   assert.equal(fs.readFileSync(path.join(entry, 'notes.txt'), 'utf8'), 'work');
@@ -533,14 +533,14 @@ test('a slow walk of the install does not leave the old ones to one a pass, and 
   w.s.now += ASIDE_KEEP_MS + 1000;
   let walks = 0;
   // As Borrowers does: one walk, remembered for the pass.
-  const slow = { repos: async () => (walks++ || (w.s.now += 5 * 60_000), { dirs: [] }) } as unknown as Borrowers;
+  const slow = { of: async () => undefined, repos: async () => (walks++ || (w.s.now += 5 * 60_000), { dirs: [] }) } as unknown as Borrowers;
   await w.pass({ borrowers: slow, phaseMs: 2 * 60_000 });
   assert.ok(all.every((p) => !fs.existsSync(p)), w.log.join('\n'));
 
   // Two that cannot go, found an hour apart: both are tried again in the same pass.
   w.s.now = (Math.floor(w.s.now / NEEDED_MS) + 1) * NEEDED_MS + 1000;
   let cuts = 0;
-  const cut = { repos: async () => (cuts++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
+  const cut = { of: async () => undefined, repos: async () => (cuts++, { dirs: [], cut: 'late' }) } as unknown as Borrowers;
   w.repo('d');
   await w.pass({ borrowers: cut });
   w.repo('e');
@@ -567,7 +567,7 @@ test('a delete cut short is finished, and one stopped before it was decided gets
   put(path.join(b, 'log.txt'), 'x');
   w.s.now += ASIDE_KEEP_MS + 1000;
   // A look made before it had its name back does not see the clone in it.
-  await w.pass({ borrowers: { repos: async () => ({ dirs: [] }) } as unknown as Borrowers });
+  await w.pass({ borrowers: { of: async () => undefined, repos: async () => ({ dirs: [] }) } as unknown as Borrowers });
   assert.ok(fs.existsSync(path.join(c, 'repo')), w.log.join('\n'));
   const b2 = fs.readdirSync(path.dirname(b)).filter((n) => n.startsWith(`${path.basename(b)}-`));
   assert.equal(b2.length, 1);
@@ -587,7 +587,65 @@ test('one copied back while the install is walked stays set aside, and a file na
   assert.ok(fs.existsSync(old));
   fs.rmSync(path.join(path.dirname(old), 'going'));
   w.s.now += ASIDE_KEEP_MS + 1000;
-  await w.pass({ borrowers: { repos: async () => (fs.mkdirSync(dir, { recursive: true }), { dirs: [] }) } as unknown as Borrowers });
+  await w.pass({ borrowers: { of: async () => undefined, repos: async () => (fs.mkdirSync(dir, { recursive: true }), { dirs: [] }) } as unknown as Borrowers });
   assert.ok(fs.existsSync(old), w.log.join('\n'));
   assert.match(w.log.join('\n'), /something is at .* again/);
+});
+
+test('w11307: a shared clone made between the borrower list and renameAway keeps the set-aside repository and restores its name', async (t) => {
+  const w = world(t);
+  w.repo('r');
+  const lender = (await w.pass())[0]!.to!;
+  const entry = path.dirname(lender);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+
+  // Build the cached borrower list before the shared clone exists.
+  const borrowers = new Borrowers({ roots: () => [w.root], now: () => w.s.now });
+  await borrowers.repos();
+  const late = path.join(w.root, 'late-shared');
+  git(w.root, ['clone', '-q', '--shared', lender, late]);
+
+  await w.pass({ borrowers });
+  assert.ok(fs.existsSync(lender), 'set-aside repo was restored to its original name');
+  assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)], 'no .ffclean-* folder left behind');
+  assert.equal(git(late, ['log', '--format=%s']), 'one');
+  git(late, ['fsck', '--full']);
+  assert.match(w.log.join('\n'), /stays: another clone borrows its git objects/);
+  fs.rmSync(late, { recursive: true, force: true });
+
+  // When a folder cannot be inspected during the recheck after renameAway, the original name is restored too.
+  w.s.now += NEEDED_MS + 1000;
+  w.log.length = 0;
+  const unreadable = {
+    repos: async () => ({ dirs: [] }),
+    of: async () => ({ by: [], why: 'it cannot be told whether another clone borrows its git objects: shut could not be read' }),
+  } as unknown as Borrowers;
+  await w.pass({ borrowers: unreadable });
+  assert.ok(fs.existsSync(lender), 'set-aside repo was restored when a folder could not be inspected');
+  assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)]);
+  assert.match(w.log.join('\n'), /stays: it cannot be told whether another clone borrows its git objects/);
+
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    w.s.now += NEEDED_MS + 1000;
+    w.log.length = 0;
+    const shut = path.join(w.root, 'shut');
+    fs.mkdirSync(shut);
+    const b2 = new Borrowers({ roots: () => [w.root], now: () => w.s.now });
+    await b2.repos();
+    fs.chmodSync(shut, 0);
+    try {
+      await w.pass({ borrowers: b2 });
+    } finally {
+      fs.chmodSync(shut, 0o755);
+    }
+    assert.ok(fs.existsSync(lender), 'set-aside repo was restored when fresh walk hit an unreadable folder');
+    assert.deepEqual(fs.readdirSync(path.dirname(entry)), [path.basename(entry)]);
+    assert.match(w.log.join('\n'), /stays: it cannot be told whether another clone borrows its git objects: .*shut could not be read/);
+    fs.rmSync(shut, { recursive: true, force: true });
+  }
+
+  // Once the borrower and unreadable folder are gone, the set-aside repository is deleted.
+  w.s.now += NEEDED_MS + 1000;
+  await w.pass();
+  assert.ok(!fs.existsSync(entry), w.log.join('\n'));
 });

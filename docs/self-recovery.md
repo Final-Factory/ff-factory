@@ -1271,8 +1271,8 @@ remote, so its commits are unpushed work by the rules above and it stayed for go
 temp folder that nothing wrote to for 24 hours (`machine/testReposAside.ts`, every OS). Test identities alone prove nothing (w10991:
 a prototype under one was a worker's only copy), so its contents must be trivial as well: no remote; every commit and tag git stores
 in it, on a branch, in a stash or lost, submodules' too, by an identity whose address reaches nobody (`t@x`, `t@example.com`,
-`x@y.test`); every file in its history at most 256 bytes, 4 KB together; at most 50 commits; nothing in its git folder that git did
-not write or does not list (a pack without its index); every checked-out file, ignored ones included, already
+`x@y.test`, and the three our own tests use at GitHub's, `TEST_ONLY`); every file in its history at most 256 bytes, 4 KB together; at most 50 commits; nothing in its git folder that git did
+not write or does not list (a pack without its index), one line of `info/attributes` apart; every checked-out file, ignored ones included, already
 one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name (`Assets`, `.env`)
 beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
 `<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
