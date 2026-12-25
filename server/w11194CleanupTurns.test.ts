@@ -681,7 +681,8 @@ test('w11194: the right that is added is to read, for this account alone, and a 
   const ps = (s: string) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', s], { windowsHide: true, encoding: 'utf8' }).trim();
   const make = (n: string, sddl: string) => ps(`$s=New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('${sddl}'); [void][System.IO.Directory]::CreateDirectory('${at(n)}',$s)`);
   const rights = (n: string) => ps(`(Get-Acl -LiteralPath '${at(n)}').GetSecurityDescriptorSddlForm('Access')`);
-  const me = ps('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value');
+  // As Windows itself writes it in a list of rights: the built-in Administrator, as on GitHub's runners, is `LA` there.
+  const me = ps("$s=New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('D:(A;;FA;;;'+[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value+')'); $s.GetSecurityDescriptorSddlForm('Access')").match(/;([^;)]+)\)$/)![1];
   make('open', 'D:P(A;OICI;FA;;;SY)(A;OICI;0x1f01fe;;;WD)');
   make('deny', 'D:P(D;;0x1;;;BG)(A;;0x1f01fe;;;WD)');
   fs.mkdirSync(path.join(at('open'), 'child'));
