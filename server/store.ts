@@ -289,6 +289,8 @@ export class Store {
   assistantText?: (sessionId: string, text: string) => string;
   /** w10825: open and stalled (non-closed) work items, kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
   readonly openWork = new Map<string, WorkItem>();
+  /** w11384: work items carrying one or more ciHolds, kept in sync with `work` so allCiHolds avoids scanning ~11k work items. */
+  readonly ciHoldWork = new Map<string, WorkItem>();
   /** w10825: per-item revision counter bumped on every work.set, for page-connect hash caching. */
   readonly workItemRevs = new Map<string, number>();
   /** w10825: target workId -> Set of workIds merged into it, for O(1) Orchestrators.devLinksOf. */
@@ -367,6 +369,8 @@ export class Store {
         this.workItemRevs.set(id, (this.workItemRevs.get(id) ?? 0) + 1);
         if (WORK_OPEN_SET.has(w.status) || w.status === 'stalled') this.openWork.set(id, w);
         else this.openWork.delete(id);
+        if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+        else this.ciHoldWork.delete(id);
         if (prev?.mergedInto && prev.mergedInto !== w.mergedInto) {
           const oldSet = this.mergedByTarget.get(prev.mergedInto);
           oldSet?.delete(id);
@@ -382,6 +386,7 @@ export class Store {
         this.workBufCache.delete(id);
         this.workItemRevs.delete(id);
         this.openWork.delete(id);
+        this.ciHoldWork.delete(id);
         if (prev.mergedInto) {
           const oldSet = this.mergedByTarget.get(prev.mergedInto);
           oldSet?.delete(id);
@@ -392,6 +397,7 @@ export class Store {
         this.workBufCache.clear();
         this.workItemRevs.clear();
         this.openWork.clear();
+        this.ciHoldWork.clear();
         this.mergedByTarget.clear();
       },
     );
@@ -1044,6 +1050,47 @@ export class Store {
     const p = fileWrites.pending(f);
     if (p) return withPending('', p) !== undefined;
     return fs.existsSync(f) || fs.existsSync(`${f}.gz`) || fs.existsSync(f); // again: see textOnDisk
+  }
+
+  /** w11384: read the transcript folder's filenames once off the event loop (stems without .jsonl / .jsonl.gz). */
+  async transcriptIdsAsync(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(this.transcriptDir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+      throw e;
+    }
+    for (const n of names) {
+      if (n.endsWith('.jsonl')) ids.add(n.slice(0, -6));
+      else if (n.endsWith('.jsonl.gz')) ids.add(n.slice(0, -9));
+    }
+    return ids;
+  }
+
+  /** w11384: check whether `sessionId` has a transcript using a pre-fetched `transcriptIdsAsync()` set plus pending writes. */
+  hasTranscriptIn(onDisk: ReadonlySet<string>, sessionId: string): boolean {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    return onDisk.has(path.basename(f, '.jsonl'));
+  }
+
+  /** w11384: async check whether `sessionId` has a transcript on disk (plain or compressed), off the event loop. */
+  async hasTranscriptAsync(sessionId: string): Promise<boolean> {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    const exists = async (file: string) => {
+      try {
+        await fs.promises.access(file);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    return (await exists(f)) || (await exists(`${f}.gz`)) || (await exists(f));
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */

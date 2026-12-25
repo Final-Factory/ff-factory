@@ -5,6 +5,12 @@ import assert from 'node:assert/strict';
 import { setup, setupOnMachine, putRequests, LOTH } from './orchestratorsTestKit.ts';
 import { RemoteSession } from './machines.ts';
 import { liveCounter, liveOnAccount } from './secrets.ts';
+import { firstBuildError } from './trunkHold.ts';
+import { backfillSpend } from './spendJobs.ts';
+import { SpendStore } from './spend.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { BenchPriority, SessionInfo, WorkItem } from '../shared/types.ts';
 
 const dormantWorker = (id: string, machineId: string, sandbox: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
@@ -410,4 +416,134 @@ test('w11384: countLive, placesWork, and relevantPlaceSessions skip finished sto
   store.putSession({ ...runningInfo, status: 'stopped', sdkSessionId: 'sdk-run' });
   assert.equal(store.midTurnSessions.size, 0);
   assert.equal(store.placeHoldSessions.size, basePlaceHold);
+});
+
+test('w11384: allCiHolds, isMassMergeHold, and ciHoldRelease use ciHoldWork/openWork instead of scanning store.work', (t) => {
+  const { store, agents } = setup(t);
+  const { orchestrators } = agents;
+  const now = new Date().toISOString();
+  const baseWork = { keys: [], requesters: [], humanAsked: false, overlaps: [], asks: 0, log: [] };
+  for (let i = 1; i <= 300; i++) {
+    store.putWork({
+      ...baseWork,
+      id: `w${i}`,
+      title: `Closed ${i}`,
+      brief: '',
+      status: 'done',
+      priority: 'normal',
+      requestedBy: LOTH,
+      sessionIds: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+  store.putWork({
+    ...baseWork,
+    id: 'w900',
+    title: 'Mass merge holder',
+    brief: '',
+    status: 'active',
+    priority: 'normal',
+    requestedBy: LOTH,
+    sessionIds: [],
+    createdAt: now,
+    updatedAt: now,
+    ciHolds: [{ id: 'w900.h1', repo: 'Final-Factory/FinalFactory', prs: [], by: 'lothsahn', why: 'batch', at: now, kind: 'mass-merge', phase: 'merging' }],
+  });
+  store.putWork({
+    ...baseWork,
+    id: 'w901',
+    title: 'Held PR',
+    brief: '',
+    status: 'blocked',
+    priority: 'normal',
+    requestedBy: LOTH,
+    sessionIds: [],
+    createdAt: now,
+    updatedAt: now,
+    blocked: { kind: 'ci', ciHold: 'w900.h1', what: 'held', by: 's1', at: now },
+    ciHeld: { hold: 'w900.h1', at: now, gates: [{ kind: 'ci', ref: 'Final-Factory/FinalFactory#1', what: 'CI', by: 's1', at: now }] },
+  });
+
+  assert.equal(store.ciHoldWork.size, 1);
+  let workValuesCalls = 0;
+  const origValues = store.work.values.bind(store.work);
+  store.work.values = (() => {
+    workValuesCalls++;
+    return origValues();
+  }) as typeof store.work.values;
+
+  assert.equal(orchestrators.allCiHolds().length, 1);
+  assert.equal(orchestrators.isMassMergeHold('w900.h1'), true);
+  assert.equal(orchestrators.isMassMergeHold('w900.h99'), false);
+  const released = orchestrators.ciHoldRelease(() => false);
+  assert.equal(released.length, 0);
+  assert.equal(workValuesCalls, 0, 'allCiHolds, isMassMergeHold, and ciHoldRelease must not scan full store.work');
+});
+
+test('w11384: firstBuildError parses C# and Rust errors with ANSI/timestamps and base commit', () => {
+  const csLog = [
+    '2026-12-25T10:30:01.000Z HEAD is now at a1b2c3d Merge 1111111 into 2222222',
+    '2026-12-25T10:30:02.000Z ' + 'x'.repeat(2000),
+    '2026-12-25T10:30:03.000Z \x1b[31mAssets/Scripts/Foo.cs(42,13): error CS0103: The name bar does not exist\x1b[0m',
+  ].join('\r\n');
+  const cs = firstBuildError(csLog, 'csharp');
+  assert.deepEqual(cs, {
+    key: 'Assets/Scripts/Foo.cs:42:13 CS0103',
+    file: 'Assets/Scripts/Foo.cs',
+    error: 'Assets/Scripts/Foo.cs(42,13): error CS0103: The name bar does not exist',
+    base: '2222222',
+  });
+
+  const rsLog = [
+    '2026-12-25T10:30:01.000Z HEAD is now at a1b2c3d Merge 3333333 into 4444444',
+    '2026-12-25T10:30:02.000Z error: could not compile `ffu`',
+    '2026-12-25T10:30:03.000Z \x1b[1m\x1b[31merror[E0308]\x1b[0m: mismatched types',
+    '2026-12-25T10:30:03.001Z  --> crates/sim/src/lib.rs:10:5',
+  ].join('\n');
+  const rs = firstBuildError(rsLog, 'rust');
+  assert.deepEqual(rs, {
+    key: 'crates/sim/src/lib.rs:10:5 [E0308] mismatched types',
+    file: 'crates/sim/src/lib.rs',
+    error: 'error[E0308]: mismatched types',
+    base: '4444444',
+  });
+});
+
+test('w11384: backfillSpend checks transcripts off the event loop via transcriptIdsAsync (0 sync hasTranscript calls)', async (t) => {
+  const { store } = setup(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11384-spend-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const spend = new SpendStore(dir, { work: () => [], session: (id) => store.sessions.get(id), priorResults: () => 0 });
+  const now = new Date().toISOString();
+  for (let i = 0; i < 20; i++) {
+    store.putSession({
+      id: `s-${i}`,
+      title: `Session ${i}`,
+      kind: 'worker',
+      status: 'stopped',
+      turns: 1,
+      permissionMode: 'bypassPermissions',
+      pendingPermissions: [],
+      costUsd: 0,
+      createdAt: now,
+      lastActivityAt: now,
+    });
+  }
+  let syncChecks = 0;
+  let asyncDirReads = 0;
+  const origSync = store.hasTranscript.bind(store);
+  store.hasTranscript = ((id: string) => {
+    syncChecks++;
+    return origSync(id);
+  }) as typeof store.hasTranscript;
+  const origAsync = store.transcriptIdsAsync.bind(store);
+  store.transcriptIdsAsync = (async () => {
+    asyncDirReads++;
+    return origAsync();
+  }) as typeof store.transcriptIdsAsync;
+
+  await backfillSpend(store, spend, { log() {}, warn() {} });
+  assert.equal(syncChecks, 0, 'backfillSpend must not call synchronous store.hasTranscript');
+  assert.equal(asyncDirReads, 1, 'backfillSpend should read transcript directory once asynchronously');
 });

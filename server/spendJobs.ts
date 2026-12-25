@@ -29,7 +29,10 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
   let turns = 0;
   let usd = 0;
   let tooBig = 0;
-  const todo = [...store.sessions.values()].filter((s) => !spend.session(s.id)?.backfilled && !spend.backfillNone.has(s.id) && store.hasTranscript(s.id)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+  // w11384: read transcript filenames once off the event loop instead of calling synchronous store.hasTranscript (existsSync)
+  // for every un-backfilled session in one loop (0.8 s block at 11:29:41Z after restart).
+  const onDisk = await store.transcriptIdsAsync();
+  const todo = [...store.sessions.values()].filter((s) => !spend.session(s.id)?.backfilled && !spend.backfillNone.has(s.id) && store.hasTranscriptIn(onDisk, s.id)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
   for (const s of todo) {
     try {
       const events = await store.readTranscriptAsync(s.id, maxBytes);
@@ -73,7 +76,7 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   const skipped: string[] = [];
   for (const s of [...spend.sessions.values()].filter((x) => x.fixV !== 2 || (isCoordinatorRole(x.role) && x.coordV !== 2))) {
     try {
-      const has = store.hasTranscript(s.id);
+      const has = await store.hasTranscriptAsync(s.id);
       const events = has ? await store.readTranscriptAsync(s.id, maxBytes) : undefined;
       const info = store.sessions.get(s.id);
       if (has && !events) {
