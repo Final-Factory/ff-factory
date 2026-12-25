@@ -10249,7 +10249,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.status = 'done';
     w.stalled = undefined;
     w.outcome = report || `done (its worker ${sid} said DONE)`;
-    const noRunPair = !!w.pair && (pairReportDidNotRun(report) || pairDidNotRun(w));
+    const noRunPair = !!w.pair && (pairReportDidNotRun(report) || pairReportDidNotRun(w.handoff?.text) || pairDidNotRun(w));
     if (noRunPair) w.pair = { ...w.pair!, didNotRun: true };
     const said = Object.keys(doneOf(w));
     const parts = said.length > 1 ? ` (its workers ${said.join(', ')} each said DONE)` : '';

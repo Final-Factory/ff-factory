@@ -370,10 +370,10 @@ export function pairReportDidNotRun(text: string | undefined): boolean {
 }
 
 /** Whether pair run `w` closed without having run the check (w11350), so it must not count as a pair-run result. */
-export function pairDidNotRun(w: Pick<WorkItem, 'pair' | 'outcome' | 'done' | 'handoff'> | undefined): boolean {
+export function pairDidNotRun(w: Pick<WorkItem, 'pair' | 'outcome' | 'done'> | undefined): boolean {
   if (!w?.pair) return false;
   if (w.pair.didNotRun) return true;
-  const texts = [w.handoff?.text, w.outcome, ...Object.values(w.done ?? {}).map((d) => d.text ?? d.report)];
+  const texts = [w.outcome, ...Object.values(w.done ?? {}).map((d) => d.text ?? d.report)];
   return texts.some((t) => pairReportDidNotRun(t));
 }
 
