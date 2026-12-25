@@ -57,7 +57,8 @@ async function eachOf<T>(all: readonly T[], run: (x: T) => Promise<void>): Promi
   if (failed.length) throw failed[0];
 }
 /** `p` with the real path of the nearest folder above it that is there. */
-async function realUp(p: string): Promise<string> {
+/** The real path of `p`, or of the nearest folder above it that exists with the rest put back. */
+export async function realUp(p: string): Promise<string> {
   const up = path.dirname(p);
   return (await real(p)) ?? (up === p ? p : path.join(await realUp(up), path.basename(p)));
 }

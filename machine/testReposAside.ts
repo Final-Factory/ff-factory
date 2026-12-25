@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { norm } from '../server/cleanup.ts';
-import { Borrowers, inside, lenders, needsNothing } from '../server/borrowers.ts';
-import { hasCleanSuffix, removeTree, renameAway } from '../server/renameAway.ts';
+import { Borrowers, inside, lenders, needsNothing, realUp } from '../server/borrowers.ts';
+import { hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import { NEVER_SEGMENT } from '../server/installLeftovers.ts';
 import { gitExecFile } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -407,12 +407,17 @@ async function free<T extends { dir: string; was?: string }>(d: TestReposDeps, f
     return [];
   }
   const real = new Map<string, string>();
-  for (const f of found) real.set(f.dir, await fs.promises.realpath(f.dir).catch(() => f.dir));
+  const was = new Map<string, string[]>();
+  for (const f of found) {
+    real.set(f.dir, await fs.promises.realpath(f.dir).catch(() => f.dir));
+    // As the note spells it, and with the links on its way followed: a clone may name either.
+    was.set(f.dir, f.was ? [f.was, await realUp(f.was)] : []);
+  }
   for (let left = found; ; ) {
     const goes = (o: string) => left.some((f) => inside(o, f.dir) || inside(o, real.get(f.dir)!));
     const stay = needed.filter((n) => !goes(n.by));
     const next = left.filter((f) => {
-      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!) || (!!f.was && !inside(n.by, aside) && inside(p, f.was))));
+      const by = stay.find((n) => n.at.some((p) => inside(p, f.dir) || inside(p, real.get(f.dir)!) || (!inside(n.by, aside) && was.get(f.dir)!.some((w) => inside(p, w)))));
       if (by) {
         say(f.dir, `a closed worker's test repository ${f.dir} stays: another clone needs it (${by.by})`);
         remember(d, f.dir, { later: nextLook(now()) });
@@ -458,7 +463,7 @@ function remember(d: TestReposDeps, dir: string, more: { would?: boolean; later?
 
 /**
  * Those of `found` that may leave as far as their place tells, before the walk of the whole install (free). What stays is not looked
- * at again for NEEDED_MS. The names beside it matter: while a repository is in it, the closed worker's rule
+ * at again before the next look (nextLook). The names beside it matter: while a repository is in it, the closed worker's rule
  * (server/installLeftovers.ts takeApart) judges each entry of the folders on the way to it by name; with none left, it takes the folder whole.
  */
 async function fit(d: TestReposDeps, found: Found[], say: (dir: string, line: string) => void): Promise<Found[]> {
@@ -513,7 +518,7 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
       break;
     }
     const what = `a closed worker's test repository ${f.dir} (${Math.ceil(f.bytes / 1024)} KB, no remote)`;
-    // Whatever the reason, not tried again for NEEDED_MS: each try costs a walk of the whole install (free).
+    // Whatever the reason, not tried again before the next look: each try costs a walk of the whole install (free).
     const stays = (why: string) => {
       say(f.dir, `${what} stays: ${why}`);
       remember(d, f.dir, { later: nextLook(now()) });
@@ -578,8 +583,15 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
   return done;
 }
 
-/** In a renamed entry judged fit to go: one without it, left by a daemon stopped between the two, is judged again. */
-const GOING = 'going';
+/** In a renamed entry judged fit to go: one without it, left by a daemon stopped between the two, is judged again. A name nobody gives a file of their own. */
+const GOING = '.w11265-going';
+
+/** Deletes an entry that holds GOING, the repository first: stopped in the middle, the mark is still there and the next pass finishes. */
+async function removeEntry(dir: string): Promise<void> {
+  await removeTree(path.join(dir, REPO));
+  await removeTree(dir);
+  await fs.promises.rmdir(path.dirname(dir)).catch(() => undefined); // only an empty one goes
+}
 
 /**
  * Deletes what was set aside over ASIDE_KEEP_MS ago and is unchanged since. It stays when somebody worked in it, when a repository is
@@ -599,17 +611,32 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
     if (!user || now() - user.at > 30_000) user = { at: now(), user: await d.user(asideRoot(d.root)) };
     return user.user;
   };
+  // First of all: one renamed for its delete by a daemon that stopped, or that could not be put back, gets its name again. The look
+  // for clones passes over such names, so a clone made in it would not keep the repository it takes its objects from.
+  if (d.act)
+    for (const e of list) {
+      const name = withoutCleanSuffix(e.dir);
+      if (name === e.dir || fs.existsSync(path.join(e.dir, GOING))) continue;
+      try {
+        if (d.guard(e.dir) || !(await startCheck('sweep', 'trulyWithin', e.dir, d.root))) continue;
+        if (fs.existsSync(name)) throw new Error(`${name} exists`);
+        await fs.promises.rename(e.dir, name);
+        e.dir = name;
+      } catch (x) {
+        return d.log(`nothing set aside is removed in this pass: ${e.dir} could not get its name back (${reason(x)})`);
+      }
+    }
   for (const { dir, note } of list) {
     if (late()) return d.log('the removal of old test repositories ran out of time; the next pass goes on');
     try {
       const names = await fs.promises.readdir(dir);
       const within = () => startCheck('sweep', 'trulyWithin', dir, d.root);
       if (names.includes(GOING)) {
-        if (d.act && !d.guard(dir) && (await within())) await removeTree(dir);
+        if (d.act && !d.guard(dir) && (await within())) await removeEntry(dir);
         continue;
       }
       // A daemon stopped before it wrote the note; only an empty folder goes.
-      if (!names.length && d.act) {
+      if (!names.length && d.act && !d.guard(dir) && (await within())) {
         await fs.promises.rmdir(dir);
         await fs.promises.rmdir(path.dirname(dir)).catch(() => undefined); // only an empty one goes
         continue;
@@ -657,15 +684,16 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       // Looked at again under its new name, where nobody who knew the old one still writes.
       // All of the entry: a file or a clone put beside the repository during the walk goes back with it.
       const more = await fs.promises.readdir(doomed).then((l) => l.find((n) => !names.includes(n)), reason);
-      const last = more ? `something was put beside it meanwhile (${more})` : await changed(doomed).catch((e) => reason(e));
+      const last = more
+        ? `something was put beside it meanwhile (${more})`
+        : ((await changed(doomed).catch((e) => reason(e))) ?? (!back && fs.existsSync(note.from) ? `something is at ${note.from} again` : undefined));
       if (last) {
         if (doomed !== dir) await fs.promises.rename(doomed, dir);
         say(dir, `the test repository set aside in ${dir} stays: ${last}`);
         continue;
       }
       await fs.promises.writeFile(path.join(doomed, GOING), '');
-      await removeTree(doomed);
-      await fs.promises.rmdir(path.dirname(dir)).catch(() => undefined); // only an empty one goes
+      await removeEntry(doomed);
       d.log(`removed the test repository set aside in ${dir} (from ${note.from}), kept for ${ASIDE_KEEP_MS / 24 / 3600_000} days`);
     } catch (e) {
       say(dir, `the test repository set aside in ${dir} stays: ${reason(e)}`);

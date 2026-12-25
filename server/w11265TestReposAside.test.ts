@@ -528,3 +528,33 @@ test('a slow walk of the install does not leave the old ones to one a pass, and 
   }
   assert.equal(cuts, 3);
 });
+
+test('a delete cut short is finished, and one stopped before it was decided gets its name back first', async (t) => {
+  const w = world(t);
+  for (const n of ['a', 'b', 'c']) w.repo(n);
+  const [a, b, c] = (await w.pass()).map((x) => path.dirname(x.to!)) as [string, string, string];
+  // a: stopped in the middle of its delete. b: stopped right after the rename, with a clone of c made in it.
+  put(path.join(a, '.w11265-going'), '');
+  fs.rmSync(path.join(a, 'repo', '.git', 'HEAD'));
+  git(b, ['clone', '-q', '--shared', path.join(c, 'repo'), 'mine']);
+  fs.renameSync(b, `${b}.ffclean-1798000000000`);
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  await w.pass();
+  assert.ok(!fs.existsSync(a), w.log.join('\n'));
+  assert.equal(git(path.join(b, 'mine'), ['log', '--format=%s']), 'one');
+  assert.ok(fs.existsSync(path.join(c, 'repo')));
+});
+
+test('one copied back while the install is walked stays set aside, and a file named like the old mark deletes nothing', async (t) => {
+  const w = world(t);
+  const dir = w.repo('r');
+  const old = (await w.pass())[0]!.to!;
+  put(path.join(path.dirname(old), 'going'), 'work');
+  await w.pass();
+  assert.ok(fs.existsSync(old));
+  fs.rmSync(path.join(path.dirname(old), 'going'));
+  w.s.now += ASIDE_KEEP_MS + 1000;
+  await w.pass({ borrowers: { repos: async () => (fs.mkdirSync(dir, { recursive: true }), { dirs: [] }) } as unknown as Borrowers });
+  assert.ok(fs.existsSync(old), w.log.join('\n'));
+  assert.match(w.log.join('\n'), /something is at .* again/);
+});
