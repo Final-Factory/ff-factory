@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
 import { daemonSccacheLayout } from '../server/agentSccache.ts';
 import { checkoutPinFile } from '../server/checkoutPin.ts';
-import { unpushedWorkWhy } from '../server/cleanup.ts';
+import { appendCleanupLogOffLoop, passMarkerOffLoop, staleAtOffLoop, unpushedWorkWhy } from '../server/cleanup.ts';
+import { planUsageOffLoop } from '../server/planUsage.ts';
 import { startSlotHomes, sweepSlotStagesAsync } from '../server/claudeHome.ts';
 import { pinnedOps } from '../server/fsLink.ts';
 import { copyTree } from '../server/proc.ts';
@@ -29,6 +31,7 @@ import { probeMaxEvents } from './maxEventsFence.ts';
 import { sweepPausedClones } from './pausedClones.ts';
 import { playersBroker } from './playersBroker.ts';
 import { pinnedToolLookup } from './sharedCaches.ts';
+import { TestHistorySpool } from './testHistorySpool.ts';
 import { SlotLeavings, type LeavingsOptions } from './slotLeavings.ts';
 
 /**
@@ -474,4 +477,97 @@ test('w11127: the clean-up looks at a clone\'s submodules and their git folders 
   assert.match(value ?? '', /submodule git folder \.git\/modules\/left/);
   // isBareRepo's own existsSync stays: it is asked for every clone, submodule or not.
   assert.deepEqual(asked.filter((a) => a !== `existsSync ${path.join(sub, '.git')}`), []);
+});
+
+/** The synchronous file calls this thread makes on a path under `dir` while `fn` runs. */
+async function fileCallsOnLoop<T>(t: TestContext, dir: string, fn: () => Promise<T>): Promise<{ value: T; made: string[] }> {
+  const names = ['openSync', 'readFileSync', 'writeFileSync', 'appendFileSync', 'statSync', 'lstatSync', 'existsSync', 'readdirSync', 'rmSync', 'renameSync', 'mkdirSync', 'realpathSync'] as const;
+  const spies = names.map((n) => ({ n: n as string, s: t.mock.method(fs, n) }));
+  const native = { n: 'realpathSync.native', s: t.mock.method(fs.realpathSync, 'native') };
+  try {
+    const value = await fn();
+    return { value, made: [...spies, native].flatMap(({ n, s }) => s.mock.calls.filter((c) => String(c.arguments[0]).startsWith(dir)).map((c) => `${n} ${String(c.arguments[0])}`)) };
+  } finally {
+    for (const { s } of [...spies, native]) s.mock.restore();
+  }
+}
+
+test("w11127: the test-history look, the clean-up's own files and a loose copy's look make no file call on the event loop", async (t) => {
+  const root = tmp(t);
+  const spoolDir = path.join(root, 'test-history');
+  fs.mkdirSync(spoolDir);
+  const running = path.join(spoolDir, '20261203T082000000Z-0123abcd.running.json');
+  fs.writeFileSync(running, `{"owner":{"pid":777},"project":"x"}`);
+  fs.utimesSync(running, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+  const sent: string[] = [];
+  const spool = new TestHistorySpool({ root, places: () => [], send: (m) => (sent.push(m.type), true), log: () => {}, alive: () => false });
+  const said: string[] = [];
+  const say = (l: string) => void said.push(l);
+  const marker = passMarkerOffLoop(root, say);
+  const loose = path.join(root, 'notes.md');
+  fs.writeFileSync(loose, 'x');
+  const { value, made } = await fileCallsOnLoop(t, root, async () => {
+    const n = await spool.tick();
+    marker.save({ startedAt: 1, trigger: 'hourly' });
+    marker.save({ startedAt: 1, trigger: 'hourly', step: 'cap', stepAt: 2 });
+    staleAtOffLoop(root, say).save(3);
+    appendCleanupLogOffLoop(root, { a: 1 }, say);
+    appendCleanupLogOffLoop(root, { b: 2 }, say);
+    const state = await startCheck('sweep', 'looseState', root, ['notes.md']);
+    // The lane answers in order: this one is after every write above.
+    await startCheck('notes', 'isLink', root);
+    return { n, state };
+  });
+  assert.deepEqual(made, []);
+  assert.deepEqual(said, []);
+  assert.equal(value.n, 1);
+  assert.deepEqual(sent, ['test_history']);
+  assert.ok(typeof value.state !== 'string' && value.state.bytes === 1);
+  assert.equal(marker.load()?.step, 'cap', 'the last write wins');
+  assert.equal(fs.readFileSync(path.join(root, 'cleanup-log.jsonl'), 'utf8'), '{"a":1}\n{"b":2}\n');
+  marker.clear();
+  await startCheck('notes', 'isLink', root);
+  assert.equal(marker.load(), undefined);
+  const gone = path.join(root, 'daemon');
+  const stale = staleAtOffLoop(gone, say);
+  assert.equal(stale.load(), undefined);
+  stale.save(3);
+  assert.equal(staleAtOffLoop(gone, say).load(), 3, "a new install's first turn is there at once, as the label pass needs it");
+  fs.rmSync(gone, { recursive: true });
+  passMarkerOffLoop(gone, say).save({ startedAt: 1, trigger: 'hourly' });
+  stale.save(4);
+  appendCleanupLogOffLoop(gone, { a: 1 }, say);
+  await startCheck('notes', 'isLink', root);
+  assert.equal(fs.existsSync(gone), false, 'a late write does not bring back a removed folder');
+});
+
+test("w11127: a clone's config is not read on the event loop when its unpushed work is asked for", async (t) => {
+  const root = tmp(t);
+  const origin = path.join(root, 'origin.git');
+  const clone = path.join(root, 'clone');
+  execFileSync('git', ['init', '-q', '--bare', origin]);
+  execFileSync('git', ['init', '-q', clone]);
+  const git = (...a: string[]) => execFileSync('git', ['-C', clone, '-c', 'user.name=a', '-c', 'user.email=a@example.org', ...a]);
+  git('commit', '-q', '--allow-empty', '-m', 'one');
+  git('remote', 'add', 'origin', origin);
+  git('push', '-q', 'origin', 'HEAD:main');
+  git('fetch', '-q', 'origin');
+  const { made } = await fileCallsOnLoop(t, clone, () => unpushedWorkWhy(clone));
+  assert.deepEqual(made.filter((m) => /^(readFileSync|openSync) .*[\\/]config$/.test(m)), []);
+});
+
+test('w11127: the plan usage request runs on a thread, and its answer or its failure comes back', async (t) => {
+  const dir = tmp(t);
+  const file = (name: string, body: string) => {
+    fs.writeFileSync(path.join(dir, name), body);
+    return pathToFileURL(path.join(dir, name));
+  };
+  const slow = file('slow.mjs', `import { parentPort, workerData } from 'node:worker_threads'; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400); parentPort.postMessage({ value: { reply: workerData.env.A, account: {} } });`);
+  let turns = 0;
+  const timer = setInterval(() => turns++, 20);
+  const got = await planUsageOffLoop({ A: 'x' }, { cwd: dir }, slow).finally(() => clearInterval(timer));
+  assert.deepEqual(got, { reply: 'x', account: {} });
+  assert.ok(turns >= 5, `the event loop ran on meanwhile (${turns} turns)`);
+  await assert.rejects(planUsageOffLoop({}, { cwd: dir }, file('ends.mjs', '')), /ended without an answer/);
+  await assert.rejects(planUsageOffLoop({}, { cwd: dir, claudeExecutable: path.join(dir, 'no-claude') }), (e: Error) => !/without an answer/.test(e.message));
 });

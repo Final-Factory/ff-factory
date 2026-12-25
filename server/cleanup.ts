@@ -14,6 +14,7 @@ import { removeTree, renameAway } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
+import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
@@ -522,7 +523,7 @@ function realAsFar(p: string): string {
 }
 
 /** Whether a remote's URL is a path inside `top`, links followed. A scheme but file:, `host:path` and a git helper (`ext::`) never are. */
-function remoteInside(dir: string, url: string, top: string): boolean {
+async function remoteInside(dir: string, url: string, top: string): Promise<boolean> {
   let p = url;
   if (/^file:\/\//i.test(url)) {
     try {
@@ -531,7 +532,7 @@ function remoteInside(dir: string, url: string, top: string): boolean {
       return false;
     }
   } else if (/^[^\\/]{2,}:/.test(url)) return false;
-  return norm(realAsFar(path.resolve(dir, p))).startsWith(`${norm(realAsFar(top))}/`);
+  return norm(await realAsFarLater(path.resolve(dir, p))).startsWith(`${norm(await realAsFarLater(top))}/`);
 }
 
 /**
@@ -587,16 +588,21 @@ async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<str
   const top = inSession(dir)?.[1];
   if (!top) return false;
   const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
-  if (!isTestFixtureRepo(dir)) {
+  if (!(await isTestFixtureRepo(dir))) {
     const bare = isBareRepo(dir); // the remote a test made for its clone: it has none itself
     const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
-    if ((!urls.length && !bare) || !urls.every((u) => remoteInside(dir, u, top) || (gone !== undefined && remoteInside(dir, u, gone)))) return false;
+    if (!urls.length && !bare) return false;
+    for (const u of urls) if (!(await remoteInside(dir, u, top)) && (gone === undefined || !(await remoteInside(dir, u, gone)))) return false;
   }
   return byTestsOnly(dir, git, timeoutMs);
 }
 
-/** Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. */
-export function isTestFixtureRepo(dir: string): boolean {
+/**
+ * Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. No
+ * read of it holds the event loop (w11127: its config's held BEAST's daemon for 5.8 s), and none takes the background-check
+ * thread: `ff-leftovers` asks this too, and that thread is only for a process that stays.
+ */
+export async function isTestFixtureRepo(dir: string): Promise<boolean> {
   const m = inSession(dir);
   if (!m) return false;
   const sessionRoot = m[1]!;
@@ -604,8 +610,8 @@ export function isTestFixtureRepo(dir: string): boolean {
   const cfgPath = path.join(dir, '.git', 'config');
   let cfg: string;
   try {
-    if (!fs.statSync(cfgPath).isFile()) return false;
-    cfg = fs.readFileSync(cfgPath, 'utf8');
+    if (!(await fs.promises.stat(cfgPath)).isFile()) return false;
+    cfg = await fs.promises.readFile(cfgPath, 'utf8');
   } catch {
     return false;
   }
@@ -620,7 +626,7 @@ export function isTestFixtureRepo(dir: string): boolean {
     if (inRemote) {
       const um = /^url\s*=\s*(.+)$/i.exec(line);
       if (um) {
-        if (!remoteInside(dir, um[1]!.trim(), sessionRoot)) return false;
+        if (!(await remoteInside(dir, um[1]!.trim(), sessionRoot))) return false;
       }
     }
   }
@@ -652,7 +658,7 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
   }
   // One git call says it of a known fixture, not the eight below: hundreds of them held up a pass on Windows (w9544).
-  const fixture = isTestFixtureRepo(dir) && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false));
+  const fixture = (await isTestFixtureRepo(dir)) && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false));
   const work = fixture ? [] : await ownUnpushedWork(dir, git, timeoutMs, gone);
   // What a submodule or a clone inside it holds is judged by itself, below.
   if (work.length && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false))) work.length = 0;
@@ -1582,8 +1588,9 @@ async function rowsNow(repo: string, git: (...a: string[]) => Promise<string>, g
   const file = path.join(gitDir, 'config');
   let sig: string;
   try {
-    const st = fs.statSync(file, { bigint: true });
-    if (/^\s*\[include|worktreeconfig/im.test(fs.readFileSync(file, 'utf8'))) return await remoteRows(repo, git);
+    // Off the event loop: this read held BEAST's daemon for 29 s (w11127).
+    const st = await fs.promises.stat(file, { bigint: true });
+    if (/^\s*\[include|worktreeconfig/im.test(await fs.promises.readFile(file, 'utf8'))) return await remoteRows(repo, git);
     sig = `${st.ino} ${st.size} ${st.mtimeNs} ${st.ctimeNs}`;
   } catch {
     return remoteRows(repo, git);
@@ -2440,12 +2447,13 @@ export async function staleUnityLibraries(roots: string[], minDays: number, now 
   const out: { path: string; days: number }[] = [];
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const mtime = async (p: string) => (await fs.promises.lstat(p).catch(() => undefined))?.mtimeMs ?? 0;
+  const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
   const visit = async (dir: string, left: number) => {
     if (stop?.() || guardedMediaFolder(dir, roots)) return;
     const lib = path.join(dir, 'Library');
-    if (fs.existsSync(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
+    if (await there(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
       const st = await fs.promises.lstat(lib).catch(() => undefined);
-      if (!st?.isDirectory() || isLink(lib) || fs.existsSync(path.join(dir, 'Temp', 'UnityLockfile'))) return;
+      if (!st?.isDirectory() || (await startCheck('sweep', 'isLink', lib)) || (await there(path.join(dir, 'Temp', 'UnityLockfile')))) return;
       let newest = Math.max(st.mtimeMs, await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
       for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) {
         if (stop?.()) return;
@@ -3118,6 +3126,45 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
       }
     },
   };
+}
+
+type LogOff = (line: string) => void;
+const unkept = (log: LogOff, what: string) => (e: Error) => log(`clean-up: ${what} could not be kept: ${e.message} (w11127)`);
+
+/** passMarkerFile for the daemon: written and cleared on the small-file thread, in order (w11127: one write held BEAST's daemon for 6.8 s).
+ * The thread never makes `dir`: a late write must not bring back a removed one. */
+export function passMarkerOffLoop(dir: string, log: LogOff): NonNullable<CleanupRunnerDeps['marker']> {
+  return {
+    load: passMarkerFile(dir).load,
+    save: (m) => void startCheck('notes', 'savePassMarker', dir, m).catch(unkept(log, 'the pass in flight')),
+    clear: () => void startCheck('notes', 'clearPassMarker', dir).catch(unkept(log, 'the end of the pass')),
+  };
+}
+
+/**
+ * staleAtFile for the daemon, written on the small-file thread. The first one of a new install is written at once, with its
+ * folder: the read fence's label pass goes by which of the daemon's files are there.
+ */
+export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof staleAtFile> {
+  const file = staleAtFile(dir);
+  let first = false;
+  return {
+    load: () => {
+      const at = file.load();
+      first = at === undefined;
+      return at;
+    },
+    save: (at) => {
+      if (first) file.save(at);
+      else void startCheck('notes', 'saveStaleAt', dir, at).catch(unkept(log, "the stale rules' last turn"));
+      first = false;
+    },
+  };
+}
+
+/** appendCleanupLog for the daemon, on the small-file thread, one entry after the other (w11127: one append took 7.6 s). */
+export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff): void {
+  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object).catch(unkept(log, "a pass's log entry"));
 }
 
 /** A pass in flight as passMarkerFile keeps it: when and why it started, the step it is in, and the steps it has done. */

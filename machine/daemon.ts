@@ -141,13 +141,14 @@ import { FramePump, parseAck } from '../shared/framePump.ts';
 import { addMcpStatusDir, bridgeExecute, bridgeInfo } from '../server/unityHang.ts';
 import { commitNow, hostStats } from '../server/system.ts';
 import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
-import { fetchPlanUsage, parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
+import { planUsageOffLoop } from '../server/planUsage.ts';
+import { parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
+import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
@@ -1049,7 +1050,7 @@ export interface Probes {
 const REAL_PROBES: Probes = {
   stats: hostStats,
   // the machine's own login stays in the legacy folder (w5305: the Keychain entry's name follows CLAUDE_CONFIG_DIR on macOS)
-  usage: (claude) => fetchPlanUsage(usageEnv(loginClaudeEnv(process.env)), { cwd: HOME, claudeExecutable: claude }),
+  usage: (claude) => planUsageOffLoop(usageEnv(loginClaudeEnv(process.env)), { cwd: HOME, claudeExecutable: claude }),
   bashTmp: () => ensureGitBashTmp(),
   gh: run,
   steam: realSteamDeps,
@@ -3065,11 +3066,11 @@ export class Daemon {
       // w1755: on Windows only the install drive is measured (biggestConsumers' root).
       consumers: () => biggestConsumers(env, [], { root: this.cfg.root }),
       root: () => this.cfg.root,
-      staleAt: staleAtFile(appDirOfConfig(cfg)),
+      staleAt: staleAtOffLoop(appDirOfConfig(cfg), log),
       // w1755: on Windows a home folder off the install drive (C:) is not searched for Unity projects.
       stale: async (stop) => (await staleUnityLibraries(onInstallDrive(HOME, this.cfg.root) ? [HOME] : [], DEFAULT_CLEANUP.libraryReportDays, Date.now(), 3, stop)).filter((l) => !neverDelete(l.path, this.cleanupGuard())),
       log: (e) => {
-        appendCleanupLog(appDirOfConfig(cfg), e);
+        appendCleanupLogOffLoop(appDirOfConfig(cfg), e, log);
         // The portal keeps every pass too (w459): what went, why, and what was listed, where people can see it.
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
@@ -3079,13 +3080,13 @@ export class Daemon {
         this.out({ type: 'cleanup', summary, notice });
       },
       // w5795: a pass a restart cuts off said at the next start, and every start said, so the log shows passes lost to restarts.
-      marker: passMarkerFile(appDirOfConfig(cfg)),
+      marker: passMarkerOffLoop(appDirOfConfig(cfg), log),
       started: (trigger, low) => log(`clean-up (${trigger}): pass started${low ? ', below the soft threshold' : ''}`),
       // w8603: the portal keeps it too (portal_logs cleanup), with the step, the time and what went, sent once linked (out's outbox).
       cutOff: (text, m) => {
         log(text);
         const e = cutOffEntry(m, Date.now());
-        appendCleanupLog(appDirOfConfig(cfg), e);
+        appendCleanupLogOffLoop(appDirOfConfig(cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
       // w6044 stage 3: a low trigger that meets a pass in flight that is not low runs the released ffu slots' first step alone.
@@ -3126,7 +3127,7 @@ export class Daemon {
       passRunning: () => this.cleaner.inPass,
       log,
       record: (e) => {
-        appendCleanupLog(appDirOfConfig(this.cfg), e);
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
     });
@@ -3162,7 +3163,7 @@ export class Daemon {
       sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       log,
       record: (e) => {
-        appendCleanupLog(appDirOfConfig(this.cfg), e);
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
     });
@@ -3180,7 +3181,7 @@ export class Daemon {
       fence: (items) => fenceToRoot(items, roots).inside,
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
       record: (e) => {
-        appendCleanupLog(appDirOfConfig(this.cfg), e);
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
     });
@@ -3332,7 +3333,7 @@ export class Daemon {
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {
       const e = { at: new Date().toISOString(), trigger, ffuFirstAlone: true, ...(duringLow ? { duringLow: true } : {}), startedAt, removed: run.removed.length, freedBytes: run.bytes, items: run.removed.map((r) => r.path) };
-      appendCleanupLog(appDirOfConfig(this.cfg), e);
+      appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
       // w6166: the portal keeps it too, as it keeps every pass (portal_logs cleanup).
       this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
     }
@@ -4863,11 +4864,7 @@ export class Daemon {
     this.timers.push(
       setInterval(this.timerFn('testHistory.tick', () => {
         if (this.ws?.readyState !== WebSocket.OPEN) return;
-        try {
-          this.testHistory.tick();
-        } catch (e) {
-          log(`test history: ${(e as Error).message}`);
-        }
+        void this.testHistory.tick().catch((e: Error) => log(`test history: ${e.message}`));
       }), TEST_HISTORY_MS),
     );
     const leavingsTick = this.timerFn('sweepLeavings', () => void this.sweepLeavings().catch((e: Error) => log(`light folders: what deleted ones left could not be looked at: ${e.message} (w10895)`)));
@@ -9792,7 +9789,7 @@ export class Daemon {
         }
         return;
       case 'test_history_ack':
-        this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error);
+        void this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error).catch((e: Error) => log(`test history: ${e.message}`));
         return;
       case 'disk_usage_now':
         try {

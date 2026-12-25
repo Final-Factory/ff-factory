@@ -65,20 +65,20 @@ export function pidAlive(pid: number): boolean {
  * w7904: the cargo run that owns a running record (ffu slots' runner, machine/ffuTestRunner.ts: `owner.pid`, cargo's pid)
  * has exited, so the record is whole; false for a record no process owns (the game's recorder) or whose owner runs.
  */
-export function ownerGone(full: string, alive: (pid: number) => boolean = pidAlive): boolean {
+export async function ownerGone(full: string, alive: (pid: number) => boolean = pidAlive): Promise<boolean> {
   // Only the file's start: the runner writes owner first, and a game recorder's running file can be megabytes.
-  let fd: number | undefined;
+  let fd: fs.promises.FileHandle | undefined;
   try {
-    fd = fs.openSync(full, 'r');
+    fd = await fs.promises.open(full, 'r');
     const buf = Buffer.alloc(128);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const n = (await fd.read(buf, 0, buf.length, 0)).bytesRead;
     const m = /^\{"owner":\{"pid":(\d{1,10})\}/.exec(buf.subarray(0, n).toString('utf8'));
     const pid = m ? Number(m[1]) : 0;
     return pid > 0 && !alive(pid);
   } catch {
     return false;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    await fd?.close().catch(() => undefined);
   }
 }
 
@@ -138,7 +138,7 @@ export class TestHistorySpool {
    * The folders to look in: the machine's spool first, then each sandbox's own folder in it (w5616: `test-history/<sandbox>`,
    * the sandbox is the folder's name; a link there is skipped), then each sandbox's Library spool.
    */
-  private dirs(places: readonly SpoolPlace[]): { dir: string; sandbox?: string }[] {
+  private async dirs(places: readonly SpoolPlace[]): Promise<{ dir: string; sandbox?: string }[]> {
     const top = this.root ? path.join(this.root, ROOT_SPOOL_DIR) : undefined;
     const own: { dir: string; sandbox: string }[] = [];
     // w5616 (review P3-2 on #1813): a record in test-history/<sandbox> is tagged with the folder's sandbox, not the one
@@ -146,7 +146,7 @@ export class TestHistorySpool {
     // name is the surer tag; a temp-worktree run or a moved agent's run is tagged with the sandbox whose folder it used.
     if (top) {
       try {
-        for (const e of fs.readdirSync(top, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) if (e.isDirectory() && validSandbox(e.name)) own.push({ dir: path.join(top, e.name), sandbox: e.name });
+        for (const e of (await fs.promises.readdir(top, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) if (e.isDirectory() && validSandbox(e.name)) own.push({ dir: path.join(top, e.name), sandbox: e.name });
       } catch {
         // no spool yet
       }
@@ -154,16 +154,31 @@ export class TestHistorySpool {
     return [...(top ? [{ dir: top }] : []), ...own, ...places.map((p) => ({ dir: path.join(p.path, SPOOL_DIR), sandbox: p.id }))];
   }
 
-  /** Send the oldest unsent files, a few in all. Answers how many it sent. */
-  tick(): number {
+  private ticking = false;
+
+  /**
+   * Send the oldest unsent files, a few in all. Answers how many it sent. Its file calls run off the event loop: one open held
+   * BEAST's daemon for 11.6 s (w11127). A look still under way is not joined by a second one.
+   */
+  async tick(): Promise<number> {
+    if (this.ticking) return 0;
+    this.ticking = true;
+    try {
+      return await this.look();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async look(): Promise<number> {
     let budget = PER_LOOK;
     const now = this.now();
     const places = this.places();
-    for (const d of this.dirs(places)) {
+    for (const d of await this.dirs(places)) {
       if (budget <= 0) break;
       let names: string[];
       try {
-        names = fs.readdirSync(d.dir).filter((n) => NAME.test(n)).sort();
+        names = (await fs.promises.readdir(d.dir)).filter((n) => NAME.test(n)).sort();
       } catch {
         continue;
       }
@@ -171,27 +186,27 @@ export class TestHistorySpool {
         if (budget <= 0) break;
         let full = path.join(d.dir, file);
         try {
-          let st = fs.statSync(full);
+          let st = await fs.promises.stat(full);
           // w7904: an ffu cargo run's record is whole once cargo exited: it becomes the finished file (same key), sent now.
           // OWNER_GRACE_MS past the last write; the runner itself writes apart once cargo is gone
-          if (file.endsWith('.running.json') && now - st.mtimeMs > OWNER_GRACE_MS && ownerGone(full, this.alive)) {
+          if (file.endsWith('.running.json') && now - st.mtimeMs > OWNER_GRACE_MS && (await ownerGone(full, this.alive))) {
             const done = full.replace(/\.running\.json$/, '.json');
-            fs.renameSync(full, done);
+            await fs.promises.rename(full, done);
             this.announced.delete(full);
             full = done;
             file = path.basename(done);
-            st = fs.statSync(full);
+            st = await fs.promises.stat(full);
           }
           if (file.endsWith('.running.json') && now - st.mtimeMs < STALE_MS) {
-            if (!this.announced.has(full) && this.send({ type: 'test_history_started', sandbox: d.sandbox ?? this.sandboxOf(full, places), file })) this.announced.add(full);
+            if (!this.announced.has(full) && this.send({ type: 'test_history_started', sandbox: d.sandbox ?? (await this.sandboxOf(full, places)), file })) this.announced.add(full);
             continue;
           }
           if (st.size > MAX_RECORD_BYTES) {
             this.log(`test history: ${full} is ${st.size} bytes, past ${MAX_RECORD_BYTES}: deleted unsent`);
-            fs.rmSync(full, { force: true });
+            await fs.promises.rm(full, { force: true });
             continue;
           }
-          const record = fs.readFileSync(full, 'utf8');
+          const record = await fs.promises.readFile(full, 'utf8');
           let sandbox = d.sandbox;
           if (sandbox === undefined) {
             let project: string | undefined;
@@ -219,9 +234,9 @@ export class TestHistorySpool {
   }
 
   /** The sandbox a machine-spool file's project is in, from its record ('' when unreadable). */
-  private sandboxOf(full: string, places: readonly SpoolPlace[]): string {
+  private async sandboxOf(full: string, places: readonly SpoolPlace[]): Promise<string> {
     try {
-      const project = (JSON.parse(fs.readFileSync(full, 'utf8')) as { project?: unknown }).project;
+      const project = (JSON.parse(await fs.promises.readFile(full, 'utf8')) as { project?: unknown }).project;
       return sandboxOfProject(typeof project === 'string' ? project : undefined, places);
     } catch {
       return '';
@@ -229,27 +244,32 @@ export class TestHistorySpool {
   }
 
   /** The portal's answer: kept (or refused for good), so the file goes. */
-  ack(sandbox: string, file: string, ok: boolean, error?: string) {
+  async ack(sandbox: string, file: string, ok: boolean, error?: string): Promise<void> {
     if (!NAME.test(file)) return;
     const k = this.key(sandbox, file);
     const s = this.sent.get(k);
-    this.sent.delete(k);
     if (!ok) this.log(`test history: the portal refused ${sandbox}/${file}: ${error ?? '?'}`);
     // An answer to a file this daemon did not send since it started: it can only be in the sandbox's Library spool, its own
     // folder in the machine's spool (w5616) or the machine's spool.
     const place = this.places().find((x) => x.id === sandbox);
+    const there = async (all: (string | undefined)[]) => {
+      for (const f of all) if (f && (await fs.promises.stat(f).then(() => true, () => false))) return f;
+      return undefined;
+    };
     const full =
       s?.full ??
-      [
+      (await there([
         place ? path.join(place.path, SPOOL_DIR, file) : undefined,
         this.root && validSandbox(sandbox) ? path.join(this.root, ROOT_SPOOL_DIR, sandbox, file) : undefined,
         this.root ? path.join(this.root, ROOT_SPOOL_DIR, file) : undefined,
-      ].find((f) => f && fs.existsSync(f));
-    if (!full) return;
+      ]));
     try {
-      fs.rmSync(full, { force: true });
+      if (full) await fs.promises.rm(full, { force: true });
     } catch (e) {
       this.log(`test history: could not delete ${full}: ${(e as Error).message}`);
+    } finally {
+      // Only now, so a look meanwhile does not send the file again.
+      if (this.sent.get(k) === s) this.sent.delete(k);
     }
   }
 }

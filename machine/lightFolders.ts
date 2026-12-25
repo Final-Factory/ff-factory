@@ -5,7 +5,7 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
-import { copyLoose, dropCopy, LOOSE_FILES_MAX, looseState, type LooseCopy } from './looseCopy.ts';
+import { copyLoose, dropCopy, LOOSE_FILES_MAX, type LooseCopy } from './looseCopy.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
 import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
@@ -13,6 +13,7 @@ import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
 import { GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
+import { startCheck } from '../server/startChecks.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 
 /**
@@ -944,7 +945,7 @@ export class LightFolders {
     const loose: string[] = [];
     const only = o.retire ? await onlyHere(p, git, undefined, o.loose ? loose : undefined) : [];
     if (only.length) throw lack(loose.length ? [outside(loose), ...only] : only);
-    const state = looseState(p, loose);
+    const state = await startCheck('sweep', 'looseState', p, loose);
     if (typeof state === 'string') throw lack([outside(loose, ` (not copied: ${state})`)]);
     if (loose.length && o.loose?.warn) throw lack([outside(loose, ` (would copy ${loose.length} file(s), ${(state.bytes / 1e6).toFixed(1)} MB, to ${o.loose.to}: lightFolderCap loose "warn", w10897)`)]);
     let held = o.retire ? await reposHeld(p, git) : [];
@@ -989,7 +990,7 @@ export class LightFolders {
         const files: string[] = [];
         const since = [...(await unsavedWork(p, git, undefined, true)), ...(await onlyHere(p, git, undefined, files))];
         if (since.length) throw lack(since);
-        const after = looseState(p, files);
+        const after = await startCheck('sweep', 'looseState', p, files);
         if (typeof after === 'string' || after.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         held = await reposHeld(p, git);
         await stillListed();
@@ -997,11 +998,11 @@ export class LightFolders {
         if (!runs || processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now, or that could not be read; nothing was deleted`);
         // Last, as the checks above ask remotes and take seconds: what was written or cloned meanwhile is not in the copy.
         const last = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1);
-        const end = looseState(p, last.loose);
+        const end = await startCheck('sweep', 'looseState', p, last.loose);
         if (last.unread || last.hidden.length || scanRepos(p).repos.join() !== repos || typeof end === 'string' || end.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         // The loose files' look says nothing of a commit or a file in a repository.
         await unchanged();
-        const still = looseState(p, last.loose);
+        const still = await startCheck('sweep', 'looseState', p, last.loose);
         if (typeof still === 'string' || still.mark !== state.mark) throw lack([outside(loose, ' (they changed while they were copied)')]);
         const now = o.busy?.() ?? 0;
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);

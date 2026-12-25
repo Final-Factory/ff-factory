@@ -21,6 +21,8 @@ on:
       - 'server/noFollowDelete.test.ts'
       - 'server/checkLane.ts'
       - 'server/pipedChild.ts'
+      - 'server/planUsage.ts'
+      - 'server/planUsageThread.ts'
       - 'server/pipedChild.test.ts'
       - 'server/startChecks.ts'
       - 'server/startChecksThread.ts'
