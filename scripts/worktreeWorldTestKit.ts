@@ -1,10 +1,12 @@
 import type { TestContext } from 'node:test';
 import { execFile, execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLOSED_CLONE_MS, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_MS, sweepClosedClones, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
+import { SAVED_MARK, gitDirOf } from '../server/renameAway.ts';
 import { NO_CONFIG } from '../server/testGitConfig.ts';
 
 /** For the w11194 worktree tests: a closed worker's folder with a clone and a linked worktree of it. Here, not in server/: plain git in the daemon's code is refused (server/safeGit.test.ts). */
@@ -81,4 +83,20 @@ export function world(t: TestContext, dirty = true) {
       }
     });
   return { root, remote, session, main, tree, log, s, d, saved };
+}
+
+/** Each case: what is done to the worktree, and the reason the log then gives; nothing of it may go. */
+export async function staysWhole(t: TestContext, cases: [string, (w: ReturnType<typeof world>) => void, RegExp][]) {
+  for (const [name, make, said] of cases)
+    await t.test(name, async (t2) => {
+      const w = world(t2);
+      make(w);
+      const files = fs.readdirSync(w.tree);
+      assert.deepEqual(await sweepClosedClones(w.d), []);
+      t.mock.restoreAll();
+      assert.match(w.log.join('\n'), said);
+      assert.deepEqual(fs.readdirSync(w.tree), files);
+      assert.ok(fs.existsSync(gitDirOf(w.tree)) && fs.existsSync(w.main));
+      assert.equal(fs.existsSync(path.join(gitDirOf(w.tree), SAVED_MARK)), false);
+    });
 }
