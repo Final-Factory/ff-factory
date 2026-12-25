@@ -1271,6 +1271,10 @@ temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or
 somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
 was asked about, with how many were opened in it, and each that stays with the reason. On Windows it may read them then, not delete in them: what is left of such a delete is tried again once it changed, a day later, or while the disk is short. Nothing on another disk, or mounted in the install folder, is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
 rights than the parent folder gives.
+Two folders that are locked on purpose or by accident, and that only a program of ours fills, hold nothing back: `<root>/steam/home` (steamcmd's login, made by
+FFBox's `ffsteam.py`) and `<root>/ffu-runners/<runner>/_work/_tool/ffu-ci/.postgres-<version>.unreadable.<id>/share` (files of a PostgreSQL archive that ffu's CI set aside).
+They are known by that exact place (`NO_CLONE_IN`, `server/borrowers.ts`), never opened, given no rights and not removed; the look's log line names those it passed over. A
+worktree a repository itself says is in one still keeps that repository, and none goes with a folder around it.
 
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
 remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's

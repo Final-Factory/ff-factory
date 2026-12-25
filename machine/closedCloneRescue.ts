@@ -283,7 +283,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
   const ledger = d.ledger ?? new CloneLedger();
   await ledger.prune();
   const how = d.act ? 'on' : 'warn';
-  const borrowers = d.borrowers ?? new Borrowers({ roots: () => [d.root, ...d.tempRoots] });
+  const borrowers = d.borrowers ?? new Borrowers({ roots: () => [d.root, ...d.tempRoots], install: () => d.root });
   const p: ClosedClonesPass = { clones: 0, young: 0, unchanged: 0, judged: 0, removed: 0, waiting: 0, ms: 0 };
   const due: { dir: string; session: string; since: number }[] = [];
   /** Unchanged since they were judged, but only a folder that could not be looked at kept them. */
