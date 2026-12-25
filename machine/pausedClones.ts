@@ -361,6 +361,9 @@ export interface PausedClonesDeps {
   seen?: CloneMemo;
 }
 
+/** Those of these folders that hold no `.git` any more. */
+export const withoutGit = (dirs: readonly string[]) => dirs.filter((d) => !fs.existsSync(path.join(d, '.git')));
+
 /** The sessions of a list that are a worker's own folder, straight under a temp root in the install folder, with no link on the way. */
 export const workerFolders = (sessions: readonly string[], tempRoots: readonly string[], root: string) =>
   sessions.filter((s) => /^ffa-[\w-]+$/i.test(path.basename(s)) && tempRoots.some((t) => norm(path.dirname(s)) === norm(t)) && trulyWithin(s, root) && fs.statSync(s).isDirectory());
@@ -371,10 +374,11 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
   const now = d.now ?? Date.now;
   const late = () => d.until !== undefined && now() > d.until;
   const seen: CloneMemo = d.seen ?? new Map();
-  for (const [dir] of seen) if (!fs.existsSync(path.join(dir, '.git'))) seen.delete(dir);
-  const say = (dir: string, line: string) => {
+  // w10397: a clone's looks run on a thread; they held LothDesktop's daemon for 5.8 s
+  for (const dir of await startCheck('sweep', 'withoutGit', [...seen.keys()])) seen.delete(dir);
+  const say = async (dir: string, line: string) => {
     if (line && seen.get(dir)?.said !== line) d.log(line);
-    seen.set(dir, { used: lastUsed(dir), at: now(), said: line });
+    seen.set(dir, { used: await startCheck('sweep', 'lastUsed', dir), at: now(), said: line });
   };
   const settle = d.low ? PAUSED_CLONE_LOW_MS : PAUSED_CLONE_MS;
   for (const session of await startCheck('sweep', 'workerFolders', d.paused, d.tempRoots, d.root)) {
@@ -385,33 +389,34 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
       try {
         // Its note is there until its files are back.
         if (norm(dir) === norm(session) || hasCleanSuffix(dir) || fs.existsSync(path.join(dir, CLONE_NOTE))) continue;
-        const used = lastUsed(dir);
+        const used = await startCheck('sweep', 'lastUsed', dir);
         const memo = seen.get(dir);
         if (now() - used < settle || (memo && memo.used === used && now() - memo.at < MEMO_MS)) continue;
         const files = async () => (await d.size(dir)) - (await d.size(path.join(dir, '.git')));
         const bytes = await files();
         if (bytes < (d.minBytes ?? PAUSED_CLONE_MIN_BYTES)) {
-          say(dir, '');
+          await say(dir, '');
           continue;
         }
         const what = (b: number) => `the checked-out files of a stopped worker's clone ${dir} (${(b / 1e9).toFixed(2)} GB)`;
         const busy = await d.user(session);
         const why = busy ? `a running process uses its worker's folder (${busy.slice(0, 160)})` : await judgeClone(dir);
         if (why) {
-          say(dir, `${what(bytes)} stay: ${why}`);
+          await say(dir, `${what(bytes)} stay: ${why}`);
           continue;
         }
         if (!d.remove) {
-          say(dir, `would remove ${what(bytes)}; its git folder stays`);
+          await say(dir, `would remove ${what(bytes)}; its git folder stays`);
           done.push({ dir, bytes });
           continue;
         }
         // Judging took a while: the worker may be back, or someone may have used the clone.
         const user = await d.user(session);
         const linked = !(await startCheck('sweep', 'trulyWithin', dir, d.root));
-        const change = user ? `a running process uses its worker's folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : lastUsed(dir) !== used ? 'it was used meanwhile' : d.still(session) ? undefined : 'its worker was resumed';
+        const usedNow = await startCheck('sweep', 'lastUsed', dir);
+        const change = user ? `a running process uses its worker's folder (${user.slice(0, 160)})` : linked ? 'a link is on its way now' : usedNow !== used ? 'it was used meanwhile' : d.still(session) ? undefined : 'its worker was resumed';
         if (change) {
-          say(dir, `${what(bytes)} stay: ${change}`);
+          await say(dir, `${what(bytes)} stay: ${change}`);
           continue;
         }
         await removeFiles(dir, new Date(now()));

@@ -3,17 +3,21 @@ import fs from 'node:fs';
 import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
 import { saveGhAppTokens } from '../machine/ghApp.ts';
+import { quietOrphansOf } from '../machine/benchQuiet.ts';
+import { readActiveHook } from '../machine/benchRunners.ts';
+import { runnerAgentName, runnerFolders } from '../machine/ciRunnerScale.ts';
+import { readStartIn, startupEntryOf } from '../machine/runnerStart.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
 import { winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { hashLoose, looseState } from '../machine/looseCopy.ts';
-import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
+import { lastUsed, sameFolder, trulyWithin, withoutGit, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
 import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
-import { hasSlotMarker, madeSlotCacheDir, plainFolderLook, slotCacheNames } from '../machine/slotCaches.ts';
+import { hasSlotMarker, lastTouched, madeSlotCacheDir, plainFolderLook, seedEntriesLook, slotCacheNames, slotFoldersLook } from '../machine/slotCaches.ts';
 import { readMachineConfigReport } from '../machine/machineConfig.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
 import { pinnedAgentPython } from './agentPython.ts';
@@ -72,6 +76,18 @@ const CHECKS = {
   slotCacheNames,
   hasSlotMarker,
   plainFolderLook,
+  slotFoldersLook,
+  seedEntriesLook,
+  lastTouched: (dir: string) => lastTouched(dir),
+  lastUsed,
+  withoutGit,
+  readActiveHook,
+  runnerFolders,
+  runnerAgentName,
+  exists: (file: string) => fs.existsSync(file),
+  readStartIn,
+  startupEntryOf,
+  quietOrphansOf,
   readMachineConfigReport,
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
