@@ -5291,9 +5291,9 @@ const usage = new UsageTracker(cfg, () => {
       console.error(`pool change (w8685): the pass at start failed: ${(e as Error).message}`);
     }
   }
-  // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once.
+  // w1126, w1129: each reading may free a held pool: its usage gates are looked at, and its waiting messages tried, at once (w11141: once for readings that come together).
   blockerWatch.kick();
-  sessions.drainSliced();
+  sessions.drainSoon();
   // w10805: hub pushes updated usage/marks/refusals to all cells immediately so changes propagate in < 15 s.
   if (cellProxy) void cellProxy.pushAll();
 });

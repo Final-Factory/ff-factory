@@ -36,6 +36,7 @@ function setup(t: { after: (fn: () => void) => void }) {
     send: (id: string, text: string) => (sent.push({ id, text }), 'u'),
   } as unknown as SessionManager;
   const w = new Waker(sessions, store);
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   let now = 1_000_000;
   w.now = () => now;
   t.after(() => {
@@ -115,6 +116,7 @@ test('wake_me: pending wakes survive a restart; one that came due while the serv
   } as unknown as SessionManager;
   let now = 1_000_000;
   const before = new Waker(sessions, store, file);
+  before.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   before.now = () => now;
   before.schedule('w1', 10, 'check the build');
   before.schedule('w2', 60, 'check CI');
@@ -127,6 +129,7 @@ test('wake_me: pending wakes survive a restart; one that came due while the serv
   t.mock.timers.enable({ apis: ['setTimeout'] });
   now += 20 * 60_000;
   const after = new Waker(sessions, store, file);
+  after.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   after.now = () => now;
   const lost: string[] = [];
   after.onLost = (id, _w, why) => lost.push(`${id} ${why}`);
@@ -207,6 +210,7 @@ test('w311: an idle machine worker waiting on a wake_me is not resumed, is named
   } as unknown as SessionManager;
   let now = Date.parse('2026-10-03T21:46:36Z');
   const before = new Waker(sessions, store, file);
+  before.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   before.now = () => now;
   before.schedule('f6b32781', 21, 'w283: run2 should be near 20 game min');
   // The restart: the old server's timers die, the new one restores from wakes.json.
@@ -214,6 +218,7 @@ test('w311: an idle machine worker waiting on a wake_me is not resumed, is named
   t.mock.timers.enable({ apis: ['setTimeout'] });
   now = Date.parse('2026-10-03T22:05:30Z');
   const after = new Waker(sessions, store, file);
+  after.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   after.now = () => now;
   assert.equal(after.restore(), 1);
   // Not resumed: between turns, no marks, no unanswered message, no drain.
