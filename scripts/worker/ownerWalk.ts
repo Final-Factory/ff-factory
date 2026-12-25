@@ -61,7 +61,7 @@ public static class FfOwnerWalk {
       // (Python's private temp folders). Written together with the list it stays, one inherited from the folder above too.
       FileSystemSecurity all = d != null ? (FileSystemSecurity)d.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access) : ((FileInfo)e).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
       foreach (FileSystemAccessRule r in all.GetAccessRules(true, true, typeof(SecurityIdentifier))) if (OwnerRights.Equals(r.IdentityReference)) {
-        all.SetAccessRuleProtection(all.AreAccessRulesProtected, true); // marks the list as changed, and changes nothing in it
+        all.SetAccessRuleProtection(all.AreAccessRulesProtected, true); // marks the list as changed; its own entries stay, inherited ones are read again from the folder above
         s = all; break;
       }
       s.SetOwner(sid);

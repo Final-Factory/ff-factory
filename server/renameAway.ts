@@ -146,8 +146,12 @@ export async function removeLinksInTree(root: string): Promise<number> {
   return removed;
 }
 
-/** How often, and after what wait, a removal is tried again: a scanner or a process just ended may hold a file for a moment. */
+/**
+ * How often, and after what wait, a removal is tried again: a scanner or a process just ended may hold a file for a moment.
+ * EBUSY (somebody has it open or stands in it) passes by itself and gets 3 s; a refusal for rights rarely does.
+ */
 const RM_WAITS_MS = [100, 200];
+const RM_BUSY_WAITS_MS = [100, 200, 400, 800, 1500];
 
 /**
  * fs.rm of a whole tree, tried again as a whole. Its own `maxRetries` tries again at every folder on the way up, so one refused
@@ -158,8 +162,10 @@ async function rmTree(p: string): Promise<void> {
     try {
       return await fs.promises.rm(p, { recursive: true, force: true });
     } catch (e) {
-      if (i >= RM_WAITS_MS.length || !/^(?:EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM)$/.test((e as NodeJS.ErrnoException).code ?? '')) throw e;
-      await new Promise((r) => setTimeout(r, RM_WAITS_MS[i]));
+      const code = (e as NodeJS.ErrnoException).code ?? '';
+      const waits = code === 'EBUSY' ? RM_BUSY_WAITS_MS : RM_WAITS_MS;
+      if (i >= waits.length || !/^(?:EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM)$/.test(code)) throw e;
+      await new Promise((r) => setTimeout(r, waits[i]));
     }
   }
 }

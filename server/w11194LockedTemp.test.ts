@@ -1,7 +1,8 @@
 /** w11194: a closed worker's temp folder whose rights let this account read and not delete goes, once nothing unsaved is in it; one locked on purpose stays. */
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -146,4 +147,16 @@ test('w11194: a helper that fails half way leaves its grants said in the log', a
   };
   await assert.rejects(unlockDoomed(w.dir, { ...w.deps, helper }), /gone/);
   assert.match(w.log.join('\n'), /full rights on 1 locked folder at .*, so that it can be deleted/);
+});
+
+test('w11194: a folder a process stands in for a moment still goes', async (t) => {
+  const w = world(t);
+  const deep = path.join(w.dir, 'a', 'b', 'c');
+  fs.mkdirSync(deep, { recursive: true });
+  const child = spawn(process.execPath, ['-e', "process.stdout.write('up'); setTimeout(() => {}, 1200)"], { cwd: deep, stdio: ['ignore', 'pipe', 'ignore'] });
+  const gone = once(child, 'exit');
+  await once(child.stdout!, 'data');
+  await removeTree(path.join(w.dir, 'a'));
+  assert.equal(fs.existsSync(path.join(w.dir, 'a')), false);
+  await gone;
 });
