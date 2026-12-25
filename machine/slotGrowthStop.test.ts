@@ -227,10 +227,10 @@ test('w10337: two ticks never overlap', async () => {
   assert.equal(w.ended.length, 1);
 });
 
-test('w10337: warn unless daemon.json says on or off, and the start line says which', () => {
-  assert.deepEqual([undefined, 'on', 'off', 'warn', true].map(slotGrowthStopMode), ['warn', 'on', 'off', 'warn', 'warn']);
-  assert.match(slotGrowthStopLine(undefined), /: warn \(the default\)/);
-  assert.match(slotGrowthStopLine('on'), /: on \(daemon\.json/);
+test('w10337: on unless daemon.json says warn or off, and the start line says which', () => {
+  assert.deepEqual([undefined, 'on', 'off', 'warn', true].map(slotGrowthStopMode), ['on', 'on', 'off', 'warn', 'warn']);
+  assert.match(slotGrowthStopLine(undefined), /: on \(the default\)/);
+  assert.match(slotGrowthStopLine('warn'), /: warn \(daemon\.json/);
   assert.match(slotGrowthStopLine('yes'), /: warn \(daemon\.json slotGrowthStopMode "yes" is not/);
 });
 

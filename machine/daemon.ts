@@ -607,7 +607,7 @@ export interface DaemonConfig {
   ffuFloorMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: under the critical line, the cargo that compiles into an ffu slot over the cap is ended (machine/slotGrowthStop.ts).
-   * "warn" (the default when unset): only logged; "on": ended; "off": not looked at. Read once at the daemon's start.
+   * "on" (the default when unset): ended; "warn": only logged; "off": not looked at. Read once at the daemon's start.
    */
   slotGrowthStopMode?: 'off' | 'warn' | 'on';
   /**

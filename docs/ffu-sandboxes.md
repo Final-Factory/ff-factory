@@ -762,12 +762,13 @@ Otherwise:
     names a worker's session of this install folder, it is no younger than the compiler it runs, and its start time is read
     again right before each signal. A person's cargo, one that only runs tests, a slot within the cap, a CI runner's build and a
     build outside the slots are never ended.
-  - In `on` only, under the floor: a slot over the cap that was compiling in the last 15 min is given to the busy re-check every
+  - Under the floor (`on` only): a slot over the cap that was compiling in the last 15 min is given to the busy re-check every
     30 s, not every 2 min: the gap between two commands of a worker lasts 1 to 28 s (measured on m3's slot1). Same rule, same
     checks; a pass and the floor step go first, and a slow try rests five times what it took.
 
-  `warn` (the default) only logs `slot growth (w10337, warn-only): would end ...`, once per build; `off` looks at nothing, and so
-  does a child daemon. A timed run is left alone as by a pass. Read at the daemon's start; each act is a clean-up log entry with
+  `on` is the default since 2026-12-25 (a day in `warn` on all six computers named no build). `warn` only logs
+  `slot growth (w10337, warn-only): would end ...`, once per build; `off` looks at nothing, and so does a child daemon. A value
+  it does not know counts as `warn`. A timed run is left alone as by a pass. Read at the daemon's start; each act is a clean-up log entry with
   the trigger `slot-growth-stop`. Way back: `warn` or `off`. Not covered: several slots that each stay within the cap can still
   fill a small drive between them, and a slot over the cap grows freely above the critical line.
 

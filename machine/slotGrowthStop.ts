@@ -10,13 +10,14 @@
  * the same process (start time) at each signal. A person's cargo, a test run or a program started from the slot is left alone.
  * Nothing is deleted here: in "on" the slot is also handed to the busy-slot re-check (machine/ffuBusyRetry.ts), which sweeps its
  * stale units by its own checks once nothing runs in it. The worker reads the [disk critical] notice (shared/blockers.ts) at its
- * next tool round. daemon.json `slotGrowthStopMode`: "warn" (the default) only logs what it would end, once per build; "on" ends
- * and sweeps; "off": not looked at. A child daemon looks at nothing (machine/childDaemons.ts).
+ * next tool round. daemon.json `slotGrowthStopMode`: "on" (the default) ends and
+ * sweeps; "warn" only logs what it would end, once per build; "off": not looked at. A child daemon looks at nothing
+ * (machine/childDaemons.ts).
  */
 import path from 'node:path';
 
 export type SlotGrowthStopMode = 'off' | 'warn' | 'on';
-export const slotGrowthStopMode = (v: unknown): SlotGrowthStopMode => (v === 'off' || v === 'on' ? v : 'warn');
+export const slotGrowthStopMode = (v: unknown): SlotGrowthStopMode => (v === undefined || v === 'on' ? 'on' : v === 'off' ? 'off' : 'warn'); // a typo ends nothing
 export function slotGrowthStopLine(v: unknown): string {
   const mode = slotGrowthStopMode(v);
   const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json slotGrowthStopMode)' : ` (daemon.json slotGrowthStopMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
