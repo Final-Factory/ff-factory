@@ -2546,7 +2546,7 @@ takes such work".
     still list every tip that was taken as proof, and the folder's mark is taken again; a change of either refuses the delete.
     These calls take no lease of the shared throttle ([github-throttle.md](github-throttle.md)).
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
-    further commit: the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
+    further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

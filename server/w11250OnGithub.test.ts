@@ -449,10 +449,70 @@ test('w11250: a commit GitHub has is not compared with the default branch too, o
 test('w11250: a check that runs out of time keeps the folder and says so, before the portal stops waiting', async (t) => {
   const c = shallow(t);
   c.pushOn();
-  await assert.rejects(c.remove(c.withGithub(c.github), { over: true }, 0), (e: Error) => /more commits than there was time to check/.test(e.message) && e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  await assert.rejects(c.remove(c.withGithub(c.github), { over: true }, 0), (e: Error) => /ran out of time before it had seen to every commit/.test(e.message) && !e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
   assert.deepEqual(c.calls, []);
   assert.ok(!c.ran.some((a) => a.includes('merge-tree')));
   assert.ok(fs.existsSync(c.repo));
   assert.ok(CHECK_MS <= 5 * 60_000);
   assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+});
+
+test('w11250: whether many commits are saved is asked of git in a few calls, not one or more for each', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  // Twelve branches that GitHub's one branch holds, and one only this clone has.
+  for (let i = 0; i < 12; i++) sh(c.repo, 'branch', `b${i}`, c.commit(c.repo, `more${i}`));
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, 'HEAD:refs/heads/many');
+  const git = c.withGithub(c.github);
+  sh(c.repo, 'checkout', '-q', '-b', 'only-here');
+  const unsaved = c.commit(c.repo, 'only here');
+  c.ran.length = 0;
+  await assert.rejects(c.remove(git), /1 commit\(s\) its remotes do not have now/);
+  assert.ok(c.ran.filter((a) => a[0] === 'rev-list').length < 12, `${c.ran.filter((a) => a[0] === 'rev-list').length} calls`);
+  assert.deepEqual([...new Set(c.ran.filter((a) => a.includes('merge-tree')).map((a) => a.at(-1)))], [unsaved]);
+});
+
+test('w11250: a check that ran out of time after GitHub proved a commit is asked again later, and the next one gets further', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'other', 'HEAD~1');
+  const other = c.commit(c.repo, 'other');
+  sh(c.repo, 'push', '-q', pathToFileURL(c.bare).href, `${other}:refs/heads/other`);
+  const full = path.join(c.root, 'full');
+  sh(full, 'fetch', '-q', 'origin', 'other');
+  sh(full, 'checkout', '-q', '-B', 'other', other);
+  c.commit(full, 'above');
+  sh(full, 'push', '-q', 'origin', 'other');
+  const slow: AskGithub = async (p) => {
+    await new Promise((r) => setTimeout(r, 3000));
+    return c.github(p);
+  };
+  await assert.rejects(c.remove(c.withGithub(slow), { over: true }, 2500), (e: Error) => /ran out of time/.test(e.message) && e.message.includes(GITHUB_LATER) && e.message.endsWith(UNCHECKED));
+  assert.ok(fs.existsSync(c.repo));
+  assert.match(await c.remove(c.withGithub(c.github)), /^Deleted/);
+});
+
+test('w11250: a look that downloads nothing and is cut off does not stop the downloads of the comparison', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  sh(c.repo, 'checkout', '-q', '-b', 'w770-mine', 'HEAD~1');
+  c.commit(c.repo, 'only here');
+  // The default branch moved on, so each check downloads its newest commit.
+  const full = path.join(c.root, 'full');
+  sh(full, 'checkout', '-q', 'main');
+  c.commit(full, 'trunk moved on');
+  sh(full, 'push', '-q', 'origin', 'main');
+  let cut = 0;
+  const git = c.withGithub(c.github);
+  const once: GitRun = Object.assign(async (...x: Parameters<GitRun>) => {
+    // The list asked through the trunk's copy, which has settings before its name.
+    if (!cut && x[1][0] === '-c' && x[1].includes('rev-list') && !x[1].includes('--count')) {
+      cut++;
+      return { code: -1, stdout: '', stderr: '', timedOut: true };
+    }
+    return git(...x);
+  }, { github: c.github });
+  await assert.rejects(c.remove(once), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
+  assert.equal(cut, 1);
+  await assert.rejects(c.remove(git), (e: Error) => /\[unsaved \w+\]/.test(e.message) && !e.message.includes(UNCHECKED));
 });
