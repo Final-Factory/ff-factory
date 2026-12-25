@@ -8775,6 +8775,8 @@ export class Daemon {
           // w5968: and NR on what inside carries an explicit label of its own (relabelInside), as applyReadLabels does.
           setLabels: async (l) => (await labelNoReadUp(l, exec, say, { systemDrive: () => false, what: 'read fence probe mirror' })) && (await relabelInside(l, 'close', exec, say, { systemDrive: () => false })),
           openLabels: async (l) => !!(await openNoReadUp(l, exec, say, { systemDrive: this.labelSystemDrive })) && (await relabelInside(l, 'open', exec, say, { systemDrive: this.labelSystemDrive })),
+          // w10942: a revert never opens a secrets folder or a login file, this install's or another's (revertLabels).
+          keepClosed: this.secretsDirs,
           log,
         });
         if (gen !== this.readProbeGen) {
