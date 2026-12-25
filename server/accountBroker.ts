@@ -10,7 +10,9 @@
 // - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy)
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage } from '../shared/types.ts';
+import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefKind } from '../shared/types.ts';
+import { PORTAL_POOL } from '../shared/poolChoices.ts';
+import { withPrefChange } from './prefSource.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
 import { modelListProblem, normalizeModelTiers, type ModelListKind } from '../shared/modelPriority.ts';
@@ -509,7 +511,7 @@ export class HubOccupancyTracker {
   }
 }
 
-type PrefSettings = Pick<AppSettings, 'pool' | 'modelLists' | 'dispatcherModels' | 'hubPrefs'>;
+type PrefSettings = Pick<AppSettings, 'pool' | 'modelLists' | 'dispatcherModels' | 'hubPrefs' | 'prefChanges'>;
 
 const tiersText = (t: unknown): string | undefined => {
   const n = normalizeModelTiers(t);
@@ -523,10 +525,14 @@ const tiersText = (t: unknown): string | undefined => {
  * cell's stays where it has none. A cell's own setting is never sent to the hub: there it would bill the person's work
  * in every project. `changes` names each old value, so an overwritten one can be read back from the cell's log.
  */
-export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload): { patch: Partial<AppSettings>; changes: string[]; poolChanged: boolean } {
+export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload, at = new Date().toISOString()): { patch: Partial<AppSettings>; changes: string[]; poolChanged: boolean } {
   const base = settings.hubPrefs;
   const changes: string[] = [];
-  const merge = <V>(what: string, mine: Readonly<Record<string, V>>, hub: Readonly<Record<string, V>>, last: Readonly<Record<string, V>>, text: (v: V | undefined) => string | undefined): Record<string, V> => {
+  let prefChanges = settings.prefChanges;
+  const record = (kind: PrefKind, person: string, was: string) => {
+    prefChanges = withPrefChange({ prefChanges }, kind, person, { by: person, name: person, via: 'hub' }, was, at);
+  };
+  const merge = <V>(kind: PrefKind, what: string, mine: Readonly<Record<string, V>>, hub: Readonly<Record<string, V>>, last: Readonly<Record<string, V>>, text: (v: V | undefined) => string | undefined): Record<string, V> => {
     const out = { ...mine };
     const keyIn = (r: Readonly<Record<string, V>>, u: string) => Object.keys(r).find((k) => k.toLowerCase() === u);
     const valueIn = (r: Readonly<Record<string, V>>, u: string): V | undefined => {
@@ -542,18 +548,19 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
       if (old !== undefined) delete out[old];
       if (next !== undefined) out[login] = next;
       changes.push(`${login}'s ${what}: ${text(had) ?? 'unset'} -> ${text(next) ?? 'unset'}`);
+      record(kind, login, text(had) ?? (kind === 'pool' ? PORTAL_POOL : 'Auto'));
     }
     return out;
   };
 
-  const pool = merge('pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
+  const pool = merge('pool', 'pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
   const poolChanged = changes.length > 0;
 
   const modelLists: NonNullable<AppSettings['modelLists']> = {};
   const ofKind = (lists: AppSettings['modelLists'], kind: ModelListKind): Record<string, ModelTiers> =>
     Object.fromEntries(Object.entries(lists ?? {}).flatMap(([u, l]) => (l[kind] ? [[u, l[kind]]] : [])));
   for (const kind of MODEL_LIST_KINDS) {
-    const merged = merge(`${kind} model list`, ofKind(settings.modelLists, kind), ofKind(prefs.modelLists, kind), ofKind(base?.modelLists, kind), tiersText);
+    const merged = merge(kind, `${kind} model list`, ofKind(settings.modelLists, kind), ofKind(prefs.modelLists, kind), ofKind(base?.modelLists, kind), tiersText);
     for (const [u, tiers] of Object.entries(merged)) {
       const key = Object.keys(modelLists).find((k) => k.toLowerCase() === u.toLowerCase()) ?? u;
       modelLists[key] = { ...modelLists[key], [kind]: tiers };
@@ -565,6 +572,7 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
     const next = tiersText(prefs.dispatcherModels);
     if (next !== tiersText(base?.dispatcherModels) && next !== tiersText(dispatcherModels)) {
       changes.push(`the dispatcher's model list: ${tiersText(dispatcherModels) ?? 'unset'} -> ${next ?? 'unset'}`);
+      record('dispatcher', 'dispatcher', tiersText(dispatcherModels) ?? 'Auto');
       dispatcherModels = prefs.dispatcherModels ?? undefined;
     }
   }
@@ -575,7 +583,7 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
     dispatcherModels: prefs.dispatcherModels !== undefined ? prefs.dispatcherModels : (base?.dispatcherModels ?? null),
   };
   const patch: Partial<AppSettings> = {
-    ...(changes.length ? { pool, modelLists, dispatcherModels } : {}),
+    ...(changes.length ? { pool, modelLists, dispatcherModels, prefChanges } : {}),
     ...(JSON.stringify(base) !== JSON.stringify(hubPrefs) ? { hubPrefs } : {}),
   };
   return { patch, changes, poolChanged };

@@ -104,7 +104,7 @@ import {
 } from '../shared/crossChatAsk.ts';
 import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import type { CardCritic } from './cardCritic.ts';
-import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
+import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, parseReaction, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
@@ -120,6 +120,8 @@ import { displayName } from '../shared/labels.ts';
 import { permissionAccess, permissionWhat, type PermissionAccess } from '../shared/permissionAccess.ts';
 import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
 import type { FolderSaveRequest } from './folderSaves.ts';
+import { poolWords } from '../shared/poolChoices.ts';
+import type { ActsOn } from './prefSource.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { isHeldBackText } from './ciQueue.ts';
@@ -994,6 +996,7 @@ export class PermissionAnswerRefused extends Error {
  * how many words of it must be quoted: enough to name a decision, never a lone "yes" or "go" taken out of its turn.
  */
 export const DECISION_WORDS_HOURS = 72;
+type PersonEvent = Extract<TranscriptEvent, { kind: 'user' }>;
 export const DECISION_WORDS_MIN = 4;
 
 /** w10866: Orchestrators.trunkFixFacts. */
@@ -4847,6 +4850,35 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       .filter((e): e is Extract<typeof e, { kind: 'user' }> => e.kind === 'user' && e.from === 'human')
       .slice(start >= 0 ? 0 : -1)
       .map((e) => e.text);
+  }
+
+  /**
+   * w11462: the person's messages a settings change rests on: `acts`, the one it acts on (the quoted one, else the last in
+   * this turn), and `quoted`, the newest that holds `quoted` verbatim, a typed one before a click. A click on a card's
+   * option is stored as a reply quoting the card with the option's label as its words, so it is told from a typed reply here.
+   */
+  settingAsk(chatId: string, quoted?: string): { acts?: ActsOn; quoted?: ActsOn } {
+    const chat = this.sessions.sessions.get(chatId);
+    if (!chat) return {};
+    const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
+    const events = this.store.readTranscript(chatId, 4000);
+    const at = (seq: number) => events.find((e) => e.seq === seq) ?? this.store.readTranscriptFrom(chatId, seq).find((e) => e.seq === seq);
+    const read = (e: PersonEvent): ActsOn => {
+      const reaction = parseReaction(e.text);
+      if (reaction) return { at: e.t, typed: false, askedAt: at(reaction.to)?.t };
+      const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
+      const asked = seq === undefined ? undefined : at(seq);
+      if (asked?.kind !== 'tool_use' || !isAskTool(asked.name)) return { at: e.t, typed: true };
+      const checked = checkAsk(asked.input);
+      return 'ask' in checked && chosenIn(checked.ask, e.text, NOTE_MARKS) === undefined ? { at: e.t, typed: true } : { at: e.t, typed: false, askedAt: asked.t };
+    };
+    const mine = events.filter((e): e is PersonEvent => e.kind === 'user' && e.from === 'human');
+    const q = quoted?.trim();
+    const holding = q ? mine.filter((e) => Date.parse(e.t) >= since && inPersonWords(q, [e.text])).map(read) : [];
+    const found = holding.findLast((m) => m.typed) ?? holding.at(-1);
+    const start = chat.turnId ? events.findIndex((e) => e.kind === 'user' && e.uuid === chat.turnId) : -1;
+    const last = (chat.turnFrom ?? chat.lastFrom) === 'human' ? mine.findLast((e) => start < 0 || e.seq >= events[start].seq) : undefined;
+    return { acts: found ?? (last && read(last)), quoted: found };
   }
 
   /** Whether a click of the person's covers `need` now, spending it: the ops worker's gates (server/opsWorker.ts) ask this. */
@@ -9835,23 +9867,23 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!stale.length) continue;
       const to = usagePool(pool);
       if (!to) continue;
-      const theirs = isSamePerson(pool, who) ? 'their own' : `${pool}'s`;
+      const theirs = poolWords(pool, who, true);
       const was = gatesName(stale, now.getTime());
       if (!to.serves) {
         // The new pool is held too: the gate follows the setting, and clears on that pool's room or its first reset.
-        const what = `${pool}'s Claude pool: held (${who}'s work runs on ${theirs} pool now: their pool setting changed, w8685)`;
+        const what = `${pool}'s Claude pool: held (${who}'s work runs on ${theirs} now: their pool setting changed, w8685)`;
         for (const g of stale) {
           g.ref = to.ref;
           g.what = what;
           if (to.until) g.until = to.until;
           else delete g.until;
         }
-        this.stamp(w, `${who}'s work runs on ${theirs} Claude pool now (their pool setting): its usage blocker moved from ${was} to ${gatesName(stale, now.getTime())}, which is held too (w8685)`);
+        this.stamp(w, `${who}'s work runs on ${theirs} now (their pool setting): its usage blocker moved from ${was} to ${gatesName(stale, now.getTime())}, which is held too (w8685)`);
         this.store.putWork(w);
         moved.push(w.id);
         continue;
       }
-      const why = `${who}'s work runs on ${theirs} Claude pool now (their pool setting), which has room (w8685)`;
+      const why = `${who}'s work runs on ${theirs} now (their pool setting), which has room (w8685)`;
       released.push(w.id);
       if (!o.quiet) {
         if (stale.length === gates.length) this.unblock(w.id, why);

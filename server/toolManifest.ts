@@ -133,6 +133,7 @@ export const TOOL_MANIFEST = {
   cancel_timer: { group: 'timers', kinds: [D, P, R, O], always: [O] },
   set_heartbeat: { group: 'timers', kinds: [P, R] },
   // w1717: whose Claude pool a person's work runs on (AppSettings.pool), like the Settings menu's.
+  account_settings: { group: 'admin', kinds: [P, R] },
   set_pool: { group: 'admin', kinds: [P, R] },
   set_default_model: { group: 'admin', kinds: [P, R] },
   cancel_wake: { group: 'timers', kinds: [W] },

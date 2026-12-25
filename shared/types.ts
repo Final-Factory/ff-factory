@@ -2597,11 +2597,16 @@ export interface AppSettings {
    */
   dismissedEvents?: Record<string, string[]>;
   /**
-   * Whose Claude pool each person's work runs on, by user id (w1717, docs/vault.md section 4, "Whose pool"): another
-   * person's user id; a person with no key runs on their own ("self"). Each operator sets their own, in Settings or with
-   * set_pool. Only the Claude token follows it: the GitHub token stays the person's own.
+   * Whose accounts each person's work runs on, by user id (w1717, docs/vault.md section 4): a value of
+   * shared/poolChoices.ts ("own-first", "vault:<name>" or another person's user id); no key is the portal pool, and so is
+   * an old "self". Each operator sets their own, in Settings or with set_pool. The GitHub token stays the person's own.
    */
   pool?: Record<string, string>;
+  /**
+   * The last change of each setting that a page and an orchestrator's tool both change (w11462, server/prefSource.ts), by
+   * "<kind>:<user id>" ("dispatcher" for its list). None for one last changed before the field.
+   */
+  prefChanges?: Record<string, PrefChange>;
   /**
    * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
    * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
@@ -2625,6 +2630,20 @@ export interface AppSettings {
    * into, so a crash never saves one without the other.
    */
   hubPrefs?: { pool: Record<string, string>; modelLists: NonNullable<AppSettings['modelLists']>; dispatcherModels: ModelTiers | null };
+}
+
+export type PrefKind = 'pool' | 'heartbeat' | 'chat' | 'worker' | 'small' | 'dispatcher';
+
+/** Who last changed a setting (AppSettings.prefChanges). */
+export interface PrefChange {
+  at: string;
+  /** The person, or the person whose orchestrator did it. */
+  by: string;
+  name: string;
+  /** "page", the tool ("set_pool", "portal_action", …), or "hub" (a project cell given the hub's value). */
+  via: string;
+  /** What it was before, in words. */
+  was: string;
 }
 
 /** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */

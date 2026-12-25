@@ -837,7 +837,7 @@ test("w5507: relayed text that joins a person's turn is marked, and their gates 
   const ownSetting = await call(loth.info, 'set_app_config', { key: 'intake.reviewers', value: ['ben', 'lothsahn'], user_asked: true, words: 'How is BEAST doing?' });
   assert.doesNotMatch(ownSetting.text, /a setting changes only in a turn/, 'past the turn gate');
   assert.doesNotMatch((await call(loth.info, 'delete_memory', { file_path: '/nowhere/old-note.md', words: 'How is BEAST doing?' })).text, /only in a turn your person started/, 'past the turn gate');
-  const pool = await call(loth.info, 'set_pool', { pool: 'self', words: 'How is BEAST doing?' });
+  const pool = await call(loth.info, 'set_pool', { pool: 'pool', words: 'How is BEAST doing?' });
   assert.equal(pool.isError, false, pool.text);
   // A harness-started turn takes no words shorter than a decision (w607; w5896: 4 words or more of an earlier message do).
   await until('his turn ends', () => loth.info.status === 'idle');

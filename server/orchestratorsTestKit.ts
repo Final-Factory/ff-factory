@@ -1,5 +1,6 @@
 // The helpers of the orchestrator tests (w5826): server/orchestrators*.test.ts, split out of one orchestrators.test.ts of
 // 334 tests that took 481 s on a Windows runner, so node --test runs and shards them as separate files.
+import { onPage } from './prefSource.ts';
 import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -624,3 +625,6 @@ export function relayAsCard(env: ReturnType<typeof setup>, who: Requester, id: s
   store.append(info.id, { kind: 'tool_result', toolUseId, isError: false, text: 'Shown' });
   return info;
 }
+
+/** A settings change on `name`'s own page (w11462), for setPool, setModelList and setModelPref. */
+export const page = (name: string) => onPage({ userId: name.toLowerCase(), displayName: name });

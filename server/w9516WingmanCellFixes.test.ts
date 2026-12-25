@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -97,7 +98,7 @@ test('w9516: on an agentProvider agy portal, explicit Claude chat list or agy fa
   const chat = agents.orchestrators.personalFor(BEN);
 
   // Explicit Claude list: orchestratorEnv must return Claude, never hijacked back to agy by poolRunEnv.
-  agents.setModelList('ben', 'chat', { primary: ['opus'], fallback: [] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['opus'], fallback: [] }, page('Ben'));
   const claudeEnv = agents.orchestratorEnv(BEN, chat.info.id);
   assert.equal(claudeEnv.CLAUDE_CODE_OAUTH_TOKEN, B1);
   assert.equal(claudeEnv.FF_AGY_BUNDLE, undefined);
@@ -110,7 +111,7 @@ test('w9516: on an agentProvider agy portal, explicit Claude chat list or agy fa
   assert.deepEqual(agents.applyAccountConfig('the 30-second check'), []);
 
   // Back to Auto (Gemini primary), but Gemini quota is out -> falls back to Claude without flip-flopping.
-  agents.setModelList('ben', 'chat', null, 'Ben');
+  agents.setModelList('ben', 'chat', null, page('Ben'));
   agents.agyQuota = () => ({ out: 'Gemini quota used up' });
   const fbEnv = agents.orchestratorEnv(BEN, chat.info.id);
   assert.equal(fbEnv.CLAUDE_CODE_OAUTH_TOKEN, B1);

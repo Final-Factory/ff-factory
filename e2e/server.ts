@@ -361,7 +361,7 @@ setQueryForTesting(fakeQuery() as never);
 const { internals } = await import('../server/index.ts');
 await pc.connect(internals.machines);
 // w8925: juggler's work runs on attacher's pool, so the vault keeps one token per earlier login (e2e/meters.spec.ts counts them).
-internals.agents.setPool(JUGGLER, ATTACHER, 'e2e');
+internals.agents.setPool(JUGGLER, ATTACHER, { by: JUGGLER, name: JUGGLER, via: 'page' });
 // A kept-alive connection is not closed under a request (w1758): Playwright's page.request and route.fetch keep their idle
 // sockets with no time limit (an http.Agent with keepAlive and no timeout, playwright-core), and this server closed an idle
 // one after Node's default 5 s, so a request sent on a socket just as it closed died with "read ECONNRESET" or "socket hang

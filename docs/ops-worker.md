@@ -358,7 +358,7 @@ fffctl user delete w1021-test --by lothsahn    # --by: the person whose job this
   orchestrator's memory folder (moved to the memory trash, kept 30 days). Everything is checked first.
 - Refused, nothing touched: a missing login (or one that differs only in case), the login it is run as or for (`--by`), the
   last owner, an owner login in this form (`--members-only`), and a login another person's pool setting names (set that
-  back to self first: the delete changes no other login).
+  to Portal pool first: the delete changes no other login).
 - It prints what went: key names and counts, never a key or a password (only their hashes were ever kept). A person runs
   `sudo fffctl user delete ID --by LOGIN` for any login but the last owner and their own.
 - The portal's admin (w8913, [multi-project.md](multi-project.md) §3.2): `fffctl user admin ben --by ben` makes Ben's login

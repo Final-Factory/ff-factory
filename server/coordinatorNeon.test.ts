@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -75,8 +76,8 @@ test('w8996: with orchestrator.gemini set, coordinators whose list picks Gemini 
   assert.equal(autoChatEnv.CLAUDE_CODE_OAUTH_TOKEN, B1, 'Auto chat starts on Claude (opus)');
   assert.equal(autoChatEnv.FF_AGY_BUNDLE, undefined, 'Auto chat does not start on agy');
   assert.equal(agents.coordinatorGemini('ben-chat', BEN.userId), undefined);
-  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Ben');
-  agents.setModelList('lothsahn', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Lothsahn');
+  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
+  agents.setModelList('lothsahn', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Lothsahn'));
   for (const [owner, id] of [[BEN, 'ben-chat'], [LOTH, 'loth-chat'], [undefined, 'dispatcher']] as const) {
     const env = agents.orchestratorEnv(owner, id);
     assert.equal(env.FF_AGY_BUNDLE, BUNDLE, `${id}: Ben's Google sign-in, no ownership split`);
@@ -97,7 +98,7 @@ test('w8996: no orchestrator.gemini, or off: coordinators stay on Claude as befo
 
 test('w8996, w9100: a coordinator sign-in the vault does not hold: its list skips Gemini, so it answers on Claude with no fall-back line, and the Settings view says why', (t) => {
   const { agents, store } = setup(t, { gemini: 'neon', agySignIn: 'agy-nobody' });
-  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
   const env = agents.orchestratorEnv(BEN, 'ben-chat');
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, B1, 'answers on Claude');
   assert.equal(env.FF_AGY_BUNDLE, undefined);
@@ -111,13 +112,13 @@ test('w8996, w9100: a coordinator sign-in the vault does not hold: its list skip
 
 test("w9100: chat follows the Antigravity sign-in's quota: used up, it answers on its Claude fallback; usable with a sooner reset, Gemini wins a shared Primary", (t) => {
   const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
-  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
   agents.agyQuota = () => ({ out: 'Gemini quota (Gemini Pro) used up until 12-14 09:00 UTC' });
   assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').CLAUDE_CODE_OAUTH_TOKEN, B1, 'Neon used up, so Opus fallback');
   assert.equal(agents.coordinatorOnAgy('ben-chat'), false);
   assert.match(agents.modelListViews('ben', true).chat!.skipped[0].why, /used up/);
   // Ben lists Opus first, Neon second, both Primary: an unknown Claude reset loses to a known Gemini one
-  agents.setModelList('ben', 'chat', { primary: ['opus', 'gemini-4-neon'] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['opus', 'gemini-4-neon'] }, page('Ben'));
   agents.agyQuota = () => ({ resetsAt: new Date(Date.now() + 3600_000).toISOString() });
   assert.equal(agents.modelListViews('ben', true).chat!.model, 'gemini-4-neon');
   assert.equal(agents.orchestratorEnv(BEN, 'ben-chat').FF_AGY_MODEL, 'gemini-4-neon');
@@ -134,7 +135,7 @@ test("w9100: chat follows the Antigravity sign-in's quota: used up, it answers o
 
 test('w8996: a turn agy failed in falls back too (sessions.agyFailed), the other coordinators stay on Gemini', (t) => {
   const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
-  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
   const line = agents.agyFellBack('dispatcher', 'RESOURCE_EXHAUSTED: quota');
   assert.match(line, /RESOURCE_EXHAUSTED: quota\. It answers on Claude \(opus\)/);
   assert.equal(agents.orchestratorEnv(undefined, 'dispatcher').CLAUDE_CODE_OAUTH_TOKEN, B1, 'the dispatcher never goes dead: Claude');
@@ -149,7 +150,7 @@ test('w8996: a turn agy failed in falls back too (sessions.agyFailed), the other
 
 test("w8996: just after a start the portal's agy may still be downloading: the start waits rather than fall back", (t) => {
   const { agents, store } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' }, null);
-  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, 'Ben');
+  agents.setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
   assert.throws(() => agents.orchestratorEnv(BEN, 'ben-chat'), /Antigravity CLI is not in place yet/);
   assert.equal(store.readTranscript('ben-chat').length, 0, 'no fall-back line');
 });

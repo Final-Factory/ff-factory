@@ -160,6 +160,7 @@ import { ROLLOUT_LIMITS } from './machineRollout.ts';
 import { originOf, tailnetDeviceAddress, tailnetOnly, tailnetAddress as tailnetIp, useSignedReach } from './remoteChat.ts';
 import { DEVICE_DECISION_PATH, OWNER_DEVICE_APPROVAL_DEFAULT } from './devices.ts';
 import { syntheticRequest } from './portalAct.ts';
+import { byTool, onPage } from './prefSource.ts';
 import { clientAddress, configureClientAddress, directAddress, useSignedPeer } from './clientAddress.ts';
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
@@ -3931,7 +3932,7 @@ route('POST', '/api/settings', async (req) => {
   const m = b.heartbeatMinutes;
   if (m !== undefined && m !== null && (!Number.isInteger(m) || m < 5 || m > 240)) throw new HttpError(400, 'heartbeatMinutes: 5 to 240, or null for off');
   const p = b.pool;
-  if (p !== undefined && p !== null && typeof p !== 'string') throw new HttpError(400, 'pool: a user id, or "self"');
+  if (p !== undefined && p !== null && typeof p !== 'string') throw new HttpError(400, 'pool: "pool", "own-first", "vault:<account>" or a user id');
   // w8628: the signed-in person's default models (Settings, "Claude pool"); "auto" or null clears theirs.
   for (const [k, v, choices] of [['model', b.model, CLAUDE_MODEL_CHOICES], ['geminiModel', b.geminiModel, GEMINI_MODEL_CHOICES]] as const) {
     if (v !== undefined && v !== null && (typeof v !== 'string' || !(choices as readonly string[]).includes(v.toLowerCase()))) throw new HttpError(400, `${k}: one of ${choices.join(', ')}`);
@@ -3944,18 +3945,20 @@ route('POST', '/api/settings', async (req) => {
     const bad = modelListProblem(ml.tiers);
     if (bad) throw new HttpError(400, `modelList: ${bad}`);
   }
-  if (m !== undefined) agents.setHeartbeat(requesterOf(req).userId, m);
+  // w11462: their own page, or their orchestrator's portal_action running this route for them.
+  const src = auth.isActing(req) ? byTool(requesterOf(req), 'portal_action') : onPage(requesterOf(req));
+  if (m !== undefined) agents.setHeartbeat(requesterOf(req).userId, m, src);
   try {
-    if (ml !== undefined) agents.setModelList(requesterOf(req).userId, ml.kind as AnyModelList, ml.tiers ?? null, requesterOf(req).displayName);
-    if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, requesterOf(req).displayName);
-    if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, requesterOf(req).displayName);
+    if (ml !== undefined) agents.setModelList(requesterOf(req).userId, ml.kind as AnyModelList, ml.tiers ?? null, src);
+    if (b.model !== undefined) agents.setModelPref(requesterOf(req).userId, 'claude', b.model as string | null, src);
+    if (b.geminiModel !== undefined) agents.setModelPref(requesterOf(req).userId, 'gemini', b.geminiModel as string | null, src);
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
   }
   if (p !== undefined) {
     const me = requesterOf(req);
     try {
-      agents.setPool(me.userId, p, me.displayName);
+      agents.setPool(me.userId, p, src);
     } catch (e) {
       throw new HttpError(400, (e as Error).message);
     }
