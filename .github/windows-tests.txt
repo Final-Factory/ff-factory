@@ -135,3 +135,4 @@ machine/w11127StartOffLoop.test.ts | server/startChecks.ts, server/startChecksTh
 server/pipedChild.test.ts | server/pipedChild.ts | the read-log helper's start, pipes, kill and exit code from a thread, on Windows' own pipes (w11127)
 server/w11265TestReposAside.test.ts | machine/testReposAside.ts | repositories made and moved with Git for Windows: a junction inside one, which Windows' lstat calls a folder, line endings, and a rename back that restores every byte (w11265)
 server/w11194CleanupTurns.test.ts | machine/shutFolders.ts, machine/winShutFolder.cs, machine/closedCloneRescue.ts, machine/cloneLedger.ts, server/borrowers.ts, server/renameAway.ts | folders Windows refuses to list, emptied through its own helper, junctions, and a rename Windows refuses while something in the clone is open (w11194)
+server/w11194KnownFolders.test.ts | server/borrowers.ts | the folders known to hold no clone, told by their Windows paths, and a worktree in one (w11194)

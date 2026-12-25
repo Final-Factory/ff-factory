@@ -402,7 +402,7 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
  * that is moved back. Nothing is deleted while there is such a folder. Whatever else cut the look short, time above all, keeps them all.
  */
 async function free<T extends { dir: string; was?: string }>(d: TestReposDeps, found: T[], say: (dir: string, line: string) => void, forGood = false): Promise<T[]> {
-  const every = await (d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots] })).repos();
+  const every = await (d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots], install: () => d.root })).repos();
   const shut = !forGood && every.shut?.length ? every.shut : undefined;
   let cut = shut ? every.other : every.cut;
   const needed: { by: string; at: string[] }[] = [];
