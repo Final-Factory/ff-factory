@@ -1,9 +1,9 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
-import { TerminalRise } from './terminalRise.ts';
-import { readUsageHistory } from './usageHistoryStore.ts';
 import './journalRedactStart.ts';
 // Then (w10982): the Node report the Claude SDK asks for with each query is built once, here.
 import './reportStart.ts';
+import { TerminalRise } from './terminalRise.ts';
+import { readUsageHistory } from './usageHistoryStore.ts';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
