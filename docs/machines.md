@@ -2524,9 +2524,7 @@ takes such work".
     what git sees, except what a finished worker's runs leave: `*.log` files, build output, a checkout a clean-up emptied, and
     commits whose merge into the trunk as it is now changes no file (`git merge-tree`; a squash-merged branch the remote
     deleted). A conflict, a change the trunk took back, or one the branch's own later commit took out again still counts (a
-    removal inside a file the branch also changed otherwise is not seen). What was compared is remembered
-    while the daemon runs, for the same remote, and stands only while the trunk still has that commit and has not touched the
-    files since, so a change taken back counts again. In doubt it counts.
+    removal inside a file the branch also changed otherwise is not seen). In doubt it counts.
   - *The mark.* The refusal ends with `[unsaved <mark>]` and a list of files with sizes and commits. The mark
     (`machine/folderState.ts`) is a hash of every file's path, size and time, and of each repository's HEAD, branches, tags,
     stashes, index and worktrees: any change gives another, but for an edit that keeps a file's size and time. It is taken before the check, so what is written meanwhile is not in it. What
@@ -2550,9 +2548,8 @@ takes such work".
     A commit found saved is not compared with the default branch as well, and a check that has run 5 minutes (`CHECK_MS`) starts on no
     further commit (git is asked about all of them in one call, as one each took minutes on BEAST): the folder stays with that reason, where the portal, which waits 10 minutes, saw only a computer that did not answer.
     A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
-    holds which commit is read from one list of its commits. What a comparison found is remembered until the daemon restarts, so the next
-    check gets further: "in the default branch" counts only while that branch still holds the tip it was compared with, "not in it" is
-    compared again when there is time. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
+    holds which commit is read from one list of its commits. Nothing a comparison found is kept for the next check:
+    the default branch may have taken the change back since. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

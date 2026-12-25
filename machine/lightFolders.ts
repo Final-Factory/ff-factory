@@ -525,9 +525,6 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
   }
   const listed = new Set<string>();
   const there: Listed[] = [];
-  /** What `compared` knows a commit by: the default branch of another remote is another answer. */
-  const urls: string[] = [];
-  const at = (sha: string): string => [sha, ...urls].join(' ');
   /** Each default branch as last fetched (`at`) and as listed now. */
   const trunks: { at: string; now?: string; on: Listed }[] = [];
   const tips: { now: string; name: string }[] = [];
@@ -538,7 +535,6 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     const refs = await git(repo, ['ls-remote', '--symref', name]);
     if (refs.code !== 0) return unchecked(`its remote ${name} did not answer`);
     there.push(listedBy(name, url.stdout.trim(), refs.stdout));
-    urls.push(url.stdout.trim());
     for (const l of lines(refs.stdout)) {
       const main = /^ref: refs\/heads\/(\S+)\s+HEAD$/.exec(l)?.[1];
       if (!main) {
@@ -619,9 +615,7 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
     // `mine` has the newest first, and one that is saved answers for those below it.
     // GitHub says whether a branch holds a commit, where a shallow clone could tell only from history it lacks.
     if (!doubt) {
-      // One found to be in the default branch is not asked about: whether it still is, is looked at below. One found not to be comes last.
-      const order = !over ? mine : [...mine.filter((sha) => !compared.has(at(sha))), ...mine.filter((sha) => compared.get(at(sha))?.nothing === false)];
-      const asked = await savedOnGithub(repo, git, order, known, there);
+      const asked = await savedOnGithub(repo, git, mine, known, there);
       known.unshift(...asked.saved);
       if (asked.saved.length && (await accounted(known))) return undefined;
       doubt = asked.why;
@@ -644,58 +638,13 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
       const left: string[] = [];
       const seen = await heldBy(repo, g, mine, known);
       const held = seen?.size && (await allHeldBy(repo, g, [...seen], known)) ? seen : undefined;
-      const newest = trunk?.has ?? [];
-      // The files the default branch changed since a tip compared with earlier; undefined when it no longer has that tip.
-      const since = new Map<string, Set<string> | undefined>();
-      const changedSince = async (tip: string): Promise<Set<string> | undefined> => {
-        if (newest.includes(tip)) return new Set();
-        if (!since.has(tip)) {
-          let files: Set<string> | undefined;
-          for (const now of newest) {
-            if ((await g(repo, ['merge-base', '--is-ancestor', tip, now], { GIT_NO_LAZY_FETCH: '1' })).code !== 0) continue;
-            const diff = await g(repo, ['diff', '--name-only', '--no-renames', '-z', tip, now]);
-            if (diff.code === 0) files = new Set(names(diff.stdout));
-            break;
-          }
-          since.set(tip, files);
-        }
-        return since.get(tip);
-      };
-      let further = false;
-      // The longest ago compared first, or the same few would be compared again at every check and the rest never.
-      const before = mine.filter((x) => compared.has(at(x))).sort((x, y) => compared.get(at(x))!.at - compared.get(at(y))!.at);
-      for (const sha of [...mine.filter((x) => !compared.has(at(x))), ...before]) {
+      for (const sha of mine) {
         // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
         if (held ? held.has(sha) : !outOfTime(git) && seen?.size !== 0 && (await allHeldBy(repo, g, [sha], known))) continue;
-        const was = compared.get(at(sha));
-        if (was?.nothing) {
-          // All of them: which one had the changes is not kept. A file changed there since may be the change taken back.
-          let holds = true;
-          for (const tip of was.trunks) {
-            const changed: Set<string> | undefined = holds ? await changedSince(tip) : undefined;
-            holds = !!changed && (!changed.size || !!was.files?.every((f) => !changed.has(f)));
-          }
-          if (holds) continue;
-          // So GitHub is asked about it at the next check.
-          if (newest.length || !tips.length) compared.delete(at(sha));
-        }
         if (outOfTime(git)) {
-          if (was?.nothing !== false || performance.now() - was.at > COMPARED_MS) doubt ??= further ? `${NO_TIME}; ${GITHUB_LATER}` : NO_TIME;
+          doubt ??= NO_TIME;
           left.push(sha);
-          continue;
-        }
-        let failed = false;
-        const same = await addsNothing(repo, g, sha, newest, () => (failed = true));
-        const nothing = !!same;
-        if (failed) doubt ??= 'its changes could not be compared with its default branch';
-        else if (newest.length) {
-          remember(at(sha), { nothing, trunks: newest, files: same?.files });
-          further ||= !was;
-        }
-        if (nothing) continue;
-        left.push(sha);
-        // GitHub was not asked about it this time.
-        if (was?.nothing) doubt ??= `its default branch no longer has what it was compared with; ${GITHUB_LATER}`;
+        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
       }
       mine = left;
     }
@@ -811,10 +760,9 @@ const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 /**
  * Whether merging `sha` into one of `trunks` would change no file there: its work is in the trunk, as after a squash merge
  * whose branch was deleted. A conflict, or a change the trunk later took back, is not that, nor is a branch whose own later
- * commit took a file's change out again: the change is then in no trunk. `files` are those it changed: while the trunk
- * leaves them alone the answer stays. None when it has one under another name there, which they would not tell of.
+ * commit took a file's change out again: the change is then in no trunk.
  */
-async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], failed: () => void): Promise<{ files?: string[] } | undefined> {
+async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], failed: () => void): Promise<boolean> {
   for (const trunk of trunks) {
     const tree = await git(repo, ['rev-parse', '--verify', '--quiet', `${trunk}^{tree}`]);
     if ((await git(repo, ['merge-base', trunk, sha])).code === 1) continue;
@@ -822,47 +770,23 @@ async function addsNothing(repo: string, git: GitRun, sha: string, trunks: strin
     const merged = await git(repo, [`--attr-source=${EMPTY_TREE}`, 'merge-tree', '--write-tree', trunk, sha]);
     // 1 is a conflict; 129 a git too old for it (before 2.41), where the commit counts.
     if (tree.code !== 0 || ![0, 1, 129].includes(merged.code)) failed();
-    if (tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim()) {
-      const files = await keptAllItChanged(repo, git, sha, trunk, failed);
-      if (!files) continue;
-      const gone = await git(repo, ['diff', '--name-only', '--no-renames', '--diff-filter=D', '-z', sha, trunk]);
-      const moved = new Set(names(gone.stdout));
-      return gone.code === 0 && files.length <= COMPARED_FILES && !files.some((f) => moved.has(f)) ? { files } : {};
-    }
+    if (tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim() && (await keptAllItChanged(repo, git, sha, trunk, failed))) return true;
   }
-  return undefined;
+  return false;
 }
 
-const names = (out: string): string[] => out.split('\0').map((n) => n.replace(/^\n+/, '')).filter(Boolean);
-
-/** The files that differ at `sha` from where it left `trunk`, if every file a commit of `sha` not in `trunk` changed is one. */
-async function keptAllItChanged(repo: string, git: GitRun, sha: string, trunk: string, failed: () => void): Promise<string[] | undefined> {
+/** Whether every file a commit of `sha` not in `trunk` changed still differs, at `sha`, from where it left `trunk`. */
+async function keptAllItChanged(repo: string, git: GitRun, sha: string, trunk: string, failed: () => void): Promise<boolean> {
   const each = await git(repo, ['log', '-c', '--format=', '--name-only', '--no-renames', '-z', sha, '--not', trunk]);
   const net = await git(repo, ['diff', '--name-only', '--no-renames', '-z', `${trunk}...${sha}`]);
   if (each.code !== 0 || net.code !== 0) {
     failed();
-    return undefined;
+    return false;
   }
+  const names = (out: string) => out.split('\0').map((n) => n.replace(/^\n+/, '')).filter(Boolean);
   const kept = new Set(names(net.stdout));
-  return names(each.stdout).every((n) => kept.has(n)) ? [...kept] : undefined;
+  return names(each.stdout).every((n) => kept.has(n));
 }
-
-/** What `addsNothing` answered for a commit and the trunks it was asked about, so that the next check of a folder with many gets further. */
-const compared = new Map<string, { nothing: boolean; trunks: string[]; files?: string[]; at: number }>();
-const COMPARED = 5000;
-/** A commit that changed more files than this is compared again whenever the trunk moved. */
-const COMPARED_FILES = 200;
-/** How long a commit whose changes are not in the trunk need not be compared again when there is no time for it. */
-const COMPARED_MS = 24 * 60 * 60_000;
-export const forgetCompared = (): void => compared.clear();
-const remember = (key: string, answer: { nothing: boolean; trunks: string[]; files?: string[] }): void => {
-  compared.delete(key);
-  compared.set(key, { ...answer, at: performance.now() });
-  for (const k of compared.keys()) {
-    if (compared.size <= COMPARED) break;
-    compared.delete(k);
-  }
-};
 
 /** What a check of a finished worker's folder (w10896) found unsaved. */
 export interface Unsaved {
