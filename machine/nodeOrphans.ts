@@ -28,10 +28,17 @@ import type { ProcFacts } from './unityReaper.ts';
 export type NodeOrphanMode = 'off' | 'log' | 'end';
 
 /** daemon.json `env` FF_NODE_ORPHANS; anything but "off" and "end" is "log", so a typing error never ends a program. */
-export function nodeOrphanMode(v = process.env.FF_NODE_ORPHANS): NodeOrphanMode {
+export function nodeOrphanMode(v = process.env.FF_NODE_ORPHANS, machine?: string): NodeOrphanMode {
   const s = (v ?? '').trim().toLowerCase();
+  if (!s) return (machine && Object.hasOwn(NODE_ORPHAN_DEFAULTS, machine) && NODE_ORPHAN_DEFAULTS[machine]) || 'log';
   return s === 'off' || s === 'end' ? s : 'log';
 }
+
+/**
+ * The mode where FF_NODE_ORPHANS is not set, by machine id; `log` on every other machine. A machine comes here once its own
+ * log lines named the right programs and nothing else (biscuit: 2026-12-25). The setting wins, so `log` or `off` turns it back.
+ */
+export const NODE_ORPHAN_DEFAULTS: Readonly<Record<string, NodeOrphanMode>> = { biscuit: 'end' };
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
