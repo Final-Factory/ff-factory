@@ -453,6 +453,13 @@ advance on such a machine. And in `on` workers can start before the probe has ju
 gate, while the probe waits for it, a Low node copy and up to 60 s of opens, so a bad label locks workers out for that
 window before the revert (as before w5957).
 
+The revert never opens a secrets folder or a login file (w10942, readFenceWin.ts `revertLabels`): the daemon's own, and
+the other installs' it closes too (a child daemon its parent's and siblings' secrets folders from fence.json, a parent
+its children's). Nothing workers read is given back inside those, so they keep No-Read-Up through a revert, and the log
+line names them; the daemon's folder and root.json open as before. Before, a child whose probe could not run (no Low node
+copy) took its parent's labels off after the parent had set them, and the parent's own probe then read "would leave
+open" for its secrets folder until the next start.
+
 Since w5747 (from w5733's review of #1232) the probe also runs the owner-secret rules ("Owner secrets" below) as `on` adds
 them for a run that holds a token: the owner paths join the closed targets and the fence (Seatbelt `readDenied` plus
 `ownerSecrets`, so the Keychain mach denies and the preference-write deny; Landlock `--no-read`). A line `read fence

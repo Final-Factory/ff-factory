@@ -1774,7 +1774,9 @@ export async function unsavedCounter(dir: string, timeoutMs: number, gone: strin
   const proof = await remoteProof(dir, askGit(dir, timeoutMs), timeoutMs, gone);
   const { have } = await remoteTipsNow(dir, proof, timeoutMs, { localOnly: true });
   const known = have.map((h) => `^${h}\n`).join('');
-  return async (...revs) => Number(await gitWithInput(dir, ['rev-list', '--count', ...revs, '--not', ...proof.not, '--stdin'], known, timeoutMs));
+  // Commits to leave out (`^<commit>`) go in by stdin: a clone may have hundreds, and Windows takes 32,767 characters of command line (w11496).
+  const out = (r: string) => /^\^[0-9a-f]{40,64}$/.test(r);
+  return async (...revs) => Number(await gitWithInput(dir, ['rev-list', '--count', ...revs.filter((r) => !out(r)), '--not', ...proof.not, '--stdin'], known + revs.filter(out).map((r) => `${r}\n`).join(''), timeoutMs));
 }
 
 /** The address a remote's tracking refs were cloned from, by the reflog of its HEAD, which goes when the remote is removed. */

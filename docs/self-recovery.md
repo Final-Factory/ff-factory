@@ -293,6 +293,13 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
+  It also gets `DOTNET_STARTUP_HOOKS`, a small library in `<root>\tools\runner-console` (w11484,
+  `machine/runnerConsoleHook.ts`). To cancel a step the runner gives up its hidden console and never takes it back, so
+  each program its clean-up steps then start opened a visible terminal window: 11 a cancelled FFU gate job, 204 on
+  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. .NET starts
+  no program whose hook file is missing, so the daemon sets the variable only after it built the library and a program of
+  that runner started with it, looks at both on every pass, and empties the variable when either fails. A hook somebody
+  else put in that `.env` stays.
 
 A listener that started without it (macOS: `launchctl print`'s `environment` block lacks it; Windows: it started before
 `.env` last changed) is restarted **once**, and only while idle: no worker under it, its log not busy, not paused by a

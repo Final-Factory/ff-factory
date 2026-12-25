@@ -104,6 +104,26 @@ low_prio() {
   ${prefix[@]+"${prefix[@]}"} "$@"
 }
 
+# The copy check's writes (the ~17 GB snapshot, the split's ~7 GB of copies on it) share the portal's disk while the portal
+# serves. ionice's idle class only works under the BFQ disk scheduler, and buffered writes are flushed later by the kernel
+# at full speed anyway: in the 2026-12-19 and 2026-12-21 dry runs that flush filled the disk queue, the portal's own file
+# writes waited behind it (its event loop blocked 22 s, then 33 s), fff-health restarted it and the stop took two minutes
+# (w8946). So these run in a transient systemd scope whose writes to the disk of $FFF_ROOT are capped (cgroup v2 io.max,
+# which covers the kernel's writeback of the scope's dirty pages too). H4_COPY_WRITE_MBPS=0 turns the cap off.
+H4_COPY_WRITE_MBPS=${H4_COPY_WRITE_MBPS:-40}
+SYSTEMD_RUN=${FFF_SYSTEMD_RUN:-systemd-run}
+# capped CMD...: CMD at low_prio, its disk writes capped at H4_COPY_WRITE_MBPS MB/s when systemd runs the VM. Only the copy
+# check uses it, never a step while the portal is stopped (a cap there would only lengthen the downtime).
+capped() {
+  if [[ $H4_COPY_WRITE_MBPS =~ ^[1-9][0-9]*$ ]] && command -v "$SYSTEMD_RUN" >/dev/null 2>&1 &&
+    { [ -n "${FFF_SYSTEMD_RUN:-}" ] || [ -d /run/systemd/system ]; }; then
+    low_prio "$SYSTEMD_RUN" --scope --quiet --collect -p IOAccounting=yes -p MemoryAccounting=yes \
+      -p "IOWriteBandwidthMax=$FFF_ROOT ${H4_COPY_WRITE_MBPS}M" -- "$@"
+  else
+    low_prio "$@"
+  fi
+}
+
 is_gnu_tar() { tar --version 2>/dev/null | grep -qi 'gnu tar'; }
 
 # GNU tar supports --warning=no-file-changed / --warning=no-file-removed; BSD tar does not.
@@ -317,7 +337,7 @@ copy_check() {
   DRY_RUN_SCRATCH=$(mktemp -d "$FFF_ROOT/.h4-dryrun.XXXXXX")
   chmod 0700 "$DRY_RUN_SCRATCH"
   install -d -m 0700 "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell"
-  log "copy check: snapshotting live $FFF_ROOT/{config,data,secrets,home} into $DRY_RUN_SCRATCH/hub (idle I/O + nice 19)"
+  log "copy check: snapshotting live $FFF_ROOT/{config,data,secrets,home} into $DRY_RUN_SCRATCH/hub (nice 19, writes capped at ${H4_COPY_WRITE_MBPS} MB/s)"
   for d in config data secrets; do
     [ ! -e "$FFF_ROOT/$d" ] || snap_parts+=("$d")
   done
@@ -333,7 +353,7 @@ copy_check() {
     while IFS= read -r w; do [ -z "$w" ] || tar_warn+=("$w"); done < <(tar_gnu_warnings)
     set +o pipefail
     low_prio tar -C "$FFF_ROOT" ${tar_warn[@]+"${tar_warn[@]}"} "${dry_excludes[@]}" -cf - "${snap_parts[@]}" |
-      low_prio tar -C "$DRY_RUN_SCRATCH/hub" -xf -
+      capped tar -C "$DRY_RUN_SCRATCH/hub" -xf -
     local snap_rc=("${PIPESTATUS[@]}")
     set -o pipefail
     # GNU tar exits 1 when a live file changes or vanishes mid-snapshot; >= 2 or extract failure is fatal (w9538).
@@ -344,10 +364,10 @@ copy_check() {
   fi
   t0=$(now_epoch)
   rc=0
-  (cd "$CURRENT" && low_prio node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner") || rc=$?
+  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner") || rc=$?
   COPY_SPLIT_SEC=$(($(now_epoch) - t0))
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the split failed on the copy (exit $rc)"; return 0; fi
-  check_pass "copy check: split on the copy (${COPY_SPLIT_SEC}s at idle priority)"
+  check_pass "copy check: split on the copy (${COPY_SPLIT_SEC}s, writes capped)"
   t0=$(now_epoch)
   rc=0
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json low_prio node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json") || rc=$?
@@ -364,7 +384,7 @@ copy_check() {
     check_fail "disk: ${free_kb:-?} KB free under $FFF_ROOT; the cell takes $cell_kb KB (want twice that plus 512 MB)"
   fi
   rc=0
-  (cd "$CURRENT" && low_prio node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell") || rc=$?
+  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell") || rc=$?
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json low_prio node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json") || rc=$?
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the --join round trip failed"; return 0; fi
   check_pass "copy check: --join round trip"

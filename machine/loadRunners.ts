@@ -262,7 +262,7 @@ export class LoadGate {
     } else if (was) {
       this.st = { ...this.st, hold: undefined };
       this.lifted = true;
-      this.d.log(`ci hold: the hold on this machine was lifted: ${this.hold() ? 'its CI runners stay stopped while it is paused' : 'its CI runners take jobs again'} (w5916)`);
+      this.d.log(`ci hold: the hold on this machine was lifted, or is for agents only now (w11510): ${this.hold() ? 'its CI runners stay stopped while it is paused' : 'its CI runners take jobs again'} (w5916)`);
       this.d.write(this.st);
     } else return;
     await this.tick();

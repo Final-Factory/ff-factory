@@ -61,6 +61,15 @@ case "$cmd" in
 esac
 EOF
 
+# Fake systemd-run: logs its arguments to $SR_LOG, then runs what follows -- (as --scope does: same cwd, env and stdio).
+cat >"$tmp/bin/fake-systemd-run" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$SR_LOG"
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+EOF
+
 # Fake curl: /api/health answers while the unit for that port is active ($FAKE_CURL_DOWN: never).
 cat >"$tmp/bin/fake-curl" <<'EOF'
 #!/usr/bin/env bash
@@ -195,7 +204,7 @@ world() {
 # h4 ARGS...: fff-migrate-h4 in world $W.
 h4() {
   FFF_TEST_NOROOT=1 FFF_LIB=$W/lib FFF_CONF=$W/fff.conf FFF_VAULT_KEY=$tmp/vault.key FFF_CELLS_ETC=$W/etc \
-    FFF_RUN_DIR=$W/run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl FFF_CURL=$tmp/bin/fake-curl \
+    FFF_RUN_DIR=$W/run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl FFF_CURL=$tmp/bin/fake-curl FFF_SYSTEMD_RUN=$tmp/bin/fake-systemd-run SR_LOG=$W/sr.log \
     FFF_OPS_SSH_WRAPPER=${SSH_WRAPPER:-$tmp/bin/fake-ops-ssh} FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=2 \
     FFF_H4_LEGACY_SCRATCH=$W/legacy-var-tmp \
     UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
@@ -224,6 +233,24 @@ matches -F "server/vaultCli.ts verify" "$W/node.log" || fail "vaultCli.ts verify
 [ -f "$W/srv/fff/data/ff-only.json" ] && [ -f "$W/srv/fff/data/alive.json" ] || fail "dry-run changed live data"
 { [ -f "$W/units/fff-portal.service" ] && ! matches -F stop "$W/sc.log" 2>/dev/null; } || fail "dry-run stopped something"
 echo "ok: dry-run uses \$FFF_ROOT scratch, removes stale legacy dir, cleans up under set -u, changes nothing live"
+
+# w8946: the copy check's writes (the snapshot's extract, the split and --join on the copy) run in a scope capped at
+# 40 MB/s on $FFF_ROOT's disk; nothing else does (the steps while the portal is stopped stay at full speed).
+[ "$(grep -c -F -- "-p IOWriteBandwidthMax=$W/srv/fff 40M -- " "$W/sr.log")" = 3 ] || fail "copy check writes not capped: $(cat "$W/sr.log")"
+matches -F -- "-- tar -C $W/srv/fff/.h4-dryrun." "$W/sr.log" || fail "the snapshot extract is not capped: $(cat "$W/sr.log")"
+matches -F -- "-- node server/h4FinalFactoryCell.ts $W/srv/fff/.h4-dryrun." "$W/sr.log" || fail "the split on the copy is not capped"
+matches -F -- "-- node server/h4FinalFactoryCell.ts --join $W/srv/fff/.h4-dryrun." "$W/sr.log" || fail "--join on the copy is not capped"
+rm -f "$W/sr.log"
+cp "$W/fff.conf" "$W/fff.conf.before-cap"
+echo H4_COPY_WRITE_MBPS=0 >>"$W/fff.conf"
+out=$(h4 dry-run --agy-owner hub) || fail "dry-run with the cap off failed: $out"
+[ ! -e "$W/sr.log" ] || fail "H4_COPY_WRITE_MBPS=0 still capped: $(cat "$W/sr.log")"
+echo H4_COPY_WRITE_MBPS=25 >>"$W/fff.conf"
+out=$(h4 dry-run --agy-owner hub) || fail "dry-run at 25 MB/s failed: $out"
+mv "$W/fff.conf.before-cap" "$W/fff.conf"
+matches -F -- "IOWriteBandwidthMax=$W/srv/fff 25M" "$W/sr.log" || fail "fff.conf's H4_COPY_WRITE_MBPS not used: $(cat "$W/sr.log")"
+printf '%s\n' "$out" | matches -F "writes capped at 25 MB/s" || fail "the log does not name the cap: $out"
+echo "ok: the copy check's writes are capped (H4_COPY_WRITE_MBPS, default 40; 0 is off)"
 
 mkdir -p "$W/legacy-var-tmp/hub"
 if out=$(FAKE_VERIFY_FAIL=1 h4 dry-run); then fail "dry-run passed though a vault failed to verify: $out"; fi
