@@ -6794,7 +6794,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const id = input.lift.trim().toLowerCase();
       const hit = all.find(({ h }) => h.id === id);
       if (!hit) throw new Error(`no CI hold "${input.lift}"${all.length ? `; there are ${all.map(({ h }) => h.id).join(', ')}` : ''}`);
-      if (hit.h.cleared) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.cleared && !(hit.h.kind === 'mass-merge' && hit.h.cleared.builtOnly && hit.h.trunkCheck?.state !== 'green')) return `${hit.h.id} already cleared (${hit.h.cleared.why}).`;
+      if (hit.h.cleared?.builtOnly) {
+        const liftWhy = `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`;
+        hit.h.cleared = { at: hit.h.cleared.at, why: liftWhy };
+        this.saveCiHold(hit.h);
+        const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === hit.h.id));
+        if (w) this.stamp(w, `CI hold ${hit.h.id} cleared: ${liftWhy}`);
+        console.log(`ledger: CI hold ${hit.h.id} cleared: ${liftWhy}`);
+        const mergedHeld = this.massMergedWaiters(hit.h.id).length;
+        return `Lifted ${hit.h.id}'s merged-PR trunk wait (${mergedHeld} merged PR${mergedHeld === 1 ? '' : 's'} waiting).`;
+      }
       this.clearCiHold(hit.h, `${who} lifted it${input.why?.trim() ? ` ("${clip(input.why.trim(), 160)}")` : ''}`);
       const held = [...this.store.work.values()].filter((w) => w.ciHeld?.hold === hit.h.id).length;
       return waitsForTrunk(hit.h)
