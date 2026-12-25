@@ -4,7 +4,7 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, matchesCancelledRun, needsPool, heldSinceOf, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, matchesCancelledRun, needsPool, heldSinceOf, isMootRead, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing } from './ciQueue.ts';
 import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, orgRunners, prFilePaths, prHead, prOfRun, prsMergeable, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
@@ -165,7 +165,7 @@ export class CiQueueWatch {
    * The text a CI wait on `ref` at `head` reads instead of its run's cancel (or its missing run, once admitted), or undefined:
    * not held back, or the queue's looks keep failing (fail open: the cancel then reads as a cancel and wakes its worker).
    */
-  hold(ref: string, head: string | undefined, read: { cancelled?: true; none?: boolean; done: boolean; head?: string; cancelId?: string } | undefined): string | undefined {
+  hold(ref: string, head: string | undefined, read: { cancelled?: true; failed?: string; none?: boolean; done: boolean; head?: string; cancelId?: string } | undefined): string | undefined {
     const c = this.repos().find((x) => ref.toLowerCase().startsWith(`${x.repo.toLowerCase()}#`));
     if (!c || c.queue.mode !== 'on') return undefined;
     const s = this.d.ledger.getCiQueue(c.repo);
@@ -180,13 +180,17 @@ export class CiQueueWatch {
       // (its wait went and was set again, moved to another grouped request, or was set after the cancel): the next look
       // re-queues it. A different run or later attempt on the same head cancelled by a person or time limit does not match
       // and wakes its worker.
-      const x = read?.cancelled ? (cancelOf(s, ref, h) ?? this.lostHold(c, s, ref, h)) : undefined;
+      const known = cancelOf(s, ref, h);
+      const moot = isMootRead(known, read);
+      const x = moot ? known : read?.cancelled ? (known ?? this.lostHold(c, s, ref, h)) : undefined;
       if (!x) return undefined;
       if (!alive && (!x.why || x.why === 'queue')) return undefined;
-      return matchesCancelledRun(x.run, read?.cancelId, x.attempt) ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x, ref) }) : undefined;
+      return moot || matchesCancelledRun(x.run, read?.cancelId, x.attempt) ? heldBackText(ref, { place: order.length + 1, of: order.length + 1, entry: entryOf(x, ref) }) : undefined;
     }
     if (!alive && (!p.entry.why || p.entry.why === 'queue')) return undefined;
     if (p.entry.conflict) return undefined;
+    // w11474: it failed on the trunk's break, since fixed: that result wakes nobody, its fresh run's does.
+    if (isMootRead(p.entry, read)) return heldBackText(ref, p);
     if (read?.cancelled && !matchesCancelledRun(p.entry.run, read.cancelId, p.entry.attempt)) return undefined;
     // Held back: its run reads cancelled. Admitted: the re-run or the merged head's run may not be read yet. w10890: a read
     // that failed says nothing against the queue's own cancel, so a held-back wait stays one (two failed backstop reads 15
@@ -326,6 +330,7 @@ export class CiQueueWatch {
         Object.assign(e, { admittedAt: iso(now), ...(r.head ? { how: 'merged' as const, from, head: r.head } : { how: 'rerun' as const }) });
         if (r.head) {
           this.d.ledger.moveCiHead(e.ref, from, r.head);
+          delete e.moot;
           s.counts!.merged++;
         }
         started(e);
@@ -347,6 +352,7 @@ export class CiQueueWatch {
         since: e.since,
         at: iso(now),
         ...(e.why && e.why !== 'queue' ? { why: e.why } : {}),
+        ...(e.moot ? { moot: true as const } : {}),
       });
     }
     // 1. Admitted entries: the merged head is picked up, a run seen started ends the entry, one never seen is dropped.
@@ -359,6 +365,7 @@ export class CiQueueWatch {
         if (h && !sameSha(h, e.from)) {
           this.d.ledger.moveCiHead(e.ref, e.from, h);
           e.head = h;
+          delete e.moot;
           this.log(`${e.ref}: the trunk merged in, now at ${h.slice(0, 10)}`);
         }
       }
@@ -395,7 +402,7 @@ export class CiQueueWatch {
       if (mine) {
         e = entryOf(mine, w.ref);
         s.entries.push(e);
-        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why} cancelled run ${e.run})`);
+        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why} ${e.moot ? 'waited out the trunk break it failed on' : `cancelled run ${e.run || 'not known yet'}`})`);
       }
       const since = Math.min(Date.parse(w.at) || now, e ? Date.parse(e.since) || now : now);
       if (e && !e.conflict && wh && (sameSha(wh, e.head) || (e.from && sameSha(wh, e.from)))) {
@@ -568,7 +575,16 @@ export class CiQueueWatch {
       if (!e) continue;
       // w10624: only a cancelled run is started again (one that finished while the portal was down keeps its result).
       let unread = '';
-      const was = await runOf(gh, c, x.run).catch((err: Error) => {
+      // w11474: a wait a cleared hold gave back names no run: the newest gate run of its head is the one held back.
+      if (!x.run) {
+        const found = await runsOfHead(gh, c, x.head).catch((err: Error) => {
+          unread = err.message;
+          return [];
+        });
+        const newest = found.filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow).sort((a, b) => b.id - a.id)[0];
+        if (newest) x.run = e.run = newest.id;
+      }
+      const was = unread || !x.run ? undefined : await runOf(gh, c, x.run).catch((err: Error) => {
         unread = err.message;
         return undefined;
       });
@@ -577,7 +593,7 @@ export class CiQueueWatch {
         save();
         continue;
       }
-      if (was?.status && (was.status !== 'completed' || (was.conclusion && was.conclusion !== 'cancelled'))) {
+      if (was?.status && (was.status !== 'completed' || (was.conclusion && was.conclusion !== 'cancelled' && !(e.moot && was.conclusion !== 'success')))) {
         s.entries = s.entries.filter((y) => y !== e);
         forget(x.ref);
         this.log(`${x.ref}: not admitted, run ${x.run} is ${was.status === 'completed' ? was.conclusion : was.status}`);

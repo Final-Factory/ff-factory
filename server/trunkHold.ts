@@ -504,8 +504,8 @@ export function trunkHoldTold(h: CiHold, request: string, refs: readonly string[
         : `${trunk} of ${h.repo} does not build (${h.id}: ${clip(h.trunk?.key ?? h.why, 200)}): every pull request gate there would fail on it, so FF Factory holds PR checks and cancels their runs until ${trunk} is fixed.`;
   const after =
     h.kind === 'mass-merge'
-      ? `If the batch merges your PR without its own CI, you stay waiting on ${trunk}'s full check instead of waking at merge time — do not take a build slot to re-test ${trunk} alone; FF Factory wakes you (or closes merge-on-green) once ${trunk}'s full check passes, or wakes only blamed PRs if it fails. If your PR stays open, FF Factory wakes you once (one worker a minute) when ${trunk} is ready, to merge ${trunk} and push (\`ff-pr push --merge-base\`), then block on its CI again.`
-      : `When ${trunk} is green again FF Factory wakes you once (one worker a minute) to merge ${trunk} and push (\`ff-pr push --merge-base\`), then block on its CI again.`;
+      ? `If the batch merges your PR without its own CI, you stay waiting on ${trunk}'s full check instead of waking at merge time — do not take a build slot to re-test ${trunk} alone; FF Factory wakes you (or closes merge-on-green) once ${trunk}'s full check passes, or wakes only blamed PRs if it fails. If your PR stays open, its CI wait goes back into FF Factory's CI queue at its old place when ${trunk} is ready: the queue merges ${trunk} in and starts one fresh run, and you are woken by its result, or if ${trunk} conflicts.`
+      : `When ${trunk} is green again the wait goes back into FF Factory's CI queue at its old place: the queue merges ${trunk} in and starts one fresh run, and you are woken by its result, or if ${trunk} conflicts.`;
   return (
     `[CI hold] ${what} ${request}'s wait on CI on ${refs.join(', ')} now waits for that. ` +
     `Do not re-run, re-push, merge ${trunk} again or dispatch its CI: nothing you push can pass meanwhile. Finish what you are doing and end your turn with your still-open line. ` +

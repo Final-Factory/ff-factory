@@ -1769,8 +1769,9 @@ While a hold is in place:
 The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
 Then:
 
-- Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
-  CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
+- A wait that merges on green goes straight back into the CI queue, as after a trunk hold (w11474, "The trunk-red
+  hold and mass merge mode" below). Every other held request gets its CI wait back, oldest first, at most one a minute (the first at
+  once). It stays Blocked on CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
   it was set. One whose runs were read cancelled while held (`heldCancelled`) starts its clocks again at its re-run, when
   the blocker watch sees it running (held or not), or, with no re-run seen, when the hold gives it back: an owner's
   re-run hours into a hold is not "hung", and a re-run that does hang wakes its worker 6 hours after it started.
@@ -1871,8 +1872,14 @@ It clears at the first of:
 - 45 minutes have passed with no new failure on it (`TRUNK_QUIET_MS`, w10270);
 - 6 hours have passed.
 
-Then each held worker is woken once, a minute apart, oldest first. It is told the trunk builds again, not to re-run its
-old runs, and to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
+Then every held request gets its CI wait back at once (`giveBackCiHeld`, w11474): with its merge on green, at the time it
+was first set, which is its place in the CI queue. No worker is woken. The queue merges today's trunk in and starts one
+fresh run, as runners free up; it wakes the worker only when that merge conflicts. A run that failed on the break itself is
+moot and started again the same way. This holds whatever else holds by then: under a second hold the queue is paused, and
+the wait keeps its place until that one clears too. Each request is saved by itself, so a restart half way goes on with the
+rest. Until 2026-12-25 each worker was woken instead, one a look (about 3 minutes), and none while another hold held: 13 ffu
+requests still waited 95 minutes after their mass merge's hold had cleared. Only a wait the queue cannot restart (set with no
+head) still wakes its worker, a minute apart, to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
 again. Failures from before the clear are not counted, since their base is the trunk before the fix.
 
 **A broken test (w10234, w10270).** The hold is also set when three branches' gates failed the same test within 2 hours
@@ -1937,8 +1944,8 @@ The runbook, in order:
    workers whose PR or tests the failure points to (their PR files, failing test names, or explicit PR blame); the other
    merged PRs keep waiting until the trunk is green. The batch worker (or blamed workers) fixes the trunk in a pull
    request titled with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
-8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk, unmerged held PRs are woken once, a
-   minute apart, to run `ff-pr push --merge-base`, while merged-in-batch PRs keep waiting until the full trunk check
+8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk, unmerged held PRs are all back in the
+   CI queue at their old place, no worker woken unless its PR conflicts (w11474), while merged-in-batch PRs keep waiting until the full trunk check
    passes. When the full trunk check passes, FF Factory wakes each merged PR's worker once with the passing trunk commit
    and run as its CI evidence (so it completes any after-merge steps and reports DONE without taking a build slot), and
    any merge-on-green request that left its after-merge report closes by itself with no model turn. A PR merged outside a

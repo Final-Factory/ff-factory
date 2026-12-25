@@ -364,7 +364,13 @@ export function entryOf(x: CiQueueCancel, ref?: string): CiQueueEntry {
     since: x.since,
     why: x.why ?? 'queue',
     ...(x.attempt !== undefined ? { attempt: x.attempt } : {}),
+    ...(x.moot ? { moot: true as const } : {}),
   };
+}
+
+/** w11474: whether a reading is the failure on the trunk's break that `x` holds moot (`x.head` not yet run again). */
+export function isMootRead(x: { head: string; moot?: true } | undefined, read: { done: boolean; cancelled?: true; failed?: string; head?: string } | undefined): boolean {
+  return !!x?.moot && !!read?.done && !!read.failed && !read.cancelled && (!read.head || sameSha(read.head, x.head));
 }
 
 /**

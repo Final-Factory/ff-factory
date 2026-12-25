@@ -15,6 +15,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { TrunkWatch } from './trunkWatch.ts';
+import { CiQueueWatch } from './ciQueueWatch.ts';
 import { repoCi, type ActionsRun } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import type { Runner } from './githubTokens.ts';
@@ -101,7 +102,7 @@ class FakeGitHub {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, more: { ciQueue?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w9701-'));
   const cfg = {
     dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'),
@@ -144,6 +145,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     ci: async (ref: string) => ci[ref] ?? { done: false, text: `1 of 1 workflow runs on ${ref} still running (ci)` },
     pr: async (ref: string) => ({ state: 'open', text: `PR ${ref} is open` }),
     prHealth: async () => ({ state: 'open', head: 'abc1234' }),
+    ...(more.ciQueue ? { ciQueue: new CiQueueWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repoCi(FFU)!], log: () => {} }) } : {}),
     trunkWatch: new TrunkWatch({ ledger: o, gh: () => gh.gh, now: () => now, repos: [repoCi(FFU)!], log: (l: string) => process.env.W9701_DEBUG && console.log("WATCH", l) }),
   } as unknown as BlockerWatchDeps);
   const run = async (from: number, to: number, each?: (m: number) => void) => {
@@ -192,8 +194,8 @@ test('w9701 watch: two branches failing on one error hold PR CI; the held fail i
   assert.match(s.o.ciHold(s.handle(LOTH), {}), /ffu-trunk-1: PR CI on Final-Factory\/ffu held: main does not build: 2 pull requests' gates failed .*cancelled 2 PR runs.*FF Factory's own; 1 held/);
 });
 
-test('w9701 watch: main changing the broken file clears the hold, and each held worker is woken once, a minute apart, to merge main', async (t) => {
-  const s = await setup(t);
+test('w9701 watch: main changing the broken file clears the hold, and each held wait is back in the CI queue at its old place, waking nobody (w11474)', async (t) => {
+  const s = await setup(t, { ciQueue: true });
   for (const [i, id] of ['w100', 'w101', 'w102'].entries()) {
     s.waiter(id, `s${i}`, 1500 + i, `abc123${i}0000`);
     s.ci[`${FFU}#${1500 + i}`] = failed(1500 + i, `abc123${i}0000`);
@@ -208,12 +210,13 @@ test('w9701 watch: main changing the broken file clears the hold, and each held 
   await s.run(31, 40);
   const h = s.store.settings.ciHolds![0];
   assert.match(h.cleared?.why ?? '', /main changed crates\/ffu-sim\/tests\/it\/waypoints\.rs since the break \(now at 068533b85a/);
-  assert.deepEqual(s.wakes.map((w) => w.sid), ['s0', 's1', 's2'], 'each once, oldest held first');
-  const gaps = s.wakes.slice(1).map((w, i) => w.at - s.wakes[i].at);
-  assert.ok(gaps.every((g) => g >= MIN), `a minute apart: ${gaps}`);
-  for (const w of s.wakes) assert.match(w.note, /ff-pr push --merge-base/);
-  for (const w of s.wakes) assert.match(w.note, /do not re-run them/);
-  assert.deepEqual(['w100', 'w101', 'w102'].map((id) => s.store.work.get(id)!.status), ['active', 'active', 'active']);
+  assert.deepEqual(s.wakes, [], 'a run that failed on the break is started again by the queue, not by its worker');
+  for (const id of ['w100', 'w101', 'w102']) {
+    const w = s.store.work.get(id)!;
+    assert.deepEqual([w.status, w.ciHeld, w.blocked?.kind, w.blocked?.at], ['blocked', undefined, 'ci', at(-30 * MIN)], id);
+  }
+  const back = s.o.getCiQueue(FFU)!.cancelled!;
+  assert.deepEqual(back.map((x) => [x.ref, x.moot, x.since, x.why]), [1500, 1501, 1502].map((n) => [`${FFU}#${n}`, true, at(-30 * MIN), 'ffu-trunk-1']));
   assert.equal(s.gh.merges, 0, 'never merges');
   // Two new failures on the same error after it cleared (a fix that did not fix it) hold again.
   const onFix = LOG.replace('d10df7ba70f5', '068533b85abc');
@@ -255,7 +258,8 @@ test('w9701 watch: a mass merge starts only on an owner\'s words, cancels PR and
   s.gh.run(32, { event: 'workflow_dispatch', head_branch: 'main', status: 'completed', conclusion: 'success', created_at: at(27 * MIN) });
   await s.run(31, 35);
   assert.match(h().cleared?.why ?? '', /main's check after the mass merge passed \(run 32/);
-  assert.deepEqual(s.wakes.map((w) => w.sid), ['s1']);
-  assert.match(s.wakes[0].note, /mass merge of Final-Factory\/ffu .*ff-pr push --merge-base/);
+  assert.deepEqual(s.wakes, [], 'w11474: its CI wait is back in the queue, its worker sleeps on');
+  const w = s.store.work.get('w100')!;
+  assert.deepEqual([w.status, w.ciHeld, w.blocked?.kind, w.blocked?.at], ['blocked', undefined, 'ci', at(-30 * MIN)]);
   assert.equal(s.gh.merges, 0);
 });
