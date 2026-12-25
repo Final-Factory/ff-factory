@@ -1888,6 +1888,7 @@ const blockerWatch = new BlockerWatch({
   queued: (id) => sessions.hasQueued(id) || agents.isMoving(id),
   // w2422: a worker whose own check-in is pending comes back by itself; its reported wait is not recorded for it.
   checkInPending: (id) => agents.waker.pending(id) !== undefined,
+  workLive: (of) => agents.workLive(of),
   benchResume: () => agents.resumeBenchWaits(),
   awayMove: () => agents.moveAwayWork(),
   githubPerson: (w) => githubPersonOf(githubPersonForWork(cfg, w), w, identity.systemPayer().userId),
