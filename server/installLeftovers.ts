@@ -237,7 +237,8 @@ export interface InstallLeftoverSettings {
   ffuNestedTargetMode: 'off' | 'warn' | 'on';
   /**
    * w10337: an ffu slot's own target/ that cargo never tagged (isSlotCargoTarget), judged by the slot rules like a tagged one.
-   * 'off': never looked at, as before (the way back, daemon.json `ffuUntaggedTargetMode`). 'warn': what would go is listed. 'on': removed.
+   * 'on' (the default): removed. 'warn': what would go is listed. 'off': never looked at, as before (the way back, daemon.json
+   * `ffuUntaggedTargetMode`).
    */
   ffuUntaggedTargetMode: 'off' | 'warn' | 'on';
   /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
@@ -310,7 +311,7 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
   ffuNestedTargetMode: 'warn',
-  ffuUntaggedTargetMode: 'warn',
+  ffuUntaggedTargetMode: 'on',
   ffuNestedSettleMinutes: 60,
   runnerTempMode: 'warn',
   oldToolsMode: 'warn',
@@ -341,7 +342,8 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
     // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
     ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
-    ffuUntaggedTargetMode: ['off', 'warn', 'on'].includes(cfg.ffuUntaggedTargetMode as string) ? cfg.ffuUntaggedTargetMode : 'warn',
+    // On unless daemon.json says otherwise; a mistyped value lists only.
+    ffuUntaggedTargetMode: cfg.ffuUntaggedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuUntaggedTargetMode as string) ? cfg.ffuUntaggedTargetMode : 'warn',
     // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
     runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
@@ -520,10 +522,16 @@ export function isParrelSyncClone(dir: string): boolean {
 /** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
 export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
 
-/** w10361: a slot target already renamed aside for deletion by `setTargetAside` (`machine/ffuSlots.ts`, GONE_TARGET_PREFIX). */
-export const GONE_SLOT_TARGET = /^target\.gone-\d+$/i;
+/**
+ * w10361: a slot target already renamed aside for deletion by `setTargetAside` (`machine/ffuSlots.ts`, GONE_TARGET_PREFIX), or
+ * (w10337) by the clean-up's own delete (`target.ffclean-<ms>`, server/renameAway.ts) when that failed half way.
+ */
+export const GONE_SLOT_TARGET = /^target\.gone-\d+$|^target(?:\.ffclean-\d+)+$/i;
 
-/** w10361: true when `dir` is a non-link `target.gone-<ms>` folder inside an ffu slot (with or without CACHEDIR.TAG). */
+/** w10337: when a GONE_SLOT_TARGET was renamed, from its name: the rename leaves the old write times, so they do not show it. */
+export const goneSlotTargetAt = (dir: string): number => Number(/-(\d+)$/.exec(path.basename(dir))?.[1] ?? 0);
+
+/** w10361: true when `dir` is a non-link GONE_SLOT_TARGET folder inside an ffu slot (with or without CACHEDIR.TAG). */
 export function isGoneSlotTarget(dir: string): boolean {
   if (!GONE_SLOT_TARGET.test(path.basename(dir))) return false;
   try {
@@ -2400,7 +2408,9 @@ export async function planInstallLeftovers(o: {
           if (await runsFromDir(gone, gone, eps, await places())) continue;
           if (await linkOnPath(root, gone, true)) continue;
           const newest = await newestTopWrite(gone);
-          if (!newest || newest > now - settleMs) continue;
+          const renamed = goneSlotTargetAt(gone);
+          // Its delete may still run, or give it its name back.
+          if (!newest || newest > now - settleMs || (renamed <= now && renamed > now - settleMs)) continue;
           const bytes = await sizeOf(gone);
           items.set(gone, {
             path: gone,
@@ -2511,9 +2521,10 @@ export async function planInstallLeftovers(o: {
       o.ffuSized?.(e.name, bytes);
       const incremental = path.join(target, 'debug', 'incremental');
       const inc = await sizeOf(incremental);
-      // w8522: a whole target the first step plans carries the slot's mark, as its released-whole verdicts do (it is never held).
+      // w8522: a whole target carries the slot's mark, so one taken between the plan and its delete stays (w10337: in every pass,
+      // not only the first step).
       const whole = (why: string) => {
-        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ...(firstOnly ? { ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } } : {}) });
+        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } });
         if (firstOnly) sweptFirst.add(target);
       };
       let trimmed = false;

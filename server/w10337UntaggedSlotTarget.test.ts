@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { INSTALL_LEFTOVER_DEFAULTS, ffuUntaggedTargetModeLine, isSlotCargoTarget, runnerFirstSettings } from './installLeftovers.ts';
-import { describeShortfall } from './cleanup.ts';
+import { INSTALL_LEFTOVER_DEFAULTS, ffuSlotBusyNow, ffuUntaggedTargetModeLine, isSlotCargoTarget, runnerFirstSettings } from './installLeftovers.ts';
+import { describeShortfall, type CleanupGuard } from './cleanup.ts';
+import { judgeFfuSlotPath, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 import { NOW, TAG, ffuItems, plan, rel, target, unitTargetWithIncremental } from './ffuSlotsTestKit.ts';
 
 const procs = [{ pid: 1, ppid: 0, cmd: '/sbin/init' }];
@@ -21,11 +22,12 @@ function slot1(t: { after(f: () => void): void }, state: Record<string, unknown>
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', usedAt: old.toISOString(), ...state }] }));
   return { root, p };
 }
+const factsOf = (root: string) => ({ at: new Date(NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date(NOW).toISOString(), criticalFreeGB: 10 }) as unknown as CleanupFacts;
 const FLOOR = { low: true, critical: true, scope: 'ffu-slots' as const, floor: true, procs };
 
 test('w10337: a released slot target cargo never tagged goes in the floor step and in a low pass', async (t) => {
   const { root } = slot1(t);
-  const settings = { ffuUntaggedTargetMode: 'on' };
+  const settings = {}; // the default
   assert.deepEqual(ffuItems(root, await plan(root, { ...FLOOR, settings })), ['ffu-sandboxes/slot1/target']);
   assert.deepEqual(ffuItems(root, await plan(root, { low: true, critical: true, procs, settings })), ['ffu-sandboxes/slot1/target']);
 });
@@ -40,7 +42,7 @@ test('w10337: warn lists it, off keeps it, and both say so; nothing goes', async
     assert.deepEqual(off.items, []);
     assert.match(off.held!.map((h) => h.why).join('\n'), /no CACHEDIR\.TAG written by cargo \(ffuUntaggedTargetMode off/);
   }
-  assert.match((await plan(root, { ...FLOOR, settings: {} })).held!.map((h) => h.why).join('\n'), /warn-only/, 'the floor step logs only what was kept');
+  assert.match((await plan(root, { ...FLOOR, settings: { ffuUntaggedTargetMode: 'warn' } })).held!.map((h) => h.why).join('\n'), /warn-only/, 'the floor step logs only what was kept');
 });
 
 test('w10337: an untagged target keeps every guard of a tagged one', async (t) => {
@@ -151,7 +153,66 @@ test('w10337: nor does it when warn mode keeps part of an untagged target, or al
 
 test('w10337: the switch', () => {
   const mode = (cfg: object) => runnerFirstSettings(cfg).ffuUntaggedTargetMode;
-  assert.deepEqual([mode({}), mode({ ffuUntaggedTargetMode: 'on' }), mode({ ffuUntaggedTargetMode: 'off' }), mode({ ffuUntaggedTargetMode: 'On' })], ['warn', 'on', 'off', 'warn']);
-  assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuUntaggedTargetMode, 'warn');
-  assert.match(ffuUntaggedTargetModeLine({}), /: warn \(the default\)/);
+  assert.deepEqual([mode({}), mode({ ffuUntaggedTargetMode: 'on' }), mode({ ffuUntaggedTargetMode: 'off' }), mode({ ffuUntaggedTargetMode: 'On' })], ['on', 'on', 'off', 'warn']);
+  assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuUntaggedTargetMode, 'on');
+  assert.match(ffuUntaggedTargetModeLine({}), /: on \(the default\)/);
+});
+
+test('w10337: a slot taken between the plan and the delete keeps its target, in every pass', async (t) => {
+  for (const o of [FLOOR, { low: true, critical: true, procs }]) {
+    const { root, p } = slot1(t);
+    const it = (await plan(root, o)).items.find((i) => i.path === p)!;
+    assert.ok(it.ffuSlot, 'the item carries the slot mark');
+    const guard = () => ({ root, inUse: () => false, refusal: () => undefined }) as unknown as CleanupGuard;
+    const check = ffuSlotBusyNow(root, async () => procs, guard, () => NOW, async () => [], async () => procs);
+    assert.equal(await check(it), undefined, 'the control: nobody took it');
+    fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', usedAt: new Date(NOW).toISOString(), takenAt: new Date(NOW).toISOString(), holder: 'cbb75b1e' }] }));
+    assert.match((await check(it)) ?? '', o === FLOOR ? /within the settle time/ : /was taken since the plan/);
+  }
+});
+
+test('w10337: beside a tagged slot, warn takes nothing of the untagged one and `on` keeps one warm target', async (t) => {
+  const { root, p } = slot1(t);
+  const tagged = target(root, 'slot2', 2);
+  const run = (mode: string) => plan(root, { low: true, procs, settings: { ffuUntaggedTargetMode: mode } });
+  const whole = (r: { items: { path: string; members?: string[] }[] }) => r.items.filter((i) => !i.members && [p, tagged].includes(i.path)).map((i) => i.path);
+  assert.ok(!whole(await run('warn')).includes(p));
+  assert.ok(whole(await run('on')).length <= 1, 'the other one stays warm');
+});
+
+test('w10337: a target.ffclean-* a failed delete left goes; one just renamed, or in use, stays', async (t) => {
+  const { root } = slot1(t);
+  const slot = path.join(root, 'ffu-sandboxes', 'slot1');
+  const old = (NOW - 2 * 3600_000) / 1000;
+  const mk = (name: string) => {
+    const d = path.join(slot, name);
+    fs.mkdirSync(path.join(d, 'debug'), { recursive: true });
+    fs.utimesSync(path.join(d, 'debug'), old, old);
+    fs.utimesSync(d, old, old);
+    return d;
+  };
+  const left = mk(`target.ffclean-${NOW - 2 * 3600_000}`);
+  const twice = mk(`target.ffclean-${NOW - 3 * 3600_000}.ffclean-${NOW - 2 * 3600_000}`);
+  const fresh = mk(`target.ffclean-${NOW - 60_000}`);
+  const freshGone = mk(`target.gone-${NOW - 60_000}`);
+  const used = mk(`target.ffclean-${NOW - 4 * 3600_000}`);
+  const list = [...procs, { pid: 42, ppid: 1, cmd: path.join(used, 'debug', 'ffu') }];
+  const r = await plan(root, { low: true, procs: list });
+  assert.deepEqual(r.items.filter((i) => i.rule === 'ffu-slot-gone-target').map((i) => i.path).sort(), [left, twice].sort());
+  const facts = factsOf(root);
+  const ctx: SlotContext = { host: 'h', alive: () => true, procs: list.map((x) => x.cmd), procList: list, places: async () => [] };
+  for (const [d, want] of [[left, 'delete'], [twice, 'delete'], [fresh, 'keep'], [freshGone, 'keep'], [used, 'keep']] as const) assert.equal((await judgeFfuSlotPath(d, facts, NOW, ctx))?.verdict, want, path.basename(d));
+});
+
+test('w10337: `ff-leftovers` judges an untagged slot target as the daemon does', async (t) => {
+  const { root, p } = slot1(t);
+  const facts = factsOf(root);
+  const ctx = (list: typeof procs): SlotContext => ({ host: 'h', alive: () => true, procs: list.map((x) => x.cmd), procList: list, places: async () => [] });
+  assert.match((await judgeFfuSlotPath(p, facts, NOW, ctx(procs)))?.why ?? '', /a warm cache for the next build/);
+  const idle = (NOW - 8 * 24 * 3600_000) / 1000;
+  for (const f of [...(fs.readdirSync(p, { recursive: true }) as string[]).map((n) => path.join(p, n)).reverse(), p]) fs.utimesSync(f, idle, idle);
+  assert.equal((await judgeFfuSlotPath(p, facts, NOW, ctx(procs)))?.verdict, 'delete');
+  assert.equal((await judgeFfuSlotPath(p, facts, NOW, ctx([...procs, { pid: 42, ppid: 1, cmd: path.join(p, 'debug', 'ffu') }])))?.verdict, 'keep');
+  fs.rmSync(path.join(p, 'debug', '.cargo-lock'));
+  assert.match((await judgeFfuSlotPath(p, facts, NOW, ctx(procs)))?.why ?? '', /not provably build output/);
 });
