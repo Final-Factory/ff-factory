@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { DAILY_THRESHOLDS, evaluateDailyFindings, evaluateDeathSpiral } from './ciMetricsDaily.ts';
+import {
+  CiMetricsDailyJob,
+  DAILY_THRESHOLDS,
+  evaluateDailyFindings,
+  evaluateDeathSpiral,
+  overlappingTrunkHold,
+  type TrunkHoldSpan,
+} from './ciMetricsDaily.ts';
 import type { CiWindowSnapshot } from '../shared/ciMetrics.ts';
+import { FFU_REPO, TestHistory, type CiPrRecord, type CiRunRecord } from './testHistory.ts';
 
 function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
   return {
@@ -124,4 +135,271 @@ test('w10758 evaluateDeathSpiral fires only when gates/merge rises while backlog
   assert.ok(alert && /CI death-spiral alert/.test(alert));
   assert.match(alert!, /2\.85/);
   assert.match(alert!, /30 to 45/);
+  // w11430: overlapping trunk hold suppresses evaluateDeathSpiral
+  assert.equal(
+    evaluateDeathSpiral({
+      repo: 'Final-Factory/ffu',
+      recentMergedPrs: 20,
+      recentGatesPerMerge: 2.85,
+      baselineGatesPerMerge: 2.1,
+      backlogNow: 45,
+      backlogPrev: 30,
+      trunkHold: { id: 'w11338.h1', repo: 'Final-Factory/ffu', kind: 'mass-merge', at: '2026-12-25T07:00:00Z' },
+    }),
+    undefined,
+  );
+});
+
+test('w11430 overlappingTrunkHold matches only trunk holds on the same repo overlapping the 6h window', () => {
+  const winStart = Date.parse('2026-12-25T06:55:00Z');
+  const winEnd = Date.parse('2026-12-25T12:55:00Z');
+  const massClearedInWindow: TrunkHoldSpan = {
+    id: 'w11338.h1',
+    repo: 'Final-Factory/ffu',
+    kind: 'mass-merge',
+    at: '2026-12-25T07:00:00Z',
+    cleared: { at: '2026-12-25T10:00:00Z', why: 'trunk green' },
+  };
+  assert.equal(overlappingTrunkHold([massClearedInWindow], FFU_REPO, winStart, winEnd)?.id, 'w11338.h1');
+  // Once the 6h window starts at or after cleared.at, no hold time overlaps
+  assert.equal(
+    overlappingTrunkHold([massClearedInWindow], FFU_REPO, Date.parse('2026-12-25T10:00:00Z'), Date.parse('2026-12-25T16:00:00Z')),
+    undefined,
+  );
+  // Active trunk-red hold overlaps; prs hold and other-repo hold do not
+  const activeRed: TrunkHoldSpan = { id: 'trunk.h1', repo: 'final-factory/ffu', kind: 'trunk-red', at: '2026-12-25T11:00:00Z' };
+  const prsHold: TrunkHoldSpan = { id: 'w1.h1', repo: FFU_REPO, kind: 'prs', at: '2026-12-25T08:00:00Z' };
+  const otherRepo: TrunkHoldSpan = { id: 'w2.h1', repo: 'Final-Factory/FinalFactory', kind: 'mass-merge', at: '2026-12-25T08:00:00Z' };
+  assert.equal(overlappingTrunkHold([prsHold, otherRepo], FFU_REPO, winStart, winEnd), undefined);
+  assert.equal(overlappingTrunkHold([prsHold, otherRepo, activeRed], FFU_REPO, winStart, winEnd)?.id, 'trunk.h1');
+});
+
+function seedDeathSpiralDb(
+  history: TestHistory,
+  nowMs: number,
+  opts: {
+    recentMerged: number;
+    recentSuccessRuns: number;
+    recentFailureRuns?: number;
+    recentCancelledRuns?: number;
+    baseMerged: number;
+    baseSuccessRuns: number;
+    baseCancelledRuns?: number;
+    openPrev?: number;
+    openAdded?: number;
+  },
+) {
+  const iso = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+  const prs: CiPrRecord[] = [];
+  let prNum = 1;
+  const mkPr = (createdOffsetMs: number, mergedOffsetMs: number | null): CiPrRecord => ({
+    repo: FFU_REPO,
+    pr: prNum++,
+    title: 'pr',
+    branch: 'b',
+    base: 'main',
+    headSha: 'abc',
+    mergeSha: mergedOffsetMs !== null ? 'def' : null,
+    request: null,
+    author: 'a',
+    state: mergedOffsetMs !== null ? 'merged' : 'open',
+    createdAt: iso(createdOffsetMs),
+    mergedAt: mergedOffsetMs !== null ? iso(mergedOffsetMs) : null,
+    closedAt: mergedOffsetMs !== null ? iso(mergedOffsetMs) : null,
+    updatedAt: iso(mergedOffsetMs ?? createdOffsetMs),
+  });
+  // Merged in baseline window [now-30h, now-6h)
+  for (let i = 0; i < opts.baseMerged; i++) prs.push(mkPr(-28 * 3_600_000, -12 * 3_600_000));
+  // Merged in recent window [now-6h, now)
+  for (let i = 0; i < opts.recentMerged; i++) prs.push(mkPr(-10 * 3_600_000, -2 * 3_600_000));
+  // Open PRs existing before recent window (still open at now)
+  for (let i = 0; i < (opts.openPrev ?? 30); i++) prs.push(mkPr(-20 * 3_600_000, null));
+  // Open PRs opened during recent window (backlog growth)
+  for (let i = 0; i < (opts.openAdded ?? 15); i++) prs.push(mkPr(-1 * 3_600_000, null));
+  history.addCiPrs(prs);
+
+  const runs: CiRunRecord[] = [];
+  let runId = 1000;
+  const addRuns = (count: number, offsetMs: number, conclusion: string) => {
+    const at = iso(offsetMs);
+    for (let i = 0; i < count; i++) {
+      runs.push({
+        repo: FFU_REPO,
+        runId: runId++,
+        attempt: 1,
+        workflow: 'ci.yml',
+        name: 'ci',
+        event: 'pull_request',
+        reason: 'pr-gate',
+        branch: 'b',
+        sha: `sha${runId}`,
+        pr: 1,
+        request: null,
+        status: 'completed',
+        conclusion,
+        createdAt: at,
+        startedAt: at,
+        completedAt: at,
+        queueS: 0,
+        runS: 300,
+        runnerS: 300,
+        greenKey: null,
+        url: null,
+        jobs: [],
+      });
+    }
+  };
+  addRuns(opts.recentSuccessRuns, -2 * 3_600_000, 'success');
+  addRuns(opts.recentFailureRuns ?? 0, -2 * 3_600_000, 'failure');
+  addRuns(opts.recentCancelledRuns ?? 0, -2 * 3_600_000, 'cancelled');
+  addRuns(opts.baseSuccessRuns, -12 * 3_600_000, 'success');
+  addRuns(opts.baseCancelledRuns ?? 0, -12 * 3_600_000, 'cancelled');
+  history.addCiRuns(runs);
+}
+
+function mkTmpHistory(nowMs: number) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-ds-'));
+  const history = new TestHistory({ dataDir: dir, now: () => nowMs });
+  return {
+    dir,
+    history,
+    cleanup: () => {
+      history.close();
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        /* ignore WAL handle lag */
+      }
+    },
+  };
+}
+
+test('w11430 checkDeathSpiral: overlapping hold skips with log; same figures without hold alert', async () => {
+  const nowMs = Date.parse('2026-12-25T12:55:00Z');
+  const { dir, history, cleanup } = mkTmpHistory(nowMs);
+  try {
+    // Figures that exceed thresholds: 32/10 = 3.2 vs 20/10 = 2.0, backlog 40 -> 55 (+15)
+    seedDeathSpiralDb(history, nowMs, {
+      recentMerged: 10,
+      recentSuccessRuns: 24,
+      recentFailureRuns: 8,
+      baseMerged: 10,
+      baseSuccessRuns: 20,
+      openPrev: 30,
+      openAdded: 15,
+    });
+
+    const hold: TrunkHoldSpan = {
+      id: 'w11338.h1',
+      repo: FFU_REPO,
+      kind: 'mass-merge',
+      at: '2026-12-25T07:00:00Z',
+      cleared: { at: '2026-12-25T10:00:00Z', why: 'trunk green' },
+    };
+    const sent: string[] = [];
+    const logs: string[] = [];
+    let holds: TrunkHoldSpan[] = [hold];
+
+    const job = new CiMetricsDailyJob({
+      cfg: { dataDir: dir, testHistory: { enabled: true, ffuRepo: FFU_REPO } },
+      history,
+      orchestrators: {
+        fileIntake: () => ({ skipped: 'unused' }),
+        allCiHolds: () => holds.map((h) => ({ h: { prs: [], by: 'lothsahn', why: 'mass merge', ...h }, holderOpen: !h.cleared })),
+      },
+      alertChat: (t) => sent.push(t),
+      log: (l) => logs.push(l),
+      now: () => nowMs,
+    });
+
+    // (1) Window overlapping a mass-merge hold sends nothing and logs one skip line
+    const skipped = await job.checkDeathSpiral(nowMs);
+    assert.equal(skipped, undefined);
+    assert.equal(sent.length, 0);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /skipped/i);
+    assert.match(logs[0]!, /w11338\.h1/);
+
+    // (2) Same figures without a hold still alert (and cooldown was not consumed by the skip)
+    holds = [];
+    const alerted = await job.checkDeathSpiral(nowMs);
+    assert.ok(alerted && /CI death-spiral alert/.test(alerted));
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /3\.2/);
+    assert.match(sent[0]!, /vs 2 prior 24h/);
+
+    // Off switch still disables alerting
+    const offJob = new CiMetricsDailyJob({
+      cfg: { dataDir: dir, testHistory: { enabled: true, ffuRepo: FFU_REPO }, ciDeathSpiralAlert: 'off' },
+      history,
+      alertChat: (t) => sent.push(t),
+      now: () => nowMs + 7 * 3_600_000,
+    });
+    assert.equal(await offJob.checkDeathSpiral(nowMs + 7 * 3_600_000), undefined);
+    assert.equal(sent.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('w11430 checkDeathSpiral: cancelled runs are excluded from both 6h and 24h windows', async () => {
+  const nowMs = Date.parse('2026-12-25T12:55:00Z');
+  // Case A: cancelled runs in recent window would push rate from 2.0 to 4.0, but must not trigger an alert
+  {
+    const { dir, history, cleanup } = mkTmpHistory(nowMs);
+    try {
+      seedDeathSpiralDb(history, nowMs, {
+        recentMerged: 10,
+        recentSuccessRuns: 15,
+        recentFailureRuns: 5,
+        recentCancelledRuns: 20, // excluded -> 20/10 = 2.0 (< 2.6 floor)
+        baseMerged: 10,
+        baseSuccessRuns: 20,
+        openPrev: 30,
+        openAdded: 15,
+      });
+      const sent: string[] = [];
+      const job = new CiMetricsDailyJob({
+        cfg: { dataDir: dir, testHistory: { enabled: true, ffuRepo: FFU_REPO } },
+        history,
+        alertChat: (t) => sent.push(t),
+        now: () => nowMs,
+      });
+      assert.equal(await job.checkDeathSpiral(nowMs), undefined);
+      assert.equal(sent.length, 0);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // Case B: cancelled runs in baseline window must not inflate baseline and hide a real spiral
+  {
+    const { dir, history, cleanup } = mkTmpHistory(nowMs);
+    try {
+      seedDeathSpiralDb(history, nowMs, {
+        recentMerged: 10,
+        recentSuccessRuns: 20,
+        recentFailureRuns: 10, // 30/10 = 3.0
+        recentCancelledRuns: 15,
+        baseMerged: 10,
+        baseSuccessRuns: 20, // 20/10 = 2.0 (limit 2.6)
+        baseCancelledRuns: 20, // if counted, baseline would be 4.0 (limit 5.0) and hide the alert
+        openPrev: 30,
+        openAdded: 15,
+      });
+      const sent: string[] = [];
+      const job = new CiMetricsDailyJob({
+        cfg: { dataDir: dir, testHistory: { enabled: true, ffuRepo: FFU_REPO } },
+        history,
+        alertChat: (t) => sent.push(t),
+        now: () => nowMs,
+      });
+      const msg = await job.checkDeathSpiral(nowMs);
+      assert.ok(msg && /CI death-spiral alert/.test(msg));
+      assert.match(msg!, /rose to 3 \(vs 2 prior 24h/);
+      assert.equal(sent.length, 1);
+    } finally {
+      cleanup();
+    }
+  }
 });
