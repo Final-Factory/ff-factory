@@ -305,9 +305,11 @@ export class FfuPostMergeWatch {
   }
 
   private save(): Promise<void> {
-    this.data.seen = this.data.seen.slice(-KEEP_SEEN);
-    this.data.noticed = (this.data.noticed ?? []).slice(-KEEP_NOTICED);
-    this.data.rerunJobs = (this.data.rerunJobs ?? []).slice(-KEEP_SEEN);
+    if (this.data.seen.length > KEEP_SEEN) this.data.seen.splice(0, this.data.seen.length - KEEP_SEEN);
+    const noticed = (this.data.noticed ??= []);
+    if (noticed.length > KEEP_NOTICED) noticed.splice(0, noticed.length - KEEP_NOTICED);
+    const rerunJobs = (this.data.rerunJobs ??= []);
+    if (rerunJobs.length > KEEP_SEEN) rerunJobs.splice(0, rerunJobs.length - KEEP_SEEN);
     return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
       console.warn('ffu post-merge: could not save its state:', e.message);
     });
