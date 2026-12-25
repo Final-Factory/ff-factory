@@ -642,3 +642,107 @@ test('w11440: a branch that moves an ignore = all submodule and moves it back ke
   assert.deepEqual(await onlyHere(c.dir, git, over()), []);
   assert.match(await c.remove(git), /^Deleted/);
 });
+
+/** The clone of `shallow` as ffu's row number scan leaves it: pull request 7's head, by commit, at refs/ffu-numbers/pr/7. Nothing was committed in the clone. */
+function scanned(t: { after: (f: () => void) => void }) {
+  const c = shallow(t);
+  sh(c.repo, 'checkout', '-q', '--detach', 'origin/main');
+  sh(c.repo, 'branch', '-q', '-D', 'w770-work');
+  fs.rmSync(path.join(c.repo, '.git', 'logs'), { recursive: true });
+  sh(c.repo, 'checkout', '-q', '-B', 'main', 'origin/main');
+  assert.notEqual(sh(c.repo, 'log', '-g', '--format=%H', 'HEAD'), '');
+  sh(c.full, 'checkout', '-q', '-b', 'theirs', 'main');
+  const head = c.commit(c.full, 'theirs');
+  const pull = (sha: string) => (sh(c.full, 'push', '-q', '-f', 'origin', `${sha}:refs/pull/7/head`), sha);
+  const scan = (sha: string, pr = 7) => sh(c.repo, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', `+${sha}:refs/ffu-numbers/pr/${pr}`);
+  /** The pull request rebased: its old head is on no branch or pull request now. */
+  const rebased = () => {
+    sh(c.full, 'checkout', '-q', '-B', 'theirs', 'main');
+    return pull(c.commit(c.full, 'theirs-again'));
+  };
+  pull(head);
+  return { ...c, head, pull, scan, rebased, git: c.withGithub(c.github) };
+}
+const HELD = /1 commit\(s\) its remotes do not have now/;
+
+test('w11492: a scanned pull request that got more commits, closed or not, does not hold the folder', async (t) => {
+  const c = scanned(t);
+  c.scan(c.head);
+  c.pull(c.commit(c.full, 'more'));
+  await assert.rejects(c.remove(c.base), /delete refused/, 'git alone cannot tell');
+  // As for ffu 9fe14517: GitHub names no pull request for it, and its head is listed still.
+  assert.deepEqual(await onlyHere(c.dir, c.git, over()), []);
+  assert.ok(c.calls.some((p) => p.includes('/compare/')));
+  assert.match(await c.remove(c.git), /^Deleted/);
+});
+
+test('w11492: a scanned pull request that was rebased does not hold the folder, when GitHub has its old head', async (t) => {
+  const c = scanned(t);
+  c.scan(c.head);
+  c.rebased();
+  assert.deepEqual(await unsavedWork(c.dir, c.git), []);
+  const asked = c.calls.length;
+  assert.deepEqual(await onlyHere(c.dir, c.git, over()), []);
+  assert.equal(c.calls.length, asked, 'that GitHub had it is not asked twice');
+  assert.match(await c.remove(c.git), /^Deleted/);
+});
+
+test('w11492: the name of a scan\'s ref proves nothing: a commit GitHub does not have, or could not be asked about, keeps the folder', async (t) => {
+  const c = scanned(t);
+  const tree = sh(c.repo, 'rev-parse', 'HEAD^{tree}');
+  sh(c.repo, 'update-ref', 'refs/ffu-numbers/pr/7', sh(c.repo, 'commit-tree', '-p', 'HEAD', '-m', 'mine', tree));
+  assert.match((await unsavedWork(c.dir, c.git)).join(), HELD);
+  sh(c.repo, 'update-ref', '-d', 'refs/ffu-numbers/pr/7');
+  c.scan(c.head);
+  c.rebased();
+  assert.match((await unsavedWork(c.dir, c.withGithub(async () => ({ why: 'it did not answer in time' })))).join(), /could not be asked/);
+  // Another ref to it is no scan's.
+  sh(c.repo, 'update-ref', 'refs/backup/x', 'refs/ffu-numbers/pr/7');
+  await assert.rejects(c.remove(c.git), HELD);
+});
+
+for (const [name, after] of [
+  ['a branch still holds it', () => undefined],
+  ['amended since, so only the reflog and the scan have it', (repo: string) => sh(repo, 'reset', '-q', '--hard', 'origin/main')],
+  ['its branch was deleted', (repo: string) => (sh(repo, 'checkout', '-q', 'main'), sh(repo, 'branch', '-q', '-D', 'w7-mine'))],
+] as [string, (repo: string) => unknown][])
+  test(`w11492: a commit made in the folder still counts when a scan's ref reaches it: ${name}`, async (t) => {
+    const c = scanned(t);
+    sh(c.repo, 'checkout', '-q', '-b', 'w7-mine');
+    fs.writeFileSync(path.join(c.repo, 'mine'), 'x');
+    const mine = c.commit(c.repo, 'mine');
+    sh(c.repo, 'push', '-q', '-f', pathToFileURL(c.bare).href, `${mine}:refs/pull/7/head`);
+    c.scan(mine);
+    c.rebased();
+    after(c.repo);
+    assert.match((await unsavedWork(c.dir, c.git)).join(), HELD);
+    await assert.rejects(c.remove(c.git), HELD);
+    assert.ok(fs.existsSync(c.repo));
+  });
+
+test('w11492: a commit made in the folder still counts below a scanned one', async (t) => {
+  const c = scanned(t);
+  sh(c.repo, 'checkout', '-q', '-b', 'w7-mine');
+  const mine = c.commit(c.repo, 'mine');
+  // Somebody else's commit on top, which a full fetch brings with the one below it.
+  sh(c.full, 'fetch', '-q', c.repo, 'w7-mine');
+  sh(c.full, 'checkout', '-q', '-B', 'theirs', mine);
+  const top = c.pull(c.commit(c.full, 'on-top'));
+  sh(c.repo, 'fetch', '-q', '--no-tags', 'origin', `+${top}:refs/ffu-numbers/pr/7`);
+  c.rebased();
+  sh(c.repo, 'checkout', '-q', 'main');
+  assert.match((await unsavedWork(c.dir, c.git)).join(), /2 commit\(s\)/);
+  sh(c.repo, 'branch', '-q', '-D', 'w7-mine');
+  assert.match((await unsavedWork(c.dir, c.git)).join(), /2 commit\(s\)/, 'the reflog of HEAD tells it was made here');
+});
+
+test('w11492: a scanned pull request beside real work: only the work is counted', async (t) => {
+  const c = scanned(t);
+  c.scan(c.head);
+  c.rebased();
+  sh(c.repo, 'checkout', '-q', '-b', 'w7-mine');
+  const mine = c.commit(c.repo, 'mine');
+  const o = over();
+  assert.match((await onlyHere(c.dir, c.git, o)).join(), HELD);
+  assert.deepEqual((o.commits as string[]).map((l) => l.split(' ')[1]), [sh(c.repo, 'rev-parse', '--short', mine)]);
+});

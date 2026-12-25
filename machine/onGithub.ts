@@ -106,6 +106,11 @@ const remember = (sha: string, tip: string): void => {
   // Starts with a line end too, so a line that a crash cut off spoils no other. One not written is asked again after a restart.
   keeping = keeping.then(() => fs.promises.appendFile(file, `\n${sha} ${tip}\n`)).catch(() => undefined);
 };
+/**
+ * Whether GitHub was seen to have `sha`, on a branch or not: kept as a pair of the commit with itself, which proves nothing else.
+ * That is no proof that it is saved (see above). It only tells a commit downloaded from there from one GitHub never got (w11492).
+ */
+export const cameFromGithub = (sha: string): boolean => ancestors.has(`${sha} ${sha}`);
 /** Forgets all, and which file it was kept in. */
 export const forgetAncestors = (): void => {
   ancestors.clear();
@@ -148,6 +153,7 @@ export async function onGithub(ask: AskGithub, slug: string, sha: string, refs: 
   // 422: GitHub has no such commit. 404 is the repository itself, gone or not shown to this login.
   if (pulls.status === 422) return { saved: false };
   if (pulls.status !== 200 || !Array.isArray(pulls.body)) return { saved: false, why: `it does not show ${slug} to this computer's login` };
+  if (pullsToo && !cameFromGithub(sha)) remember(sha, sha);
   const tips = new Set<string>();
   const compareWith = (ref: string): void => {
     const tip = refs.get(ref);
