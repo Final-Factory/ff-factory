@@ -819,9 +819,8 @@ it running, mid-turn or idle. The next daemon takes it back.
     look (after an hour if it had its SIGTERM; 20 minutes closed again if its worker was open); `log` makes the first check too. Limits: work is seen by CPU time only, so a program that only waits
     counts as idle; a program several workers share (a tmux server) carries the marker of the one that started it. The log
     says each reason once. daemon.json `env` `FF_NODE_ORPHANS`, the same
-    on every OS: `log` (`leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
-    `end`, or `off`. Not set, it is `end` on biscuit and `log` elsewhere (`NODE_ORPHAN_DEFAULTS` in `machine/nodeOrphans.ts`:
-    a machine is added once its own log lines named the right programs and nothing else). The mode is logged when the daemon starts.
+    on every OS: `end` (default on every computer, w11355), `log` (`leftovers: daemon's node (FF_NODE_ORPHANS=log): would end pid ...`, nothing ended),
+    or `off`. Any other non-empty value falls back to `log`. Set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back; the mode is logged when the daemon starts.
   - **`ff-leftovers folders` and `check` keep a folder a program runs in** (w11174, `runningIn`), with the pid and the
     program: one whose command line names the folder, or whose program or working folder is in it (Windows gives no
     working folder).

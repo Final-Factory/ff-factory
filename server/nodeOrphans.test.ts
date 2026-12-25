@@ -214,11 +214,11 @@ test('w11174: kept while CI marks cannot be read, before the welcome, for the da
   assert.equal(m.st.signals.length, 2);
 });
 
-test('w11174: only "off" and "end" leave log', () => {
-  assert.deepEqual([undefined, '', 'END ', 'off', 'on', 'enforce'].map((v) => nodeOrphanMode(v)), ['log', 'log', 'end', 'off', 'log', 'log']);
-  // Only biscuit ends by default; its setting turns it back, and a value nobody knows ends nothing.
-  assert.deepEqual([undefined, '', 'log', 'off', 'on', 'end'].map((v) => nodeOrphanMode(v, 'biscuit')), ['end', 'end', 'log', 'off', 'log', 'end']);
-  assert.deepEqual(['beast', 'lothdesktop', 'lothlaptop', 'm3', 'm5', 'toString', ''].map((m) => nodeOrphanMode('', m)), Array(7).fill('log'));
+test('w11174/w11355: unset defaults to end on every computer; explicit unknown values fall back to log', () => {
+  assert.deepEqual(
+    [undefined, '', '  ', 'END ', 'off', 'log', 'on', 'enforce'].map((v) => nodeOrphanMode(v)),
+    ['end', 'end', 'end', 'end', 'off', 'log', 'log', 'log'],
+  );
 });
 
 test('w11174: only the daemon folder\'s node, npm, npx and corepack are taken off a command line', () => {
