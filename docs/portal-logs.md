@@ -58,6 +58,12 @@ above their lowest of the last 24 h in two samples in a row, it files one reques
 request about that machine's terminal windows is open, each further rise of 10 adds a line to it; after it closes, a new rise files again.
 `conhost.exe` (`ch`) is not read: 70 to 140 is normal.
 
+**Which of them are ours (w11484).** Each Windows daemon looks once a minute (`machine/terminalWindows.ts`, daemon.json `terminalWindowsMode`:
+`log` by default, `end`, `off`) and writes `terminal windows (...)` to its `daemon.log` when something changed. A window is ours only when
+the windows that appeared together are exactly as many (3 or more) as the programs a CI runner started after a cancelled step, read from the
+runner's own `_diag/Worker_*.log`. Every other window is left and counted as "not proven ours". `end` closes ours one at a time, by window,
+never a process, and only while no program is attached to any Terminal on that computer.
+
 ### bench_hours: what the exclusive bench tickets cost (w1996)
 
 lothsahn, w1996: "We're wasting system resources like crazy locking beast down to a single timing job." A machine's bench

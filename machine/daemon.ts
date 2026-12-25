@@ -217,6 +217,8 @@ import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreake
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
+import { TerminalWindowsPass } from './terminalWindows.ts';
+import { daemonTempDir } from './daemonTemp.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
@@ -607,7 +609,7 @@ export interface DaemonConfig {
   ffuFloorMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: under the critical line, the cargo that compiles into an ffu slot over the cap is ended (machine/slotGrowthStop.ts).
-   * "warn" (the default when unset): only logged; "on": ended; "off": not looked at. Read once at the daemon's start.
+   * "on" (the default when unset): ended; "warn": only logged; "off": not looked at. Read once at the daemon's start.
    */
   slotGrowthStopMode?: 'off' | 'warn' | 'on';
   /**
@@ -727,6 +729,11 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /** w11317: daemon.json `openConsoleMode`, Windows: 'end' (default, reap proven orphans), 'log' (log-only dry run), or 'off'. */
   openConsoleMode?: 'off' | 'log' | 'end';
+  /**
+   * w11484: daemon.json `terminalWindowsMode`, Windows: what to do with a Windows Terminal window proven left open by one of our
+   * CI runners (machine/terminalWindows.ts). 'log' (default): only say what it would close; 'end': close it; 'off'.
+   */
+  terminalWindowsMode?: 'off' | 'log' | 'end';
   /**
    * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
    * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). on (the default): move it
@@ -1971,6 +1978,9 @@ export class Daemon {
       personPlay: () => this.personSettings.enabled,
       nodeOrphans: () => nodeOrphanMode(process.env.FF_NODE_ORPHANS),
       openConsoleMode: () => cfg.openConsoleMode ?? 'end',
+      ...(real && platform === 'win32' && cfg.root
+        ? { terminalWindows: new TerminalWindowsPass({ root: cfg.root, tempDir: daemonTempDir(cfg.root), mode: () => cfg.terminalWindowsMode ?? 'log', log: (line) => log(line) }) }
+        : {}),
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
@@ -3185,6 +3195,10 @@ export class Daemon {
       remove: (items) => runCleanup(items, this.cleanupGuard(), this.cleanupBusyNow()),
       size: (items) => sizePlan(items),
       passRunning: () => this.cleaner.inPass,
+      held: async () => {
+        const hold = this.timedHoldBytes();
+        return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
+      },
       log,
       record: (e) => {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
@@ -3209,7 +3223,7 @@ export class Daemon {
       slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
       procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
-      targetBytes: (target) => sizeOf(target, 1_000_000),
+      targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());

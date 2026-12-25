@@ -26,7 +26,7 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
   assert.deepEqual(busySlotsOf(undefined, ROOT), []);
 });
 
-function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean; keeps?: string[] }) {
+function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean; held?: () => boolean; keeps?: string[] }) {
   let now = 1_000_000_000_000;
   const planned: string[][] = [];
   const removed: CleanupItem[][] = [];
@@ -47,6 +47,7 @@ function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off';
     },
     size: async (items) => items.map((i) => ({ path: i.path, bytes: 2e9, rule: i.rule, why: i.why })),
     passRunning: () => !!o.inPass,
+    held: async () => !!o.held?.(),
     log: (l) => lines.push(l),
     record: (e) => records.push(e),
     now: () => now,
@@ -174,4 +175,17 @@ test('w10337: entries kept again for the same reason are said once in 15 min, a 
   x.advance(KEPT_SAID_MS / 60_000);
   await x.r.tryNow(['slot1']);
   assert.equal(x.lines.length, 3);
+});
+
+test('w10337: a timed run is left alone: no plan beside it, no removal when it started since the plan, and the slot stays watched', async () => {
+  let timed = true;
+  const x = rig({ mode: 'on', plans: [{ items: [inc('slot2')], listed: [] }], held: () => timed });
+  assert.equal(await x.r.tryNow(['slot2']), undefined);
+  assert.deepEqual([x.planned.length, x.r.watched()], [0, ['slot2']]);
+  timed = false;
+  assert.equal((await x.r.tick())!.removed, 1);
+  let asks = 0;
+  const y = rig({ mode: 'on', plans: [{ items: [inc('slot2')], listed: [] }], held: () => asks++ > 0 });
+  assert.equal((await y.r.tryNow(['slot2']))!.deferred, true);
+  assert.deepEqual([y.removed, y.r.watched()], [[], ['slot2']]);
 });
