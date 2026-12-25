@@ -18,7 +18,7 @@
  *
  * Never judged a write there: a path inside the worker install folder, the worker's own temp folder or its sandbox (so a
  * $TMPDIR or %TEMP% that the worker's env points inside ffw is fine, whatever it spells), a read of a temp path (cat, cp's
- * source), and `mktemp` with no folder (it uses $TMPDIR).
+ * source), and `mktemp` with no folder (it uses $TMPDIR; on macOS through machine/mktempShim.ts, w11505).
  *
  * Shipped warn-only (lothsahn's lockout rule: warn first, enforce in a separate, independently reviewed change):
  * tmpWriteHook is a PostToolUse hook that tells the worker what it wrote and where its temp folder is, and logs one line
@@ -343,15 +343,18 @@ function writtenBy(verb: string, args: string[]): { raw: string; how: string }[]
 const GIT_GLOBAL_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path', '--super-prefix']);
 /** git subcommands that write into the repository they run in (`git -C /tmp/x commit`). */
 const GIT_WRITE_SUBS = new Set(['init', 'commit', 'add', 'checkout', 'switch', 'reset', 'merge', 'pull', 'fetch', 'apply', 'am', 'stash', 'rm', 'mv', 'restore', 'rebase', 'cherry-pick', 'revert', 'gc', 'prune', 'repack', 'submodule', 'notes', 'update-ref', 'update-index', 'clean', 'lfs', 'sparse-checkout', 'maintenance']);
+/** Subcommands of those that only read (`git stash list`). */
+const GIT_READ_NEXT: Record<string, readonly string[]> = { stash: ['list', 'show'], notes: ['list', 'show'], submodule: ['status', 'summary'], lfs: ['ls-files', 'status', 'env', 'version'] };
+const gitWritesRepo = (sub: string, next?: string): boolean => GIT_WRITE_SUBS.has(sub) && !(next && GIT_READ_NEXT[sub]?.includes(next));
 /** git worktree add's options that take the next word as their value. */
 const GIT_WORKTREE_VALUE = new Set(['-b', '-B', '--reason', '--orphan']);
 
 /** git's subcommand after its global options, and whether -C named the folder it runs in (w8269). */
-function gitSubcommand(w: string[]): { name: string; dashC: boolean } | undefined {
+function gitSubcommand(w: string[]): { name: string; dashC: boolean; next?: string } | undefined {
   let dashC = false;
   for (let k = 0; k < w.length; k++) {
     const x = w[k];
-    if (!x.startsWith('-')) return { name: x.toLowerCase(), dashC };
+    if (!x.startsWith('-')) return { name: x.toLowerCase(), dashC, next: w[k + 1]?.toLowerCase() };
     if (x === '-C') dashC = true;
     if (GIT_GLOBAL_VALUE.has(x)) k++;
   }
@@ -407,7 +410,7 @@ function gitWrites(w: string[]): { raw: string; how: string }[] {
     const p = rest.filter((x) => !x.startsWith('-'));
     if (p[0]) out.push({ raw: at(p[0]), how: 'git init' });
     else if (base) out.push({ raw: base, how: 'git -C init' });
-  } else if (base && sub && GIT_WRITE_SUBS.has(sub)) out.push({ raw: base, how: `git -C ${sub}` });
+  } else if (base && sub && gitWritesRepo(sub, rest.find((x) => !x.startsWith('-'))?.toLowerCase())) out.push({ raw: base, how: `git -C ${sub}` });
   return out;
 }
 
@@ -454,6 +457,12 @@ function runsShell(stage: string): boolean {
  * tests and for the enforcing change.
  */
 export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[] {
+  const own = [ctx.root, ctx.temp, ctx.sandbox, ctx.env?.TMPDIR].filter((d): d is string => !!d);
+  return shellWrites(cmd, ctx, (n, spell) => isSystemTemp(n) && !own.some((d) => inside(n, spell(d))));
+}
+
+/** Every write of `cmd` whose resolved path (lower case, forward slashes) `wanted` takes; its second argument spells a folder the same way. */
+function shellWrites(cmd: string, ctx: TmpWriteContext, wanted: (n: string, spell: (dir: string) => string) => boolean): TempWrite[] {
   const env = ctx.env ?? {};
   const home = (ctx.home ?? env.HOME ?? env.USERPROFILE ?? os.homedir()).replace(/\\/g, '/');
   const win = ctx.win ?? /^[a-zA-Z]:[\\/]/.test(ctx.root ?? ctx.temp ?? '');
@@ -467,7 +476,7 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
     const r = ctx.root ? norm(ctx.root) : undefined;
     return mounted && /^[a-zA-Z]:\//.test(mounted) && r && inside(norm(mounted), r) ? mounted : undefined;
   };
-  const own = [ctx.root, ctx.temp, ctx.sandbox, env.TMPDIR].filter((d): d is string => !!d).map((d) => norm(msys(d, win)));
+  const spell = (d: string) => norm(msys(d, win));
   let dir: string | undefined = ctx.cwd ? norm(msys(ctx.cwd, win)) : undefined;
   const found: TempWrite[] = [];
 
@@ -487,7 +496,7 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
   };
   const judge = (raw: string, how: string) => {
     const n = resolve(raw);
-    if (!n || !isSystemTemp(n) || own.some((d) => inside(n, d))) return;
+    if (!n || !wanted(n, spell)) return;
     found.push({ raw: unquote(raw), path: n, how });
   };
 
@@ -521,6 +530,11 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
           dir = t ? resolve(t) : undefined;
           continue;
         }
+        // Back to a folder this reads no further: unknown, never the one just left.
+        if (verb === 'popd' || verb === 'pop-location') {
+          dir = undefined;
+          continue;
+        }
         const payload = args.findIndex((a, k) => SHELL_PAYLOAD_FLAGS.has(unquote(a).toLowerCase()) && k + 1 < args.length);
         if (payload >= 0 && /^(?:bash|sh|zsh|dash|cmd|powershell|pwsh)$/.test(verb) && depth < 3) {
           const was = posixTmp;
@@ -534,7 +548,7 @@ export function systemTempWrites(cmd: string, ctx: TmpWriteContext): TempWrite[]
         // on LothDesktop, 2026-12-04, that ran in another session's clone. Judged only when no -C (gitWrites took that).
         if (verb === 'git' && dir) {
           const sub = gitSubcommand(args.map(unquote));
-          if (sub && !sub.dashC && GIT_WRITE_SUBS.has(sub.name)) judge(dir, `cd + git ${sub.name}`);
+          if (sub && !sub.dashC && gitWritesRepo(sub.name, sub.next)) judge(dir, `cd + git ${sub.name}`);
         }
       }
     }
@@ -562,6 +576,69 @@ export function checkSystemTempWrite(cmd: string, ctx: TmpWriteContext): string 
   return w.length ? tmpWriteMessage(w, ctx.temp, 'refuse') : undefined;
 }
 
+/** w11505: daemon.json `ownTemp` (machine/ownTemp.ts) as a worker's process gets it: the hooks' and the guard's mode for otherTempWrites. */
+export const OWN_TEMP_VAR = 'FF_OWN_TEMP';
+
+/**
+ * The names in the worker temp root that are not one worker's, which every worker may write, and why. The one list of the
+ * exceptions: the shell rule below, the Windows fence (machine/ownTempWin.ts) and the temp audit (machine/tempAudit.ts) read it.
+ * - `unity`: the TEMP of every sandbox editor on Windows (sharedCaches.ts editorTempEnv), whose files a worker's tests read and clear.
+ * - `bench-status`: where bench tools of a run with no session folder put their status files (benchQueue.ts statusFile).
+ * - `bench.queue`: the game repo's bench_queue.py appends its timing lines there when it runs without the daemon.
+ */
+export const SHARED_TEMP = ['unity', 'bench-status', 'bench.queue'] as const;
+
+/** Whether a file at `p` is in the worker temp root but in no folder this worker writes there: a peer's `ffa-*`, or a name of its own choosing. */
+export function inOtherTemp(p: string, ctx: Pick<TmpWriteContext, 'temp' | 'sandbox'>, spell: (dir: string) => string = norm): boolean {
+  if (!ctx.temp) return false;
+  const own = spell(ctx.temp);
+  // Only a worker with a folder of its own: without one, the temp root is all it has.
+  if (!path.posix.basename(own).startsWith('ffa-')) return false;
+  const root = path.posix.dirname(own);
+  const n = spell(p);
+  if (!inside(n, root) || inside(n, own)) return false;
+  const sandbox = ctx.sandbox ? spell(ctx.sandbox) : undefined;
+  if (sandbox && inside(n, sandbox)) return false;
+  const top = n.slice(root.length + 1).split('/')[0];
+  return !(SHARED_TEMP as readonly string[]).includes(top) && !(sandbox && top === `editor-${path.posix.basename(sandbox)}`);
+}
+
+/** w11505: the shell writes of `cmd` into the worker temp root outside this worker's own folder. */
+export const otherTempWrites = (cmd: string, ctx: TmpWriteContext): TempWrite[] => shellWrites(cmd, ctx, (n, spell) => inOtherTemp(n, ctx, spell));
+
+export function otherTempMessage(paths: string[], temp: string | undefined, mode: 'warn' | 'refuse'): string {
+  const shown = (temp ?? '$TMPDIR').replace(/\\/g, '/').replace(/\/+$/, '');
+  return (
+    `${mode === 'warn' ? 'w11505: that wrote' : 'Refused: this writes'} into the workers' temp root outside your own temp folder: ${paths.join(', ')}. ` +
+    `Your temp folder is ${shown}: put every temp file, clone and output there (\`"$TMPDIR/<name>"\`, or \`$env:TEMP\\<name>\` in PowerShell). ` +
+    "Another folder beside it is another worker's, or one no clean-up owns. To hand a file to another worker, use mcp__machine__publish_attachment." +
+    (mode === 'warn' ? ' (Warn-only for now: nothing was refused. ff-factory docs/worker-fence.md "Own temp folder only".)' : ' Do that instead; nobody needs to be asked.')
+  );
+}
+
+/** The refusal of a shell command under `ownTemp` "on" (server/guard.ts), or undefined. */
+export function checkOtherTempWrite(cmd: string, ctx: TmpWriteContext): string | undefined {
+  const w = otherTempWrites(cmd, ctx);
+  return w.length ? otherTempMessage(w.map((x) => `${x.raw} (${x.how})`), ctx.temp, 'refuse') : undefined;
+}
+
+const REFUSED_BY_OS = /operation not permitted|permission denied|access (?:to the path .{1,300} )?is denied|\bEPERM\b|\bEACCES\b|PermissionError|UnauthorizedAccess/i;
+
+/** A failed command's output names a temp place the OS fence closed: the one line that says where to write instead. */
+export function closedTempHint(output: string, ctx: Pick<TmpWriteContext, 'temp' | 'sandbox'>): string | undefined {
+  if (!ctx.temp) return undefined;
+  for (const line of output.slice(0, 20_000).split('\n')) {
+    if (!REFUSED_BY_OS.test(line)) continue;
+    for (const m of line.matchAll(/(?:[A-Za-z]:[\\/]|\/)[^\s'"`:;,)\]]+/g)) {
+      const n = norm(m[0]);
+      if (/^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/(?!t(?:\/|$))/i.test(n)) continue; // the Darwin cache folder stays open
+      if (isSystemTemp(n) ? !inside(n, norm(ctx.temp)) : inOtherTemp(m[0], ctx))
+        return `${m[0]} is outside your own temp folder, so the worker fence may have refused it. Your temp folder is ${ctx.temp.replace(/\\/g, '/')} ($TMPDIR, $env:TEMP): point the program there (w11505).`;
+    }
+  }
+  return undefined;
+}
+
 export interface TmpWriteHookOpts {
   root?: string;
   temp?: string;
@@ -586,8 +663,29 @@ export function tmpWriteHook(o: TmpWriteHookOpts): HookCallback {
     } catch {
       return {};
     }
-    if (!writes.length) return {};
+    if (!writes.length) {
+      if (o.env?.[OWN_TEMP_VAR] !== 'warn') return {};
+      let other: TempWrite[];
+      try {
+        other = otherTempWrites(cmd, { root: o.root, temp: o.temp, sandbox: o.sandbox, env: o.env, cwd: input.cwd || o.sandbox, shell: input.tool_name, bashTmp: () => gitBashTmpSync(o.env) });
+      } catch {
+        return {};
+      }
+      if (!other.length) return {};
+      log(`own temp (w11505, warn): ${o.session ?? '?'} ${input.tool_name}: ${other.map((w) => `${w.path} (${w.how})`).join(', ')}`);
+      return { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: otherTempMessage(other.map((w) => `${w.raw} (${w.how})`), o.temp, 'warn') } };
+    }
     log(`tmp write fence (w6008, warn): ${o.session ?? '?'} ${input.tool_name}: ${writes.map((w) => `${w.path} (${w.how})`).join(', ')}`);
     return { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: tmpWriteMessage(writes, o.temp, 'warn') } };
+  };
+}
+
+/** w11505: the PostToolUseFailure hook of one worker process: what the OS fence refused in a temp place, said with the right folder. */
+export function closedTempHook(o: Pick<TmpWriteHookOpts, 'temp' | 'sandbox' | 'env'>): HookCallback {
+  return async (input) => {
+    if (o.env?.[OWN_TEMP_VAR] !== 'on') return {};
+    if (input.hook_event_name !== 'PostToolUseFailure' || typeof input.error !== 'string') return {};
+    const hint = closedTempHint(input.error, o);
+    return hint ? { hookSpecificOutput: { hookEventName: 'PostToolUseFailure' as const, additionalContext: hint } } : {};
   };
 }

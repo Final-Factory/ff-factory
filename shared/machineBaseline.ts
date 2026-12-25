@@ -90,6 +90,7 @@ export const FEATURE_KEYS = [
   'workerIsolation',
   'readLog',
   'slotFence',
+  'ownTemp',
   'slotClaudeHome',
   'ffuSlotLease',
   'ffuCacheShare',

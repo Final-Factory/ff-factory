@@ -265,7 +265,7 @@ The profile (`seatbeltProfile`): `(allow default)`, `(deny file-write*)`, then a
 |---|---|
 | the worker root | the point |
 | `/dev/null`, `/dev/tty*`, `/dev/fd/*`, ... | every shell |
-| `getconf DARWIN_USER_TEMP_DIR` / `_CACHE_DIR` | system frameworks (Metal shader cache, CoreServices) write there with no setting |
+| `getconf DARWIN_USER_TEMP_DIR` / `_CACHE_DIR` | system frameworks (Metal shader cache, CoreServices) write there with no setting; with `ownTemp` "on" only Apple's own names stay open in the temp one for sandbox workers ("Own temp folder only") |
 | `~/.ff-factory/unity-slots`, `~/.unity-mcp` | named exceptions with no setting (docs/worker-root.md 2.7); a worker root's mailbox is `<root>/unity-slots` since w5377, so the first is left for installs without one. w5545: requests are no longer files there; the arbiter reads `<app_dir>/slot-queue`, which no worker writes (docs/unity-lifecycle.md, "Asking the daemon") |
 | `/tmp/Unity-Upm-<pid>.sock` | Unity's Package Manager: "listen EPERM /tmp/Unity-Upm-<pid>.sock" |
 | `/tmp/ilpp.sock-<hash>` | IL post-processing: "ILPPTrigger: Can't find file /tmp/ilpp.sock-..." |
@@ -1214,8 +1214,8 @@ the heredoc feeds a shell (`bash <<EOF`, `sudo bash`, `timeout 60 bash`, `cat <<
 before any folder (`$X/out`) leaves nothing known, so it passes.
 
 A path inside the install folder, the worker's own temp folder or its sandbox is never a write here, whatever variable spells
-it (`$TMPDIR`, `%TEMP%` and `$env:TEMP` resolve through the worker's env, which points them inside ffw). Bare `mktemp` uses
-`$TMPDIR` and passes. Reads of a temp folder pass: cat, ls, grep, diff, `tar -t`, `unzip -l`, `zip -sf`, `git -C /tmp/x status`.
+it (`$TMPDIR`, `%TEMP%` and `$env:TEMP` resolve through the worker's env, which points them inside ffw). Bare `mktemp` passes:
+on Linux and Git Bash it uses `$TMPDIR`, and macOS's own, which ignores it, is shimmed to (w11505, machine/mktempShim.ts). Reads of a temp folder pass: cat, ls, grep, diff, `tar -t`, `unzip -l`, `zip -sf`, `git -C /tmp/x status`.
 Like the rest of the guard, it reads text: a script, a python `open()` or an unknown variable is not seen.
 
 **After it ran** (the w6008 warn stage, kept): a PostToolUse hook (`tmpWriteHook`, wired in server/sessions.ts) still notes
@@ -1237,6 +1237,72 @@ out:
 Before the switch, w6050 replayed 13 real temp writes from workers' transcripts (2026-11-12 to 11-26) and 28 everyday
 commands that read a temp folder through the parser. All 13 writes were seen and none of the 28 reads was refused
 (server/tmpWriteFence.test.ts, "real temp writes").
+
+## Own temp folder only (w11505, every OS)
+
+lothsahn asked that a worker's temp files go in one folder, `<root>/tmp/ffa-<first 8 of its session id>`, and that a write to
+any other temp folder is refused, so that the clean-up can erase that one folder. daemon.json `ownTemp` is `off` (the
+default), `warn` or `on`, on every OS; `ops_worker machine_update own_temp` sets it. It is read when the daemon starts, and a
+worker keeps what it was started with. It covers agents in a sandbox; Medium agents, editors and players are not changed.
+
+**First the files are sent there.** `TMPDIR`, `TEMP`, `TMP` and `CLAUDE_CODE_TMPDIR` name the own folder, which is what
+Python, Node, cargo, .NET, Git Bash's `/tmp` and background commands use. Two programs did not follow it: macOS's
+`/usr/bin/mktemp` (now a shim, `machine/mktempShim.ts`) and Unity editors on macOS (now `editorTmpdir`, which gives each its
+own `tmp/editor-<sandbox>`).
+
+**Then a write elsewhere is refused.**
+
+| | who refuses | another worker's `ffa-*` | the system temp folder |
+|---|---|---|---|
+| every OS | the guard, for a shell command or a Write or Edit that names the path (`server/tmpWriteFence.ts`) | refused | refused (w6008) |
+| Windows | the token: claude starts through `ffowntemp-<hash>.exe` (`machine/winOwnTemp.cs`), and so does all it starts | refused | refused already: `%LOCALAPPDATA%\Temp` is Medium, workers are Low |
+| macOS | Seatbelt, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` was closed; `/var/folders/.../T` closes with `ownTemp` "on" |
+| Linux | Landlock, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` and `/dev/shm` stay open (below) |
+
+With `warn` nothing is refused: a write by path that `on` would refuse is noted to the worker and logged. What a child process
+would have been refused only shows in the audit. When the OS refuses one, a hook names the right folder in the next note, so a
+worker carries on without asking anybody.
+
+**How Windows tells two workers apart.** All workers are one Windows user at Low integrity. The launcher makes a copy of its
+own token that is write-restricted (`CreateRestrictedToken`, which needs no admin right and changes nothing on the system). Windows
+then allows a write only when the access list grants it to the user and also to one of the token's restricting SIDs. One of
+those is made from the own folder's path, and only that folder grants it. The launcher sets the access lists of the temp
+root and the own folder; nothing outside the worker root is touched. It keeps the integrity level workers have on that computer. Before
+each start the worker's agent host tries it: a program behind it must write the own folder and the sandbox (`ownTempHolds`). When that fails,
+the host logs it and starts claude without it, and so does the daemon while the launcher is not built: a worker is never held up.
+
+**What stays open, and why**
+
+| path | why |
+|---|---|
+| `tmp/unity` (Windows) | the sandbox editors' temp folder is shared, and a worker's batch Unity run uses it too |
+| `tmp/bench-status`, `tmp/bench.queue` | bench tickets, which every worker on the machine reads and writes |
+| `tmp/editor-<own sandbox>` (macOS, Linux) | its own editor's temp files and sockets |
+| build slots, player slots, compile caches, the attachment store, locks | not temp files: they are outside `tmp` and keep their own rules |
+| CI runners' `_tmp`, `runner-tmp`, the daemon's `tmp-daemon` | not written by workers |
+| `/var/folders/.../T/{xcrun_db*, TemporaryItems, .LINKS, com.apple.*}` and all of `.../C` (macOS) | Apple's frameworks write there whatever `TMPDIR` says |
+| `/tmp`, `/dev/shm` (Linux) | X11, Unity's and .NET's sockets have fixed names there. The guard refuses a typed path; a child's own write is counted by the audit |
+
+**Known gaps** (measured on Windows CI, 2026-12)
+
+- Windows: a file in another worker's folder can be deleted, or moved into the own one, by a process that knows its path.
+  Every folder and file there grants a delete to all, so that a file moved out can be replaced ("moved" below).
+- Windows: a folder made with an access list of its own (Python's `mkdtemp`) inside another worker's folder does not
+  take the folder's list, so it stays writable to a process that knows its path.
+- Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
+- Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
+  change it; workers of other sandboxes can read, delete or replace it (a new file moved over it), but not change
+  it in place. The delete is granted by name: Server 2025 asks a restricting SID for it, Windows 11 26300 does not. Agents that share a sandbox can for
+  that reason change each other's temp files, though not make new ones at the top of each other's folder.
+- Windows: the temp root grants the computer's local users full control, as the marker the token leaves out. Under a user
+  profile, the folders above it decide who gets that far.
+- A Gemini worker gets the same fences; its hooks give no notes.
+
+**The audit** (`machine/tempAudit.ts`): every hour the daemon lists the temp root and the system temp folder, read only, and
+counts what is new and is not an `ffa-*` folder or an exception above. In the system folder only known programs are named; the rest is `<other>`, since it may be a person's. The first look is the baseline. New items go to the clean-up log
+with the shape of their names: `portal_logs source=cleanup machine=<id>`, trigger "temp audit". It writes there when something is new, else every six hours.
+
+**The way back**: `ops_worker machine_update own_temp=off`, then new workers start without it.
 
 ## Remote branch deletes: feature branches yes, master and release branches no (w6815)
 

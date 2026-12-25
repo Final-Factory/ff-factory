@@ -65,6 +65,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   workerIsolation: '"off"',
   readLog: '"warn"',
   slotFence: '"off"',
+  ownTemp: '"off"',
   slotClaudeHome: '"off"',
   helperHeal: '"on"',
   machineConfig: '"warn"',
@@ -156,9 +157,11 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   // What m5 (macOS) and biscuit (Linux) run today (the ops worker's read for w7745, 2026-12-02; m3 was unreachable).
   workerPrefFence: { darwin: 'true' },
   editorFence: { darwin: 'true' },
-  slotFence: { darwin: '"warn"', linux: '"warn"' },
+  // w11505: lothsahn asked for enforcement on every computer.
+  slotFence: { darwin: '"on"', linux: '"on"' },
   transcriptLock: { linux: '"on"' },
-  editorTmpdir: { linux: '"on"' },
+  editorTmpdir: '"on"',
+  ownTemp: '"warn"',
   // On or enforce on some machine already (the same read): BEAST, LothDesktop, biscuit and m5.
   runnerEnvHeal: '"enforce"',
   updateLock: '"enforce"',

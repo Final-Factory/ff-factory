@@ -145,4 +145,5 @@ server/w11491PlacedPaths.test.ts | machine/lightFolders.ts, server/w11491PlacedT
 server/w11194WorktreeSiblings.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11484TerminalWindows.test.ts | machine/terminalWindows.ts | Terminal-class windows listed and closed one by one by handle, a renamed one left, their process alive (w11484)
 server/w11194KnownFolders.test.ts | server/borrowers.ts | the folders known to hold no clone, told by their Windows paths, and a worktree in one (w11194)
+machine/ownTempWin.test.ts | machine/ownTempWin.ts, machine/winOwnTemp.cs, machine/csHelper.ts | the own-temp launcher for real (w11505): a write-restricted token, the temp folders' access lists, a child, a junction and another worker's folder refused
 server/ownTempDelete.test.ts | server/ownTempDelete.ts | the temp folder told by its Windows path, with junctions in it, and the refusal that names rd (w11186)

@@ -97,6 +97,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/fenceProbe.ts|cmd': 'the fence probe (sandbox-exec, landlock)',
   'machine/maxEventsFence.ts|cmd': 'the Max events probe (/bin/sh under sandbox-exec or landlock, w5552)',
   'machine/workerCaps.ts|exe': 'the Windows job-object helper (w5554)',
+  'machine/ownTempWin.ts|exe': 'the own-temp launcher\'s check before a start (w11505): it runs cmd.exe, never git',
   'machine/csHelper.ts|csc': 'the .NET Framework\'s csc.exe building a C# helper (w7218): under %SystemRoot%, or the Windows folder System32 is in for the elevated read-log step (w7044 N4)',
   'server/transcriptLabels.ts|exe': 'the label helper setting integrity labels on slot plugins (machine/winLabel.cs, w8730)',
   'machine/readLog.ts|exe': 'the read-log ETW helper, stopping its session (machine/winReadLog.cs, w6599)',

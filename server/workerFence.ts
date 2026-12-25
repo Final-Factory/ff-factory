@@ -35,6 +35,8 @@ export interface WorkerFence {
   /** confstr DARWIN_USER_TEMP_DIR and DARWIN_USER_CACHE_DIR, resolved, no trailing slash. */
   darwinTemp: string;
   darwinCache: string;
+  /** w11505: daemon.json `ownTemp` "on": of darwinTemp only DARWIN_TEMP_NAMES stay open, since the worker's temp folder is its own `<root>/tmp/ffa-<id>`. */
+  darwinTempClosed?: boolean;
   /** More folders a worker may write (the Unity slots mailbox when it is not in the root). */
   extraWritable?: string[];
   /** The daemon's folder when it is not `<root>/daemon` (an install whose daemon lives elsewhere): read-denied too. */
@@ -248,6 +250,14 @@ export const LINK_RULES = [';; hard links only from where writes are allowed (w8
 /** w5616: a root child the slot fence takes out of the open list (`claude` stays when the agent's Claude home is not its slot's). */
 const closedBySlot = (f: WorkerFence, c: string) => !!f.slot && f.slot.closed.includes(c);
 
+/**
+ * w11505: the names that stay open in the Darwin temp folder (`/var/folders/<x>/<y>/T`) under `ownTemp` "on", as regexes:
+ * Apple code writes them whatever TMPDIR says. `xcrun_db*`: the tool cache of Apple's git, cc and python3 shims, which
+ * search every tool again without it. `TemporaryItems` and `.LINKS`: Foundation's atomic saves. `com.apple.*`: frameworks.
+ */
+export const DARWIN_TEMP_NAMES = ['xcrun_db[^/]*', 'TemporaryItems', '\\.LINKS', 'com\\.apple\\.[^/]+'];
+const darwinTempRegex = (dir: string) => `#"^${dir.replace(/\/+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(${DARWIN_TEMP_NAMES.join('|')})(/|$)"`;
+
 export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
   const home = (p: string) => mac.join(f.home, p);
   const extra = (f.extraWritable ?? []).filter((p) => mac.isAbsolute(p));
@@ -266,7 +276,9 @@ export function seatbeltProfile(f: WorkerFence, own?: OwnTranscript): string {
     '  (literal "/dev/dtracehelper") (literal "/dev/random") (literal "/dev/urandom")',
     '  (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/[0-9]+$"))',
     ';; per-user Darwin temp and cache folders: system frameworks (Metal, CoreServices) write there with no setting',
-    `(allow file-link file-write* (subpath ${lit(f.darwinTemp)}) (subpath ${lit(f.darwinCache)}))`,
+    ...(f.darwinTempClosed
+      ? [`(allow file-link file-write* (subpath ${lit(f.darwinCache)}))`, ';; w11505: of the temp one only what Apple code writes there whatever TMPDIR says', `(allow file-link file-write* (regex ${darwinTempRegex(f.darwinTemp)}))`]
+      : [`(allow file-link file-write* (subpath ${lit(f.darwinTemp)}) (subpath ${lit(f.darwinCache)}))`]),
     ';; named exceptions with no setting (docs/worker-root.md 2.7)',
     '(allow file-link file-write*',
     `  (subpath ${lit(home('.ff-factory/unity-slots'))})`,

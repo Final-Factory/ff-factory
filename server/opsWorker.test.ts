@@ -1306,6 +1306,16 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(workerUpdateFlags('win32', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'off'), ['-SlotFence off']);
   assert.deepEqual(workerUpdateFlags('linux', {}, {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'warn'), ['--slot-fence warn'], 'every OS');
+  // w11505: own temp folder, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
+  for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ownTemp: bad as never }), /own_temp: off, warn or on/);
+  for (const m of ['off', 'warn', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ownTemp: m });
+    await turnEnded(sessions);
+    const otWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(otWin.text.includes(`-OwnTemp ${m} -MachineConfig warn"'`), otWin.text);
+  }
+  assert.deepEqual(machineUpdateSshFlags('win32', { ownTemp: 'off' }), ['-OwnTemp off']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { ownTemp: 'warn' }), ['--own-temp warn'], 'every OS');
   // w5616: each slot's Claude Code home, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: bad as never }), /slot_claude_home: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotClaudeHome: 'warn' });

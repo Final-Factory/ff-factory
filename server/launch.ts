@@ -17,6 +17,7 @@ import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTi
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
+import { ownTempSpawn, ownTempSpawner, type OwnTempFence } from '../machine/ownTempWin.ts';
 import { standingGuard } from './standingGuard.ts';
 import { ghSpendHooks, rateLimitReader } from './ghSpendHook.ts';
 import { readChainHook } from './readChainHook.ts';
@@ -69,6 +70,7 @@ import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
 import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
+import { isAgyEnv, markFencedSpawner } from './agyQuery.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
 
 /** w5222: agent_transcript's time window and turn timing (server/turnTiming.ts, Store.readTranscriptBetween), for every role that has it. */
@@ -238,6 +240,8 @@ export interface LaunchSpec {
   writeLock?: string[];
   /** Windows Low fence with daemon.json `workerTranscriptLabels`: this agent's own conversation is labelled Low around its claude (server/transcriptLabels.ts, w5703). */
   transcriptLabels?: boolean;
+  /** w11505, Windows, daemon.json `ownTemp` "on": this agent and all it starts write only their own folder of the temp root (machine/ownTempWin.ts). */
+  ownTemp?: OwnTempFence;
   /** w5702: the transcripts folder, when the lock lets claude write only its own conversation's (machine/transcriptLock.ts). */
   writeLockTranscripts?: string;
   /** w5616: slot fence "on" on Linux: this agent's slot Claude home; a launch in another home gets `claude` whole (writeLock.ts slotClaudeArgs). */
@@ -879,7 +883,9 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     env: agentEnv,
     ...(spec.claudeExecutable ? { pathToClaudeCodeExecutable: spec.claudeExecutable } : {}),
     ...(spec.fence ? { spawnClaudeCodeProcess: fenceSpawner(spec.fence) } : {}),
-    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner() } : {}),
+    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner(spec.ownTemp ? { run: ownTempSpawn(spec.ownTemp) } : {}) } : {}),
+    // w11505: without labels, and for agy (which only takes a marked spawner), the own-temp launcher alone.
+    ...(spec.ownTemp && process.platform === 'win32' && (!spec.transcriptLabels || isAgyEnv(agentEnv)) ? { spawnClaudeCodeProcess: markFencedSpawner(ownTempSpawner(spec.ownTemp)) } : {}),
     ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts, ...(spec.writeLockSlotClaude ? { slotClaude: spec.writeLockSlotClaude } : {}) }) } : {}),
   };
 }
