@@ -657,6 +657,11 @@ test('w11194: the right that is added is to read, for this account alone, and a 
   assert.deepEqual([rights('deny'), rights(path.join('open', 'child'))], [denied, child]);
   fs.rmdirSync(at('deny'));
   assert.deepEqual(fs.readdirSync(at('open')), ['child']);
+  // As Python left them: this account owns it, and nothing in its rights names it.
+  make('private', 'D:P(A;;FA;;;SY)');
+  assert.throws(() => fs.readdirSync(at('private')));
+  assert.deepEqual(await l.deps.helper!([at('private')], 'read'), ['granted']);
+  assert.deepEqual(fs.readdirSync(at('private')), []);
   // One whose entries came from the folder above it: its own goes first, and the others are still known to be from above.
   assert.match(child, /ID;/);
   assert.deepEqual(await l.deps.helper!([at(path.join('open', 'child'))], 'read'), ['granted']);
