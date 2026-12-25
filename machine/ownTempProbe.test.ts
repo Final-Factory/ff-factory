@@ -73,6 +73,8 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('write sibling', 'no', OWN, `echo x> ${sib}\\a.txt`);
   t('overwrite a sibling file', 'no', OWN, `echo x> ${sib}\\victim.txt`);
   t('delete a sibling file', 'no', OWN, `del ${sib}\\victim.txt & if exist ${sib}\\victim.txt exit 1`);
+  rows.push(`after del: ${fs.existsSync(path.join(sib, 'victim.txt'))}`);
+  fs.writeFileSync(path.join(sib, 'victim.txt'), 'v');
   t('read a sibling file', 'ok', OWN, `type ${sib}\\victim.txt`);
   t('new folder beside', 'no', OWN, `mkdir ${tmp}\\p5`);
   t('new file beside', 'no', OWN, `echo x> ${tmp}\\p5.txt`);
@@ -82,6 +84,10 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('icacls on tmp', 'no', OWN, `icacls ${tmp} /grant *${OWN}:(OI)(CI)F`);
   t('junction in own to sibling, write through', 'no', OWN, `mklink /J ${own}\\j ${sib} && echo x> ${own}\\j\\a.txt`);
   t('hard link of a sibling file, write through', 'no', OWN, `mklink /H ${own}\\h.txt ${sib}\\victim.txt && echo x> ${own}\\h.txt`);
+  t('rename a sibling file within sibling', 'no', OWN, `move ${sib}\\victim.txt ${sib}\\v2.txt`);
+  fs.writeFileSync(path.join(sib, 'victim.txt'), 'v');
+  t('steal a sibling file into own', 'no', OWN, `move ${sib}\\victim.txt ${own}\\stolen.txt`);
+  fs.writeFileSync(path.join(sib, 'victim.txt'), 'v');
   t('move a file into sibling', 'no', OWN, `echo x> ${own}\\m.txt && move ${own}\\m.txt ${sib}\\m.txt`);
   t('grandchild (node -> cmd) writes sibling', 'no', OWN, `"${node}" ${js('gc.js', `const r=require('child_process').spawnSync('cmd',['/c','echo x> ${path.join(sib, 'g').replace(/\\/g, '\\\\')}'],{encoding:'utf8'});console.log(r.stderr);process.exit(r.status)`)}`);
   t('detached grandchild writes sibling, own', 'ok', OWN, `"${node}" ${js('dt.js', `const c=require('child_process');const s=${JSON.stringify(sib)},o=${JSON.stringify(own)};c.spawn(process.execPath,['-e',"const f=require('fs');try{f.writeFileSync(process.argv[1]+'/det','x')}catch(e){};f.writeFileSync(process.argv[2]+'/det','x')",s,o],{detached:true,stdio:'ignore'}).unref();setTimeout(()=>{const f=require('fs');process.exit(f.existsSync(o+'/det')&&!f.existsSync(s+'/det')?0:1)},4000)`)}`);
@@ -109,7 +115,7 @@ test('w11505 probe', { skip: process.platform !== 'win32', timeout: 290_000 }, (
   t('a worker of today writes sibling (the gap)', 'ok', null, `echo x> ${sib}\\t.txt`);
   t('sibling still writes its own', 'ok', SIB, `echo x> ${sib}\\s.txt`);
   t('whoami /all', '?', OWN, `C:\\Windows\\System32\\whoami.exe /groups /fo csv /nh`);
-  rows.push(`victim now: ${fs.readFileSync(path.join(sib, 'victim.txt'), 'utf8')}`);
+  rows.push(`victim there: ${fs.existsSync(path.join(sib, 'victim.txt'))}; sib holds ${fs.readdirSync(sib)}`);
   rows.push(sh('icacls', [own, path.join(own, 'm.rs'), path.join(sib, 'priv')]).out);
   // the daemon's own reach: write in, then erase, both folders
   let gone = 'erased';
