@@ -183,7 +183,8 @@ export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: strin
 }
 
 const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string; slotGranted?: string } => {
-  const w = slotWaitsOf(mine, Date.now()).find((x) => x.session === session);
+  const waits = slotWaitsOf(mine, Date.now()).filter((x) => x.session === session);
+  const w = waits.find((x) => x.granted) ?? waits[0];
   return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: w.grantedAt } : {}) } : {};
 };
 

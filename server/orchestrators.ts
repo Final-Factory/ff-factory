@@ -627,6 +627,8 @@ export interface OrchestratorsDeps {
    * `resumeOf`: the request whose gates' clearing it is (w1128: not delivered once that request is blocked again).
    */
   restoreWake?: (sessionId: string, note: string, resumeOf?: string) => boolean;
+  /** w11473: a worker was just given an ffu build slot: its computer is told now, not at the next heartbeat (Machines.tellOwnersSoon). */
+  slotGranted?: () => void;
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
@@ -6416,6 +6418,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w10898: the slot it is resumed for stays its for a while, so the next look gives it to nobody else.
     const slot = gates.find((g) => g.kind === 'ffuslot' && g.ref && g.ref === this.store.sessions.get(sid)?.machineId?.toLowerCase());
     if (slot) w.slotGrants = [...(w.slotGrants ?? []).filter((x) => x.session !== sid && this.now().getTime() - Date.parse(x.at) < SLOT_GRANT_MS), { session: sid, machine: slot.ref!, since: slot.at, at: this.now().toISOString() }];
+    if (slot) this.d.slotGranted?.();
     // w10144: when a handed-up follow-up clears while the parent worker's machine is offline, do not queue a wake on
     // the offline machine — return [] so unblock hands the parent back to the dispatcher to place on an online machine.
     const isHandUpGate = gates.some((g) => g.kind === 'request' && !!g.ref && !!w.handedUp?.filed.some((x) => x.toLowerCase() === g.ref!.toLowerCase()));

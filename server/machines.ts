@@ -3916,6 +3916,21 @@ export class MachineManager {
     }
   }
 
+  private ownersSoon = false;
+
+  /**
+   * w11473: the same once the change under way is written, not at the next heartbeat (up to 20 s): a slot set aside for a resumed
+   * worker is nobody else's from when its computer knows of it. Several in one turn of the loop are one message.
+   */
+  tellOwnersSoon() {
+    if (this.ownersSoon) return;
+    this.ownersSoon = true;
+    setImmediate(() => {
+      this.ownersSoon = false;
+      this.pushResumable();
+    });
+  }
+
   /** Wire a connected daemon (exported for tests: any WebSocket works). */
   attach(id: string, ws: WebSocket, hash?: string) {
     // w7002: a write sent on a link this one replaces may be lost with it (its close skips detach); the hello sends it again.

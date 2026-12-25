@@ -159,7 +159,13 @@ test('w10898: blocked_on ffu_slot sleeps until the slot is the worker\'s, then r
   let read = () => {};
   Object.assign((watch as unknown as { d: object }).d, { legacyPairs: () => new Promise<string[]>((r) => (read = () => r([]))) });
   const hung = watch.tick();
+  const sent: { type: string; owners?: ReturnType<typeof ownersOf> }[] = [];
+  const link = (machines as unknown as { links: Map<string, { ws: { send: (x: string) => void } }> }).links.get(m)!;
+  const send = link.ws.send.bind(link.ws);
+  link.ws.send = (x) => (sent.push(JSON.parse(x)), send(x));
   const woken = watch.slotLook();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(sent.find((x) => x.type === 'resumable')?.owners?.[id]?.slotGranted, 'w11473: its computer is told at once, not at the next heartbeat');
   assert.equal(watch.slotLook().size, 0, 'once');
   read();
   assert.equal((await hung).has('w1'), false, 'the tick finds it awake already');
