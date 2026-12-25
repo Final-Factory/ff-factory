@@ -263,6 +263,27 @@ test('w11250: a branch deleted or a file written while the folder is checked kee
   assert.ok(fs.existsSync(c.repo));
 });
 
+test('w11250: a commit made or a branch deleted while loose files are copied keeps the folder, and the copy goes', async (t) => {
+  const c = shallow(t);
+  c.pushOn();
+  fs.writeFileSync(path.join(c.dir, 'notes.md'), 'n');
+  const to = path.join(c.root, 'ffa-a');
+  const retire = (at: number, what: () => void) => {
+    let n = 0;
+    const places = async () => (++n === at && what(), []);
+    return new LightFolders({ root: () => c.root, git: c.withGithub(c.github), places }).remove('agent1', { retire: true, loose: { to, warn: false } });
+  };
+  // The programs are read just before the copy, and again after everything was checked a second time.
+  const tip = sh(c.bare, 'rev-parse', 'w770-work');
+  await assert.rejects(retire(1, () => sh(c.bare, 'update-ref', '-d', 'refs/heads/w770-work')), /holds what a new clone would lack/);
+  sh(c.bare, 'update-ref', 'refs/heads/w770-work', tip);
+  await assert.rejects(retire(2, () => void sh(c.repo, 'commit', '-q', '--allow-empty', '-m', 'late')), /changed while it was checked/);
+  assert.deepEqual(fs.readdirSync(to), [], 'a refusal leaves no copy');
+  assert.ok(fs.existsSync(path.join(c.dir, 'notes.md')) && fs.existsSync(c.repo));
+  sh(c.repo, 'reset', '-q', '--soft', c.sha);
+  assert.match(await retire(0, () => {}), /^Deleted .*1 file\(s\) outside any repository, copied to/);
+});
+
 test('w11250: more saved commits than one check asks about are done at the next, and missing ones get a mark', async (t) => {
   const c = shallow(t);
   c.pushOn();

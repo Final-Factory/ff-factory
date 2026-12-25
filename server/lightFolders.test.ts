@@ -13,7 +13,8 @@ import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightN
 import { limitDownload } from './gitLimits.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
 import { capacityLines, hasRoomFor, type Computer } from './placement.ts';
-import { LIGHT_GRACE_MS, PlaceAgain, leftLightFolder, movedNote } from './placeAgain.ts';
+import { pinnedOps } from './fsLink.ts';
+import { LIGHT_GRACE_MS, PlaceAgain, type PlaceAgainDeps, leftLightFolder, movedNote } from './placeAgain.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import http from 'node:http';
@@ -191,7 +192,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode } | undefined; retireLight?: (m: string, id: string) => Promise<string>; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -816,22 +817,21 @@ test('w7787: a worker the light sweep released (no branch) whose work is over re
 // ---------------------------------------------------------------- the limit per computer (w10659)
 
 test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer can have its own limit or mode, and an unknown value deletes nothing', () => {
-  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'on' });
-  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'on' });
-  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'on' });
-  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'warn' });
-  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'warn' }, 'a derived limit has a floor');
-  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'warn' }, 'an explicit one does not');
+  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'on', loose: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'on', loose: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'on', loose: 'warn' });
+  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'on', loose: 'warn' });
+  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'on', loose: 'warn' }, 'a derived limit has a floor');
+  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'on', loose: 'warn' }, 'an explicit one does not');
   for (const bad of ['on', { default: 'yes' }, { machines: { beast: 0 } }]) assert.equal(lightCapOf(bad, 'beast', 8).mode, 'warn');
-  assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on' });
+  assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on', loose: 'warn' });
   assert.equal(lightCapOf({ early: 'yes' }, 'pc', 20).early, 'warn');
-  const first = { early: { default: 'warn', PC: 'on' } };
-  assert.equal(lightCapConfigError(first), undefined);
-  assert.match(String(lightCapConfigError({ early: { pc: 'yes' } })), /lightFolderCap.early/);
-  assert.match(String(lightCapConfigError({ early: ['on'] })), /lightFolderCap.early/);
-  assert.deepEqual([lightCapOf(first, 'pc', 20).early, lightCapOf(first, 'lothdesktop', 20).early], ['on', 'warn'], 'one computer goes first');
-  assert.deepEqual([lightCapOf({ early: 'off' }, 'lothdesktop', 20).early, lightCapOf({ early: { m3: 'on' } }, 'LothDesktop', 20).early], ['off', 'on'], 'a setting wins over the default, which holds for a computer it does not name');
+  assert.deepEqual([lightCapOf({ early: 'warn' }, 'lothdesktop', 20).early, lightCapOf({ early: { m3: 'on' } }, 'LothDesktop', 20).early, lightCapOf({ loose: 'off' }, 'm3', 7).early], ['warn', 'on', 'on'], 'on by default; a setting wins');
   assert.equal(lightCapConfigError({ early: 'off' }), undefined);
+  const first = { early: { default: 'warn', PC: 'on' }, loose: { pc: 'off' } };
+  assert.equal(lightCapConfigError(first), undefined);
+  assert.deepEqual([lightCapOf(first, 'pc', 20), lightCapOf(first, 'm3', 20)].map((l) => [l.early, l.loose]), [['on', 'off'], ['warn', 'warn']], 'one computer goes first');
+  assert.match(lightCapConfigError({ loose: { pc: 1 } }) ?? '', /loose must be/);
   assert.match(lightCapConfigError({ early: true }) ?? '', /early must be/);
   assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
   for (const bad of ['on', [], { cap: 3 }, { default: 3 }, { machines: { m5: 0 } }, { machines: { m5: 1.5 } }]) assert.ok(lightCapConfigError(bad));
@@ -1117,6 +1117,189 @@ function cloned(t: { after: (f: () => void) => void }) {
   };
   return { root, bare, dir, repo, sh, git, write };
 }
+
+/** A light folder `agent1` with no repository in it, so no git runs. */
+function plainFolder(t: { after: (f: () => void) => void }) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-light-loose-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, LIGHT_DIR, 'agent1');
+  const write = (rel: string, text = 'x') => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  };
+  return { root, dir, write, lf: new LightFolders({ root: () => root, git: async () => assert.fail('no repository'), places: async () => [] }) };
+}
+
+test('w10897: a waiting worker\'s loose files are copied to its temp folder before its folder goes, and stay when anything else keeps it', async (t) => {
+  const c = plainFolder(t);
+  const { lf } = c;
+  const to = path.join(c.root, 'ffa-a');
+  const retire = (o: { warn?: boolean; busy?: () => number } = {}) => lf.remove('agent1', { retire: true, loose: { to, warn: !!o.warn }, ...(o.busy ? { busy: o.busy } : {}) });
+  c.write('notes.md', 'n1');
+  c.write('look/a/b/c/d/e/x.png', 'png');
+  const all = () => ['notes.md', 'look/a/b/c/d/e/x.png'].every((f) => fs.existsSync(path.join(c.dir, f)));
+  await assert.rejects(retire({ warn: true }), /holds what a new clone would lack .*would copy 2 file\(s\), 0\.0 MB, to .*ffa-a: lightFolderCap loose "warn"/);
+  assert.ok(all() && !fs.existsSync(to), 'warn copies and deletes nothing');
+  await assert.rejects(lf.remove('agent1', { retire: true }), /outside any repository/, 'not asked: refused as before');
+
+  // A bare repository no scan for clones lists.
+  for (const n of ['HEAD', 'objects/x', 'refs/x']) c.write(`bare/${n}`);
+  await assert.rejects(retire(), /outside any repository: .*; repositories inside others or in build output: bare/);
+  fs.rmSync(path.join(c.dir, 'bare'), { recursive: true });
+  // An agent starts, or a file is written, while they are copied.
+  let asked = 0;
+  await assert.rejects(retire({ busy: () => (asked++ ? 1 : 0) }), /1 agent\(s\) run/);
+  // The first ask is just before the copy; what is written then is not in the state taken before.
+  await assert.rejects(retire({ busy: () => (c.write('late.md'), 0) }), /changed while they were copied/);
+  assert.ok(all() && fs.existsSync(path.join(c.dir, 'late.md')), 'the folder is back as it was');
+  assert.deepEqual(fs.readdirSync(to), [], 'a refusal leaves no copy');
+  assert.deepEqual(fs.readdirSync(path.dirname(c.dir)), ['agent1']);
+  fs.rmSync(path.join(c.dir, 'late.md'));
+
+  fs.mkdirSync(path.join(to, 'from-agent1'));
+  const text = await retire();
+  const at = /It held: 2 file\(s\) outside any repository, copied to (.*from-agent1-\d+)$/.exec(text)?.[1];
+  assert.ok(at, text);
+  assert.equal(fs.readFileSync(path.join(at, 'notes.md'), 'utf8'), 'n1');
+  assert.equal(fs.readFileSync(path.join(at, 'look/a/b/c/d/e/x.png'), 'utf8'), 'png');
+  assert.ok(!fs.existsSync(c.dir));
+});
+
+test('w10897: what a tool folder holds of the worker is copied or keeps the folder, and the last look before the move counts', async (t) => {
+  const c = plainFolder(t);
+  const to = path.join(c.root, 'ffa-a');
+  let step = 0;
+  let late = () => {};
+  let lent: { why: string } | undefined;
+  const lf = new LightFolders({
+    root: () => c.root,
+    git: async () => assert.fail('no repository'),
+    places: async () => (step++ ? late() : undefined, []),
+    borrowers: { of: async () => (step ? lent : undefined) } as never,
+  });
+  const retire = () => ((step = 0), lf.remove('agent1', { retire: true, loose: { to, warn: false } }));
+  for (const f of ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/notes/n.md', 'proj/.cargo/registry/src/lib.rs', 'proj/.cargo/env.sh', 'proj/.cargo/tmp/x', 'out/CACHEDIR.TAG', 'out/bench.csv', 'out/a.rlib']) c.write(f);
+  const listed = ['proj/main.rs', 'proj/.cargo/config.toml', 'proj/.cargo/notes/n.md', 'out/bench.csv'].map((f) => path.normalize(f)).sort();
+  assert.deepEqual((await looseFiles(c.dir, [], 50)).loose.sort(), listed);
+  c.write('repo/.git/HEAD');
+  c.write('repo/.cargo/config.toml');
+  assert.deepEqual((await looseFiles(c.dir, [path.join(c.dir, 'repo')], 50)).loose.sort(), listed, 'a repository has its own check');
+  fs.rmSync(path.join(c.dir, 'repo'), { recursive: true });
+  for (const at of ['mine', 'tmp/mine']) {
+    c.write(`a/b/c/d/e/.cargo/${at}/.git/HEAD`);
+    await assert.rejects(retire(), /repositories inside others or in build output: .*mine/);
+    fs.rmSync(path.join(c.dir, 'a'), { recursive: true });
+  }
+
+  late = () => c.write('late.md');
+  await assert.rejects(retire(), /changed while they were copied/, 'written after the second look');
+  fs.rmSync(path.join(c.dir, 'late.md'));
+  for (const at of ['late', 'a/b/c/d/e/late']) {
+    late = () => c.write(`${at}/.git/HEAD`);
+    await assert.rejects(retire(), /changed while they were copied/, 'cloned after the second look');
+    fs.rmSync(path.join(c.dir, at.split('/')[0]!), { recursive: true });
+  }
+  late = () => {};
+  lent = { why: 'a clone elsewhere borrows from it' };
+  await assert.rejects(retire(), /borrows from it/);
+  assert.deepEqual(fs.readdirSync(to), []);
+  lent = undefined;
+  assert.match(await retire(), /It held: 4 file/);
+  assert.ok(listed.every((f) => fs.existsSync(path.join(to, 'from-agent1', f))));
+});
+
+test('w10897: removing a copy leaves a file that is not the copied one', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pinned-copy-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const n of ['mine.md', 'copied.md']) fs.writeFileSync(path.join(root, n), 'abc');
+  const st = fs.statSync(path.join(root, 'copied.md'));
+  await pinnedOps(root, root, {}, [
+    { op: 'remove', name: 'mine.md', only: { size: 9, mtimeMs: st.mtimeMs } },
+    { op: 'remove', name: 'copied.md', only: { size: 3, mtimeMs: st.mtimeMs } },
+  ]);
+  assert.deepEqual(fs.readdirSync(root), ['mine.md']);
+});
+
+test('w10897: a pinned copy takes only the file that was looked at, never over another or into a link', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pinned-copy-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const from = path.join(root, 'a.txt');
+  fs.writeFileSync(from, 'one');
+  const st = fs.lstatSync(from);
+  const copy = (to: string, over: { size?: number; from?: string } = {}) => pinnedOps(root, path.join(root, to), { make: true }, [{ op: 'copy', name: 'a.txt', from, size: st.size, mtimeMs: st.mtimeMs, ...over }]);
+  await copy('good');
+  assert.equal(fs.readFileSync(path.join(root, 'good', 'a.txt'), 'utf8'), 'one');
+  assert.equal(Math.round(fs.statSync(path.join(root, 'good', 'a.txt')).mtimeMs), Math.round(st.mtimeMs));
+  await assert.rejects(copy('grown', { size: 2 }), /changed while it was copied/);
+  await assert.rejects(copy('folder', { from: root }));
+  fs.mkdirSync(path.join(root, 'full'));
+  fs.writeFileSync(path.join(root, 'full', 'a.txt'), 'mine');
+  await assert.rejects(copy('full'), /is there already/);
+  assert.equal(fs.readFileSync(path.join(root, 'full', 'a.txt'), 'utf8'), 'mine');
+  fs.mkdirSync(path.join(root, 'else'));
+  fs.symlinkSync(path.join(root, 'else'), path.join(root, 'link'), 'junction');
+  await assert.rejects(copy('link/in'), /is a link or a junction/);
+  assert.deepEqual(['full', 'grown', 'else'].map((d) => fs.readdirSync(path.join(root, d))), [['a.txt'], [], []]);
+});
+
+test('w10897: a link among loose files, too many bytes, or a temp folder that is a link keeps the folder', async (t) => {
+  const c = plainFolder(t);
+  const { lf } = c;
+  const to = path.join(c.root, 'ffa-a');
+  const other = path.join(c.root, 'other');
+  fs.mkdirSync(other);
+  c.write('notes.md');
+  const retire = () => lf.remove('agent1', { retire: true, loose: { to, warn: false } });
+  const unlink = (p: string) => (process.platform === 'win32' ? fs.rmdirSync(p) : fs.unlinkSync(p));
+  // Another program swaps a folder of the copy for a link before the copy is taken back.
+  c.write('look/x.png');
+  fs.mkdirSync(path.join(other, 'in'));
+  fs.writeFileSync(path.join(other, 'in', 'x.png'), 'theirs');
+  let asked = 0;
+  const swap = () => {
+    if (!asked++) return 0;
+    fs.renameSync(path.join(to, 'from-agent1', 'look'), path.join(c.root, 'aside'));
+    fs.symlinkSync(path.join(other, 'in'), path.join(to, 'from-agent1', 'look'), 'junction');
+    return 1;
+  };
+  await assert.rejects(lf.remove('agent1', { retire: true, loose: { to, warn: false }, busy: swap }), /1 agent\(s\) run/);
+  assert.equal(fs.readFileSync(path.join(other, 'in', 'x.png'), 'utf8'), 'theirs', 'nothing behind the link was removed');
+  fs.rmSync(to, { recursive: true, force: true });
+  fs.rmSync(path.join(other, 'in'), { recursive: true });
+  fs.rmSync(path.join(c.dir, 'look'), { recursive: true });
+  fs.symlinkSync(other, to, 'junction');
+  await assert.rejects(retire(), /not copied: .*is a link or a junction/);
+  assert.deepEqual(fs.readdirSync(other), []);
+  unlink(to);
+  fs.symlinkSync(other, path.join(c.dir, 'link'), 'junction');
+  await assert.rejects(retire(), /not copied: link is a link/);
+  unlink(path.join(c.dir, 'link'));
+  c.write('big.bin');
+  fs.truncateSync(path.join(c.dir, 'big.bin'), 201e6);
+  await assert.rejects(retire(), /not copied: 201 MB, more than 200/);
+  assert.ok(fs.existsSync(path.join(c.dir, 'notes.md')));
+});
+
+test('w10897: the portal names the worker for its loose files only when it waits there alone, and its note says where they are', async () => {
+  const run = async (n: number, loose: 'off' | 'warn' | 'on') => {
+    const asked: unknown[] = [];
+    const s = ['a', 'b'].slice(0, n).map((id) => waiting(id, 'agent2', 300));
+    const k = kit(s, [light('agent1', { createdAt: iso(NOW) }), light('agent2', { sessionIds: s.map((x) => x.id) })], {
+      lightCap: () => ({ mode: 'on', cap: 1, loose }),
+      dropLight: async (_m, id) => assert.fail(id),
+      retireLight: async (_m, id, l) => (asked.push(l), `Deleted light folder ${id} (/x).${RETIRED_HELD}1 file(s) outside any repository, copied to /t/ffa-a/from-agent2`),
+    });
+    k.p.tick();
+    await settle();
+    return { asked, s, k };
+  };
+  assert.deepEqual((await run(1, 'off')).asked, [undefined]);
+  assert.deepEqual((await run(2, 'on')).asked, [undefined]);
+  assert.deepEqual((await run(1, 'warn')).asked, [{ session: 'a', mode: 'warn' }]);
+  const { asked, s } = await run(1, 'on');
+  assert.deepEqual(asked, [{ session: 'a', mode: 'on' }]);
+  assert.match(s[0]!.placeReleased?.held ?? '', /copied to \/t\/ffa-a\/from-agent2/);
+});
 
 const LOSSES: [string, RegExp, (c: ReturnType<typeof cloned>) => void][] = [
   ['a submodule', /submodules|repositories inside others/, ({ repo, bare, sh }) => (sh(repo, 'submodule', 'add', '-q', bare, 'sub'), sh(repo, 'commit', '-q', '-m', 'sub'), sh(repo, 'push', '-q', 'origin', 'main'))],

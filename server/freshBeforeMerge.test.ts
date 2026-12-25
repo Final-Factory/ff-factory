@@ -324,9 +324,79 @@ test('w10758: the finished-CI sweep leaves a PR held for a grouped recheck block
   for (let min = 0; min <= 40; min += 2) {
     await watch.tick();
     assert.equal(store.work.get('w9003')!.status, 'blocked', `still held ${min} min after its CI finished`);
+    assert.match(store.work.get('w9003')!.blocked!.read!.text, /together with another pull request.*do not merge it by hand/);
     clock += 2 * 60_000;
   }
 });
+
+for (const [name, ends, verify, want] of [
+  ['passes', 'ready', 'merge', { merged: 1, solo: 0 }],
+  ['ends without covering it', 'solo', 'merge', { merged: 0, solo: 1 }],
+  ['passes but its merge step keeps failing', 'ready', 'throw', { merged: 0, solo: 0 }],
+] as const) {
+  test(`w10758: a pair that ${name} in a look's last step, long after the look before, goes to the merge step before the sweep`, async (t) => {
+    const { store, o } = setup(t);
+    mergeOnGreenArm(o, () => true);
+    const unblocked: string[] = [];
+    const unblock = o.unblock.bind(o);
+    o.unblock = (id, why) => {
+      unblocked.push(id);
+      return unblock(id, why);
+    };
+    const ref = 'Final-Factory/ffu#3362';
+    const head = '4444444444444444444444444444444444444444';
+    let clock = Date.parse('2026-12-24T21:10:00Z');
+    putRequests(store, [
+      {
+        id: 'w9005',
+        title: 'ffu pr',
+        status: 'blocked',
+        blocked: { kind: 'ci' as const, ref, head, what: 'CI', by: 's1', at: new Date(clock).toISOString(), mergeOnGreen: { head, headRef: 'w10709', session: 's1', report: 'DONE: w9005\nLearned: nothing new' } },
+      },
+    ]);
+    const merged: string[] = [];
+    const solo: string[] = [];
+    let status = 'running';
+    let ticks = 0;
+    const watch = new BlockerWatch({
+      store,
+      orchestrators: o,
+      now: () => clock,
+      prHealth: async () => ({ state: 'open', head, headRef: 'w10709', headRepo: 'Final-Factory/ffu' }),
+      ci: async () => ({ done: true, green: true, head, text: 'all green' }),
+      freshCheck: async (r) => {
+        solo.push(r);
+        return { action: 'recheck', newHead: '5555555555555555555555555555555555555555', crates: ['ffu-client'], why: 'main moved in ffu-client' };
+      },
+      merge: async (r) => void merged.push(r),
+      groupedRecheck: {
+        enabled: () => true,
+        // Two ticks a look, before and after the judging: the pair ends in the second look's second tick.
+        tick: async () => void (++ticks === 4 && (status = ends)),
+        status: () => status,
+        verifyReadyToMerge: async () => {
+          if (verify === 'throw') throw new Error('gh: HTTP 502');
+          return { action: 'merge' };
+        },
+        noteMerged: () => {},
+        noteFailedMerge: () => {},
+      } as unknown as GroupedRecheck,
+    });
+    await watch.tick();
+    clock += 9 * 60_000;
+    await watch.tick();
+    assert.equal(status, ends);
+    assert.deepEqual(unblocked, [], 'the look that ends the pair does not sweep its wait');
+    clock += 3 * 60_000;
+    await watch.tick();
+    assert.deepEqual({ merged: merged.length, solo: solo.length }, want);
+    if (verify !== 'throw') return;
+    assert.deepEqual(unblocked, []);
+    clock += 3 * 60_000;
+    await watch.tick();
+    assert.deepEqual(unblocked, ['w9005'], 'the backstop still wakes the worker of a clear that keeps throwing');
+  });
+}
 
 test('w10758: a pair whose run does not cover the merge is no recheck: the PR gets its solo check even one below the cap', async (t) => {
   const { store, o } = setup(t);

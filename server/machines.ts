@@ -1748,10 +1748,12 @@ export class MachineManager {
 
   /** The bench_priorities message for one machine: its workers' priorities, whether it hosts one worker, its timed-run refusal (w1861) and its active work settings (w9771). */
   benchPrioritiesMsg(id: string, sessions: Record<string, BenchPriority>): Extract<ToDaemon, { type: 'bench_priorities' }> {
-    const no = this.noTimedRuns(id);
+    // w11267: noNewHeavyWork steers this portal's own starts only. The daemon writes this message to a file that the daemons of
+    // other projects on that computer read too, so neither the setting nor a timed-run refusal it causes is sent.
+    const no = this.noTimedRuns(id, true);
     const play = this.personPlayFor?.(id);
     const ask = this.timedAskFor?.(id);
-    const bars = workBarsOf(id);
+    const { noNewHeavyWork: _own, ...bars } = workBarsOf(id);
     return { type: 'bench_priorities', sessions, singleWorker: this.singleWorker(id), ...(no ? { noTimedRuns: no } : {}), ...(ask ? { timedAsk: ask } : {}), ...(play ? { personPlay: play } : {}), ...(Object.keys(bars).length ? { workBars: bars } : {}) };
   }
 
@@ -1759,11 +1761,12 @@ export class MachineManager {
    * Why a machine takes no timed runs and where they go instead (w1861, noTimedRunsOf): the other machines with sandboxes
    * that take them, online first. Undefined when it takes them.
    */
-  noTimedRuns(id: string): NoTimedRuns | undefined {
+  noTimedRuns(id: string, forDaemon = false): NoTimedRuns | undefined {
     const m = this.store.machines.get(id);
     // w1894: no timed leg starts while a person plays there (it would time their game, and its turn would close nothing new)
     const play = this.personPlayOf(id);
-    const bar = kindBarOf(id, 'timed');
+    const timedBar = kindBarOf(id, 'timed');
+    const bar = forDaemon && timedBar?.key === 'noNewHeavyWork' ? undefined : timedBar;
     const why = (m && noTimedRunsOf(m)) || (bar ? `it ${settingSays(bar.key)}: ${bar.why}` : undefined) || (play ? `${play.who} is playing Final Factory on it (w1894); timed runs go elsewhere until ${play.graceMinutes} min after the game closes` : undefined);
     if (!why) return undefined;
     const others = this.list().filter((o) => o.id !== id && o.sandboxRoot && !o.playOnly?.trim() && !noTimedRunsOf(o) && !kindBarOf(o, 'timed'));
@@ -4855,12 +4858,13 @@ export class MachineManager {
    * Delete a light agent folder (w5924). Its daemon refuses while an agent runs in it, and while a git repository in it holds
    * work its remotes lack (uncommitted or untracked files, unpushed commits, a stash), unless `force` (a person's word). `retire`: its worker still has open work (w10659).
    * `saves` (w10896): its workers are finished, so it refuses everything unsaved, except in the state `cleared` marks.
+   * `loose` (w10897): the one waiting worker whose temp folder takes the files outside every repository.
    */
-  async deleteLightFolder(machineId: string, id: string, force = false, retire = false, saves?: { over: true | 'warn'; cleared?: string }): Promise<string> {
+  async deleteLightFolder(machineId: string, id: string, force = false, retire = false, saves?: { over: true | 'warn'; cleared?: string }, loose?: { session: string; mode: 'warn' | 'on' }): Promise<string> {
     const m = this.requireSandboxDaemon(machineId);
     const sb = this.requireSandbox(m.id, id);
     if (sb.kind !== 'light') throw new Error(`${m.id}/${id} is a game sandbox, not a light folder: delete_sandbox deletes game sandboxes`);
-    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true } : {}), ...(saves ? { over: saves.over, ...(saves.cleared ? { saved: saves.cleared } : {}) } : {}) }, 10 * 60_000);
+    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, force, ...(retire ? { retire: true, ...(loose ? { looseFor: loose.session, loose: loose.mode } : {}) } : {}), ...(saves ? { over: saves.over, ...(saves.cleared ? { saved: saves.cleared } : {}) } : {}) }, 10 * 60_000);
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id || s.createdAt !== sb.createdAt);
     this.store.putMachine(m);
     return text;

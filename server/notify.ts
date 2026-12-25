@@ -93,7 +93,7 @@ export class Notifier {
     sessions.events.on('turnEnd', (s: SessionHandle, text: string, meta?: TurnEndMeta) => {
       if (s.info.kind === 'standing') return; // runs are reported below, and only when they go wrong
       // An automatic compaction (w535) is nobody's reply: no notification; a person's /compact still says it is done.
-      if (meta?.compaction && meta.compaction !== 'person') return;
+      if (meta?.again || (meta?.compaction && meta.compaction !== 'person')) return;
       if (s.info.status === 'error') return;
       this.fire({ kind: 'turnEnd', title: `${this.name(s.info)} finished`, body: clip(firstLine(text || s.info.lastResult || 'Turn finished.'), 180), url: this.route(s.info), tag: `turn-${s.info.id}` }, this.audience?.(s.info, 'turnEnd'));
     });

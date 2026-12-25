@@ -86,8 +86,9 @@ tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
-step runs whole on the thread, in one of five lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
-background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), and `fence` for the Low labelling's link
+step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
+background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
+read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
@@ -2441,12 +2442,25 @@ takes such work".
   - **Workers that wait with their process running, or with a message queued (w10897).** A folder over the limit, or numbered
     above it, was kept while its worker's idle process ran (60 min, and as long as a check-in was pending) or while a message
     to it waited for an agent place, so biscuit had 27 folders for a limit of 5 (2026-12-24). `lightFolderCap.early`
-    (`"off"|"warn"|"on"`; unset is `"on"` on lothdesktop, the first one, and on the rest `"warn"`, which only journals "would stop ...") frees them:
+    (`"off"|"warn"|"on"`; unset is `"on"` everywhere; `"warn"` only journals "would stop ...") frees them:
     a process idle for 30 min with no check-in within 45 min, job, permission, pair run or Live view is stopped, and the next
     pass retires its folder; a folder whose message has waited 30 min goes with the message still queued. The
     highest number first, two at once, only as many as are over, never a worker that lost a folder in the last 4 h, and the
     daemon's own checks for unsaved work stay as they are; what they refuse keeps its worker's process for 4 h. The way back is
-    `"early": "off"`, or per computer `"early": { "default": "warn", "<id>": "on" }`.
+    `"early": "off"`, for every computer or for one (`"early": { "<id>": "off" }`). Measured on 2026-12-24 before it went on
+    everywhere: of 45 waits on CI that ended in a fix, 29 had lasted over 30 min, and 23 of those had lost their folder under
+    the older rule already. A worker resumed in a new folder started as fast as one in its old folder (median 43 to 87 s
+    against 73 s) and spent a median of 0 s (ffu, whose clone and build output are not in the folder) or 9 s (ff-factory,
+    one clone) on what was missing.
+  - **Loose files (w10897).** Files outside every repository (notes, stills, small scripts) kept a waiting worker's folder.
+    `lightFolderCap.loose` takes the same values as `early`; unset is `"warn"`: the folder stays, and the refusal in the
+    journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
+    link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
+    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
+    worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
+    loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
+    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's temp folder stays while its request is
+    open, and goes after it like every closed worker's, the copy with it. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
@@ -2576,7 +2590,7 @@ time its editor.
 build and test work. It just can't run load tests or stuff on its integrated GPU", then "We should have a no build work
 setting per worker, and you should be able to control all 3 settings you just mentioned, so you can adjust load on
 machines dynamically as things change. THose settings should be visible to you and changeable to you, like pausing is
-visible to you"). Each computer has three settings, each on or off:
+visible to you"). Each computer has these three settings and `noNewHeavyWork` (below), each on or off:
 
 - **noBuildWork**: no build or test work at all, only read-only agent work started there by name (the rule below).
 - **noGpuWork**: nothing that runs on its GPU. GPU work is game-repo work (a game sandbox and its Unity editor: play
@@ -2610,6 +2624,30 @@ visible to you"). Each computer has three settings, each on or off:
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
 noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+
+**noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
+settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
+sandbox or editor, a pair run, timed work, a player build, a window. A request with no mark needs a game sandbox, so it is
+heavy. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
+which reads no notes. While it is on:
+- Automatic placement, `start_agent`, `message_agent` with a request the worker is not on, moves, pair legs, pins and timed
+  runs pass the computer over or refuse, naming the setting and its reason. Urgent work waits too when it fits nowhere else.
+- The dashboard's own start is refused there too, except in a light agent folder: it names no request, so it counts as heavy.
+- A worker mid-turn there goes on, keeps its editor and is still told things. A stopped worker that still has its sandbox
+  resumes in it, since work it has not pushed may be there; one on heavy work that gave its sandbox up resumes on another
+  computer, and so does a start that had not begun when it went on. One that is pinned there, or is a timed leg, waits until
+  it is off. A new session for its request (`session: "new"`) is a new start, so it is refused. A timed run still queued for
+  the computer fails and says to call `timed_run` again, as with the other settings. Until part two of w11267, a worker already there can still take a free ffu or Unity build slot.
+- It holds this portal's own project only. Every project's portal has its own machine records, and `benchPrioritiesMsg` leaves
+  it (and a timed-run refusal it causes) out of what the daemon hears, whose file the daemons of other projects read too. To
+  cover two projects, set it in each portal. CI runners are not touched (`ci_runners`).
+- Only a person with the owner role sets or lifts it (`Agents.heavyWorkRight`): through their own orchestrator, or by the
+  dispatcher with `work_id`, an open request an owner asked for; the entry records both. The machine record names no owner of its own.
+- It is off everywhere by default and has no end of its own yet: it holds until `off` or `default`.
+
+On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`. Tests:
+`server/w11267NoNewHeavyWork.test.ts`.
+
 The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
 `on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
 state like a drain, so it survives portal restarts), wins over the default (an `off` entry turns a default off),

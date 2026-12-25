@@ -1,14 +1,19 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
+import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
+import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
+import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
 import { pinnedAgentPython } from './agentPython.ts';
+import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
+import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
 
@@ -37,6 +42,13 @@ const CHECKS = {
   listRealFolder,
   renameInRealFolder,
   linkBetween: (p: string, top: string) => linkBetween(p, top),
+  daemonSccacheReady: (dir: string) => daemonSccacheReady(dir),
+  hostLookNow,
+  benchTickets,
+  readPassedMarks,
+  writeBenchPriorities,
+  writeCheckoutPinFile,
+  writeRescueRefusals,
   isLink: (p: string) => isLink(p),
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),

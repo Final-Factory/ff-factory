@@ -145,7 +145,7 @@ import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuF
 import { cargoFloorGB } from '../shared/capacity.ts';
 import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLog, staleAtFile, passMarkerFile, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
-import { type RescueRefusals, leftOutText, writeRescueRefusals } from './rescueRefusal.ts';
+import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
 import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
@@ -192,7 +192,7 @@ import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './p
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { LOOK_MS, TicketLook } from './ticketLook.ts';
-import { benchLockDir, readBenchLock, readBenchQueue, readPassedMarks, timedHolder, writeBenchPriorities } from './benchLock.ts';
+import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
 import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
@@ -262,7 +262,7 @@ import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInf
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { ciMemoryMarks } from '../shared/ciMemorySetting.ts';
-import { CHECKOUT_PIN_VAR, checkoutPinModeOf, writeCheckoutPinFile, type CheckoutPinMode } from '../server/checkoutPin.ts';
+import { CHECKOUT_PIN_VAR, checkoutPinModeOf, type CheckoutPinMode } from '../server/checkoutPin.ts';
 import { MEDIUM_AGENT_VAR, fixUserPath, planMediumCaches, planMediumFolders, type MediumCaches, type MediumCachesMode, type MediumFolders, type MediumFoldersMode } from './mediumFolders.ts';
 import { nodeOrphanMode, readCiMarks } from './nodeOrphans.ts';
 import { UV_PRUNE_TIMEOUT_MS, UvCachePruner, type KeptLookup, uvFreshCache, uvSharedOnArgv, uvSharedWindowsRefusal, applyMediumUvToolDir, findUv, pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedToolLookup, pinnedUv, mediumUvCacheDir, mediumUvCacheFor, prunedBytes, runQuiet, runQuietEnv, sandboxUvEnv, seedCargoHome, uvWarmGuardOf, uvWarmOwnCache, fillUvClone, oneFillAtATime, warmUvCache, workerCargoHome, workerCargoHomeDir, workerDeterminismAuditDir, workerToolCacheEnv, workerUvCacheDir, uvWriterArgv, type UvRunAs } from './sharedCaches.ts';
@@ -1465,20 +1465,19 @@ export class Daemon {
   /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
   private keepCheckoutPin(): void {
     if (!this.cfg.root) return;
-    try {
-      writeCheckoutPinFile(this.cfg.root, this.checkoutPinMode());
-    } catch (e) {
-      log(`checkout pin: could not write its mode file: ${(e as Error).message}`);
-    }
+    this.keepModeFile('checkout pin', 'writeCheckoutPinFile', () => this.checkoutPinMode());
     // w11177: beside it, and as often: whether a rescue push GitHub refuses for good is settled (every ffu-slot run reads the file)
+    this.keepModeFile('rescue refusals', 'writeRescueRefusals', () => this.rescueRefusals());
     const refusals = this.rescueRefusals();
-    try {
-      writeRescueRefusals(this.cfg.root, refusals);
-    } catch (e) {
-      log(`rescue refusals: could not write their mode file: ${(e as Error).message}`);
-    }
     if (refusals !== this.refusalsSaid) log(`rescues GitHub refuses for good: ${refusals === 'on' ? 'a file over its size limit is left out, any other is said once and not tried again' : 'sent again on every pass (off)'} (staleOutput rescueRefusals ${refusals}, w11177)`);
     this.refusalsSaid = refusals;
+  }
+  private keepModeFile<K extends 'writeCheckoutPinFile' | 'writeRescueRefusals'>(what: string, op: K, mode: () => Parameters<StartChecks[K]>[1], tries = 5): void {
+    startCheck('notes', op, ...([this.cfg.root!, mode()] as Parameters<StartChecks[K]>)).catch((e: Error) => {
+      // w11127: Windows refuses the rename while a worker's ffu-slot reads the file; a later try writes the mode of its own time.
+      if (tries > 1) setTimeout(() => this.keepModeFile(what, op, mode, tries - 1), 200).unref();
+      else log(`${what}: could not write its mode file: ${e.message}`);
+    });
   }
   private refusalsSaid?: RescueRefusals;
   private rescueRefusals(): RescueRefusals {
@@ -2271,7 +2270,7 @@ export class Daemon {
         jobs: async () => runnerCensus(await pd.procs()).workers.map((w) => w.root),
         listening: (at) => listening(at),
         stop: async (at) => {
-          const exe = pauseOwn();
+          const exe = await pauseOwn();
           return !!exe && (await runDaemonSccache((breakerFence ??= playerFenceFor()), exe, ['--stop-server'], at, { ms: 3000 })) !== undefined;
         },
         procs: async () => sccacheProcs(await pd.procs(), [daemonSccacheLayout(appDirOfConfig(cfg)).exe, sccacheLayout(root).exe], process.platform),
@@ -2486,7 +2485,7 @@ export class Daemon {
         // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
         env: async (root) => {
           if (!this.runnerCacheSafe()) return [];
-          const pairs = withRunnerFence(runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
+          const pairs = withRunnerFence(await runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
           // w10397: the registry is read off the loop (its realpath held LothDesktop's daemon 23.5 s, 2026-12-24 08:29Z). A read
           // that gives no port now leaves the runner the one it was given before.
           const key = runnerPortKey(root, process.platform);
@@ -5859,18 +5858,33 @@ export class Daemon {
    * urgent: every ticket waits at its own priority. Written when it changes; nothing before the portal's first.
    */
   private benchPriorities(): void {
+    this.benchDue = true;
+    if (this.benchBusy) return;
+    this.benchBusy = true;
+    void (async () => {
+      while (this.benchDue) {
+        this.benchDue = false;
+        await this.writePriorities();
+      }
+    })().finally(() => (this.benchBusy = false));
+  }
+  private benchBusy = false;
+  private benchDue = false;
+
+  private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
     if (!root || !this.benchSent) return;
     try {
-      const tickets = this.benchTickets(root);
+      // Its own read: before the first ticketLook answer that one reads on the main loop.
+      const tickets = await startCheck('notes', 'benchTickets', root);
       const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
       const base = { ...editorSessions(placed, this.benchMarks), ...this.benchMarks };
       const where = Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!]));
-      this.benchPassed = passedShared(tickets, this.benchPassed ?? readPassedMarks(root), new Date(), base, where);
+      this.benchPassed = passedShared(tickets, this.benchPassed ?? (await startCheck('notes', 'readPassedMarks', root)), new Date(), base, where);
       const { sessions, raised } = raisedSessions(base, tickets, this.benchPassed);
       const key = JSON.stringify([sessions, this.benchPassed, this.benchSent, where]);
       if (key === this.benchWritten) return;
-      if (writeBenchPriorities(root, sessions, new Date(), this.benchSent.singleWorker, this.benchSent.noTimedRuns, this.benchSent.timedAsk, this.benchPassed, where, this.benchSent.workBars)) this.benchWritten = key;
+      if (await startCheck('notes', 'writeBenchPriorities', root, sessions, new Date(), this.benchSent.singleWorker, this.benchSent.noTimedRuns, this.benchSent.timedAsk, this.benchPassed, where, this.benchSent.workBars)) this.benchWritten = key;
       const now = raised.join(',');
       if (now !== this.benchRaised) {
         this.benchRaised = now;
@@ -9916,7 +9930,7 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
             }));

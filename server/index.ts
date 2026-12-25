@@ -1888,6 +1888,7 @@ const blockerWatch = new BlockerWatch({
   queued: (id) => sessions.hasQueued(id) || agents.isMoving(id),
   // w2422: a worker whose own check-in is pending comes back by itself; its reported wait is not recorded for it.
   checkInPending: (id) => agents.waker.pending(id) !== undefined,
+  workLive: (of) => agents.workLive(of),
   benchResume: () => agents.resumeBenchWaits(),
   awayMove: () => agents.moveAwayWork(),
   githubPerson: (w) => githubPersonOf(githubPersonForWork(cfg, w), w, identity.systemPayer().userId),
@@ -3706,6 +3707,8 @@ route('POST', '/api/sessions/([\\w-]+)/mode', async (req, [id]) => {
 
 route('POST', '/api/sessions', async (req) => {
   const b = await readJson<StartSessionRequest>(req);
+  const heavy = agents.heavyStartRefusal(b.sandboxId || undefined, b.machineId || undefined);
+  if (heavy) throw new HttpError(409, heavy);
   // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640).
   await agents.prepareForNewWork(b.sandboxId || undefined, b.machineId || undefined);
   const s = agents.startWorker({

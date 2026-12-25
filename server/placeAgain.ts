@@ -492,7 +492,7 @@ export function movedNote(m: Pick<Machine, 'id'>, from: NonNullable<SessionInfo[
   const branch = from.branch;
   // w5924: agent-only work resumes in a light agent folder of its own.
   if (from.retired !== undefined) {
-    return `[moved] While you were stopped your light agent folder ${m.id}/${from.sandbox} (\`${from.path}\`) is gone: ${from.why}. You work in a new, empty one now, ${m.id}/${to.id} (\`${to.path}\`). ${from.retired ? `The old one held, all of it on its remotes: ${from.retired}. Clone what you need again here and check out the branch you were on.` : 'What it held was not recorded: clone what you need again here and check out your branch.'} Paths into the old folder are dead, or another worker's by now. Your temp folder ($TMPDIR) and what is in it are as you left them. Files people attached are fetched again by id (fetch_attachment). Then carry on.`;
+    return `[moved] While you were stopped your light agent folder ${m.id}/${from.sandbox} (\`${from.path}\`) is gone: ${from.why}. You work in a new, empty one now, ${m.id}/${to.id} (\`${to.path}\`). ${from.retired ? `The old one held, each on its remote or where this says: ${from.retired}. Clone what you need again here and check out the branch you were on.` : `What it held was not recorded: clone what you need again here and check out your branch; files you had outside a repository, if any, are in your temp folder, in the newest of the folders named \`from-${from.sandbox}\` or \`from-${from.sandbox}-<number>\`.`} Paths into the old folder are dead, or another worker's by now. Your temp folder ($TMPDIR) and what is in it are as you left them. Files people attached are fetched again by id (fetch_attachment). Then carry on.`;
   }
   if (from.light) {
     return `[moved] Your work needs only an agent slot, so you now work in a light agent folder of your own, ${m.id}/${to.id} (\`${to.path}\`), not in the game sandbox ${m.id}/${from.sandbox} (${from.why}). It is a plain folder: no game checkout and no Unity editor. Your temp folder ($TMPDIR) and the clones in it are as you left them; keep working in them, or clone into this folder. Nothing of yours in the game sandbox was moved: if you left files there, commit and push them from that sandbox's path only if they are yours. FFU builds still take an ffu slot (\`ffu-slot take\`).`;
@@ -559,13 +559,13 @@ export interface PlaceAgainDeps {
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
   /** w10659: the computer's limit on light folders (server/lightCap.ts), or undefined where its daemon cannot retire one. */
-  lightCap?: (m: Machine) => { mode: LightCapMode; cap: number; early?: LightCapMode } | undefined;
+  lightCap?: (m: Machine) => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined;
   /** w10897: when the oldest message that waits for this worker was queued (ms). */
   queuedSince?: (id: string) => number | undefined;
   /** w10897: why no agent may start a turn on the computer now (its agent limit), or undefined: no folder is made for one that could not start in it. */
   agentsFull?: (m: Machine, coming: number) => string | undefined;
   /** w10659: delete the light folder of workers with open work; the daemon also refuses what a new clone would lack. Its answer lists what the folder held. */
-  retireLight?: (machineId: string, id: string) => Promise<string>;
+  retireLight?: (machineId: string, id: string, loose?: { session: string; mode: 'warn' | 'on' }) => Promise<string>;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
   soon?: () => void;
   /** Runs a release pass (w2026): AgentManager indexes the requests by worker for its length, so workOver, ciWait and waitOn read a worker's own requests, not all of them. */
@@ -675,6 +675,9 @@ export interface PairWant {
   priority: WorkPriority | undefined;
   machines: string[];
 }
+
+/** A worker whose first turn has not begun: queued at the agent cap or waiting for its sandbox. */
+export const neverRan = (info: Pick<SessionInfo, 'turns' | 'sdkSessionId'>): boolean => info.turns === 0 && !info.sdkSessionId;
 
 export class PlaceAgain {
   private readonly d: PlaceAgainDeps;
@@ -1604,7 +1607,7 @@ export class PlaceAgain {
       this.retiring.add(key);
       did.push(`retiring the light agent folder ${key} of ${out.map((s) => s.id).join(', ')}, stopped for ${span(now - since)}: ${folders.length} folders, the limit is ${limit.cap} (${over > 0 ? 'w10659' : 'numbered above it, w10895'})`);
       const p = this.d
-        .retireLight(m.id, sb.id)
+        .retireLight(m.id, sb.id, limit.loose && limit.loose !== 'off' && out.length === 1 ? { session: out[0]!.id, mode: limit.loose } : undefined)
         .then((text) => {
           const held = text.includes(RETIRED_HELD) ? text.slice(text.indexOf(RETIRED_HELD) + RETIRED_HELD.length) : '';
           for (const s of out) this.retired(s, held, text.startsWith('Deleted light folder'));
@@ -1715,7 +1718,7 @@ export class PlaceAgain {
     if (held) s.placeReleased.held = held;
     if (deleted) s.placeReleased.deleted = true;
     this.d.save(s);
-    this.d.note(s.id, `Its light agent folder ${s.machineId}/${s.placeReleased.sandbox} was deleted to free disk space while it waited (w10659): ${held ? `it held ${held}, all on its remotes` : 'its work is on its remotes'}. It resumes in a new one.`);
+    this.d.note(s.id, `Its light agent folder ${s.machineId}/${s.placeReleased.sandbox} was deleted to free disk space while it waited (w10659): ${held ? `it held ${held}, each on its remote or where this says` : 'what it held was not recorded'}. It resumes in a new one.`);
   }
 
   private unretire(s: SessionInfo) {
@@ -1823,7 +1826,12 @@ export class PlaceAgain {
     const anyBar = !live && Object.keys(workBarsOf(info.machineId)).length > 0;
     // Asked for a game worker too: it logs the use of an owner's yes to a load test (w11163).
     const work = anyBar ? this.d.barredWork?.(info) : undefined;
-    const bar = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
+    const game = anyBar && !this.agentOnly(info) ? kindBarOf(info.machineId, 'game', 'game work') : work;
+    // w11267: noNewHeavyWork stops new work only, so it goes by what barredWork says of this worker: one that still has its
+    // sandbox, or serves no open request, resumes there; one on heavy work that gave its sandbox up goes elsewhere.
+    // Another setting's bar on that work (noLoadTests) holds such a worker no more than it does alone.
+    const starts = !!info.placeReleased || neverRan(info);
+    const bar = game?.key !== 'noNewHeavyWork' ? game : work && (work.key === 'noNewHeavyWork' || starts) ? game : undefined;
     if (bar) return `no sandbox on ${info.machineId} for ${bar.what}: it ${settingSays(bar.key)} (${bar.key}: ${bar.why}); it resumes on another computer once one has room`;
     if (!info.placeReleased) this.lightDue(info);
     const r = info.placeReleased;
@@ -1925,7 +1933,9 @@ export class PlaceAgain {
     if (!info.machineId || !info.machineSandbox || this.d.isLive(info.id) || info.status !== 'stopped' || info.pendingPermissions.length) return;
     // A worker's first turn starts where start_agent put it (extra_agent beside another, or a computer that made no light
     // folder then): only a worker that already ran there moves, on a later resume.
-    if (info.turns === 0 && !info.sdkSessionId) return;
+    if (neverRan(info)) return;
+    // w11267: under noNewHeavyWork a worker resumes where it is: marked released, FFU work would be held, its commits here.
+    if (workBarsOf(info.machineId).noNewHeavyWork) return;
     if (!this.d.light?.(info.machineId) || !this.d.makeLight) return;
     const m = this.d.machine(info.machineId);
     const sb = m?.sandboxes?.find((x) => x.id === info.machineSandbox);

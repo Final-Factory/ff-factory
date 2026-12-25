@@ -88,6 +88,7 @@ test('notify: an automatic compaction (w535) is no finished turn; a person\'s /c
   const h = { info: info({}) };
   sessions.events.emit('turnEnd', h, 'Echo: the last reply', { compaction: 'tokens' });
   sessions.events.emit('turnEnd', h, 'Echo: the last reply', { compaction: 'self' });
+  sessions.events.emit('turnEnd', h, 'Echo: the last reply', { again: true }); // the same end once more (w11193)
   sessions.events.emit('turnEnd', h, 'Compacted the conversation (the context was 276,366 tokens).', { compaction: 'person' });
   await flush();
   assert.deepEqual(notices, ['turnEnd:Belt fix finished']);
