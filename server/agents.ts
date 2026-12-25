@@ -51,7 +51,7 @@ import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quote
 import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
-import { slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -1925,13 +1925,14 @@ export class Agents {
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
     if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
+    const rankOf = (sid: string) => slotLineRank(this.workOf(sid), sid);
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.work.values(), Date.now()),
+      waits: slotWaitsOf(this.store.work.values(), Date.now()).map((w) => ({ ...w, rank: rankOf(w.session) })),
       report: this.machines.statsOf(machine)?.ffuSlots,
       ...(disk ?? {}),
-      rankOf: (sid) => Math.max(priorityRank('normal'), ...[...this.workOf(sid)].filter((w) => isWith(w, sid) && WORK_OPEN.includes(w.status)).map((w) => priorityRank(w.priority ?? 'normal'))),
+      rankOf,
     });
   }
 

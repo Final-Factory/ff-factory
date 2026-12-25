@@ -27,7 +27,7 @@ export type GithubAnswer = { status: number; body?: unknown; why?: undefined } |
 /** A GET of a REST path (`repos/o/r/...`). */
 export type AskGithub = (path: string) => Promise<GithubAnswer>;
 
-/** GitHub gives a login 5,000 calls an hour, which every computer and tool of that login shares. */
+/** GitHub gives a login 5,000 calls an hour, which every computer and tool of that login shares. This cap stands in for a lease of the portal's throttle (docs/github-throttle.md). */
 export const CALLS_PER_HOUR = 150;
 const HOUR_MS = 60 * 60_000;
 /** Commits asked about per check, and tips each is compared with. */

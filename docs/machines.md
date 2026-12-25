@@ -344,7 +344,7 @@ commits nothing fetched before accounts for: first the remote's commits alone (n
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
 ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
 nothing and says so. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; in the main clone of a linked worktree only git's own prune clears them); `log` says `would be deleted`.
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them); `log` says `would be deleted`.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -1575,7 +1575,7 @@ breakdown and the slot cache refresh wait for the unpause.
   `machine/tray/FFFactoryTray.cs`), the app says hello only once that thread pumps, and it installs both hooks again there
   every 30 minutes. Before w5743 they ran on the window thread: with it busy 1.2 s, the CI runner's tray counted neither an
   injected key nor click (run 45643653098; the flake in run 45638958877), and a person's input would be lost the same way.
-  The real-tray test in `server/machineDeployWin.test.ts` injects a key and a click while the window thread is busy (the
+  The real-tray test in `server/machineDeployWinInstall.test.ts` injects a key and a click while the window thread is busy (the
   tray's test-only `busy` message) and feeds a person's key and click through the hook procedures (`selftest`). It injects only on a CI runner (`onWindowsCi`): a plain `npm test` on a person's Windows PC must not press keys or buttons into their focused window (w5754); the selftest runs anywhere.
 - **On the portal a paused machine is held** (`Agents.placement()`, `pauseHolds` in `server/machinePause.ts`): it joins
   `placement.hold` with "paused from its tray app: someone is using it (w1532)", so no new work is placed there, the Capacity
@@ -2396,11 +2396,13 @@ takes such work".
 - **Clean-up.** Each release pass (`PlaceAgain.lightSweep`) deletes a light folder older than `LIGHT_GRACE_MS` (15 min)
   whose workers are all stopped with their work over, or that holds none. Those workers are marked released first, so a
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
-  untracked files, commits its remotes lack (on a detached HEAD or any ref of its own but a tag), or a stash (`unsavedWork`),
+  untracked files, commits its remotes lack (on a detached HEAD or any ref of its own, tags among them), an annotated tag or a ref
+  to a file that no remote lists, or a stash (`unsavedWork`),
   or while a program runs in the folder or has it as its working folder (`procPlaces`; Windows reads only the first, and
-  refuses the rename while a file in the folder is open), and nothing is deleted then; the portal says so once and tries again after `LIGHT_RETRY_MS` (6 h). Before it believes that commits are
-  missing it asks the network remotes (`git ls-remote`): a tip they list, a merged pull request's `refs/pull/N/head`
-  among them, is pushed (w10659). A game sandbox is never deleted or recreated by any of this.
+  refuses the rename while a file in the folder is open), and nothing is deleted then; the portal says so once and tries again after `LIGHT_RETRY_MS` (6 h). It asks the
+  network remotes what they have now (`git ls-remote`), as every delete does (*Is a commit saved* below): a tip they list, a merged
+  pull request's `refs/pull/N/head` among them, is pushed (w10659), and the clone's own `refs/remotes` copy of a branch that the remote
+  deleted unmerged is not (w11285). A remote that does not answer keeps the folder. A game sandbox is never deleted or recreated by any of this.
 - **The limit per computer (w10659).** Until it, a folder stayed as long as its worker's request was open: lothdesktop had
   41 on 2026-12-23, most for workers waiting on CI, a build slot or a person. The limit (`server/lightCap.ts`) is the
   computer's agent limit (`agentCap`; at least 4), so every agent that can be mid-turn at once
@@ -2418,7 +2420,8 @@ takes such work".
     files no build makes again (a `.env`, a note, a script or a data file in `build/` or at the top of `target/`), submodules and clones inside a clone or build output, edits
     under assume-unchanged or skip-worktree, an unfinished rebase or merge, linked worktrees, an origin that is no network
     remote, and commits the remotes do not have now, on any ref, tags among them (asked with `git ls-remote`; a remote-tracking ref alone
-    is not believed). A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
+    is not believed), and annotated tags and refs to a file or folder that no remote lists, though their commits are saved: a tag's text is in no
+    branch (w11285). A ref whose file a crash spoilt keeps the folder too, as does a commit only a linked worktree's HEAD names. A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
@@ -2467,7 +2470,10 @@ takes such work".
     `lightFolderCap.loose` takes the same values as `early`; unset is `"on"` for m3 first and `"warn"` elsewhere: the folder stays, and the refusal in the
     journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
     link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
-    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
+    checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A copy that fails
+    or runs out of time is removed again, the half-written file too, by the exact names the daemon chose; any other file there
+    stays (w11285). One whose daemon ended half-way stays until the temp folder goes: `from-agentN` may as well be an earlier delete's
+    copy, the only one there is. A
     worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
     loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
     cache. A `.cargo` or `.rustup` that cannot be read keeps the folder, as does any folder listed under a name that does not open (not UTF-8). The worker's temp folder stays while its request is
@@ -2525,7 +2531,8 @@ takes such work".
     The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
     shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they
     still list every tip that was taken as proof, and the folder's mark is taken again; a change of either refuses the delete.
-    Tests: `server/w11250OnGithub.test.ts`.
+    These calls take no lease of the shared throttle ([github-throttle.md](github-throttle.md)).
+    Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
     the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.

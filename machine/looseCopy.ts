@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pinnedOps, type PinnedCopy, type PinnedOp } from '../server/fsLink.ts';
@@ -24,6 +25,8 @@ export interface LooseCopy {
   files: string[];
   /** What each file was: only that is removed again, never a file a program put at its name. */
   was: Map<string, { size: number; mtimeMs: number }>;
+  /** The name each file is written under until it is whole: random, told only to the copying program, which leaves it when it is ended half-way (w11285). */
+  tmp: Map<string, string>;
 }
 
 /** Whether `p` is itself, no link to elsewhere. By its real path: on Windows lstat calls a junction a plain folder. */
@@ -59,23 +62,25 @@ export function looseState(dir: string, files: string[]): LooseState | string {
  * cannot be copied whole. The worker's programs can write in `temp`, so a link swapped in there while the copy runs must not lead
  * the daemon's writes elsewhere: every folder is made and written by pinnedOps, which holds the folder it checked.
  */
-export async function copyLoose(dir: string, state: LooseState, temp: string, name: string): Promise<LooseCopy> {
+export async function copyLoose(dir: string, state: LooseState, temp: string, name: string, pinned = pinnedOps): Promise<LooseCopy> {
   // A folder of this number went before: its files stay. A dangling link counts as there.
   if (fs.lstatSync(path.join(temp, name), { throwIfNoEntry: false })) name = `${name}-${Date.now()}`;
   const to = path.join(temp, name);
   const real = fs.realpathSync.native(dir);
   const at = new Map<string, PinnedCopy[]>();
   const was: LooseCopy['was'] = new Map();
+  const tmp: LooseCopy['tmp'] = new Map();
   for (const f of state.files) {
     const st = fs.lstatSync(path.join(dir, f));
     const ops = at.get(path.dirname(f)) ?? [];
-    ops.push({ op: 'copy', name: path.basename(f), from: path.join(real, f), size: st.size, mtimeMs: st.mtimeMs });
+    tmp.set(f, `.${randomBytes(12).toString('hex')}.tmp`);
+    ops.push({ op: 'copy', tmp: tmp.get(f)!, name: path.basename(f), from: path.join(real, f), size: st.size, mtimeMs: st.mtimeMs });
     at.set(path.dirname(f), ops);
     was.set(f, { size: st.size, mtimeMs: st.mtimeMs });
   }
-  const copy = { dir: to, root: path.dirname(temp), files: state.files, was };
+  const copy = { dir: to, root: path.dirname(temp), files: state.files, was, tmp };
   try {
-    for (const [d, ops] of at) await pinnedOps(copy.root, path.join(to, d), { make: true, timeoutMs: STEP_MS }, ops);
+    for (const [d, ops] of at) await pinned(copy.root, path.join(to, d), { make: true, timeoutMs: STEP_MS }, ops);
     return copy;
   } catch (e) {
     await dropCopy(copy);
@@ -83,12 +88,16 @@ export async function copyLoose(dir: string, state: LooseState, temp: string, na
   }
 }
 
-/** Remove a copy that is not needed: its files by name and the folders they leave empty, never through a link put there. */
+/**
+ * Remove a copy that is not needed: its files by name, what a copy cut short wrote of one, and the folders they leave empty, never
+ * through a link put there. A copy whose daemon ended before this stays, as its worker's temp folder does until its request closes:
+ * `from-agentN` may as well be one an earlier delete left for the worker, and nothing on disk tells the two apart.
+ */
 export async function dropCopy(copy: LooseCopy): Promise<void> {
   const folders = new Map<string, PinnedOp[]>();
   const opsOf = (d: string) => folders.get(d) ?? folders.set(d, []).get(d)!;
   for (const f of copy.files) {
-    opsOf(path.dirname(f)).push({ op: 'remove', name: path.basename(f), only: copy.was.get(f) });
+    opsOf(path.dirname(f)).push({ op: 'remove', name: path.basename(f), only: copy.was.get(f) }, { op: 'remove', name: copy.tmp.get(f)!, atMost: copy.was.get(f)!.size });
     for (let d = path.dirname(f); d !== '.'; d = path.dirname(d)) opsOf(path.dirname(d));
   }
   const depth = (d: string) => (d === '.' ? 0 : d.split(path.sep).length);

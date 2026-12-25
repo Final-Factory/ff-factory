@@ -735,6 +735,31 @@ test('w6321: making one program\'s copy keeps the copies this run made of the ot
   }
 });
 
+test('w11175: old copies in use at the last make are tried again: never the current one, one just written, or any before the first make', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lowcopy-'));
+  try {
+    const node = path.join(root, 'node.exe');
+    fs.writeFileSync(node, 'node');
+    const dir = path.join(root, 'tools', 'low');
+    const old = path.join(dir, 'claude-3-4.exe');
+    const planted = path.join(dir, 'other.exe');
+    const copies = new LowCopies(root, () => {}, icaclsSync().exec, 'BEAST\\rydin');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(old, 'old claude');
+    const later = Date.now() + 2 * 3_600_000;
+    assert.deepEqual(copies.oldCopies(later), [], 'no copy made yet: which are current is not known');
+    const current = copies.make(node)!;
+    fs.writeFileSync(old, 'old claude');
+    fs.writeFileSync(planted, 'x');
+    assert.deepEqual(copies.oldCopies(), [], 'written within the hour');
+    assert.deepEqual(copies.oldCopies(later), [old]);
+    assert.deepEqual(await copies.retryOld(later), [old]);
+    assert.deepEqual([old, current, planted].map((p) => fs.existsSync(p)), [false, true, true]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('w8447: the uv copy the slot prune runs is not swept as planted by the next copy of another program', async () => {
   const root = tmpDir('lowcopy-');
   const uv = path.join(root, 'uv.exe');

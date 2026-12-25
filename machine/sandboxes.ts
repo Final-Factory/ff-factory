@@ -602,6 +602,11 @@ export class SandboxPool {
     this.settled = true;
   }
 
+  /** Whether the settings in force are the portal's (its welcome came), not daemon.json's from before it. */
+  get isSettled() {
+    return this.settled;
+  }
+
   get configured() {
     return !!this.settings;
   }
