@@ -130,7 +130,7 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -316,7 +316,7 @@ interface HeldCall {
   why: string;
 }
 /** update_work's input (Agents' tool). */
-type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all' };
+type HoldInput = { machine: string; action: 'hold' | 'lift'; except?: string[]; hours?: number; resumes?: 'running' | 'all'; scope?: HoldScope };
 /** The two settings an owner's own yes lifts for one request (setOwnerYes), and how each is said. */
 const YES = {
   load: { key: 'loadTestYes', ended: 'loadTestYesEndedAt', field: 'load_test_yes', setting: 'noLoadTests', name: 'load-test', what: 'load test', a: 'a load test', many: 'load tests', by: 'w11163', of: loadTestYesOf },
@@ -3876,7 +3876,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!this.machineIds().map(placeId).includes(placeId(machine))) throw new Error(`hold: ${h.machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
     const was = w.holdAsk;
     const at = this.now().toISOString();
-    w.holdAsk = { machine, action: h.action, words: clip(said || `lift ${machine}`, 300), who: owner.displayName, at, ...(h.except?.length ? { except: h.except } : {}), ...(h.hours ? { hours: h.hours } : {}), ...(h.resumes ? { resumes: h.resumes } : {}) };
+    w.holdAsk = { machine, action: h.action, words: clip(said || `lift ${machine}`, 300), who: owner.displayName, at, ...(h.except?.length ? { except: h.except } : {}), ...(h.hours ? { hours: h.hours } : {}), ...(h.resumes ? { resumes: h.resumes } : {}), ...(h.action === 'hold' && h.scope ? { scope: h.scope } : {}) };
     const own = this.turnOwnWords(chat, words).own;
     if (own && this.d.holdMachine) {
       // Set by the shared path, which marks w.holdAsk set: it reads the request from the store, so it is put first.
@@ -3907,7 +3907,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ALREADY IN FORCE on ${machine}: nothing to set, and the ask is spent; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
     }
     console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) recorded NOT SET: not ${owner.displayName}'s own turn; the dispatcher sets it (w5895)`);
-    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
+    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action}${w.holdAsk.scope ? ` scope=${w.holdAsk.scope}` : ''} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
   }
 
   private updateNow(chat: SessionHandle, input: UpdateInput): string {

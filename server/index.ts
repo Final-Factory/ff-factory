@@ -222,7 +222,7 @@ import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
 import { holdsOwnCopy } from '../shared/pageCache.ts';
 import { portalSpawnMode, useSpawnThread } from './spawnThread.ts';
 import { StallProfiler } from './stallProfile.ts';
-import { drainOf, drainHold } from './machineDrain.ts';
+import { drainOf, runnerStopHold } from './machineDrain.ts';
 
 // The VM's vault key (w5506): the descriptor systemd opened for this service (OpenFile=), read and closed first, before this
 // process starts anything that could inherit it.
@@ -706,8 +706,7 @@ machines.ciGithub = new CiRunnersGithub({ run: () => ghRunner(undefined, 'ci_run
   setInterval(readRunners, CI_RUNNERS_READ_EVERY_MS).unref();
 }
 machines.runnerHoldFor = (id) => {
-  const d = drainOf(store.machines.get(id));
-  return d ? drainHold(d) : cfg.placement?.hold?.[id] || undefined;
+  return runnerStopHold(drainOf(store.machines.get(id)), cfg.placement?.hold?.[id]);
 };
 // w7100: each daemon's checkout pin mode (server/checkoutPin.ts) rides with its clean-up config.
 machines.cleanupFor = (id) => ({ ...(store.machines.get(id)?.local ? { everyMinutes: 0, softFreeGB: 0 } : machineCleanupSettings(cfg, id)), checkoutPin: checkoutPinMode(cfg.checkoutPin, id) });

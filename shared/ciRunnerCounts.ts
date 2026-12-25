@@ -110,8 +110,8 @@ export interface CiRunnerLocal {
    * set aside (w8413), so nothing can connect it.
    */
   state: 'busy' | 'running' | 'suspended' | 'stopped' | 'set-aside';
-  /** Who suspended it: the setting (scaled), a person's hold (hold), a timed run (timed), the CPU gate (gate). */
-  by?: 'scaled' | 'hold' | 'timed' | 'gate';
+  /** Who suspended it: the setting (scaled), a person's hold (hold), the machine's own pause (pause), a timed run (timed), the CPU gate (gate). */
+  by?: 'scaled' | 'hold' | 'pause' | 'timed' | 'gate';
   /** The plan's word on it: on, off, or absent when the plan does not name it. */
   plan?: 'on' | 'off';
   /** w9597: listener health/stall/restart status from machine/runnerListenerHeal.ts. */
@@ -188,7 +188,7 @@ export function ciRunnerPlanOf(v: unknown): CiRunnerPlan | undefined {
 }
 
 const STATES = new Set(['busy', 'running', 'suspended', 'stopped', 'set-aside']);
-const BYS = new Set(['scaled', 'hold', 'timed', 'gate']);
+const BYS = new Set(['scaled', 'hold', 'pause', 'timed', 'gate']);
 const HEALTH_STATES = new Set(['healthy', 'dead', 'stalled']);
 const HEAL_MODES = new Set(['off', 'warn', 'enforce']);
 
@@ -235,9 +235,9 @@ export interface CiRunnerGithub {
   labels: string[];
 }
 
-/** One runner's live state in a few words: "ffu-beast-2 (ffu): busy, plan on, GitHub online busy". */
-export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefined): string {
-  const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? 'hold or pause' : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
+/** One runner's live state in a few words: "ffu-beast-2 (ffu): busy, plan on, GitHub online busy". `hold`: the hold on its machine, named for a runner it stopped (w11510). */
+export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefined, hold?: string): string {
+  const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? `stopped by the hold${hold ? `: ${hold}` : ''}` : r.by === 'pause' ? "stopped by the computer's pause" : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
   const kind = gh ? runnerKindOf(gh.labels) : undefined;
   const github = gh ? `GitHub ${gh.status}${gh.busy ? ' busy' : ''}` : 'GitHub not read';
   const heal = r.health
