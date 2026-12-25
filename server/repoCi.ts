@@ -428,14 +428,23 @@ export async function commitNames(gh: Runner, c: RepoCi, sha: string, word: stri
   return names((await ghJson<{ files?: Patched }>(gh, [`repos/${c.repo}/commits/${sha}`])).files, word);
 }
 
-/** w10270: the commits that landed on the trunk itself since `since`, newest first (its first parents: never a merged branch's own). */
-export async function trunkCommits(gh: Runner, c: RepoCi, since: string): Promise<{ sha: string; date: string }[]> {
+/** w11447: whether a trunk commit's diff touches `file` (repo-relative path, forward slashes). */
+export async function commitTouchesFile(gh: Runner, c: RepoCi, sha: string, file: string): Promise<boolean> {
+  const norm = file.replace(/\\/g, '/').toLowerCase();
+  const files = (await ghJson<{ files?: { filename?: string }[] }>(gh, [`repos/${c.repo}/commits/${sha}`])).files;
+  return Array.isArray(files) && files.some((f) => (f.filename ?? '').replace(/\\/g, '/').toLowerCase() === norm);
+}
+
+/** w10270, w11447: the commits that landed on the trunk itself since `since`, newest first (its first parents: never a merged branch's own). */
+export async function trunkCommits(gh: Runner, c: RepoCi, since: string): Promise<{ sha: string; date: string; message?: string }[]> {
   const p = new URLSearchParams({ sha: c.trunk, since, per_page: '100' });
-  const all = await ghJson<{ sha: string; parents?: { sha: string }[]; commit?: { committer?: { date?: string } } }[]>(gh, [`repos/${c.repo}/commits?${p}`]);
-  const out: { sha: string; date: string }[] = [];
+  const all = await ghJson<{ sha: string; parents?: { sha: string }[]; commit?: { committer?: { date?: string }; message?: string } }[]>(gh, [`repos/${c.repo}/commits?${p}`]);
+  const out: { sha: string; date: string; message?: string }[] = [];
   if (!Array.isArray(all)) return out;
   const bySha = new Map(all.map((x) => [x.sha, x]));
-  for (let x = all[0]; x; x = bySha.get(x.parents?.[0]?.sha ?? '')!) out.push({ sha: x.sha, date: x.commit?.committer?.date ?? '' });
+  for (let x = all[0]; x; x = bySha.get(x.parents?.[0]?.sha ?? '')!) {
+    out.push({ sha: x.sha, date: x.commit?.committer?.date ?? '', ...(x.commit?.message ? { message: x.commit.message } : {}) });
+  }
   return out;
 }
 
@@ -445,15 +454,38 @@ export async function runCreatedAt(gh: Runner, c: RepoCi, run: number): Promise<
   return j.created_at || undefined;
 }
 
-/** w10234: the newest commit on `c.trunk` touching `file` (repo-relative path), or undefined when none. */
-export async function latestFileCommit(gh: Runner, c: RepoCi, file: string): Promise<{ sha: string; date: string } | undefined> {
+/**
+ * w10234, w11447: the newest commit on `c.trunk` touching `file` (repo-relative path), with when it actually landed on
+ * `c.trunk`. GitHub's `commits?path=...` returns the branch commit whose committer date can precede the merge into
+ * `c.trunk` (ffu-trunk-6: ffu#3666's branch commit was 14:33:10Z, merged 15:18:35Z), so we also check `commits/{sha}/pulls`
+ * for a merged PR targeting `c.trunk` and use its merge commit and `merged_at` when newer.
+ */
+export async function latestFileCommit(gh: Runner, c: RepoCi, file: string): Promise<{ sha: string; date: string; pr?: number } | undefined> {
   const p = new URLSearchParams({ sha: c.trunk, path: file, per_page: '1' });
   const j = await ghJson<{ sha?: string; date?: string } | null>(gh, [
     `repos/${c.repo}/commits?${p}`,
     '--jq',
     'if length > 0 then {sha: .[0].sha, date: (.[0].commit.committer.date // .[0].commit.author.date)} else null end',
   ]);
-  return j?.sha && j?.date ? { sha: j.sha, date: j.date } : undefined;
+  if (!j?.sha || !j?.date) return undefined;
+  let sha = j.sha;
+  let date = j.date;
+  let pr: number | undefined;
+  const pulls = await ghJson<{ number?: number; merged_at?: string | null; merge_commit_sha?: string | null; base?: { ref?: string } }[]>(gh, [
+    `repos/${c.repo}/commits/${j.sha}/pulls`,
+  ]).catch(() => []);
+  if (Array.isArray(pulls)) {
+    const mergedToTrunk = pulls
+      .filter((x) => x.merged_at && (!x.base?.ref || x.base.ref === c.trunk))
+      .sort((a, b) => (Date.parse(a.merged_at!) || 0) - (Date.parse(b.merged_at!) || 0));
+    const first = mergedToTrunk[0];
+    if (first?.merged_at && (Date.parse(first.merged_at) || 0) > (Date.parse(date) || 0)) {
+      date = first.merged_at;
+      if (first.merge_commit_sha) sha = first.merge_commit_sha;
+      if (first.number) pr = first.number;
+    }
+  }
+  return { sha, date, ...(pr ? { pr } : {}) };
 }
 
 /** w10234: whether `descendant` contains `ancestor` in git history (i.e. `ancestor...descendant` is identical or ahead). */
