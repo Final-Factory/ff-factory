@@ -3,6 +3,7 @@ import { hostLookNow } from '../machine/hostLook.ts';
 import { probeTools } from '../machine/baseline.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
+import { looseState } from '../machine/looseCopy.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
@@ -13,6 +14,7 @@ import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
+import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
@@ -52,6 +54,11 @@ const CHECKS = {
   isLink: (p: string) => isLink(p),
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),
+  looseState,
+  savePassMarker: (dir: string, m: PassMarker) => passMarkerFile(dir).save(m),
+  clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
+  saveStaleAt: (dir: string, at: number) => staleAtFile(dir).save(at),
+  appendCleanupLog,
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

@@ -88,14 +88,16 @@ the slot homes, the player lease sweep, what deleted light folders left, and the
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each
 step runs whole on the thread, in one of six lanes: `soon` for what the hello or an agent start waits for, `sweep` for the
 background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tools are (`Daemon.lookAtPinnedTools`), `notes` for the small files the timers
-read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities), and `fence` for the Low labelling's link
+read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities, the clean-up's marker, turn and log), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
 by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
 check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. The read-log helper, a program that keeps running, is started and ended on a
 thread of its own (`server/pipedChild.ts`). A hello waits 25 s at most for the tool probes; they follow it when they are done. An ask that takes 2 s or more
-is a `file checks:` line in daemon.log with its number of file calls and its longest one. New start-up or timer code that
-calls `realpath` goes through one of them.
+is a `file checks:` line in daemon.log with its number of file calls and its longest one. The plan usage request, which starts
+a program, has a thread of its own too (`server/planUsage.ts`; it held the loop 12.7 s, 2026-12-25 03:34Z). New start-up or timer code that
+calls `realpath` goes through one of them. Code that `ff-leftovers` runs as well (`unpushedWorkWhy` and what it calls) uses
+`fs.promises` instead: that command ends when it is done, and a check thread would keep it.
 
 **Limits of a git download (w11172).** Every fetch, clone and pull that `run()` or `ffu-slot` starts gets the limits of
 `server/gitLimits.ts`: two threads and at most 1 GiB of pack files mapped per git program

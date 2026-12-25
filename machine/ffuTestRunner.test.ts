@@ -101,7 +101,7 @@ test('w7904: the record is the spool\'s local test record, which the portal read
   assert.equal(writeRecord(d, [], 0, 1, 'cargo test', d), undefined, 'no tests, no record');
 });
 
-test("w7904: one cargo run's binaries join one running record, owner first, which the spool reads", (t) => {
+test("w7904: one cargo run's binaries join one running record, owner first, which the spool reads", async (t) => {
   const d = tmp(t);
   const at = Date.parse('2026-12-03T08:20:00Z');
   const one = writeRecord(d, [{ name: 'p/x::a', outcome: 'fail', ms: 3 }], at, at + 10, 'cargo test', d, {}, 777)!;
@@ -111,8 +111,8 @@ test("w7904: one cargo run's binaries join one running record, owner first, whic
   assert.equal(two, one, 'the same run, the same file');
   const other = writeRecord(d, [{ name: 'p/z::c', outcome: 'pass', ms: 1 }], at + 40, at + 50, 'cargo test', d, {}, 778);
   assert.notEqual(other, one, 'another cargo run, its own record');
-  assert.equal(ownerGone(one, (pid) => pid !== 777), true);
-  assert.equal(ownerGone(one, () => true), false);
+  assert.equal(await ownerGone(one, (pid) => pid !== 777), true);
+  assert.equal(await ownerGone(one, () => true), false);
   const rec = parseLocalRecord(fs.readFileSync(one, 'utf8'));
   assert.deepEqual(rec?.tests.map((r) => [r.name, r.outcome]), [['p/y::b', 'pass'], ['p/x::a', 'pass']], 'a re-run test keeps its last result');
 });
