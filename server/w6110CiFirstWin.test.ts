@@ -819,8 +819,7 @@ test('w6217: enforce: the orphaned tools go to the priority with the rest, recor
   const res = await r.cf.tick();
   assert.equal(res?.orphans, 2);
   assert.equal(res?.lowered, 3, '22, 41 and 42');
-  assert.equal(r.prio.get(22), P.PRIORITY_BELOW_NORMAL, '22 python.exe');
-  for (const pid of [41, 42]) assert.equal(r.prio.get(pid), P.PRIORITY_LOW, `${pid} heavy build goes to Idle`);
+  for (const pid of [22, 41, 42]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
   for (const pid of [40, 50, 51, 60, 70, 80]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `${pid} keeps its own`);
   assert.deepEqual(r.record()['41@141'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'cargo.exe' });
   assert.deepEqual(r.record()['42@142'], { prev: P.PRIORITY_NORMAL, at: 1_000_000, host: 20, session: 'aaaa1111', image: 'rustc.exe' });
@@ -848,7 +847,7 @@ test("w6217: enforce: a bench or a person's turn keeps the orphans where they ar
   r.advance(60_000);
   r.started.set(42, r.now()); // 42 is a new process with that pid, started after the listing could have been taken
   await r.cf.tick();
-  assert.equal(r.prio.get(41), P.PRIORITY_LOW);
+  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL);
   assert.equal(r.prio.get(42), P.PRIORITY_NORMAL);
 });
 
@@ -893,7 +892,7 @@ test('w6217: a failed environment read is said once and tried again only after 5
   const res = await r.cf.tick();
   assert.ok(r.lines.some((l) => /environments read again/.test(l)));
   assert.equal(res?.orphans, 2);
-  assert.equal(r.prio.get(41), P.PRIORITY_LOW);
+  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL);
 });
 
 test('w6222 review: the orphaned wrapper above a runner listener is not an agent tool, nor what is above it', async () => {
@@ -943,7 +942,7 @@ test("w6225 review: a runner's run.cmd wrapper is not lowered while its listener
   const r = rig({ procs, mode: 'enforce', env: { ...ORPHAN_ENV, 90: { session: 'aaaa1111', root: ROOT } }, root: ROOT, prio: [...NORMAL_ORPHANS, [90, P.PRIORITY_NORMAL]] });
   await r.cf.tick();
   assert.equal(r.prio.get(90), P.PRIORITY_NORMAL, 'the next listener (and its jobs) would start at the lowered priority');
-  assert.equal(r.prio.get(41), P.PRIORITY_LOW, 'the real orphaned build tool is still lowered to Idle');
+  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL, 'the real orphaned build tool is still lowered to BelowNormal');
 });
 
 test("w6225 review: a runner's conhost.exe naming only its folder is not lowered either", async () => {
@@ -1024,7 +1023,7 @@ test('w6596: enforce: a broker player (its starter gone, found by its session en
   assert.equal(res?.players, 1);
   assert.equal(res?.orphans, 2, 'the player is not one of the orphaned tools');
   assert.equal(r.prio.get(90), P.PRIORITY_NORMAL);
-  assert.equal(r.prio.get(41), P.PRIORITY_LOW);
+  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL);
   assert.match(r.lines.find((l) => /game player process\(es\)/.test(l))!, /kept 1 game player .*: 90 FinalFactory\.exe \(/);
   assert.doesNotMatch(r.lines.find((l) => /found by their session's environment/.test(l))!, /FinalFactory/);
 });
@@ -1066,14 +1065,14 @@ test('w6596 (w6608 review): enforce: a player step 1 lowered goes back to its re
   // step 1's world: 24 was a lowered tool (as a player still was before step 2)
   const r = rig({ procs: [...BASE, { pid: 24, ppid: 21, cmd: 'rustc.exe' }], prio: [[24, P.PRIORITY_ABOVE_NORMAL]], mode: 'enforce' });
   await r.cf.tick();
-  assert.equal(r.prio.get(24), P.PRIORITY_LOW);
+  assert.equal(r.prio.get(24), P.PRIORITY_BELOW_NORMAL);
   assert.ok(Object.keys(r.record()).some((k) => k.startsWith('24@')));
   r.setProcs(PLAYER_TREE.filter((p) => p.pid !== 25)); // the same process, now seen as the player it is
   r.advance(60_000);
   await r.cf.tick();
   assert.equal(r.prio.get(24), P.PRIORITY_ABOVE_NORMAL, 'what it was before it was lowered');
   assert.ok(!Object.keys(r.record()).some((k) => k.startsWith('24@')), 'no longer in the record');
-  assert.match(r.lines.find((l) => /raised 1 game player/.test(l))!, /24 FinalFactory\.exe Idle to AboveNormal \(lowered here before\)/);
+  assert.match(r.lines.find((l) => /raised 1 game player/.test(l))!, /24 FinalFactory\.exe BelowNormal to AboveNormal \(lowered here before\)/);
 });
 
 test('w6596: no game player, no line and no count', async () => {
@@ -1287,13 +1286,15 @@ test('w11403: one rule for every Windows computer (winCiFirstSettings) and WinPr
   assert.deepEqual(ran, [['ioprio', '1', '40', '41']]);
 });
 
-test('w11403: heavy worker builds (rustc, clippy-driver, tsc, MSBuild, bcl) go to Idle + Low I/O beside CI; restored when CI ends or bench lock starts', async () => {
+test('w11403: heavy worker builds (rustc, clippy-driver, tsc, MSBuild) go to BelowNormal + Low I/O beside CI; shared services/locks (sccache, cargo) are protected', async () => {
   const procs: WinProc[] = [
     ...BASE,
     { pid: 40, ppid: 22, cmd: 'rustc.exe --crate-name ffu' },
     { pid: 41, ppid: 22, cmd: 'clippy-driver.exe --crate-name ffu' },
     { pid: 42, ppid: 22, cmd: 'tsc.exe -p tsconfig.json' },
     { pid: 43, ppid: 22, cmd: 'MSBuild.exe /m' },
+    { pid: 44, ppid: 22, cmd: 'cargo.exe test' }, // holds cargo cache/target locks: BelowNormal CPU, Normal I/O
+    { pid: 45, ppid: 22, cmd: 'sccache.exe --start-server' }, // shared cache server: stays Normal CPU + Normal I/O
   ];
   const r = rig({
     procs,
@@ -1302,28 +1303,32 @@ test('w11403: heavy worker builds (rustc, clippy-driver, tsc, MSBuild, bcl) go t
       [41, P.PRIORITY_NORMAL],
       [42, P.PRIORITY_NORMAL],
       [43, P.PRIORITY_NORMAL],
+      [44, P.PRIORITY_NORMAL],
+      [45, P.PRIORITY_NORMAL],
     ],
     mode: 'enforce',
     trackIo: true,
   });
   await r.cf.tick();
   assert.equal(r.prio.get(22), P.PRIORITY_BELOW_NORMAL, 'general tool (python) stays BelowNormal');
-  for (const pid of [40, 41, 42, 43]) assert.equal(r.prio.get(pid), P.PRIORITY_LOW, `heavy build pid ${pid} goes to Idle`);
+  for (const pid of [40, 41, 42, 43]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `heavy build pid ${pid} stays BelowNormal CPU (no Idle starvation)`);
+  assert.equal(r.prio.get(44), P.PRIORITY_BELOW_NORMAL, 'cargo.exe at BelowNormal CPU');
+  assert.equal(r.prio.get(45), P.PRIORITY_NORMAL, 'shared sccache.exe stays Normal CPU');
   assert.equal(r.ioSet.length, 1);
   assert.equal(r.ioSet[0].level, IO_PRIORITY_LOW);
-  assert.deepEqual(r.ioSet[0].pids.sort((a, b) => a - b), [40, 41, 42, 43]);
+  assert.deepEqual(r.ioSet[0].pids.sort((a, b) => a - b), [40, 41, 42, 43], 'only heavy compilers get Low I/O; cargo and sccache keep Normal I/O');
 
   // End CI job: everything restored to Normal CPU + Normal I/O
   r.setProcs(procs.filter((p) => ![10, 11, 12].includes(p.pid)));
   r.advance(60_000);
   await r.cf.tick();
-  for (const pid of [22, 40, 41, 42, 43]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} restored after CI`);
+  for (const pid of [22, 40, 41, 42, 43, 44, 45]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} restored after CI`);
   assert.equal(r.ioSet.length, 2);
   assert.equal(r.ioSet[1].level, IO_PRIORITY_NORMAL);
   assert.deepEqual(r.ioSet[1].pids.sort((a, b) => a - b), [40, 41, 42, 43]);
 });
 
-test('w11403: sandbox Unity.exe and Burst compiler (bcl.exe) are lowered beside CI; owner Unity.exe and Licensing Client are never touched', async () => {
+test('w11403: sandbox Unity.exe (BelowNormal, Normal I/O) and Burst compiler (bcl.exe, BelowNormal + Low I/O) yield beside CI; owner Unity.exe and Licensing Client untouched', async () => {
   const SB = 'V:\\ffw\\sandboxes';
   const procs: WinProc[] = [
     ...BASE.filter((p) => p.pid !== 23),
@@ -1349,13 +1354,13 @@ test('w11403: sandbox Unity.exe and Burst compiler (bcl.exe) are lowered beside 
     trackIo: true,
   });
   await r.cf.tick();
-  assert.equal(r.prio.get(51), P.PRIORITY_LOW, 'sandbox bcl.exe lowered to Idle');
-  assert.equal(r.prio.get(50), P.PRIORITY_BELOW_NORMAL, 'sandbox Unity.exe lowered to BelowNormal');
+  assert.equal(r.prio.get(51), P.PRIORITY_BELOW_NORMAL, 'sandbox bcl.exe lowered to BelowNormal CPU');
+  assert.equal(r.prio.get(50), P.PRIORITY_BELOW_NORMAL, 'sandbox Unity.exe lowered to BelowNormal CPU');
   assert.equal(r.prio.get(52), P.PRIORITY_NORMAL, 'Unity.Licensing.Client.exe never lowered');
   assert.equal(r.prio.get(60), P.PRIORITY_NORMAL, "owner's own Unity.exe never lowered");
   assert.equal(r.prio.get(61), P.PRIORITY_NORMAL, "owner's own bcl.exe never lowered");
   assert.equal(r.ioSet[0].level, IO_PRIORITY_LOW);
-  assert.deepEqual(r.ioSet[0].pids.sort((a, b) => a - b), [50, 51]);
+  assert.deepEqual(r.ioSet[0].pids, [51], 'only bcl.exe gets Low I/O; Unity.exe keeps Normal I/O for sandbox locks/IPC');
 
   // Bench lock restores sandbox Unity + bcl to Normal CPU + Normal I/O
   r.setHeld(true);
@@ -1364,5 +1369,5 @@ test('w11403: sandbox Unity.exe and Burst compiler (bcl.exe) are lowered beside 
   assert.equal(r.prio.get(50), P.PRIORITY_NORMAL, 'sandbox Unity.exe restored on bench lock');
   assert.equal(r.prio.get(51), P.PRIORITY_NORMAL, 'sandbox bcl.exe restored on bench lock');
   assert.equal(r.ioSet[1].level, IO_PRIORITY_NORMAL);
-  assert.deepEqual(r.ioSet[1].pids.sort((a, b) => a - b), [50, 51]);
+  assert.deepEqual(r.ioSet[1].pids, [51]);
 });

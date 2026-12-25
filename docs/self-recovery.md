@@ -741,11 +741,15 @@ each agent and the rest (editors, orphans, processes that ended) used over the l
 tools' processes run above the target priority.
 
 With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
-start) the same tick lowers general agent tools (`bash`, `python`, `node`, worker `ffu-server.exe` / `ffu-bots.exe`, etc.)
-and sandbox `Unity.exe` to `BelowNormal`, and heavy worker builds / Burst compilers (`rustc`, `clippy-driver`, `cargo`,
-`tsc`, `MSBuild`, linkers, `bcl.exe`, `bee_backend.exe`, `UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`)
-to `Idle` CPU + `Low` I/O priority (`ffprocs ioprio`, `NtSetInformationProcess(ProcessIoPriority)`), restoring both CPU
-and I/O priority when the CI job ends or a timed bench / person turn starts (w9269, w11403). Lower/raise events (and `bench quiet`
+start; unset stays `warn`) the same tick lowers general agent tools (`bash`, `python`, `node`, `cargo`, worker
+`ffu-server.exe` / `ffu-bots.exe`, etc.) and daemon-managed sandbox `Unity.exe` to `BelowNormal` CPU (keeping `Normal`
+I/O so shared locks such as cargo's cache lock and Unity's sandbox lock do not stall), and lowers heavy worker compilers,
+linkers and Burst (`rustc`, `clippy-driver`, `tsc`, `MSBuild`, linkers, `bcl.exe`, `bee_backend.exe`,
+`UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`) to `BelowNormal` CPU + `Low` I/O priority
+(`ffprocs ioprio`, `NtSetInformationProcess(ProcessIoPriority)`), restoring both CPU and I/O priority when the CI job
+ends or a timed bench / person turn starts (w9269, w11403). `BelowNormal` CPU (not `Idle`) is used so worker builds
+still make progress beside all-day CI (at `Idle`, w9252 measured 0.1 s CPU in 150 s), while `Low` I/O stops disk
+saturation. Shared cache servers (`sccache.exe`) and `Unity.Licensing.Client.exe` / `Unity Hub.exe` stay at `Normal`. Lower/raise events (and `bench quiet`
 suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
 and recorded in `portal_logs` under `source: "process_throttle"`. A notice counts every process, names at most 12 with
 game servers first, and a raise or resume says how long the longest was lowered or stopped (w10355):

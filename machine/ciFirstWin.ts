@@ -58,12 +58,14 @@ export interface WinCiFirstSettings {
   liveCores: number;
 }
 
-// BelowNormal for general tools (w9269: avoids starving interactive tools to fake hangs), Idle + Low I/O for heavy
-// builds and Burst compilers (w11403: BelowNormal compilers still saturated disk V: at 100% and slowed check (Windows)
-// by +35-80%). One rule for every Windows computer, controlled by daemon.json `winCiFirst` (off/warn/enforce).
+// BelowNormal CPU for both general tools and heavy builds (w9269, w11403): at Idle beside a Normal busy loop,
+// w9252 measured 0.1 s CPU in 150 s (starvation when CI runs all day, hurting total dev time). Pairing BelowNormal CPU
+// with Low Windows I/O priority (IoPriorityLow = 1) on heavy compilers/linkers/Burst stops 100% disk V: saturation
+// without starving worker builds. One rule for every Windows computer, controlled by daemon.json `winCiFirst` (off/warn/enforce;
+// unset defaults to "warn", so no computer is switched from warn to enforce by code).
 export const WIN_CI_FIRST_DEFAULT: WinCiFirstSettings = {
   priority: os.constants.priority.PRIORITY_BELOW_NORMAL,
-  buildPriority: os.constants.priority.PRIORITY_LOW,
+  buildPriority: os.constants.priority.PRIORITY_BELOW_NORMAL,
   buildIoPriority: IO_PRIORITY_LOW,
   warnCores: 4,
   warnEveryMs: 5 * 60_000,
@@ -314,12 +316,17 @@ const isUnityProtected = (p: WinProc) => {
  */
 const isUnityAux = (p: WinProc) => isUnityProtected(p) || /\\editor\\data\\/i.test(p.cmd.replace(/\//g, '\\'));
 
+/** w11403: shared services that other workers or CI may wait on (never lowered, avoiding priority inversion). */
+export const isSharedService = (p: WinProc | undefined): boolean => !!p && /^sccache(\.exe)?$/i.test(imageOf(p));
+
 /**
- * w11403: heavy worker build, compiler, linker and Unity Burst processes that saturate CPU and disk I/O at BelowNormal.
- * Lowered to Idle CPU + Low I/O beside a CI job so CI builds and test suites are not starved.
+ * w11403: heavy worker build, compiler, linker and Unity Burst processes that saturate disk I/O at Normal I/O priority.
+ * Lowered to BelowNormal CPU + Low I/O beside a CI job so CI builds and test suites are not starved while worker builds
+ * still make progress. Excludes shared-lock holders (cargo, cargo-clippy, sccache, Unity.exe, git, ffu-slot) so no
+ * priority inversion stalls another worker or CI job.
  */
 const HEAVY_BUILD_RE =
-  /^(cargo|cargo-clippy|rustc|clippy-driver|rustdoc|rust-lld|lld-link|link|lld|cl|clang|clang\+\+|msbuild|tsc|esbuild|bcl|bee_backend|unityshadercompiler|unity\.ilpp\.runner|il2cpp|sccache|cmake|ninja|dotnet|build-script-[\w-]+)(\.exe)?$/i;
+  /^(rustc|clippy-driver|rustdoc|rust-lld|lld-link|link|lld|cl|clang|clang\+\+|msbuild|tsc|esbuild|bcl|bee_backend|unityshadercompiler|unity\.ilpp\.runner|il2cpp|cmake|ninja|dotnet|build-script-[\w-]+)(\.exe)?$/i;
 export const isHeavyBuild = (p: WinProc | undefined): boolean => !!p && HEAVY_BUILD_RE.test(imageOf(p));
 
 /** Normalize a Windows path for prefix comparison (case-insensitive, backslashes, no trailing slash). */
@@ -984,7 +991,7 @@ export class WinCiFirst {
       for (const pid of pids) {
         const p = procOf.get(pid);
         if (unity.has(p?.ppid ?? -1) || (p && isUnity(p))) unity.add(pid);
-        else if (p && p.ppid !== root) tools.set(pid, root);
+        else if (p && p.ppid !== root && !isSharedService(p)) tools.set(pid, root);
       }
     }
     // w11403: daemon-managed sandbox Unity editors (-projectPath under sandboxRoot) and their heavy build/Burst children
@@ -1053,7 +1060,7 @@ export class WinCiFirst {
       const p = this.d.priorityOf(pid);
       return p !== undefined && p < s.priority;
     });
-    for (const [pid, host] of orphaned) tools.set(pid, host);
+    for (const [pid, host] of orphaned) if (!isSharedService(procOf.get(pid))) tools.set(pid, host);
     const playerTools = [...kept.keys()].filter((pid) => {
       const p = this.d.priorityOf(pid);
       return p !== undefined && p < s.priority;
@@ -1061,7 +1068,9 @@ export class WinCiFirst {
     const sessionOf = new Map(real.map((h) => [h.pid, h.session]));
     let above = 0;
     const targetPrioOf = (p: WinProc | undefined) => (isHeavyBuild(p) ? (s.buildPriority ?? s.priority) : s.priority);
-    const wantIoOf = (p: WinProc | undefined) => (isHeavyBuild(p) || (!!p && isUnity(p))) && s.buildIoPriority !== undefined && !!this.d.setIoPriority;
+    // Only pure compute/disk-heavy compilers & Burst (isHeavyBuild) get Low I/O; Unity.exe, cargo and sccache keep Normal I/O
+    // so they never stall shared locks (sandbox Temp/UnityLockfile, cargo cache locks, sccache server) (w11403).
+    const wantIoOf = (p: WinProc | undefined) => isHeavyBuild(p) && s.buildIoPriority !== undefined && !!this.d.setIoPriority;
     const loweredNow: { k: string; pid: number; prev: number; target: number; host?: number; io?: boolean }[] = [];
     let lowerFailed = 0;
     const low = new Set<number>(); // hosts with a tool at the lowered priority now
