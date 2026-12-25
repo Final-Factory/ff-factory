@@ -224,13 +224,15 @@ export function inPilot(sessionId: string, percent: number): boolean {
 }
 
 /**
- * Whether this worker is due for an automatic compaction now (w1469): before a long wait (`waiting`, why it waits) from
+ * Whether this worker is due for an automatic compaction now (w1469): before a long wait (`waits`, why it waits) from
  * beforeWaitTokens, else by its context as an orchestrator's (compactionDue, no cost trigger: a worker's turn is long by nature).
  */
-export function workerCompactionDue(info: Pick<SessionInfo, 'contextTokens' | 'lastTurnCostUsd' | 'lastCompaction' | 'turns'>, s: WorkerCompactSettings, waiting?: string): AutoCompaction | undefined {
+export function workerCompactionDue(info: Pick<SessionInfo, 'contextTokens' | 'lastTurnCostUsd' | 'lastCompaction' | 'turns'>, s: WorkerCompactSettings, waits?: string | (() => string | undefined)): AutoCompaction | undefined {
   const ctx = info.contextTokens;
   if (!ctx) return undefined;
-  if (waiting && s.beforeWaitTokens > 0 && ctx >= s.beforeWaitTokens) return { trigger: 'wait', reason: `it waits (${waiting.slice(0, 160)}) with the context at ${num(ctx)} tokens` };
+  // w11141: whether it waits reads the whole ledger, so it is asked only where the answer counts.
+  const waiting = s.beforeWaitTokens > 0 && ctx >= s.beforeWaitTokens ? (typeof waits === 'function' ? waits() : waits) : undefined;
+  if (waiting) return { trigger: 'wait', reason: `it waits (${waiting.slice(0, 160)}) with the context at ${num(ctx)} tokens` };
   return compactionDue(info, { atTokens: s.atTokens, atTurnUsd: 0 });
 }
 
@@ -556,7 +558,7 @@ export class AutoCompactor {
     }
     const owed = orch ? s.info.compactOwed : undefined;
     const asked = this.requested.get(id);
-    let due: AutoCompaction | undefined = asked !== undefined ? { trigger: 'self', reason: 'the orchestrator asked for it' } : ws ? workerCompactionDue(s.info, ws, this.waitsLong(s.info)) : compactionDue(s.info, autoCompactSettings(this.cfg));
+    let due: AutoCompaction | undefined = asked !== undefined ? { trigger: 'self', reason: 'the orchestrator asked for it' } : ws ? workerCompactionDue(s.info, ws, () => this.waitsLong(s.info)) : compactionDue(s.info, autoCompactSettings(this.cfg));
     // An owed one stays due until one finishes (w1749).
     if (!due && owed) due = { trigger: owed.trigger, reason: owed.reason };
     if (!due) return 'not due';

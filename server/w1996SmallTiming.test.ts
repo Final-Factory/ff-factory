@@ -278,12 +278,12 @@ test('w1996: a stopped worker waiting on a computer that takes no timed runs is 
   // lothsahn's w1996 review, 2026-10-24: w1789's worker d80ca173 stopped with "waiting for a sandbox on m5 for the timed runs".
   const f = timedFacts(fleet(), {}, 'timed');
   const line = 'waiting for a sandbox on m5 for the timed runs; then PRs for the Steam Input and hover card fixes';
-  assert.equal(noTimedWaitOf(line, f.noTimed), 'm5');
-  assert.equal(noTimedWaitOf('waiting on M5 for the bench A/B', f.noTimed), 'm5', 'any case, any timing word');
-  assert.equal(noTimedWaitOf('waiting for a sandbox on lunalaptop for the timed runs', f.noTimed), undefined, 'a computer that takes timed runs');
-  assert.equal(noTimedWaitOf('waiting for a sandbox on m5 for the clip', f.noTimed), undefined, 'untimed work may wait on m5');
-  assert.equal(noTimedWaitOf('the timed runs are done on lunalaptop; m5 builds the Mac player', f.noTimed), undefined, 'no wait');
-  assert.equal(noTimedWaitOf('waiting for a sandbox on m50 for the timed runs', f.noTimed), undefined, 'a whole id only');
+  assert.equal(noTimedWaitOf(line, () => f.noTimed), 'm5');
+  assert.equal(noTimedWaitOf('waiting on M5 for the bench A/B', () => f.noTimed), 'm5', 'any case, any timing word');
+  assert.equal(noTimedWaitOf('waiting for a sandbox on lunalaptop for the timed runs', () => f.noTimed), undefined, 'a computer that takes timed runs');
+  assert.equal(noTimedWaitOf('waiting for a sandbox on m5 for the clip', () => f.noTimed), undefined, 'untimed work may wait on m5');
+  assert.equal(noTimedWaitOf('the timed runs are done on lunalaptop; m5 builds the Mac player', () => f.noTimed), undefined, 'no wait');
+  assert.equal(noTimedWaitOf('waiting for a sandbox on m50 for the timed runs', () => f.noTimed), undefined, 'a whole id only');
   const told = noTimedWaitNotice('w1789', line, 'm5', f.noTimed.m5, f.takes);
   assert.ok(!f.takes.includes('m5'));
   assert.equal(f.takes[0], 'lunalaptop', 'the smallest computer with room first');
