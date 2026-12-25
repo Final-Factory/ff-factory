@@ -805,6 +805,11 @@ eight of them, 12.7 GB, unwritten for 66 min to 7.4 h), `warn` (listed only; a m
 next daemon start). On a machine with `machineConfig: "enforce"` set it in the machine config file's `daemon` section as well
 ([machine-config.md](machine-config.md)): an update takes a key the file lacks out of daemon.json, and unset means `on`. The start line says which runs.
 
+A slot's own `target/` without cargo's CACHEDIR.TAG (w10337) is judged like a tagged one when it holds `.rustc_info.json`, a
+profile folder with `.cargo-lock`, or a tagged target. Cargo tags only a folder it makes itself: `check_snapshot_compat.sh`, run
+first in a slot whose target is gone, makes `target/` as the parent of `target/compat-base`. daemon.json `ffuUntaggedTargetMode`:
+`warn` (the default: a pass lists what would go), `on`, or `off` (kept, as before w10337). A kept one is named in the pass's log.
+
 **Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
 - **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.
 - **Old FFU runner `_work/_temp/*` entries (`ffu-runner-temp`, daemon.json `runnerTempMode`).** Individual entries inside `<root>/ffu-runners/<runner>/_work/_temp/` that predate the current job's start time (minus a 15 min margin, read from the listener `_diag` log) and that no process uses are pruned even while `Runner.Worker` runs a job (runner internal `_github_*` / `_runner_*` folders are skipped while busy, and an unreadable listener log skips `_temp`). Default: `on` (enforced after LothDesktop's warn-first passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale entries, ~3.7 GB, untouched 17–23 days, with zero false positives); `warn` lists only (a mistyped value too), and `off` is the way back.

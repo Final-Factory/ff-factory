@@ -152,7 +152,7 @@ import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdic
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuUntaggedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { Borrowers } from '../server/borrowers.ts';
@@ -615,6 +615,8 @@ export interface DaemonConfig {
   deadLeftoversMode?: 'off' | 'warn' | 'on';
   /** w10356: unused nested targets of busy ffu slots on a low pass (server/installLeftovers.ts, ffuNestedTargetMode). */
   ffuNestedTargetMode?: 'off' | 'warn' | 'on';
+  /** w10337: an ffu slot's own target cargo never tagged (server/installLeftovers.ts, ffuUntaggedTargetMode). */
+  ffuUntaggedTargetMode?: 'off' | 'warn' | 'on';
   /** w10361: old entries inside FFU runners' `_work/_temp/` predating the current job (runnerTempMode). */
   runnerTempMode?: 'off' | 'warn' | 'on';
   /** w10361: replaced tool copies (`tools/*.old-*`, `cache/uv-old-*`) once idle (oldToolsMode). */
@@ -2044,6 +2046,7 @@ export class Daemon {
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
     log(ffuNestedTargetModeLine(cfg)); // w10356
+    log(ffuUntaggedTargetModeLine(cfg)); // w10337
     log(runnerTempModeLine(cfg)); // w10361
     log(oldToolsModeLine(cfg)); // w10361
     log(playerCacheModeLine(cfg)); // w11176
