@@ -1,4 +1,6 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
+import { TerminalRise } from './terminalRise.ts';
+import { readUsageHistory } from './usageHistoryStore.ts';
 import './journalRedactStart.ts';
 // Then (w10982): the Node report the Claude SDK asks for with each query is built once, here.
 import './reportStart.ts';
@@ -751,9 +753,13 @@ machines.processThrottle = (machineId, event) => {
   const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
   void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
 };
+const usageDir = (machineId: string) => path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+// Leftover terminal windows piling up on a Windows machine file their own bug (w11484).
+const terminalRise = new TerminalRise((machineId, sinceMs) => readUsageHistory(usageDir(machineId), { sinceMs, order: 'oldest' }));
 machines.usageSample = (machineId, sample) => {
-  const dir = path.join(cfg.dataDir, 'usage-history', machineId.replace(/[^\w.-]/g, '_'));
+  const dir = usageDir(machineId);
   void fileWrites.run(dir, 'usageSample', dir, sample).catch(() => {});
+  for (const hit of terminalRise.seen(machineId, sample)) agents.orchestrators.terminalRise(hit);
 };
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
