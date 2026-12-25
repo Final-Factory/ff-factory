@@ -165,6 +165,8 @@ export interface CleanupItem {
    */
   /** `strict` (w10337): judged by the last step's stricter rules (InstallLeftoverInput.floor). */
   ffuSlot?: { id: string; mark: string; strict?: true };
+  /** w11194: of a worker that said DONE itself: no check for unsaved work, so who it is and who uses it is asked again around the rename. */
+  saidDone?: true;
   /** Of a warn-first rule (w10378): said as planned, never removed. */
   warnOnly?: boolean;
   /** A superseded scene archive's write time: they go last, oldest first, whichever sandbox they are in. */
@@ -2851,7 +2853,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot;
+  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
   const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });

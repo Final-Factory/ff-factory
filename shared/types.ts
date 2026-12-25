@@ -253,6 +253,13 @@ export interface SessionInfo {
    */
   ranAs?: string;
   /**
+   * w11194: its last turn said DONE itself (or LEG DONE): when, and every request it was or had been on then. Cleared when
+   * its next turn starts. With `eraseTold`, its machine erases its temp folder unchecked once they all closed (server/saidDone.ts).
+   */
+  saidDone?: { at: string; on: string[] };
+  /** w11194: its current process started with the instruction that its temp folder is erased after its DONE (server/saidDone.ts). */
+  eraseTold?: true;
+  /**
    * The person whose own Claude tokens (their vault pool or their own token) its current process was started on (w1076);
    * absent when it ran on the machine's account. A live process whose requests now name another person is restarted at
    * its next turn boundary (SessionManager.accountMove), so the next turn runs on theirs.

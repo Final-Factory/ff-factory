@@ -334,7 +334,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
 // w11479 (no bump): `pr_clash` on `rpc` (daemon to portal): ff-pr merge's clash check. An older portal answers "not available to
 // this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
-const DECIDED = { protocol: 9, fingerprint: 'bf4d34c96df01056' };
+// w11194 (no bump): `saidDone?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
+// portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
+const DECIDED = { protocol: 9, fingerprint: '44a2548bf63124b7' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -13,6 +13,7 @@ import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
 import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
 import { buildOptions } from './launch.ts';
 import { HOST_LOGIN } from './usage.ts';
@@ -2627,4 +2628,70 @@ test('w8913: on the hub a local add_machine is not refused by the cell rule', ()
   const store = new Store(tmp);
   const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
   assert.equal(mm.cellDeployRefusal('beast'), undefined);
+});
+
+test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of the portal now, and a message to the worker takes it back', async (t) => {
+  const { store, mm, daemon, tmp, cleanup } = await setup();
+  t.after(cleanup);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  const at = new Date().toISOString();
+  const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
+  store.putWork(w);
+  const d = daemon();
+  const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
+  const why = () => inner.notErasable(id);
+  const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
+  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!inner.mayReturn);
+  assert.match(why() ?? '', /does not say that its worker said DONE/, 'closed, but it never said DONE');
+
+  Object.assign(s.info, { eraseTold: true, saidDone: { at, on: ['w9004'] } });
+  store.putSession(s.info);
+  beat();
+  await until('said DONE', () => why() === undefined);
+  const temp = path.join(tmp, 'tmp');
+  inner.agentTempRoots = () => [temp];
+  const it = { path: path.join(temp, `ffa-${id}`), rule: 'closed-session-temp', saidDone: true };
+  fs.mkdirSync(it.path, { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'elsewhere'));
+  assert.equal(await inner.saidDoneBusyNow(it), undefined);
+  assert.match((await inner.saidDoneBusyNow({ ...it, path: path.join(tmp, 'elsewhere') })) ?? '', /no temp folder of a worker/);
+  assert.equal(await inner.saidDoneBusyNow({ ...it, saidDone: undefined, path: path.join(tmp, 'elsewhere') }), undefined, 'another rule\'s item is not its to judge');
+
+  w.status = 'active';
+  store.putWork(w);
+  beat();
+  await until('reopened', () => why() !== undefined);
+  assert.ok(await inner.saidDoneBusyNow(it), 'kept, though it was planned');
+  w.status = 'done';
+  store.putWork(w);
+  beat();
+  await until('closed again', () => why() === undefined);
+  const ws = inner.ws;
+  inner.ws = undefined;
+  assert.ok(why(), 'no portal connected: nobody says so now');
+  inner.ws = ws;
+
+  s.send('one more thing');
+  assert.equal(s.info.saidDone, undefined, 'a new turn may make work the DONE did not speak of');
+  beat();
+  await until('taken back', () => why() !== undefined);
+});
+
+test('w11194: a worker counts as told only when its process starts with the rule in its instructions', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const hooks = mm.hooks!;
+  const specFor = hooks.specFor;
+  let append = '';
+  hooks.specFor = ((...a: Parameters<typeof specFor>) => ({ ...specFor(...a), append })) as typeof specFor;
+  const d = daemon() as unknown as { mayReturn?: Set<string> };
+  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!d.mayReturn);
+  for (const [text, told] of [['', undefined], [`x. ${TEMP_ERASED_RULE}. y`, true]] as const) {
+    append = text;
+    const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+    s.send('go');
+    await until('sent', () => s.live || !!s.info.turnOpenSince || s.info.eraseTold === told);
+    assert.equal(s.info.eraseTold, told);
+  }
 });

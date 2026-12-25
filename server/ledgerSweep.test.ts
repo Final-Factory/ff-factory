@@ -16,6 +16,7 @@ import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import { doneOf } from './work.ts';
+import { mayErase } from './saidDone.ts';
 import { FINDING_CHARS, recordFinding } from './findings.ts';
 import { useFakeVault } from './testVault.ts';
 import { W1829_AT, W1829_MERGES, W1829_PORTAL, W1829_PRS, W1829_REQUEST, W1829_WORKER } from './ledgerSweep.fixtures.ts';
@@ -2374,4 +2375,48 @@ test('PR #2042 review: the kept tail keeps the still-open line when a long Learn
     assert.ok(kept.text.startsWith('TL;DR: stood down.'), name);
     assert.equal(handedAway(w)?.to, '1d9bd364', `${name}: ${kept.text.slice(-300)}`);
   }
+});
+
+test('w11194: a turn that says DONE is kept on the session for its temp folder; a refused one, a cancelled request, a close by hand and a reopen keep the check', async (t) => {
+  const { request, worker, o, store } = setup(t);
+  const may = (id: string) => mayErase(store.sessions.get(id), store.work);
+  const told = { eraseTold: true } as const;
+  request('w1', { sessionIds: ['s1'], prs: [] });
+  request('w2', { sessionIds: ['s1'], prs: [] });
+  const s1 = worker('s1', told);
+  o.workerTurnEnded(s1, 'First one merged.\nDONE: w1\nLearned: nothing new');
+  assert.deepEqual(s1.saidDone?.on.sort(), ['w1', 'w2']);
+  assert.equal(may('s1'), false, 'w2 is still open');
+  o.workerTurnEnded(s1, 'Second one merged.\nDONE: w2\nLearned: nothing new');
+  assert.equal(may('s1'), true, 'both closed on its own DONE');
+  o.workerTurnEnded(s1, 'I looked at one more thing.');
+  assert.equal(s1.saidDone, undefined, 'a later turn with no DONE');
+  assert.equal(may('s1'), false);
+
+  request('w3', { sessionIds: ['s3'], prs: [{ repo: REPO, number: 12, state: 'open', via: 'line' }] });
+  o.workerTurnEnded(worker('s3', told), 'Done.\nDONE: w3\nLearned: nothing new');
+  assert.equal(may('s3'), false, 'refused: its pull request is open');
+
+  request('w4', { sessionIds: ['s4'], prs: [] });
+  request('w5', { sessionIds: ['s4'], prs: [], status: 'cancelled' });
+  o.workerTurnEnded(worker('s4', told), 'Done.\nDONE: w4\nLearned: nothing new');
+  assert.equal(may('s4'), false, 'its other request was cancelled');
+
+  request('w6', { sessionIds: ['s6'], prs: [] });
+  o.workerTurnEnded(worker('s6', told), 'w6: still open: blocked on CI');
+  const w6 = store.work.get('w6')!;
+  w6.status = 'done';
+  store.putWork(w6);
+  assert.equal(may('s6'), false, 'closed by somebody else');
+
+  request('w7', { sessionIds: ['s7'], prs: [] });
+  const s7 = worker('s7', told);
+  o.workerTurnEnded(s7, 'Merged.\nDONE: w7\nLearned: nothing new');
+  assert.equal(may('s7'), true);
+  const w7 = store.work.get('w7')!;
+  o.update(o.personalFor(BEN), { id: 'w7', reopen: true, note: 'It is back.' });
+  assert.equal(may('s7'), false, 'reopened');
+  w7.status = 'done';
+  store.putWork(w7);
+  assert.equal(may('s7'), false, 'closed again by hand: the DONE before the reopen no longer counts');
 });

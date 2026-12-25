@@ -16,6 +16,8 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'followUpOn',
   'sdkSessionId',
   'ranAs',
+  'saidDone',
+  'eraseTold',
   'ranFor',
   'ranGithubFor',
   'ranOn',

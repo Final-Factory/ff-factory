@@ -1,3 +1,4 @@
+import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
@@ -231,7 +232,7 @@ const START_COUNT_MS = 5 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
-const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number, mayReturn: string[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}${mayReturn.length ? `|back ${mayReturn.join(',')}` : ''}`;
+const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number, mayReturn: string[] = [], saidDone: string[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}${mayReturn.length ? `|back ${mayReturn.join(',')}` : ''}${saidDone.length ? `|said ${saidDone.join(',')}` : ''}`;
 
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
@@ -582,6 +583,11 @@ export class RemoteSession implements SessionHandle {
       delete this.info.stoppedOnPurpose;
       delete this.info.heldSince;
       delete this.info.releaseDue;
+      this.link.touch(this);
+    }
+    // w11194: a new turn may make work its DONE did not speak of: only a turn that ends with a DONE says it again.
+    if (this.info.saidDone) {
+      delete this.info.saidDone;
       this.link.touch(this);
     }
     return uuid;
@@ -3521,6 +3527,12 @@ export class MachineManager {
       s.info.ranAs = ranAs;
       this.touch(s);
     }
+    // w11194: only a process started with the rule in its instructions was told that its temp folder is erased after its DONE.
+    if (!s.live && !!s.info.eraseTold !== spec.append.includes(TEMP_ERASED_RULE)) {
+      if (s.info.eraseTold) delete s.info.eraseTold;
+      else s.info.eraseTold = true;
+      this.touch(s);
+    }
     const ranFor = s.live ? s.info.ranFor : this.hooks.personOf?.(s.info.id);
     if (ranFor !== s.info.ranFor) {
       if (ranFor) s.info.ranFor = ranFor;
@@ -3813,10 +3825,10 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const { ids: resumable, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    const { ids: resumable, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
     const timedSent = this.timedSent?.(m.id);
-    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -3834,7 +3846,16 @@ export class MachineManager {
     const ffuQueued = this.ffuQueuedFor(m.id, index);
     const lightLimit = this.lightLimit?.(m);
     const mayReturn = this.mayReturnOf(m);
-    return { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit, mayReturn) };
+    const saidDone = this.saidDoneOf(m, new Set([...ids, ...mayReturn]));
+    return { ids, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit, mayReturn, saidDone) };
+  }
+
+  /**
+   * w11194: a machine's workers whose temp folder goes with no check for unsaved work (server/saidDone.ts mayErase), none of
+   * them `waited` for or able to start again. Read at every use, as the rest: a reopened request takes its workers off at once.
+   */
+  private saidDoneOf(m: Machine, waited: ReadonlySet<string>): string[] {
+    return m.sessionIds.filter((id) => !waited.has(id) && mayErase(this.store.sessions.get(id), this.store.work)).sort();
   }
 
   /**
@@ -3911,10 +3932,10 @@ export class MachineManager {
       const m = this.store.machines.get(id);
       if (!m) continue;
       index ??= resumableIndex(this.store.work.values());
-      const { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
+      const { ids, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
-      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
+      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
     }
   }
 
@@ -4291,6 +4312,8 @@ export class MachineManager {
         // one already recorded or one the portal handed it (w5515): a machine cannot put its spend on another account.
         const reported = typeof msg.info?.account === 'string' ? (msg.info.account === HOST_LOGIN && !m.local ? machineLogin(id) : msg.info.account) : undefined;
         if (reported !== undefined && reported !== s.info.account && this.handedAccounts.get(s.info.id)?.has(reported)) s.info.account = reported;
+        // w11194: a turn that began by itself (a background job's notice) after its DONE: that DONE says nothing of it.
+        if (s.info.saidDone && run.turnOpenSince && run.turnOpenSince > s.info.saidDone.at) delete s.info.saidDone;
         Object.assign(s.info, run);
         // It ended before its host came up (w691): the same dead host as a start that threw.
         if (run.status === 'stopped' && hostStartFailed(run.statusDetail)) s.info.hostFailure ??= { at: new Date().toISOString(), error: run.statusDetail! };
