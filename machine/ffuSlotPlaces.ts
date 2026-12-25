@@ -95,7 +95,7 @@ export function grantedSlot(facts: CleanupFacts | undefined, st: FfuSlotState, s
   const at = sleepsInLine(facts, session, now) ? Date.parse(facts?.owners?.[session]?.slotGranted ?? '') : NaN;
   if (!at) return false;
   const since = (iso: string | undefined) => (Date.parse(iso ?? '') || 0) >= at;
-  return !st.slots.some((s) => s.freedFrom === session || (s.holder === session && since(s.takenAt))) && !st.released?.some((r) => r.session === session && since(r.at));
+  return !st.slots.some((s) => (s.freedFrom === session && since(s.freedAt)) || (s.holder === session && since(s.takenAt))) && !st.released?.some((r) => r.session === session && since(r.at));
 }
 
 /** How long a waiter the portal's word is missing for is kept on file: it counts for nothing until that word is back. */

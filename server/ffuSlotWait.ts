@@ -8,7 +8,7 @@
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
 import { ffuSlotFreeOf, ffuWaiterAsking } from '../shared/capacity.ts';
-import { gateSetter, gatesOf } from '../shared/blockers.ts';
+import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
 
 /** How long the slot a resumed worker was told of stays set aside for it: its start and its first take, minutes on a busy computer. */
@@ -24,6 +24,17 @@ export interface SlotWait {
   granted?: true;
   /** With `granted`: when it was resumed (ISO). */
   grantedAt?: string;
+}
+
+/**
+ * w10337: a session's priority in the slot line, by the daemon's own rule (machine/ffuSlots.ts sessionPriority): the highest of the
+ * open requests it is on. By the blocked request alone, a worker with another, urgent request was first in the daemon's line and not
+ * in the portal's, so a free slot went to nobody while a worker between the two kept asking.
+ */
+export function slotLineRank(items: Iterable<WorkItem>, session: string): number {
+  const open = [...items].filter((w) => WORK_OPEN.includes(w.status) || w.status === 'stalled');
+  const mine = open.some((w) => isWith(w, session)) ? open.filter((w) => isWith(w, session)) : open;
+  return mine.length ? Math.max(...mine.map((w) => priorityRank(w.priority ?? 'normal'))) : priorityRank('normal');
 }
 
 export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {

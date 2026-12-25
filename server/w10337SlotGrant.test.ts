@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Daemon } from '../machine/daemon.ts';
-import { ffuSlotMain, readSlotState, releaseSlot, slotsReport, takeSlot } from '../machine/ffuSlots.ts';
-import type { WorkItem } from '../shared/types.ts';
+import { ffuSlotMain, readSlotState, releaseSlot, sessionPriority, slotsReport, takeSlot } from '../machine/ffuSlots.ts';
+import { priorityRank, type WorkItem } from '../shared/types.ts';
 import type { CleanupFacts } from './cleanupFolders.ts';
+import { slotLineRank } from './ffuSlotWait.ts';
 import { ffuSlotLine } from './ffuSlotsView.ts';
 import { ownersOf } from './resumable.ts';
 
@@ -78,6 +79,26 @@ test('w10337: a resume is good for one slot: given back, the older sleeper is ne
   assert.equal(ffuSlotMain(['take'], as('cccc3333', 41, granted)), 0);
   releaseSlot(as('cccc3333', 42, granted));
   assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, granted)), 4);
+});
+
+test('w10337: a slot swept from a worker long before does not use up its resume', (t) => {
+  const { root, as, granted } = line(t);
+  const file = path.join(root, 'ffu-sandboxes', 'slots.json');
+  const st = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(st.slots[0], { freedFrom: 'cccc3333', freedAt: iso(39) });
+  fs.writeFileSync(file, JSON.stringify(st));
+  const c = as('cccc3333', 41, granted);
+  assert.equal(ffuSlotMain(['take'], c), 0, c.said.join(''));
+});
+
+test('w10337: the portal ranks a sleeper by its most urgent open request, as the daemon does', () => {
+  const w = (id: string, priority: string, over = {}) => ({ id, status: 'active', priority, sessionIds: ['bbbb2222'], ...over }) as unknown as WorkItem;
+  const items = [w('w1', 'normal', { status: 'blocked' }), w('w2', 'urgent'), w('w3', 'frantic', { status: 'done' })];
+  const facts = { owners: ownersOf([{ id: 'bbbb2222' }], items) } as unknown as CleanupFacts;
+  assert.equal(slotLineRank(items, 'bbbb2222'), priorityRank('urgent'));
+  assert.equal(sessionPriority(facts, 'bbbb2222'), slotLineRank(items, 'bbbb2222'));
+  assert.equal(slotLineRank([w('w1', 'low')], 'bbbb2222'), priorityRank('low'));
+  assert.equal(slotLineRank([], 'bbbb2222'), priorityRank('normal'));
 });
 
 test('w10337: a lost link or old facts (a daemon restart) cost no sleeping worker its place', (t) => {
