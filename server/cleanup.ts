@@ -2672,8 +2672,8 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        const of = leftoverOf(p);
-        if (!neverDelete(p, guard) && !(of && neverDelete(of, guard)) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
+        // One whose worker's folder may not go (leftoverOf) is planned too: the run puts it back.
+        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
@@ -2767,8 +2767,10 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     const g = it.base ? relaxFor(it.base, guard) : guard;
     const was = it.rule === 'leftover' ? leftoverOf(it.path) : undefined;
     const no = it.rule === 'leftover' ? was && neverDelete(was, g) : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
+    // Under the copy's name nobody sees that it is needed once its worker is gone again, nor that it borrows: put back now.
+    const putBack = async () => (was ? await putBackInto(was, it.path).then((b) => (b ? ` (${b})` : '')) : '');
     if (no) {
-      out.failed.push({ path: it.path, why: `refused: ${no}` });
+      out.failed.push({ path: it.path, why: `refused: ${no}${await putBack()}` });
       return;
     }
     // w11194: such a folder goes unchecked, so nothing is taken on trust when nobody can be asked whether its worker is back.
@@ -2784,7 +2786,12 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       return;
     }
     // Half removed already, or a cargo target's units and a scene archive: none of them lends anything, but for leftoverOf's.
-    const kept = was ? (await guard.borrowers?.of(it.path, was))?.why : it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
+    const lent = was ? await guard.borrowers?.of(it.path, was) : undefined;
+    if (lent?.by.length) {
+      out.failed.push({ path: it.path, why: `kept: ${lent.why}${await putBack()}` });
+      return;
+    }
+    const kept = was ? lent?.why : it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
     if (kept === AFTER_BORROWERS) return;
     if (kept) {
       out.failed.push({ path: it.path, why: `kept: ${kept}` });

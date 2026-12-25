@@ -215,12 +215,20 @@ test('w11194: a renamed copy that could not be put back waits as its worker\'s f
   const inUse = { ...w.guard, inUse: [...w.guard.inUse, s.dir] };
   const planned = async (guard: CleanupGuard) => (await planCleanup({ rules, guard })).some((i) => i.path === copy);
   assert.ok(await planned(w.guard));
-  assert.ok(!(await planned(inUse)), 'its worker is back');
   const items = [{ path: copy, why: 'x', rule: 'leftover' }];
   await runCleanup(items, inUse, free);
-  assert.ok(fs.existsSync(copy), 'back since the plan');
+  assert.ok(fs.existsSync(s.clone) && !fs.existsSync(copy), 'its worker is back: put back under its name');
+  fs.renameSync(s.dir, copy);
   const run = await runCleanup(items, w.guard, free);
-  assert.match(run.failed[0]?.why ?? '', /borrows/);
+  assert.match(run.failed[0]?.why ?? '', /borrows.*put back/);
+  assert.equal(git(path.join(live, 'b'), 'log', '--format=%s'), 'unpushed work', 'the clone that borrows works again');
+  // Half removed: what the clone borrowed is gone already, so the rest goes too.
+  const half = `${s.dir}.ffclean-1798000000001`;
+  fs.cpSync(s.dir, half, { recursive: true });
+  fs.rmSync(path.join(half, 'clone', '.git', 'objects'), { recursive: true, force: true });
+  fs.renameSync(s.dir, copy);
+  await runCleanup([{ path: half, why: 'x', rule: 'leftover' }], w.guard, free);
+  assert.ok(!fs.existsSync(half));
   fs.rmSync(path.join(live, 'b'), { recursive: true, force: true });
   await runCleanup(items, { ...w.guard, borrowers: new Borrowers({ roots: () => [w.root] }) }, free);
   assert.ok(!fs.existsSync(copy), 'nobody needs it: it goes');

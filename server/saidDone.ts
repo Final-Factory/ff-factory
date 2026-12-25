@@ -1,4 +1,4 @@
-import { doneIdsIn, stillOpenIn } from './ledgerRules.ts';
+import { doneIdsIn, legDoneIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { doneOf } from './work.ts';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
 
@@ -56,13 +56,15 @@ export function saidDoneNow(sid: string, work: Iterable<WorkItem>, began: number
  */
 export function doubtDones(sid: string, work: Iterable<WorkItem>, text: string, began: number, merged = false): WorkItem[] {
   const open = stillOpenIn(text);
-  const plain = new Set(doneIdsIn(text.split(/\r?\n/).filter((l) => !/^\s*>/.test(l)).join('\n')));
+  // A quote, in a list too, and a line that is only code, as when it repeats what it was asked to write.
+  const own = text.split(/\r?\n/).filter((l) => !/^[\s*_`-]*>/.test(l) && !/^[\s*_-]*`[^`]*`[\s.*_]*$/.test(l)).join('\n');
+  const plain = new Set([...doneIdsIn(own), ...legDoneIdsIn(own)].map((x) => x.toLowerCase()));
   const out: WorkItem[] = [];
   for (const w of work) {
     const d = everOn(w, sid) ? doneOf(w)[sid] : undefined;
     if (!d || d.doubt) continue;
     const now = Date.parse(d.at) >= began;
-    if (!open.has(w.id.toLowerCase()) && !(now && (merged || (!d.leg && !plain.has(w.id.toLowerCase()))))) continue;
+    if (!open.has(w.id.toLowerCase()) && !(now && (merged || !plain.has(w.id.toLowerCase())))) continue;
     d.doubt = true;
     out.push(w);
   }

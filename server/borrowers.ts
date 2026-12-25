@@ -496,7 +496,10 @@ export class Borrowers {
           for (const l of await lenders(b)) {
             const r = await real(l);
             const far = wasAt.length ? await realUp(l) : l;
-            if (!wasAt.some((d) => inside(l, d) || inside(far, d)) && (r === undefined || !(inP(l) || inP(r)))) continue;
+            const old = wasAt.flatMap((d) => [l, far].filter((x) => inside(x, d)).map((x) => path.join(p, path.relative(d, x))))[0];
+            // What it borrowed from may be gone from the copy already: keeping the rest does not help it.
+            const lent = old !== undefined && (await fs.promises.stat(old).then(() => true, (e) => !absent(e)));
+            if (!lent && (r === undefined || !(inP(l) || inP(r)))) continue;
             by.push(b);
             break;
           }

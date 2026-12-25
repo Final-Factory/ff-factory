@@ -1257,7 +1257,7 @@ with no look at what git holds. All of this must be true, else the checks below 
 A folder still stays while another clone outside it borrows its objects, a worktree of it is elsewhere, a process uses it, or a
 request or check-in waits for its session. Each is asked again once the folder is renamed, right before the delete, and a yes puts it
 back; if its worker's start made the folder again, each entry goes back to its old place in it, or into `before-clean-up-<n>` there
-when that place is taken. A copy that could not be put back (`ffa-<session>.ffclean-<n>`) is kept as its worker's folder would be. The folder goes whole or
+when that place is taken. A copy that could not be put back (`ffa-<session>.ffclean-<n>`) is put back by the next pass while its worker or a clone that borrows from it needs it. The folder goes whole or
 not at all: while anything in it was written in the last 30 minutes, all of it stays. Agent work folders (`agent-work`) keep
 their check. A request reopened after the erase starts with an empty temp folder and what was pushed.
 

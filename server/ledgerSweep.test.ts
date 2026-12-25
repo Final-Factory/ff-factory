@@ -2381,20 +2381,25 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   const { request, worker, o, store } = setup(t);
   const may = (id: string) => mayErase(store.sessions.get(id), store.work, Date.now() + 31 * 60_000);
   const told = { eraseTold: true } as const;
+  /** Two turns never end in the same millisecond, as they can here. */
+  const ended: typeof o.workerTurnEnded = (...a) => {
+    for (const from = Date.now(); Date.now() === from; );
+    o.workerTurnEnded(...a);
+  };
   request('w1', { sessionIds: ['s1'], prs: [] });
   request('w2', { sessionIds: ['s1'], prs: [] });
   const s1 = worker('s1', told);
-  o.workerTurnEnded(s1, 'First one merged.\nDONE: w1\nLearned: nothing new');
+  ended(s1, 'First one merged.\nDONE: w1\nLearned: nothing new');
   assert.deepEqual(s1.saidDone?.on.sort(), ['w1', 'w2']);
   assert.equal(may('s1'), false, 'w2 is still open');
-  o.workerTurnEnded(s1, 'Second one merged.\nDONE: w2\nLearned: nothing new');
+  ended(s1, 'Second one merged.\nDONE: w2\nLearned: nothing new');
   assert.equal(may('s1'), true, 'both closed on its own DONE');
-  o.workerTurnEnded(s1, 'I looked at one more thing.');
+  ended(s1, 'I looked at one more thing.');
   assert.equal(s1.saidDone, undefined, 'a later turn with no DONE');
   assert.equal(may('s1'), false);
 
   request('w3', { sessionIds: ['s3'], prs: [{ repo: REPO, number: 12, state: 'open', via: 'line' }] });
-  o.workerTurnEnded(worker('s3', told), 'Done.\nDONE: w3\nLearned: nothing new');
+  ended(worker('s3', told), 'Done.\nDONE: w3\nLearned: nothing new');
   assert.equal(may('s3'), false, 'refused: its pull request is open');
   const w3 = store.work.get('w3')!;
   assert.equal(w3.done?.s3?.refused, true);
@@ -2403,15 +2408,15 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   assert.equal(may('s3'), false, 'closed by hand after its DONE was refused');
 
   request('w8', { sessionIds: ['s8'], prs: [{ repo: REPO, number: 13, state: 'open', via: 'line' }] });
-  o.workerTurnEnded(worker('s8', told), 'Done.\nDONE: w8\nLearned: nothing new');
+  ended(worker('s8', told), 'Done.\nDONE: w8\nLearned: nothing new');
   store.work.get('w8')!.prs![0]!.state = 'merged';
   assert.equal(o.recheckDone('w8', 'its pull request merged'), true);
   assert.equal(may('s8'), true, 'the DONE that was refused closed it after all');
 
   request('w9', { sessionIds: ['s9'], prs: [] });
   const s9 = worker('s9', told);
-  o.workerTurnEnded(s9, 'The follow-up is half written, not pushed.\nw9: still open: the follow-up');
-  o.workerTurnEnded(s9, 'Merged on green CI.\nDONE: w9\nLearned: nothing new', { mergedOnGreen: true });
+  ended(s9, 'The follow-up is half written, not pushed.\nw9: still open: the follow-up');
+  ended(s9, 'Merged on green CI.\nDONE: w9\nLearned: nothing new', { mergedOnGreen: true });
   assert.equal(store.work.get('w9')!.status, 'done');
   assert.equal(may('s9'), false, 'a report left for the merge is not its last turn');
 
@@ -2419,8 +2424,8 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   request('w10', { sessionIds: ['s10'], prs: [{ repo: REPO, number: 14, state: 'open', via: 'line' }] });
   request('w11', { sessionIds: ['s10'], prs: [] });
   const s10 = worker('s10', told);
-  o.workerTurnEnded(s10, 'Done.\nDONE: w10\nLearned: nothing new');
-  o.workerTurnEnded(s10, 'w10: still open: the test is half written, not pushed\nDONE: w11\nLearned: nothing new');
+  ended(s10, 'Done.\nDONE: w10\nLearned: nothing new');
+  ended(s10, 'w10: still open: the test is half written, not pushed\nDONE: w11\nLearned: nothing new');
   assert.equal(store.work.get('w11')!.status, 'done');
   store.work.get('w10')!.prs![0]!.state = 'merged';
   o.recheckDone('w10', 'its pull request merged');
@@ -2433,25 +2438,32 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   request('w13', { sessionIds: ['s12'], prs: [] });
   worker('s13', told);
   const s12 = worker('s12', told);
-  o.workerTurnEnded(s12, 'My part.\nDONE: w12\nLearned: nothing new');
+  ended(s12, 'My part.\nDONE: w12\nLearned: nothing new');
   assert.notEqual(store.work.get('w12')!.status, 'done');
-  o.workerTurnEnded(s12, 'w12: still open: one file is not pushed\nDONE: w13\nLearned: nothing new');
-  o.workerTurnEnded(store.sessions.get('s13')!, 'The rest.\nDONE: w12\nLearned: nothing new');
+  ended(s12, 'w12: still open: one file is not pushed\nDONE: w13\nLearned: nothing new');
+  ended(store.sessions.get('s13')!, 'The rest.\nDONE: w12\nLearned: nothing new');
   assert.equal(store.work.get('w12')!.status, 'done');
   assert.equal(may('s12'), false, 'closed by the other worker');
   assert.equal(may('s13'), true);
 
   request('w14', { sessionIds: ['s14'], prs: [] });
-  o.workerTurnEnded(worker('s14', told), 'You ask me to end with:\n> DONE: w14\nThe work is not pushed.');
+  ended(worker('s14', told), 'You ask me to end with:\n> DONE: w14\nThe work is not pushed.');
   assert.equal(may('s14'), false, 'a DONE it only quoted');
+  for (const [i, line] of ['- > DONE: w15', '`DONE: w15`', '> LEG DONE: w15'].entries()) {
+    const sid = `s15${i}`;
+    request('w15', { sessionIds: [sid], prs: [] });
+    ended(worker(sid, told), `You ask me to end with:\n${line}\nThe work is not pushed.`);
+    store.putWork({ ...store.work.get('w15')!, status: 'done' });
+    assert.equal(may(sid), false, line);
+  }
 
   request('w4', { sessionIds: ['s4'], prs: [] });
   request('w5', { sessionIds: ['s4'], prs: [], status: 'cancelled' });
-  o.workerTurnEnded(worker('s4', told), 'Done.\nDONE: w4\nLearned: nothing new');
+  ended(worker('s4', told), 'Done.\nDONE: w4\nLearned: nothing new');
   assert.equal(may('s4'), false, 'its other request was cancelled');
 
   request('w6', { sessionIds: ['s6'], prs: [] });
-  o.workerTurnEnded(worker('s6', told), 'w6: still open: blocked on CI');
+  ended(worker('s6', told), 'w6: still open: blocked on CI');
   const w6 = store.work.get('w6')!;
   w6.status = 'done';
   store.putWork(w6);
@@ -2459,7 +2471,7 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
 
   request('w7', { sessionIds: ['s7'], prs: [] });
   const s7 = worker('s7', told);
-  o.workerTurnEnded(s7, 'Merged.\nDONE: w7\nLearned: nothing new');
+  ended(s7, 'Merged.\nDONE: w7\nLearned: nothing new');
   assert.equal(may('s7'), true);
   const w7 = store.work.get('w7')!;
   o.update(o.personalFor(BEN), { id: 'w7', reopen: true, note: 'It is back.' });
