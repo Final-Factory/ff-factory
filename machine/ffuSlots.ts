@@ -73,7 +73,7 @@ import { heavyBarReader } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -2340,12 +2340,14 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   let left = [...open];
   const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
   const granted = (w: FfuWaiter) => grantedSlot(d.facts, st, w.session, now);
-  for (const w of [...line.filter(granted), ...line.filter((x) => !granted(x))]) {
+  for (const w of [...reservedFor(d, st), ...line.filter((x) => !granted(x))]) {
     const s = left[0];
     if (!s) return out;
     left = left.slice(1);
-    const how = granted(w) ? 'resumed to take it' : now - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS ? 'asks for it now' : 'asleep in line, resumed for it in its turn';
-    out.set(s.id, { waits: 'line', why: `set aside for ${w.session} (${how})` });
+    // w11473: only a resumed worker has a slot set aside against everyone. For the others it said "set aside" too, and a more
+    // urgent worker, which goes first (w8597), then took the slot the list had just called another's.
+    const how = now - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS ? 'asks for it now' : 'asleep in line, resumed for it in its turn';
+    out.set(s.id, { waits: 'line', why: granted(w) ? setAsideText(d, w) : `next in line: ${w.session} (${how}); only a more urgent worker goes before it` });
   }
   const freeGB = left.length && (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on' ? d.freeGB(d.root) : undefined;
   if (freeGB === undefined) return out;
@@ -2725,12 +2727,41 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 }
 
 /**
+ * w11473: the workers a slot is set aside for now (resumed for one, not taken yet), in the line's order. One the line on file has
+ * lost counts too: the portal's word is the reservation. One refused for disk since holds none back: it waits for room, not a slot.
+ */
+function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
+  const now = d.now();
+  const known = new Set((st.waiters ?? []).map((w) => w.session));
+  const lost = Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait && !known.has(session) ? [{ session, since: o.slotWait, seen: o.slotWait }] : []));
+  const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
+  return lineOf(d, all).filter((w) => !w.disk && grantedSlot(d.facts, st, w.session, now));
+}
+
+const setAsideText = (d: FfuSlotDeps, w: FfuWaiter): string => `set aside for ${w.session} until ${new Date(grantEnds(d.facts, w.session)).toISOString().slice(11, 16)} UTC (resumed to take it)`;
+
+/**
+ * w11473: whether `pick` is needed for a worker the portal resumed after this take judged the slots (`known`: those it counted). A
+ * take runs git and sets up a checkout for up to minutes, so the portal's word is read again before the slot changes hands.
+ */
+function grantedMeanwhile(d: FfuSlotDeps, st: FfuSlotState, pick: FfuSlot, known: ReadonlySet<string>): FfuWaiter | undefined {
+  d.facts = d.readFacts?.() ?? d.facts;
+  if (grantedSlot(d.facts, st, d.session, d.now())) return undefined;
+  const reserved = reservedFor(d, st);
+  const late = reserved.find((w) => !known.has(w.session));
+  if (!late) return undefined;
+  const others = st.slots.filter((s) => s !== pick && !s.holder && !countBars(s, st.slots, d.max));
+  return setAside(reserved, others, slotsToMake(st.slots, d.max)).served < reserved.length ? late : undefined;
+}
+
+/**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
  * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
- * w10337: a worker asleep in line cannot take a slot, so it holds one back only until the portal resumes a worker for it. On m3
- * (2026-12-25) the resumed worker and the sleepers each held the slots from the other, and two stayed free for an hour. So:
- * - one resumed for a slot goes past every sleeper, and past an asking worker of its own priority that is itself behind one;
- * - a sleeper holds nothing back from a worker more urgent than one resumed for a slot (it takes the slot by strict priority).
+ * w10337: a worker asleep in line cannot take a slot. On m3 (2026-12-25) a resumed worker and the sleepers each held the slots from
+ * the other, and two stayed free for an hour.
+ * w11473: a slot the portal resumed a worker for is that worker's, whatever the priority of who else asks: on biscuit (2026-12-25)
+ * f023fb5c (high) took the one w10606's worker (normal) was being woken for. So the resumed are ahead of everyone who is not, and
+ * nobody but another resumed worker is ahead of them. Priority orders the rest (w8597).
  */
 export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): FfuWaiter[] {
   const line = lineOf(d, st);
@@ -2742,13 +2773,19 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
   // Asleep: it said so after its last look, or that look is old.
   const asleep = (w: FfuWaiter) => !granted(w.session) && sleepsInLine(d.facts, w.session, now) && (now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (Date.parse(w.seen) || Infinity));
   const resumed = granted(d.session);
-  const pastSleepers = resumed || line.some((w) => w.session !== d.session && granted(w.session) && rank(w.session) < mine);
+  if (!disk) {
+    const reserved = reservedFor(d, st);
+    const at = reserved.findIndex((w) => w.session === d.session);
+    if (at >= 0) return reserved.slice(0, at);
+    const rest = me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me);
+    return [...reserved, ...rest.filter((w) => w.session !== d.session && !w.disk && !granted(w.session) && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER)];
+  }
   const firstAsleep = line.findIndex(asleep);
   const behindSleeper = (w: FfuWaiter) => resumed && firstAsleep >= 0 && line.indexOf(w) > firstAsleep && !granted(w.session) && rank(w.session) <= mine;
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   return (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter(
-    (w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && !(pastSleepers && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
+    (w) => w.session !== d.session && !!w.disk && asksNow(d, w) && !(resumed && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
   );
 }
 
@@ -2809,7 +2846,11 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     // w8597 (second review): one freed on the contended limits went to the workers in line: it comes back only when none of at
     // least this one's priority still asks, or it wrote there since (then no other take gets it: slotFree)
     // fifth review: an edit in the checkout counts as a write, as slotFree counts it
-    const back = freed?.freedContended && waitersAhead(d, st).length && Math.max(slotLastUsed(d, freed), editedAt(d, freed.id)) <= (Date.parse(freed.freedAt ?? '') || 0) ? undefined : freed;
+    // w11473: nor when it is the one set aside for a resumed worker
+    const reserved = reservedFor(d, st);
+    const known = new Set(reserved.map((w) => w.session));
+    const wanted = !!freed && (freed.freedContended ? waitersAhead(d, st).length > 0 : !known.has(d.session) && setAside(reserved, st.slots.filter((s) => s !== freed && !s.holder && !countBars(s, st.slots, d.max)), slotsToMake(st.slots, d.max)).served < reserved.length);
+    const back = freed && wanted && Math.max(slotLastUsed(d, freed), editedAt(d, freed.id)) <= (Date.parse(freed.freedAt ?? '') || 0) ? undefined : freed;
     // w8726: a slot given back changes nobody's work, but its target may be gone since: judged like any hand-over.
     if (!(mine ?? back)) refuseNewSlot(d);
     if (mine ?? back) needCurrent(); // w10397: before anything is said or judged of it
@@ -2919,6 +2960,11 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
         }
       }
       if (!pick && inLine) {
+        const kept = ahead.filter((w) => known.has(w.session));
+        if (kept.length)
+          throw new NoFreeSlot(
+            `no ffu slot is free for you: ${kept.map((w) => setAsideText(d, w)).join('; ')}${ahead.length > kept.length ? `; ${ahead.length - kept.length} more worker(s) are in line before you (${ahead.filter((w) => !known.has(w.session)).map((w) => w.session).join(', ')})` : ''}. You are in line after them (w11473). ${NO_SLOT_ADVICE}`,
+          );
         throw new NoFreeSlot(
           `${ahead.length} worker(s) asked for an ffu slot before you and still wait (${ahead.map((w) => w.session).join(', ')}), and ${room} slot(s) are free or can be made: they go to them first, by priority and then in the order they asked; you are in line after them (w7548, w8597). ${NO_SLOT_ADVICE}`,
         );
@@ -2930,6 +2976,11 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
       // w10397: before anything is rescued, made or reset
       if (pick) needCurrent();
       if (pick && pick.holder !== d.session) {
+        const late = grantedMeanwhile(d, st, pick, known);
+        if (late) {
+          tellAndKeep(d, st);
+          throw new NoFreeSlot(`${pick.id} is ${setAsideText(d, late)}. You are in line after it (w11473). ${NO_SLOT_ADVICE}`);
+        }
         const v = verdict.get(pick);
         // fourth review: one more look at the processes just before a contended pick is rescued and reset
         if (v?.contended) {
@@ -2973,6 +3024,13 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
       prepare(d, pick.id, o.branch, base, (pick.holder ?? pick.freedFrom ?? pick.lastHolder) !== d.session);
       pick.branch = o.branch;
       restarted = yours;
+      const late = yours ? undefined : grantedMeanwhile(d, st, pick, known);
+      if (late) {
+        // Its last holder's work is rescued and its checkout is clean by now: it is left released for the worker it is set aside for.
+        for (const k of ['holder', 'freedFrom', 'freedAt', 'freedContended', 'freedOnCi', 'freedRescue', 'freedChecked', 'admitted'] as const) delete pick[k];
+        pick.usedAt = new Date(d.now()).toISOString();
+        throw new NoFreeSlot(`${pick.id} is ${setAsideText(d, late)}, which came while this take set the slot up. You are in line after it (w11473). ${NO_SLOT_ADVICE}`);
+      }
     }
     const at = new Date(d.now()).toISOString();
     // w8948: a switch of a slot this session holds is dated as a take too: admission's sums count a build still writing for an

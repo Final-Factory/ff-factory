@@ -49,21 +49,22 @@ for (const priority of [undefined, 'urgent'])
     assert.deepEqual(readSlotState(root).waiters?.map((w) => [w.session, w.since]), [['bbbb2222', iso(1)]], 'the sleeper keeps its place');
   });
 
-test('w10337: a worker that asks now and is before it still goes first, and one that comes later waits', (t) => {
+test('w10337: a worker resumed for a slot goes before one that comes later, and before a more urgent one (w11473)', (t) => {
   const { as, asleep, granted } = line(t);
   const urgent = { ...granted, dddd4444: { requests: [{ id: 'w4', status: 'active', with: true, priority: 'urgent' }] } as Owners[string] };
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 41, asleep)), 4, 'a later normal worker');
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 42, granted)), 4, 'behind the resumed one too');
-  assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, urgent)), 4, 'an urgent worker asking now keeps strict priority (w8597)');
+  assert.equal(ffuSlotMain(['take'], as('dddd4444', 42.5, urgent)), 4, 'an urgent worker asking now');
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, urgent)), 0);
 });
 
-test('w10337: a worker asking behind a sleeper does not hold the slot from the resumed one, and an urgent one is held by no sleeper', (t) => {
+test('w10337: neither a worker asking behind a sleeper nor a more urgent one holds the slot from the resumed one', (t) => {
   const { as, asleep, granted } = line(t, 'urgent');
   const high = (o: Owners): Owners => ({ ...o, dddd4444: { requests: [{ id: 'w4', status: 'active', with: true, priority: 'high' }] } as Owners[string] });
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 41, high(asleep))), 4, 'nobody resumed: the urgent sleeper is next');
   const d = as('dddd4444', 42, high(granted));
-  assert.equal(ffuSlotMain(['take'], d), 0, d.said.join(''));
-  releaseSlot(as('dddd4444', 43, high(granted)));
+  assert.equal(ffuSlotMain(['take'], d), 4, 'set aside for cccc3333 (w11473)');
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, high(granted))), 0);
   // Of the resumed worker's own priority and asking before it, but behind a sleeper.
   const mid = line(t);
   const later: Owners = { ...mid.asleep, dddd4444: sleeps(3, true) };
@@ -142,8 +143,8 @@ test('w10337: the slot list and the report say when a released slot would be ref
   const line1 = said(asleep);
   assert.equal(line1.slot.waits, 'line');
   assert.equal(line1.slot.free, true, 'placement reads the slot as before');
-  assert.match(line1.text, /SET ASIDE .*set aside for bbbb2222 \(asleep in line/);
-  assert.match(said(granted).text, /set aside for cccc3333 \(resumed to take it\)/);
+  assert.match(line1.text, /NEXT IN LINE .*next in line: bbbb2222 \(asleep in line/);
+  assert.match(said(granted).text, /SET ASIDE .*set aside for cccc3333 until \d\d:\d\d UTC \(resumed to take it\)/);
   const admission = { mode: () => 'on' as const, sizeOf: () => ({ gb: 0, whole: true }), log: () => {} };
   const short = said(awake, { admission, freeGB: () => 20 });
   assert.equal(short.slot.waits, 'disk');

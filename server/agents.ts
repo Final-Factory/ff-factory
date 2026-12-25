@@ -1494,6 +1494,7 @@ export class Agents {
           state: t.state,
           ...(t.nextFireAt ? { nextFireAt: t.nextFireAt } : {}),
         })),
+      slotGranted: () => this.machines.tellOwnersSoon(),
       restoreWake: (id, note, resumeOf) => {
         try {
           // w2417: a resume carries a quoted report and the files its request published: 2000 characters cut the ids off.
