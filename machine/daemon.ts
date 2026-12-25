@@ -188,6 +188,7 @@ import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
+import { CLASH_OP } from './clashGate.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, sessionTokensDir, type GhAppSetup } from './ghApp.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
@@ -7146,7 +7147,7 @@ export class Daemon {
 
   /**
    * w9813: the fleet's GitHub throttle for this machine's workers: a gh shim's lease and its return (`gh/permit`, `gh/done`),
-   * and ff-runs' cached run history (`gh/runs`, `gh/jobs`), each passed to the portal for the session that asks
+   * ff-runs' cached run history (`gh/runs`, `gh/jobs`), and ff-pr merge's clash check (`pr/clash`, w11479), each passed to the portal for the session that asks
    * (server/ghThrottleHub.ts). A refusal comes back as the portal's words; the shim then runs gh as before (it fails open).
    */
   private ghThrottleHandlers(): Record<string, RpcHandler> {
@@ -7161,7 +7162,7 @@ export class Daemon {
         }
         return JSON.parse(text || '{}') as Record<string, unknown>;
       };
-    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
+    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000), [CLASH_OP]: fwd('pr_clash', 10_000) };
   }
 
   /** w9186: `evidence/refresh`, so `ff-pr` refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence. */

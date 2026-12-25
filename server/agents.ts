@@ -69,6 +69,7 @@ import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOw
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
+import { clashCheckOn, clashRpc } from './clashCheck.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsInput } from './portalLogs.ts';
@@ -1669,6 +1670,16 @@ export class Agents {
           accountOf: (fp) => githubTokens()?.accountOf(fp) ?? `token ${fp.slice(0, 6)}`,
           runner: (what) => ghRunner(this.githubUserOf(info.id) ?? info.requestedBy?.userId, what),
         }),
+      clashRpc: (info, args) => {
+        const work = [...this.workOf(info.id)];
+        return clashRpc(args, {
+          on: () => clashCheckOn(this.cfg.ciClashCheck),
+          exempt: (repo, pr, headRef) =>
+            this.orchestrators.ciQueuePaused(repo) ? 'the CI queue is paused (a CI hold is on)' : work.some((w) => this.orchestrators.isTrunkFixWork(w, repo, pr, headRef)) ? 'it fixes a red trunk' : undefined,
+          request: work.find((w) => WORK_OPEN.includes(w.status))?.id,
+          log: (line) => console.log(line),
+        });
+      },
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
         const sb = info.machineSandbox;

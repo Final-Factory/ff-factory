@@ -2043,6 +2043,18 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from
     11:03Z to past 13:00Z: each clock started again when the other took over, and any queued recheck used the place up.)
   - *Instant-off switch:* config key `ciOnceGreenFirst` (owner-only, read live): `"on"` (default) or `"off"`, the rules before.
+- **Clash check before an ffu merge (w11479):**
+  - *What it looks for:* a type changed on one side and used in the other side's new code, in the text of the pull request's
+    diff and of the trunk's since its green gate run was created (`server/clashCheck.ts`): a new enum variant against 2 or more
+    new match arms on that enum, a new struct field against a new literal without it (and without `..`), a removed variant
+    against a new use of it. It compiles nothing. Function signatures are left out (17 or more false flags a day).
+  - *What a flag costs:* one more gate run, at most once per pull request on each route, never a refusal for good. `ff-pr merge`
+    (`machine/clashGate.ts`, local git) exits 3 and says to run `ff-pr push --merge-base` and wait on CI again. Merge on green
+    allows one recheck above `ciFreshRecheckMax` (none when that is 0). An error, a CI hold, a red-trunk fix or an older
+    daemon merges as before.
+  - *Log:* `clash check: flagged route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> types=<T,...>` in the portal's journal, one
+    line per flag; `clash check: not checked` when it could not tell.
+  - *Instant-off switch:* config key `ciClashCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
 - **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue for ordinary PRs (it

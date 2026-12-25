@@ -52,6 +52,7 @@ import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { CiMetricsDailyJob } from './ciMetricsDaily.ts';
 import { ciFreshRecheckMaxOf } from './freshBeforeMerge.ts';
+import { clashCheckOn } from './clashCheck.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
@@ -1888,6 +1889,7 @@ const blockerWatch = new BlockerWatch({
   ciQueue,
   scaleMode: () => cfg.ciQueueScale,
   freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
+  clashCheckOn: () => clashCheckOn(cfg.ciClashCheck),
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of

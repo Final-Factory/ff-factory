@@ -36,6 +36,7 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
+import { checkClashAtCap, clashFlagLine, clashTypes, type ClashCheckResult } from './clashCheck.ts';
 import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
 import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
@@ -146,6 +147,10 @@ export interface BlockerWatchDeps {
   merge?: (ref: string, head: string, person?: string) => Promise<void>;
   /** w10154: pre-merge freshness check for merge-on-green; default checkPreMergeFreshness on repos with freshBeforeMerge. */
   freshCheck?: (ref: string, head: string, person?: string) => Promise<FreshCheckResult>;
+  /** w11479: live config ciClashCheck; false: no clash check at the recheck cap. Absent: on. */
+  clashCheckOn?: () => boolean;
+  /** w11479: the clash check at the recheck cap (server/clashCheck.ts); default checkClashAtCap, unless freshCheck is injected. */
+  clashCheck?: (ref: string, head: string, person?: string) => Promise<ClashCheckResult>;
   /**
    * w3110: where the default merge finds pr_evidence.py. The portal passes its own checkout (machine/evidenceGate.ts
    * portalPrEvidence): this runs on the portal, which has no plugin cache or FF_SKILLS. Default: findLocalPrEvidence.
@@ -1075,6 +1080,8 @@ export class BlockerWatch {
    * gate started. `defer`: the merge waits (the branch was updated for the fast recheck). Else merge now;
    * `why` (w11156) says why without a further recheck and how many it used, for the one journal line of the merge
    * (logUnchecked), and is absent for a repo without the check.
+   * w11479: at the recheck cap a text check of both diffs (server/clashCheck.ts) may still ask for one recheck more, once:
+   * the count then stands above the cap.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
   private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<{ defer: true } | { defer: false; why?: string }> {
@@ -1089,16 +1096,24 @@ export class BlockerWatch {
     if (this.d.orchestrators.ciQueuePaused?.(m[1])) return mergeNow('the CI queue is paused (a CI hold is on)');
     // w10234: a PR fixing a red trunk (build, test, or automatic revert) must merge on its first green run without trunk-merge restarts.
     if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return mergeNow('it fixes a red trunk');
-    if (n >= maxRechecks) return mergeNow(maxRechecks ? 'the recheck cap is reached' : 'automatic rechecks are off (ciFreshRecheckMax 0)');
-    const res = this.d.freshCheck
-      ? await this.d.freshCheck(g.ref!, g.mergeOnGreen.head, this.d.githubPerson?.(w))
-      : await checkPreMergeFreshness(ghRunner(this.d.githubPerson?.(w), `freshness check of ${g.ref}`), c!, Number(m[2]), g.mergeOnGreen.head);
+    if (!maxRechecks) return mergeNow('automatic rechecks are off (ciFreshRecheckMax 0)');
+    const atCap = n >= maxRechecks;
+    if (n > maxRechecks || (atCap && this.d.clashCheckOn?.() === false)) return mergeNow('the recheck cap is reached');
+    const person = this.d.githubPerson?.(w);
+    const head = g.mergeOnGreen.head;
+    const pr = Number(m[2]);
+    let res: ClashCheckResult;
+    if (!atCap) res = this.d.freshCheck ? await this.d.freshCheck(g.ref!, head, person) : await checkPreMergeFreshness(ghRunner(person, `freshness check of ${g.ref}`), c!, pr, head);
+    else if (this.d.clashCheck) res = await this.d.clashCheck(g.ref!, head, person);
+    else res = this.d.freshCheck ? { action: 'merge' } : await checkClashAtCap(ghRunner(person, `clash check of ${g.ref}`), c!, pr, head);
+    if (res.clashes?.length) console.log(clashFlagLine({ route: 'merge-on-green', pr: g.ref!, head, types: clashTypes(res.clashes), request: w.id, detail: res.clashes.map((x) => x.text).join('; ') }));
+    if (atCap && res.action === 'merge') return mergeNow('the recheck cap is reached');
     if (res.action === 'merge') return mergeNow(res.why ?? 'the freshness check found nothing stale');
     if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
     if (!this.d.orchestrators.moveCiHead) return mergeNow(`stale (${res.why}), but its CI wait cannot be moved to the new head`);
     this.freshRechecks.set(key, n + 1);
     this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
-    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks})`);
+    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks}${atCap ? ', one more for a possible type clash' : ''})`);
     return { defer: true };
   }
 
