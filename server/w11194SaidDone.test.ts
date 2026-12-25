@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Borrowers } from './borrowers.ts';
-import { runCleanup, type CleanupGuard } from './cleanup.ts';
+import { planCleanup, runCleanup, type CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
 import { ERASE_AFTER_MS, mayErase, SAID_DONE_MS } from './saidDone.ts';
@@ -176,19 +176,19 @@ test('w11194: a clone that starts to borrow from it while another folder goes is
   assert.ok(fs.existsSync(two.clone));
 });
 
-test('w11194: a worker whose start made its folder again finds the old content in it', async (t) => {
+test('w11194: a worker whose start made its folder again finds the old content where it was', async (t) => {
   const w = world(t);
-  for (const [id, own] of [['0000b201', false], ['0000b202', true]] as const) {
+  for (const [id, own] of [['0000b201', undefined], ['0000b202', 'new'], ['0000b203', 'clone']] as const) {
     const s = w.session(id);
     const p = await w.plan([s.dir], [s.dir]);
     const run = await runCleanup(p.items, w.guard, async (it) => {
       if (!it.movedTo) return undefined;
       fs.mkdirSync(s.dir);
-      if (own) fs.writeFileSync(path.join(s.dir, 'new'), 'x');
+      if (own) fs.writeFileSync(path.join(s.dir, own), 'x');
       return 'its session was resumed';
     });
     const [n] = fs.readdirSync(s.dir).filter((x) => x.startsWith('before-clean-up-'));
-    assert.equal(!!n, own, run.failed[0]?.why);
+    assert.equal(!!n, own === 'clone', run.failed[0]?.why);
     assert.equal(git(path.join(s.dir, n ?? '', 'clone'), 'log', '--format=%s'), 'unpushed work');
     assert.deepEqual(fs.readdirSync(w.temp).filter((x) => x.includes('ffclean')), []);
   }
@@ -200,4 +200,28 @@ test('w11194: with nobody to ask whether its worker is back, it stays', async (t
   const run = await runCleanup((await w.plan([s.dir], [s.dir])).items, w.guard);
   assert.ok(fs.existsSync(s.clone));
   assert.match(run.failed[0]!.why, /cannot be asked/);
+});
+
+test('w11194: a renamed copy that could not be put back waits as its worker\'s folder does, and for a clone that borrows from it', async (t) => {
+  const w = world(t);
+  const s = w.session('0000b401');
+  const live = path.join(w.temp, 'ffa-0000b402');
+  fs.mkdirSync(live);
+  git(live, 'clone', '-q', '--shared', s.clone, 'b');
+  // As a daemon stopped between the rename and the put-back leaves it.
+  const copy = `${s.dir}.ffclean-1798000000000`;
+  fs.renameSync(s.dir, copy);
+  const rules = [{ id: 'x', what: 'x', dir: w.temp, names: ['ffa-*'], olderThanHours: 0 }];
+  const inUse = { ...w.guard, inUse: [...w.guard.inUse, s.dir] };
+  const planned = async (guard: CleanupGuard) => (await planCleanup({ rules, guard })).some((i) => i.path === copy);
+  assert.ok(await planned(w.guard));
+  assert.ok(!(await planned(inUse)), 'its worker is back');
+  const items = [{ path: copy, why: 'x', rule: 'leftover' }];
+  await runCleanup(items, inUse, free);
+  assert.ok(fs.existsSync(copy), 'back since the plan');
+  const run = await runCleanup(items, w.guard, free);
+  assert.match(run.failed[0]?.why ?? '', /borrows/);
+  fs.rmSync(path.join(live, 'b'), { recursive: true, force: true });
+  await runCleanup(items, { ...w.guard, borrowers: new Borrowers({ roots: () => [w.root] }) }, free);
+  assert.ok(!fs.existsSync(copy), 'nobody needs it: it goes');
 });

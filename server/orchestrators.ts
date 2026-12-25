@@ -2,7 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
-import { saidDoneNow } from './saidDone.ts';
+import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
@@ -10172,8 +10172,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** w11194: whether the turn that ended said DONE itself (server/saidDone.ts), kept on the session for its temp folder's clean-up. */
-  private noteSaidDone(s: SessionInfo, began: number) {
+  private noteSaidDone(s: SessionInfo, text: string, began: number, merged?: true) {
     if (s.kind !== 'worker') return;
+    for (const w of doubtDones(s.id, [...this.store.work.values()], text, began, merged)) this.store.putWork(w);
+    // A report left for the merge was written turns ago: it says nothing of what the worker did since.
+    if (merged) return;
     const said = saidDoneNow(s.id, this.store.work.values(), began);
     if (!said && !s.saidDone) return;
     if (said) s.saidDone = said;
@@ -10210,8 +10213,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.supersededMarkers(s, text);
     this.doneMarkers(s, text, undefined, o.mergedOnGreen);
     this.legDoneMarkers(s, text);
-    // A report left for the merge was written turns ago: it says nothing of what the worker did since (w11194).
-    if (!o.mergedOnGreen) this.noteSaidDone(s, began);
+    this.noteSaidDone(s, text, began, o.mergedOnGreen);
     this.mergedMentions(s, text);
     const wrapped = this.wrapUpAnswers(s, text);
     const open = stillOpenIn(text);

@@ -10,7 +10,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { namedGitDir, removeTree, renameAway, type Unlock } from './renameAway.ts';
+import { namedGitDir, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
@@ -2548,6 +2548,12 @@ export function rulesOnInstallDrive(rules: CleanupRule[], roots: string | string
 }
 
 const LEFTOVER = /\.ffclean-\d+$/;
+/**
+ * w11194: the worker's temp folder a leftover is the renamed copy of. A said-DONE one that was called off after its rename and
+ * could not be put back (a file open in it, the daemon stopped just then) still holds what somebody needs, so it is judged by
+ * that name too. Undefined for any other leftover: it was judged before its rename.
+ */
+const leftoverOf = (p: string): string | undefined => (LEFTOVER.test(p) && /^ffa-/i.test(path.basename(p)) ? withoutCleanSuffix(p) : undefined);
 
 async function anyTouchedSince(paths: string[], cutoff: number): Promise<boolean> {
   for (const p of paths) if (fs.existsSync(p) && (await touchedSince(p, cutoff))) return true;
@@ -2666,7 +2672,8 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
+        const of = leftoverOf(p);
+        if (!neverDelete(p, guard) && !(of && neverDelete(of, guard)) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
@@ -2758,7 +2765,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   await borrowersFirst(items, guard.borrowers, async (it, borrowed) => {
     const g = it.base ? relaxFor(it.base, guard) : guard;
-    const no = it.rule === 'leftover' ? undefined : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
+    const was = it.rule === 'leftover' ? leftoverOf(it.path) : undefined;
+    const no = it.rule === 'leftover' ? was && neverDelete(was, g) : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
     if (no) {
       out.failed.push({ path: it.path, why: `refused: ${no}` });
       return;
@@ -2775,8 +2783,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
       return;
     }
-    // Half removed already, or a cargo target's units and a scene archive: none of them lends anything.
-    const kept = it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
+    // Half removed already, or a cargo target's units and a scene archive: none of them lends anything, but for leftoverOf's.
+    const kept = was ? (await guard.borrowers?.of(it.path, was))?.why : it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
     if (kept === AFTER_BORROWERS) return;
     if (kept) {
       out.failed.push({ path: it.path, why: `kept: ${kept}` });
@@ -2831,6 +2839,26 @@ const NESTED_RULE = 'ffu-slot-nested-target';
 const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
+const PUT_BACK_TRIES = 4;
+const PUT_BACK_MS = 300;
+
+/**
+ * w11194: `doomed` back under its name `p`. When its worker's start made that folder again, each entry goes back to its old place,
+ * where the worker and the clones that borrow from it look for it; one whose place is taken goes into `before-clean-up-<n>` beside
+ * it. What was done, or undefined when something is still under the renamed copy's name.
+ */
+async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
+  const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
+  const move = (from: string, to: string) => fs.promises.rename(from, to).then(() => true, () => false);
+  await fs.promises.rmdir(p).catch(() => {});
+  if (!(await there(p))) return (await move(doomed, p)) ? 'put back after its rename' : undefined;
+  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (!(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  await fs.promises.rmdir(doomed).catch(() => {});
+  if (!(await there(doomed))) return 'its folder was made again, and what was in it is put back there';
+  const into = path.join(p, `before-clean-up-${Date.now()}`);
+  return (await move(doomed, into)) ? `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken` : undefined;
+}
+
 /**
  * w10337, w10356: a released ffu slot's target, or a busy slot's nested one, is asked about once more after its rename, while the
  * delete can still be called off: a worker that took the slot, or a program that started from the folder, after the last look gets
@@ -2841,15 +2869,11 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   if (doomed === it.path) return undefined;
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
-  // w11194: the start of its worker made the folder again. Under its own name the copy would go as a leftover, unchecked, with
-  // the work in it, so it takes the new one's place, or goes into it.
-  if (it.saidDone) {
-    await fs.promises.rmdir(it.path).catch(() => {});
-    if (await fs.promises.lstat(it.path).catch(() => undefined)) {
-      const into = path.join(it.path, `before-clean-up-${Date.now()}`);
-      const moved = await fs.promises.rename(doomed, into).then(() => true, () => false);
-      if (moved) return `kept: ${busy}; its folder was made again, so what was in it is now in ${into}`;
-    }
+  // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
+  for (let i = 0; it.saidDone && i < PUT_BACK_TRIES; i++) {
+    if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
+    const back = await putBackInto(it.path, doomed);
+    if (back) return `kept: ${busy} (${back})`;
   }
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;

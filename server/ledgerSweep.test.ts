@@ -2415,6 +2415,36 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   assert.equal(store.work.get('w9')!.status, 'done');
   assert.equal(may('s9'), false, 'a report left for the merge is not its last turn');
 
+  // Its DONE was refused, and its next turn says that request is still open beside a DONE on another.
+  request('w10', { sessionIds: ['s10'], prs: [{ repo: REPO, number: 14, state: 'open', via: 'line' }] });
+  request('w11', { sessionIds: ['s10'], prs: [] });
+  const s10 = worker('s10', told);
+  o.workerTurnEnded(s10, 'Done.\nDONE: w10\nLearned: nothing new');
+  o.workerTurnEnded(s10, 'w10: still open: the test is half written, not pushed\nDONE: w11\nLearned: nothing new');
+  assert.equal(store.work.get('w11')!.status, 'done');
+  store.work.get('w10')!.prs![0]!.state = 'merged';
+  o.recheckDone('w10', 'its pull request merged');
+  store.putWork({ ...store.work.get('w10')!, status: 'done' });
+  assert.equal(store.work.get('w10')!.done?.s10?.doubt, true);
+  assert.equal(may('s10'), false, 'it said itself that work is left');
+
+  // The same on a request it shares, closed later by the other worker's DONE.
+  request('w12', { sessionIds: ['s12', 's13'], prs: [] });
+  request('w13', { sessionIds: ['s12'], prs: [] });
+  worker('s13', told);
+  const s12 = worker('s12', told);
+  o.workerTurnEnded(s12, 'My part.\nDONE: w12\nLearned: nothing new');
+  assert.notEqual(store.work.get('w12')!.status, 'done');
+  o.workerTurnEnded(s12, 'w12: still open: one file is not pushed\nDONE: w13\nLearned: nothing new');
+  o.workerTurnEnded(store.sessions.get('s13')!, 'The rest.\nDONE: w12\nLearned: nothing new');
+  assert.equal(store.work.get('w12')!.status, 'done');
+  assert.equal(may('s12'), false, 'closed by the other worker');
+  assert.equal(may('s13'), true);
+
+  request('w14', { sessionIds: ['s14'], prs: [] });
+  o.workerTurnEnded(worker('s14', told), 'You ask me to end with:\n> DONE: w14\nThe work is not pushed.');
+  assert.equal(may('s14'), false, 'a DONE it only quoted');
+
   request('w4', { sessionIds: ['s4'], prs: [] });
   request('w5', { sessionIds: ['s4'], prs: [], status: 'cancelled' });
   o.workerTurnEnded(worker('s4', told), 'Done.\nDONE: w4\nLearned: nothing new');
