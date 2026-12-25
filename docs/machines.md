@@ -2595,6 +2595,15 @@ takes such work".
     HEAD, the branches and the stashes, so a scan's refs kept every clone with any work beside them. It asks once before the push and again
     before the delete. The temp clone clean-up (`server/cleanup.ts` `unpushedWorkWhy`) never held a clone for them while GitHub answered: it takes any ref's commit that GitHub has as saved (`tipVerified`).
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`, `server/w11496ScannedClones.test.ts`.
+  - *What a comparison found is kept (w11527).* Comparing a commit with the default branch downloads files, so a check of hundreds
+    of commits ran out of its 5 minutes, and the next one began with the same ones. `machine/comparedWithTrunk.ts` keeps each
+    answer for what it was worked out from: the commit, the one commit where it left the default branch, its commits that branch
+    lacks, and what the branch holds at each path the commit changed. A check reads these anew from the default branch the remote
+    lists at that moment. So the branch may move on elsewhere, and a change it took back, or a forced branch, is compared again.
+    "It is in there" is not kept when the branch has a changed file under another name; "it is not" is worked out again after 7 days;
+    what git could not tell, and a commit with several merge bases, is never kept. The daemon keeps the last 5,000 in `compared-with-trunk.txt`, beside
+    `saved-on-github.txt`. After a change to the comparison itself, change `RULE` there, which voids the older answers.
+    Tests: `server/w11527ComparedKept.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after
     the look: measured on a shallow clone of ffu, 8 MB in 3 s, where the whole fetch before was hundreds of MB and ran out of time at 60 s.

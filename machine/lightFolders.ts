@@ -11,6 +11,7 @@ import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
+import { comparedBefore, inputsIn, rememberCompared, type InputsOf } from './comparedWithTrunk.ts';
 import { cameFromGithub, GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import { NO_GIT_REWRITES } from '../server/safeGit.ts';
@@ -740,13 +741,14 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], r
       const left: string[] = [];
       const seen = await heldBy(repo, g, mine, known);
       const held = seen?.size && (await allHeldBy(repo, g, [...seen], known)) ? seen : undefined;
+      const inputs = inputsIn(repo, g);
       for (const sha of mine) {
         // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
         if (held ? held.has(sha) : !outOfTime(git) && seen?.size !== 0 && (await allHeldBy(repo, g, [sha], known))) continue;
         if (outOfTime(git)) {
           doubt ??= NO_TIME;
           left.push(sha);
-        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], inputs, () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
       }
       mine = left;
     }
@@ -862,17 +864,29 @@ const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 /**
  * Whether merging `sha` into one of `trunks` would change no file there: its work is in the trunk, as after a squash merge
  * whose branch was deleted. A conflict, or a change the trunk later took back, is not that, nor is a branch whose own later
- * commit took a file's change out again: the change is then in no trunk.
+ * commit took a file's change out again: the change is then in no trunk. What an earlier check found for the same `inputs` is
+ * not worked out again (machine/comparedWithTrunk.ts); what git could not tell is never kept.
  */
-async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], failed: () => void): Promise<boolean> {
+async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], inputs: InputsOf, failed: () => void): Promise<boolean> {
   for (const trunk of trunks) {
+    const from = await inputs(sha, trunk);
+    const before = from && comparedBefore(from.digest);
+    if (before) return true;
+    if (before === false) continue;
+    let told = true;
+    const untold = (): void => {
+      told = false;
+      failed();
+    };
     const tree = await git(repo, ['rev-parse', '--verify', '--quiet', `${trunk}^{tree}`]);
     if ((await git(repo, ['merge-base', trunk, sha])).code === 1) continue;
     // No attributes: a merge driver of the machine's own could drop a change.
     const merged = await git(repo, [`--attr-source=${EMPTY_TREE}`, 'merge-tree', '--write-tree', trunk, sha]);
     // 1 is a conflict; 129 a git too old for it (before 2.41), where the commit counts.
-    if (tree.code !== 0 || ![0, 1, 129].includes(merged.code)) failed();
-    if (tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim() && (await keptAllItChanged(repo, git, sha, trunk, failed))) return true;
+    if (tree.code !== 0 || ![0, 1, 129].includes(merged.code)) untold();
+    const inTrunk = tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim() && (await keptAllItChanged(repo, git, sha, trunk, untold));
+    if (from && told && merged.code !== 129 && (!inTrunk || from.mayBeIn)) rememberCompared(from.digest, inTrunk);
+    if (inTrunk) return true;
   }
   return false;
 }
