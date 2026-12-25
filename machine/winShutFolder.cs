@@ -1,14 +1,19 @@
 // Removes empty folders their owner may not list (w11194, machine/shutFolders.ts), for the Windows daemon; built by
 // machine/csHelper.ts with the .NET Framework's csc (C# 5). Python's private temp folders can end up open to SYSTEM and the
 // administrators only. RemoveDirectory, which node, .NET and cmd use, opens the folder with more rights than DELETE and is
-// refused; opening it for DELETE alone, which full rights on the parent folder give, is not. No permission is changed.
+// refused; opening it for DELETE alone, which full rights on the parent folder give, is not. Removing changes no permission.
 // The file system refuses to remove a folder that holds anything, and says so: only status 0 means the folder was empty and is
 // removed. FILE_DIRECTORY_FILE: a file is refused. OBJ_DONT_REPARSE, and no FILE_OPEN_REPARSE_POINT: a path with a junction or
 // link anywhere in it, its last part too, is refused, not followed and not removed.
-// Usage: ffshutfolder.exe   with one full path a line on stdin, UTF-8; answers one status a line, in the same order
+// `read` (lothsahn's yes, 2026-12-25): gives this account the right to read each path, a folder or a file, and nothing more: one
+// entry added to its own list of rights, all others kept as they are, none of it inherited by what is inside. Only where this
+// account is the owner, no entry denies anybody anything (a lock set on purpose), and a file has no second name elsewhere.
+// Usage: ffshutfolder.exe [read]   with one full path a line on stdin, UTF-8; answers one status a line, in the same order
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 
 static class FfShutFolder
@@ -28,6 +33,25 @@ static class FfShutFolder
     [DllImport("ntdll.dll")]
     static extern int NtClose(IntPtr handle);
 
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct BY_HANDLE_FILE_INFORMATION { public uint Attributes; public long Created; public long Accessed; public long Written; public uint Volume; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(IntPtr handle, out BY_HANDLE_FILE_INFORMATION information);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetKernelObjectSecurity(IntPtr handle, uint what, byte[] descriptor, int length, out int needed);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetKernelObjectSecurity(IntPtr handle, uint what, byte[] descriptor);
+
+    const uint OWNER = 1;
+    const uint DACL = 4;
+    const uint READ_CONTROL = 0x20000;
+    const uint WRITE_DAC = 0x40000;
+    const uint FILE_READ_ATTRIBUTES = 0x80;
+    const uint FILE_OPEN_FOR_BACKUP_INTENT = 0x4000;
+    const uint ATTRIBUTE_DIRECTORY = 0x10;
+    const int READ = 0x120089; // FILE_GENERIC_READ
+    const int READ_FOLDER = 0x1200A9; // and to pass through it
+
     const uint DELETE = 0x10000;
     const uint SHARE_ALL = 7;
     const uint FILE_DIRECTORY_FILE = 1;
@@ -35,7 +59,7 @@ static class FfShutFolder
     const uint OBJ_CASE_INSENSITIVE = 0x40;
     const uint OBJ_DONT_REPARSE = 0x1000;
 
-    static int Remove(string path)
+    static int Open(string path, uint access, uint options, out IntPtr handle)
     {
         string name = @"\??\" + path;
         UNICODE_STRING u = new UNICODE_STRING();
@@ -50,14 +74,8 @@ static class FfShutFolder
             o.Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES));
             o.ObjectName = at;
             o.Attributes = OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE;
-            IntPtr handle;
             IO_STATUS_BLOCK io;
-            int status = NtOpenFile(out handle, DELETE, ref o, out io, SHARE_ALL, FILE_DIRECTORY_FILE);
-            if (status != 0) return status;
-            byte delete = 1;
-            status = NtSetInformationFile(handle, out io, ref delete, 1, FileDispositionInformation);
-            int closed = NtClose(handle);
-            return status != 0 ? status : closed;
+            return NtOpenFile(out handle, access, ref o, out io, SHARE_ALL, options);
         }
         finally
         {
@@ -66,8 +84,66 @@ static class FfShutFolder
         }
     }
 
-    static int Main()
+    static int Remove(string path)
     {
+        IntPtr handle;
+        int status = Open(path, DELETE, FILE_DIRECTORY_FILE, out handle);
+        if (status != 0) return status;
+        IO_STATUS_BLOCK io;
+        byte delete = 1;
+        status = NtSetInformationFile(handle, out io, ref delete, 1, FileDispositionInformation);
+        int closed = NtClose(handle);
+        return status != 0 ? status : closed;
+    }
+
+    static string Hex(int status) { return "0x" + status.ToString("X8"); }
+
+    // Every check and the change are on the one open handle, so nothing can be put in its place between them.
+    static string LetRead(string path, WindowsIdentity me)
+    {
+        IntPtr handle;
+        int status = Open(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_OPEN_FOR_BACKUP_INTENT, out handle);
+        if (status != 0) return Hex(status);
+        try
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info)) return "error " + Marshal.GetLastWin32Error();
+            bool folder = (info.Attributes & ATTRIBUTE_DIRECTORY) != 0;
+            if (!folder && info.Links != 1) return "linked";
+            int size;
+            GetKernelObjectSecurity(handle, OWNER | DACL, null, 0, out size);
+            byte[] bytes = new byte[size];
+            if (size == 0 || !GetKernelObjectSecurity(handle, OWNER | DACL, bytes, size, out size)) return "error " + Marshal.GetLastWin32Error();
+            RawSecurityDescriptor sd = new RawSecurityDescriptor(bytes, 0);
+            // An elevated process owns what it makes as the administrators.
+            if (sd.Owner == null || !(sd.Owner.Equals(me.User) || sd.Owner.Equals(me.Owner))) return "not-owner";
+            RawAcl acl = sd.DiscretionaryAcl;
+            if (acl == null) return "no-list";
+            int mask = folder ? READ_FOLDER : READ;
+            int at = acl.Count;
+            for (int i = 0; i < acl.Count; i++)
+            {
+                CommonAce ace = acl[i] as CommonAce;
+                if (ace == null || ace.AceQualifier != AceQualifier.AccessAllowed || ace.IsCallback) return "locked-on-purpose";
+                if (ace.SecurityIdentifier.Equals(me.User) && (ace.AceFlags & AceFlags.InheritOnly) == 0 && (ace.AccessMask & mask) == mask) return "has-it";
+                if (at == acl.Count && ace.IsInherited) at = i; // its own entries come before those from above
+            }
+            acl.InsertAce(at, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, mask, me.User, false, null));
+            sd.DiscretionaryAcl = acl;
+            // Else the file system forgets that the entries from above are from above.
+            if ((sd.ControlFlags & ControlFlags.DiscretionaryAclAutoInherited) != 0) sd.SetFlags(sd.ControlFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
+            bytes = new byte[sd.BinaryLength];
+            sd.GetBinaryForm(bytes, 0);
+            return SetKernelObjectSecurity(handle, DACL, bytes) ? "granted" : "error " + Marshal.GetLastWin32Error();
+        }
+        finally { NtClose(handle); }
+    }
+
+    static int Main(string[] args)
+    {
+        bool read = args.Length == 1 && args[0] == "read";
+        if (args.Length != 0 && !read) return 2;
+        WindowsIdentity me = WindowsIdentity.GetCurrent();
         TextReader input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         TextWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
         string line;
@@ -75,7 +151,7 @@ static class FfShutFolder
         {
             if (line.Length < 4 || line[1] != ':' || line[2] != '\\') { output.WriteLine("not-a-full-path"); continue; }
             string said;
-            try { said = "0x" + Remove(line).ToString("X8"); }
+            try { said = read ? LetRead(line, me) : Hex(Remove(line)); }
             catch (Exception e) { said = e.GetType().Name; }
             output.WriteLine(said);
         }

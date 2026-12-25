@@ -9,7 +9,7 @@ import { borrowedBySaid, Borrowers, gitWalk } from './borrowers.ts';
 import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
 import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
-import { SHUT_MS, clearShut, shutHelper } from '../machine/shutFolders.ts';
+import { SHUT_MS, clearShut, openShut, settleShut, shutHelper, type ShutFoldersDeps } from '../machine/shutFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com', GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' };
@@ -557,4 +557,108 @@ test('w11194: the folders the last look could not list stay known until they are
   assert.deepEqual(b.shut(), shut);
   await b.cleared([shut[0]!]);
   assert.deepEqual([b.shut(), looks], [[shut[1]], 1]);
+});
+
+/** What the daemon does with folders that cannot be listed, in a world of the tests. */
+function looksIn(w: ReturnType<typeof world>, o: Partial<ShutFoldersDeps> = {}) {
+  const log: string[] = [];
+  const deps: ShutFoldersDeps = { root: w.install, tempRoots: [path.join(w.install, 'tmp')], guard: () => undefined, helper: shutHelper(path.join(w.root, 'daemon'), (l) => log.push(l)), log: (l) => log.push(l), now: w.d.now!, asked: new Map(), ...o };
+  const borrowers = new Borrowers({ roots: () => [w.install] });
+  return { log, deps, borrowers, clearShut: (dirs: readonly string[]) => settleShut(dirs, deps, borrowers) };
+}
+
+test('w11194: a locked temp folder is looked into, and a clone found in it keeps the one it borrows from, no other', async (t) => {
+  const w = world(t, ['a', 'b']);
+  const spare = path.join(w.root, 'spare');
+  git(w.root, 'clone', '-q', '--shared', w.clones[0]!, spare);
+  const shut = path.join(w.install, 'tmp', 'p5', 'tmp_x');
+  const deep = path.join(shut, 'deep');
+  fs.mkdirSync(path.dirname(shut));
+  const really = plantShut(shut, 'plain');
+  plantShut(deep, 'plain');
+  fs.renameSync(spare, path.join(deep, 'borrower'));
+  if (!really) return t.skip('this user lists every folder');
+  const l = looksIn(w);
+  assert.equal((await l.borrowers.of(w.clones[1]!))!.by.length, 0, 'it cannot be told whether one borrows from it');
+  const p = await w.pass({ borrowers: l.borrowers, clearShut: l.clearShut });
+  assert.deepEqual([p.held, p.judged], [undefined, 2], l.log.join('\n'));
+  assert.deepEqual((await l.borrowers.of(w.clones[0]!))!.by, [path.join(deep, 'borrower')], 'the look goes into it');
+  assert.equal(await l.borrowers.of(w.clones[1]!), undefined, 'and the other is held back no more');
+  assert.match(l.log.join('\n'), /gave this account the right to read .*tmp_x and 1 more in it/);
+  assert.ok(fs.existsSync(path.join(shut, 'plain')) && fs.existsSync(path.join(deep, 'plain')), 'nothing in it was touched');
+});
+
+test('w11194: only a temp folder truly inside the install folder, that nothing guards or uses, is given the right to be read', async (t) => {
+  const w = world(t, ['a']);
+  const at = path.join(w.install, 'tmp', 'locked');
+  const kept = path.join(w.install, 'work', 'locked');
+  const runner = path.join(w.install, 'runners', '_work', '_temp', 'locked');
+  const out = path.join(w.root, 'tmp', 'locked');
+  for (const x of [at, kept, runner, out]) fs.mkdirSync(path.dirname(x), { recursive: true });
+  const really = [at, kept, runner, out].map((x) => plantShut(x, 'inner'));
+  if (really.includes(false)) return t.skip('this user lists every folder');
+  const link = path.join(w.install, 'tmp', 'link');
+  fs.symlinkSync(path.dirname(out), link, 'junction');
+  const l = looksIn(w);
+  const shut = (x: string) => assert.throws(() => fs.readdirSync(x), x);
+  assert.deepEqual(await openShut([at], { ...l.deps, now: Date.now }), [], 'written lately');
+  assert.deepEqual(await openShut([at], { ...l.deps, guard: () => 'kept' }), []);
+  assert.deepEqual(await openShut([out, path.join(link, 'locked'), kept], l.deps), []);
+  [at, kept, runner, out].forEach(shut);
+  assert.match(l.log.join('\n'), /link.locked, which cannot be read, stays so: it is not truly inside the install folder/);
+  assert.match(l.log.join('\n'), /work.locked, which cannot be read, stays so: it is no temp folder inside the install folder/);
+  // A guard on something deeper holds there too, and a link in it is not followed.
+  const deep = path.join(at, 'deep');
+  plantShut(deep, 'inner');
+  fs.symlinkSync(path.dirname(out), path.join(at, 'link'), 'junction');
+  assert.deepEqual(await openShut([at, runner], { ...l.deps, guard: (d) => (d === deep ? 'kept' : undefined) }), [at, runner], l.log.join('\n'));
+  assert.deepEqual([fs.readdirSync(at).sort(), fs.readdirSync(runner)], [['deep', 'inner', 'link'], ['inner']]);
+  [deep, kept, out].forEach(shut);
+  for (const x of [deep, kept, out]) unplant(x, 'inner');
+});
+
+test('w11194: the right that is added is to read, for this account alone, and a lock set on purpose or a file with a second name stays', async (t) => {
+  const w = world(t, ['a']);
+  const at = (n: string) => path.join(w.install, 'tmp', n);
+  const l = looksIn(w);
+  if (process.platform !== 'win32') {
+    const dir = at('d');
+    if (!plantShut(dir, 'x')) return t.skip('this user lists every folder');
+    const dot = path.join(dir, 'x', '.git');
+    fs.writeFileSync(dot, 'gitdir: /nowhere', { mode: 0o200 });
+    fs.writeFileSync(path.join(dir, 'x', 'config'), '', { mode: 0 });
+    fs.linkSync(dot, path.join(w.root, 'second'));
+    assert.deepEqual(await openShut([dir], l.deps), [dir]);
+    const mode = (p: string) => fs.statSync(p).mode & 0o7777;
+    assert.deepEqual([mode(dir), mode(dot), mode(path.join(dir, 'x', 'config'))], [0o700, 0o200, 0]);
+    assert.match(l.log.join('\n'), /second name/);
+    fs.unlinkSync(path.join(w.root, 'second'));
+    await openShut([dir], l.deps);
+    assert.deepEqual([mode(dot), mode(path.join(dir, 'x', 'config'))], [0o600, 0], 'of the files only git\'s');
+    return;
+  }
+  const ps = (s: string) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', s], { windowsHide: true, encoding: 'utf8' }).trim();
+  const make = (n: string, sddl: string) => ps(`$s=New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('${sddl}'); [void][System.IO.Directory]::CreateDirectory('${at(n)}',$s)`);
+  const rights = (n: string) => ps(`(Get-Acl -LiteralPath '${at(n)}').GetSecurityDescriptorSddlForm('Access')`);
+  const me = ps('[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value');
+  make('open', 'D:P(A;OICI;FA;;;SY)(A;OICI;0x1f01fe;;;WD)');
+  make('deny', 'D:P(D;;0x1;;;BG)(A;;0x1f01fe;;;WD)');
+  fs.mkdirSync(path.join(at('open'), 'child'));
+  fs.writeFileSync(at('file'), 'x');
+  fs.linkSync(at('file'), at('second'));
+  fs.symlinkSync(at('open'), at('link'), 'junction');
+  const [before, denied, child] = [rights('open'), rights('deny'), rights(path.join('open', 'child'))];
+  const ask = ['open', 'open', 'deny', 'file', 'link', 'none'].map(at);
+  assert.deepEqual(await l.deps.helper!(ask, 'read'), ['granted', 'has-it', 'locked-on-purpose', 'linked', '0xC000050B', '0xC0000034']);
+  const aces = (s: string) => s.match(/\([^)]*\)/g)!;
+  const after = aces(rights('open'));
+  assert.deepEqual(after.filter((x) => !aces(before).includes(x)), [`(A;;0x1200a9;;;${me})`]);
+  assert.equal(after.length, aces(before).length + 1, 'every other entry is as it was');
+  assert.deepEqual([rights('deny'), rights(path.join('open', 'child'))], [denied, child]);
+  fs.rmdirSync(at('deny'));
+  assert.deepEqual(fs.readdirSync(at('open')), ['child']);
+  // One whose entries came from the folder above it: its own goes first, and the others are still known to be from above.
+  assert.match(child, /ID;/);
+  assert.deepEqual(await l.deps.helper!([at(path.join('open', 'child'))], 'read'), ['granted']);
+  assert.equal(rights(path.join('open', 'child')), child.replace('(', `(A;;0x1200a9;;;${me})(`));
 });
