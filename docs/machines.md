@@ -2440,6 +2440,15 @@ takes such work".
     is not believed), and annotated tags and refs to a file or folder that no remote lists, though their commits are saved: a tag's text is in no
     branch (w11285). A ref whose file a crash spoilt keeps the folder too, as does a commit only a linked worktree's HEAD names. A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
+  - **Kept only for where a repository is (w11491), warn-only.** A bare repository, a clone or a linked worktree inside another
+    clone or in build output, and a linked worktree keep the folder even when all in them is saved. When that is all the
+    check found, the daemon goes on: each such repository gets the checks of any other clone (a bare one has no checkout, so
+    its refs, stash, origin and anything git did not put at its top), and every worktree and the repository it belongs to
+    must be in this folder and be among those checked. The refusal, so the journal's `kept: ...` or `not retired: ...` line, then ends with
+    `Warn-only (w11491): would delete it: ...` and what was checked, or `it would stay: <the first reason>`. The folder stays
+    either way; no setting deletes for this yet. Whatever else keeps a folder is said as before, with no further look. The
+    look ends with the check's 5 min. "changed while it was checked" the first time is mostly git's own: `git status` in a
+    bare repository's worktree writes its index, which lies in the folder; the next check finds it settled. Tests: `server/w11491PlacedRepos.test.ts`, `server/w11491PlacedNamed.test.ts`.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
     `deleting` and no new folder gets it.
