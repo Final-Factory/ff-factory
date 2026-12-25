@@ -1298,6 +1298,61 @@ test("w5549: merge_on_green arms only on the worker's own pull request, read fro
   agents.waker.cancel(a.id);
 });
 
+test('w11343: taken-over worker with a grouped branch name arms merge_on_green via ledger records; unrelated PRs and PR-body-only links stay refused', async (t) => {
+  const env = await setupOnMachine(t);
+  const { store, agents, o } = env;
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w10906' }, { id: 'w10729' }, { id: 'w9999' }]);
+  mergeOnGreenArm(o, () => true);
+  const head = '59bbe7e4932b693f026c7f412449da93e9affb53';
+  const ffu = 'Final-Factory/ffu';
+  const heads = new Map<string, PrHealth>([
+    [`${ffu}#3546`, { state: 'open', head, headRef: 'w11297-power-links', headRepo: ffu, requests: ['w10906'] }],
+    [`${ffu}#3550`, { state: 'open', head, headRef: 'w9999-other', headRepo: ffu, requests: ['w10906'] }],
+    [`${ffu}#3551`, { state: 'open', head, headRef: 'w10729-sibling', headRepo: ffu }],
+    [`${ffu}#3552`, { state: 'open', head, headRef: 'w11297-linked-by-worker', headRepo: ffu }],
+    [`${ffu}#3553`, { state: 'open', head, headRef: 'w11297-linked-by-line', headRepo: ffu, requests: ['w10906'] }],
+  ]);
+  agents.prHealth = async (ref) => heads.get(ref);
+  // Earlier worker opens #3546 (grouped branch w11297-power-links) and blocks on its CI without merge_on_green.
+  const earlier = await startedFor(env, 'w10906');
+  await earlier.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3546`], head, what: 'CI on ffu #3546' });
+  o.workerTurnEnded(earlier.info, 'w10906: still open: blocked on CI on Final-Factory/ffu#3546');
+  // Request moves to a new worker (which also holds sibling w10729), keeping w10906's open CI gate as room moves do.
+  o.moveOff(store.work.get('w10906')!, earlier.id, 'moved: m5 offline (w2544)');
+  const taken = await startedFor(env, 'w10729');
+  o.linkWorker('w10906', taken.info, 'moved from earlier worker', { moved: true });
+  const report = 'DONE: w10906\nLearned: nothing new';
+  // Even after the new worker sets a plain CI wait first (replacing the earlier worker's active gate),
+  // arming merge_on_green on #3546 succeeds via the earlier worker's stamped CI wait in the ledger log.
+  await taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3546`], head, what: 'CI on ffu #3546' });
+  const armed = String(await taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3546`], head, what: 'CI on ffu #3546', merge_on_green: report }));
+  assert.match(armed, /merge on green \(w2045\)/);
+  assert.equal(store.work.get('w10906')!.blocked!.mergeOnGreen!.headRef, 'w11297-power-links');
+  // Sibling held request branch (w10729-sibling) is accepted on w10906.
+  const sibling = String(await taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3551`], head, what: 'CI on ffu #3551', merge_on_green: report }));
+  assert.match(sibling, /merge on green \(w2045\)/);
+  // Ledger PR linked by via:'worker' is accepted even with a grouped branch name.
+  store.work.get('w10906')!.prs = [
+    { repo: ffu, number: 3552, state: 'open', via: 'worker' },
+    { repo: ffu, number: 3553, state: 'open', via: 'line' },
+  ];
+  const byWorker = String(await taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3552`], head, what: 'CI on ffu #3552', merge_on_green: report }));
+  assert.match(byWorker, /merge on green \(w2045\)/);
+  // PR linked only by PR body ('line') or carrying Request: w10906 in its editable body is refused.
+  await assert.rejects(
+    taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3553`], head, what: 'CI on ffu #3553', merge_on_green: report }),
+    /merge_on_green refused:.*Final-Factory\/ffu#3553 is not yours/,
+  );
+  // Unrelated PR (#3550, branch w9999-other, even if body claims Request: w10906) is refused,
+  // and calling plain blocked_on on it first does NOT let the same worker bootstrap ownership.
+  await taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3550`], head, what: 'CI on ffu #3550' });
+  await assert.rejects(
+    taken.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3550`], head, what: 'CI on ffu #3550', merge_on_green: report }),
+    /merge_on_green refused:.*Final-Factory\/ffu#3550 is not yours/,
+  );
+});
+
 test('w5316: a merge-on-green gate survives a close, a reopen and the dispatcher re-blocking on the same PR merging, and still merges on green', async (t) => {
   const own = ownPrs('d4c4fa3d857e2053e3a6adf63acb8cb5db0c6bba');
   const env = await setupOnMachine(t);

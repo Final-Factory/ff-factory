@@ -122,7 +122,7 @@ import type { FolderSaveRequest } from './folderSaves.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { isHeldBackText } from './ciQueue.ts';
-import { mergeOwnerProblem, mergeOwnerRefusal, type MergeOwner } from './mergeOwner.ts';
+import { mergeOwnerCheck, mergeOwnerRefusal, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
@@ -9156,11 +9156,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
             ? `the report has no "DONE: ${w.id}" line, nor "LEG DONE: ${w.id} <your leg>" for one leg of it (work left after the merge: leave out merge_on_green)`
             : undefined;
     if (why) return { note: `merge_on_green ignored: ${why}; you are resumed when CI finishes, as usual.` };
-    // w5549: only the worker's own pull request, by its head as GitHub reads it (Agents.declareBlocked), never the worker's word.
+    // w5549, w11343: only the worker's own pull request, by its head as GitHub reads it (Agents.declareBlocked) and FF Factory's own records, never the worker's word or an editable PR title/body.
     const ref = gates[0].ref!;
     const pr = prHeads?.get(ref);
-    const notOwn = mergeOwnerProblem(ref, pr, this.mergeOwnerOf(w, sessionId));
-    if (notOwn) throw new Error(mergeOwnerRefusal(ref, notOwn));
+    const owned = mergeOwnerCheck(ref, pr, this.mergeOwnerOf(w, sessionId));
+    if (!owned.ok) {
+      console.warn(`ledger: ${w.id}: merge_on_green refused on ${ref} for worker ${sessionId}: ${owned.problem}`);
+      throw new Error(mergeOwnerRefusal(ref, owned.problem));
+    }
     gates[0].mergeOnGreen = {
       head: head!.trim().toLowerCase(),
       report: text.slice(0, MERGE_ON_GREEN_REPORT_CHARS),
@@ -9169,6 +9172,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ...(kept?.rechecks ? { rechecks: kept.rechecks } : {}),
     };
     w.keptMergeReport = undefined;
+    console.log(`ledger: ${w.id}: merge_on_green armed on ${ref} (head ${pr!.headRef!}) by worker ${sessionId} (${owned.via})`);
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: worker ${sessionId} ${kept ? `re-armed with the report kept from the refused merge at ${kept.head.slice(0, 12)} (w3906)` : 'left its after-merge report'} (${clip(firstLine(text), 160)}); FF Factory merges ${gates[0].ref} on green at ${head!.trim().slice(0, 12)}`);
     return { merge: true, ...(kept ? { rearmed: true as const } : {}) };
   }
@@ -9267,15 +9271,43 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
   private byWorker?: { rev: number; of: Map<string, WorkItem[]> };
 
-  /** w5549: what FF Factory's own records say is the worker's: its sandbox's branch, the request's own branch, the game repo. */
+  /** w5549, w11343: what FF Factory's own records say is the worker's: its sandbox's branch, its held requests' branches, and PRs owned by held requests in the ledger. */
   private mergeOwnerOf(w: WorkItem, sessionId: string): MergeOwner {
     const i = this.store.sessions.get(sessionId);
     const sb = i?.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox) : undefined;
+    const h = holdsOf(sessionId, this.workOfWorker(sessionId), this.store.work);
+    const heldIds = new Set<string>([w.id, ...h.held, ...h.paused.keys()]);
+    const held = [...heldIds].map((id) => (id === w.id ? w : this.store.work.get(id))).filter((x): x is WorkItem => !!x);
+    const ownedPrs = new Set<string>();
+    const priorSandboxBranches: string[] = [];
+    const heldSourceBranches: string[] = [];
+    for (const r of held) {
+      if (r.id !== w.id && r.source?.branch) heldSourceBranches.push(r.source.branch);
+      for (const p of r.prs ?? []) {
+        // w11343: only ledger links backed by FF Factory's own observation (worker created it, or intake branch), never PR title/body ('line' | 'title').
+        if (p.via === 'worker' || p.via === 'branch') ownedPrs.add(`${p.repo}#${p.number}`.toLowerCase());
+      }
+      for (const g of gatesOf(r)) {
+        if (g.kind === 'ci' && g.ref && gateSetter(g) !== sessionId) ownedPrs.add(g.ref.toLowerCase());
+      }
+      if (r.keptMergeReport?.ref) ownedPrs.add(r.keptMergeReport.ref.toLowerCase());
+      for (const ref of priorWorkerCiPrsFromLog(r.log ?? [], sessionId)) ownedPrs.add(ref);
+      const priorIds = new Set<string>([...Object.keys(r.movedOff ?? {}), ...r.sessionIds]);
+      priorIds.delete(sessionId);
+      for (const pid of priorIds) {
+        const b = this.store.sessions.get(pid)?.placeReleased?.branch;
+        if (b) priorSandboxBranches.push(b);
+      }
+    }
     return {
       request: w.id,
       sandboxBranches: i ? [workerBranch(i, sb), sb?.branch] : [],
       ...(repoSlug(this.d.cfg.repo.url) ? { gameRepo: repoSlug(this.d.cfg.repo.url)! } : {}),
       ...(w.source?.branch ? { sourceBranch: w.source.branch } : {}),
+      ...(held.length > 1 ? { heldRequests: held.map((r) => r.id) } : {}),
+      ...(heldSourceBranches.length ? { heldSourceBranches } : {}),
+      ...(priorSandboxBranches.length ? { priorSandboxBranches } : {}),
+      ...(ownedPrs.size ? { ownedPrs: [...ownedPrs] } : {}),
     };
   }
 
