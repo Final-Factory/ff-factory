@@ -616,6 +616,8 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(tests)').all() as Row[]).some((c) => c.name === 'repo')) this.db.exec('ALTER TABLE tests ADD COLUMN repo TEXT');
     // w10304: a database made before a red main run's compile error and a fix's blamed pull requests were kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'compile_error')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN compile_error TEXT');
+    // w11455: a killed compiler's last line was once kept as a compile error; compileErrorIn never answers it now, so forget it and the run's logs are read again.
+    this.db.exec("UPDATE ci_runs SET compile_error = NULL WHERE compile_error LIKE 'error: could not compile %'");
     // w10546: a database made before a red main run's machine/OOM kill was kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'machine_kill')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN machine_kill TEXT');
     // w10822: a database made before the runner's rerun-alone verdicts of a red main run were kept.

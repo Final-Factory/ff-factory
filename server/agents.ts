@@ -52,7 +52,7 @@ import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quote
 import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
-import { slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -589,7 +589,7 @@ export function diskHygiene(platform?: string): string {
 export const PROCESS_HYGIENE = `## Processes you start
 Nothing you start may outlive your work: a game player left running holds a machine's cores and fans for days. Give every game player you start a way to end by itself (\`-ffSoloQuitAfterSeconds <n>\` or \`timeout -s TERM <n>\` around its launch). Before you report DONE, and before you end a turn that leaves no check-in (wake_me) for a run still going, run \`ff-leftovers list\`, then \`ff-leftovers end\`: it ends what your session started that still runs (players, Xvfb and its window manager, ffmpeg, background jobs and scripts, batch builds, servers), never your own editor, claude's tools or another worker's processes; say in your report what it ended, or that nothing was left. FF Factory ends the rest by itself: everything your session started, 2 minutes after your process stops once no request waits for you, 10 minutes after it stops while one still does, and never before a pending check-in is due plus 10 minutes; a game player nobody owns 10 minutes after it is first seen so. A run you need to keep while you are stopped needs a check-in (wake_me) set for when you will look at it. A program you start for a person who goes on using it (a launcher, an installer's window, a desktop app) you start with \`ff-leftovers launch <program> [args]\` (on a Mac \`ff-leftovers launch open -a "<app>"\`): the sweep and \`ff-leftovers end\` never end it; started any other way, it ends with your leftovers.
 One crash of a person's machine ends your runs there (evidence-gate \`checklists/crash-repro.md\`): after a game player, crash, repro or bench run of yours crashes, hangs or reboots a machine a person uses (it went offline mid-turn, a panic, a watchdog reset, a GPU or WindowServer restart, a login screen), launch nothing more there in this request: not the next leg, not a "safer" variant. A guard that killed the player or a cool-down that ran out is not a yes. Collect what the crash left, publish it, report, and ask that machine's person with waiting_on_person; FF Factory holds your player launches there until their orchestrator clears it with their words.
-Every timing measurement holds an exclusive bench ticket on its machine, not only bench scripts' legs: a snippet that reads a clock in your editor (\`execute_code\` or \`unity-bridge.py eval\`: Stopwatch, ProfilerRecorder, realtimeSinceStartup, in-job counters), a Performance test run by name, a profiler capture you take numbers from. Across tool calls, run the game repo's \`python scripts/bench/bench_queue.py timed --what "<what>" --minutes 20\` in the background, time once it prints \`granted\`, then \`bench_queue.py timed --release\`; one call: \`unity-bridge.py ... --timed "<what>"\`. Without one the harness refuses the call. An A/B's legs share one ticket: keep that one \`timed\` across them, never a release and a new ticket per leg (each new one queues at the back). On a big computer, first ask where the leg runs: \`timed_place\`.
+Every timing measurement holds an exclusive bench ticket on its machine, not only bench scripts: a snippet reading an editor clock (\`execute_code\` or \`unity-bridge.py eval\`: Stopwatch, ProfilerRecorder, realtimeSinceStartup, in-job counters), a Performance test, a profiler capture. Across calls, run \`python scripts/bench/bench_queue.py timed --what "<what>" --minutes 20\` in the background, time after \`granted\`, then \`--release\`; one call: \`unity-bridge.py ... --timed "<what>"\`; non-Unity (FFU): \`unity-slot run --count 0 --bench exclusive -- <cmd>\`. Without one the harness refuses the call. An A/B's legs share one ticket: keep it across legs (a new ticket queues at the back). On a big computer, first ask \`timed_place\`.
 A timed A/B gates your DONE only when the request's goal is a performance number: any other change that may move performance merges on green CI, and its after-merge timing goes to \`hand_up_requests\` as a follow-up that reverts the change if it regresses.`;
 
 /**
@@ -1937,16 +1937,23 @@ export class Agents {
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
   ffuSlotTurn(machine: string, session: string): { ready: boolean; why: string } {
+    // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
+    const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
-    const mine = [...this.workOf(session)].filter((w) => isWith(w, session) && isOpen(w));
+    const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
     if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
-    const rankOf = (sid: string) => slotLineRank(this.workOf(sid), sid);
+    const ranks = new Map<string, number>();
+    const rankOf = (sid: string) => {
+      let r = ranks.get(sid);
+      if (r === undefined) ranks.set(sid, (r = slotLineRank(bySession.get(sid) ?? [], sid)));
+      return r;
+    };
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.openWork.values(), Date.now()).map((w) => ({ ...w, rank: rankOf(w.session) })),
+      waits: slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })),
       report: this.machines.statsOf(machine)?.ffuSlots,
       ...(disk ?? {}),
       rankOf,

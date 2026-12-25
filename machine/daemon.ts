@@ -202,7 +202,7 @@ import { LOOK_MS, TicketLook } from './ticketLook.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, timedHolder } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { CiMemory, liveCiMemory, writeCiMemory } from './ciMemory.ts';
+import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
 import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, nightlyQuietHolder, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
@@ -279,7 +279,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
@@ -1731,7 +1731,7 @@ export class Daemon {
     const unityMemory =
       cfg.root && !poolDeps
         ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
-            files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a) } })
+            files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
     if (unityMemory) setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
@@ -2131,7 +2131,7 @@ export class Daemon {
     const ciMemory = new CiMemory({
       settings: () => (machineReal ? ciMemoryMarks(this.ciMemoryNow()) : undefined),
       ciJobs: () => this.runningCiJobs(),
-      availGB: () => this.memSnapshot()?.availGB,
+      availGB: () => ciMemoryAvailGB(platform, this.memSnapshot(), commitNow()),
       now: () => Date.now(),
     });
     this.benchQuiet = new BenchQuiet({
@@ -2807,7 +2807,7 @@ export class Daemon {
       {
         repoPath: cfg.repoPath,
         stateFile: path.join(appDirOfConfig(cfg), 'sandboxes.json'),
-        settings: cfg.sandboxes,
+        settings: withStandardDiskLines(cfg.sandboxes),
         awaitConfigure: true,
         idleStopMinutes: cfg.sandboxIdleStopMinutes,
         activity: (id) => this.sandboxActivity(id),
@@ -3707,9 +3707,9 @@ export class Daemon {
     return this.cfg.root ? path.parse(path.resolve(this.cfg.root)).root : HOME;
   }
 
-  /** The pool settings in force: the portal's last welcome, else daemon.json's. */
+  /** The pool settings in force: the portal's last welcome, else daemon.json's with the standard disk lines (withStandardDiskLines). */
   private currentPool(): SandboxPoolSettings | null | undefined {
-    return this.poolSettings === undefined ? this.cfg.sandboxes : this.poolSettings;
+    return this.poolSettings === undefined ? withStandardDiskLines(this.cfg.sandboxes) : this.poolSettings;
   }
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
@@ -3926,7 +3926,7 @@ export class Daemon {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
         return originPrivateAs(await token())(url, 15_000).catch(() => undefined);
       },
-      rescue: async (dir, session) => {
+      rescue: async (dir, session, commonDir) => {
         const id = idOf(session);
         const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`);
         const bad = scratchProblem(scratch);
@@ -3958,7 +3958,7 @@ export class Daemon {
               objectStores: [path.join(this.cfg.repoPath, '.git', 'objects'), path.join(this.cfg.repoPath, 'objects')],
               rescueBranches: true,
             },
-            { dir, label: `closed worker's clone ${path.basename(dir)}` },
+            { dir, label: `closed worker's clone ${path.basename(dir)}`, ...(commonDir ? { commonDir } : {}) },
           );
         } finally {
           const left = removeScratch(scratch);
@@ -4426,7 +4426,7 @@ export class Daemon {
         for (let i = 0; i < 40 && e.s.live; i++) await new Promise((r) => setTimeout(r, 500));
         return !e.s.live;
       },
-      // The sandbox volume's floor is the pool's (w1581): what the portal's welcome last sent, else daemon.json's.
+      // The sandbox volume's floor is the pool's (w1581): what the portal's welcome last sent, else the standard lines.
       // w5916: runners a grow ended while this machine is held start when the hold lifts, not now
       // w8413: a machine that runs no CI runner never starts one after a grow (the answer says why)
       deferRunners: (roots: string[]) => {

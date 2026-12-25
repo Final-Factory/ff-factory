@@ -23,8 +23,8 @@ export const CI_MEMORY_LEAST_PAUSE_GB = 6;
 export const CI_MEMORY_LEAST_GAP_GB = 2;
 export const CI_MEMORY_MOST_GB = 128;
 
-/** Where nobody set marks on a computer; a computer not named here has none (off). biscuit has 26.5 GB (w10817). */
-export const CI_MEMORY_DEFAULTS: Readonly<Record<string, string>> = { biscuit: '8/12' };
+/** Where nobody set marks on a computer; a computer not named here has none (off). biscuit has 26.5 GB RAM (w10817); beast has 127.8 GB commit shared with 4 ffu slots, Unity and CI (w11439). */
+export const CI_MEMORY_DEFAULTS: Readonly<Record<string, string>> = { biscuit: '8/12', beast: '18/24' };
 
 /** The marks as a coordinator set them ("8/12" or "off"): who, why, when. No entry: the default. */
 export interface CiMemoryEntry {

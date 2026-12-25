@@ -26,37 +26,88 @@ export interface SlotWait {
   grantedAt?: string;
 }
 
+const isOpenOrStalled = (w: WorkItem): boolean => WORK_OPEN.includes(w.status) || w.status === 'stalled';
+
+const isOnSession = (w: WorkItem, session: string): boolean =>
+  w.sessionIds.includes(session) || !!w.movedOff?.[session] || (!!w.blocked && gatesOf(w).some((g) => gateSetter(g) === session));
+
+/**
+ * w11435: index open/stalled work items by session (sessionIds, movedOff, gate setters) in one pass so slotLineRank,
+ * slotWaitsOf, and ffuSlotTurn never scan the full ledger or rebuild filtered arrays per session.
+ */
+export function openWorkBySession(items: Iterable<WorkItem>): Map<string, WorkItem[]> {
+  const bySession = new Map<string, WorkItem[]>();
+  for (const w of items) {
+    if (!isOpenOrStalled(w)) continue;
+    let seen: Set<string> | undefined;
+    const add = (sid: string) => {
+      if (seen?.has(sid)) return;
+      (seen ??= new Set()).add(sid);
+      const list = bySession.get(sid);
+      if (list) list.push(w);
+      else bySession.set(sid, [w]);
+    };
+    for (const sid of w.sessionIds) add(sid);
+    if (w.movedOff) for (const sid of Object.keys(w.movedOff)) add(sid);
+    if (w.blocked) for (const g of gatesOf(w)) {
+      const sid = gateSetter(g);
+      if (sid) add(sid);
+    }
+  }
+  return bySession;
+}
+
 /**
  * w10337: a session's priority in the slot line, by the daemon's own rule (machine/ffuSlots.ts sessionPriority): the highest of the
  * open requests it is on. By the blocked request alone, a worker with another, urgent request was first in the daemon's line and not
  * in the portal's, so a free slot went to nobody while a worker between the two kept asking.
  */
 export function slotLineRank(items: Iterable<WorkItem>, session: string): number {
-  const open = [...items].filter((w) => WORK_OPEN.includes(w.status) || w.status === 'stalled');
-  const mine = open.some((w) => isWith(w, session)) ? open.filter((w) => isWith(w, session)) : open;
-  return mine.length ? Math.max(...mine.map((w) => priorityRank(w.priority ?? 'normal'))) : priorityRank('normal');
+  let withMax = -Infinity;
+  let onMax = -Infinity;
+  for (const w of items) {
+    if (!isOpenOrStalled(w) || !isOnSession(w, session)) continue;
+    const r = priorityRank(w.priority ?? 'normal');
+    if (r > onMax) onMax = r;
+    if ((withMax === -Infinity || r > withMax) && isWith(w, session)) withMax = r;
+  }
+  if (withMax !== -Infinity) return withMax;
+  return onMax !== -Infinity ? onMax : priorityRank('normal');
 }
 
-export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] {
+export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: ReadonlyMap<string, readonly WorkItem[]>): SlotWait[] {
   const out: SlotWait[] = [];
-  const all = [...items];
+  const outSessions = new Set<string>();
+  const open: WorkItem[] = [];
+  for (const w of items) if (WORK_OPEN.includes(w.status)) open.push(w);
+  let index = bySession;
   // the open requests of the session: a yes for any of them lets it take a slot (heavyBarredFor)
-  const barred = (session: string, w: WorkItem, machine: string) => !!heavyBarredOn(w, machine) && !!heavyBarredFor(all.filter((x) => isWith(x, session) && WORK_OPEN.includes(x.status)), machine);
-  for (const w of all) {
-    if (!WORK_OPEN.includes(w.status)) continue;
+  const barred = (session: string, w: WorkItem, machine: string) => {
+    if (!heavyBarredOn(w, machine)) return false;
+    if (!index) index = openWorkBySession(open);
+    const mine = (index.get(session) ?? []).filter((x) => WORK_OPEN.includes(x.status) && isWith(x, session));
+    return !!heavyBarredFor(mine, machine);
+  };
+  for (const w of open) {
     const rank = priorityRank(w.priority ?? 'normal');
     if (w.status === 'blocked' && w.blocked) {
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
         // w11267: no slot there is coming to work the computer takes no more of: it holds no place before work that may have one
-        if (session && g.ref && !barred(session, w, g.ref)) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+        if (session && g.ref && !barred(session, w, g.ref)) {
+          out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+          outSessions.add(session);
+        }
       }
     }
     // w11362: a slot grant only holds while the request is still active and the worker has not moved off it (blocked on
     // CI/request, waiting on a person, done, or moved off releases the 10-min reservation immediately).
     if (w.status === 'active') {
       for (const g of w.slotGrants ?? []) {
-        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
+        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !outSessions.has(g.session)) {
+          out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
+          outSessions.add(g.session);
+        }
       }
     }
   }

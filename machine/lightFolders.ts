@@ -795,10 +795,14 @@ async function addsNothing(repo: string, git: GitRun, sha: string, trunks: strin
   return false;
 }
 
-/** Whether every file a commit of `sha` not in `trunk` changed still differs, at `sha`, from where it left `trunk`. */
+/**
+ * Whether every file a commit of `sha` not in `trunk` changed still differs, at `sha`, from where it left `trunk`.
+ * `--ignore-submodules=dirty` overrides `.gitmodules` and config `ignore = all` (w11440) so moved-and-reverted submodules
+ * still show up, without recursing into submodule working trees or tripping the w6630 git fence.
+ */
 async function keptAllItChanged(repo: string, git: GitRun, sha: string, trunk: string, failed: () => void): Promise<boolean> {
-  const each = await git(repo, ['log', '-c', '--format=', '--name-only', '--no-renames', '-z', sha, '--not', trunk]);
-  const net = await git(repo, ['diff', '--name-only', '--no-renames', '-z', `${trunk}...${sha}`]);
+  const each = await git(repo, ['log', '-c', '--ignore-submodules=dirty', '--format=', '--name-only', '--no-renames', '-z', sha, '--not', trunk]);
+  const net = await git(repo, ['diff', '--ignore-submodules=dirty', '--name-only', '--no-renames', '-z', `${trunk}...${sha}`]);
   if (each.code !== 0 || net.code !== 0) {
     failed();
     return false;

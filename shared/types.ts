@@ -1651,6 +1651,15 @@ export interface MachineSandboxUnity {
  */
 export const DISK_WARN_GB_DEFAULT = 15;
 export const DISK_CRITICAL_GB_DEFAULT = 10;
+
+/**
+ * w10337: a daemon.json's pool with the standard disk lines in place of its own, for the time between a daemon's start and the
+ * portal's welcome. Its own are whatever an installer once wrote (m3: 50 GB, long after the portal's went to 15), and no tool
+ * changes them; a computer that must differ has its lines on its record in the portal (add_machine disk_warn_gb), which the welcome
+ * brings.
+ */
+export const withStandardDiskLines = <T extends { diskWarnGB: number; diskCriticalGB: number } | null | undefined>(pool: T): T =>
+  pool ? { ...pool, diskWarnGB: DISK_WARN_GB_DEFAULT, diskCriticalGB: DISK_CRITICAL_GB_DEFAULT } : pool;
 /**
  * w3328: a disk clean-up request's worker (WorkItem.diskCleanup) starts past a machine's low-disk gate, the warn and the critical
  * level both, down to this many GB free on every low volume; below it even that worker waits. A fresh worker with one clone
