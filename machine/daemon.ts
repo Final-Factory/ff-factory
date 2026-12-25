@@ -41,6 +41,7 @@ import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
 import { collectUsageSample } from './usageHistory.ts';
+import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
@@ -10244,6 +10245,9 @@ if (isMainModule(import.meta.filename)) {
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
   for (const [k, v] of Object.entries(cfg.env ?? {})) if (typeof v === 'string') process.env[k] = v;
+  // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
+  const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
+  log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));
