@@ -2532,7 +2532,8 @@ takes such work".
     the same request, and for the default branch. Saved is only `ahead_by` 0 with the commit itself as merge base; that GitHub
     shows a commit proves nothing, since it shows those of deleted branches and forks. A commit on a branch nothing leads to counts as
     unsaved. Remembered is only that one commit is an ancestor of another, and it is used only while a remote lists that other
-    one. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
+    one. The daemon keeps the last 2,000 of these in `saved-on-github.txt` in its own folder, which the worker fence closes to workers where it is on, so a folder with many commits gets
+    20 further at each check though the daemon restarted in between. At most 20 commits and about 60 calls a check, 150 calls an hour per computer, and none for an hour after GitHub's own limit (5,000 an hour,
     shared by all that login does). When GitHub cannot be asked, the folder stays, the reason says so and there is no mark.
     The clone's own copy of the default branch (`refs/remotes/origin/main`) proves nothing by itself either: it counts once it is
     shown to be part of the branch as listed now. Right before the folder is renamed, the remotes are asked again whether they
