@@ -78,6 +78,12 @@ export const asideRoot = (root: string) => path.join(root, 'backups', 'closed-te
 const NOTE = 'moved.json';
 const REPO = 'repo';
 
+/**
+ * Whether a folder that holds a test repository and its worktrees side by side is moved whole, or only named in the log. One rename, so
+ * the way back is one move as well. Off until the log of real passes has shown what it finds.
+ */
+export const GROUPS_DEFAULT = false;
+
 /** Every object of one git folder, byte for byte (latin1). */
 export type ReadObjects = (gitDir: string) => Promise<string>;
 export const readObjects: ReadObjects = (gitDir) =>
@@ -90,6 +96,8 @@ interface Found {
   session: string;
   bytes: number;
   state: string;
+  /** It holds a repository and its worktrees, and is no repository itself. */
+  group: boolean;
 }
 
 interface Look {
@@ -120,17 +128,30 @@ const GIT_OWN: [RegExp, number][] = [
   [/^objects\/[0-9a-f]{2}\/(?:[0-9a-f]{38}|[0-9a-f]{62})$/, 4096],
   [/^objects\/pack\/pack-[0-9a-f]{40,64}\.(?:pack|idx|rev|mtimes)$/, 256 * 1024],
 ];
+/** The same for its record of a worktree, `worktrees/<name>/`, looked at only with the worktree (lookAt `group`). */
+const WORKTREE_OWN: [RegExp, number][] = [
+  [/^(?:HEAD|ORIG_HEAD|FETCH_HEAD|AUTO_MERGE|commondir)$/, 256],
+  [/^COMMIT_EDITMSG$/, COMMIT_MAX],
+  [/^gitdir$/, 4096],
+  [/^index$/, 64 * 1024],
+  [/^refs\/.+$/, 256],
+  [/^logs\/.+$/, 32 * 1024],
+];
 const UNDER_WAY = /^(?:.*\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge|rebase-apply|sequencer)$/;
 
 /**
  * All of `dir` from its folders alone, with no git; a string says why it stays. Throws when a part of it cannot be read. `content`: its
  * state from the files' bytes, for the note kept a month: `git submodule add` of a local path hard-links the objects of the two
- * repositories, and removing the one changes the other's file times.
+ * repositories, and removing the one changes the other's file times. `group`: `dir` holds repositories and their worktrees; each must
+ * be there with all it needs. `was`: where `dir` was before it was set aside, for a worktree and its repository name each other's place whole.
  */
-async function lookAt(dir: string, content = false): Promise<Look | string> {
+async function lookAt(dir: string, { content = false, group = false, was = dir } = {}): Promise<Look | string> {
   const sum = createHash('sha256');
   const out: Look = { state: '', newest: 0, bytes: 0, gitDirs: [], files: [] };
   let entries = 0;
+  /** The `.git` folders in it, and where each `.git` file points, as a place in `dir`. */
+  const dots: string[] = [];
+  const points: [string, string][] = [];
   /** `top`: the git folder `d` is in; '' in a git folder's `modules`, where only another git folder may hold files. */
   const walk = async (d: string, top?: string): Promise<string | undefined> => {
     // Entries, not lstat: on Windows lstat calls a junction a folder (Node 24.22.1, measured), and this walk would leave the repository.
@@ -153,6 +174,7 @@ async function lookAt(dir: string, content = false): Promise<Look | string> {
       if (links.has(n) || (!st.isDirectory() && !st.isFile())) return `${rel} is a link or a special file`;
       if (git && UNDER_WAY.test(n)) return `a git operation is under way in it (${rel})`;
       if (st.isDirectory()) {
+        if (!git && n === '.git') dots.push(p);
         const why = await walk(p, (isGit && n === 'modules') || (!git && n === '.git') ? '' : top);
         if (why) return why;
         continue;
@@ -163,21 +185,32 @@ async function lookAt(dir: string, content = false): Promise<Look | string> {
       const up = path.basename(d);
       if (git) {
         if (up === 'hooks' && !n.endsWith('.sample')) return `it has a git hook of its own (${rel})`;
-        if ((up === 'info' && /^(?:http-)?alternates$/.test(n)) || n === 'commondir') return `it uses another repository's git folder (${rel})`;
-        if (up === 'remotes' || up === 'branches') return `it has a remote (${rel})`;
         const own = top ? path.relative(top, p).replace(/\\/g, '/') : '';
-        const most = GIT_OWN.find(([re]) => re.test(own))?.[1];
+        const record = group && path.basename(top!) === '.git' ? /^worktrees\/[^/]+\/(.+)$/.exec(own)?.[1] : undefined;
+        if (record === 'gitdir') {
+          const at = path.resolve(was, path.relative(dir, d), (await fs.promises.readFile(p, 'utf8')).trim());
+          if (!inside(at, was)) return `a worktree of it is elsewhere (${at})`;
+          if (!fs.existsSync(path.join(dir, path.relative(was, at)))) return `a worktree of it is not where git says (${at})`;
+        }
+        const its = record === 'commondir' && (await fs.promises.readFile(p, 'utf8')).trim() === '../..';
+        if ((up === 'info' && /^(?:http-)?alternates$/.test(n)) || (n === 'commondir' && !its)) return `it uses another repository's git folder (${rel})`;
+        if (up === 'remotes' || up === 'branches') return `it has a remote (${rel})`;
+        const most = (record ? WORKTREE_OWN : GIT_OWN).find(([re]) => re.test(record ?? own))?.[1];
         if (most === undefined || st.size > most) return `its git folder holds something git did not put there (${rel})`;
       } else if (n === '.git') {
         const to = /^gitdir:\s*(.+?)\s*$/m.exec(await fs.promises.readFile(p, 'utf8'))?.[1];
-        if (!to || !inside(path.resolve(d, to), path.join(dir, '.git'))) return `the git folder of ${rel} is not in it`;
+        points.push([rel, to ? path.join(dir, path.relative(was, path.resolve(was, path.relative(dir, d), to))) : '']);
       } else out.files.push(p);
     }
     return undefined;
   };
   const why = await walk(dir);
   if (why) return why;
-  if (!out.gitDirs.includes(path.join(dir, '.git'))) return 'its git folder is not whole';
+  const own = group ? dots : [path.join(dir, '.git')];
+  for (const [rel, at] of points) if (!at || !own.some((x) => inside(at, x))) return `the git folder of ${rel} is not in it`;
+  if (!own.length || own.some((x) => !out.gitDirs.includes(x))) return 'its git folder is not whole';
+  // Its own config was read before this (noRemote). A submodule's names where it came from; any other repository in it, bare or not, may be real.
+  for (const g of out.gitDirs) if ((group || g !== own[0]) && (own.includes(g) || !own.some((x) => inside(g, x))) && (await hasRemote(g))) return `${path.relative(dir, g).replace(/\\/g, '/')} in it has a remote`;
   if (out.gitDirs.length > GIT_FOLDERS_MAX) return `it holds more than ${GIT_FOLDERS_MAX} git folders`;
   out.state = sum.digest('hex');
   return out;
@@ -250,12 +283,27 @@ async function filesWhy(dir: string, files: string[], ids: Set<string>): Promise
   return undefined;
 }
 
+/** Whether git has a record of a worktree of the repository at `repo`. */
+async function worktreesOf(repo: string): Promise<boolean> {
+  return fs.promises.readdir(path.join(repo, '.git', 'worktrees')).then(
+    (l) => l.length > 0,
+    (e) => {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw e;
+    },
+  );
+}
+
 /** Whether the repository at `dir` is one of its own, with no remote; false: other rules judge it. Its config is read as text, with no git. */
 async function noRemote(dir: string): Promise<boolean> {
   const st = await fs.promises.lstat(path.join(dir, '.git'));
   if (!st.isDirectory()) return false;
-  // A config that includes another file may have its remote there.
-  return !/^\s*\[\s*(?:remote|include|includeif)\b/im.test(await fs.promises.readFile(path.join(dir, '.git', 'config'), 'utf8'));
+  return !(await hasRemote(path.join(dir, '.git')));
+}
+
+/** Whether the config of a git folder names a remote, or includes another file, which may. */
+async function hasRemote(gitDir: string): Promise<boolean> {
+  return /^\s*\[\s*(?:remote|include|includeif)\b/im.test(await fs.promises.readFile(path.join(gitDir, 'config'), 'utf8'));
 }
 
 /** The folders `repo` needs: whose objects it borrows, and what it fetches from. */
@@ -307,6 +355,8 @@ export interface TestReposDeps {
   /** What was found of an unchanged repository, so git is not asked again. */
   seen?: TestRepoMemo;
   read?: ReadObjects;
+  /** Move a repository together with its worktrees (GROUPS_DEFAULT); false only says what would be moved. */
+  groups?: boolean;
   /** The most git calls of this pass (GIT_CALLS_PER_PASS). */
   calls?: number;
   now?: () => number;
@@ -336,25 +386,35 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
   await dropOld(d, now, seen, phase);
   const late = phase();
   let cutShort = false;
+  const groups = d.groups ?? GROUPS_DEFAULT;
+  const grouped = new Set<string>();
   const sessions = await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root);
   // Begun at another folder each hour: a few huge ones that use up the time never hide the rest.
   const first = sessions.length ? Math.floor(now() / 3600_000) % sessions.length : 0;
   for (const session of [...sessions.slice(first), ...sessions.slice(0, first)]) {
     if ((cutShort ||= late())) break;
     if (!d.still(session)) continue;
-    for (const dir of await clonesIn(session)) {
+    for (const repo of await clonesIn(session)) {
       if ((cutShort ||= late())) break;
-      if (norm(dir) === norm(session) || hasCleanSuffix(dir)) continue;
+      if (norm(repo) === norm(session) || hasCleanSuffix(repo)) continue;
+      let dir = repo;
       try {
-        if (!(await noRemote(dir))) continue;
-        const look = await lookAt(dir);
+        if (!(await noRemote(repo))) continue;
+        // With worktrees it goes only together with them, as the folder that holds them all, and never as the worker's whole temp folder.
+        const group = norm(path.dirname(repo)) !== norm(session) && (await worktreesOf(repo));
+        if (group) {
+          dir = path.dirname(repo);
+          if (grouped.has(norm(dir))) continue;
+          grouped.add(norm(dir));
+        }
+        const look = await lookAt(dir, { group });
         if (typeof look === 'string') {
           say(dir, `a closed worker's repository with no remote ${dir} stays: ${look}`);
           continue;
         }
         if (now() - look.newest < TEST_REPO_IDLE_MS) continue;
         const memo = seen.get(dir);
-        if (memo?.state === look.state && memo.later !== undefined && now() < memo.later) continue;
+        if (memo?.state === look.state && ((memo.later !== undefined && now() < memo.later) || (group && !groups && memo.would))) continue;
         let why = memo?.why;
         if (memo?.state !== look.state || memo.failed) {
           if (calls + look.gitDirs.length > most) {
@@ -382,7 +442,7 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
           seen.set(dir, { state: look.state, ...(why ? { why } : {}), ...(memo?.said ? { said: memo.said } : {}) });
         }
         if (why) say(dir, `a closed worker's repository with no remote ${dir} stays: ${why}`);
-        else found.push({ dir, session, bytes: look.bytes, state: look.state });
+        else found.push({ dir, session, bytes: look.bytes, state: look.state, group });
       } catch (e) {
         // Unreadable, locked, or git gave no answer in time: it stays, and is asked about again (FAILED_MS).
         say(dir, `a closed worker's repository with no remote ${dir} stays: it could not be read (${reason(e)})`);
@@ -391,10 +451,17 @@ export async function sweepTestRepos(d: TestReposDeps): Promise<{ dir: string; b
   }
   if (waiting) d.log(`${waiting} repositories with no remote wait for the next pass: this one asked git ${calls} times, its limit is ${most}`);
   if (cutShort) d.log('the look at repositories with no remote ran out of time; the next pass goes on');
+  // One in a folder that goes whole goes with it.
+  const list = found.filter((f) => !found.some((g) => g.group && g !== f && inside(f.dir, g.dir)));
   // Warn mode never empties its list: once each was named, the walk of the whole install is not made again for them.
-  if (!found.length || (!d.act && found.every((f) => seen.get(f.dir)?.would))) return found.map(({ dir, bytes }) => ({ dir, bytes }));
-  const fits = await fit(d, found, say);
-  return fits.length ? moveAll(d, await free(d, fits, say), phase(), say) : [];
+  if (!list.length || (!d.act && list.every((f) => seen.get(f.dir)?.would))) return list.map(({ dir, bytes }) => ({ dir, bytes }));
+  const fits = await fit(d, list, say);
+  const named = groups ? [] : fits.filter((f) => f.group);
+  const go = fits.filter((f) => !named.includes(f));
+  d.borrowers ??= new Borrowers({ roots: () => [d.root, ...d.tempRoots], install: () => d.root });
+  const only = { ...d, act: false };
+  if (named.length) await moveAll(only, await free(only, named, say), phase(), say);
+  return go.length ? moveAll(d, await free(d, go, say), phase(), say) : [];
 }
 
 /**
@@ -460,6 +527,8 @@ interface Note {
   bytes: number;
   /** Of its content (lookAt). */
   state: string;
+  /** What was moved holds repositories and their worktrees (lookAt). */
+  group?: boolean;
 }
 
 /** What is set aside now: each entry's folder, with its note when that can be read. */
@@ -495,10 +564,10 @@ async function fit(d: TestReposDeps, found: Found[], say: (dir: string, line: st
   const held = await entries(d.root);
   let total = held.reduce((n, e) => n + (e.note && fs.existsSync(path.join(e.dir, REPO)) ? e.note.bytes : 0), 0);
   // A note names a place that has a repository again: somebody moved or copied it back, and it is never taken again (dropOld keeps the note).
-  const restored = new Set(held.flatMap((e) => (e.note ? [norm(e.note.from)] : [])));
+  const restored = held.flatMap((e) => (e.note ? [e.note.from] : []));
   const looked = new Map<string, string | undefined>();
   const besideWhy = async (f: Found): Promise<string | undefined> => {
-    for (let dir = path.dirname(f.dir); inside(dir, f.session); dir = path.dirname(dir)) {
+    for (let dir = f.group ? f.dir : path.dirname(f.dir); inside(dir, f.session); dir = path.dirname(dir)) {
       if (!looked.has(dir)) {
         const names = (await fs.promises.readdir(dir)).map((n) => path.join(dir, n));
         const p = names.find((x) => NEVER_SEGMENT.test(path.basename(x)) || d.guard(x));
@@ -513,7 +582,7 @@ async function fit(d: TestReposDeps, found: Found[], say: (dir: string, line: st
   for (const f of found) {
     const why =
       d.guard(f.dir) ??
-      (restored.has(norm(f.dir)) ? 'it was set aside before, and somebody put it back' : undefined) ??
+      (restored.some((x) => inside(f.dir, x) || (inside(x, f.dir) && fs.existsSync(x))) ? 'it was set aside before, and somebody put it back' : undefined) ??
       (await besideWhy(f).catch((e) => `the folders around it could not be read (${reason(e)})`)) ??
       (total + f.bytes > ASIDE_MAX_BYTES ? `${asideRoot(d.root)} is full` : undefined);
     if (why) {
@@ -571,13 +640,13 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
         stays(`${home} is reached through a link`);
         continue;
       }
-      const kept = await lookAt(f.dir, true);
+      const kept = await lookAt(f.dir, { content: true, group: f.group });
       if (typeof kept === 'string') {
         stays(kept);
         continue;
       }
       const to = await fs.promises.mkdtemp(path.join(home, 'r-'));
-      const note: Note = { from: f.dir, at: now(), bytes: f.bytes, state: kept.state };
+      const note: Note = { from: f.dir, at: now(), bytes: f.bytes, state: kept.state, ...(f.group ? { group: true } : {}) };
       const undo = async () => {
         await fs.promises.rm(path.join(to, NOTE), { force: true });
         await fs.promises.rmdir(to);
@@ -585,7 +654,7 @@ async function moveAll(d: TestReposDeps, found: Found[], late: () => boolean, sa
       };
       // The note first: a daemon stopped between the two leaves a note with no repository, never the other way round.
       await fs.promises.writeFile(path.join(to, NOTE), JSON.stringify(note, null, 2), { flag: 'wx' });
-      const last = await lookAt(f.dir).catch((e) => reason(e));
+      const last = await lookAt(f.dir, { group: f.group }).catch((e) => reason(e));
       const why = typeof last === 'string' ? last : last.state !== f.state ? 'it was used meanwhile' : d.still(f.session) ? undefined : 'its worker was resumed';
       if (why) {
         await undo();
@@ -678,7 +747,7 @@ async function dropOld(d: TestReposDeps, now: () => number, memo: TestRepoMemo, 
       const extra = names.find((n) => n !== NOTE && n !== REPO);
       const changed = async (at: string) => {
         if (!names.includes(REPO)) return undefined;
-        const look = await lookAt(path.join(at, REPO), true);
+        const look = await lookAt(path.join(at, REPO), { content: true, group: note.group === true, was: note.from });
         return typeof look === 'string' ? look : look.state !== note.state ? 'it was changed since' : undefined;
       };
       const why =
