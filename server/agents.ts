@@ -182,7 +182,7 @@ import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarity
 import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, heavyBarredFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
-import { editorWaitPass } from './editorWait.ts';
+import { ciHoldsPass, editorWaitPass, type CiHolds } from './editorWait.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
@@ -1446,7 +1446,9 @@ export class Agents {
       () =>
         void setImmediate(() => {
           try {
-            if (!this.closed) this.editorWaitPass(Date.now());
+            if (this.closed) return;
+            this.editorWaitPass(Date.now());
+            ciHoldsPass(this.machines.allStats(), this.ciHolds, (line) => console.log(line), Date.now());
           } catch (e) {
             console.warn('editor wait notice: pass failed:', (e as Error).message);
           }
@@ -8625,6 +8627,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w7581: when each waiting worker was last offered a move (session to ms), so the dispatcher is told once per FFU_MOVE_AFTER_MS. */
   private readonly ffuMoveTold = new Map<string, number>();
   private readonly editorWaitTold = new Map<string, number>();
+  private readonly ciHolds = new Map<string, CiHolds>();
 
   /** w7581: offer the dispatcher the move of a long ffu slot waiter to a computer with a free slot (server/ffuMove.ts). */
   ffuMovePass(now: number): string[] {

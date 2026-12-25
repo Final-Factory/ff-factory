@@ -1,4 +1,4 @@
-import type { WorkItem } from '../shared/types.ts';
+import type { UnitySlotsReport, WorkItem } from '../shared/types.ts';
 import { MEMORY_WAIT_LIMIT_MS, waitedWords, type LongMemoryWait } from '../shared/queueWaits.ts';
 import { avoidOf, editorMemShort, hasRoomFor, holdOf, loadOf, placeId, type Computer, type PlacementPrefs } from './placement.ts';
 
@@ -43,4 +43,37 @@ export function editorWaitPass(d: EditorWaitDeps, now: number): string[] {
     );
     return keyOf(w);
   });
+}
+
+/** The wait after which a hold of CI runners would have begun, and how long CI must not be the cause before it would have ended. */
+export const CI_HOLDS_AFTER_MS = 20 * 60_000;
+export const CI_HOLDS_UNSURE_MS = 2 * 60_000;
+
+export interface CiHolds {
+  label: string;
+  since: string;
+  from: number;
+  last: number;
+}
+
+/**
+ * w11487: a log only, it holds nothing (lothsahn, w7010: CI runners are "only paused when the exclusive lock is held"). It
+ * says when CI alone has kept a Unity start waiting over CI_HOLDS_AFTER_MS, and for how long, so that the cost of never
+ * holding CI is measured. `open` is kept by the caller across passes, by computer.
+ */
+export function ciHoldsPass(stats: Record<string, { unity?: Pick<UnitySlotsReport, 'ciHolds'> }>, open: Map<string, CiHolds>, log: (line: string) => void, now: number) {
+  const mins = (ms: number) => `${Math.round(ms / 60_000)} min`;
+  for (const id of new Set([...open.keys(), ...Object.keys(stats)])) {
+    const h = stats[id]?.unity?.ciHolds;
+    const o = open.get(id);
+    const same = !!o && !!h && o.label === h.label && o.since === h.since;
+    if (same) o.last = now;
+    else if (o && (h || now - o.last >= CI_HOLDS_UNSURE_MS)) {
+      log(`would hold CI runners (w11487, log only, nothing was held): ended on ${id} after ${mins(o.last - o.from)}, for ${o.label}, queued since ${o.since}`);
+      open.delete(id);
+    }
+    if (same || !h || now - Date.parse(h.since) < CI_HOLDS_AFTER_MS) continue;
+    open.set(id, { ...h, from: now, last: now });
+    log(`would hold CI runners (w11487, log only, nothing is held): from now on ${id}, for ${h.label}, which has waited ${mins(now - Date.parse(h.since))} for memory that CI jobs hold`);
+  }
 }

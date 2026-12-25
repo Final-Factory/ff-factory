@@ -112,7 +112,7 @@ export function editorSlotRefusal(message: string): string | undefined {
 
 /**
  * w11487: a Unity start that has waited this long for memory is over its limit: its request's row and the dispatcher say so.
- * By then new builds (10 min) and new CI jobs (20 min) wait behind it (machine/editorTurn.ts), and that was not enough.
+ * By then new builds wait behind it (after 10 min, machine/editorTurn.ts), and that was not enough.
  */
 export const MEMORY_WAIT_LIMIT_MS = 30 * 60_000;
 /** A computer whose last report is this much older than the newest is not named as one with room. */

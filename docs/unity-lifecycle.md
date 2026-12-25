@@ -250,11 +250,12 @@ the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the
     starts by itself when memory frees: by priority, then the oldest. `unity stop` takes it out. After 30 minutes only CI
     jobs and claims hold it (programs that stay give nothing back), with 14 GB still asked beside a CI job.
   - *Its turn* (w11487, `machine/editorTurn.ts`, the same on every computer). After 10 minutes at the head of the queue, new
-    worker builds there wait behind it (paused as for a CI job, 15 minutes at most each); one already compiling goes on. After
-    20 minutes, and only when it would fit without the CI jobs there, the CI runners take no next job: idle ones are suspended
-    at once, busy ones as their job ends, an operations runner never. They take jobs again as soon as it starts, or after 60
-    minutes for 20. No running CI job or build is ever stopped. Once it has started the waiting builds go on one by one as
+    worker builds there wait behind it (paused as for a CI job, 15 minutes at most each); one already compiling goes on.
+    No running CI job or build is ever stopped. Once it has started the waiting builds go on one by one as
     memory allows, all of them after 10 minutes.
+  - *CI runners are never held for memory* (lothsahn, w7010: "They should only be paused when the exclusive lock is held"). When
+    CI alone keeps an editor waiting over 20 minutes the portal's log says so at its start and its end, with how long and for
+    which editor, and does nothing else: `grep "would hold CI runners"` (`server/editorWait.ts` `ciHoldsPass`).
   - *Over 30 minutes* the request's row says what holds it and which computers have a slot and memory now, and the dispatcher
     is told the same (`server/editorWait.ts`), again every 2 hours. The daemon's log has each step: `grep "editor turn"`.
   - *Placement* (`server/placement.ts` `pickComputer`) gives game work to a computer whose memory holds an editor now, or

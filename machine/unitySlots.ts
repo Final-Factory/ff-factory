@@ -386,7 +386,7 @@ export interface MemHead {
   label: string;
   since: number;
   why: string;
-  /** It would fit with the CI jobs here and the growing builds ended: holding those back brings its turn. */
+  /** It would fit with the CI jobs here and the growing builds ended. Only reported: CI is never held for memory (w7010). */
   ciHoldsIt: boolean;
 }
 
@@ -1545,6 +1545,7 @@ export class UnitySlots {
       granted: l.reqs.filter((r) => r.grantedAt !== undefined && !r.denied).map((r) => ({ label: r.label, count: r.count, holder: r.holder, since: iso(r.grantedAt!) })),
       ...(l.a.unityClaimGB || l.claimed ? { claimedGB: Math.round(10 * ((l.claimed?.buildsGB ?? 0) + l.a.unityClaimGB)) / 10, ciClaimGB: Math.round(10 * (l.claimed?.ciClaimGB ?? 0)) / 10 } : {}),
       ...(l.ciParked ? { ciParked: l.ciParked } : {}),
+      ...(l.a.memHead?.ciHoldsIt ? { ciHolds: { label: l.a.memHead.label, since: iso(l.a.memHead.since) } } : {}),
       ...(l.claimed?.ci?.jobs ? { ciGrow: { gb: Math.round(10 * (l.claimed.ci.growGB + l.claimed.ci.parkedGB)) / 10, jobs: l.claimed.ci.jobs } } : {}),
       at: iso(l.at),
     };

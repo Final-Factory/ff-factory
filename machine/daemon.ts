@@ -2140,13 +2140,12 @@ export class Daemon {
       availGB: () => ciMemoryAvailGB(platform, this.memSnapshot(), commitNow()),
       now: () => Date.now(),
     });
-    // w11487: a Unity start that waits long for memory: new builds, then new CI jobs, wait behind it
+    // w11487: a Unity start that waits long for memory: new builds wait behind it (CI runners never do)
     const editorTurn = new EditorTurn({
       turn: () => (machineReal ? this.slots.memTurn() : undefined),
       availGB: () => this.memSnapshot()?.availGB,
       now: () => Date.now(),
       log: (line) => log(line),
-      onEvent: (text) => this.send({ type: 'sandbox_event', text }),
     });
     this.benchQuiet = new BenchQuiet({
       mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
@@ -2230,7 +2229,6 @@ export class Daemon {
       // w9551: the runners the ci_runners setting scaled down drain like a hold's
       scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
       scaledAny: () => !!this.ciRunnerScale?.scaledAny(),
-      editorTurn: () => editorTurn.ciHold(),
       ...(winStart
         ? {
             start: async (root: string) => {
