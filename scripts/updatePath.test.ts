@@ -29,34 +29,69 @@ const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'w5573-update-'));
 const plain = (cwd: string, ...a: string[]) => String(gitExecFileSync(['-C', cwd, ...a], { encoding: 'utf8', windowsHide: true })).trim();
 const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
 const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
+/** w11376: abort stalled GitHub transfers after 30 s under 1 KB/s instead of hanging until the 5-minute command timeout. */
+const lowSpeed = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30'];
+const cleanDir = (dir: string) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+
+/** Target directory of a `git [...opts] clone [...flags] <url> <dir>` invocation, or undefined for other git commands. */
+function cloneTarget(args: string[]): string | undefined {
+  let sub = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-c' || a === '-C') {
+      i++;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    sub = i;
+    break;
+  }
+  if (sub < 0 || args[sub] !== 'clone') return undefined;
+  const target = args.at(-1);
+  return target && !target.startsWith('-') && !/^https?:\/\//i.test(target) ? target : undefined;
+}
 
 /**
  * w6141: the hosted runner sometimes cannot reach github.com at all (run 45864772073, macos-latest: "Failed to connect to
  * github.com port 443 after 10679 ms: Couldn't connect to server" on the first clone). These tests check the update path,
  * not the runner's network, so a leg that reaches GitHub is run again, up to twice after a short pause, when and only when
- * git says it never connected. Every other failure (a refusal, a missing ref, a fence error) stays fatal on its first try.
+ * git says it never connected or GitHub stalled/dropped the transfer. Every other failure (a refusal, a missing ref, a
+ * fence error, or a full command timeout) stays fatal on its first try.
  */
 /**
  * w8416: GitHub also refuses anonymous git for a moment now and then: on run 47572124893 (macos-latest, 2026-12-05 21:37Z)
  * three clones of public repos in the same second got "fatal: unable to get password from user / fatal: expected flush after
  * ref listing", an auth prompt for a repo that needs none. That answer is retried too; a plain 403 or "not found" stays fatal.
  */
-const connectFailure = (text: string) => /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|expected flush after ref listing/i.test(text);
+/**
+ * w11376: GitHub also stalls or drops a transfer mid-packfile (PR #2712 run 51747242410, Windows tests (1/4):
+ * `git clone` hung 300 s with `fatal: early EOF`). With `lowSpeed`, curl aborts a stalled transfer after 30 s with
+ * `Operation too slow`; low-speed aborts, `early EOF`, and mid-transfer RPC/sideband disconnects are retried (cleaning up
+ * any partial clone directory first), while a hard command timeout (`(stopped after N s)`) stays fatal.
+ */
+const connectFailure = (text: string) =>
+  !/\(stopped after \d+ s\)/i.test(text) &&
+  /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|expected flush after ref listing|Operation too slow|early EOF|unexpected disconnect while reading sideband packet|RPC failed; curl (?:18|56|92)\b|the remote end hung up unexpectedly/i.test(text);
 const RETRY_PAUSES_MS = [5_000, 15_000];
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Run an exec-style leg ({ code, stderr }) again after a pause while it failed on a connect error. */
-async function retryExec<R extends { code: number; stderr: string }>(run: () => Promise<R>, pauses = RETRY_PAUSES_MS): Promise<R> {
+/** Run an exec-style leg ({ code, stderr }) again after a pause while it failed on a transient GitHub network error. */
+async function retryExec<R extends { code: number; stderr: string }>(
+  run: () => Promise<R>,
+  pauses = RETRY_PAUSES_MS,
+  onRetry?: () => void,
+): Promise<R> {
   for (let i = 0; ; i++) {
     const r = await run();
     if (r.code === 0 || i >= pauses.length || !connectFailure(r.stderr)) return r;
     console.log(`w6141: git could not reach GitHub (${r.stderr.trim()}); trying again in ${pauses[i] / 1000} s`);
     await pause(pauses[i]);
+    onRetry?.();
   }
 }
 
-/** Run a leg that throws (a sync or async call) again after a pause while it threw a connect error. */
-async function retryThrow<T>(run: () => T | Promise<T>, pauses = RETRY_PAUSES_MS): Promise<T> {
+/** Run a leg that throws (a sync or async call) again after a pause while it threw a transient GitHub network error. */
+async function retryThrow<T>(run: () => T | Promise<T>, pauses = RETRY_PAUSES_MS, onRetry?: () => void): Promise<T> {
   for (let i = 0; ; i++) {
     try {
       return await run();
@@ -66,6 +101,7 @@ async function retryThrow<T>(run: () => T | Promise<T>, pauses = RETRY_PAUSES_MS
       if (i >= pauses.length || !connectFailure(text)) throw e;
       console.log(`w6141: git could not reach GitHub (${text.trim()}); trying again in ${pauses[i] / 1000} s`);
       await pause(pauses[i]);
+      onRetry?.();
     }
   }
 }
@@ -80,12 +116,22 @@ test('w6141: only a connect failure is retried, at most twice; every other failu
     'Could not connect to server',
     // GitHub refusing anonymous git for a moment (w8416, run 47572124893):
     'fatal: unable to get password from user\nfatal: expected flush after ref listing',
+    // Mid-transfer GitHub stalls / low-speed abort / early EOF (w11376, PR #2712 run 51747242410):
+    "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\nfatal: expected 'packfile'",
+    "fatal: unable to access 'https://github.com/Final-Factory/ff-factory.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds",
+    'fatal: early EOF',
+    'fatal: fetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF',
+    'error: RPC failed; curl 18 transfer closed with outstanding read data remaining\nfatal: fetch-pack: invalid index-pack output',
+    'error: RPC failed; curl 56 Recv failure: Connection reset by peer',
+    'error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)',
+    'fatal: the remote end hung up unexpectedly',
   ]) assert.equal(connectFailure(t), true, t);
   for (const t of [
     "fatal: Remote branch nope not found in upstream origin",
     "fatal: repository 'https://github.com/Final-Factory/nope.git/' not found",
     "fatal: unable to access 'https://github.com/x.git/': The requested URL returned error: 403",
     "fatal: unable to access 'https://github.com/x.git/': Operation timed out after 300000 milliseconds",
+    'fatal: early EOF\n(stopped after 300 s)',
     "fatal: unable to access 'https://github.com/x.git/': SSL certificate problem: unable to get local issuer certificate",
     'commit 0123456789ab is not on main at https://github.com/Final-Factory/ff-factory.git: refused, nothing was changed',
     '',
@@ -121,13 +167,89 @@ test('w6141: only a connect failure is retried, at most twice; every other failu
   assert.equal(n, 3, "a sync throw whose stderr says it never connected: tried three times, then thrown");
 });
 
+test('w11376: low-speed stall / early EOF is retried and cleans up a partial clone directory before retrying', async () => {
+  assert.equal(cloneTarget([...anon, ...lowSpeed, 'clone', '--quiet', '--branch', 'main', FF, '/tmp/target']), '/tmp/target');
+  assert.equal(cloneTarget(['-C', '/tmp/repo', ...lowSpeed, 'fetch', '--quiet', 'origin', 'main']), undefined);
+  assert.equal(cloneTarget(['clone', '--quiet', FF]), undefined);
+
+  const dir = scratch();
+  try {
+    const fast = [0, 0];
+    const target = path.join(dir, 'partial-exec');
+    let attempts = 0;
+    let sawCleanOnRetry = false;
+    const r = await retryExec(
+      async () => {
+        attempts++;
+        if (attempts === 1) {
+          fs.mkdirSync(path.join(target, '.git'), { recursive: true });
+          fs.writeFileSync(path.join(target, '.git', 'HEAD'), 'partial');
+          return { code: 128, stderr: 'error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\nfatal: early EOF' };
+        }
+        sawCleanOnRetry = !fs.existsSync(target);
+        fs.mkdirSync(path.join(target, '.git'), { recursive: true });
+        return { code: 0, stderr: '' };
+      },
+      fast,
+      () => cleanDir(target),
+    );
+    assert.equal(r.code, 0, 'low-speed / early EOF retried and succeeded');
+    assert.equal(attempts, 2);
+    assert.equal(sawCleanOnRetry, true, 'partial clone directory was removed before retrying');
+
+    // A non-retryable failure (e.g. hard 300 s timeout) does not retry and does not call onRetry.
+    let cleanedOnFatal = false;
+    let fatalAttempts = 0;
+    const fatal = await retryExec(
+      async () => {
+        fatalAttempts++;
+        return { code: -1, stderr: 'fatal: early EOF\n(stopped after 300 s)' };
+      },
+      fast,
+      () => {
+        cleanedOnFatal = true;
+      },
+    );
+    assert.equal(fatal.code, -1);
+    assert.equal(fatalAttempts, 1, 'hard command timeout is not retried');
+    assert.equal(cleanedOnFatal, false, 'onRetry is not called when not retrying');
+
+    // retryThrow also retries early EOF and cleans up a partial clone directory before retrying.
+    const throwTarget = path.join(dir, 'partial-throw');
+    let throwAttempts = 0;
+    let sawCleanOnThrowRetry = false;
+    const out = await retryThrow(
+      () => {
+        throwAttempts++;
+        if (throwAttempts === 1) {
+          fs.mkdirSync(path.join(throwTarget, '.git'), { recursive: true });
+          throw Object.assign(new Error('Command failed: git clone'), { stderr: Buffer.from('fatal: early EOF') });
+        }
+        sawCleanOnThrowRetry = !fs.existsSync(throwTarget);
+        return 'cloned';
+      },
+      fast,
+      () => cleanDir(throwTarget),
+    );
+    assert.equal(out, 'cloned');
+    assert.equal(throwAttempts, 2);
+    assert.equal(sawCleanOnThrowRetry, true, 'retryThrow removed partial clone directory before retrying');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('w5573: the installer clones and fetches ff-factory, and the daemon self-updates to a --ref commit, through the fence', { skip: !online && 'reaches github.com: CI or FF_NETWORK_TESTS=1', timeout: 10 * 60_000 }, async () => {
   const dir = scratch();
   try {
     const clone = path.join(dir, 'ff-factory');
-    const c = await retryExec(() => exec('git', [...anon, 'clone', '--quiet', '--branch', 'main', FF, clone], { env, timeoutMs: 5 * 60_000 }));
+    const c = await retryExec(
+      () => exec('git', [...anon, ...lowSpeed, 'clone', '--quiet', '--branch', 'main', FF, clone], { env, timeoutMs: 5 * 60_000 }),
+      RETRY_PAUSES_MS,
+      () => cleanDir(clone),
+    );
     assert.equal(c.code, 0, `clone: ${c.stderr}`);
-    const f = await retryExec(() => exec('git', [...anon, '-C', clone, 'fetch', '--quiet', 'origin', 'main'], { env, timeoutMs: 5 * 60_000 }));
+    const f = await retryExec(() => exec('git', [...anon, ...lowSpeed, '-C', clone, 'fetch', '--quiet', 'origin', 'main'], { env, timeoutMs: 5 * 60_000 }));
     assert.equal(f.code, 0, `fetch: ${f.stderr}`);
     const commit = plain(clone, 'rev-parse', 'origin/main');
 
@@ -161,7 +283,10 @@ test('w5573: worker.ts tools clones, then fast-forwards, the tools checkout and 
     const d = {
       // Git for real; the script's shell is replaced by a stand-in that installs master's versions where it ran.
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
-        if (cmd === 'git') return retryExec(() => exec(cmd, args, o));
+        if (cmd === 'git') {
+          const target = cloneTarget(args);
+          return retryExec(() => exec(cmd, args, o), RETRY_PAUSES_MS, target ? () => cleanDir(target) : undefined);
+        }
         const cwd = o.cwd ?? '';
         runs.push({ cwd, script: fs.existsSync(path.join(cwd, 'registerAgents.sh')) });
         const latest = marketplaceVersions(JSON.parse(fs.readFileSync(path.join(cwd, '.claude-plugin', 'marketplace.json'), 'utf8')));
@@ -215,7 +340,11 @@ test("w5597: an old-layout machine publishes from the new checkout; hooks and sc
     // The machine before w5597: FF Factory's checkout in <root>/tools, which a worker can write, and the marker naming it.
     const legacy = legacyToolsCheckout(root);
     fs.mkdirSync(path.dirname(legacy), { recursive: true });
-    await retryThrow(() => gitExecFileSync(['clone', '--quiet', '--depth', '1', '--branch', BRANCH, AGENTS_REPO_URL, legacy], { env, windowsHide: true, stdio: 'pipe' }));
+    await retryThrow(
+      () => gitExecFileSync([...lowSpeed, 'clone', '--quiet', '--depth', '1', '--branch', BRANCH, AGENTS_REPO_URL, legacy], { env, windowsHide: true, stdio: 'pipe' }),
+      RETRY_PAUSES_MS,
+      () => cleanDir(legacy),
+    );
     plant(path.join(legacy, '.git'));
     fs.writeFileSync(path.join(legacy, 'registerAgents.sh'), hook, { mode: 0o755 });
     fs.mkdirSync(claudeDir, { recursive: true });
@@ -224,7 +353,10 @@ test("w5597: an old-layout machine publishes from the new checkout; hooks and sc
     const lines: string[] = [];
     const d = {
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
-        if (cmd === 'git') return retryExec(() => exec(cmd, args, o));
+        if (cmd === 'git') {
+          const target = cloneTarget(args);
+          return retryExec(() => exec(cmd, args, o), RETRY_PAUSES_MS, target ? () => cleanDir(target) : undefined);
+        }
         const cwd = o.cwd ?? '';
         runs.push(cwd);
         const latest = marketplaceVersions(JSON.parse(fs.readFileSync(path.join(cwd, '.claude-plugin', 'marketplace.json'), 'utf8')));

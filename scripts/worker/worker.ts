@@ -964,6 +964,9 @@ export function cloneEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined 
   };
 }
 
+/** A stalled GitHub transfer gives up instead of hanging until the command timeout (w11376; matches storeFetch/gitPackages). */
+const lowSpeedGit = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=60'];
+
 export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative = true, seedFrom?: string, fetchOrigin = true) {
   if (!fs.existsSync(path.join(l.repo, 'HEAD'))) {
     if (seedFrom) {
@@ -974,7 +977,7 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
     } else {
       const env = cloneEnv(process.env);
       say(`Cloning ${url} into ${l.repo} (bare; about 1.3 GB of history, git's progress below${env ? ", with the GitHub token the portal sent for this install" : ''})...`);
-      const r = await exec('git', ['clone', '--bare', '--progress', url, l.repo], { live: true, env: env ?? { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+      const r = await exec('git', [...lowSpeedGit, 'clone', '--bare', '--progress', url, l.repo], { live: true, env: env ?? { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
       if (r.code !== 0) {
         const tail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ');
         throw new Error(
@@ -1000,8 +1003,8 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
   if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with your own credentials when it next makes a sandbox).`);
   say('Fetching origin...');
   // With the join's GitHub token too (w58): a private repo's fetch fails without it, as the clone would have.
-  if (!seedFrom) return void (await must('git fetch', 'git', ['-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
-  const r = await exec('git', ['-c', 'credential.interactive=never', '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
+  if (!seedFrom) return void (await must('git fetch', 'git', [...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
+  const r = await exec('git', ['-c', 'credential.interactive=never', ...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
   if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the user's own credentials when it next makes a sandbox.)`);
 }
 
@@ -3739,7 +3742,7 @@ function daemonVersionIn(l: Layout): string | undefined {
 
 /** ff-factory, public: fetched with no credential helper and no prompt, so no keychain or credential manager is asked. */
 const FF_FACTORY = 'https://github.com/Final-Factory/ff-factory.git';
-const anonymousGit = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'credential.interactive=never'];
+const anonymousGit = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'credential.interactive=never', '-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30'];
 const anonymousEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ASKPASS: '', SSH_ASKPASS: '' });
 
 /**

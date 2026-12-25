@@ -448,10 +448,14 @@ async function keptPart(part: string, total: number, log?: (line: string) => voi
   }
 }
 
+/** A transfer under 1 KB/s for 30 s fails fast instead of hanging until the command timeout (w11376). */
+const LOW_SPEED = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30'];
+const gitSub = (args: string[]) => args.find((a, i) => !a.startsWith('-') && (i === 0 || (args[i - 1] !== '-C' && args[i - 1] !== '-c'))) ?? args[0];
+
 const git = (args: string[], timeoutMs = 5 * 60_000) =>
   new Promise<string>((resolve, reject) =>
     gitExecFile(args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) =>
-      err ? reject(new Error(`git ${args[0] === '-C' ? args[2] : args[0]} failed: ${String(stderr || err.message).trim().split('\n').pop()}`, { cause: err })) : resolve(String(stdout)),
+      err ? reject(new Error(`git ${gitSub(args)} failed: ${String(stderr || err.message).trim().split('\n').pop()}`, { cause: err })) : resolve(String(stdout)),
     ),
   );
 
@@ -491,7 +495,7 @@ export const FF_PUBLISHED: PublishedOrigin = { url: 'https://github.com/Final-Fa
 export async function checkPublished(src: string, commit: string, origin: PublishedOrigin = FF_PUBLISHED): Promise<void> {
   if (!/^[\w.-]+$/.test(origin.branch)) throw new Error(`the published branch "${origin.branch}" is not a branch name`);
   const ref = `refs/remotes/ff-published/${origin.branch}`;
-  await git(['-C', src, 'fetch', '--quiet', '--no-tags', origin.url, `+refs/heads/${origin.branch}:${ref}`], 3 * 60_000).catch((e) => {
+  await git(['-C', src, ...LOW_SPEED, 'fetch', '--quiet', '--no-tags', origin.url, `+refs/heads/${origin.branch}:${ref}`], 3 * 60_000).catch((e) => {
     throw new Error(`could not read ${origin.branch} at ${origin.url} to check commit ${commit.slice(0, 12)} is published there (${(e as Error).message}): nothing was changed`, { cause: e });
   });
   await git(['-C', src, 'merge-base', '--is-ancestor', commit, ref]).catch((e) => {
