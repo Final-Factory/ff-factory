@@ -177,3 +177,13 @@ test('w10901: no start waits for ever on programs that stay: after 30 minutes on
   assert.deepEqual(assess({ ...base, ciJobs: 1 }).grant, []);
   assert.deepEqual(assess({ ...base, claimed: { ciClaimGB: 0, buildsGB: 14, unityGB: 0, others: { ciGB: 0, workersGB: 0 } } }).grant, []);
 });
+
+test('w10901: a cargo that compiles nothing claims no build: one format check runs about ten `cargo fmt` at once', () => {
+  const exe = '"V:\\tools\\rust tools\\bin\\cargo.exe"';
+  const p = (pid: number, cmd: string): Proc => ({ pid, ppid: 1, name: 'cargo.exe', cmd }) as Proc;
+  const light = ['fmt --manifest-path V:\\ffu\\crates\\ffu-sim\\Cargo.toml --check', 'metadata --format-version 1 --no-deps', '+nightly fmt', '--color never -Z unstable-options tree', '-q fetch --locked', '--version'];
+  assert.deepEqual(slotBuilds(light.map((c, i) => p(10 + i, `${exe} ${c}`))), []);
+  // What compiles counts, and so does a command it does not know or cannot read.
+  const builds = [`${exe} test -p ffu-client --all-features`, '"cargo" clippy --workspace', `${exe} --config net.offline=true build`, `${exe} run -- fmt`, `${exe} nextest run`, `${exe} test --package fmt`, exe, ''];
+  assert.deepEqual(slotBuilds(builds.map((c, i) => p(20 + i, c))), builds.map((_, i) => 20 + i));
+});
