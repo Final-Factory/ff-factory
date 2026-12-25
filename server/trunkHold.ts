@@ -23,6 +23,8 @@
 // (passEvidence); a green, mergeable fix means no hold; one other run goes through as a probe (pickProbe); and a hold with no
 // new failure lapses after TRUNK_QUIET_MS.
 import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
+import { branchCarriesRequest } from '../shared/blockers.ts';
+import { requestIdsIn, titleIdsIn } from './ledgerRules.ts';
 import { NOT_DONE, prOfRun, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
 
 /** Two branches' build failures this far apart or closer make a break (a judgment: tonight's two came 29 and 21 min apart). */
@@ -374,6 +376,31 @@ export function isRevertBranch(branch: string | undefined): boolean {
   return !!branch && /^revert-\d+(?:-|$)/i.test(branch.trim());
 }
 
+/** w11438: whether a pull request carries the `fixes-trunk` label or `[fixes-trunk]` title mark. */
+export function hasFixMark(pr: { labels?: readonly string[]; title?: string }): boolean {
+  if ((pr.labels ?? []).some((l) => l.toLowerCase() === FIX_MARK)) return true;
+  return (pr.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`);
+}
+
+/**
+ * w11438: whether a pull request is tied to one of `fixRequests` (lower-cased open red-main request ids):
+ * by its `Request:` / `Part of:` line in the PR body (authoritative when present, so an ordinary PR naming its own
+ * request cannot match by mentioning another in its title or branch), else by its title id or branch name.
+ */
+export function prMatchesFixRequest(
+  pr: { body?: string; title?: string; branch?: string },
+  fixRequests: ReadonlySet<string>,
+): boolean {
+  if (!fixRequests.size) return false;
+  const bodyIds = requestIdsIn(pr.body ?? '');
+  if (bodyIds.length) return bodyIds.some((id) => fixRequests.has(id.toLowerCase()));
+  if (titleIdsIn(pr.title ?? '').ids.some((id) => fixRequests.has(id.toLowerCase()))) return true;
+  if (pr.branch) {
+    for (const id of fixRequests) if (branchCarriesRequest(pr.branch, id)) return true;
+  }
+  return false;
+}
+
 /** Whether a pull request is the trunk's fix and runs through a trunk-red hold: it changes the broken file, is its fix request/PR, is a revert branch, or is marked. */
 export function isFix(
   b: Pick<TrunkBreak, 'file' | 'fixRequest' | 'fixPr'>,
@@ -383,8 +410,7 @@ export function isFix(
   if (b.fixPr && pr.number && pr.number === b.fixPr) return true;
   if (isRevertBranch(pr.branch)) return true;
   if (b.file && (pr.files ?? []).some((f) => f.replace(/\\/g, '/') === b.file)) return true;
-  if ((pr.labels ?? []).some((l) => l.toLowerCase() === FIX_MARK)) return true;
-  return (pr.title ?? '').toLowerCase().includes(`[${FIX_MARK}]`);
+  return hasFixMark(pr);
 }
 
 /** Facts about the trunk since a hold began, for its clearing. */
