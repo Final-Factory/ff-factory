@@ -4108,6 +4108,8 @@ export class Daemon {
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
       // w8391: its stale entries are the daemon's to trim (trimSeedLibrary), never a worker's DELETE row.
       seedTrim: true,
+      // w11176: a DELETE row this daemon's pass would keep for a clone that borrows from it is KEEP there too.
+      ...(this.borrowers.said ? { borrowed: this.borrowers.said } : {}),
       // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too: the stale step, so its mode counts.
       playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on

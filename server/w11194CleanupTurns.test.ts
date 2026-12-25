@@ -516,8 +516,9 @@ test('w11194: every folder that cannot be read is named, and removing the empty 
   assert.ok(r.cut!.includes(s1) && r.cut!.includes(s2));
   await b.cleared([s1]);
   assert.ok((await b.repos()).cut!.startsWith(s2));
+  assert.ok(b.said!.cut!.startsWith(s2));
   await b.cleared([s2]);
-  assert.deepEqual([(await b.repos()).cut, (await b.repos()).shut], [undefined, undefined]);
+  assert.deepEqual([(await b.repos()).cut, (await b.repos()).shut, b.said!.cut], [undefined, undefined, undefined]);
   bad['io'] = 'EIO';
   const c = look();
   await c.cleared([s1, s2]);
