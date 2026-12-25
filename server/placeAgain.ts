@@ -553,6 +553,8 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  /** w11250: the rollout after a deploy is updating this computer's daemon now: it restarts within minutes, and a check it runs is lost with it. */
+  daemonUpdating?: (machineId: string) => boolean;
   /** w10896 (server/folderSaves.ts): what the ledger says of a light folder's unsaved work. An open request on it keeps it; a state a closed one cleared may go now. */
   lightSaving?: () => (machineId: string, id: string) => { open?: string; cleared?: string };
   /** w10896: a finished worker's folder was refused for `why`: the words to report, and whether to ask again soon, and whether a person is to hear it now (Kept). */
@@ -1441,6 +1443,8 @@ export class PlaceAgain {
     const savingOf = this.d.lightSaving?.();
     for (const m of this.d.machines()) {
       if (!this.d.online(m.id) || !this.d.light?.(m.id)) continue;
+      // w11250: lothdesktop's agent9 was asked about seconds after each deploy, and its daemon restarted before it could answer.
+      if (this.d.daemonUpdating?.(m.id)) continue;
       // w10897: also on a held, paused or drained computer: a hold stops work from being placed there, not its clean-up.
       for (const sb of m.sandboxes ?? []) {
         if (!isLight(sb) || sb.status !== 'ready') continue;
@@ -1494,7 +1498,7 @@ export class PlaceAgain {
             }
             const why = kept?.why ?? (e as Error).message;
             if (kept?.person ?? this.dropRefused.get(key)?.createdAt !== sb.createdAt) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
-            this.dropRefused.set(key, { at: this.now(), why, createdAt: sb.createdAt, ...(kept?.soon ? { soon: true as const } : {}) });
+            this.dropRefused.set(key, { at: this.now(), why, createdAt: sb.createdAt, ...(kept?.soon || (e as { cut?: true }).cut ? { soon: true as const } : {}) });
             console.warn(`place again: light agent folder ${key} kept: ${why}`);
           })
           .finally(() => {

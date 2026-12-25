@@ -1031,6 +1031,17 @@ test('w5516: a daemon that comes back on another commit than the verified one is
   assert.match(w.told[0].text, /- m3: updated\./);
 });
 
+test('w11250: a computer counts as updating from before its update is sent until it is over, and not while it waits its turn', async () => {
+  const during: boolean[][] = [];
+  const w = world([mac('pc', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : (during.push([r.updating('pc'), r.updating('nobody')]), { report: { log: 'After: ok' }, after: { online: true, daemon: NEW.slice(0, 12) } })) })]);
+  const r = w.make();
+  assert.equal(r.updating('pc'), false);
+  w.verify();
+  await r.tick();
+  assert.deepEqual(during, [[true, false]]);
+  assert.equal(r.updating('pc'), false);
+});
+
 test('w5516: over the link too, a daemon on another commit after the update is a failure', async () => {
   const w = world([mac('pc', { linkRun: (form) => (form === 'tools' ? { report: { log: toolsOut() } } : { report: { log: 'After: ok' }, after: { online: true, daemon: 'deadbeef1234' } }) })]);
   w.verify();

@@ -4078,6 +4078,8 @@ export class MachineManager {
       this.cutOff.set(id, { at: had?.at ?? Date.now(), why: had?.why ?? why, sessions: [...new Set([...(had?.sessions ?? []), ...resume])] });
     }
     if (why !== false) this.droppedAt.set(id, Date.now());
+    // w11250: a restarted daemon answers no call of before; one whose link only blinked still may, so the call waits on.
+    for (const c of this.sandboxCalls.values()) if (c.machineId === id) c.cut = true;
     // Its processes may well still be running, but nothing reaches them: show them stopped until it is back.
     for (const s of this.sessions.sessions.values()) {
       if (s.info.machineId !== id || !(s instanceof RemoteSession)) continue;
@@ -4866,7 +4868,7 @@ export class MachineManager {
 
   // ---------------------------------------------------------------- machine sandboxes (docs/machines.md, machine/sandboxes.ts)
 
-  private readonly sandboxCalls = new Map<string, { resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly sandboxCalls = new Map<string, { machineId: string; cut?: true; resolve: (text: string) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** Each machine's sandbox volume, as its daemon last reported it (memory only). */
   private readonly disks = new Map<string, { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }>();
 
@@ -4920,10 +4922,12 @@ export class MachineManager {
     return new Promise<string>((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => {
+        const cut = this.sandboxCalls.get(id)?.cut;
         this.sandboxCalls.delete(id);
-        reject(new Error(`machine ${machineId} did not answer in ${Math.round(timeoutMs / 60_000)} minutes`));
+        const late = `machine ${machineId} did not answer in ${Math.round(timeoutMs / 60_000)} minutes`;
+        reject(cut ? Object.assign(new Error(`${late}: its daemon restarted or its link dropped meanwhile`), { cut: true }) : new Error(late));
       }, timeoutMs);
-      this.sandboxCalls.set(id, { resolve, reject, timer });
+      this.sandboxCalls.set(id, { machineId, resolve, reject, timer });
       try {
         this.post(machineId, { type: 'sandbox', id, ...msg } as ToDaemon);
       } catch (e) {

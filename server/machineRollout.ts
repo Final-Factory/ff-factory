@@ -433,6 +433,11 @@ export class MachineRollout {
     this.snap.flushSync();
   }
 
+  /** w11250: whether a machine's daemon is being updated now: it restarts before this ends. */
+  updating(id: string): boolean {
+    return this.state.machines[id]?.status === 'updating';
+  }
+
   /** w11146: the one earlier verified commit recorded for a machine, or undefined. */
   verifiedOf(id: string): string | undefined {
     const v = this.state.verified;
