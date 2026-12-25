@@ -42,6 +42,8 @@ import { repoCi } from './repoCi.ts';
 import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
 
 const EVERY_MS = 60_000;
+/** How often the workers asleep for an ffu build slot are looked at, apart from the look at GitHub (w10898, slotLook). */
+export const SLOT_LOOK_MS = 15_000;
 /**
  * A pull request's checks are read at most this often each (gh; GitHub's rate limit is 5000 calls an hour, and a read is
  * 1 call, 3 where the checks are refused: 10 gates cost at most 900 an hour). Two minutes (w846, was 5): a worker waiting
@@ -203,6 +205,7 @@ export const BLOCKER_STUCK_MS = 10 * 60_000;
 
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
+  private slotTimer?: NodeJS.Timeout;
   private busy = false;
   private busySince = 0;
   private phase = '';
@@ -276,11 +279,14 @@ export class BlockerWatch {
     this.kick();
     this.timer = setInterval(() => void this.tick(), EVERY_MS);
     this.timer.unref?.();
+    this.slotTimer = setInterval(() => this.slotLook(), SLOT_LOOK_MS);
+    this.slotTimer.unref?.();
     return this;
   }
 
   close() {
     clearInterval(this.timer);
+    clearInterval(this.slotTimer);
   }
 
   /**
@@ -488,6 +494,38 @@ export class BlockerWatch {
   /** Look now (a request was just blocked, or something it may wait on changed). */
   kick() {
     setImmediate(() => void this.tick());
+  }
+
+  /**
+   * w10898: the workers asleep for an ffu build slot, looked at apart from tick(): their wait is judged on what the portal
+   * holds in memory, while a tick reads GitHub for every CI and pull request wait first. On 2026-12-25 those ticks took 195
+   * to 274 s each, and slots freed on biscuit at 07:24Z and 07:28Z woke nobody until 07:39Z. It only clears a wait that is
+   * for a slot alone; tick() still judges the rest of it (a day without one). Returns what it did, for the tests.
+   */
+  slotLook(): Map<string, string> {
+    const did = new Map<string, string>();
+    if (!this.d.ffuSlot) return did;
+    const asleep = [...(this.d.store.openWork ?? this.d.store.work).values()].filter((w) => {
+      const gates = w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup' ? gatesOf(w) : [];
+      return gates.length > 0 && gates.every((g) => g.kind === 'ffuslot');
+    });
+    if (!asleep.length) return did;
+    const facts = this.facts(new Map(), new Map(), new Map());
+    for (const { id } of asleep) {
+      try {
+        // Read again: resuming the one before it may have changed it, and the slot it was given is counted as taken.
+        const w = this.d.store.work.get(id);
+        if (w?.status !== 'blocked') continue;
+        const verdicts = gatesOf(w).map((g) => blockerVerdict(g, facts, w.id));
+        if (!verdicts.length || verdicts.some((v) => v.state !== 'clear')) continue;
+        const why = verdicts.map((v) => ('why' in v ? v.why : '')).join('; ');
+        this.d.orchestrators.unblock(id, why);
+        did.set(id, `clear: ${why}`);
+      } catch (e) {
+        console.warn(`blocker watch: slot look: ${id}: ${(e as Error).message}`);
+      }
+    }
+    return did;
   }
 
   /** One look at every blocked request; returns what it did, by request id (for the tests). */
