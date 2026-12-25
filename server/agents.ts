@@ -2116,7 +2116,7 @@ export class Agents {
     if (wake && Date.parse(wake.at) - now >= LONG_WAIT_MS) return `a check-in in ${Math.round((Date.parse(wake.at) - now) / 60_000)} min`;
     return this.waitOn(i);
   }
-  /** Agents.workLive() for the release pass, kept a few seconds: it reads every request, and the pass asks once per worker. */
+  /** Agents.workLiveForWaits() for the release pass, kept a few seconds: it reads every request, and the pass asks once per worker. */
   private waitLive?: { at: number; live: Map<string, WorkLive> };
   /** w3843: set during a release pass; once the pass has read waitLive, it keeps that one to its end. */
   private waitLivePass?: { held?: boolean };
@@ -2128,7 +2128,7 @@ export class Agents {
    */
   private liveForWait(now: number): Map<string, WorkLive> {
     const pass = this.waitLivePass;
-    if (!this.waitLive || (!pass?.held && now - this.waitLive.at > 5000)) this.waitLive = { at: now, live: this.workLive() };
+    if (!this.waitLive || (!pass?.held && now - this.waitLive.at > 5000)) this.waitLive = { at: now, live: this.workLiveForWaits((w) => !!w.pair && !w.pair.started && !!w.sessionIds.length) };
     if (pass) pass.held = true;
     return this.waitLive.live;
   }
@@ -4387,9 +4387,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!open.size) return;
     let facts: ReturnType<typeof timedFacts> | undefined;
     for (const [id, line] of open) {
-      facts ??= timedFacts(this.places(), this.placement(), 'timed');
-      const machine = noTimedWaitOf(line, facts.noTimed);
-      if (!machine) continue;
+      const machine = noTimedWaitOf(line, () => (facts ??= timedFacts(this.places(), this.placement(), 'timed')).noTimed);
+      if (!machine || !facts) continue;
       const key = `${info.id}:${id}:${machine}`;
       if (this.noTimedTold.has(key)) continue;
       this.noTimedTold.add(key);
@@ -13302,11 +13301,13 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * only: one with a leg queued beside a computer with room is Queued before it is Waiting on input (w1863), so those are
    * asked in full. Anywhere else room is read only for a request already Queued, to say on what: `waiting` is exact here, and
    * a queued line may miss its computers. onYou shows no such request unless it carries a decision; those are asked in full.
+   * `also`: other queued requests asked in full. liveForWait names the pair runs a worker is on: room can make one Stalled
+   * (pairStuck); every other state waitOn reads is the same without it.
    */
-  workLiveForWaits(): Map<string, WorkLive> {
+  workLiveForWaits(also?: (w: WorkItem) => boolean): Map<string, WorkLive> {
     return this.withPlacesOnce(() => {
       const live = this.workLiveNow(undefined, 'none');
-      const full = [...this.store.work.values()].filter((w) => live.has(w.id) && (!!w.legs?.length || (live.get(w.id)!.state === 'queued' && isDecision(w))));
+      const full = [...this.store.work.values()].filter((w) => live.has(w.id) && (!!w.legs?.length || (live.get(w.id)!.state === 'queued' && (isDecision(w) || !!also?.(w)))));
       if (full.length) for (const [id, l] of this.workLiveNow(full, 'asked')) live.set(id, l);
       return live;
     });
