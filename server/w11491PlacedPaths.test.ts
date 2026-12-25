@@ -1,10 +1,10 @@
 /** w11491: the paths of worktrees and their repositories, as git writes them and as the disk names them: in the folder, and outside it. The one file of these that Windows CI runs on a pull request. */
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { bareAndTrees, MODES, sh, sideBySide, WOULD } from './w11491PlacedTestKit.ts';
+import { bareAndTrees, MODES, sh, SIDE_BY_SIDE, WOULD } from './w11491PlacedTestKit.ts';
 
-sideBySide(() => {
+describe('w11491', SIDE_BY_SIDE, () => {
   test('w11491: a bare repository and its linked worktrees, all saved: "would delete" with what was checked, and nothing goes', async (t) => {
     const c = bareAndTrees(t);
     for (const o of MODES) {

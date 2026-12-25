@@ -1,12 +1,12 @@
 /** w11491: what only the further look into a folder kept for where its repositories are finds, and that the refusal names it. */
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitRun } from '../machine/lightFolders.ts';
 import { UNCHECKED } from '../shared/folderState.ts';
-import { bareAndTrees, commit, edit, MODES, put, sh, sideBySide, WOULD, type C } from './w11491PlacedTestKit.ts';
+import { bareAndTrees, commit, edit, MODES, put, sh, SIDE_BY_SIDE, WOULD, type C } from './w11491PlacedTestKit.ts';
 
 /** What only the further look sees: the refusal must name it. */
 const STAYS: [string, (c: C) => void, RegExp][] = [
@@ -27,7 +27,7 @@ const STAYS: [string, (c: C) => void, RegExp][] = [
   }, /its record of the worktree out names no repository that was checked/],
   ['a spoilt stash in the bare repository', (c) => fs.writeFileSync(path.join(c.bare, 'refs', 'stash'), ''), /r\.git: its stashes could not be read/],
 ];
-sideBySide(() => {
+describe('w11491', SIDE_BY_SIDE, () => {
   for (const [what, make, why] of STAYS)
     test(`w11491: ${what} keeps the folder and is named`, async (t) => {
       const c = bareAndTrees(t);
