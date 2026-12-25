@@ -3,7 +3,7 @@ import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -2329,13 +2329,51 @@ export async function planInstallLeftovers(o: {
     const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
     // w10337: a clone or worktree someone made inside a target is not build output: work in it that no remote has keeps the folder.
-    const workInside = async (dir: string): Promise<string | undefined> => {
-      const { repos, unread } = await reposUnder(dir);
-      for (const { repo } of repos) {
-        const work = await localWork(repo, dir);
-        if (work) return `a git repo in it holds work no remote has, or could not be judged (${repo}${typeof work === 'string' ? `: ${work}` : ''})`;
+    const workSeen = new Map<string, Promise<{ repos: string[]; unread?: string; why?: string }>>();
+    const workOf = (dir: string) => {
+      const look = async () => {
+        const { repos, unread } = await reposUnder(dir);
+        const mine: string[] = [];
+        let why: string | undefined;
+        for (const { repo } of repos) {
+          if (await emptyRepo(repo)) continue;
+          const work = await localWork(repo, dir);
+          if (!work) continue;
+          mine.push(repo);
+          why ??= `a git repo in it holds work no remote has, or could not be judged (${repo}${typeof work === 'string' ? `: ${work}` : ''})`;
+        }
+        if (unread) why ??= `a git repo in it may hold work: not every folder in it could be searched (${unread})`;
+        return { repos: mine, unread, why };
+      };
+      if (!workSeen.has(dir)) workSeen.set(dir, look());
+      return workSeen.get(dir)!;
+    };
+    const workInside = async (dir: string) => (await workOf(dir)).why;
+    // Every other thing the slot rules take of a target (stray ones whole, a sweep's members, an incremental cache, a nested
+    // target) goes without the folders such a repo lies in.
+    const keepSlotWork = async () => {
+      for (const [p, it] of [...items]) {
+        if (!it.rule.startsWith('ffu-slot-') || !within(p, ffuBase)) continue;
+        const [id, a] = path.relative(ffuBase, p).split(path.sep);
+        if (!id || !a) continue;
+        const top = a.toLowerCase() === 'ffu' ? path.join(ffuBase, id, 'ffu', 'target') : path.join(ffuBase, id, a);
+        const work = await workOf(top);
+        if (!work.why) continue;
+        const stays = async (q: string) => work.repos.some((r) => within(r, q) || within(q, r)) || (!!work.unread && !!(await workInside(q)));
+        if (it.members) {
+          const go: string[] = [];
+          for (const m of it.members) if (!(await stays(m))) go.push(m);
+          if (go.length) {
+            it.members = go;
+            if (it.recheck) it.recheck = it.recheck.filter((m) => go.includes(m));
+            it.why += `; ${work.why}: that stays`;
+            continue;
+          }
+        } else if (!(await stays(p))) continue;
+        items.delete(p);
+        sweptFirst.delete(p);
+        if (o.heldMinBytes !== Infinity && !held.some((h) => h.path === top)) held.push({ path: p, bytes: await sizeOf(p), why: `an ffu slot's cargo output kept: ${work.why}` });
       }
-      return unread && `a git repo in it may hold work: not every folder in it could be searched (${unread})`;
     };
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
@@ -2525,7 +2563,8 @@ export async function planInstallLeftovers(o: {
       // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
       // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
       const keptForWork = async (work: string) => {
-        if (o.heldMinBytes !== Infinity) held.push({ path: target, bytes: await sizeOf(target), why: `an ffu slot's cargo target kept: ${work}` });
+        const why = `an ffu slot's cargo target kept: ${work}`;
+        if (o.heldMinBytes !== Infinity && !held.some((h) => h.path === target && h.why === why)) held.push({ path: target, bytes: await sizeOf(target), why });
       };
       if (firstOnly) {
         const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
@@ -2538,11 +2577,9 @@ export async function planInstallLeftovers(o: {
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         if (items.has(target)) {
           const work = await workInside(target);
-          if (work) {
-            items.delete(target);
-            await keptForWork(work);
-          }
-          continue;
+          if (!work) continue;
+          items.delete(target); // the sweep below still takes its stale units
+          await keptForWork(work);
         }
         if (!firstSweep) continue;
       }
@@ -2553,11 +2590,15 @@ export async function planInstallLeftovers(o: {
       const inc = await sizeOf(incremental);
       // w8522: a whole target carries the slot's mark, so one taken between the plan and its delete stays (w10337: in every pass,
       // not only the first step).
-      const whole = async (why: string) => {
+      const whole = async (why: string): Promise<boolean> => {
         const work = await workInside(target);
-        if (work) return keptForWork(work);
+        if (work) {
+          await keptForWork(work);
+          return false;
+        }
         items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } });
         if (firstOnly) sweptFirst.add(target);
+        return true;
       };
       let trimmed = false;
       const trim = (why: string) => {
@@ -2575,8 +2616,7 @@ export async function planInstallLeftovers(o: {
       };
       const idleFor = now - newest;
       if (!kept && idleFor > s.ffuSlotIdleDays * DAY) {
-        await whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`);
-        continue;
+        if (await whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`)) continue;
       }
       let swept = { bytes: 0, incrementalBytes: 0 };
       // w5503: an incremental cache no build wrote for the settle time goes on this pass anyway (the w5499 trim below), so
@@ -2664,6 +2704,7 @@ export async function planInstallLeftovers(o: {
         if (firstOnly) sweptFirst.add(p);
       }
     }
+    await keepSlotWork();
     // w10337: in warn mode nothing of an untagged target goes: what the rules above planned there is listed.
     for (const target of untaggedWarn) {
       // What the rules kept of it says so too: the low-disk notice counts no unjudged target as a warm cache (describeShortfall).

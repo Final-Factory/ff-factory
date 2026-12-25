@@ -813,8 +813,8 @@ w10337). A kept one is named in a low pass's log. A `target.ffclean-<ms>` a fail
 whatever this switch says (the clean-up made that name itself). On a machine with `machineConfig: "enforce"` set the switch in the machine config
 file too, as for `ffuNestedTargetMode` above. `ff-leftovers check` judges by the default, not by daemon.json.
 
-A slot's whole target, tagged or not, or a set-aside one stays when a clone or worktree in it holds work no remote has (w10337); the
-log names it.
+The clean-up keeps a clone or worktree in any target of a slot (its own, tagged or not, a stray, nested or set-aside one) that holds work
+no remote has, with the folders it lies in (w10337). The slot's own target is then not taken whole, only its stale units; the log names the repo.
 
 **Dead FFU build output and replaced tools (w10361).** Three gaps missed ~10 GB on LothDesktop:
 - **Renamed-for-deletion targets (`target.gone-*`, `ffu-slot-gone-target`).** `setTargetAside` renames a released target to `<slot>/target.gone-<ms>` for deletion, so clean-up and `ff-leftovers` now judge it by processes using that `target.gone-*` folder itself (never processes using the live slot or `slot/target`) once settled for `lowCacheSettleMinutes` (15 min), with or without `CACHEDIR.TAG`.

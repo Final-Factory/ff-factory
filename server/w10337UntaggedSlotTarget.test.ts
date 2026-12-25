@@ -256,3 +256,60 @@ test('w10337: a slot state that cannot be read at the delete keeps the target', 
   const guard = () => ({ root, inUse: () => false, refusal: () => undefined }) as unknown as CleanupGuard;
   assert.match((await ffuSlotBusyNow(root, async () => procs, guard, () => NOW, async () => [], async () => procs)(it)) ?? '', /could not be read again/);
 });
+
+test('w10337: unsaved git work stays wherever a slot rule would reach it, and the stale units around it still go', async (t) => {
+  const run = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, env: GIT_ENV, stdio: 'pipe' });
+  const places = ['target-x/debug/wt', 'ffu/target/debug/wt', 'target/compat-base/wt', 'target/debug/incremental/wt', 'target/debug/examples/wt'];
+  for (const idleH of [2, 8 * 24])
+    for (const at of places) {
+      const { root } = slot1(t);
+      unitTargetWithIncremental(root, 'slot1', 5000);
+      const slot = path.join(root, 'ffu-sandboxes', 'slot1');
+      const wt = path.join(slot, ...at.split('/'));
+      const made = new Map((fs.readdirSync(slot, { recursive: true }) as string[]).map((n) => [path.join(slot, n), fs.statSync(path.join(slot, n)).mtimeMs / 1000]));
+      const top = path.join(slot, ...(at.startsWith('ffu/') ? ['ffu', 'target'] : [at.split('/')[0]!]));
+      const remote = path.join(root, 'remote.git');
+      run(root, 'init', '-q', '--bare', remote);
+      run(root, 'clone', '-q', remote, wt);
+      fs.writeFileSync(path.join(top, 'CACHEDIR.TAG'), TAG);
+      if (at.includes('compat-base')) fs.writeFileSync(path.join(path.dirname(wt), 'CACHEDIR.TAG'), TAG);
+      fs.writeFileSync(path.join(wt, 'a.txt'), 'x');
+      run(wt, 'add', '-A');
+      run(wt, 'commit', '-qm', 'x');
+      const age = () => {
+        const old = (NOW - idleH * 3600_000) / 1000;
+        // The units keep their own ages, so some are stale; what this test wrote is as old as the last build.
+        for (const f of [...(fs.readdirSync(top, { recursive: true }) as string[]).map((n) => path.join(top, n)).reverse(), top]) {
+          const t = Math.min(made.get(f) ?? Infinity, NOW / 1000 - 2 * 3600) - (idleH - 2) * 3600;
+          fs.utimesSync(f, Math.min(t, old), Math.min(t, old));
+        }
+      };
+      const takes = async (o: object) => {
+        const r = await plan(root, { low: true, critical: true, procs, askGit: true, ...o });
+        return { all: r.items, hit: r.items.flatMap((i) => i.members ?? [i.path]).filter((q) => !path.relative(q, wt).startsWith('..') || !path.relative(wt, q).startsWith('..')) };
+      };
+      age();
+      for (const scope of [undefined, 'cargo-cap', 'ffu-slots', 'ffu-slots-sweep'] as const) assert.deepEqual((await takes(scope ? { scope } : {})).hit, [], `${at} ${idleH} h ${scope}`);
+      if (top.endsWith(`slot1${path.sep}target`)) assert.ok((await takes({})).all.some((i) => i.path === top && i.members?.length), `${at} ${idleH} h: its stale units still go`);
+      run(wt, 'push', '-q', 'origin', 'HEAD');
+      age();
+      assert.ok((await takes({})).hit.length, `${at} ${idleH} h: the control, all pushed`);
+    }
+});
+
+test('w10337: the shell of a half-deleted repo keeps no set-aside target; files beside an empty .git do', async (t) => {
+  const { root, p } = slot1(t);
+  const gone = path.join(path.dirname(p), `target.ffclean-${NOW - 2 * 3600_000}`);
+  fs.renameSync(p, gone);
+  fs.mkdirSync(path.join(gone, 'wt', '.git', 'refs'), { recursive: true });
+  const age = () => {
+    const old = (NOW - 2 * 3600_000) / 1000;
+    for (const f of [...(fs.readdirSync(gone, { recursive: true }) as string[]).map((n) => path.join(gone, n)).reverse(), gone]) fs.utimesSync(f, old, old);
+  };
+  const taken = async () => (await plan(root, { low: true, procs, askGit: true })).items.some((i) => i.path === gone);
+  age();
+  assert.equal(await taken(), true);
+  fs.writeFileSync(path.join(gone, 'wt', 'notes.md'), 'x');
+  age();
+  assert.equal(await taken(), false);
+});
