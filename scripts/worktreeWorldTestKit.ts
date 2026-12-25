@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { CLOSED_CLONE_MS, type ClosedClonesDeps } from '../machine/closedCloneRescue.ts';
 import { rescueCheckout } from '../machine/moveRescue.ts';
-import { NO_CONFIG } from './testGitConfig.ts';
+import { NO_CONFIG } from '../server/testGitConfig.ts';
 
-/** For the w11194 tests: a closed worker's folder with a clone and a linked worktree of it. */
+/** For the w11194 worktree tests: a closed worker's folder with a clone and a linked worktree of it. Here, not in server/: plain git in the daemon's code is refused (server/safeGit.test.ts). */
 export const env = { ...process.env, GIT_AUTHOR_NAME: 'w', GIT_AUTHOR_EMAIL: 'w@users.noreply.github.com', GIT_COMMITTER_NAME: 'w', GIT_COMMITTER_EMAIL: 'w@users.noreply.github.com', GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' };
 export const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 export const put = (p: string, s = 'x') => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));

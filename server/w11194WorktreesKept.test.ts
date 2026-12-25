@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sweepClosedClones } from '../machine/closedCloneRescue.ts';
 import { SAVED_MARK, gitDirOf } from './renameAway.ts';
-import { git, put, world } from './testWorktreeWorld.ts';
+import { git, put, world } from '../scripts/worktreeWorldTestKit.ts';
 
 test('w11194: a worktree stays whole when it is not certain that all of it is saved, or whose it is', async (t) => {
   const admin = (w: ReturnType<typeof world>) => gitDirOf(w.tree);

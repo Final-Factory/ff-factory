@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sweepClosedClones } from '../machine/closedCloneRescue.ts';
 import { RESCUE_BEGUN, RESCUE_UNFINISHED, unpushedWorkWhy } from './cleanup.ts';
-import { git, put, world } from './testWorktreeWorld.ts';
+import { git, put, world } from '../scripts/worktreeWorldTestKit.ts';
 
 test('w11194: what one worktree pushed leaves no other folder without protection', async (t) => {
   // dt-b stands on the commit dt-ffu's rescue pushes, and its own edits are on no remote: the closed workers' rule must keep it.

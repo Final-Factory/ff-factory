@@ -7,7 +7,7 @@ import { putBackClones, sweepClosedClones } from '../machine/closedCloneRescue.t
 import { Borrowers } from './borrowers.ts';
 import { RESCUE_BEGUN, RESCUE_UNFINISHED } from './cleanup.ts';
 import { SAVED_MARK, gitDirOf, goesAway } from './renameAway.ts';
-import { git, put, world } from './testWorktreeWorld.ts';
+import { git, put, world } from '../scripts/worktreeWorldTestKit.ts';
 
 test("w11194: a worktree's edits are saved and it goes, then its clone, each with edits of its own", async (t) => {
   const w = world(t);
