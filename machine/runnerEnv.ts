@@ -214,6 +214,8 @@ export interface RunnerEnvDeps {
   tempDir(r: EnvRunner): string | undefined;
   /** Its configured environment: macOS the plist's EnvironmentVariables, Windows its .env (empty with none); undefined: unreadable. */
   configured(r: EnvRunner): Promise<Map<string, string> | undefined>;
+  /** w11484: more wanted values for this runner, given what it has (Windows: runnerConsoleHook.ts). */
+  extraEnv?(r: EnvRunner, have: Map<string, string>): Promise<[string, string][]>;
   /** Writes the wanted values into that configuration (the original kept once). */
   configure(r: EnvRunner, want: [string, string][]): Promise<void>;
   /** Whether the running listener has the configured environment; undefined when that cannot be read. */
@@ -607,7 +609,6 @@ export class RunnerEnv {
         }
       })();
       if (!tmp) continue;
-      const want = wantedEnv(tmp, this.d.platform);
       let have: Map<string, string> | undefined;
       try {
         have = await this.d.configured(r);
@@ -616,6 +617,7 @@ export class RunnerEnv {
         continue;
       }
       if (!have) continue;
+      const want = [...wantedEnv(tmp, this.d.platform), ...((await this.d.extraEnv?.(r, have)) ?? [])];
       if (!hasEnv(have, want, this.d.platform)) {
         try {
           await this.d.configure(r, want);

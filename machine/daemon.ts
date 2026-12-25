@@ -215,6 +215,7 @@ import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv,
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
+import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
@@ -2389,6 +2390,8 @@ export class Daemon {
       this.runnerEnv = new RunnerEnv({
         platform: envPlatform,
         ...healEnvOps,
+        // w11484: a cancelled job's later programs opened visible terminal windows
+        ...(envPlatform === 'win32' && cfg.root ? { extraEnv: ((hook) => (r: { root: string }, have: Map<string, string>) => hook.env(r.root, have))(new RunnerConsoleHook({ root: cfg.root, log: (line) => log(line) })) } : {}),
         held: (r) => {
           // w8413: a machine that runs no CI runner never restarts or revives one
           if (noCiRunnersWhy(cfg.id)) return true;
