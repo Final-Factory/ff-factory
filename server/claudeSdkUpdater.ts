@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonDurable } from './durable.ts';
-import { saveJsonSoon } from './writeLane.ts';
+import { fileWrites } from './writeLane.ts';
 import { installedSdkVersion, resolveSdkBinary, runClaudeSmoke, type ClaudeSmokeResult } from './claudeSmoke.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
 
@@ -198,18 +198,18 @@ export class ClaudeSdkUpdater {
     }
   }
 
-  private save(): void {
-    saveJsonSoon(this.file, this.state, {}, (e) => {
+  private save(): Promise<void> {
+    return fileWrites.writeJson(this.file, this.state, {}).catch((e: Error) => {
       this.log(`could not save state: ${e.message}`);
     });
   }
 
-  private record(ev: ClaudeSdkUpdateEvent): void {
+  private record(ev: ClaudeSdkUpdateEvent): Promise<void> {
     this.state.history.push(ev);
     if (this.state.history.length > this.lim.history) {
       this.state.history = this.state.history.slice(-this.lim.history);
     }
-    this.save();
+    return this.save();
   }
 
   start(): this {
@@ -293,7 +293,7 @@ export class ClaudeSdkUpdater {
         const error = smoke.error ?? 'staging smoke check failed';
         this.state.failedVersions[latest.version] = { error, ...(smoke.cliVersion ? { cliVersion: smoke.cliVersion } : {}), at };
         const ev: ClaudeSdkUpdateEvent = { at, action: 'smoke-failed', current, latest: latest.version, ...(smoke.cliVersion ? { cliVersion: smoke.cliVersion } : {}), error };
-        this.record(ev);
+        await this.record(ev);
         const msg = `[claude sdk auto-update] ${CLAUDE_SDK_PACKAGE}@${latest.version} FAILED isolated staging smoke check (${error}); skipped — staying on ${current}.`;
         this.log(msg);
         this.d.tell?.(msg);
@@ -322,7 +322,7 @@ export class ClaudeSdkUpdater {
         ...(smoke.modelId ? { modelId: smoke.modelId } : {}),
         ...(workId ? { workId } : {}),
       };
-      this.record(ev);
+      await this.record(ev);
       const msg = `[claude sdk auto-update] ${CLAUDE_SDK_PACKAGE}@${latest.version} (CLI ${smoke.cliVersion ?? '?'}, model ${smoke.modelId ?? '?'}) passed staging smoke check; filed ${workId ?? 'update request'} to bump from ${current} and roll out via lothdesktop canary.`;
       this.log(msg);
       this.d.tell?.(msg);
