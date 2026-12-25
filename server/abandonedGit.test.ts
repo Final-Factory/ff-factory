@@ -409,7 +409,7 @@ test("a project's own daemon looks for its own git, though its leftover reaper i
   const child = childConfig(parent, 'math-factory', 2, 'F:\\ff-math-factory');
   assert.equal(child.leftovers, false);
   assert.equal(abandonedGitNotLooked(child), undefined);
-  assert.match(abandonedGitNotLooked({ leftovers: true }) ?? '', /no install folder/);
+  assert.match(abandonedGitNotLooked({}) ?? '', /no install folder/);
   // The timer itself: behind the finder alone, never behind `leftovers` again.
   const timer = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8').split('\n').find((l) => l.includes("timerFn('abandonedGit.tick'"));
   assert.match(timer ?? '', /if \(this\.abandonedGit\) this\.timers/);
