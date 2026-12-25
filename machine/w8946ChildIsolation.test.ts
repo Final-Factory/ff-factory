@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Admission, startAdmissionServer, reportToParentFull } from './childAdmission.ts';
 import { DAEMON_SCOPE_ENV, LeftoverReaper, envFrom, macEnvLine, winEnvScript } from './leftovers.ts';
-import { noReadUpTargets } from './lowIntegrity.ts';
-import { readFenceProbeTargets } from './readFence.ts';
+import { READ_BACK, noReadUpTargets } from './lowIntegrity.ts';
+import { childExtraReadBack, readFenceProbeTargets } from './readFence.ts';
 import { SelfUpdater } from './selfUpdate.ts';
 import { readLockArgs } from './writeLock.ts';
 import { seatbeltProfile } from '../server/workerFence.ts';
@@ -151,7 +151,7 @@ describe('w8946 PR 5: Machine child isolation, fences across shared root, and co
     assert.ok(targets.open.includes(path.join(parentApp, 'app', 'machine', 'ghApp.ts')));
     assert.ok(targets.closed.includes(path.join(childApp, 'daemon.json')));
 
-    // Windows noReadUpTargets includes childAppDirs as NWNR and their FENCE_READ_ALLOW as READ_BACK
+    // Windows noReadUpTargets includes childAppDirs as NWNR and their FENCE_READ_ALLOW + childExtraReadBack as READ_BACK
     const winRoot = 'V:\\ffw';
     const winParent = 'V:\\ffw\\daemon';
     const winChild = 'V:\\ff-final-factory\\daemon';
@@ -160,11 +160,14 @@ describe('w8946 PR 5: Machine child isolation, fences across shared root, and co
       appDir: winParent,
       childAppDirs: [winChild],
       allowBack: ['logs', 'rpc'],
+      extraBack: childExtraReadBack([winChild], path.win32),
       stat: () => 'dir',
       path: path.win32,
     });
     assert.ok(winTargets.some((t) => t.path === winChild && t.sddl.includes('NWNR')));
-    assert.ok(winTargets.some((t) => t.path === 'V:\\ff-final-factory\\daemon\\logs' && !t.sddl.includes('NWNR')));
+    assert.ok(winTargets.some((t) => t.path === 'V:\\ff-final-factory\\daemon\\logs' && t.sddl === READ_BACK.dir));
+    assert.ok(winTargets.some((t) => t.path === 'V:\\ff-final-factory\\daemon\\bench.queue' && t.sddl === READ_BACK.dir));
+    assert.ok(winTargets.some((t) => t.path === 'V:\\ff-final-factory\\daemon\\gh-app\\sessions' && t.sddl === READ_BACK.dir));
   });
 
   it('Admission server returns paused, devDriveHold, and hubSessions in /report and blocks starts on devDriveHold', async () => {
