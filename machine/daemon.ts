@@ -94,7 +94,8 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { ShutRounds, settleShut, shutHelper } from './shutFolders.ts';
+import { ShutRounds, settleShut, shutHelper, unlockDoomed } from './shutFolders.ts';
+import type { Unlock } from '../server/renameAway.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -3756,6 +3757,15 @@ export class Daemon {
   /** A dry run's looks change nothing. */
   private dryPass = false;
 
+  /** w11194: opens the locked folders of what the clean-up is deleting; Windows only (unlockDoomed). */
+  private readonly unlock: Unlock | undefined =
+    process.platform !== 'win32'
+      ? undefined
+      : async (dir, top) =>
+          this.cfg.root
+            ? await unlockDoomed(dir, { root: this.cfg.root, tempRoots: this.agentTempRoots(), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`) }, top)
+            : 0;
+
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
     return {
@@ -3767,6 +3777,7 @@ export class Daemon {
       ],
       home: HOME,
       borrowers: this.borrowers,
+      ...(this.unlock ? { unlock: this.unlock } : {}),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
@@ -3959,6 +3970,7 @@ export class Daemon {
       still: (dir) => this.sessionClosed(idOf(dir)),
       user: (dir) => this.folderUser(dir),
       guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      ...(this.unlock ? { unlock: this.unlock } : {}),
       size: async (dir) => (await freeableBytes([dir])).together.freed,
       isPrivate: async (dir) => {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));

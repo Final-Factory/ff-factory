@@ -43,7 +43,7 @@ test('w8156: parseOwnerWalk takes a walk as finished only with a DONE line for e
   assert.equal(parseOwnerWalk('', 0).ok, false, 'nothing at all');
 });
 
-test('w8156: giveRootSteps walks the worker Claude folder as one tree and every lone entry beside a link; link-free folders stay one icacls /T; no link in either', (t) => {
+test('w8156, w11194: giveRootSteps gives every tree to the one-process walk, the worker Claude folder once as one tree', (t) => {
   const root = scratch(t);
   const claude = workerClaudeDir(root);
   const slot = path.join(claude, 'ff-slots', 'agent1');
@@ -69,19 +69,45 @@ test('w8156: giveRootSteps walks the worker Claude folder as one tree and every 
     { path: path.join(slot, 'plugins'), recursive: true },
     { path: path.join(slot, 'settings.json'), recursive: true },
   ];
-  const { walk, icacls } = giveRootSteps({ root }, list);
-  assert.deepEqual(walk, [
-    { path: root, recursive: false },
-    { path: path.join(root, 'tmp'), recursive: false },
-    { path: run, recursive: false },
-    { path: path.join(run, 'a.txt'), recursive: false },
-    { path: claude, recursive: true },
-  ]);
-  assert.deepEqual(icacls, [
-    { path: path.join(run, 'sub'), recursive: true },
-    { path: path.join(root, 'tools'), recursive: true },
-  ]);
-  for (const s of [...walk, ...icacls]) assert.ok(!s.path.startsWith(outside) && !s.path.endsWith('sandboxes') && !s.path.endsWith('projects'), s.path);
+  assert.deepEqual(giveRootSteps({ root }, list), [...list.slice(0, 3), { path: claude, recursive: true }]);
+});
+
+/** A folder with the list of rights Python gives its private temp folders: its owner's come from OWNER RIGHTS alone. */
+const privateFolder = (p: string) => {
+  fs.mkdirSync(p);
+  execFileSync('icacls', [p, '/inheritance:r', '/grant', '*S-1-3-4:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q']);
+  return p;
+};
+
+test("w11194: the owner walk leaves its owner's rights on a private temp folder, which icacls /setowner takes even from the same owner", { skip: !isWin }, async (t) => {
+  const d = scratch(t);
+  const [a, b] = [privateFolder(path.join(d, 'a')), privateFolder(path.join(d, 'b'))];
+  const r = await ownerWalk(ME, giveRootSteps({ root: d }, [{ path: a, recursive: true }]), () => {});
+  assert.equal(r.ok, true, JSON.stringify(r));
+  fs.writeFileSync(path.join(a, 'f'), 'x');
+  assert.deepEqual(fs.readdirSync(a), ['f']);
+  assert.match(sddl([a])[0], /;;;OW\)/);
+  execFileSync('icacls', [b, '/setowner', ME, '/T', '/Q']);
+  assert.doesNotMatch(sddl([b])[0], /;;;OW\)/, 'what an elevated run did before w11194');
+});
+
+test("w11194: a private temp folder the walk gives from another account opens to its new owner, its list unchanged (elevated)", { skip: !elevated }, async (t) => {
+  const d = scratch(t);
+  const a = path.join(d, 'a');
+  fs.mkdirSync(a);
+  execFileSync('icacls', [a, '/setowner', '*S-1-5-32-544', '/Q']);
+  execFileSync('icacls', [a, '/inheritance:r', '/grant', '*S-1-3-4:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/Q']);
+  // Made in it afterwards: its entry for its owner comes from the folder above.
+  const sub = path.join(a, 'in');
+  fs.mkdirSync(sub);
+  const rights = () => sddl([a, sub]).map((x) => x.replace(/^.*?D:[A-Z]*/, ''));
+  const before = rights();
+  const theirs = (await notOwnedBy(ME, [a, sub])).length;
+  const r = await ownerWalk(ME, [{ path: a, recursive: true }], () => {});
+  assert.deepEqual({ ok: r.ok, given: r.given, failed: r.failed }, { ok: true, given: theirs, failed: [] }, JSON.stringify(r));
+  assert.deepEqual(await notOwnedBy(ME, [a, sub]), []);
+  for (const x of before) assert.match(x, /;;;OW\)/);
+  assert.deepEqual(rights(), before);
 });
 
 test('w8156: ownerWalk on NTFS reads every entry of a tree and nothing behind a junction; a dry run changes nothing', { skip: !isWin }, async (t) => {

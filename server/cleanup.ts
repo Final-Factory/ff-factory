@@ -10,7 +10,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { namedGitDir, removeTree, renameAway } from './renameAway.ts';
+import { namedGitDir, removeTree, renameAway, type Unlock } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
@@ -131,6 +131,8 @@ export interface CleanupGuard {
   waitersUnknown?: boolean;
   /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
   borrowers?: Borrowers;
+  /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
+  unlock?: Unlock;
 }
 
 export interface CleanupItem {
@@ -2291,6 +2293,19 @@ async function childrenNotLinks(dir: string): Promise<string[]> {
 }
 
 /**
+ * w11194: whether `dir` is an object folder (`objects/ab`) of a repository of which nothing else is left: no HEAD, no ref, no log, so
+ * nothing names a commit in it, and no file beside its `.git`. What a removal left behind that could not list these: 83 on BEAST,
+ * 2026-12-25.
+ */
+async function lostRepoObjects(dir: string): Promise<boolean> {
+  const objects = path.dirname(dir);
+  const git = path.dirname(objects);
+  if (!/^[0-9a-f]{2}$/.test(path.basename(dir)) || path.basename(objects) !== 'objects' || path.basename(git) !== '.git') return false;
+  const only = async (d: string) => (await fs.promises.readdir(d).catch(() => [] as string[])).join();
+  return (await only(git)) === 'objects' && (await only(path.dirname(git))) === '.git';
+}
+
+/**
  * touchedSince with its reason: 'changed' (something changed after the cutoff), 'unreadable' (a folder in it could not be read, w10985), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
@@ -2313,6 +2328,7 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     try {
       for (const n of await childrenNotLinks(cur)) stack.push(n);
     } catch {
+      if (await lostRepoObjects(cur)) continue; // its own time said it: a commit written into it changes that
       return 'unreadable'; // not ours to judge
     }
   }
@@ -2759,7 +2775,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `kept: ${kept}` });
       return;
     }
-    await removeRenamed(it, out, failedLeftovers, busyNow);
+    await removeRenamed(it, out, failedLeftovers, busyNow, guard.unlock);
   });
   failedLeftovers?.save();
   return out;
@@ -2780,7 +2796,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -2790,7 +2806,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out, failedLeftovers, busyNow);
+    return removeRenamedNow(it, out, failedLeftovers, busyNow, unlock);
   })();
   removing.set(key, run);
   try {
@@ -2827,7 +2843,7 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow): Promise<boolean> {
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
   if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
@@ -2865,11 +2881,11 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
       return true;
     }
     // One `.ffclean-<n>` suffix at most: a leftover, or a name that already carries one, goes where it is (w5268).
-    if (it.rule !== 'leftover') doomed = await renameAway(it.path);
+    if (it.rule !== 'leftover') doomed = await renameAway(it.path, Date.now(), unlock);
   } catch (e) {
     // Already gone (an item inside one removed earlier in the pass, or planned twice): neither failed nor freed (w5284).
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
-    out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
+    out.failed.push({ path: it.path, why: `in use${/^(?:EPERM|EACCES)$/.test((e as NodeJS.ErrnoException).code ?? '') ? ', or its rights refuse it' : ''} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
     return false;
   }
   const used = recheck ? await putBackIfUsed(it, doomed, busyNow) : undefined;
@@ -2882,7 +2898,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   try {
-    await removeTree(doomed);
+    await removeTree(doomed, process.platform, unlock);
     if (nested) await noteOurDelete(it.path, times);
     await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });

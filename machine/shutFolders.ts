@@ -26,7 +26,7 @@ const REMOVED = '0x00000000';
 const NOT_EMPTY = '0xC0000101';
 
 /** Windows: the helper's answer for each path, in order (winShutFolder.cs). */
-export type ShutHelper = (paths: string[], mode?: 'read') => Promise<string[]>;
+export type ShutHelper = (paths: string[], mode?: 'read' | 'full') => Promise<string[]>;
 
 export interface ShutFoldersDeps {
   root: string;
@@ -298,6 +298,46 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
     }
   }
   return opened;
+}
+
+/**
+ * w11194, lothsahn 2026-12-25: "Why does windows refuse the harness on the v:? The harness should have full access." Gives this
+ * account full rights on what in `dir` it may not delete: what makeTreeWritable (server/renameAway.ts) is off Windows. Only
+ * for a tree the clean-up's rules have judged and are deleting; only in the workers' own temp folders inside `root`; only what this
+ * account owns and whose rights deny nobody anything (winShutFolder.cs). Links are not followed. Answers how many it opened; with
+ * `top`, `dir` alone is asked about.
+ */
+export async function unlockDoomed(dir: string, d: Pick<ShutFoldersDeps, 'root' | 'tempRoots' | 'helper' | 'log'>, top = false): Promise<number> {
+  if (!d.helper || !inside(dir, d.root) || !d.tempRoots.some((t) => inside(dir, t) && !inside(t, dir))) return 0;
+  if (path.relative(d.root, dir).split(path.sep).some(looksSecret)) return 0;
+  if (!(await startCheck('sweep', 'trulyWithin', path.dirname(dir), d.root))) return 0;
+  const at = await realIn(dir, d.root);
+  if (!at) return 0;
+  let given = 0;
+  const no: string[] = [];
+  let level = [at];
+  try {
+    while (level.length) {
+      const said = await d.helper(level, 'full');
+      if (said.length !== level.length) throw new Error(`its helper answered for ${said.length} of ${level.length}`);
+      const ours = level.filter((_, i) => said[i] === 'granted' || said[i] === 'has-it'); // no link: the helper refuses those
+      said.forEach((s, i) => {
+        if (s === 'granted') given++;
+        else if (s !== 'has-it') no.push(`${level[i]}: ${WHY[s] ?? s}`);
+      });
+      if (top) break;
+      const next: string[] = [];
+      for (const p of ours)
+        for (const n of await fs.promises.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])) // a file's too
+          if (!n.isSymbolicLink()) next.push(path.join(p, n.name));
+      level = next;
+    }
+  } finally {
+    // Also when its helper failed half way: a right that was given stays, and is said.
+    if (given) d.log(`gave this account full rights on ${given} locked folder${given === 1 ? '' : 's and files'} at ${dir}, so that it can be deleted`);
+    if (no.length) d.log(`${no.length} of what is in ${dir} could not be opened for its delete: ${no.slice(0, 3).join('; ')}`);
+  }
+  return given;
 }
 
 /** Removes the empty ones of `dirs`, answers those, and makes the others readable where that is allowed: they count as looked at only after another look. */

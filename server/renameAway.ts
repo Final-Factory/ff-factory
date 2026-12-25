@@ -63,17 +63,23 @@ export function doomedName(p: string, now = Date.now()): string {
  * renamed again (answers `p`), and neither is one whose rename the file system refuses as too long (ENAMETOOLONG). Any
  * other rename error is thrown: the entry is in use and stays whole.
  */
-export async function renameAway(p: string, now = Date.now()): Promise<string> {
+export async function renameAway(p: string, now = Date.now(), unlock?: Unlock): Promise<string> {
   if (hasCleanSuffix(p)) return p;
   const doomed = doomedName(p, now);
   try {
     await fs.promises.rename(p, doomed);
     return doomed;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENAMETOOLONG') return p;
-    throw e;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENAMETOOLONG') return p;
+    if (!unlock || (code !== 'EPERM' && code !== 'EACCES') || !(await unlock(p, true).catch(() => 0))) throw e;
+    await fs.promises.rename(p, doomed);
+    return doomed;
   }
 }
+
+/** w11194: gives this account full rights on the locked folders of a tree that is being deleted, or with `top` on that folder alone; answers how many. */
+export type Unlock = (dir: string, top?: boolean) => Promise<number>;
 
 /**
  * w9768: give the owner read, write and search on every folder in `root` (links not followed), so a tree holding a read-only
@@ -141,24 +147,53 @@ export async function removeLinksInTree(root: string): Promise<number> {
 }
 
 /**
+ * How often, and after what wait, a removal is tried again: a scanner or a process just ended may hold a file for a moment.
+ * EBUSY (somebody has it open or stands in it) passes by itself and gets 3 s; a refusal for rights rarely does.
+ */
+const RM_WAITS_MS = [100, 200];
+const RM_BUSY_WAITS_MS = [100, 200, 400, 800, 1500];
+
+/**
+ * fs.rm of a whole tree, tried again as a whole. Its own `maxRetries` tries again at every folder on the way up, so one refused
+ * file took 4.5 s three folders down and over 2 minutes six down (w11194, measured).
+ */
+async function rmTree(p: string): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fs.promises.rm(p, { recursive: true, force: true });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? '';
+      const waits = code === 'EBUSY' ? RM_BUSY_WAITS_MS : RM_WAITS_MS;
+      if (i >= waits.length || !/^(?:EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM)$/.test(code)) throw e;
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
+
+/**
  * fs.rm of a whole tree; one refused for permissions (EACCES, EPERM) off Windows gets its folders made writable
  * (makeTreeWritable) and is tried once more (w9768). On Windows, EPERM/EACCES/ENOTEMPTY clears any dangling/Global
- * junctions inside via removeLinksInTree (never following them) and retries once (w10361). Any other error, or the
- * second refusal, is thrown.
+ * junctions inside via removeLinksInTree (never following them) and retries once (w10361), and `unlock` gives this account
+ * the rights it is refused in it (w11194, machine/shutFolders.ts unlockDoomed), what makeTreeWritable is elsewhere. Any other
+ * error, or the second refusal, is thrown.
  */
-export async function removeTree(p: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+export async function removeTree(p: string, platform: NodeJS.Platform = process.platform, unlock?: Unlock): Promise<void> {
   try {
-    await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+    await rmTree(p);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (platform === 'win32') {
       if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw e;
-      if (!(await removeLinksInTree(p))) throw e;
-      await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+      const links = await removeLinksInTree(p);
+      const given = code === 'ENOTEMPTY' ? 0 : ((await unlock?.(p).catch(() => 0)) ?? 0);
+      if (!links && !given) throw e;
+      // A link in a folder that could not be opened before.
+      if (given) await removeLinksInTree(p);
+      await rmTree(p);
       return;
     }
     if (code !== 'EACCES' && code !== 'EPERM') throw e;
     if (!(await makeTreeWritable(p))) throw e;
-    await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+    await rmTree(p);
   }
 }
