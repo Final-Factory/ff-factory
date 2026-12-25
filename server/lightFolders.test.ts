@@ -830,7 +830,7 @@ test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer 
   assert.equal(lightCapConfigError({ early: 'off' }), undefined);
   const first = { early: { default: 'warn', PC: 'on' }, loose: { pc: 'off' } };
   assert.equal(lightCapConfigError(first), undefined);
-  assert.deepEqual([lightCapOf(first, 'pc', 20), lightCapOf(first, 'm3', 20)].map((l) => [l.early, l.loose]), [['on', 'off'], ['warn', 'warn']], 'one computer goes first');
+  assert.deepEqual([lightCapOf(first, 'pc', 20), lightCapOf(first, 'beast', 20), lightCapOf(first, 'm3', 20)].map((l) => [l.early, l.loose]), [['on', 'off'], ['warn', 'warn'], ['warn', 'on']], 'one computer goes first');
   assert.match(lightCapConfigError({ loose: { pc: 1 } }) ?? '', /loose must be/);
   assert.match(lightCapConfigError({ early: true }) ?? '', /early must be/);
   assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
@@ -1206,6 +1206,32 @@ test('w10897: what a tool folder holds of the worker is copied or keeps the fold
   lent = undefined;
   assert.match(await retire(), /It held: 4 file/);
   assert.ok(listed.every((f) => fs.existsSync(path.join(to, 'from-agent1', f))));
+});
+
+test('w10897: a folder that is listed but cannot be opened by its name keeps the folder', async (t) => {
+  const c = plainFolder(t);
+  c.write('note.md');
+  if (process.platform === 'linux') {
+    // A name that is not UTF-8: listed under a replacement name, which opens nothing.
+    const odd = Buffer.concat([Buffer.from(`${c.dir}/odd`), Buffer.from([0xff])]);
+    fs.mkdirSync(odd);
+    fs.writeFileSync(Buffer.concat([odd, Buffer.from('/work.md')]), 'x');
+  } else {
+    // Windows does the same for half a surrogate pair, which Node cannot make; macOS takes neither.
+    c.write('odd/work.md');
+    const gone = (d: unknown) => {
+      if (path.basename(String(d)) === 'odd') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    const [sync, later] = [fs.readdirSync, fs.promises.readdir] as ((...a: unknown[]) => never)[];
+    t.mock.method(fs, 'readdirSync', ((...a: unknown[]) => (gone(a[0]), sync!(...a))) as never);
+    t.mock.method(fs.promises, 'readdir', (async (...a: unknown[]) => (gone(a[0]), later!(...a))) as never);
+  }
+  const found = await looseFiles(c.dir, [], 50);
+  assert.equal(found.unread, true);
+  assert.equal(scanRepos(c.dir).unsure.length, 1);
+  assert.deepEqual(scanRepos(path.join(c.dir, 'gone')), { repos: [], unsure: [] });
+  await assert.rejects(c.lf.remove('agent1', { retire: true, loose: { to: path.join(c.root, 'ffa-a'), warn: false } }), /delete refused/);
+  assert.ok(fs.existsSync(path.join(c.dir, 'note.md')) && !fs.existsSync(path.join(c.root, 'ffa-a')));
 });
 
 test('w10897: removing a copy leaves a file that is not the copied one', async (t) => {

@@ -55,6 +55,18 @@ export interface RepoScan {
 const SCAN_DEPTH = 3;
 
 /**
+ * Whether folder `d`, whose read said "not there", is still listed where it was found: its name does not decode (bytes that are
+ * not UTF-8, half a surrogate pair), so what it holds cannot be seen (w10897). One that went meanwhile is not listed.
+ */
+function stillListed(d: string): boolean {
+  try {
+    return fs.readdirSync(path.dirname(d)).includes(path.basename(d));
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+/**
  * Scans `dir` for git repositories, `depth` levels down. A folder it does not walk into is still checked for a `.git` of its
  * own (w6031, the w6027 review: a clone 4 levels down or one named `build` was missed and a delete would have lost it):
  * - one level past `depth`: a repository there is found; one that is not and holds folders of its own is `unsure`;
@@ -72,7 +84,7 @@ export function scanRepos(dir: string, depth = SCAN_DEPTH): RepoScan {
       return fs.readdirSync(d, { withFileTypes: true });
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') unsure.push(d);
+      if ((code !== 'ENOENT' && code !== 'ENOTDIR') || (code === 'ENOENT' && stillListed(d))) unsure.push(d);
       return undefined;
     }
   };
@@ -245,7 +257,7 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
     try {
       names = await fs.promises.readdir(d, { withFileTypes: true });
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || stillListed(d)) {
         add(f.loose, d, ' (unreadable)');
         f.unread = true;
       }
