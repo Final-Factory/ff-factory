@@ -1523,7 +1523,7 @@ export interface Machine {
    */
   noPlayers?: string;
   /**
-   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork) as machine_settings set them, with who, why and when. A
+   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork; w11267: noNewHeavyWork) as machine_settings set them, with who, why and when. A
    * setting with no entry takes its default (shared/workSettings.ts WORK_SETTING_DEFAULTS: LothLaptop no load tests and no
    * GPU work, BEAST no load tests); an entry with on: false turns a default off.
    */
@@ -4381,7 +4381,7 @@ export interface AppState {
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */
-  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string }>;
+  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string; noNewHeavyWork?: string }>;
   /** Since when each computer has had room, `${kind}:${id}` to epoch ms (w1944): room younger than ROOM_STAND_MS is not yet WRONG. */
   roomSince?: Record<string, number>;
   /** How many more workers each computer with room takes, `${kind}:${id}` (w1944): its room goes to that many queued requests, in queue order. */
