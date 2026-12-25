@@ -1485,17 +1485,18 @@ const masterOutbox = cfg.cellMode
   : undefined;
 
 /** onYou's inputs for everyone here, kept a few seconds (server/forMePoll.ts): workLive reads every request. */
-const waiting = new WaitingRead(() => {
+const waitingInputs = (live: ReturnType<typeof agents.workLiveForWaits>) => {
   const all = agents.orchestrators.forPage();
   return {
     sessions: [...store.sessions.values()],
     delegations: [...store.delegations.values()],
     work: all.filter(isOpen),
     allWork: all,
-    live: agents.workLiveForWaits(),
+    live,
     reviewers: agents.orchestrators.reviewers().map((r) => r.userId.toLowerCase()),
   };
-});
+};
+const waiting = new WaitingRead(() => waitingInputs(agents.workLiveForWaits()), Date.now, async () => waitingInputs(await agents.workLiveForWaitsSliced()));
 /** w8938: the All projects view's chat lines, without a transcript read while a transcript holds nothing newer. */
 const forMeChat = new ChatRead(store);
 /**
@@ -2390,6 +2391,7 @@ route('GET', '/api/me', async (req) => {
   // w8913: whether this login is the admin, and the projects it may enter (its tab bar); without a role it has no access
   // to this project and the page shows its projects only.
   const a = auth.account(username);
+  if (username && !cfg.cellMode) await waiting.ready(); // w11141: read in steps, others served in between
   return { username, ...(a ? { displayName: a.displayName } : {}), ...(u ?? {}), admin: auth.isAdmin(username), projects: username ? tabsWithCounts(username) : [] };
 });
 
@@ -2477,6 +2479,7 @@ route('GET', '/api/projects', async (req) => {
   // admin, and (w8944) who holds the portal grant, apart from any project role (auth.ts portalRole).
   // w8938: `user` is whose bar this is. The page keeps a copy in its browser to draw with its first paint, under this
   // name, and draws it only for the same login (shared/tabsCopy.ts).
+  if (!cfg.cellMode) await waiting.ready(); // w11141
   return { projects: tabsWithCounts(username), current: isPortalOnlyHub(cfg) ? PORTAL_ENTRY : HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username), user: username };
 });
 /** w8937/w8944: whether `username` manages the portal itself (the master settings): the admin, or a portal owner (§8.1 H2). */
