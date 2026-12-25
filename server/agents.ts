@@ -132,6 +132,7 @@ import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
+import { runWhole } from './slices.ts';
 import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
@@ -6785,13 +6786,28 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * send queue's own roomMove. Returns what it did, request id to a line.
    */
   moveAwayWork(now = Date.now()): [string, string][] {
+    return runWhole(this.moveAwaySteps(now));
+  }
+
+  /**
+   * w10772: moveAwayWork as steps, the event loop free between two workers. Each worker is looked at again before it moves:
+   * its computer may be back, it may run again, or its request may wait for something else by then.
+   */
+  *moveAwaySteps(now = Date.now()): Generator<void, [string, string][]> {
     const did: [string, string][] = [];
-    const workers = new Map<string, { info: SessionInfo; a: { away: Away; line: string }; texts?: string[] }>();
+    const workers = new Map<string, { info: SessionInfo; texts?: string[]; still: () => { away: Away; line: string } | undefined }>();
+    const idleOn = (info: SessionInfo, machine: string) =>
+      this.store.sessions.get(info.id) === info && info.machineId?.toLowerCase() === machine && !!info.machineSandbox && !this.sessions.sessions.get(info.id)?.live && !isMidTurn(info);
     for (const w of this.store.work.values()) {
       if (!isOpen(w)) continue;
       if (w.lostCheckIn) {
         const r = this.resumeLost(w, now);
-        if (r && 'move' in r && !workers.has(r.move.info.id)) workers.set(r.move.info.id, r.move);
+        if (r && 'move' in r && !workers.has(r.move.info.id)) {
+          const { info } = r.move;
+          const lost = w.lostCheckIn;
+          const on = info.machineId!.toLowerCase();
+          workers.set(info.id, { info, texts: r.move.texts, still: () => { const x = this.store.work.get(w.id); return x && isOpen(x) && x.lostCheckIn === lost && idleOn(info, on) ? this.longAwayOf(on, now) : undefined; } });
+        }
         else if (r && 'did' in r) did.push([w.id, r.did]);
       }
       if (w.status === 'blocked') {
@@ -6800,13 +6816,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           const info = sid ? this.store.sessions.get(sid) : undefined;
           if (!info || info.kind !== 'worker' || info.machineId?.toLowerCase() !== g.ref!.toLowerCase() || !info.machineSandbox) continue;
           if (workers.has(info.id) || this.sessions.sessions.get(info.id)?.live || isMidTurn(info)) continue;
-          const a = this.longAwayOf(g.ref!, now, Date.parse(g.at) || undefined);
-          if (a) workers.set(info.id, { info, a });
+          const away = () => this.longAwayOf(g.ref!, now, Date.parse(g.at) || undefined);
+          const waits = (x?: WorkItem) => !!x && isOpen(x) && x.status === 'blocked' && gatesOf(x).some((y) => y.kind === 'machine' && y.ref === g.ref && gateSetter(y) === info.id);
+          if (away()) workers.set(info.id, { info, still: () => (waits(this.store.work.get(w.id)) && idleOn(info, g.ref!.toLowerCase()) ? away() : undefined) });
         }
       }
       if (w.status === 'queued') did.push(...this.unpinAwayNeeds(w, now));
     }
-    for (const { info, a, texts } of workers.values()) {
+    for (const { info, texts, still } of workers.values()) {
+      yield;
+      const a = still();
+      if (!a) continue;
       const ids = this.workIdsOf(info);
       if (this.moveAway(info, a, a.line, undefined, texts) === true) for (const id of ids) did.push([id, `moved off ${a.line} (w2544)`]);
     }
@@ -7239,6 +7259,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   private moveFacts(info: SessionInfo, reqs: WorkItem[]): MoveFacts {
+    // w10772: read-only, so one reading of the computers for all of it: legHoldProblem and heldFor asked for one of their own per
+    // computer and request, and six workers of offline m5 held the main thread 16.2 and 23.7 s on 2026-12-25.
+    return this.withPlacesOnce(() => this.moveFactsNow(info, reqs));
+  }
+
+  private moveFactsNow(info: SessionInfo, reqs: WorkItem[]): MoveFacts {
     const m = this.store.machines.get(info.machineId!);
     const r = info.placeReleased;
     const sb = m?.sandboxes?.find((x) => x.id === info.machineSandbox);
