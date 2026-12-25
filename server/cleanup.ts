@@ -3097,6 +3097,7 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
           ...(m.stale === true ? { stale: true } : {}),
           ...(m.low === true ? { low: true } : {}),
           ...(m.critical === true ? { critical: true } : {}),
+          ...(typeof m.ownAt === 'number' && Number.isFinite(m.ownAt) ? { ownAt: m.ownAt } : {}),
         };
       } catch {
         return undefined;
@@ -3117,6 +3118,7 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
             ...(m.stale ? { stale: true } : {}),
             ...(m.low ? { low: true } : {}),
             ...(m.critical ? { critical: true } : {}),
+            ...(m.ownAt !== undefined ? { ownAt: m.ownAt } : {}),
           }),
         );
       } catch {
@@ -3187,15 +3189,22 @@ export interface PassMarker {
   stale?: boolean;
   low?: boolean;
   critical?: boolean;
+  /** When the daemon's own steps, before cleanupPass's, were last done to their end (w11194). */
+  ownAt?: number;
 }
 
 /** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
 export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
 
+/** w11194: a resumed pass does the daemon's own steps again once they are this old: on BEAST updates cut every pass off in one long later step, and no clone had its turn. */
+export const OWN_STEPS_MS = 30 * 60_000;
+
 /** What a resumed pass carries forward from a cut-off marker (w9569). */
 export interface PassResume {
   done: Record<string, number>;
   soFar?: PassSoFar;
+  /** The daemon's own steps are due again (OWN_STEPS_MS). */
+  own?: true;
 }
 
 /** What a pass has removed so far: items and bytes. */
@@ -3321,6 +3330,8 @@ export interface PassOptions {
   step?(name: string, done: Record<string, number>, soFar?: PassSoFar): void;
   /** w9569: steps already completed before a restart cut off the previous pass, so the resumed pass skips them. */
   resume?: PassResume;
+  /** The daemon's own steps are done to their end: a pass that resumes this one soon need not do them again (OWN_STEPS_MS). */
+  ownDone?(): void;
 }
 
 /**
@@ -3657,6 +3668,7 @@ export class CleanupRunner {
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
       // w8603: and whether the pass is past its first step, for the first step alone (firstAlone), marker or not.
       // w9569: also persist stale/low/critical flags so a restart mid-pass resumes with the same scope.
+      let ownAt = resume?.ownAt;
       const step =
         dryRun || (!this.d.marker && !this.d.firstAlone)
         ? undefined
@@ -3672,12 +3684,13 @@ export class CleanupRunner {
               ...(withStale ? { stale: true } : {}),
               ...(low ? { low: true } : {}),
               ...(critical ? { critical: true } : {}),
+              ...(ownAt !== undefined ? { ownAt } : {}),
             });
           };
-      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}) } : undefined;
+      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(dryRun ? {} : { ownDone: () => void (ownAt = this.now()) }), ...(passResume ? { resume: passResume } : {}) });
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;

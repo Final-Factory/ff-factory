@@ -9,7 +9,7 @@ import { borrowedBySaid, Borrowers, gitWalk } from './borrowers.ts';
 import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
 import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
-import { SHUT_MS, clearShut, openShut, settleShut, shutHelper, type ShutFoldersDeps } from '../machine/shutFolders.ts';
+import { SHUT_MS, ShutRounds, clearShut, openShut, settleShut, shutHelper, type ShutFoldersDeps } from '../machine/shutFolders.ts';
 import { mountOps } from './deadMounts.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
@@ -547,19 +547,6 @@ test('w11194: every folder that cannot be read is named, and removing the empty 
   assert.match((await c.repos()).cut!, /io could not be read \(EIO\)$/);
 });
 
-test('w11194: the folders the last look could not list stay known until they are cleared, with no look of their own', async () => {
-  let looks = 0;
-  let at = 0;
-  const shut = ['/i/tmp/s1', '/i/tmp/s2'];
-  const b = new Borrowers({ roots: () => ['/i'], now: () => at, walk: async () => (looks++, { dirs: [], cut: 'x', shut: [...shut] }) });
-  assert.deepEqual(b.shut(), []);
-  await b.repos();
-  at += 24 * 3600_000;
-  assert.deepEqual(b.shut(), shut);
-  await b.cleared([shut[0]!]);
-  assert.deepEqual([b.shut(), looks], [[shut[1]], 1]);
-});
-
 /** What the daemon does with folders that cannot be listed, in a world of the tests. */
 function looksIn(w: ReturnType<typeof world>, o: Partial<ShutFoldersDeps> = {}) {
   const log: string[] = [];
@@ -567,6 +554,52 @@ function looksIn(w: ReturnType<typeof world>, o: Partial<ShutFoldersDeps> = {}) 
   const borrowers = new Borrowers({ roots: () => [w.install] });
   return { log, deps, borrowers, clearShut: (dirs: readonly string[]) => settleShut(dirs, deps, borrowers) };
 }
+
+test('w11194: a look made for a light folder in a new daemon has the locked folders opened, past the time of one round', async (t) => {
+  const w = world(t, ['a']);
+  const light = path.join(w.install, 'sandboxes', 'agent-work', 'agent1');
+  fs.mkdirSync(light, { recursive: true });
+  git(light, 'init', '-q', 'repo');
+  const locked = ['l1', 'l2', 'l3'].map((n) => path.join(w.install, 'tmp', n));
+  if (!plantShut(locked[0]!, 'x')) return t.skip('this user lists every folder');
+  for (const l of locked.slice(1)) plantShut(l, 'x');
+  // A clock on which one round has the time for one folder.
+  let at = Date.now() + 2 * SHUT_MS;
+  let on = 0;
+  let most = 0;
+  const l = looksIn(w, { now: () => (at += 40_000) });
+  const rounds: string[][] = [];
+  const opener = new ShutRounds(async (dirs, left) => {
+    rounds.push([...dirs]);
+    most = Math.max(most, ++on);
+    return await settleShut(dirs, { ...l.deps, left }, borrowers).finally(() => on--);
+  }, 1);
+  const borrowers = new Borrowers({ roots: () => [w.install], onShut: (dirs) => void opener.settle(dirs) });
+  assert.match((await borrowers.of(light))!.why, /could not be read/);
+  for (let i = 0; i < 600 && (rounds.length < 3 || on); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual([rounds.map((r) => r.length), most], [[3, 2, 1], 1], l.log.join('\n'));
+  for (const p of locked) fs.readdirSync(p);
+  assert.equal(await borrowers.of(light), undefined, 'asked again, the light folder may go');
+  assert.equal(rounds.length, 3, 'a look that could list all opens nothing');
+});
+
+test('w11194: a second look during a round waits for that one, and a round that fails is no end of them', async () => {
+  let end = (_: string[]) => {};
+  let n = 0;
+  const r = new ShutRounds(() => (n++, n === 2 ? Promise.reject(new Error('x')) : new Promise((res) => (end = res))), 1);
+  const [a, b] = [r.settle(['/a']), r.settle(['/b'])];
+  end(['/a']);
+  assert.deepEqual([await a, await b, n], [['/a'], ['/a'], 1]);
+  assert.deepEqual(await r.settle(['/b']), []);
+  const c = r.settle(['/b']);
+  end([]);
+  assert.deepEqual([await c, n], [[], 3]);
+});
+
+test('w11194: the daemon has what any look could not list opened, a dry run\'s apart', () => {
+  const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  assert.match(src, /new Borrowers\(\{[^;]*onShut: \(dirs\) => void \(this\.dryPass \? undefined : this\.clearShutFolders\(dirs\)\)/);
+});
 
 test('w11194: a locked temp folder is looked into, and a clone found in it keeps the one it borrows from, no other', async (t) => {
   const w = world(t, ['a', 'b']);

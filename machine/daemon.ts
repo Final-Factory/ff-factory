@@ -94,7 +94,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { settleShut, shutHelper } from './shutFolders.ts';
+import { ShutRounds, settleShut, shutHelper } from './shutFolders.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -2938,26 +2938,29 @@ export class Daemon {
         let lastSoFar: Parameters<NonNullable<typeof opts.step>>[2];
         const passOpts: typeof opts = opts.step ? { ...opts, step: (n, d, s) => ((lastDone = d), (lastSoFar = s), opts.step!(n, d, s)) } : opts;
         const resumedDone = opts.resume?.done;
-        const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0;
+        const skipPrelude = !!resumedDone && Object.keys(resumedDone).length > 0 && !opts.resume?.own;
+        // A pass cut off in its own steps keeps those cleanupPass had done before.
+        const kept = resumedDone ?? {};
+        this.dryPass = !!opts.dryRun;
         const before: CleanupRun['removed'] = [];
         const was = opts.resume?.soFar;
         const soFar = () => ({ removed: (was?.removed ?? 0) + before.length, bytes: (was?.bytes ?? 0) + before.reduce((n, x) => n + x.bytes, 0) });
         if (!skipPrelude) {
-          passOpts.step?.('stray temp', {}, soFar());
+          passOpts.step?.('stray temp', kept, soFar());
           await this.sweepStrayTemp(opts.dryRun);
-          passOpts.step?.('library seed', {}, soFar());
+          passOpts.step?.('library seed', kept, soFar());
           await this.sweepUnusedSeed(low, opts.dryRun);
           await this.trimSeedLibrary(opts.dryRun);
-          // Those the last look met, whoever asked for it: no look is made for this.
-          if (!opts.dryRun) await this.borrowers.cleared(await this.clearShutFolders(this.borrowers.shut())).catch((e) => log(`clean-up: folders that cannot be listed could not be judged: ${(e as Error).message} (w11194)`));
-          passOpts.step?.('stopped workers\' clones', {}, soFar());
+          passOpts.step?.('stopped workers\' clones', kept, soFar());
           before.push(...(await this.sweepPausedClones(low, opts.dryRun)));
-          passOpts.step?.('closed workers\' unpushed clones', {}, soFar());
+          passOpts.step?.('closed workers\' unpushed clones', kept, soFar());
           before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
-          passOpts.step?.('closed workers\' test repositories', {}, soFar());
+          passOpts.step?.('closed workers\' test repositories', kept, soFar());
           await this.sweepTestRepos(opts.dryRun);
           if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
+          opts.ownDone?.();
         }
+        this.dryPass = false;
         const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const floorMode = runnerFirstSettings(this.cfg).ffuFloorMode;
@@ -3701,7 +3704,9 @@ export class Daemon {
 
   /** What clean-up never touches on this machine: the clone, its sandboxes, the daemon's folder, Unity, and the temp folders of agents running now. */
   /** Who borrows git objects from whom in the install folder, looked up once for all that a pass removes (w11049). */
-  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots(), process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined], install: () => this.cfg.root, log: (line) => log(line) });
+  private readonly borrowers = new Borrowers({ roots: () => [this.cfg.root, this.sandboxRoot(), ...this.agentTempRoots(), process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined], install: () => this.cfg.root, onShut: (dirs) => void (this.dryPass ? undefined : this.clearShutFolders(dirs)), log: (line) => log(line) });
+  /** A dry run's looks change nothing. */
+  private dryPass = false;
 
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
@@ -3854,12 +3859,17 @@ export class Daemon {
   private closedCloneLedger?: CloneLedger;
   /** What was found of the folders that cannot be listed (machine/shutFolders.ts). */
   private readonly shutAsked = new Map<string, string>();
+  private shutRounds?: ShutRounds;
 
   /** Removes the empty ones of folders that cannot be listed, answers those, and has the others looked into: one holds back every folder with a repository, a light agent folder too (w11194). */
   private async clearShutFolders(dirs: readonly string[]): Promise<string[]> {
     const root = this.cfg.root;
     if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
-    return settleShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
+    return (this.shutRounds ??= new ShutRounds(async (some, left) => {
+      const gone = await settleShut(some, { left, root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
+      await this.borrowers.cleared(gone);
+      return gone;
+    })).settle(dirs);
   }
 
   private readonly testRepoSeen: TestRepoMemo = new Map();

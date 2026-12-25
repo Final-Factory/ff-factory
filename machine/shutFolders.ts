@@ -38,6 +38,8 @@ export interface ShutFoldersDeps {
   log: (line: string) => void;
   /** What was found of each folder before: one that was not empty is asked again only once it changed, and each reason is logged once. */
   asked?: Map<string, string>;
+  /** Told of the folders openShut had no time for. */
+  left?: (dirs: string[]) => void;
   now?: () => number;
 }
 
@@ -109,7 +111,7 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
 
 /** A folder of temporary files by its name, outside the workers' temp folders: another install's, a CI runner's, a test tool's. */
 const TEMP_NAME = /^(?:_?te?mp|\.pytest_cache|pytest-of-.+)$/i;
-/** No folder is begun past this in one call: the next pass goes on. One begun is finished. */
+/** No folder is begun past this in one call: ShutRounds goes on with the others. One begun is finished. */
 export const OPEN_MS = 60_000;
 /** The files git keeps its lenders in (server/borrowers.ts `lenders`); of a locked folder's files only these are ever read. */
 const GIT_FILES = new Set(['commondir', 'config', 'gitdir', 'alternates']);
@@ -191,8 +193,11 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
     if (asked.get(`read ${p}`) !== why) d.log(`${p}, which cannot be read, stays so: ${why}`);
     asked.set(`read ${p}`, why);
   };
-  for (const dir of dirs) {
-    if (now() > until) break;
+  for (const [i, dir] of dirs.entries()) {
+    if (now() > until) {
+      d.left?.(dirs.slice(i));
+      break;
+    }
     let given = 0;
     let top = dir;
     try {
@@ -300,6 +305,36 @@ export async function settleShut(dirs: readonly string[], d: ShutFoldersDeps, bo
   const gone = await clearShut(dirs, d);
   if ((await openShut(dirs.filter((x) => !gone.includes(x)), d)).length) borrowers.lookAgain();
   return gone;
+}
+
+/**
+ * Settles the folders each look for clones could not list, right after that look, whoever asked for it: the hourly pass alone was
+ * not enough, since a daemon that is updated every hour never came to it knowing of any (LothDesktop, 2026-12-25). One round at a
+ * time, each with openShut's bound; what a round had no time for has its own after a pause. Each folder is tried once per look.
+ */
+export class ShutRounds {
+  private readonly run: (dirs: readonly string[], left: (dirs: string[]) => void) => Promise<string[]>;
+  private readonly pauseMs: number;
+  private round?: Promise<string[]>;
+  private next?: NodeJS.Timeout;
+  constructor(run: ShutRounds['run'], pauseMs = OPEN_MS) {
+    this.run = run;
+    this.pauseMs = pauseMs;
+  }
+
+  /** The folders among `dirs` that were empty and are removed; the answer of the round under way when there is one. Never rejects. */
+  settle(dirs: readonly string[]): Promise<string[]> {
+    if (this.round) return this.round;
+    clearTimeout(this.next);
+    let left: string[] = [];
+    this.round = this.run(dirs, (x) => (left = x))
+      .catch((): string[] => [])
+      .finally(() => {
+        this.round = undefined;
+        if (left.length) this.next = setTimeout(() => void this.settle(left), this.pauseMs).unref();
+      });
+    return this.round;
+  }
 }
 
 /** The Windows helper (winShutFolder.cs), built at its first use; undefined on other systems, where rmdir needs no right on the folder itself. */
