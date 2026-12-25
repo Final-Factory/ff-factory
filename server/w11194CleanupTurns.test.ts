@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Borrowers, gitWalk } from './borrowers.ts';
+import { borrowedBySaid, Borrowers, gitWalk } from './borrowers.ts';
 import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
 import { SAVED_MARK, hasCleanSuffix } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
@@ -358,6 +358,25 @@ test('w11194: a lender stays for a borrower that waits under the name of a cut-s
   assert.equal(p.removed, 1, w.log.join('\n'));
   assert.deepEqual(order, ['looked', 'started']);
   assert.ok(!fs.existsSync(a));
+});
+
+test('w11194: what ff-leftovers is told of a borrower follows it through its rename and back', async (t) => {
+  const w = world(t, ['a']);
+  const a = w.clones[0]!;
+  const b = path.join(w.install, 'tmp', 'ffa-1b2c3d4e', 'b');
+  git(w.install, 'clone', '-q', '--shared', a, b);
+  const borrowers = new Borrowers({ roots: () => [w.install] });
+  const kept = async () => assert.match((await borrowedBySaid(w.session, borrowers.said)) ?? 'DELETE', /another clone borrows/);
+  await borrowers.repos();
+  await kept();
+  const doomed = `${b}.ffclean-1`;
+  fs.writeFileSync(path.join(b, '.git', SAVED_MARK), '');
+  fs.renameSync(b, doomed);
+  borrowers.moved(b, doomed);
+  await kept();
+  await putBackClones(path.dirname(b), borrowers, () => {});
+  assert.ok(fs.existsSync(b));
+  await kept();
 });
 
 test('w11194: what is left of a delete that stopped halfway never gets its name back', async (t: TestContext) => {

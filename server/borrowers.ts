@@ -306,7 +306,8 @@ export async function borrowedBySaid(p: string, said: BorrowedSaid | undefined):
   // Only a clone that is gone counts as gone: one an agent may not read still borrows.
   const there = (b: string) => fs.promises.lstat(b).then(() => true, (e) => !absent(e));
   let by: string | undefined;
-  for (const [b, l] of said.pairs) if (inP(l) && !inP(b) && !needsNothing(b) && (await there(b))) by ??= b;
+  // The look leaves out what is going away, and an agent may not be able to read the mark that says a renamed clone is not.
+  for (const [b, l] of said.pairs) if (inP(l) && !inP(b) && !EDIT_DIFF.test(b) && (await there(b))) by ??= b;
   if (by) return `another clone borrows its git objects and would lose its commits (${by})`;
   if (!said.cut) return undefined;
   // As `of` does: nothing can borrow from a folder that holds no repository.
@@ -334,6 +335,11 @@ export class Borrowers {
   /** The folders the last look could not list, however long ago that was. Looks for nothing. */
   shut(): string[] {
     return [...(this.last?.shut ?? [])];
+  }
+
+  /** The folder `from` is at `to` now: what the last look said of the clones in it goes with it (w11194). */
+  moved(from: string, to: string): void {
+    for (const pair of this.said?.pairs ?? []) if (inside(pair[0], from)) pair[0] = path.join(to, path.relative(from, pair[0]));
   }
 
   /** `gone`: folders that could not be listed and were empty, since the file system let them be removed (machine/shutFolders.ts). No clone was in them. */

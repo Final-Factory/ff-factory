@@ -129,9 +129,10 @@ function writeMark(dir: string, name: string, text = ''): string {
 }
 
 /** Gives a clone renamed for its delete its own name again, unless something else has it by now. */
-async function putBack(doomed: string, dir: string): Promise<boolean> {
+async function putBack(doomed: string, dir: string, borrowers: Borrowers): Promise<boolean> {
   if (fs.lstatSync(dir, { throwIfNoEntry: false })) return false;
   if (!(await fs.promises.rename(doomed, dir).then(() => true, () => false))) return false;
+  borrowers.moved(doomed, dir);
   fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
   return true;
 }
@@ -143,7 +144,7 @@ const cutShort = (dir: string) => hasCleanSuffix(dir) && fs.existsSync(path.join
 async function undoRename(doomed: string, borrowers: Borrowers): Promise<string | undefined> {
   const lent = await borrowers.of(doomed);
   if (lent?.by.length) return lent.why;
-  return (await putBack(doomed, withoutCleanSuffix(doomed))) ? undefined : 'it could not be given its own name back';
+  return (await putBack(doomed, withoutCleanSuffix(doomed), borrowers)) ? undefined : 'it could not be given its own name back';
 }
 
 /** The clones a pass of this daemon renamed and has not settled yet, each under its own name. */
@@ -506,6 +507,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         stays(`it could not be renamed${refused}`);
         return;
       }
+      borrowers.moved(dir, doomed);
       // A clone made from it since the look above wrote nothing here. Under its new name none can be made any more, so this answer holds.
       const late = await borrowers.of(doomed, dir);
       // An edit deep in the clone while the processes were listed shows only here: its state is read last.
@@ -514,7 +516,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
       if (back) {
         // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
-        stays((await putBack(doomed, dir)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
+        stays((await putBack(doomed, dir, borrowers)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
         return;
       }
       const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
