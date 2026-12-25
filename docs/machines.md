@@ -1934,6 +1934,11 @@ both times. `SandboxPool` (`awaitConfigure`) now skips its disk guard until `con
 `settle` (one without). Nothing starts on the machine before the welcome, so no check is lost. The guard reads the settings in force
 when it runs, not the copy its look took at the start (`look` in `machine/sandboxes.ts`): on beast, with many sandboxes, the
 welcome landed during a look's awaits and that look still checked 75 GB against 80 (2026-11-08 01:44:00Z).
+**daemon.json's own disk lines are not used** (w10337, lothsahn: "everything needs to be standard across all machines. If
+machines differ, it should be a setting you can change"). Until the welcome a daemon uses the standard 15 / 10 GB
+(`withStandardDiskLines`), not what an installer once wrote there: m3's still said 50, so after a restart with the portal away
+its clean-up aimed at 64 GB free (50 + a 14 GB build) in place of 30 and could take warm build caches for it. A computer that must
+differ has its line on its record in the portal (`add_machine` `disk_warn_gb`), which every welcome brings.
 
 LothDesktop, for example: `sandbox_root: "D:\work\ffsb"`, `max_sandboxes: 3`, `max_agents_per_sandbox: 2` (six
 sandbox agents in all), `max_unity: 2`.
