@@ -119,9 +119,11 @@ test('w11484: a list that did not finish is no list; a window whose process cann
 });
 
 test('w11484: real windows: listed, closed by handle, a renamed one left, its process alive', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
-  const dir = tmp(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11484-tw-'));
+  // Add-Type compiles in TEMP and, in a process that is ended, leaves its folder there: it goes with the test's own.
+  const env = { ...process.env, TEMP: dir, TMP: dir };
   const run = async (script: string) =>
-    (await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 60_000 })).stdout;
+    (await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 60_000, env })).stdout;
   // Three windows of Terminal's class, off the screen, in one process that says when WM_CLOSE took one.
   const host = path.join(dir, 'host.ps1');
   fs.writeFileSync(
@@ -144,8 +146,13 @@ public class W : NativeWindow {
 '@
 [W]::Go()`,
   );
-  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', host], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
-  t.after(() => child.kill());
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', host], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'], env });
+  const ended = new Promise((r) => child.once('close', r));
+  t.after(async () => {
+    child.kill();
+    await ended;
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
   await new Promise<void>((ok, no) => {
     child.stdout.on('data', (d) => String(d).includes('ready') && ok());
     child.on('exit', () => no(new Error('the test windows did not open')));
