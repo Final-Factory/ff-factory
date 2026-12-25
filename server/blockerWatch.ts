@@ -197,10 +197,17 @@ export const REPORTED_WAIT_MS = 3 * 24 * 3600_000;
 const STOPPED: ReadonlySet<string> = new Set(['idle', 'stopped', 'error']);
 /** w2457: how long a waited-on request's worker sits idle with nothing to wake it before the wait is flagged. */
 const DEAD_WAIT_MS = 30 * 60_000;
+/** w11371: log when a BlockerWatch tick runs longer than this, and self-recover if it stays stuck past BLOCKER_STUCK_MS. */
+export const BLOCKER_SLOW_MS = 2 * 60_000;
+export const BLOCKER_STUCK_MS = 10 * 60_000;
 
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
   private busy = false;
+  private busySince = 0;
+  private phase = '';
+  private slowLoggedAt = 0;
+  private tickGen = 0;
   private again = false;
   private readonly ciSeen = new Map<string, { at: number; state?: CiState; quiet?: number }>();
   /** w1094: since when this portal has read each pull request's checks as finished. */
@@ -480,11 +487,26 @@ export class BlockerWatch {
   /** One look at every blocked request; returns what it did, by request id (for the tests). */
   async tick(): Promise<Map<string, string>> {
     const did = new Map<string, string>();
+    const tickStart = this.now();
     if (this.busy) {
-      this.again = true;
-      return did;
+      const elapsed = tickStart - this.busySince;
+      if (elapsed >= BLOCKER_STUCK_MS) {
+        console.warn(`blocker watch: WARNING: tick stuck for ${Math.round(elapsed / 60_000)} min in ${this.phase || 'unknown'}; recovering`);
+        this.busy = false;
+      } else {
+        if (elapsed >= BLOCKER_SLOW_MS && tickStart - this.slowLoggedAt >= BLOCKER_SLOW_MS) {
+          console.log(`blocker watch: tick still running after ${Math.round(elapsed / 60_000)} min in ${this.phase || 'unknown'}`);
+          this.slowLoggedAt = tickStart;
+        }
+        this.again = true;
+        return did;
+      }
     }
+    const gen = ++this.tickGen;
     this.busy = true;
+    this.busySince = tickStart;
+    this.phase = 'start';
+    this.slowLoggedAt = 0;
     // w7753: the gates that cleared are acted on in slices: each clear resumes a worker (its wake, syncWaiting and the
     // ledger's index again), and 50 at once were one 2.8 s block at 16:41:43Z on 2026-12-02 (resumeGatedWorker > schedule).
     // w10866: and so is the rest of the look, between its steps and between requests: one stretch from the last read of
@@ -524,9 +546,12 @@ export class BlockerWatch {
       // w2433: requests Blocked on a machine offline past ledger.offlineNoticeMinutes under their workers are named to the dispatcher.
       for (const id of this.d.orchestrators.noticeLongOffline?.() ?? []) did.set(id, 'named to the dispatcher: its machine has been offline long');
       // w9701: trunk-red holds set or cleared, and held runs cancelled, before the holds are read below.
+      this.phase = 'trunkWatch';
       await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));
       // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
+      this.phase = 'ciQueue';
       await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
+      this.phase = 'blockedReads';
       const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
       // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated
       // so BlockerWatch reads their completion and merges on green immediately on this tick.
@@ -589,19 +614,44 @@ export class BlockerWatch {
           else if (g.kind === 'pr' && !pr.has(g.ref)) pr.set(g.ref, await this.prOf(g.ref, this.d.githubPerson?.(w), gateSetAt.get(g.ref.toLowerCase())));
         }
       }
-      // w7945: the CI waits a hold set aside are read too: one that finished other than cancelled (it passed or failed) or whose
-      // pull request conflicts gets its gates back now, so the verdicts below wake its worker in this look, as without a hold.
-      const heldReads = blocked.flatMap((w) => (w.ciHeld?.gates ?? []).filter((g) => g.kind === 'ci' && g.ref).map((g) => ({ w, g })));
+      // w7945 / w11371: the CI waits a hold set aside are read too: one that finished other than cancelled (it passed or failed)
+      // or whose pull request conflicts gets its gates back now, so the verdicts below wake its worker in this look, as without a hold.
+      // w11371: skip massMerged gates (already merged, waiting on trunk check), never use fastActive (30s) for held PRs, and pace
+      // uncached/stale reads across ticks so a mass-merge hold with 100+ held PRs never stalls BlockerWatch/CiQueueWatch for 10+ min.
+      this.phase = 'heldReads';
+      const heldReads = blocked.flatMap((w) => (w.ciHeld?.gates ?? []).filter((g) => g.kind === 'ci' && g.ref && !g.massMerged).map((g) => ({ w, g })));
+      let heldCiReadsLeft = Math.max(10, Math.ceil(heldReads.length / (HELD_BACKSTOP_MS / EVERY_MS)));
+      const heldFast = scaleMode === 'on' && heldReads.length <= 10;
       for (const { w, g } of heldReads) {
+        const key = ciKey(g.ref!, g.head);
+        if (ci.has(key)) continue;
+        const seen = this.ciSeen.get(key);
+        const heldBackText = scaleMode !== 'off' ? this.d.ciQueue?.isHeldBack?.(g.ref!, g.head) : undefined;
+        const interval = heldBackText ? HELD_BACKSTOP_MS : heldFast ? CI_ACTIVE_EVERY_MS : CI_EVERY_MS;
+        if (seen && this.now() - seen.at < interval) {
+          if (!health.has(g.ref!) && this.healthSeen.has(g.ref!)) health.set(g.ref!, this.healthSeen.get(g.ref!)!.state);
+          ci.set(key, seen.state);
+          continue;
+        }
+        if (heldCiReadsLeft <= 0) {
+          if (!health.has(g.ref!) && this.healthSeen.has(g.ref!)) health.set(g.ref!, this.healthSeen.get(g.ref!)!.state);
+          if (seen) ci.set(key, seen.state);
+          else if (heldBackText) ci.set(key, { done: false, text: heldBackText, queued: true, ...(g.head ? { head: g.head } : {}) });
+          continue;
+        }
+        heldCiReadsLeft--;
         if (!health.has(g.ref!)) health.set(g.ref!, await this.healthOf(g.ref!, this.d.githubPerson?.(w)));
-        if (!ci.has(ciKey(g.ref!, g.head))) ci.set(ciKey(g.ref!, g.head), await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head, scaleMode === 'on'));
+        if (!ci.has(key)) ci.set(key, await this.ciOf(g.ref!, this.d.githubPerson?.(w), health.get(g.ref!), g.head, heldFast && !heldBackText));
       }
-      // w9702: a run FF Factory's CI queue held back (cancelled while queued) or just admitted reads as waiting, not done, so
-      // its worker sleeps on; while the queue is not looking (FF Factory stopped, an error) the cancel reads as a cancel.
+      this.phase = 'judge';
+      // w9702 / w11371: a run FF Factory's CI queue or a hold cancelled reads as waiting, not done, so its worker sleeps on;
+      // while the queue is not looking (FF Factory stopped, an error) the cancel reads as a cancel. Never hide a conflict with main.
       if (this.d.ciQueue) {
         for (const [key, r] of ci) {
           const at = key.lastIndexOf('@');
           const ref = at < 0 ? key : key.slice(0, at);
+          const hl = health.get(ref);
+          if (r?.cancelled && hl?.state === 'open' && hl.conflict) continue;
           const head = (at < 0 ? undefined : key.slice(at + 1)) || r?.head;
           const text = this.d.ciQueue.hold(ref, head, r);
           if (text) ci.set(key, { done: false, text, ...(isHeldBackText(text) ? { queued: true as const } : {}), ...(r?.head ? { head: r.head } : {}) });
@@ -866,7 +916,12 @@ export class BlockerWatch {
     } catch (e) {
       console.warn(`blocker watch: ${(e as Error).message}`);
     } finally {
-      this.busy = false;
+      if (this.tickGen === gen) {
+        const took = this.now() - tickStart;
+        if (took >= BLOCKER_SLOW_MS) console.log(`blocker watch: slow tick finished in ${Math.round(took / 1000)}s`);
+        this.busy = false;
+        this.phase = '';
+      }
     }
     if (this.again) {
       this.again = false;

@@ -49,8 +49,8 @@ export interface TrunkHoldsLedger {
   ensureFlakyFix?: (c: RepoCi, brk: TrunkBreak) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
   /** w10855: raise or file one frantic fix request for a test broken on the trunk on one OS only (no hold is set for it). */
   ensureOneOsFix?: (c: RepoCi, brk: TrunkBreak, os: string) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
-  /** w11352: record a PR gate run cancelled by a trunk-red or mass-merge hold so its CI wait stays open and re-queues in normal order. */
-  recordCiCancel?: (repo: string, cancel: { ref: string; head: string; run: number; since: string; why?: string }) => void;
+  /** w11352 / w11371: record a PR gate run cancelled by a trunk-red or mass-merge hold so its CI wait stays open and re-queues in normal order. */
+  recordCiCancel?: (repo: string, cancel: { ref: string; head: string; run: number; attempt?: number; since: string; why?: string }) => void;
 }
 
 export interface TrunkWatchDeps {
@@ -767,14 +767,16 @@ export class TrunkWatch {
       for (const r of plan.pr) {
         if (pass.has(r.id) || done.has(r.id)) continue;
         done.add(r.id);
-        // w11352: record before asking GitHub to cancel, so the CI wait stays open (keeping merge_on_green and queue place)
-        // during the hold (even for in-progress runs that ran >= 5 min) and after the hold ends until the queue starts a fresh run.
+        // w11352 / w11371: record before asking GitHub to cancel, so the CI wait stays open (keeping merge_on_green and queue place)
+        // during the hold (even for in-progress runs that ran >= 5 min, waits set after cancel, or runs with empty pull_requests[])
+        // and after the hold ends until the queue starts a fresh run.
         const n = prOfRun(r);
-        if (n !== undefined && r.head_sha) {
+        if (r.head_sha) {
           this.d.ledger.recordCiCancel?.(c.repo, {
-            ref: `${c.repo}#${n}`,
+            ref: n !== undefined ? `${c.repo}#${n}` : '',
             head: r.head_sha,
             run: r.id,
+            attempt: r.run_attempt ?? 1,
             since: r.created_at ?? new Date(this.now()).toISOString(),
             why: h.id,
           });
