@@ -19,6 +19,7 @@ import path from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 const { FF_TEST_STALL_FLAG: flag, FF_TEST_STALL_DIR: dir } = process.env;
 const { readFileSync, writeSync } = fs;
+const web = path.resolve('web', 'dist'); // the page's files, in the app folder on the same disk
 const cell = new Int32Array(new SharedArrayBuffer(4));
 const heldBy = (p) => {
   try {
@@ -28,18 +29,20 @@ const heldBy = (p) => {
   }
 };
 const hold = (call, p) => {
-  if (typeof p !== 'string' || !path.resolve(p).startsWith(dir) || !heldBy(p)) return;
+  if (typeof p !== 'string' || !(path.resolve(p).startsWith(dir) || path.resolve(p).startsWith(web)) || !heldBy(p)) return;
   writeSync(2, 'held ' + (isMainThread ? 'main' : 'thread') + ' ' + call + ' ' + path.basename(p) + ' ' + (new Error().stack.split('\\n').slice(3, 12).map((l) => l.trim().replace(/file:.*\\//, '')).join(' < ')) + '\\n');
   while (heldBy(p)) Atomics.wait(cell, 0, 0, 25);
 };
 const files = new Map();
 const { openSync, closeSync } = fs;
-fs.openSync = (p, ...a) => { const fd = openSync(p, ...a); files.set(fd, p); return fd; };
+fs.openSync = (p, ...a) => { hold('open', p); const fd = openSync(p, ...a); files.set(fd, p); return fd; };
 fs.closeSync = (fd) => { const p = files.get(fd); files.delete(fd); hold('close', p); return closeSync(fd); };
-for (const call of ['renameSync', 'appendFileSync', 'writeFileSync', 'statSync', 'existsSync', 'readdirSync', 'mkdirSync', 'linkSync', 'rmSync']) {
+for (const call of ['renameSync', 'appendFileSync', 'writeFileSync', 'readFileSync', 'realpathSync', 'statSync', 'lstatSync', 'existsSync', 'readdirSync', 'mkdirSync', 'linkSync', 'rmSync']) {
   const real = fs[call];
   fs[call] = Object.assign((p, ...a) => { hold(call, p); return real(p, ...a); }, real);
 }
+const native = fs.realpathSync.native;
+fs.realpathSync.native = (p, ...a) => { hold('realpathSync.native', p); return native(p, ...a); };
 `;
 
 /** The stall lasts until the test ends it, so an answer within this, on however busy a computer, came during the stall. */
@@ -155,7 +158,7 @@ test('w11167: while a state write hangs, a cell answers its health check, its pa
     assert.fail(`${e.message}; it said:\n${cell.log().slice(-3000)}`),
   );
   // longer than the timers that look each second for request files
-  for (const end = Date.now() + 4000; Date.now() < end; await wait(200)) {
+  for (const end = Date.now() + Number(process.env.FF_STALL_MS ?? 4000); Date.now() < end; await wait(200)) {
     assert.equal((await cell.health(ANSWERED_MS)).status, 200);
     for (const p of pages) assert.equal((await cell.ask('GET', p, 'scott', undefined, ANSWERED_MS)).status, 200, p);
   }

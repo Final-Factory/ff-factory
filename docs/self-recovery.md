@@ -1248,6 +1248,24 @@ A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the cl
 Commits only the reflog names are not saved. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. A throwaway clone one of our tests left (w10985) is no work and goes with its folder: it has a remote, every remote is a path inside the same `ffa-…` folder with links followed, and every commit in it, stashes and reflogs included, is by a test's identity such as `t@t` (`server/cleanup.ts` `isTestsOwnClone`). A repository known by its config (`user.email = test@example.com`) or its folder name needs no remote, but the same commits (w10991): any commit by someone else keeps it. Clones and bare repositories in any of a clone's folders, ignored ones too, are judged as well, at any depth. One that git cannot read, a git stopped at its time limit, and a search that reaches 1,000,000 files and folders keep the clone. Unpushed work includes a commit only a linked worktree's detached HEAD names, whether or not that worktree's folder still exists, and submodules more than 4 levels down, which nobody looks at, keep the clone (w11008). Claude Code's own bare snapshots (`claude*/bash-edit-diff/<id>`, every commit by its `bash-edit-diff` identity) are no work. daemon.json `closedCloneRescueMode`: `warn`
 logs `clean-up: would save to a rescue branch and remove …`, `on` (the default) does it, `off` does neither.
 
+**Every such clone gets its turn (w11194).** The daemon keeps what it said of each clone, and when each had its turn, in
+`closed-clone-judged.json` in its own folder (`machine/cloneLedger.ts`), so a restart goes on where the last pass was. The clone whose
+last turn is longest ago goes first; a pass begins none after five minutes but always judges one, so with N clones due each is judged
+within N passes. Its age is checked again when its turn comes. An unchanged clone is passed over for six hours, but not when a running process
+named its folder: that is asked again each pass. Where GitHub did not say whether its repository is private it is three hours. This step's own marks in a clone are no change. "Unchanged" is the size and times of its refs, stashes, index, config,
+excludes and top-level files, the same for the refs of a remote that is a folder on this computer, the clone that lives off it if there is one,
+and the rules' own text. It misses an edit below the top level that touches no git file, what a network remote holds, a remote named by
+`insteadOf` or an included config, a guard that let go of it, and what a local remote's own remotes hold: all are seen after the six hours. A kept verdict only passes a clone over; right before a delete everything is checked again, first the look for clones that borrow from it, which may take minutes, then the clone itself. Renamed for its delete, the clone is asked about once more: one that borrows from it by then, or an edit made meanwhile, gets it back under its own name. After a restart in between, it gets its name back, unless a clone was made from it under the new one, and is judged anew: nothing is deleted on a mark. One whose delete had begun keeps the new name, since half a clone is of no use to its worker; its work is on the rescue branch, and the log names what is left of it. A damaged file, or one
+of another version, counts as empty. Each pass logs `clean-up: closed workers' unpushed clones: 69 found, 12 judged, …`.
+
+**A folder that cannot be listed (w11194).** A clone in it might borrow another's git objects, so while there is one no folder with a
+repository goes (w11049), and the log names it. The Python tests of a worker leave such folders in Windows temp folders, open to SYSTEM and the
+administrators only. A pass asks the file system to remove those unchanged for an hour, of no running or resumable worker, inside the workers' temp folders
+(`machine/shutFolders.ts`), whichever rule's look met them: they hold back light agent folders too. It removes only an empty folder and says so, and then no clone was in it. That a folder is no longer there proves
+nothing: it may have been moved. One that holds something stays and goes on holding the others back: each is still judged, so the log says what else keeps it, but none
+is removed, and those only it kept are judged again once every folder can be looked at. No permission is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
+rights than the parent folder gives.
+
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
 remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's
 temp folder that nothing wrote to for 24 hours (`machine/testReposAside.ts`, every OS). Test identities alone prove nothing (w10991:
@@ -2079,7 +2097,8 @@ about a second, or once the disk answers. No answer is older than 5 minutes: pas
 A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an
 edit of logins, keys, devices or account sharing starts from the file as it is now, so it never writes over what `fffctl` just wrote.
 Command-line tools and tests write in place; `FF_WRITE_THREAD=off` in the portal's environment makes the portal do so too.
-Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
+The page's files, the start's check for an earlier secret scrub and a cell's search for its updater (`server/cellUpdate.ts`) are read
+without holding it too. Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
 reports and timed runs; reading a changed file once, and a chat's transcript when it is first opened; starting an agent. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.
 
 **Loads** (`readJsonDurable`). A file is good when it is not empty, not zero bytes, parses, and passes its schema check
