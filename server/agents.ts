@@ -1042,6 +1042,7 @@ export class Agents {
       const c = machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined;
       return c?.mode === 'on' ? c.cap : undefined;
     };
+    machines.buildPaused = (ids) => Object.keys(this.builds?.pausedAmong(ids) ?? {});
     this.identity = identity;
     this.waker = new Waker(sessions, store, path.join(cfg.dataDir, 'wakes.json'));
     this.benchStops = new BenchStops({

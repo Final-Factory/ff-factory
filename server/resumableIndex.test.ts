@@ -114,7 +114,8 @@ function refPushResumable(store: Store, links: RefLinks, sentResumable: Map<stri
     const key = refResumableKey(ids, wakes, owners);
     if (sentResumable.get(id) === key) continue;
     sentResumable.set(id, key);
-    link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners }));
+    // mayReturn (w11174) is empty here: these worlds hold no standing agent, queued message or open turn (machines.test.ts has them).
+    link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, mayReturn: [] }));
   }
 }
 

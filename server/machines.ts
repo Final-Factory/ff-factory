@@ -229,7 +229,7 @@ const START_COUNT_MS = 5 * 60_000;
 export { MAIN_CLONE_NO_AGENTS };
 
 /** What a daemon was told of its resumable sessions and their check-ins, so a change is sent once (w1097, w1196). */
-const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}`;
+const resumableKey = (ids: string[], wakes: Record<string, string>, owners: Record<string, SessionOwner> = {}, ffuQueued: number[] = [], lightLimit?: number, mayReturn: string[] = []) => `${ids.join(',')}|${Object.entries(wakes).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}@${v}`).join(',')}|${JSON.stringify(owners)}${ffuQueued.length ? `|${ffuQueued.join(',')}` : ''}${lightLimit === undefined ? '' : `|light ${lightLimit}`}${mayReturn.length ? `|back ${mayReturn.join(',')}` : ''}`;
 
 
 /** Machine ids: short, lower-case, safe in a path and a LaunchAgent label. */
@@ -675,6 +675,8 @@ export class MachineManager {
   hooks?: MachineHooks;
   /** w10895: a machine's limit on light agent folders while they are retired there, for its daemon's clean-up. */
   lightLimit?: (m: Machine) => number | undefined;
+  /** w11174: those of these sessions that a coming build paused (server/buildPlans.ts). */
+  buildPaused?: (ids: string[]) => string[];
   /** The attachment store (docs/attachments.md): what daemons may fetch, granted as files are sent to their agents. */
   attachments?: AttachmentStore;
   /** `hash`: the credential hash the link authenticated with (or the portal re-issued since, register): dropRevoked compares it. */
@@ -3661,9 +3663,9 @@ export class MachineManager {
     if (late.length) sessions = [...sessions, ...late.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqNow(sid) ?? 0 }))];
     // A worker root install (w513) whose record has no pool of its own yet keeps daemon.json's until its hello says it.
     const pool = m.sandboxRoot || !m.root ? poolSettingsOf(m) : undefined;
-    const { ids: resumable, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
+    const { ids: resumable, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
-    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, machineId: m.id, maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -3680,7 +3682,22 @@ export class MachineManager {
     const owners = this.ownersOfMachine(m, index);
     const ffuQueued = this.ffuQueuedFor(m.id, index);
     const lightLimit = this.lightLimit?.(m);
-    return { ids, wakes, owners, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit) };
+    const mayReturn = this.mayReturnOf(m);
+    return { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key: resumableKey(ids, wakes, owners, ffuQueued, lightLimit, mayReturn) };
+  }
+
+  /**
+   * w11174: a machine's sessions that may start again though no open request or check-in names them: a standing agent
+   * between runs, one with a message queued, parked on its pool or not yet shown to have arrived, one a dropped daemon or
+   * a dead host cut off mid-turn, one a build paused. Its daemon ends no program of these (machine/leftovers.ts nodePass).
+   */
+  private mayReturnOf(m: Machine): string[] {
+    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...(this.cutOff.get(m.id)?.sessions ?? []), ...(this.buildPaused?.(m.sessionIds) ?? [])]);
+    const back = (id: string): boolean => {
+      const i = this.store.sessions.get(id);
+      return !!i && (i.kind === 'standing' || waiting.has(id) || this.sessions.hasQueued(id) || !!i.heldSince || (!!i.turnOpenSince && !i.stoppedOnPurpose && !['starting', 'running', 'idle'].includes(i.status)));
+    };
+    return m.sessionIds.filter(back).sort();
   }
 
   /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */
@@ -3743,10 +3760,10 @@ export class MachineManager {
       const m = this.store.machines.get(id);
       if (!m) continue;
       index ??= resumableIndex(this.store.work.values());
-      const { ids, wakes, owners, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
+      const { ids, wakes, owners, mayReturn, ffuQueued, lightLimit, key } = this.resumableNow(m, index);
       if (this.sentResumable.get(id) === key) continue;
       this.sentResumable.set(id, key);
-      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
+      link.ws.send(JSON.stringify({ type: 'resumable', sessionIds: ids, wakes, owners, mayReturn, ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) } satisfies ToDaemon));
     }
   }
 
