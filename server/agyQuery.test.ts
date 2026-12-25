@@ -441,22 +441,23 @@ test('w9251: bridgeMcp relays every worker machine tool intact and call_mcp_tool
       const lines: Record<string, unknown>[] = [];
       let buf = '';
       child.stdout.setEncoding('utf8');
+      // One reader for every wait: with one each, a reply that came in two chunks was put together twice.
+      child.stdout.on('data', (chunk: string) => {
+        buf += chunk;
+        let i: number;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (line) lines.push(JSON.parse(line) as Record<string, unknown>);
+        }
+      });
       const waitForId = (id: number) =>
         new Promise<Record<string, unknown>>((resolve, reject) => {
           const check = () => {
             const found = lines.find((m) => m.id === id);
             if (found) resolve(found);
           };
-          child.stdout.on('data', (chunk: string) => {
-            buf += chunk;
-            let i: number;
-            while ((i = buf.indexOf('\n')) >= 0) {
-              const line = buf.slice(0, i).trim();
-              buf = buf.slice(i + 1);
-              if (line) lines.push(JSON.parse(line) as Record<string, unknown>);
-            }
-            check();
-          });
+          child.stdout.on('data', check);
           child.once('error', reject);
           child.once('exit', (code) => reject(new Error(`relay exited ${code}`)));
           check();
