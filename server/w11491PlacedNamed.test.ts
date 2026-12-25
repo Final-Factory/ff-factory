@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitRun } from '../machine/lightFolders.ts';
-import { bareAndTrees, edit, MODES, put, sh, sideBySide, WOULD, type C } from './w11491PlacedTestKit.ts';
+import { UNCHECKED } from '../shared/folderState.ts';
+import { bareAndTrees, commit, edit, MODES, put, sh, sideBySide, WOULD, type C } from './w11491PlacedTestKit.ts';
 
 /** What only the further look sees: the refusal must name it. */
 const STAYS: [string, (c: C) => void, RegExp][] = [
@@ -15,6 +16,9 @@ const STAYS: [string, (c: C) => void, RegExp][] = [
   }, /its worktree at \S*w3 is not there now or could not be read/],
   ['a file in the bare repository', (c) => put(c.bare, 'notes.md'), /r\.git: file\(s\) git did not put there: notes\.md/],
   ['a file in a folder of the bare repository', (c) => put(c.bare, 'info', 'notes.md'), /r\.git: file\(s\) git did not put there: info\/notes\.md/],
+  ['a file among the packs of the bare repository', (c) => put(c.bare, 'objects', 'pack', 'notes.md'), /file\(s\) git did not put there: objects\/pack\/notes\.md/],
+  ['a file among the loose objects of the bare repository', (c) => (fs.mkdirSync(path.join(c.bare, 'objects', 'ab'), { recursive: true }), put(c.bare, 'objects', 'ab', 'notes.md')), /file\(s\) git did not put there: objects\/ab\/notes\.md/],
+  ['git-lfs files in the bare repository', (c) => fs.mkdirSync(path.join(c.bare, 'lfs')), /file\(s\) git did not put there: lfs/],
   ['a hook of its own in the bare repository', (c) => put(c.bare, 'hooks', 'pre-push'), /file\(s\) git did not put there: hooks\/pre-push/],
   ['a file in the record of a worktree', (c) => put(c.bare, 'worktrees', 'w1', 'notes.md'), /its record of the worktree w1 holds notes\.md/],
   ['a worktree outside whose record is damaged, so that git lists it no more', (c) => {
@@ -88,7 +92,8 @@ sideBySide(() => {
     for (const o of MODES) {
       assert.match(await c.refused(o, { places: async () => undefined }), /it would stay: the programs running in it could not be read/);
       assert.match(await c.refused(o, {}, () => 1), /it would stay: a program or an agent runs in it/);
-      assert.match(await c.refused(o, { borrowers: { of: async () => ({ why: 'a clone elsewhere borrows from it' }) as never } }), /it would stay: a clone elsewhere borrows from it/);
+      const walks = { of: async () => assert.fail('a line of text walked the whole install') };
+      assert.match(await c.refused(o, { borrowers: walks }), /would delete it: .*Not looked at: whether a clone elsewhere borrows from it/);
       assert.match(await c.refused(o, { checkMs: 0 }), /it would stay: the check ran out of time/);
       let asked = 0;
       const git: GitRun = async (cwd, a, env) => {
@@ -107,8 +112,8 @@ sideBySide(() => {
     let end = (): void => undefined;
     const slow = new Promise<undefined>((done) => (end = () => done(undefined)));
     t.after(() => end());
-    // The look for borrowing clones never answers. By the clock of the check, not of this test: a slow computer runs out before it.
-    assert.match(await c.refused({ over: true }, { checkMs: 20_000, borrowers: { of: () => (asked++, slow) } }), /holds what a new clone would lack .*it would stay: the check ran out of time/s);
+    // The look for programs never answers. By the clock of the check, not of this test: a slow computer runs out before it.
+    assert.match(await c.refused({ over: true }, { checkMs: 20_000, places: () => (asked++, slow) }), /holds what a new clone would lack .*it would stay: the check ran out of time/s);
     assert.ok(asked <= 1);
   });
 
@@ -116,5 +121,30 @@ sideBySide(() => {
     const c = bareAndTrees(t);
     edit(c.w1);
     assert.match(await c.refused({}), /holds work its remotes lack \(w1: 1 uncommitted or untracked file\(s\)\); nothing was deleted$/);
+  });
+
+  test('w11491: the look asks GitHub by itself, so it uses up no call of the checks that decide', async (t) => {
+    const c = bareAndTrees(t);
+    commit(c.w2, 'mine');
+    sh(c.w2, 'branch', 'mine');
+    for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
+    c.s.url = 'https://github.com/o/r.git';
+    for (const o of MODES) {
+      let [deciding, looking] = [0, 0];
+      const git = Object.assign((...a: Parameters<GitRun>) => c.git(...a), { github: async () => (deciding++, { why: 'not now' }) });
+      assert.match(await c.refused(o, { git, lookGithub: async () => (looking++, { why: 'its limit of calls was reached' }) }), /it would stay: r\.git: .*its limit of calls was reached/);
+      assert.equal(deciding, 0);
+      assert.ok(looking);
+    }
+  });
+
+  test('w11491: a folder whose state could not be read is refused in the words of before', async (t) => {
+    const c = bareAndTrees(t);
+    for (const w of [c.w1, c.w2]) sh(c.bare, 'worktree', 'remove', w);
+    const inner = path.join(c.dir, 'z1', 'inner');
+    execFileSync('git', ['clone', '-q', c.far, inner], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(inner, '.git', 'index'), 'spoilt');
+    const text = await c.refused({ over: true });
+    assert.ok(text.endsWith(UNCHECKED), text);
   });
 });

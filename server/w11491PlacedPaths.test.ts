@@ -10,7 +10,7 @@ sideBySide(() => {
     for (const o of MODES) {
       const why = await c.refused(o);
       assert.match(why, WOULD, JSON.stringify(o));
-      assert.match(why, /: w1, w2, r\.git \(bare\)\.$/);
+      assert.match(why, /: w1, w2, r\.git \(bare\)\. Not looked at: /);
       assert.match(why, /holds what a new clone would lack \(/, 'the portal reads the refusal as before');
     }
   });
