@@ -14,7 +14,7 @@ import { folderMark, unsavedItems } from './folderState.ts';
 import { GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import { startCheck } from '../server/startChecks.ts';
-import type { DaemonSandbox } from '../server/machineProtocol.ts';
+import type { DaemonSandbox, LooseFileHash, SavedLooseFile } from '../server/machineProtocol.ts';
 
 /**
  * Light agent folders (w5924, lothsahn: "FFU and agent-only work run without a game sandbox"): work that needs only an agent
@@ -758,10 +758,17 @@ function statusEntries(out: string): string[] {
  * the files outside every repository, which then are not in the answer, unless they are too many or a folder is unreadable. `over` (w10896): the
  * worker is finished, so what its runs left does not count (logs, commits whose changes are in the trunk), and what does is listed in it.
  */
-export async function onlyHere(dir: string, git: GitRun = realGit, over?: Unsaved, loose?: string[]): Promise<string[]> {
+export async function onlyHere(
+  dir: string,
+  git: GitRun = realGit,
+  over?: Unsaved,
+  loose?: string[],
+  filterLoose?: (files: string[], blind: boolean) => Promise<string[]>,
+): Promise<string[]> {
   const { repos } = scanRepos(dir);
   const found: string[] = [];
-  const { loose: files, hidden, unread: blind } = await looseFiles(dir, repos, over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5, over ? isLog : undefined);
+  const { loose: rawFiles, hidden, unread: blind } = await looseFiles(dir, repos, over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5, over ? isLog : undefined);
+  const files = filterLoose ? await filterLoose(rawFiles, !!blind) : rawFiles;
   if (over) {
     over.files = over.files.concat(hidden, files);
     if (blind) over.unchecked = true;
@@ -845,6 +852,33 @@ export function processesIn(dir: string, places: ProcPlace[], platform: NodeJS.P
   }
   const inside = (at: string | undefined) => !!at && roots.some((r) => key(at) === key(r) || key(at).startsWith(key(r) + p.sep));
   return places.filter((x) => inside(x.cwd) || inside(x.exe)).map((x) => x.pid);
+}
+
+/** w11377: refusal of a finished-worker light-folder delete, carrying hashed loose files for the portal's AttachmentStore look. */
+export class LightDeleteRefused extends Error {
+  readonly looseFiles?: LooseFileHash[];
+  readonly onlyLoose?: boolean;
+  constructor(message: string, o?: { looseFiles?: LooseFileHash[]; onlyLoose?: boolean }) {
+    super(message);
+    if (o?.looseFiles?.length) this.looseFiles = o.looseFiles;
+    if (o?.onlyLoose) this.onlyLoose = true;
+  }
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Validated map of normalized POSIX relative path -> SavedLooseFile. */
+function savedLooseMap(list: SavedLooseFile[] | undefined): Map<string, SavedLooseFile> {
+  const out = new Map<string, SavedLooseFile>();
+  if (!Array.isArray(list) || !list.length || list.length > LOOSE_FILES_MAX) return out;
+  for (const s of list) {
+    if (!s || typeof s.path !== 'string' || typeof s.id !== 'string' || typeof s.sha256 !== 'string' || !Number.isInteger(s.size) || s.size < 0) continue;
+    const rel = s.path.split('\\').join('/');
+    const sha = s.sha256.toLowerCase();
+    if (!rel || !s.id || !SHA256_HEX.test(sha)) continue;
+    out.set(rel, { path: rel, size: s.size, sha256: sha, id: s.id });
+  }
+  return out;
 }
 
 export class LightFolders {
@@ -944,7 +978,7 @@ export class LightFolders {
    * `loose` (w10897), with `retire`: files outside every repository do not refuse it when they are all there is. They are copied
    * into `to`, its one waiting worker's temp folder, before the folder is touched, and the answer names the copy. With `warn` the refusal says what would be copied.
    */
-  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; busy?: () => number } = {}): Promise<string> {
+  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; savedLoose?: SavedLooseFile[]; busy?: () => number } = {}): Promise<string> {
     const p = this.pathOf(id);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
@@ -959,7 +993,7 @@ export class LightFolders {
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.
     const mark = o.force ? undefined : ((await folderMark(p, git)) ?? (await folderMark(p, git)));
     const cleared = !!o.saved && !o.retire && mark === o.saved;
-    if (over && !cleared) await this.refuseUnsaved(id, p, git, mark);
+    const matchedLoose = over && !cleared ? await this.refuseUnsaved(id, p, git, mark, o.savedLoose) : [];
     const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, git, undefined, !!o.retire);
     if (unsaved.length) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted`);
     const lack = (what: string[]) => new Error(`delete refused: light folder ${id} holds what a new clone would lack (${what.join('; ')}); nothing was deleted`);
@@ -1028,6 +1062,29 @@ export class LightFolders {
         const now = o.busy?.() ?? 0;
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
+      if (matchedLoose.length) {
+        // w11377: re-hash every skipped loose file off the main loop just before the rename, so a file changed between the
+        // two hashes (even keeping its size and mtime) or a newly appeared loose file refuses the delete.
+        const last = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1, isLog);
+        if (last.unread || last.hidden.length || last.loose.length !== matchedLoose.length) {
+          throw new Error(`delete refused: light folder ${id} loose file(s) changed while it was checked; nothing was deleted`);
+        }
+        const rehashed = await startCheck('sweep', 'hashLoose', p, last.loose);
+        const byPath = new Map(matchedLoose.map((m) => [m.path, m]));
+        const ok =
+          rehashed.length === matchedLoose.length &&
+          rehashed.every((h) => {
+            const m = byPath.get(h.path);
+            return !!m && m.size === h.size && m.sha256 === h.sha256;
+          });
+        if (!ok) throw new Error(`delete refused: light folder ${id} loose file(s) changed while it was checked; nothing was deleted`);
+        if (relied.size) await stillListed();
+        await unchanged();
+        const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
+        if (runs && processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
+        const now = o.busy?.() ?? 0;
+        if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
+      }
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
       try {
         fs.renameSync(p, trash);
@@ -1038,7 +1095,8 @@ export class LightFolders {
       copy = undefined;
       const r = await removeTree(trash);
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
-      return `Deleted light folder ${id} (${p}).${left}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
+      const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
+      return `Deleted light folder ${id} (${p}).${left}${savedNote}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
     } finally {
       // Refused after the copy: the folder still has the files.
       if (copy) await dropCopy(copy);
@@ -1047,15 +1105,44 @@ export class LightFolders {
     }
   }
 
-  /** Throws when a finished worker's folder holds what a new clone would lack. What could not be checked now says nothing about it, so that refusal has no mark. */
-  private async refuseUnsaved(id: string, p: string, git: GitRun, mark: string | undefined): Promise<void> {
+  /** Throws when a finished worker's folder holds what a new clone would lack. What could not be checked now says nothing about it, so that refusal has no mark. Returns the loose files skipped on the strength of `savedLoose`. */
+  private async refuseUnsaved(id: string, p: string, git: GitRun, mark: string | undefined, savedLoose?: SavedLooseFile[]): Promise<SavedLooseFile[]> {
     const found: Unsaved = { files: [], commits: [], commitCount: 0, made: [] };
-    const why = [...(await unsavedWork(p, git, found)), ...(await onlyHere(p, git, found))];
-    if (!why.length) return;
+    const savedByPath = savedLooseMap(savedLoose);
+    let rawLooseCount = 0;
+    let rawHashed: LooseFileHash[] = [];
+    const matched: SavedLooseFile[] = [];
+    const repoWhy = await unsavedWork(p, git, found);
+    const onlyWhy = await onlyHere(p, git, found, undefined, async (files, blind) => {
+      rawLooseCount = files.length;
+      if (blind || !files.length || files.length > LOOSE_FILES_MAX) return files;
+      rawHashed = await startCheck('sweep', 'hashLoose', p, files);
+      if (!savedByPath.size || !rawHashed.length) return files;
+      const matchedPaths = new Set<string>();
+      for (const h of rawHashed) {
+        const s = savedByPath.get(h.path);
+        if (s && s.size === h.size && s.sha256 === h.sha256) {
+          matched.push({ path: h.path, size: h.size, sha256: h.sha256, id: s.id });
+          matchedPaths.add(h.path);
+        }
+      }
+      return files.filter((f) => !matchedPaths.has(f.split(path.sep).join('/')));
+    });
+    const why = [...repoWhy, ...onlyWhy];
+    if (!why.length) return matched;
     const text = `delete refused: light folder ${id} holds what a new clone would lack (${why.join('; ')}); `;
     // As many as there are findings: all that is unsaved is commits, and each repository's are dated.
     const made = found.made.length === why.length ? { from: Math.min(...found.made.map((m) => m.from)), to: Math.max(...found.made.map((m) => m.to)) } : undefined;
-    throw new Error(found.unchecked || !mark ? `${text}${UNCHECKED}` : withFolderState(`${text}nothing was deleted`, { mark, items: unsavedItems(p, found, why), ...(made ? { made } : {}) }));
+    const msg = found.unchecked || !mark ? `${text}${UNCHECKED}` : withFolderState(`${text}nothing was deleted`, { mark, items: unsavedItems(p, found, why), ...(made ? { made } : {}) });
+    const onlyLoose =
+      !savedByPath.size &&
+      !found.unchecked &&
+      repoWhy.length === 0 &&
+      onlyWhy.length === 1 &&
+      rawLooseCount > 0 &&
+      rawHashed.length === rawLooseCount &&
+      onlyWhy[0]!.startsWith('file(s) outside any repository:');
+    throw new LightDeleteRefused(msg, !savedByPath.size && rawHashed.length ? { looseFiles: rawHashed, onlyLoose } : undefined);
   }
 
   /** Whether light folder `id` is on disk; undefined: the folder they are in cannot be read now. */

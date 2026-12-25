@@ -459,6 +459,12 @@ export interface Config {
    */
   folderSaves?: 'off' | 'warn' | 'on';
   /**
+   * w11377 (server/looseAttachments.ts): "warn" (unset) logs when a finished worker's light folder holds loose files whose
+   * bytes are already in the portal's AttachmentStore without deleting; "on" treats them as saved (daemon re-hashes before
+   * rename, portal touches the matched attachment records); "off" disables it at once (the way back). Read live.
+   */
+  looseAttachments?: 'off' | 'warn' | 'on';
+  /**
    * w6050 (server/tmpWriteFence.ts): a worker's shell write into /tmp, /var/tmp, /private/tmp, /var/folders or a Windows
    * system temp folder outside its own folders. "on" (unset) refuses it in the PreToolUse guard; "warn" only notes it after
    * it ran (the w6008 stage: the recovery switch). Read when a worker's process starts, so a change reaches each worker at its

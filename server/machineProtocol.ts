@@ -316,6 +316,20 @@ export type SignalPos = { host: string; at: number };
 /** The refusal of unity and switch on a machine's main clone, by the portal and by the daemon (w536). */
 export const MAIN_CLONE_NO_AGENTS = "a machine's main clone takes no agents (w536): give a sandbox";
 
+/** w11377: a loose file outside any repository in a light agent folder, hashed off the daemon's main loop. */
+export interface LooseFileHash {
+  /** POSIX-style relative path inside the light folder. */
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+/** w11377: a loose file whose bytes the portal verified in its AttachmentStore (record + blob of that size, non-player). */
+export interface SavedLooseFile extends LooseFileHash {
+  /** Attachment id in the portal's store, for the answer and log. */
+  id: string;
+}
+
 export type ToDaemon =
   /**
    * w7002, enforce: the portal's values for the machine config file's portal section (a person changed them on the portal,
@@ -379,7 +393,7 @@ export type ToDaemon =
    * comes in `sandboxes` snapshots), delete (returns when it is gone), log (the tail of its editor log).
    */
   | { type: 'sandbox'; id: string; op: 'create'; sandbox: string; branch: string; base: string; seedLibrary: boolean; startUnity: boolean }
-  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string; /** w10897: with `retire`, files outside every repository are copied to the temp folder of this one waiting worker ("warn": the refusal says so). An older daemon ignores both and refuses. */ looseFor?: string; loose?: 'warn' | 'on' }
+  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string; /** w10897: with `retire`, files outside every repository are copied to the temp folder of this one waiting worker ("warn": the refusal says so). An older daemon ignores both and refuses. */ looseFor?: string; loose?: 'warn' | 'on'; /** w11377: with `over`, loose files whose bytes are already in the portal's AttachmentStore; the daemon re-hashes before deleting and skips only exact matches. An older daemon ignores it and keeps the folder. */ savedLoose?: SavedLooseFile[] }
   | { type: 'sandbox'; id: string; op: 'log'; sandbox: string; lines: number }
   /**
    * Protocol 6: take a worktree that already exists into the pool as it is (the host migration): nothing on disk is
@@ -748,7 +762,7 @@ export type FromDaemon =
   | { type: 'unity_event'; text: string; restarted: boolean; sandbox?: string }
   /** Every sandbox of the machine, whenever one changes (protocol 5): a full snapshot, at most maxSandboxes entries. */
   | { type: 'sandboxes'; list: DaemonSandbox[]; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
-  | { type: 'sandbox_result'; id: string; ok: boolean; text: string }
+  | { type: 'sandbox_result'; id: string; ok: boolean; text: string; /** w11377: loose files outside any repository in a refused finished-worker light-folder delete. An older portal ignores it. */ looseFiles?: LooseFileHash[]; /** w11377: true when those hashed loose files are the only reason the folder was kept. */ onlyLoose?: boolean }
   /** The sandbox pool did something the orchestrator should hear of (the disk guard, an idle editor stopped). */
   | { type: 'sandbox_event'; text: string; sandbox?: string; checkpoint?: boolean }
   /**

@@ -329,7 +329,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
 // w11336 (no bump): `gh_merge` removed (pair testing retired). An older daemon still sending `gh_merge` gets "not available to
 // this session" and fails open so merges proceed as before; an older portal never receives it from a new daemon.
-const DECIDED = { protocol: 9, fingerprint: '54182efb559f8347' };
+// w11377 (no bump): optional `savedLoose` on `sandbox` delete (portal to daemon) and optional `looseFiles`/`onlyLoose` on
+// `sandbox_result` (daemon to portal). An older daemon omits `looseFiles` and ignores `savedLoose` (keeping the folder); an
+// older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
+const DECIDED = { protocol: 9, fingerprint: 'cca8ccad309f2b38' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

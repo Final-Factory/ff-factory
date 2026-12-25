@@ -64,6 +64,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciFreshRecheckMax: 1,
   lightFolderCap: { machines: { lothdesktop: 20 } },
   folderSaves: 'warn',
+  looseAttachments: 'on',
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',
   'machines.githubFromVault': true,

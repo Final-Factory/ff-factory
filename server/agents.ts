@@ -40,6 +40,7 @@ import { agentState, agentStateText, holdsItsPlace, holdsSandbox, sortAgents, so
 import { idleClosedPart } from './liveIdle.ts';
 import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressure } from './priorityReclaim.ts';
 import { FolderSaves } from './folderSaves.ts';
+import { dropLightWithAttachments } from './looseAttachments.ts';
 import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, neverRan, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
 import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
@@ -1269,10 +1270,18 @@ export class Agents {
       },
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
-      dropLight: (id, sb) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb)),
+      dropLight: (id, sb) =>
+        dropLightWithAttachments({
+          machineId: id,
+          folder: sb,
+          mode: () => this.cfg.looseAttachments,
+          attachments: this.attachments,
+          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose),
+        }),
       lightSaving: () => this.folderSaves.standings(),
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,
+      looseAttachments: () => this.cfg.looseAttachments,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),
       retireLight: (id, sb, loose) => machines.deleteLightFolder(id, sb, false, true, undefined, loose),
       soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),

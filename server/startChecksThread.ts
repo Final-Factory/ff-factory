@@ -6,7 +6,7 @@ import { saveGhAppTokens } from '../machine/ghApp.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
 import { winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
-import { looseState } from '../machine/looseCopy.ts';
+import { hashLoose, looseState } from '../machine/looseCopy.ts';
 import { sameFolder, trulyWithin, workerFolders } from '../machine/pausedClones.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
@@ -58,6 +58,7 @@ const CHECKS = {
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),
   looseState,
+  hashLoose,
   saveGhAppTokens,
   winHelperPrograms,
   winHelperFlags,

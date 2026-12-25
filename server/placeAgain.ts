@@ -23,6 +23,7 @@
  * 2026-10-07 with the CLI 2.1.292 and the Agent SDK's 2.1.284) and its next message says where it is now.
  */
 import { lightNumber, RETIRED_HELD, type LightCapMode } from './lightCap.ts';
+import { looseAttachmentsMode } from './looseAttachments.ts';
 import { kindBarOf, settingSays, workBarsOf, type WorkBar } from '../shared/workSettings.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
@@ -558,6 +559,8 @@ export interface PlaceAgainDeps {
   lightUnsaved?: (machineId: string, sb: MachineSandbox, why: string) => { why: string; soon?: true; person?: boolean };
   /** w6993: config lightSweepLeft, read live (lightSweepLeftMode; unset is "on", w7077). */
   lightSweepLeft?: () => unknown;
+  /** w11377: config looseAttachments, read live (looseAttachmentsMode; unset is "warn"). */
+  looseAttachments?: () => unknown;
   /** w10659: the computer's limit on light folders (server/lightCap.ts), or undefined where its daemon cannot retire one. */
   lightCap?: (m: Machine) => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined;
   /** w10897: when the oldest message that waits for this worker was queued (ms). */
@@ -690,6 +693,8 @@ export class PlaceAgain {
   /** w5924: light agent folders being deleted, and when a delete was refused (unpushed work), by "<machine>/<folder>". */
   private readonly dropping = new Set<string>();
   private readonly dropRefused = new Map<string, LightRefusal>();
+  /** w11377: last observed looseAttachments mode; a live change clears dropRefused so kept folders are checked again at once. */
+  private lastLooseAttachments?: string;
   /** w10896: the cleared state each light folder was last asked to go in, so one refused for another reason waits LIGHT_RETRY_MS as ever. */
   private readonly clearedTried = new Map<string, string>();
   /** w6993: the light folders (machine/id@createdAt) lightSweepLeft "warn" has journalled as ones "on" would delete. */
@@ -1398,6 +1403,11 @@ export class PlaceAgain {
   private lightSweep(did: string[]) {
     if (!this.d.dropLight || !this.d.machines) return;
     const now = this.now();
+    if (this.d.looseAttachments) {
+      const lam = looseAttachmentsMode(this.d.looseAttachments());
+      if (this.lastLooseAttachments && this.lastLooseAttachments !== lam) this.dropRefused.clear();
+      this.lastLooseAttachments = lam;
+    }
     // w6769: the store's sessions grouped by machine and folder once, in store order: a copy and filter of every session per
     // light folder was the release pass's largest own time (lightSweep 21 s of its 267 s of blocks, 05-12Z on 2026-11-28).
     // Nothing below moves a session to another machine or folder, so the groups hold for the whole sweep.
@@ -1451,9 +1461,10 @@ export class PlaceAgain {
         did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
         const p = this.d
           .dropLight(m.id, sb.id)
-          .then(() => {
+          .then((text) => {
             this.dropRefused.delete(key);
-            console.log(`place again: deleted the light agent folder ${key}`);
+            const note = typeof text === 'string' && text.includes('Loose file(s) already in attachment store:') ? ` (${text.slice(text.indexOf('Loose file(s) already in attachment store:'))})` : '';
+            console.log(`place again: deleted the light agent folder ${key}${note}`);
           })
           .catch((e) => {
             let kept: { why: string; soon?: true; person?: boolean } | undefined;
