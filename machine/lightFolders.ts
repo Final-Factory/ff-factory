@@ -147,11 +147,11 @@ async function textRefs(repo: string, git: GitRun): Promise<TextRef[] | undefine
 }
 
 /**
- * The commits `repo`'s own refs, its HEAD and the HEADs of its linked worktrees lead to, or undefined when one cannot be read. `for-each-ref`
+ * The newest first: the commits `repo`'s own refs, its HEAD and the HEADs of its linked worktrees lead to, or undefined when one cannot be read. `for-each-ref`
  * will not do: it passes over a ref whose file a crash left empty, and knows no worktree's detached HEAD (w11285).
  */
 async function ownCommits(repo: string, git: GitRun): Promise<string[] | undefined> {
-  const r = await git(repo, ['rev-list', '--no-walk', ...NOT_OWN.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all']);
+  const r = await git(repo, ['rev-list', '--no-walk', ...NOT_OWN.map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all'], { GIT_REF_PARANOIA: '1' });
   return r.code === 0 ? lines(r.stdout) : undefined;
 }
 
@@ -480,9 +480,10 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], o
       else if (a.why) doubt = `GitHub could not be asked: ${a.why}`;
     }
     if (await accounted(known)) return undefined;
+    // `mine` has the newest first, and one that is saved answers for those below it.
     // GitHub says whether a branch holds a commit, where a shallow clone could tell only from history it lacks.
     if (!doubt) {
-      const asked = await savedOnGithub(repo, git, [...mine].reverse(), known, there);
+      const asked = await savedOnGithub(repo, git, mine, known, there);
       known.unshift(...asked.saved);
       if (asked.saved.length && (await accounted(known))) return undefined;
       doubt = asked.why;
