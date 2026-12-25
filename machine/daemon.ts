@@ -3749,7 +3749,7 @@ export class Daemon {
 
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
-    return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id);
+    return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.hostSessions.get(id)?.hostRunning;
   }
 
   /**

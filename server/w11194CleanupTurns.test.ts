@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Borrowers, gitWalk } from './borrowers.ts';
-import { CLOSED_CLONE_MS, SAVED_MARK, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
+import { CLOSED_CLONE_MS, passLine, putBackClones, sweepClosedClones, type ClosedClonesDeps, type ClosedClonesPass } from '../machine/closedCloneRescue.ts';
+import { SAVED_MARK } from './renameAway.ts';
 import { CloneLedger, VERDICT_MS } from '../machine/cloneLedger.ts';
 import { SHUT_MS, clearShut, shutHelper } from '../machine/shutFolders.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
@@ -323,6 +324,40 @@ test('w11194: a clone whose daemon stopped after the rename, or edited just befo
   const p = await w.pass({ isPrivate: async () => true, lfs: async () => true, rescue: async (dir) => pushed(dir), user: async () => (++asks === 2 && fs.writeFileSync(deep, 'an hour of work'), undefined) });
   assert.deepEqual([asks, p.removed], [2, 0], w.log.join('\n'));
   assert.equal(fs.readFileSync(deep, 'utf8'), 'an hour of work');
+});
+
+test('w11194: a lender stays for a borrower that waits under the name of a cut-short delete, and a worker never gets half a clone', async (t) => {
+  const w = world(t, ['a']);
+  const a = w.clones[0]!;
+  const b = path.join(w.session, 'b');
+  const doomed = `${b}.ffclean-1`;
+  const push = { isPrivate: async () => true, lfs: async () => true, rescue: async (dir: string) => pushed(dir) };
+  git(w.session, 'clone', '-q', '--shared', a, b);
+  fs.writeFileSync(path.join(b, '.git', SAVED_MARK), '');
+  fs.renameSync(b, doomed);
+  fs.mkdirSync(b); // its name is taken
+  await w.pass(push);
+  assert.ok(fs.existsSync(a), w.log.join('\n'));
+  git(doomed, 'cat-file', '-e', 'HEAD');
+  fs.rmSync(doomed, { recursive: true, force: true, maxRetries: 5 });
+  // Its worker starts while the pass takes its last look: it waits for the pass, which goes on to the delete.
+  const borrowers = new Borrowers({ roots: () => [w.install] });
+  const of = borrowers.of.bind(borrowers);
+  const order: string[] = [];
+  let back: Promise<void> | undefined;
+  borrowers.of = async (p, was) => {
+    if (was) {
+      back = putBackClones(w.session, new Borrowers({ roots: () => [w.install] }), (l) => order.push(l)).then(() => void order.push('started'));
+      await new Promise((r) => setTimeout(r, 1500));
+      order.push('looked');
+    }
+    return of(p, was);
+  };
+  const p = await w.pass({ ...push, borrowers });
+  await back;
+  assert.equal(p.removed, 1, w.log.join('\n'));
+  assert.deepEqual(order, ['looked', 'started']);
+  assert.ok(!fs.existsSync(a));
 });
 
 test('w11194: a refused push is not tried again on every pass, and a lender goes once its borrower went', async (t) => {

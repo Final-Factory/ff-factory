@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { norm } from './cleanup.ts';
 import { guardedMediaFolder } from './homeWalk.ts';
-import { hasCleanSuffix } from './renameAway.ts';
+import { goesAway } from './renameAway.ts';
 
 /**
  * w11049: a clone made with `git clone --shared` or `--reference` keeps no copy of the objects it borrows
@@ -226,7 +226,7 @@ export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: nu
     for (const n of names) {
       const p = path.join(dir, n.name);
       if (o.links && n.isSymbolicLink() && path.basename(dir) !== '.bin') await timed(follow(p), 5000).catch(() => {}); // outside the install folder: what can be seen of it
-      if (left > 0 && n.isDirectory() && n.name !== '.git' && !goingAwayName(n.name) && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push([p, left - 1]);
+      if (left > 0 && n.isDirectory() && n.name !== '.git' && !goingAway(p) && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push([p, left - 1]);
     }
   };
   const asked = new Set<string>();
@@ -271,9 +271,15 @@ const FRESH_DEPTH = 7;
 
 /** Claude Code's own copy of a file edit, for its diff view: it holds no work, and goes with its worker's temp folder. */
 const EDIT_DIFF = /[\\/]claude-[^\\/]+[\\/]bash-edit-diff[\\/][^\\/]+$/i;
-const goingAwayName = (name: string) => hasCleanSuffix(name) || /^\.trash-agent\d+-\d+$/.test(name);
+const goingAway = (p: string) => goesAway(p) || /^\.trash-agent\d+-\d+$/.test(path.basename(p));
 /** Being removed already, itself or a folder it is in, or a copy for a diff view: what it borrows need not stay for it. */
-export const needsNothing = (p: string) => EDIT_DIFF.test(p) || p.split(/[\\/]/).some(goingAwayName);
+export function needsNothing(p: string): boolean {
+  if (EDIT_DIFF.test(p)) return true;
+  for (let d = p; ; d = path.dirname(d)) {
+    if (goingAway(d)) return true;
+    if (path.dirname(d) === d) return false;
+  }
+}
 
 export interface Borrowed {
   why: string;

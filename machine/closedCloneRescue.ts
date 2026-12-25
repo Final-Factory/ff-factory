@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
-import { hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
+import { SAVED_MARK, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { clonesIn } from './moveRescue.ts';
 import { CLONE_NOTE, cloneGit, lastUsed, filterWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
@@ -146,9 +146,15 @@ async function undoRename(doomed: string, borrowers: Borrowers): Promise<string 
   return (await putBack(doomed, withoutCleanSuffix(doomed))) ? undefined : 'it could not be given its own name back';
 }
 
+/** The clones a pass of this daemon renamed and has not settled yet, each under its own name. */
+const settling = new Map<string, Promise<void>>();
+
 /** Gives the clones in a worker's folder `temp` their names back when a pass stopped in the middle of their delete. */
 export async function putBackClones(temp: string, borrowers: Borrowers, log: (line: string) => void): Promise<void> {
   for (const dir of await clonesIn(temp)) {
+    if (!cutShort(dir)) continue;
+    // A pass is at it now: it puts the clone back itself, or has begun its delete, and half of one is not given back.
+    await settling.get(norm(withoutCleanSuffix(dir)));
     if (!cutShort(dir)) continue;
     const why = await undoRename(dir, borrowers);
     log(`${dir}, renamed for its delete, ${why ? `keeps that name: ${why}` : 'has its own name again'}`);
@@ -177,8 +183,6 @@ async function wouldMiss(dir: string, session: string, lfs: (dir: string) => Pro
   return fs.existsSync(objects) && fs.readdirSync(objects).length && !(await lfs(dir)) ? 'it holds LFS files, and git-lfs does not run here to push them' : undefined;
 }
 
-/** Left in a clone's git folder once its work is pushed, right before its delete: a delete cut short is finished by a later pass. */
-export const SAVED_MARK = 'ff-work-saved';
 /** w11177: in a clone's git folder once GitHub refused its work for good: the hash of the cloneState it refused. */
 export const REFUSED_MARK = 'ff-rescue-refused';
 const stateHash = (state: string) => createHash('sha256').update(state).digest('hex');
@@ -294,7 +298,11 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           if (!why) ledger.begin(withoutCleanSuffix(dir), now());
           continue;
         }
-        if (norm(dir) === norm(session) || hasCleanSuffix(dir)) continue;
+        if (norm(dir) === norm(session)) continue;
+        if (hasCleanSuffix(dir)) {
+          d.log(`the closed worker's clone ${dir}, what is left of a delete, is not judged here: the closed workers' own rule takes it`);
+          continue;
+        }
         p.clones++;
         const used = lastUsed(dir);
         const item = { dir, session, since: ledger.turn(dir, now()) ?? used };
@@ -485,29 +493,36 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       stays(why, { again: true });
       return;
     }
-    writeMark(dir, SAVED_MARK); // nothing between the checks above and the rename
-    let refused = '';
-    const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
-    if (doomed === dir) {
-      fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
-      await stamp.again(unchanged1);
-      stays(`it could not be renamed${refused}`);
-      return;
+    let settled = () => {};
+    settling.set(norm(dir), new Promise<void>((go) => (settled = go)));
+    try {
+      writeMark(dir, SAVED_MARK); // nothing between the checks above and the rename
+      let refused = '';
+      const doomed = await renameAway(dir).catch((e) => ((refused = ` (${reason(e)})`), dir));
+      if (doomed === dir) {
+        fs.rmSync(path.join(dir, '.git', SAVED_MARK), { force: true });
+        await stamp.again(unchanged1);
+        stays(`it could not be renamed${refused}`);
+        return;
+      }
+      // A clone made from it since the look above wrote nothing here. Under its new name none can be made any more, so this answer holds.
+      const late = await borrowers.of(doomed, dir);
+      // An edit deep in the clone while the processes were listed shows only here.
+      // One git at a time: one still running in the clone would refuse the rename back.
+      const edited = late ? undefined : await cloneState(doomed).then((s) => (s === state ? ignoredWhy(doomed) : 'it was used while its work was saved')).catch(reason);
+      const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
+      if (back) {
+        // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
+        stays((await putBack(doomed, dir)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
+        return;
+      }
+      const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
+      d.log(`removing ${what}; its work is on ${refs}`);
+      await removeTree(doomed);
+      done.push({ dir, bytes });
+    } finally {
+      settling.delete(norm(dir));
+      settled();
     }
-    // A clone made from it since the look above wrote nothing here. Under its new name none can be made any more, so this answer holds.
-    const late = await borrowers.of(doomed, dir);
-    // An edit deep in the clone while the processes were listed shows only here.
-    // One git at a time: one still running in the clone would refuse the rename back.
-    const edited = late ? undefined : await cloneState(doomed).then((s) => (s === state ? ignoredWhy(doomed) : 'it was used while its work was saved')).catch(reason);
-    const back = late?.why ?? edited ?? (d.still(session) ? undefined : 'its worker was resumed');
-    if (back) {
-      // One that cannot be put back now is by the next pass, or when its worker starts: nothing deletes it on its mark.
-      stays((await putBack(doomed, dir)) ? back : `${back}; it could not be given its own name back yet: ${doomed}`, { again: true });
-      return;
-    }
-    const refs = r.rescue ? [r.rescue.ref, ...(r.rescue.extra ?? []).map((x) => x.ref)].join(', ') : 'its remote, which has all of it';
-    d.log(`removing ${what}; its work is on ${refs}`);
-    await removeTree(doomed);
-    done.push({ dir, bytes });
   }
 }
