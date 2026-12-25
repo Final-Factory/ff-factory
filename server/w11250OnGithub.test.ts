@@ -565,7 +565,8 @@ const count = (ran: string[][], what: string) => ran.filter((a) => a.includes(wh
 test('w11250: a bare clone with many branches deleted on its remote is checked once for all its worktrees, in few calls', async (t) => {
   const c = bareClone(t);
   await assert.rejects(c.remove(), (e: Error) => /repositories inside others or in build output: r\.git/.test(e.message) && !/commit\(s\)/.test(e.message) && !e.message.includes(UNCHECKED));
-  assert.equal(count(c.ran, 'ls-remote'), 1);
+  assert.equal(c.ran.filter((a) => a[0] === 'ls-remote' && a[1] === '--symref').length, 1, 'one check for all worktrees');
+  assert.equal(count(c.ran, 'ls-remote'), 2, 'and the warn-only look (w11491) asks once whether the tips are still listed, as a delete would');
   assert.ok(count(c.ran, 'for-each-ref') < 12, `${count(c.ran, 'for-each-ref')} for-each-ref`);
   assert.equal(count(c.ran, 'merge-tree'), 60, 'only the squashed ones are compared');
 });

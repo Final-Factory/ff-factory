@@ -217,6 +217,8 @@ import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreake
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
 import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
+import { TerminalWindowsPass } from './terminalWindows.ts';
+import { daemonTempDir } from './daemonTemp.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
@@ -727,6 +729,11 @@ export interface DaemonConfig {
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
   /** w11317: daemon.json `openConsoleMode`, Windows: 'end' (default, reap proven orphans), 'log' (log-only dry run), or 'off'. */
   openConsoleMode?: 'off' | 'log' | 'end';
+  /**
+   * w11484: daemon.json `terminalWindowsMode`, Windows: what to do with a Windows Terminal window proven left open by one of our
+   * CI runners (machine/terminalWindows.ts). 'log' (default): only say what it would close; 'end': close it; 'off'.
+   */
+  terminalWindowsMode?: 'off' | 'log' | 'end';
   /**
    * w11265: daemon.json `testReposAsideMode`, every OS: what a clean-up pass does with a throwaway test repository that has no remote,
    * in the temp folder of a worker whose requests all closed (machine/testReposAside.ts). on (the default): move it
@@ -1969,6 +1976,9 @@ export class Daemon {
       personPlay: () => this.personSettings.enabled,
       nodeOrphans: () => nodeOrphanMode(process.env.FF_NODE_ORPHANS),
       openConsoleMode: () => cfg.openConsoleMode ?? 'end',
+      ...(real && platform === 'win32' && cfg.root
+        ? { terminalWindows: new TerminalWindowsPass({ root: cfg.root, tempDir: daemonTempDir(cfg.root), mode: () => cfg.terminalWindowsMode ?? 'log', log: (line) => log(line) }) }
+        : {}),
       strictEnvOf: (pids, unread) => readEnvs(platform, pids, { unread, owner: true }),
       ...(real ? { freshProcs: () => realUnityDeps(platform).procs() } : {}),
       ciMarks: (pids) => readCiMarks(platform, pids, (want, unread) => readEnvs(platform, want, { ci: true, unread })),
