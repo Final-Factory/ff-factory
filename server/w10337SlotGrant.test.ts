@@ -1,0 +1,135 @@
+import { NOW, at, own, world, type Owners } from './ffuSlotsTestKit.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Daemon } from '../machine/daemon.ts';
+import { ffuSlotMain, readSlotState, releaseSlot, slotsReport, takeSlot } from '../machine/ffuSlots.ts';
+import type { WorkItem } from '../shared/types.ts';
+import type { CleanupFacts } from './cleanupFolders.ts';
+import { ffuSlotLine } from './ffuSlotsView.ts';
+import { ownersOf } from './resumable.ts';
+
+/**
+ * w10337: on m3 (2026-12-25) two ffu slots stayed empty for an hour with five workers in line. The portal woke one worker for a
+ * slot; the daemon's own line put the workers still asleep before it, which cannot take a slot, until the grant ran out.
+ */
+
+const MIN = 60_000;
+const iso = (min: number) => new Date(NOW + min * MIN).toISOString();
+const sleeps = (since: number, granted = false, priority?: string): Owners[string] => ({
+  requests: [{ id: 'w1', status: granted ? 'active' : 'blocked', with: true, ...(priority ? { priority } : {}) }] as Owners[string]['requests'],
+  slotWait: iso(since),
+  ...(granted ? { slotGranted: true as const } : {}),
+});
+const LIVE = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'];
+
+/** aaaa1111 held the only slot; bbbb2222 (1 min) and cccc3333 (2 min) were refused and sleep; it is released at 40 min. */
+function line(t: { after: (fn: () => void) => void }, bPriority?: string) {
+  const { root, remote } = world(t);
+  const awake: Owners = Object.fromEntries(LIVE.map((s) => [s, own('active')]));
+  const asleep: Owners = { ...awake, bbbb2222: sleeps(1, false, bPriority), cccc3333: sleeps(2) };
+  const granted: Owners = { ...asleep, cccc3333: sleeps(2, true) };
+  const as = (s: string, min: number, owners: Owners) => at(root, s, NOW + min * MIN, { live: LIVE, owners });
+  takeSlot(as('aaaa1111', 0, awake), { remote });
+  assert.equal(ffuSlotMain(['take'], as('bbbb2222', 1, awake)), 4);
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 2, awake)), 4);
+  releaseSlot(as('aaaa1111', 40, asleep));
+  return { root, as, awake, asleep, granted };
+}
+
+for (const priority of [undefined, 'urgent'])
+  test(`w10337: a worker resumed for a free slot takes it past an older ${priority ?? 'normal'} worker still asleep`, (t) => {
+    const { root, as, asleep, granted } = line(t, priority);
+    assert.equal(ffuSlotMain(['take'], as('cccc3333', 41, asleep)), 4, 'not resumed for it: the sleeper before it goes first');
+    const c = as('cccc3333', 45, granted);
+    assert.equal(ffuSlotMain(['take'], c), 0, c.said.join(''));
+    assert.deepEqual(readSlotState(root).waiters?.map((w) => [w.session, w.since]), [['bbbb2222', iso(1)]], 'the sleeper keeps its place');
+  });
+
+test('w10337: a worker that asks now and is before it still goes first, and one that comes later waits', (t) => {
+  const { as, asleep, granted } = line(t);
+  const urgent = { ...granted, dddd4444: { requests: [{ id: 'w4', status: 'active', with: true, priority: 'urgent' }] } as Owners[string] };
+  assert.equal(ffuSlotMain(['take'], as('dddd4444', 41, asleep)), 4, 'a later normal worker');
+  assert.equal(ffuSlotMain(['take'], as('dddd4444', 42, granted)), 4, 'behind the resumed one too');
+  assert.equal(ffuSlotMain(['take'], as('cccc3333', 43, urgent)), 4, 'an urgent worker asking now keeps strict priority (w8597)');
+});
+
+test('w10337: a lost link or old facts (a daemon restart) cost no sleeping worker its place', (t) => {
+  for (const lose of [{ connected: false }, { at: iso(20) }]) {
+    const { root, as, asleep } = line(t);
+    const d = as('dddd4444', 41, asleep);
+    Object.assign(d.facts!, lose);
+    assert.equal(ffuSlotMain(['take'], d), 0, 'a slot is never held back on it');
+    assert.deepEqual(readSlotState(root).waiters?.map((w) => [w.session, w.since]), [['bbbb2222', iso(1)], ['cccc3333', iso(2)]]);
+    const e = as('aaaa1111', 42, asleep);
+    Object.assign(e.facts!, lose);
+    assert.equal(ffuSlotMain(['take'], e), 4);
+    assert.deepEqual(readSlotState(root).waiters?.map((w) => w.session).sort(), ['aaaa1111', 'bbbb2222', 'cccc3333'], 'a refusal keeps them too');
+    // One of them looks itself while the link is still lost: one entry, with its own first asking.
+    const b = as('bbbb2222', 43, asleep);
+    Object.assign(b.facts!, lose);
+    assert.equal(ffuSlotMain(['take'], b), 4);
+    assert.deepEqual(readSlotState(root).waiters?.filter((w) => w.session === 'bbbb2222').map((w) => w.since), [iso(1)]);
+  }
+});
+
+test('w10337: a worker dropped from the line comes back at the time the portal says it went to sleep', (t) => {
+  const { root, as, awake, asleep } = line(t);
+  takeSlot(as('aaaa1111', 41, awake), {}); // the wait is over by these facts, so the line forgets both
+  assert.equal(readSlotState(root).waiters, undefined);
+  fs.rmSync(path.join(root, 'ffu-sandboxes', '.line-seen'), { recursive: true, force: true });
+  assert.equal(ffuSlotMain(['take'], as('dddd4444', 42, asleep)), 4);
+  assert.equal(ffuSlotMain(['take'], as('bbbb2222', 43, asleep)), 4);
+  assert.equal(readSlotState(root).waiters?.find((w) => w.session === 'bbbb2222')?.since, iso(1));
+});
+
+test('w10337: the slot list and the report say when a released slot would be refused', (t) => {
+  const { as, awake, asleep, granted } = line(t);
+  const said = (owners: Owners, change = {}) => {
+    const d = Object.assign(as('', 41, owners), change);
+    const [slot] = slotsReport(d).slots;
+    assert.equal(ffuSlotMain(['list'], d), 0);
+    assert.ok(d.out.join('').includes(slot.why!), 'the list prints the same');
+    return { slot, text: ffuSlotLine('m3', slot, () => undefined, NOW + 41 * MIN) };
+  };
+  const line1 = said(asleep);
+  assert.equal(line1.slot.waits, 'line');
+  assert.equal(line1.slot.free, true, 'placement reads the slot as before');
+  assert.match(line1.text, /SET ASIDE .*set aside for bbbb2222 \(asleep in line/);
+  assert.match(said(granted).text, /set aside for cccc3333 \(resumed to take it\)/);
+  const admission = { mode: () => 'on' as const, sizeOf: () => ({ gb: 0, whole: true }), log: () => {} };
+  const short = said(awake, { admission, freeGB: () => 20 });
+  assert.equal(short.slot.waits, 'disk');
+  assert.match(short.text, /WAITS FOR DISK .*needs 14(\.0)? GB/);
+  const free = said(awake, { admission, freeGB: () => 40 });
+  assert.equal(free.slot.waits, undefined);
+  assert.match(free.text, /FREE \(released\)/);
+});
+
+test('w10337: the portal tells the daemon which sleeper it resumed for a slot', () => {
+  const now = Date.now();
+  const w = { id: 'w1', status: 'active', priority: 'normal', sessionIds: ['bbbb2222'], slotGrants: [{ session: 'bbbb2222', machine: 'm3', since: new Date(now - 30 * MIN).toISOString(), at: new Date(now - MIN).toISOString() }] } as unknown as WorkItem;
+  const mark = () => ownersOf([{ id: 'bbbb2222' }], [w]).bbbb2222;
+  assert.equal(mark().slotGranted, true);
+  w.slotGrants![0].at = new Date(now - 11 * MIN).toISOString();
+  assert.equal(mark().slotGranted, undefined, 'the grant ran out');
+});
+
+test('w10337: the clean-up facts carry the portal\'s disk lines, never daemon.json\'s from before its welcome', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337w-'));
+  const pool = { root: path.join(root, 'sandboxes'), max: 0, diskWarnGB: 50, diskCriticalGB: 20 };
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, sandboxes: pool } as unknown as ConstructorParameters<typeof Daemon>[0]);
+  t.after(() => {
+    d.shutdown();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const dd = d as unknown as { cleanupFacts(): CleanupFacts; writeCleanupFacts(): void; onMessage(m: unknown): unknown };
+  assert.deepEqual([dd.cleanupFacts().warnFreeGB, dd.cleanupFacts().criticalFreeGB], [undefined, undefined]);
+  let written = 0;
+  dd.writeCleanupFacts = () => void written++;
+  dd.onMessage({ type: 'welcome', machineId: 'w10337-box', maxSessions: 1, sessions: [], sandboxes: { ...pool, diskWarnGB: 15, diskCriticalGB: 10 } });
+  assert.deepEqual([dd.cleanupFacts().warnFreeGB, dd.cleanupFacts().criticalFreeGB], [15, 10]);
+  assert.ok(written >= 1, 'and are written at once');
+});

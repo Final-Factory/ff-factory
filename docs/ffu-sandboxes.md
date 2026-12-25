@@ -225,6 +225,16 @@ now ends its turn on that wait and pushes when it has built, linted and tested.
   portal refuses the call, and the worker uses `take --wait` or wake_me as before.
 Test: `server/w10898SlotWait.test.ts`.
 
+**The worker resumed for a slot goes before the ones still asleep** (w10337). On 2026-12-25 m3's two slots stayed empty for an hour
+with five workers in line: the portal resumed one, the daemon's line put the workers still asleep before it, and none of those could
+take a slot, so the grant ran out after 10 min and the next one met the same refusal. `SessionOwner.slotGranted` now tells the daemon
+who was resumed, and only workers that ask at that moment, by priority and then age, still go before it. Workers in line are also
+kept on file (24 h at most, counting for nothing) while the link is lost or the facts are old, so a daemon restart costs nobody its
+place, and `cleanup-facts.json` carries no disk lines until the portal's welcome: m3's `daemon.json` said 50 GB against the portal's
+15, and takes were refused for disk after each restart. A released slot that a new worker would be refused says so in `ffu-slot
+list` and `list_sandboxes`: `SET ASIDE` for a worker in line, or `WAITS FOR DISK` with the numbers.
+Test: `server/w10337SlotGrant.test.ts`.
+
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command
 that points `CARGO_TARGET_DIR` or `--target-dir` into the worker's temp folder while its session holds a slot, and the

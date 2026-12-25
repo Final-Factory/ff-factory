@@ -36,7 +36,11 @@ export function ffuSlotLine(machineId: string, s: FfuSlotView, holder: (id: stri
     ? `held by ${s.holder}${h ? ` "${h.title}"${h.requests.length ? ` (${h.requests.join(', ')})` : ''}` : ''} [${s.holderIs ?? 'unknown'}]${s.stale ? ' STALE' : ''}`
     : s.over
       ? 'RETIRING (released, above the count)'
-      : 'FREE (released)';
+      : s.free && s.waits === 'line'
+        ? 'SET ASIDE (released, for a worker in line)'
+        : s.free && s.waits === 'disk'
+          ? 'WAITS FOR DISK (released)'
+          : 'FREE (released)';
   const used = ago(s.usedAt, now);
   const taken = s.holder ? ago(s.takenAt, now) : undefined;
   const size = s.targetBytes !== undefined ? `target ${(s.targetBytes / GB).toFixed(1)} GB${s.sizedAt ? ` (measured ${ago(s.sizedAt, now)} ago)` : ''}` : 'target not measured yet';

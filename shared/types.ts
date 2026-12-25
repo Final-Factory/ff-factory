@@ -859,6 +859,8 @@ export interface FfuSlotView {
   recheck?: boolean;
   /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */
   over?: boolean;
+  /** w10337: released, but a worker not in line would be refused it: set aside for one in line, or no disk for a new build. For people to read; placement counts the line and the disk itself. */
+  waits?: 'line' | 'disk';
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */

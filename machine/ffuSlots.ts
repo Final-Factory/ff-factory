@@ -71,7 +71,7 @@ import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantedSlot, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -1232,7 +1232,9 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   noteRuns(d, st0, c);
   const verdict = new Map(st0.slots.map((s) => [s, slotFree(d, s, c)] as const));
   limitContended(d, st0, c, verdict);
+  const refusedTo = freeSlotWaits(d, st0, st0.slots.filter((s) => !s.holder && verdict.get(s)!.free && !overSlotCount(s.id, d.max)));
   const slots = st0.slots.map((s): FfuSlotView => {
+    const held = refusedTo.get(s.id);
     const j = verdict.get(s)!;
     const used = slotLastUsed(d, s);
     // w7100 (w7099's L4): pinned like every other read of a slot's checkout.
@@ -1252,7 +1254,8 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       ...(j.ciWait ? { ciWait: true } : {}),
       // fourth review: a slot freed on the contended limits and still unused, for the daemon's sweep to mark checked
       ...(!s.holder && s.freedContended && s.freedFrom && j.free ? { recheck: true } : {}),
-      why: j.why,
+      ...(held ? { waits: held.waits } : {}),
+      why: held ? `${j.why}; ${held.why}` : j.why,
     };
   });
   // w11049: named, or no sweep would start for one.
@@ -2304,6 +2307,45 @@ function buildsPending(d: FfuSlotDeps, st: FfuSlotState, size: (s: FfuSlot) => T
     .filter((x) => x.gb >= 0.5);
 }
 
+function judgeHandOver(d: FfuSlotDeps, st: FfuSlotState, o: { slot?: FfuSlot; branch?: string; size: (s: FfuSlot) => TargetSize; freeGB: number; measuredGB?: number }): AdmissionVerdict {
+  const s = o.slot;
+  const ownBranch = !!s && !!o.branch && s.branch === o.branch;
+  const target = s ? o.size(s) : { gb: 0, whole: true };
+  // No need (a warm slot of the own branch): the other holders' targets are not walked.
+  const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB: o.measuredGB }) > 0;
+  const others = !needs ? [] : buildsPending(d, st, o.size, s);
+  return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB: o.freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB: o.measuredGB });
+}
+
+/**
+ * w10337: why a take by a worker not in line yet would be refused each of these released slots, for `ffu-slot list` and the
+ * portal's report: set aside for a worker in line, or no disk for a build on another branch. On m3 (2026-12-25) both slots read
+ * "FREE (released)" for an hour while every take was refused. Says it only: takes are judged by takeLocked and admit.
+ */
+function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[]): Map<string, { waits: 'line' | 'disk'; why: string }> {
+  const out = new Map<string, { waits: 'line' | 'disk'; why: string }>();
+  const now = d.now();
+  let left = [...open];
+  const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  const granted = (w: FfuWaiter) => grantedSlot(d.facts, w.session, now);
+  for (const w of [...line.filter(granted), ...line.filter((x) => !granted(x))]) {
+    const s = left[0];
+    if (!s) return out;
+    left = left.slice(1);
+    const how = granted(w) ? 'resumed to take it' : now - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS ? 'asks for it now' : 'asleep in line, resumed for it in its turn';
+    out.set(s.id, { waits: 'line', why: `set aside for ${w.session} (${how})` });
+  }
+  const freeGB = left.length && (d.admission?.mode() ?? liveAdmissionMode(d.root)) === 'on' ? d.freeGB(d.root) : undefined;
+  if (freeGB === undefined) return out;
+  const size = admissionSizer(d, d.admission);
+  const measuredGB = measuredBuildGB(st.growth, now);
+  for (const s of left) {
+    const v = judgeHandOver(d, st, { slot: s, size, freeGB, measuredGB });
+    if (!v.fits) out.set(s.id, { waits: 'disk', why: `a build on another branch waits for disk: ${v.text}` });
+  }
+  return out;
+}
+
 /**
  * w8726: judge a hand-over by the disk its build needs, before anything of the slot is touched. `cands` are the slots the
  * take would pick from, the preferred first, or 'new' for a slot about to be made; never a slot the session holds. Answers
@@ -2324,14 +2366,7 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   const now = d.now();
   const size = admissionSizer(d, a);
   const measuredGB = measuredBuildGB(st.growth, now);
-  const judge = (s?: FfuSlot): AdmissionVerdict => {
-    const ownBranch = !!s && !!o.branch && s.branch === o.branch;
-    const target = s ? size(s) : { gb: 0, whole: true };
-    // No need (a warm slot of the own branch): the other holders' targets are not walked.
-    const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB }) > 0;
-    const others = !needs ? [] : buildsPending(d, st, size, s);
-    return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB });
-  };
+  const judge = (s?: FfuSlot) => judgeHandOver(d, st, { slot: s, branch: o.branch, size, freeGB, measuredGB });
   const log = (v: AdmissionVerdict) => (a.log ?? ((l: string) => appendTakeSweepLog(d.root, `${new Date(now).toISOString()} ${l}`)))(admissionLine(mode, d.session, v, a.asked));
   // Third review: the workers refused for disk who asked before this one (by w8597's order) wait for the same room, so while
   // any still asks only a hand-over that needs nothing (a warm slot of the own branch) goes past them. Mode on only.
@@ -2667,6 +2702,8 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 /**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
  * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
+ * w10337: for a session resumed for a free slot, never a worker still asleep: it cannot take the slot, and each held it from the
+ * other until the grant ran out (m3, 2026-12-25: two slots free for an hour, five workers in line).
  */
 export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): FfuWaiter[] {
   const line = lineOf(d, st);
@@ -2674,7 +2711,12 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   const mine = me < 0 ? sessionPriority(d.facts, d.session) : 0;
-  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  const now = d.now();
+  const granted = grantedSlot(d.facts, d.session, now);
+  // Asleep: it said so after its last look, or that look is old.
+  const asleep = (w: FfuWaiter) => now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || (Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') || 0) >= (Date.parse(w.seen) || Infinity);
+  const waitsBehind = (w: FfuWaiter) => granted && !grantedSlot(d.facts, w.session, now) && asleep(w);
+  return (me < 0 ? line.filter((w) => sessionPriority(d.facts, w.session) >= mine) : line.slice(0, me)).filter((w) => w.session !== d.session && !!w.disk === disk && asksNow(d, w) && !waitsBehind(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
 }
 
 /**
@@ -2705,8 +2747,14 @@ function waitInLine(d: FfuSlotDeps, st: FfuSlotState, branch: string | undefined
   if (me) {
     me.seen = at;
     if (branch) me.branch = branch;
-  } else line.push({ session: d.session, since: new Date(Math.min(d.now(), readPlace(slotsBase(d.root), d.session)?.since ?? d.now())).toISOString(), seen: at, ...(branch ? { branch } : {}) });
-  st.waiters = line;
+  } else {
+    // w10337: the oldest of its place file, its entry kept over a lost link and the portal's word of when it went to sleep.
+    const kept = unsureWaiters(d.facts, st.waiters ?? [], line, d.now()).find((w) => w.session === d.session)?.since;
+    const slept = sleepsInLine(d.facts, d.session, d.now()) ? d.facts?.owners?.[d.session]?.slotWait : undefined;
+    const since = Math.min(d.now(), readPlace(slotsBase(d.root), d.session)?.since ?? Infinity, Date.parse(kept ?? '') || Infinity, Date.parse(slept ?? '') || Infinity);
+    line.push({ session: d.session, since: new Date(since).toISOString(), seen: at, ...(branch ? { branch } : {}) });
+  }
+  st.waiters = [...line, ...unsureWaiters(d.facts, st.waiters ?? [], line, d.now())];
 }
 
 function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurrent: () => void): string {
@@ -2928,7 +2976,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     // and so does one whose left-out file may be somebody's work (w11177): the list is where a person finds it.
     if (st.rescues) st.rescues = st.rescues.filter((r) => !r.pushed || r.leftOut?.some((f) => !f.build) || d.now() - Date.parse(r.at) < 14 * 24 * 3_600_000);
     // w7548: out of the line once it has a slot.
-    const line = lineOf(d, st).filter((w) => w.session !== d.session);
+    const inLine = lineOf(d, st);
+    const line = [...inLine, ...unsureWaiters(d.facts, st.waiters ?? [], inLine, d.now())].filter((w) => w.session !== d.session);
     if (line.length) st.waiters = line;
     else delete st.waiters;
     delete st.refused; // w10397: the slots changed hands
@@ -3628,10 +3677,13 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       if (!st.slots.length) d.write(`no ffu slots yet in ${fwd(slotsBase(d.root))} (max ${d.max})\n`);
       // w5912: the last use slotFree and the portal's report read (slotLastUsed), not only the stamp a take wrote in slots.json.
       const c = contention(d, st, false);
+      const judged = new Map(st.slots.map((s) => [s, slotFree(d, s, c)] as const));
+      const refusedTo = freeSlotWaits(d, st, st.slots.filter((s) => !s.holder && judged.get(s)!.free && !overSlotCount(s.id, d.max)));
       for (const s of st.slots) {
         const used = slotLastUsed(d, s);
+        const held = refusedTo.get(s.id);
         const over = overSlotCount(s.id, d.max) ? countBars(s, st.slots, d.max) : undefined;
-        d.write(`${s.id}\t${s.branch ?? '(origin/main)'}\t${used ? new Date(used).toISOString() : '-'}\t${slotFree(d, s, c).why}${over ? `; ${over}` : ''}\n`);
+        d.write(`${s.id}\t${s.branch ?? '(origin/main)'}\t${used ? new Date(used).toISOString() : '-'}\t${judged.get(s)!.why}${held ? `; ${held.why}` : ''}${over ? `; ${over}` : ''}\n`);
       }
       if (st.slots.length) d.write(`count\t${d.max}\tthis computer's slot count (machine_settings ffuBuildSlots, w10899)\n`);
       // w7548: the workers in line for a slot, the oldest first.

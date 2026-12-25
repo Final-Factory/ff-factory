@@ -77,13 +77,29 @@ export function mergePlaces(base: string, waiters: readonly FfuWaiter[]): FfuWai
 /** How old the portal's word may be and still keep a sleeping worker's place (the clean-up facts' own freshness). */
 const SLEEP_FACTS_MS = 15 * 60_000;
 
+const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!facts?.connected && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
+
 /**
  * w10898: whether the portal says this session sleeps in the slot line (SessionOwner.slotWait: its blocked_on for a slot, or its
  * resume for one a few minutes ago). It counts as asking: its place is kept, and the slot it is resumed for goes to nobody
  * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume.
  */
 export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
-  !!facts?.connected && !!facts.owners?.[session]?.slotWait && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
+  sleepKnown(facts, now) && !!facts?.owners?.[session]?.slotWait;
+
+/** w10337: whether the portal resumed this session for a free slot minutes ago, so it goes before the workers still asleep in line. */
+export const grantedSlot = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
+  sleepsInLine(facts, session, now) && !!facts?.owners?.[session]?.slotGranted;
+
+/** How long a waiter the portal's word is missing for is kept on file: it counts for nothing until that word is back. */
+const UNSURE_KEEP_MS = 24 * 3_600_000;
+
+/**
+ * w10337: the waiters to keep on file beside `line` while the link is lost or the facts are old: each may be asleep in line. Every
+ * daemon restart wrote the line without them, so they came back behind workers that asked later (m3, 2026-12-25, 7b5541d5).
+ */
+export const unsureWaiters = (facts: CleanupFacts | undefined, all: readonly FfuWaiter[], line: readonly FfuWaiter[], now: number): FfuWaiter[] =>
+  sleepKnown(facts, now) ? [] : all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && !line.some((x) => x.session === w.session));
 
 /** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
 export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {
