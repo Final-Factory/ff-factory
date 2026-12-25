@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -295,7 +296,7 @@ test('w1745: a mid-turn agent is never interrupted; it moves only once its turn 
   orch.info.status = 'idle';
   w.sessions.send('o-ben', 'hi again', 'human');
   assert.equal(orch.stops, 1, "idle on an out token, with room in Ben's pool: it restarts before the message");
-  assert.match(w.sessions.queued().find((q) => q.id === 'o-ben')!.why, /restarts on a token with room in its person's pool .*\(w1745\)/);
+  assert.match(w.sessions.queued().find((q) => q.id === 'o-ben')!.why, /restarts on a token with room in the portal pool for ben .*\(w1745\)/);
 });
 
 test('w1745: no token with room → the agent is held as today (its requests blocked on the usage gate), never resumed on the out token', (t) => {
@@ -663,9 +664,9 @@ test("w5921: a person's orchestrator moves at once when their pool setting chang
   const got = recordStops(w);
   w.agents.hasPool = () => true;
   assert.deepEqual(w.agents.applyAccountConfig('test'), []);
-  assert.equal(w.agents.setPool('lothsahn', 'ben', 'test'), 'ben');
+  assert.equal(w.agents.setPool('lothsahn', 'ben', page('test')), 'ben');
   assert.equal(orch.stops, 1, "set_pool restarted lothsahn's orchestrator between turns");
-  assert.match(got['orch-l'].at(-1)!, /^Stopped by FF Factory between turns to apply its account config: .*lothsahn's pool setting names ben's now/);
+  assert.match(got['orch-l'].at(-1)!, /^Stopped by FF Factory between turns to apply its account config: .*lothsahn's pool setting names ben's Claude pool now/);
 });
 
 test('w5921 review of #1312: a restart that lands on the same out token again (a sticky capped one) is not moved again for 30 min', (t) => {

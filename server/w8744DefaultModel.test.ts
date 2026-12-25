@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -102,7 +103,7 @@ const started = (text: string) => text.match(/agent (\S+)/)?.[1];
 
 test('w8744: a Settings change of a person\'s default model is what the next placement uses; a stale copy from the dispatcher is refused', async (t) => {
   const { agents, call, work, sessions, dispatcher } = await setup(t);
-  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'fable', page('Lothsahn'));
   work('w1');
   const onFable = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look.', title: 'A look', work_id: 'w1' });
   assert.equal(onFable.isError, false, onFable.text);
@@ -110,7 +111,7 @@ test('w8744: a Settings change of a person\'s default model is what the next pla
   assert.match(onFable.text, /on fable \(Lothsahn's default model\)/);
 
   // The Settings page's select (POST /api/settings) sets him back to Auto; the dispatcher still has "fable" in its notes.
-  agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'auto', page('Lothsahn'));
   work('w2');
   // w8742 starts a stale "default model" copy on Auto; any other reason without small: or asked: is refused (w8744).
   const other = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: 'a hard bug' });

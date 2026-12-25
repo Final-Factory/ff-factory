@@ -373,7 +373,7 @@ export function poolPreferenceOf(pools: Readonly<Record<string, string>> | undef
 
 /**
  * Whose Claude pool a person's work runs on (w1717, AppSettings.pool, set in the portal's Settings or with set_pool): the
- * person their setting names, else their own ("self" / portal pool). Keys compare without case.
+ * person their setting names, "own-first" or "vault:<name>" as they stand, else the person themself for the portal pool ("pool", an old "self", no key). Keys compare without case.
  */
 export function poolOwnerOf(pools: Readonly<Record<string, string>> | undefined, person: string): string {
   const key = Object.keys(pools ?? {}).find((k) => k.toLowerCase() === person.toLowerCase());
@@ -415,7 +415,7 @@ export function withPool(
     return out;
   }
   const to = login(raw);
-  if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "pool" is the portal pool and "self" is ${who}'s own pool`);
+  if (!to) throw new Error(`${raw} is not a login here (${people.join(', ')}); "pool" is the portal pool, "own-first" is ${who}'s own accounts first, "vault:<account>" pins one`);
   if (!hasPool(to)) throw new Error(`${to} has no Claude or Google pool: no enabled Claude token or Antigravity sign-in of theirs in the vault that its key opens, so ${who}'s work would not start`);
   out[who] = to;
   return out;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { poolChoices, poolValueOf } from '../../../shared/poolChoices';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -208,34 +209,22 @@ function PoolSettings() {
   const accounts = useStore((s) => s.app?.poolAccounts);
   const settings = useStore((s) => s.app?.settings);
   if (!me) return null;
-  const pools = settings?.pool;
-  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const mine = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).find(([k]) => same(k, me))?.[1];
-  const set = mine(pools);
-  const value = !set || same(set, me) || same(set, 'self') || same(set, 'pool') ? 'pool' : set;
-  const meHasPool = (people ?? []).some((o) => same(o.userId, me) && o.hasPool);
-  const others = (people ?? []).filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
-  const pinnable = accounts ?? [];
-  const showPool = meHasPool || others.length > 0 || pinnable.length > 0 || value !== 'pool';
+  const value = poolValueOf(settings?.pool, me);
+  const choices = poolChoices(me, { people, accounts, now: value });
+  // The menu's value is spelled as its option is, whatever the case it was stored in.
+  const shown = choices.find((c) => c.value.toLowerCase() === value.toLowerCase())?.value ?? value;
   // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
   const pick = (to: string) => void attempt(api.setPool(to));
   return (
     <div className="field" data-testid="pool-settings">
       <span>Account pool</span>
-      {showPool && (
+      {choices.length > 1 && (
         <label className="voice-engine pool-pick">
           <span>Account preference</span>
-          <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
-            <option value="pool">Portal pool (shared accounts)</option>
-            {(meHasPool || value === 'own-first') && <option value="own-first">Use my own accounts first</option>}
-            {others.map((o) => (
-              <option key={o.userId} value={o.userId}>
-                {o.displayName}’s pool
-              </option>
-            ))}
-            {pinnable.map((a) => (
-              <option key={`vault:${a.name}`} value={`vault:${a.name}`}>
-                Pin: {a.name} ({a.kind === 'antigravity' ? 'Google' : 'Claude'})
+          <select className="input" value={shown} onChange={(e) => pick(e.target.value)}>
+            {choices.map((c) => (
+              <option key={c.value} value={c.value} title={c.meaning}>
+                {c.label}
               </option>
             ))}
           </select>

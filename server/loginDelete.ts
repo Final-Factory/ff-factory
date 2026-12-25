@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppSettings } from '../shared/types.ts';
 import type { Auth } from './auth.ts';
+import { withoutPerson } from './prefSource.ts';
 import { LOGIN_ID, PROTECTED_LOGINS } from './memberKeys.ts';
 import { memoryTrashDir } from './orchestratorMemory.ts';
 
@@ -92,7 +93,7 @@ export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>
     if (info.role !== 'member') return `'${r.user}' is an ${info.role} login: only member logins are deleted here (sudo fffctl user delete is a person's)`;
   }
   const leaning = Object.entries(d.settings().pool ?? {}).filter(([k, v]) => !same(k, r.user) && same(v, r.user)).map(([k]) => k);
-  if (leaning.length) return `${leaning.join(', ')}'s pool setting names '${r.user}''s pool: set it back to self first (Settings), so deleting this login changes no other`;
+  if (leaning.length) return `${leaning.join(', ')}'s pool setting names '${r.user}''s pool: set it to Portal pool first (Settings), so deleting this login changes no other`;
   return undefined;
 }
 
@@ -121,6 +122,7 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
     (patch as Record<string, unknown>)[name] = Object.fromEntries(Object.entries(m!).filter(([x]) => x !== k));
     settings.push(name);
   }
+  if (s.prefChanges) patch.prefChanges = withoutPerson(s.prefChanges, r.user);
   if (Object.keys(patch).length) d.putSettings(patch);
 
   const push = d.pushEndpoints(r.user);
@@ -183,7 +185,7 @@ export function describeLoginDeleted(r: LoginDeleted): string[] {
     `API keys: ${r.keys.length ? r.keys.join(', ') : 'none'}`,
     `sessions ended: ${r.sessions}`,
     `device approvals: ${r.devices}`,
-    `pool entry: ${r.pool ? `removed (its work ran on ${r.pool}'s pool)` : 'none (self)'}`,
+    `pool entry: ${r.pool ? `removed (its work ran on ${r.pool}'s pool)` : 'none (the portal pool)'}`,
     `other settings: ${r.settings.length ? r.settings.join(', ') : 'none'}`,
     `push subscriptions: ${r.pushSubscriptions}`,
     `orchestrator: ${r.orchestrator ? `session ${r.orchestrator.id} removed, its process stopped (was ${r.orchestrator.status})` : 'none'}`,

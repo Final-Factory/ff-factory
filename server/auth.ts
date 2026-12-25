@@ -1211,6 +1211,11 @@ export class Auth {
     this.acting.set(req, username);
   }
 
+  /** Whether `req` is portal_action's, a person's orchestrator acting for them, not their own page (w11462). */
+  isActing(req: http.IncomingMessage): boolean {
+    return this.acting.has(req);
+  }
+
   /** w10946: why this request may not take a decision only an owner's own click takes: not an owner, or an orchestrator acting for one. */
   ownClickRefusal(req: http.IncomingMessage): string | undefined {
     if (this.acting.has(req)) return 'an owner decides this with their own click in FF Factory, never an agent for them';

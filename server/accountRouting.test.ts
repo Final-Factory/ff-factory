@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -504,18 +505,19 @@ test("the pool setting (w1717): self is the default and changes nothing; a picke
   // request included (it still takes it over for him, w1031); Ben's own stays on Ben's.
   const set = await call(human(LOTH).info, 'set_pool', { pool: 'ben' });
   assert.equal(set.isError, false, set.text);
-  assert.match(set.text, /lothsahn's work runs on ben's Claude pool/);
+  assert.match(set.text, /^lothsahn's account pool is now "Ben’s pool" \(ben\)/);
   const picked = await run();
   for (const ws of [self, picked]) for (const [k, w] of Object.entries(ws)) assert.equal(pool(w), 'ben', k);
   assert.equal(runsFor(picked.lNoted), 'lothsahn', 'the note still takes the request over for him (w1031)');
   assert.equal(picked.lNoted.requestedBy.userId, 'ben', 'whose request it is does not change');
   // every operator is the same: Ben picks lothsahn's pool, and Ben's own work, his note on lothsahn's request included, runs there
-  agents.setPool('ben', 'lothsahn', 'Lothsahn');
+  agents.setPool('ben', 'lothsahn', page('Lothsahn'));
   assert.equal(pool(picked.bNoted), 'lothsahn');
   assert.equal(pool(picked.lFiled), 'ben');
-  // back to self: each person's own again, and no key is left
-  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'self' })).isError, false);
-  agents.setPool('Ben', null, 'Ben');
+  // back to the portal pool ("self" is no value of the page's, w11462): each person's own again, and no key is left
+  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'self' })).isError, true);
+  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'pool' })).isError, false);
+  agents.setPool('Ben', null, page('Ben'));
   for (const [k, w] of Object.entries(picked)) assert.equal(pool(w), runsFor(w), k);
   assert.deepEqual(store.settings.pool, {});
   // a turn that is not his own (a harness message) changes nothing
@@ -527,14 +529,14 @@ test("the pool setting (w1717): self is the default and changes nothing; a picke
 test("the pool setting is checked on the server (w1717): a login that exists, a person with a Claude pool, kept in the logins' spelling", (t) => {
   const { agents, store } = setup(t);
   agents.hasPool = (u) => u === 'ben';
-  assert.throws(() => agents.setPool('sam', 'ben', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'sam', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude or Google pool/);
+  assert.throws(() => agents.setPool('sam', 'ben', page('Ben')), /sam is not a login here/);
+  assert.throws(() => agents.setPool('ben', 'sam', page('Ben')), /sam is not a login here/);
+  assert.throws(() => agents.setPool('ben', 'lothsahn', page('Ben')), /lothsahn has no Claude or Google pool/);
   assert.equal(agents.poolOf('ben'), 'ben', 'nothing written');
-  assert.equal(agents.setPool('LOTHSAHN', 'Ben', 'Lothsahn'), 'ben', "kept in the logins' own spelling");
+  assert.equal(agents.setPool('LOTHSAHN', 'Ben', page('Lothsahn')), 'ben', "kept in the logins' own spelling");
   assert.deepEqual(store.settings.pool, { lothsahn: 'ben' });
   assert.equal(agents.poolOf('Lothsahn'), 'ben');
-  assert.equal(agents.setPool('lothsahn', 'lothsahn', 'Lothsahn'), 'lothsahn', 'their own pool is self');
+  assert.equal(agents.setPool('lothsahn', 'lothsahn', page('Lothsahn')), 'lothsahn', 'their own pool is self');
   assert.deepEqual(store.settings.pool, {});
 });
 
@@ -547,11 +549,11 @@ test("an owner's orchestrator sets a member's pool (w13): a member with no Claud
   // Ben's orchestrator, in his own turn, bills Cassidy's work to Ben's pool; Ben's own stays his.
   const set = await call(human(BEN).info, 'set_pool', { pool: 'ben', person: 'Cassidy' });
   assert.equal(set.isError, false, set.text);
-  assert.match(set.text, /^cassidy's work runs on ben's Claude pool/);
+  assert.match(set.text, /^cassidy's account pool is now "Ben’s pool" \(ben\)/);
   assert.equal(agents.poolOf('cassidy'), 'ben');
   assert.equal(agents.poolOf('ben'), 'ben');
   // only in a turn Ben started
-  const quiet = await call(human(BEN, 'system').info, 'set_pool', { pool: 'self', person: 'cassidy' });
+  const quiet = await call(human(BEN, 'system').info, 'set_pool', { pool: 'pool', person: 'cassidy' });
   assert.equal(quiet.isError, true);
   assert.equal(agents.poolOf('cassidy'), 'ben');
   // a member's orchestrator sets only its own person's
@@ -619,11 +621,11 @@ test('a live idle worker follows a pool setting change at its next message (w171
   const move = (account: string, status: SessionInfo['status'] = 'idle') =>
     (agents as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ info: { id: 'wq', kind: 'worker', machineId: 'm3', status, account, ranFor: 'lothsahn', requestedBy: LOTH }, live: true });
   assert.equal(move('token:loth-fp'), undefined, 'self, on his own pool: as before');
-  agents.setPool('lothsahn', 'ben', 'Lothsahn');
-  assert.match(move('token:loth-fp') ?? '', /runs on lothsahn's Claude pool and lothsahn's work runs on ben's now \(their pool setting\), so it restarts there before this turn \(w1717\)/);
+  agents.setPool('lothsahn', 'ben', page('Lothsahn'));
+  assert.match(move('token:loth-fp') ?? '', /runs on lothsahn's Claude pool and lothsahn's work runs on ben's Claude pool now \(their pool setting\), so it restarts there before this turn \(w1717\)/);
   assert.equal(move('token:ben-fp'), undefined, 'already on the picked pool');
-  agents.setPool('lothsahn', 'self', 'Ben');
-  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on their own now/);
+  agents.setPool('lothsahn', 'self', page('Ben'));
+  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on the portal pool for lothsahn now/);
 });
 
 test("all of a person's billing follows their pool setting (w1717): their orchestrator and the ops worker's jobs for them too, and vice versa", (t) => {
@@ -658,19 +660,19 @@ test("a live idle orchestrator moves to its person's picked pool at its next mes
     (agents as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ info: { id: 'o1', kind: 'orchestrator', status, ...info }, live: true });
   const loth: Partial<SessionInfo> = { orchestratorRole: 'personal', requestedBy: LOTH, account: 'token:loth-fp' };
   assert.equal(move(loth), undefined, 'self, on his own pool: as before');
-  agents.setPool('lothsahn', 'ben', 'Lothsahn');
-  assert.match(move(loth) ?? '', /runs on lothsahn's Claude pool and lothsahn's pool setting names ben's now, so it restarts there before this message \(w1717\)/);
+  agents.setPool('lothsahn', 'ben', page('Lothsahn'));
+  assert.match(move(loth) ?? '', /runs on lothsahn's Claude pool and lothsahn's pool setting names ben's Claude pool now, so it restarts there before this message \(w1717\)/);
   assert.equal(move(loth, 'running'), undefined, 'never mid-turn: a message during the turn reaches it');
   assert.equal(move({ ...loth, account: 'token:ben-fp' }), undefined, 'already on the picked pool');
-  agents.setPool('lothsahn', 'self', 'Lothsahn');
-  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names their own now/);
+  agents.setPool('lothsahn', 'self', page('Lothsahn'));
+  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names the portal pool for lothsahn now/);
   // the dispatcher (pinned to no token) runs on the system payer's pool, so it follows the payer's setting
   const payer = (agents as unknown as { identity: Identity }).identity.systemPayer().userId;
   const other = payer === 'ben' ? 'lothsahn' : 'ben';
   const dispatcher: Partial<SessionInfo> = { orchestratorRole: 'dispatcher', account: `token:${payer === 'ben' ? 'ben' : 'loth'}-fp` };
   assert.equal(move(dispatcher), undefined);
-  agents.setPool(payer, other, 'Ben');
-  assert.match(move(dispatcher) ?? '', new RegExp(`${payer}'s pool setting names ${other}'s now`));
+  agents.setPool(payer, other, page('Ben'));
+  assert.match(move(dispatcher) ?? '', new RegExp(`${payer}'s pool setting names ${other}'s Claude pool now`));
 });
 
 // w4810 (lothsahn: "Desyncs and crashes and hangs should be urgent. Update the rules").
@@ -736,13 +738,14 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.equal((await call(human(LOTH, 'system').info, 'set_default_model', { model: 'fable' })).isError, true);
   assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
   // back to Auto: no key left
-  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' })).isError, false);
+  const auto = await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' });
+  assert.equal(auto.isError, false, auto.text);
   assert.deepEqual(store.settings.model, {});
   assert.deepEqual(store.settings.geminiModel, {});
-  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', 'Ben'), 'fable');
+  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', page('Ben')), 'fable');
   assert.deepEqual(store.settings.model, { ben: 'fable' });
   assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, "the dispatcher stays on Auto with the system payer's pick set");
-  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
+  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', page('Ben')), /sam is not a login here/);
   // w8744: work nobody asked for, filed under the system payer (Ben here), takes the setting of the person it bills to
   // (vault.unattributed, lothsahn by default), not Ben's
   const w = bug();

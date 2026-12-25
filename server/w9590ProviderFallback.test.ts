@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -195,11 +196,11 @@ test('w9590: claudePool reports held/retired/refused for workers, so new workers
 
   // Worker pool check reports out (held); orchestrator pool check still sees vault-ben-1 as usable (use-it-up).
   const wState = agents.claudePool('lothsahn', false, { worker: true });
-  assert.match(wState.out ?? '', /ben's Claude pool is held/);
+  assert.match(wState.out ?? '', /ben's Claude pool: held/);
   assert.equal(agents.claudePool('lothsahn', false, { worker: false }).out, undefined, 'orchestrator can still use-it-up on retired token');
 
   // 1. Custom list with Primary opus, Fallback gemini-4-neon-xhigh: picks the person model-list entry first.
-  agents.setModelList('lothsahn', 'worker', { primary: ['opus'], fallback: ['gemini-4-neon-xhigh'] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'worker', { primary: ['opus'], fallback: ['gemini-4-neon-xhigh'] }, page('Lothsahn'));
   store.putWork(item('w1'));
   store.workSeq = 1;
   const r1 = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do w1.', title: 'w1 task', work_id: 'w1' });
@@ -209,7 +210,7 @@ test('w9590: claudePool reports held/retired/refused for workers, so new workers
   assert.equal(s1.info.model, 'gemini-4-neon-xhigh', 'uses person model-list fallback entry first');
 
   // 2. Claude-only list (Primary fable, no Fallback): still falls back to default gemini-4-neon instead of parking on PoolHeldError.
-  agents.setModelList('lothsahn', 'worker', { primary: ['fable'], fallback: [] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'worker', { primary: ['fable'], fallback: [] }, page('Lothsahn'));
   store.putWork(item('w2'));
   store.workSeq = 2;
   const r2 = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Do w2.', title: 'w2 task', work_id: 'w2' });
@@ -225,7 +226,7 @@ test('w9590: stopped Claude worker resumes on Antigravity/Gemini with hand-off w
   const { store, agents, sessions, call, dispatcher } = env;
 
   // Start on Claude (opus) while Ben's Claude pool is healthy.
-  agents.setModelList('lothsahn', 'worker', { primary: ['opus'], fallback: ['gemini-4-neon'] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'worker', { primary: ['opus'], fallback: ['gemini-4-neon'] }, page('Lothsahn'));
   store.putWork(item('w9398'));
   store.workSeq = 9398;
   const r = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Start work on w9398.', title: 'w9398 work', work_id: 'w9398' });
@@ -257,7 +258,7 @@ test('w9590: stopped Claude worker resumes on Antigravity/Gemini with hand-off w
   assert.equal(due.length, 1);
   assert.equal(due[0].from, 'opus');
   assert.equal(due[0].to, 'gemini-4-neon');
-  assert.match(due[0].reason ?? '', /ben's Claude pool is held/);
+  assert.match(due[0].reason ?? '', /ben's Claude pool: held/);
 
   // Resume message arrives: worker moves to gemini-4-neon with a hand-off instead of parking on PoolHeldError!
   sessions.send(id, '[unblocked] Carry on with w9398.', 'system');
@@ -285,7 +286,7 @@ test('w9590: reverse direction: agyCap (80%) and agy 100% quota fall back to Cla
   const env = await setup(t, { withMachine: true });
   const { store, agents, sessions, call, dispatcher } = env;
 
-  agents.setModelList('lothsahn', 'worker', { primary: ['gemini-4-neon'], fallback: ['fable'] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'worker', { primary: ['gemini-4-neon'], fallback: ['fable'] }, page('Lothsahn'));
   store.putWork(item('w10'));
   store.workSeq = 10;
   const r = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Start on Neon.', title: 'w10 task', work_id: 'w10' });
@@ -321,7 +322,7 @@ test('w9590: reverse direction: agyCap (80%) and agy 100% quota fall back to Cla
   assert.match(res2, /Handover \(w9590\): Gemini is unavailable.*Five Hour/);
 
   // New worker on a Gemini-only list starts on Claude when Neon is out (5h/weekly or agyCap).
-  agents.setModelList('lothsahn', 'worker', { primary: ['gemini-4-neon'], fallback: [] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'worker', { primary: ['gemini-4-neon'], fallback: [] }, page('Lothsahn'));
   store.putWork(item('w12'));
   store.workSeq = 12;
   const r3 = await call(dispatcher(), 'start_agent', { sandbox: 'pc/gamma', prompt: 'Start w12.', title: 'w12 task', work_id: 'w12' });
@@ -364,7 +365,7 @@ test('w9590: when both Claude and agyCap are held, no fallback is picked until a
   assert.ok(plan);
   assert.equal(plan.model, 'gemini-4-neon');
   assert.equal(plan.fresh, true);
-  assert.match(plan.why, /ben's Claude pool is held/);
+  assert.match(plan.why, /ben's Claude pool: held/);
 
   // Flip: Claude has room, agyCap holds: otherProviderHasRoom('agy') is true!
   env.setClaude(meter(10, 20), meter(10, 20));
@@ -378,7 +379,7 @@ test('w9590: orchestrators and pinned dispatcher fall back to agy when Claude po
   const { agents, store } = env;
 
   // Even with a Claude-only Chat list, when Ben's Claude pool is completely exhausted/refused, orchestrator falls back to agy.
-  agents.setModelList('lothsahn', 'chat', { primary: ['opus'], fallback: [] }, 'Lothsahn');
+  agents.setModelList('lothsahn', 'chat', { primary: ['opus'], fallback: [] }, page('Lothsahn'));
   env.setClaude(meter(100, 100), meter(0, 0, 'organization_disabled'));
   const chatEnv = agents.orchestratorEnv(LOTH, 'loth-chat');
   assert.equal(chatEnv.FF_AGY_MODEL, 'gemini-4-neon', 'orchestrator falls back to agy when Claude is exhausted');
@@ -386,7 +387,7 @@ test('w9590: orchestrators and pinned dispatcher fall back to agy when Claude po
   assert.ok(store.readTranscript('loth-chat').some((e) => e.kind === 'system' && /Claude pool unavailable.*answering on gemini-4-neon.*w9590/.test(e.text)));
 
   // Pinned dispatcher token (vault-ben-3) is refused: resolveModels('dispatcher') marks Claude out and picks gemini-4-neon.
-  agents.setModelList('ben', 'dispatcher', { primary: ['opus'], fallback: ['gemini-4-neon'] }, 'Ben');
+  agents.setModelList('ben', 'dispatcher', { primary: ['opus'], fallback: ['gemini-4-neon'] }, page('Ben'));
   const dispRes = agents.resolveModels('dispatcher', undefined, 'dispatcher');
   assert.equal(dispRes.model, 'gemini-4-neon');
   assert.equal(dispRes.tier, 'fallback');

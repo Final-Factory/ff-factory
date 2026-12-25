@@ -327,7 +327,7 @@ by the orchestrator, dispatcher, and workers", "I'd also like a Default Gemini m
 there should also be an "Auto" option that will pick the best model. That should do what we do today ... For Antigravity, Auto
 should use Neon", and "The model setting should be per user, as it is today for the pool selection".
 - **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
-  (`data/settings.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
+  (`data/state.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
   deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
   `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
   `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
@@ -425,14 +425,35 @@ setting", "and that setting will affect both new workitems as well as when an op
 workitem forward", "all operators are the same--default to self, can change it to a different pool if desired", and on the
 first design (one row per person): "This is really overly complicated.  It should just be one row that allows me to override
 my default pool for another operator (ben) and then all my billing goes there, or vice versa".
-- **The setting.** One per person, `AppSettings.pool` (`data/settings.json`, by user id): "self" (no key, the default) or another
-  person's user id. Each operator sets their own in the portal's **Settings** (the gear), **Claude pool**: one row, "Bill my
-  work to", "My own pool" or "<person>'s pool" for each other operator with an enabled Claude token (`POST /api/settings`
-  `{ pool: "ben" }` or `"self"`, for the signed-in person only, the route the heartbeat already used; no new endpoint). A
-  person's own orchestrator does it for them with `set_pool` (`pool: "ben"` or `"self"`), only in a turn its person started with
-  a message of their own. The server refuses, nothing written, an unknown login or a person with no Claude pool (`withPool`,
-  `Vault.hasClaudeFor`); each change is logged (`pool setting (w1717): lothsahn's work now runs on ben's pool (was their own),
-  set by …`). No person is a special case: lothsahn may pick Ben's pool and Ben lothsahn's.
+- **The setting.** One per person, `AppSettings.pool` (`data/state.json`, by user id), one of the choices under "Whose
+  accounts your work runs on" below. Each operator sets their own in the portal's **Settings** (the gear), **Account pool**
+  (`POST /api/settings` `{ pool: "ben" }`, for the signed-in person only, the route the heartbeat already used). A person's
+  own orchestrator does it for them with `set_pool`, only in a turn its person started with a message of their own. The
+  server refuses, nothing written, an unknown login or a person with no Claude pool (`withPool`, `Vault.hasClaudeFor`). No
+  person is a special case: lothsahn may pick Ben's pool and Ben lothsahn's.
+- **Whose accounts your work runs on: the choices (w11462).** One list, `shared/poolChoices.ts`, gives the Settings page,
+  `set_pool`, `account_settings` and the log the same value, label and meaning:
+
+  | Value | Label | Whose accounts |
+  |---|---|---|
+  | `pool` (no key stored, the default) | Portal pool (shared accounts) | every account that serves the person: their own and the shared ones |
+  | `own-first` | Use my own accounts first | their own while one has room, then the shared ones |
+  | another login | <Name>'s pool | that person's accounts, with their limits |
+  | `vault:<account>` | Pin: <account> | that account only |
+
+  A stored `self` or the person's own login (from before w10804) still means `pool`, as the page has shown it since. The
+  tools and `portal_action` refuse the word `self`: from w10804 (2026-12-24) to w11462 `set_pool`'s text called it "their
+  own" while it set the portal pool, and an orchestrator undid lothsahn's own-first with it two minutes after they chose it.
+- **Who set it, and what a tool may not undo (w11462).** `AppSettings.prefChanges` keeps the last change of each pool, model
+  list and heartbeat: when, by whom, through what (the Settings page, `set_pool`, `set_default_model`, `set_heartbeat`,
+  `portal_action`, the hub) and the value before. The log line names the same, old value first
+  (`… is now "Portal pool (shared accounts)" (pool) (was "Use my own accounts first" (own-first)), set by Ben's orchestrator
+  (set_pool)`), and so do the tools' answers. `account_settings` (read) shows a person's settings with label, value, who and
+  when, and the choices they have.
+  A change the person made on the page (or that the hub sent, or that nobody recorded) stands (`prefGuard`,
+  `server/prefSource.ts`): for its first 24 hours, and after that against a call that acts on a message or a card older than
+  it, a tool changes nothing and says what is set. What passes is a message the person **typed after** their change, quoted in
+  `words`; a click on a card or a reaction never does. An owner's orchestrator does not replace another person's own choice.
 - **A member with no Claude token of their own** (Lens Scout factory's w13, 2026-11-14): their orchestrator cannot start
   (`noTokenWhy`, w1078: the first message is refused, "Not sent", and put back in the box) until their work bills to
   someone's pool. They can pick it themselves in Settings, but a person on their first sign-in does not know to, so an

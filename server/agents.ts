@@ -65,7 +65,10 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { PoolHeldError, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type PoolChoice } from '../shared/poolChoices.ts';
+import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
+import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
@@ -320,6 +323,31 @@ const PIN_WORDS = z.string().optional().describe("Who named this computer, their
  * w5507: a person's own words for a gate reserved for them, in a turn a relayed message joined (SessionHandle.turnRelayed,
  * Orchestrators.turnOwnWords). Not needed in a turn only they wrote.
  */
+/** A model list in a log line or an answer. */
+const tiersLine = (t: ModelTiers) => `primary ${t.primary.join(', ')}${t.fallback.length ? `; fallback ${t.fallback.join(' > ')}` : ''}`;
+const listText = (l: { tiers: ModelTiers; auto: boolean }) => (l.auto ? `Auto (${tiersLine(l.tiers)})` : tiersLine(l.tiers));
+const heartbeatText = (minutes: number | null | undefined) => (minutes ? `every ${minutes} min` : 'off');
+
+/** The pool value a tool sets. "self" and the person's own login are refused: the page has no such choice (w11462). */
+function toolPoolValue(pool: string, person: string): string {
+  const v = pool.trim();
+  if (!v || v.toLowerCase() === 'self' || isSamePerson(v, person))
+    throw new Error(`"${v}" does not say which choice is meant: ${[PORTAL_POOL, OWN_FIRST].map((x) => poolText(poolChoice(x))).join(' or ')}. Name one of those values, as ${person}'s Settings page does; account_settings shows what is set now`);
+  return poolValue(v, person);
+}
+
+/** The settings a POST /api/settings body changes. */
+function settingsKinds(b: Record<string, unknown>): PrefKind[] {
+  const list = (b.modelList as { kind?: unknown } | undefined)?.kind;
+  return [
+    ...(b.pool !== undefined ? (['pool'] as const) : []),
+    ...(b.heartbeatMinutes !== undefined ? (['heartbeat'] as const) : []),
+    ...(b.model !== undefined ? MODEL_LIST_KINDS : []),
+    ...(b.geminiModel !== undefined ? (['worker'] as const) : []),
+    ...([...MODEL_LIST_KINDS, 'dispatcher'] as const).filter((k) => k === list),
+  ];
+}
+
 const OWN_WORDS = z
   .string()
   .max(500)
@@ -5115,11 +5143,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const probed = vaultContext()?.githubIdentity?.(wantGh) ?? githubTokens()?.identityFor(wantGh);
       if (probed) return `its process started with the neutral git identity fallback and ${wantGh}'s GitHub identity (${probed.email}) is now known, so it restarts before this turn (w10192)`;
     }
-    // w1717: the person's pool setting changed since the process started (to another person's pool, or back to self).
+    // w1717: the person's pool setting changed since the process started (to another person's pool, or back to the portal pool).
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
     if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
-    return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${isSamePerson(pool, want) ? 'their own' : `${pool}'s`} now (their pool setting), so it restarts there before this turn (w1717)`;
+    return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want)} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
   /**
@@ -5155,10 +5183,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
     const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool, person);
-    if (out) return `its process runs on ${out}, so it restarts on a token with room in ${isSamePerson(pool, person) ? 'its person' : pool}'s pool before this message (w1745)`;
+    if (out) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
     const on = this.tokenOwner?.(i.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
-    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now, so it restarts there before this message (w1717)`;
+    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person)} now, so it restarts there before this message (w1717)`;
   }
 
   /**
@@ -5236,7 +5264,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
-    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${isSamePerson(pool, person) ? 'their own' : `${pool}'s`} now (w1717)`;
+    return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person)} now (w1717)`;
   }
 
   /** w10805: called on the hub whenever a user's pool or model list preference changes so cells receive PUT /internal/user-prefs immediately. */
@@ -5248,15 +5276,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /**
-   * Set whose Claude pool `person`'s work runs on (w1717): another person's user id, or null / "self" / their own for their
-   * own. Each operator sets their own, in Settings or through their orchestrator's set_pool (lothsahn, 2026-10-21: "It should
+   * Set whose accounts `person`'s work runs on (w1717): a value of shared/poolChoices.ts; null, "self" and their own login
+   * are the portal pool, as "pool" is. Each operator sets their own, in Settings or through their orchestrator's set_pool (lothsahn, 2026-10-21: "It should
    * just be one row that allows me to override my default pool for another operator (ben) and then all my billing goes
    * there, or vice versa"). Refused, nothing changed, for an unknown login or a person with no Claude pool. Applies at each
    * process start of their workers, orchestrator and ops jobs (accountMove restarts an idle one at its next message), and at
    * once to their requests Blocked on the old pool's usage limit (w8685, Orchestrators.poolChanged).
-   * Returns the pool now set.
+   * `src`: who, by which page or tool (kept as the setting's last change, w11462). Returns the pool now set, as poolOf.
    */
-  setPool(person: string, from: string | null | undefined, by: string): string {
+  setPool(person: string, from: string | null | undefined, src: PrefSource): string {
     const people = this.identity.list().map((u) => u.userId);
     person = people.find((u) => isSamePerson(u, person)) ?? person;
     const before = this.poolOf(person);
@@ -5264,10 +5292,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const hasEntry = (name: string) =>
       !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && servesPerson(e, person));
     const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined);
-    this.store.putSettings({ pool: pools });
+    const was = poolText(this.poolChoiceOf(person));
+    const moved = !isSamePerson(before, poolOwnerOf(pools, person));
+    this.store.putSettings({ pool: pools, ...this.prefRecord('pool', person, src, was, moved) });
     const after = this.poolOf(person);
-    if (!isSamePerson(before, after)) {
-      console.log(`pool setting (w1717): ${person}'s work now runs on ${isSamePerson(after, person) ? 'their own pool' : `${after}'s pool`} (was ${isSamePerson(before, person) ? 'their own' : `${before}'s`}), set by ${by}`);
+    if (moved) {
+      console.log(`pool setting (w1717): ${person}'s account pool is now ${poolText(this.poolChoiceOf(person))} (was ${was}), set by ${sourceText(src)}`);
       // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
       this.applyAccountConfig(`${person}'s pool setting changed`);
       // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
@@ -5276,6 +5306,56 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     this.onPrefsChanged?.();
     return after;
+  }
+
+  /** `person`'s pool setting as their Settings page shows it (w11462). */
+  poolChoiceOf(person: string): PoolChoice {
+    return poolChoice(poolValueOf(this.store.settings.pool, person), this.identity.list(), this.pinnable(person));
+  }
+
+  /** What `person`'s Settings page offers for it, in its order. */
+  poolChoicesFor(person: string): PoolChoice[] {
+    const people = this.identity.list().map((u) => ({ ...u, hasPool: this.hasPool?.(u.userId) ?? false }));
+    return poolChoices(person, { people, accounts: this.pinnable(person), now: poolValueOf(this.store.settings.pool, person) });
+  }
+
+  /** The Claude and Google accounts `person` may pin, as index.ts's poolAccounts lists them for their page. */
+  private pinnable(person: string): { name: string; kind: string }[] {
+    return (vaultContext()?.vault.list?.() ?? []).filter((e) => (SUBSCRIPTION_KINDS as readonly string[]).includes(e.kind) && !e.disabled && servesPerson(e, person)).map((e) => ({ name: e.name, kind: e.kind }));
+  }
+
+  /** The settings patch that keeps who changed a setting (w11462). A tool that sets what is already set leaves the record. */
+  private prefRecord(kind: PrefKind, person: string, src: PrefSource, was: string, moved: boolean): Pick<AppSettings, 'prefChanges'> {
+    return moved || src.via === 'page' ? { prefChanges: withPrefChange(this.store.settings, kind, person, src, was, new Date().toISOString()) } : {};
+  }
+
+  /** One setting of `person`'s in words: what it is, and who set it when (w11462; set_pool, set_default_model, account_settings). */
+  prefNow(kind: PrefKind, person: string): { what: string; now: string; chosen: boolean; change: PrefChange | undefined } {
+    const change = prefChangeOf(this.store.settings, kind, person);
+    if (kind === 'pool') {
+      const c = this.poolChoiceOf(person);
+      return { what: `${person}'s account pool`, now: poolText(c), chosen: c.value !== PORTAL_POOL, change };
+    }
+    if (kind === 'heartbeat') {
+      const min = Object.entries(this.store.settings.heartbeat ?? {}).find(([k]) => isSamePerson(k, person))?.[1];
+      return { what: `${person}'s heartbeat`, now: heartbeatText(min), chosen: !!min, change };
+    }
+    const l = this.modelList(kind, kind === 'dispatcher' ? undefined : person);
+    return { what: kind === 'dispatcher' ? "the dispatcher's model list" : `${person}'s ${kind} model list`, now: listText(l), chosen: !l.auto, change };
+  }
+
+  /**
+   * w11462: throws, before anything is written, when a tool's call would undo a choice of the person's own on their page
+   * (server/prefSource.ts prefGuard): their page change stands until they type that they want another. `chatId`: the
+   * caller's chat with its person, none for a remote client. The dispatcher's list is any owner's own.
+   */
+  private guardPrefs(kinds: readonly PrefKind[], person: string, by: Requester, chatId: string | undefined, words: string | undefined) {
+    const ask = chatId ? this.orchestrators.settingAsk(chatId, words) : {};
+    for (const kind of new Set(kinds)) {
+      const p = this.prefNow(kind, person);
+      const why = prefGuard({ change: p.change, chosen: p.chosen, acts: ask.acts, quoted: ask.quoted, ownPerson: kind === 'dispatcher' || isSamePerson(person, by.userId), now: Date.now() });
+      if (why) throw new Error(`nothing changed: ${p.what} is ${p.now}, ${changeText(p.change)}. A choice made on the Settings page is not replaced by a tool on older or indirect words: ${why}. Tell ${by.displayName} what is set now, and ask only if it is still unclear what they want (w11462)`);
+    }
   }
 
   /**
@@ -5332,16 +5412,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const pools = this.poolsPassMemo ?? ctx.vault.pools({ usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, now: ctx.now, reservedFor: ctx.reservedFor });
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
-    const poolLabel = poolPref.toLowerCase() === 'pool' || poolPref.toLowerCase() === 'own-first' ? 'portal' : poolPref.toLowerCase();
-    if (!list.length) return { out: `${poolLabel}'s pool has no Claude token` };
+    const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
+    if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
       const allRefused = list.every((t) => t.view.refused);
-      return { out: allRefused ? `${poolLabel}'s Claude pool is refused` : `${poolLabel}'s Claude pool is used up` };
+      return { out: allRefused ? `${poolLabel}: refused` : `${poolLabel}: used up` };
     }
     const runnable = avail.filter((t) => poolViewUsable(t.view));
     if (opts.worker && !runnable.length) {
-      return { out: `${poolLabel}'s Claude pool is held (${avail[0].view.why})` };
+      return { out: `${poolLabel}: held (${avail[0].view.why})` };
     }
     const best = (runnable.length ? runnable : avail)[0];
     const nowMs = ctx.now?.() ?? Date.now();
@@ -5547,7 +5627,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       person = o.person;
       poolPref = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
       ownPoolOnly = !!o.ownPool;
-      whose = `${poolPref ?? 'nobody'}'s pool`;
+      whose = poolWords(poolPref, person);
     }
     const picked = this.cachedPickAgy(ctx, person, poolPref, ownPoolOnly);
     if (!picked) return { out: `no Antigravity sign-in in ${whose}` };
@@ -5672,17 +5752,21 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (modelPlan, within their engine) and orchestrators at their next turn or, across engines, between turns
    * (applyAccountConfig). Returns the list kept, or "auto". Throws, nothing changed, on an unknown login or model.
    */
-  setModelList(person: string, kind: AnyModelList, list: unknown, by: string): string {
+  setModelList(person: string, kind: AnyModelList, list: unknown, src: PrefSource): string {
     const bad = modelListProblem(list);
     if (bad) throw new Error(bad);
     const keep = normalizeModelTiers(list);
-    const line = (t: ModelTiers) => `primary ${t.primary.join(', ')}${t.fallback.length ? `; fallback ${t.fallback.join(' > ')}` : ''}`;
+    const same = (a: { tiers: ModelTiers; auto: boolean }, b: typeof a) => a.auto === b.auto && tiersLine(a.tiers) === tiersLine(b.tiers);
     if (kind === 'dispatcher') {
+      const before = this.modelList(kind, undefined);
       this.store.putSettings({ dispatcherModels: keep });
-      console.log(`model lists (w9100): the dispatcher's list is now ${keep ? line(keep) : 'Auto'}, set by ${by}`);
+      const after = this.modelList(kind, undefined);
+      const record = this.prefRecord(kind, person, src, listText(before), !same(before, after));
+      if (record.prefChanges) this.store.putSettings(record);
+      console.log(`model lists (w9100): the dispatcher's list is now ${listText(after)} (was ${listText(before)}), set by ${sourceText(src)}`);
       this.afterModelChange(undefined);
       this.onPrefsChanged?.();
-      return keep ? line(keep) : 'auto';
+      return keep ? tiersLine(keep) : 'auto';
     }
     const people = this.identity.list().map((u) => u.userId);
     const who = people.find((u) => isSamePerson(u, person));
@@ -5690,12 +5774,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const before = this.modelList(kind, who);
     this.store.putSettings({ modelLists: withModelTiers(this.modelLists(), who, kind, keep) });
     const after = this.modelList(kind, who);
-    if (line(before.tiers) !== line(after.tiers) || before.auto !== after.auto) {
-      console.log(`model lists (w9100): ${who}'s ${kind} list is now ${after.auto ? `Auto (${line(after.tiers)})` : line(after.tiers)}, set by ${by}`);
+    const record = this.prefRecord(kind, who, src, listText(before), !same(before, after));
+    if (record.prefChanges) this.store.putSettings(record);
+    if (!same(before, after)) {
+      console.log(`model lists (w9100): ${who}'s ${kind} list is now ${listText(after)} (was ${listText(before)}), set by ${sourceText(src)}`);
       this.afterModelChange(who);
       this.onPrefsChanged?.();
     }
-    return after.auto ? 'auto' : line(after.tiers);
+    return after.auto ? 'auto' : tiersLine(after.tiers);
   }
 
   /** w9100: after a list changed, ask the workers of that person (everyone's, for none) again, as w8703 did for a default model. */
@@ -5729,14 +5815,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * set_default_model both reach them).
    * Returns the value kept. Throws, nothing changed, on an unknown login or value.
    */
-  setModelPref(person: string, kind: 'claude' | 'gemini', value: string | null | undefined, by: string): string {
+  setModelPref(person: string, kind: 'claude' | 'gemini', value: string | null | undefined, src: PrefSource): string {
     // w9100: the w8628 settings are model lists now; this keeps set_default_model's and old clients' calls meaning the same.
     const people = this.identity.list().map((u) => u.userId);
     const who = people.find((u) => isSamePerson(u, person));
     if (!who) throw new Error(`${person} is not a login here (${people.join(', ')})`);
     const v = (value ?? '').trim().toLowerCase() || 'auto';
     // The old key is kept too, so a portal rolled back past w9100 still reads the person's choice.
-    this.store.putSettings(kind === 'claude' ? { model: withModelPref(this.store.settings.model, who, v, people, CLAUDE_MODEL_CHOICES, 'model') } : { geminiModel: withModelPref(this.store.settings.geminiModel, who, v, people, GEMINI_MODEL_CHOICES, 'gemini_model') });
+    // Written after the lists: with no list kept yet they read from this key, and the change would be logged and recorded as none (w11462).
+    const oldKey: Partial<AppSettings> = kind === 'claude' ? { model: withModelPref(this.store.settings.model, who, v, people, CLAUDE_MODEL_CHOICES, 'model') } : { geminiModel: withModelPref(this.store.settings.geminiModel, who, v, people, GEMINI_MODEL_CHOICES, 'gemini_model') };
     const stored = storedModelTiers(this.modelLists(), who, 'worker');
     const gem = tierModels(stored).filter((m) => engineOf(m) === 'agy');
     if (kind === 'claude') {
@@ -5744,8 +5831,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // "auto": every list back to Auto (a Gemini pick stays as the Workers fallback); a model: forced on all three, as w8628's was.
       for (const k of MODEL_LIST_KINDS) {
         const primary = v === 'auto' ? (k === 'worker' && gem.length ? ['opus'] : undefined) : [v];
-        this.setModelList(who, k, primary ? { primary, fallback: k === 'worker' ? gem : [] } : null, by);
+        this.setModelList(who, k, primary ? { primary, fallback: k === 'worker' ? gem : [] } : null, src);
       }
+      this.store.putSettings(oldKey);
       this.afterModelChange(who);
       return v;
     }
@@ -5754,7 +5842,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const claude = tierModels(stored).filter((m) => engineOf(m) === 'claude');
     const primary = claude.length ? claude : ['opus'];
     const onlyOpus = primary.length === 1 && primary[0] === 'opus';
-    this.setModelList(who, 'worker', id ? { primary, fallback: [id] } : onlyOpus ? null : { primary, fallback: [] }, by);
+    this.setModelList(who, 'worker', id ? { primary, fallback: [id] } : onlyOpus ? null : { primary, fallback: [] }, src);
+    this.store.putSettings(oldKey);
     this.afterModelChange(who);
     return v;
   }
@@ -10979,6 +11068,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     };
     const tool: ToolMaker = (name, description, schema, handler) => ({ name, description, schema, handler: handler as ToolSpec['handler'] });
     // Each orchestrator's timers are its own; a remote client's are its person's own orchestrator's (as wake_me's are).
+    // The person's chat a setting's change may rest on (w11462); the dispatcher and an /mcp client have none.
+    const personChat = () => (ctx.role === 'personal' ? ctx.sessionId : undefined);
     const timerOwner = () => ctx.sessionId ?? (ctx.owner ? this.orchestrators.personalFor(ctx.owner).info.id : this.dispatcherId);
     return [
         tool(
@@ -11324,7 +11415,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           { session_id: z.string(), title: z.string() },
           wrap(async ({ session_id, title }) => {
             const w = worker(session_id);
-            return `Agent ${w.info.id} is now "${this.sessions.setTitle(session_id, title)}".`;
+            const was = w.info.title;
+            return `Agent ${w.info.id} is now "${this.sessions.setTitle(session_id, title)}" (it was "${was}").`;
           }),
         ),
         tool(
@@ -11626,18 +11718,44 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         tool(
           'set_heartbeat',
           "Turn your person's heartbeat on or off: while any of their workers is mid-turn, you are woken every N minutes with the list of their busy workers, to post them a one-line status. Never while everything is idle. Only when they ask for it.",
-          { minutes: z.number().int().min(5).max(240).optional().describe('Every N minutes (15 is a good default).'), off: z.boolean().optional() },
-          wrap(async ({ minutes, off }) => {
+          { minutes: z.number().int().min(5).max(240).optional().describe('Every N minutes (15 is a good default).'), off: z.boolean().optional(), words: OWN_WORDS },
+          wrap(async ({ minutes, off, words }) => {
             const who = ctx.owner ?? actor();
-            const next = this.setHeartbeat(who.userId, off ? null : (minutes ?? 15));
-            return next ? `Heartbeat every ${next} min while ${who.displayName}'s workers are busy.` : 'Heartbeat off.';
+            const next = off ? null : (minutes ?? 15);
+            const before = this.prefNow('heartbeat', who.userId);
+            if (before.now === heartbeatText(next)) return `Nothing changed: the heartbeat is already ${before.now}, ${changeText(before.change)}.`;
+            this.guardPrefs(['heartbeat'], who.userId, who, personChat(), words);
+            this.setHeartbeat(who.userId, next, byTool(who, 'set_heartbeat'));
+            return `${next ? `Heartbeat every ${next} min while ${who.displayName}'s workers are busy.` : 'Heartbeat off.'} It was ${before.now}, ${changeText(before.change)}.`;
+          }),
+        ),
+        tool(
+          'account_settings',
+          "Read your person's account settings as their Settings page shows them (w11462): the account pool (value, label, what it means, and the choices they have), their model lists, their heartbeat, and for each who set it, when, by the page or which tool, and what it was before. Read-only. Read it before you say what is set, before a card about it, and before set_pool, set_default_model or set_heartbeat.",
+          { person: z.string().optional().describe("An owner's orchestrator only: another login. Default: your person.") },
+          wrap(async ({ person }) => {
+            const by = ctx.owner ?? actor();
+            const owner = this.identity.get(by.userId)?.role === 'owner';
+            const other = person?.trim() && !isSamePerson(person.trim(), by.userId) ? person.trim() : undefined;
+            if (other && !owner) throw new Error("only an owner's orchestrator reads another person's account settings");
+            const who = this.identity.list().find((u) => isSamePerson(u.userId, other ?? by.userId))?.userId;
+            if (!who) throw new Error(`${other ?? by.userId} is not a login here (${this.identity.list().map((u) => u.userId).join(', ')})`);
+            const kinds: PrefKind[] = ['pool', ...MODEL_LIST_KINDS, ...(owner ? (['dispatcher'] as const) : []), 'heartbeat'];
+            return [
+              ...kinds.map((k) => {
+                const p = this.prefNow(k, who);
+                return `${p.what}: ${p.now}${k === 'pool' ? `, ${this.poolChoiceOf(who).meaning}` : ''}; ${changeText(p.change)}`;
+              }),
+              `Account pool choices on ${who}'s Settings page (set_pool takes the value in brackets):`,
+              ...this.poolChoicesFor(who).map((c) => `- ${poolText(c)}: ${c.meaning}`),
+            ].join('\n');
           }),
         ),
         tool(
           'set_pool',
-          "Choose whose Claude token pool all of your person's work runs on (w1717, docs/vault.md section 4, \"Picking another person's pool\"): `self` (the default, their own) or another operator's user id (e.g. \"ben\"); the same as their Settings, \"Claude pool\". It moves all of their Claude billing: their workers and standing agents (new requests, and those they take over by acting on them), you, their orchestrator, and the ops worker's jobs for you. The picked pool keeps its own limits: workers wait while it is held, never on their own pool; you and the ops worker use it past its caps as on their own. Their GitHub token stays their own. A live idle worker, and you, restart on the new pool at the next message. Only when your person asks for it, in their own words.",
+          "Choose whose accounts all of your person's work runs on (w1717, w11462, docs/vault.md section 4, \"Whose accounts your work runs on\"): the choices of their Settings page, \"Account pool\", by the same values: `pool` (\"Portal pool (shared accounts)\", the default: every account that serves them, their own and the shared ones), `own-first` (\"Use my own accounts first\"), another login (\"<Name>\u2019s pool\"), or `vault:<account>` (\"Pin: <account>\"). account_settings lists them with what is set now, who set it and when: read it first. A choice they made on the page is not replaced unless they typed, after making it, that they want this one: quote that in words (a click on a card does not count); else the call changes nothing and says what is set. It moves all of their Claude billing: their workers and standing agents (new requests, and those they take over by acting on them), you, their orchestrator, and the ops worker's jobs for you. The picked pool keeps its own limits: workers wait while it is held, never on another pool; you and the ops worker use it past its caps as on their own. Their GitHub token stays their own. A live idle worker, and you, restart on the new pool at the next message. Only when your person asks for it, in their own words.",
           {
-            pool: z.string().describe('"self", or the user id whose pool to use (an operator with a Claude token in the vault).'),
+            pool: z.string().describe('"pool", "own-first", "vault:<account>" or another login (account_settings lists the ones they have). "self" is refused: it never said which of the first two it meant.'),
             words: OWN_WORDS,
             person: z.string().optional().describe("An owner's orchestrator only (w13): another login whose pool to set, e.g. a member with no Claude token of their own, whose orchestrator cannot start until their work bills to someone's pool. Default: your person."),
           },
@@ -11650,11 +11768,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // An owner may set another login's (w13): a member with no Claude token of their own gets no orchestrator until an
             // owner bills their work to a pool, and the Settings row sets only the signed-in person's own.
             const other = person?.trim() && !isSamePerson(person.trim(), by.userId) ? person.trim() : undefined;
-            if (other && this.identity.get(by.userId)?.role !== 'owner') throw new Error(`only an owner's orchestrator sets another person's pool; ${other} sets their own in Settings, "Claude pool"`);
+            if (other && this.identity.get(by.userId)?.role !== 'owner') throw new Error(`only an owner's orchestrator sets another person's pool; ${other} sets their own in Settings, "Account pool"`);
             const who = other ?? by.userId;
-            const now = this.setPool(who, pool, `${by.displayName}'s orchestrator`);
             const whose = this.identity.list().find((u) => isSamePerson(u.userId, who))?.userId ?? who;
-            return `${whose}'s work runs on ${isSamePerson(now, whose) ? 'their own Claude pool (self)' : `${now}'s Claude pool`} from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
+            const to = toolPoolValue(pool, whose);
+            const before = this.prefNow('pool', whose);
+            if (isSamePerson(this.poolChoiceOf(whose).value, to)) return `Nothing changed: ${before.what} is already ${before.now}, ${changeText(before.change)}.`;
+            this.guardPrefs(['pool'], whose, by, personChat(), words);
+            this.setPool(whose, to, byTool(by, 'set_pool'));
+            const now = this.poolChoiceOf(whose);
+            return `${before.what} is now ${poolText(now)}: ${now.meaning}. It was ${before.now}, ${changeText(before.change)}. It applies from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
           }),
         ),
         tool(
@@ -11695,14 +11818,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (model !== undefined) withModelPref(this.store.settings.model, who, model, people, CLAUDE_MODEL_CHOICES, 'model');
             if (gemini_model !== undefined) withModelPref(this.store.settings.geminiModel, who, gemini_model, people, GEMINI_MODEL_CHOICES, 'gemini_model');
             const canon = people.find((u) => isSamePerson(u, who)) ?? who;
-            const from = `${by.displayName}'s orchestrator`;
+            const from = byTool(by, 'set_default_model');
+            const touched: AnyModelList[] = [...(model !== undefined ? MODEL_LIST_KINDS : []), ...(gemini_model !== undefined ? (['worker'] as const) : []), ...named.map(([k]) => k)];
+            const before = [...new Set(touched)].map((k) => ({ k, ...this.prefNow(k, canon) }));
+            // A list named as it already is undoes nothing, so it needs no words.
+            const asked = new Map(named.map(([k, v]) => [k, normalizeModelTiers(asList(v))] as const));
+            const moves = before.filter(({ k, now }) => (model !== undefined && k !== 'dispatcher') || (gemini_model !== undefined && k === 'worker') || now !== listText(asked.get(k) ? { tiers: asked.get(k)!, auto: false } : { ...this.modelList(k, undefined), auto: true }));
+            this.guardPrefs(moves.map((m) => m.k), canon, by, personChat(), words);
             const out: string[] = [];
             if (model !== undefined) out.push(`all lists ${this.setModelPref(who, 'claude', model, from)}`);
             if (gemini_model !== undefined) out.push(`Gemini ${this.setModelPref(who, 'gemini', gemini_model, from)}`);
             for (const [k, v] of named) out.push(`${k} ${this.setModelList(who, k, asList(v), from)}`);
             const now = [...MODEL_LIST_KINDS, ...(dispatcher !== undefined ? (['dispatcher'] as const) : [])].map((k) => `${k} now picks ${resolutionLine(this.resolveModels(k, k === 'dispatcher' ? undefined : canon))}`);
             const due = this.modelMovesDue().filter((d) => isSamePerson(d.owner, canon));
-            return `${canon}: ${out.join('; ')}. ${now.join('. ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; ${due.length} of ${other ? 'their' : 'your'} workers restart at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one.`;
+            return `${canon}: ${out.join('; ')}. Before: ${before.map((b) => `${b.k} ${b.now}, ${changeText(b.change)}`).join('; ')}. ${now.join('. ')}. New sessions start on it; ${other ? 'their orchestrator' : 'you'} from the next turn; ${due.length} of ${other ? 'their' : 'your'} workers restart at their next turn, between turns, conversation kept (w8703${due.length ? `: ${due.map((d) => d.sessionId).join(', ')}` : ''}); a worker a person named a model for ("asked: …") keeps that one.`;
           }),
         ),
         tool(
@@ -12390,8 +12519,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         "Change a machine's label: the one-line purpose shown in list_machines and the dashboard.",
         { machine: z.string(), purpose: z.string() },
         wrap(async ({ machine, purpose }) => {
+          const was = mm.require(machine).purpose;
           const m = mm.setPurpose(machine, purpose);
-          return `Machine ${m.id} is now labelled "${m.purpose}".`;
+          return `Machine ${m.id} is now labelled "${m.purpose}" (it was "${was ?? ''}").`;
         }),
       ),
       tool(
@@ -12702,13 +12832,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     };
   }
 
-  /** Change a person's heartbeat (null: off). Returns the minutes now set. */
-  setHeartbeat(userId: string, minutes: number | null): number | null {
+  /** Change a person's heartbeat (null: off); `src` as setPool's. Returns the minutes now set. */
+  setHeartbeat(userId: string, minutes: number | null, src: PrefSource): number | null {
+    const was = this.prefNow('heartbeat', userId).now;
+    const moved = was !== heartbeatText(minutes);
     const all = { ...this.store.settings.heartbeat };
     const key = Object.keys(all).find((k) => k.toLowerCase() === userId.toLowerCase()) ?? userId;
     if (minutes) all[key] = minutes;
     else delete all[key];
-    this.store.putSettings({ heartbeat: all });
+    this.store.putSettings({ heartbeat: all, ...this.prefRecord('heartbeat', userId, src, was, moved) });
+    if (moved) console.log(`heartbeat: ${key}'s is now ${heartbeatText(minutes)} (was ${was}), set by ${sourceText(src)}`);
     return minutes;
   }
 
@@ -13116,6 +13249,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           if (hit.rule) {
             if (hit.rule.cls === 'own-turn' && (c.turnFrom ?? c.lastFrom) !== 'human') throw new Error(`${hit.rule.what}: only in a turn ${owner.displayName} started with a message of their own; a check-in, a timer or a relayed message is not one`);
             if (!this.personTurn(c.info.id, a.words)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words)}`);
+          }
+          // w11462: the Settings page's own route: a choice of the person's own there stands here as it does for set_pool.
+          if (a.method === 'POST' && pathname === '/api/settings') {
+            if (typeof a.body?.pool === 'string') toolPoolValue(a.body.pool, owner.userId);
+            this.guardPrefs(settingsKinds(a.body ?? {}), owner.userId, owner, c.info.id, a.words);
           }
           const r = await this.portalAct(owner.userId, a.method, a.path, a.body);
           if (hit.rule) console.log(`portal_action: ${a.method} ${pathname} for ${owner.userId} by their orchestrator ${c.info.id} -> ${r.status}${a.words ? ` (their words: ${JSON.stringify(a.words.slice(0, 200))})` : ''}`);
@@ -13987,7 +14125,7 @@ ${quietChatOn(this.cfg.orchestrator?.quietChat, owner.userId) ? `- ${quietChatRu
 - Style: lead with a one-line plain-language TL;DR, then detail only if useful. Be brief. Use request, sandbox and session ids so ${n} can find them. Your messages render as Markdown: \`![what it shows](<absolute path>)\` shows a PNG, JPG or SVG inline and an MP4, WebM or MOV as a player, and a \`\`\`mermaid block renders as a diagram.
 - **Review media goes inline, never a bare path, folder or name** (w1384; Ben: "Stop giving me paths to videos and inline the videos like you should be doing and I've reminded you as such like 100 times"): each still and clip is its own \`![name](<absolute path>)\` line; a folder (\`/srv/fff/review/<topic>/\`) is each of its files, newest first, never \`.preview/\`. Check before you send: FF Factory inlining what you name bare is only the backstop.
 - \`[for you]\` (w3253): start a message ${n} must act on, decide or answer (no ask_person card) with \`[for you]\`, the ask first. It waits over their message box until they reply, you close_question it, or they clear it. Never on relays.
-- **Claude pool** (w1717): \`set_pool\` bills all of ${n}'s Claude work to another operator's pool.
+- **Claude pool** (w1717): \`set_pool\` picks whose accounts ${n}'s work runs on. Read \`account_settings\` first: a choice made on their Settings page stands (w11462).
 - **UI stills** (w1399): \`read_rules ui\` before you brief FF1 stills (w7865), show ${n} a UI still or mock or ask for a UI OK; look at each first; one without a critic report goes back.
 `.trim();
   }

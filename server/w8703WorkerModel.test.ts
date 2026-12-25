@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -112,7 +113,7 @@ test("w8703: a live idle worker restarts on its person's default model at its ne
   assert.deepEqual(agents.modelMovesDue(), [], 'on Auto nothing moves');
 
   // Mid-turn it is never stopped: the message reaches the running process (the rule, asked directly).
-  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'fable', page('Lothsahn'));
   const move = (over: Partial<SessionInfo>, live = true) => (agents as unknown as { modelMove(s: unknown): string | undefined }).modelMove({ info: { ...s.info, ...over }, live });
   assert.equal(move({ status: 'running' }), undefined, 'mid-turn: not moved');
   assert.equal(move({ backgroundTasks: 1 } as Partial<SessionInfo>), undefined, 'a background task: not moved');
@@ -139,7 +140,7 @@ test("w8703: a live idle worker restarts on its person's default model at its ne
   assert.equal(agents.modelSwitches.switches().length, 1, 'no second restart');
 
   // Back on Auto: the model Auto gave it.
-  agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'auto', page('Lothsahn'));
   assert.deepEqual(agents.modelMovesDue().map((d) => [d.from, d.to, d.person]), [['fable', 'opus', undefined]]);
   sessions.send(id, 'And the fourth.', 'orchestrator');
   await until('the fourth answered on opus', () => s.info.model === 'opus' && s.info.status === 'idle' && replies(store, id) === 4);
@@ -193,7 +194,7 @@ test('w8703: a model a person asked for, and the dispatcher\'s start for nobody 
   // As a worker from before w8703: no pin on its record, its start line on the request says "asked:".
   delete all[2].info.modelPinned;
   assert.ok(store.work.get('w2')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes('(asked:')), store.work.get('w2')!.log.join('\n'));
-  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'fable', page('Lothsahn'));
   // w8744: Ben's own change would move the start for nobody too (its request bills to Ben, the system payer), so only
   // lothsahn's changes here.
   assert.deepEqual(agents.modelMovesDue(), [], 'none of the three moves');
@@ -228,7 +229,7 @@ test('w8703 review: a start in flight is not renamed, a closed request moves nob
   sa.stop();
   await until('stopped', () => !sa.live && sa.info.status === 'stopped');
   sessions.send(a, 'One.', 'system');
-  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'fable', page('Lothsahn'));
   sessions.send(a, 'Two.', 'system');
   await until('both answered', () => sa.info.status === 'idle' && sa.live && store.readTranscript(a).filter((e) => e.kind === 'result' && /^Echo: (One|Two)\./.test(e.text ?? '')).length === 2);
   if (sa.info.model === 'opus') {
@@ -247,11 +248,11 @@ test('w8703 review: a start in flight is not renamed, a closed request moves nob
   assert.equal(inner.modelMove(sa), undefined, 'tried already');
   assert.deepEqual(agents.modelMovesDue(), []);
   // Finding 4: Ben's change leaves that mark; lothsahn's own next change asks his worker again.
-  agents.setModelPref('ben', 'claude', 'sonnet', 'Ben');
+  agents.setModelPref('ben', 'claude', 'sonnet', page('Ben'));
   assert.equal(inner.modelTried.get(a), 'fable', "another person's change retries nothing of his");
   assert.deepEqual(agents.modelMovesDue().map((d) => [d.sessionId, d.to, d.owner]), [[b, 'sonnet', 'ben']], "Ben's worker only");
-  agents.setModelPref('ben', 'claude', 'auto', 'Ben');
-  agents.setModelPref('lothsahn', 'claude', 'sonnet', 'Lothsahn');
+  agents.setModelPref('ben', 'claude', 'auto', page('Ben'));
+  agents.setModelPref('lothsahn', 'claude', 'sonnet', page('Lothsahn'));
   assert.equal(inner.modelTried.has(a), false);
   assert.match(inner.modelMove(sa) ?? '', /restarts on sonnet before this turn/);
 
@@ -275,7 +276,7 @@ test("w8742: back on Auto, a worker whose model came from a default follows it (
   const { store, agents, call, sessions, dispatcher } = await setup(t);
   for (const w of ['w1', 'w2', 'w3']) store.putWork(item(w));
   store.workSeq = Math.max(store.workSeq, 3);
-  agents.setModelPref('lothsahn', 'claude', 'fable', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'fable', page('Lothsahn'));
   const old = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look at it.', title: 'A look', work_id: 'w1' })).text);
   const asked = idOf((await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Look at it.', title: 'Another look', work_id: 'w2', model: 'fable', model_reason: 'asked: "Fable for this one"' })).text);
   const all = [old, asked].map((id) => sessions.get(id));
@@ -285,7 +286,7 @@ test("w8742: back on Auto, a worker whose model came from a default follows it (
   delete all[0].info.modelAuto;
   assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (Lothsahn's default model)")), store.work.get('w1')!.log.join('\n'));
 
-  agents.setModelPref('lothsahn', 'claude', 'auto', 'Lothsahn');
+  agents.setModelPref('lothsahn', 'claude', 'auto', page('Lothsahn'));
   // The dispatcher names fable from a stale copy of the default: the start reads the default now, and it is Auto.
   const stale = await call(dispatcher(), 'start_agent', { sandbox: 'pc/gamma', prompt: 'Look at it.', title: 'A third look', work_id: 'w3', model: 'fable', model_reason: "lothsahn's default model" });
   assert.equal(stale.isError, false, stale.text);

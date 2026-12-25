@@ -77,7 +77,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/sessions/([\\w-]+)/person-messages/read', what: 'Chat: mark person-to-person messages read', cls: 'refused', why: "what the person has read is theirs to say: their own eyes on the message" },
   { method: 'POST', pattern: '/api/sessions/([\\w-]+)/person-messages/reply', what: 'Chat: reply to a person', cls: 'refused', why: SPEAK },
   { method: 'POST', pattern: '/api/sessions/([\\w-]+)/seen', what: 'Chat: mark a chat seen', cls: 'refused', why: "what the person has seen is theirs to say: their own eyes on it" },
-  { method: 'POST', pattern: '/api/timers/([\\w-]+)/([\\w-]+)', what: "Timers: pause, resume, run now or cancel an orchestrator's timer (body action)", cls: 'act' },
+  { method: 'POST', pattern: '/api/timers/([\\w-]+)/([\\w-]+)', what: "Timers: pause, resume or cancel an orchestrator's timer (body action)", cls: 'act' },
   { method: 'POST', pattern: '/api/attachments', what: 'Attachments: attach a file', cls: 'refused', why: "the file is on the person's own computer, in their browser (agents hand files on with publish_attachment)" },
   { method: 'PUT', pattern: '/api/attachments/uploads/([a-f0-9]{32})', what: 'Attachments: upload a part', cls: 'refused', why: "the file is on the person's own computer, in their browser" },
   { method: 'DELETE', pattern: '/api/attachments/uploads/([a-f0-9]{32})', what: 'Attachments: cancel an upload', cls: 'refused', why: "the upload is the person's browser's" },

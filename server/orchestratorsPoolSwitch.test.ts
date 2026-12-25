@@ -8,7 +8,7 @@ import { BlockerWatch } from './blockerWatch.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { setVaultContext } from './vault.ts';
 import { useFakeVault } from './testVault.ts';
-import { agentsRoom, LOTH_TOKEN, POOL_HELD_UNTIL, putRequests, setupOnMachine, startedFor, until } from './orchestratorsTestKit.ts';
+import { agentsRoom, LOTH_TOKEN, POOL_HELD_UNTIL, putRequests, setupOnMachine, startedFor, until, page } from './orchestratorsTestKit.ts';
 
 const BEN_TOKEN = 'vault-ben-1 …CAAA';
 type Env = Awaited<ReturnType<typeof setupOnMachine>>;
@@ -47,7 +47,7 @@ function twoPools(t: { after: (fn: () => void) => void }, env: Env) {
   a.usageRef = (ref) => poolForRef(ref, pools());
   a.usagePool = (ref) => poolForRef(ref, pools());
   agents.hasPool = () => true;
-  agents.setPool('lothsahn', 'ben', 'Lothsahn');
+  agents.setPool('lothsahn', 'ben', page('Lothsahn'));
   return { serving, asked, pools, usageClear: (ref: string) => poolForRef(ref, pools())?.serves };
 }
 
@@ -78,7 +78,7 @@ test("w8685: a worker held on ben's pool at its limit starts on lothsahn's own p
   const { a, asked } = await heldOnBens(t, env);
   const runs = asked.length;
   // 16:16Z on 2026-12-06: set_pool "self". Nothing else is done: no message, no decide_work, no watch tick.
-  agents.setPool('lothsahn', 'self', 'Lothsahn');
+  agents.setPool('lothsahn', 'self', page('Lothsahn'));
   const w1 = store.work.get('w1')!;
   assert.equal(w1.status, 'active', 'the stale gate is gone');
   assert.equal(w1.blocked, undefined);
@@ -98,7 +98,7 @@ test("w8685: when the pool the setting changes to is held too, the request's blo
   const { a, serving, usageClear } = await heldOnBens(t, env);
   const watch = new BlockerWatch({ store, orchestrators: o, usageClear, now: () => Date.parse('2026-10-12T12:35:00Z') });
   serving.lothsahn = false;
-  agents.setPool('lothsahn', 'self', 'Lothsahn');
+  agents.setPool('lothsahn', 'self', page('Lothsahn'));
   const w1 = store.work.get('w1')!;
   assert.equal(w1.status, 'blocked');
   assert.equal(w1.blocked?.ref, LOTH_TOKEN, "the ledger names the pool he runs on now, not ben's");
@@ -133,7 +133,7 @@ test("w8685: a switch made before FF Factory looked (the pass at its start) clea
   // The setting as it was saved on 2026-12-06, by code that did not look at the gates.
   const real = o.poolChanged.bind(o);
   (o as unknown as { poolChanged: unknown }).poolChanged = () => ({ released: [], moved: [] });
-  agents.setPool('lothsahn', 'self', 'Lothsahn');
+  agents.setPool('lothsahn', 'self', page('Lothsahn'));
   (o as unknown as { poolChanged: unknown }).poolChanged = real;
   assert.equal(store.work.get('w1')!.blocked?.ref, BEN_TOKEN, 'as on 2026-12-06: still Blocked on a pool he left');
   // A check-in of its own that the block holds (w829): stamp hands those back when a block ends, which would wake it.
