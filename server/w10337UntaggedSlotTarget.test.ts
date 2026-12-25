@@ -130,6 +130,25 @@ test('w10337: the low-disk notice does not call an unjudged target a warm cache'
   }
 });
 
+test('w10337: nor does it when warn mode keeps part of an untagged target, or all of it for a running build', async (t) => {
+  const { root, p } = slot1(t);
+  const GB = 1024 ** 3;
+  const notice = async (procList: typeof procs, mode: string) => {
+    const r = await plan(root, { low: true, procs: procList, settings: { ffuSlotLowMode: 'trim', ffuSlotTargetCapGB: 1e-9, ffuUntaggedTargetMode: mode } });
+    const held = r.held!.filter((h) => h.path === p).map((h) => ({ ...h, bytes: 21 * GB }));
+    assert.equal(held.length, 1, mode);
+    // The busy re-check (machine/ffuBusyRetry.ts) knows a kept slot by how its line starts.
+    assert.ok(held[0]!.why.startsWith("an ffu slot's "), held[0]!.why);
+    return describeShortfall({ removed: 0, freedBytes: 0, freeBytes: 14 * GB, softFreeGB: 20, held } as unknown as Parameters<typeof describeShortfall>[0]);
+  };
+  const building = [...procs, { pid: 77, ppid: 1, cmd: `${path.join(p, 'debug', 'ffu-headless')} serve` }];
+  for (const list of [procs, building]) {
+    for (const mode of ['off', 'warn']) assert.doesNotMatch(await notice(list, mode), /must NOT be trimmed/, mode);
+    // The control: judged for real, what stays of it is a warm cache.
+    assert.match(await notice(list, 'on'), /must NOT be trimmed/);
+  }
+});
+
 test('w10337: the switch', () => {
   const mode = (cfg: object) => runnerFirstSettings(cfg).ffuUntaggedTargetMode;
   assert.deepEqual([mode({}), mode({ ffuUntaggedTargetMode: 'on' }), mode({ ffuUntaggedTargetMode: 'off' }), mode({ ffuUntaggedTargetMode: 'On' })], ['warn', 'on', 'off', 'warn']);

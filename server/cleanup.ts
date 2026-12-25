@@ -3866,7 +3866,7 @@ export function describeShortfall(s: CleanupSummary): string {
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
   // w10337: a released build slot kept only for its settle time is no warm cache: clean-up takes it within minutes.
   // Nor is a slot target without cargo's tag, which the rules do not judge or only list.
-  const warm = (s.held ?? []).filter((h) => !/kept: written or released |kept: it has no CACHEDIR\.TAG|kept: warn-only/.test(h.why));
+  const warm = (s.held ?? []).filter((h) => !/kept: written or released |kept: it has no CACHEDIR\.TAG|warn-only \(ffuUntaggedTargetMode/.test(h.why));
   const heldBytes = warm.reduce((n, h) => n + h.bytes, 0);
   const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
   const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);

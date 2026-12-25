@@ -2623,6 +2623,8 @@ export async function planInstallLeftovers(o: {
     }
     // w10337: in warn mode nothing of an untagged target goes: what the rules above planned there is listed.
     for (const target of untaggedWarn) {
+      // What the rules kept of it says so too: the low-disk notice counts no unjudged target as a warm cache (describeShortfall).
+      for (const h of held) if (within(h.path, target)) h.why += '; warn-only (ffuUntaggedTargetMode warn, w10337)';
       for (const [p, it] of [...items]) {
         if (!within(p, target)) continue;
         items.delete(p);
