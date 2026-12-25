@@ -145,7 +145,9 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     res.writeHead(403, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ error: 'forbidden' }));
   }
-  const missing = !fs.existsSync(file) || fs.statSync(file).isDirectory();
+  // w11167: looked at off the event loop: every page load comes here, and a slow disk under the app folder held the whole portal
+  const st = await fs.promises.stat(file).catch(() => undefined);
+  const missing = !st || st.isDirectory();
   // A page from an older build asking for one of its bundles that a rebuild removed: index.html in its place
   // would fail as a script with a MIME error, which the page cannot tell from a network error.
   if (missing && url.pathname.startsWith('/assets/')) {
@@ -154,7 +156,7 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
   }
   if (missing || file === path.join(webDir, 'index.html')) return serveIndex(webDir, req, res, brand);
   if (brand && path.extname(file) === '.webmanifest') {
-    const body = Buffer.from(brandedManifest(fs.readFileSync(file, 'utf8'), brand));
+    const body = Buffer.from(brandedManifest(await fs.promises.readFile(file, 'utf8'), brand));
     res.writeHead(200, { 'content-type': TYPES['.webmanifest'], 'cache-control': REVALIDATE, 'content-length': body.length });
     return res.end(body);
   }
@@ -163,7 +165,7 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     'cache-control': file.includes(`${path.sep}assets${path.sep}`) ? IMMUTABLE : REVALIDATE,
   };
   // The bundle and styles gzipped (made once per build, server/compress.ts).
-  const gz = acceptsGzip(req.headers['accept-encoding']) ? await gzippedFile(file, fs.statSync(file)) : undefined;
+  const gz = acceptsGzip(req.headers['accept-encoding']) ? await gzippedFile(file, st) : undefined;
   if (gz) {
     res.writeHead(200, { ...headers, 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'content-length': gz.length });
     return res.end(gz);
