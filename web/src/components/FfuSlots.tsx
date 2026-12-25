@@ -49,7 +49,7 @@ export function FfuSlotsSection({ app, report, now }: { app: AppState; report: F
                     <span className="dim"> · {HOLDER[s.holderIs ?? 'unknown']}{s.takenAt ? ` · since ${fmtRelative(s.takenAt, now)}` : ''}</span>
                   </span>
                 ) : (
-                  <span className="dim">released</span>
+                  <span className="dim">released{s.free && s.waits ? (s.waits === 'line' ? ', set aside for a worker in line' : ', a new build waits for disk') : ''}</span>
                 )}
                 <span className="dim mono ellipsis">
                   {s.branch ?? 'origin/main'}

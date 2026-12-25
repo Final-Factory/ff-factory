@@ -4130,9 +4130,11 @@ export class Daemon {
       // The last pass's free space against the soft threshold: ff-leftovers folders gives a finished worker's bulk minutes, not a day (w2223).
       ...(this.cleaner.last ? { low: !!this.cleaner.last.belowSoft } : {}),
       // w8691: the pool's critical line; ff-leftovers lists an idle FFU runner's job folder DELETE only with free space below it.
-      ...(this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
+      // w10337: neither before the portal's welcome: daemon.json's may be long stale (m3: 50 GB against the portal's 15, so every take
+      // was refused for disk after each restart), and a reader without them uses the default or lists nothing.
+      ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
-      ...(this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
+      ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -9865,6 +9867,7 @@ export class Daemon {
           this.reportSandboxes();
         }
         this.pool.settle();
+        this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         const known = new Set(msg.sessions.map((s) => s.id));
         let dropped = 0;
         for (const [id, e] of this.entries) {
