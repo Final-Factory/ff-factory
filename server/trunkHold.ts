@@ -22,7 +22,7 @@
 // test program counts under the test that hung (testsOfFailure); passes on the same trunk outweigh older failures
 // (passEvidence); a green, mergeable fix means no hold; one other run goes through as a probe (pickProbe); and a hold with no
 // new failure lapses after TRUNK_QUIET_MS.
-import type { CiHold, TrunkBreak } from '../shared/types.ts';
+import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
 import { NOT_DONE, prOfRun, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
 
 /** Two branches' build failures this far apart or closer make a break (a judgment: tonight's two came 29 and 21 min apart). */
@@ -476,12 +476,164 @@ export function trunkHoldTold(h: CiHold, request: string, refs: readonly string[
       : h.trunk?.kind === 'test'
         ? `${trunk} of ${h.repo} has a broken test (${h.id}: ${clip(h.trunk.test ?? h.why, 200)}): pull request gates there hit it until fixed, so FF Factory holds PR checks and cancels their runs until the fix merges.`
         : `${trunk} of ${h.repo} does not build (${h.id}: ${clip(h.trunk?.key ?? h.why, 200)}): every pull request gate there would fail on it, so FF Factory holds PR checks and cancels their runs until ${trunk} is fixed.`;
+  const after =
+    h.kind === 'mass-merge'
+      ? `If the batch merges your PR without its own CI, you stay waiting on ${trunk}'s full check instead of waking at merge time — do not take a build slot to re-test ${trunk} alone; FF Factory wakes you (or closes merge-on-green) once ${trunk}'s full check passes, or wakes only blamed PRs if it fails. If your PR stays open, FF Factory wakes you once (one worker a minute) when ${trunk} is ready, to merge ${trunk} and push (\`ff-pr push --merge-base\`), then block on its CI again.`
+      : `When ${trunk} is green again FF Factory wakes you once (one worker a minute) to merge ${trunk} and push (\`ff-pr push --merge-base\`), then block on its CI again.`;
   return (
     `[CI hold] ${what} ${request}'s wait on CI on ${refs.join(', ')} now waits for that. ` +
     `Do not re-run, re-push, merge ${trunk} again or dispatch its CI: nothing you push can pass meanwhile. Finish what you are doing and end your turn with your still-open line. ` +
-    `When ${trunk} is green again FF Factory wakes you once (one worker a minute) to merge ${trunk} and push (\`ff-pr push --merge-base\`), then block on its CI again. ` +
+    `${after} ` +
     `Merging is never held: a pull request that is already green may still be merged.`
   );
+}
+
+/** w11362: what a merged-in-batch PR's worker is woken with once the mass merge's full trunk check passes. */
+export function massMergeGreenText(h: CiHold, trunk: string, refs: readonly string[]): string {
+  const tc = h.trunkCheck;
+  const where = tc?.sha ? ` at ${tc.sha.slice(0, 10)}` : '';
+  const run = tc?.run ? ` (run ${tc.run})` : '';
+  return (
+    `${refs.join(', ')} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and the full check on merged ${trunk} passed${where}${run}. ` +
+    `This is your CI evidence — do not take a build slot or re-test ${trunk} yourself. Complete any after-merge steps and report DONE.`
+  );
+}
+
+/** w11362: what a blamed merged-in-batch PR's worker is woken with when the mass merge's trunk check fails. */
+export function massMergeRedText(h: CiHold, trunk: string, ref: string, failed: MassMergeFailure, reasons: readonly string[], hadMergeOnGreen = false): string {
+  const where = failed.sha ? ` at ${failed.sha.slice(0, 10)}` : '';
+  const holder = h.id.replace(/\.h\d+$/, '');
+  const mog = hadMergeOnGreen ? ' The after-merge report you left with merge_on_green was not filed.' : '';
+  return (
+    `${ref} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and ${trunk}'s check failed${where} (run ${failed.run}: ${clip(failed.summary, 240)}). ` +
+    `The failure points to your pull request (${reasons.slice(0, 3).join('; ')}). ` +
+    `Check the failure, coordinate with ${holder} or fix forward / revert on ${trunk}, and report what you find.${mog}`
+  );
+}
+
+/** w11362: what a merged-in-batch PR's worker is woken with if the mass merge hold ended (lifted/lapsed/closed) before the full trunk check passed. */
+export function massMergeEndedText(h: CiHold | undefined, trunk: string, refs: readonly string[]): string {
+  if (!h) return `${refs.join(', ')} merged during a mass merge whose hold record is gone. Check ${trunk}'s CI status before taking any build slot, complete any after-merge steps, and report DONE once ${trunk} is green.`;
+  return (
+    `${refs.join(', ')} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and the hold ended before ${trunk}'s full check finished (${h.cleared?.why ?? 'it was lifted'}). ` +
+    `Check ${trunk}'s CI status (do not take a build slot to re-test ${trunk} if a trunk check is already running or green), complete any after-merge steps, and report DONE once ${trunk} is green.`
+  );
+}
+
+/**
+ * w11362: parse a failed trunk check job log for blame signals: build error files, failing test names, and any explicit PR
+ * numbers (e.g. culprit lines). Pure, no network.
+ */
+export function parseTrunkFailureLog(log: string, lang: RepoCi['lang']): { files: string[]; tests: string[]; prs: number[] } {
+  const lines = log.split(/\r?\n/).map((l) => l.replace(ANSI, '').replace(STAMP, ''));
+  const files = new Set<string>();
+  const tests = new Set<string>();
+  const prs = new Set<number>();
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i].trim();
+    if (!l) continue;
+    // Explicit culprit / PR blame mentions (e.g. "culprit: #3452", "blamed PR #3452").
+    for (const m of l.matchAll(/\b(?:culprit|blamed(?:\s+pr)?|reverted?)\b[^#\n]{0,24}#(\d+)\b/gi)) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) prs.add(n);
+    }
+    if (lang === 'csharp') {
+      const ce = /([^\s:()]+\.cs)\((\d+),(\d+)\): error CS\d+:/.exec(l);
+      if (ce) files.add(ce[1].replace(/\\/g, '/'));
+      const nf = /^(?:\d+\)\s+)?Failed(?:\s*:)?\s+([A-Za-z_][\w.+(, )]+)/.exec(l);
+      if (nf) tests.add(nf[1].trim());
+    } else {
+      if (/^error(\[E\d+\])?: /.test(l) && !/could not compile|aborting due to/.test(l)) {
+        for (const k of lines.slice(i + 1, i + 8)) {
+          const loc = /-->\s+(\S+?):(\d+):(\d+)/.exec(k);
+          if (loc) {
+            files.add(loc[1].replace(/\\/g, '/'));
+            break;
+          }
+        }
+      }
+      // Rust cargo test: "test foo::bar ... FAILED"
+      const ct = /^test\s+([A-Za-z_][\w:/-]+)\s+\.\.\.\s+FAILED\b/.exec(l);
+      if (ct) tests.add(ct[1]);
+      // Parallel / nextest runner: "FAIL [ 1.2s] ffu-sim/it::waypoints::case" or "FAIL ffu-sim/it::case"
+      const nt = /^FAIL\s+(?:\[[^\]]*\]\s+)?([A-Za-z_][\w-]*\/[\w:/-]+)/.exec(l);
+      if (nt) tests.add(nt[1]);
+      // Panic line: "thread 'foo::bar' panicked at crates/ffu-sim/src/foo.rs:42:9:"
+      const pan = /thread '([^']+)' panicked at ([^\s:]+\.rs):\d+:\d+/.exec(l);
+      if (pan) {
+        if (pan[1] !== 'main' && !/\s/.test(pan[1])) tests.add(pan[1]);
+        files.add(pan[2].replace(/\\/g, '/'));
+      }
+    }
+  }
+  return { files: [...files], tests: [...tests], prs: [...prs] };
+}
+
+/** Pure test-to-file matcher (mirrors testHistory.ts ownSourceIn without creating a circular import). */
+function testMatchesFiles(test: string, files: readonly string[]): string[] {
+  const norm = files.map((f) => f.replace(/\\/g, '/'));
+  const clean = test.split('(')[0]!.trim();
+  if (clean.includes('::')) {
+    const parts = clean.split('::');
+    const target = (parts[0] ?? '').slice((parts[0] ?? '').indexOf('/') + 1);
+    const mods = parts.slice(1, -1).filter((m) => !/^tests?$/.test(m));
+    const name = (mods.at(-1) ?? target).toLowerCase();
+    if (!name) return [];
+    const inTests = parts.slice(1, -1).some((m) => /^tests?$/.test(m));
+    return norm.filter((p) => {
+      const f = p.toLowerCase();
+      if (!f.endsWith('.rs')) return false;
+      const file = f.slice(f.lastIndexOf('/') + 1, -3);
+      const dir = f.slice(0, f.lastIndexOf('/'));
+      const up = dir.slice(dir.lastIndexOf('/') + 1);
+      return file === name || ((file === 'mod' || (inTests && /^tests?$/.test(file))) && up === name);
+    });
+  }
+  const dots = clean.split('.').filter(Boolean);
+  const cls = (dots.length >= 2 ? dots[dots.length - 2]! : dots[0] ?? '').split('+')[0]!.toLowerCase();
+  if (!cls) return [];
+  return norm.filter((p) => {
+    if (!/\.cs$/i.test(p)) return false;
+    const file = p.slice(p.lastIndexOf('/') + 1, -3).toLowerCase();
+    return file === cls || file.startsWith(`${cls}.`);
+  });
+}
+
+/**
+ * w11362: reasons why a failed mass-merge trunk check points to merged PR `pr` (and its request `work`).
+ * Empty array means the failure does NOT point to this PR, so its worker keeps waiting until the trunk is green.
+ */
+export function blameMergedPr(
+  failed: Pick<MassMergeFailure, 'prs' | 'files' | 'tests'>,
+  pr: { number: number; files?: readonly string[]; title?: string },
+  work?: { title?: string; brief?: string },
+): string[] {
+  const reasons: string[] = [];
+  if (failed.prs.includes(pr.number)) reasons.push(`the failure names PR #${pr.number}`);
+  const prFiles = (pr.files ?? []).map((f) => f.replace(/\\/g, '/'));
+  const prFilesLower = new Map(prFiles.map((f) => [f.toLowerCase(), f]));
+  for (const ff of failed.files) {
+    const fl = ff.replace(/\\/g, '/').toLowerCase();
+    const hit = prFilesLower.get(fl) ?? prFiles.find((p) => p.toLowerCase().endsWith(`/${fl}`) || fl.endsWith(`/${p.toLowerCase()}`));
+    if (hit) reasons.push(`PR #${pr.number} changed ${hit}`);
+  }
+  const textBlob = `${pr.title ?? ''}\n${work?.title ?? ''}\n${work?.brief ?? ''}`.toLowerCase();
+  for (const test of failed.tests) {
+    const matchedFiles = testMatchesFiles(test, prFiles);
+    if (matchedFiles.length) {
+      reasons.push(`failing test ${test} maps to ${matchedFiles[0]}`);
+      continue;
+    }
+    const { shortName, modName } = testNameNeedles(test);
+    if (shortName.length >= 6 && textBlob.includes(shortName)) {
+      reasons.push(`failing test ${test} matches this request`);
+      continue;
+    }
+    if (modName.length >= 6 && prFiles.some((f) => f.toLowerCase().includes(`/${modName}.`) || f.toLowerCase().includes(`/${modName}/`))) {
+      reasons.push(`failing test ${test} matches module ${modName} changed by PR #${pr.number}`);
+    }
+  }
+  return [...new Set(reasons)];
 }
 
 /** What a held worker is woken with when the hold clears: merge the trunk and push, once. */
@@ -501,8 +653,17 @@ export function trunkLiftText(h: CiHold, trunk: string): string {
 /** The one line of a hold for the ci_hold list and the ledger. */
 export function trunkHoldLine(h: CiHold): string {
   const at = (s: string) => `${s.slice(0, 16).replace('T', ' ')}Z`;
-  const state = h.cleared ? `cleared ${at(h.cleared.at)}: ${h.cleared.why}` : h.kind === 'mass-merge' ? (h.phase === 'checking' ? `holding: merged ${at(h.mergedAt ?? h.at)}, ${repoTrunkName(h)}'s check runs` : 'holding: merging') : 'holding';
-  const n = h.cancelled ? `; cancelled ${h.cancelled.pr} PR run${h.cancelled.pr === 1 ? '' : 's'}${h.cancelled.trunk ? ` and ${h.cancelled.trunk} ${repoTrunkName(h)} run${h.cancelled.trunk === 1 ? '' : 's'}` : ''}` : '';
+  const trunk = repoTrunkName(h);
+  const state = h.cleared
+    ? h.kind === 'mass-merge' && h.cleared.builtOnly && h.trunkCheck?.state !== 'green'
+      ? `cleared for unmerged PRs ${at(h.cleared.at)} (built); merged PRs waiting on full ${trunk} check${h.trunkCheck?.state === 'red' ? ` (run ${h.trunkCheck.run} failed; waiting for green)` : ''}`
+      : `cleared ${at(h.cleared.at)}: ${h.cleared.why}`
+    : h.kind === 'mass-merge'
+      ? h.phase === 'checking'
+        ? `holding: merged ${at(h.mergedAt ?? h.at)}, ${trunk}'s check ${h.trunkCheck?.state === 'red' ? `failed (run ${h.trunkCheck.run}); waiting for green` : 'runs'}`
+        : 'holding: merging'
+      : 'holding';
+  const n = h.cancelled ? `; cancelled ${h.cancelled.pr} PR run${h.cancelled.pr === 1 ? '' : 's'}${h.cancelled.trunk ? ` and ${h.cancelled.trunk} ${trunk} run${h.cancelled.trunk === 1 ? '' : 's'}` : ''}` : '';
   const what = h.kind === 'mass-merge' ? `mass merge of ${h.repo}, set by ${h.by} at ${at(h.at)} ("${clip(h.why, 160)}")` : `PR CI on ${h.repo} held: ${clip(h.why, 200)}; set by ${h.by} at ${at(h.at)}`;
   return `${h.id}: ${what}; ${state}${n}`;
 }

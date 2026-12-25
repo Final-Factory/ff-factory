@@ -52,8 +52,12 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] 
         if (session && g.ref && !barred(session, w, g.ref)) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
       }
     }
-    for (const g of w.slotGrants ?? []) {
-      if (now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
+    // w11362: a slot grant only holds while the request is still active and the worker has not moved off it (blocked on
+    // CI/request, waiting on a person, done, or moved off releases the 10-min reservation immediately).
+    if (w.status === 'active') {
+      for (const g of w.slotGrants ?? []) {
+        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS && !out.some((x) => x.session === g.session)) out.push({ session: g.session, machine: g.machine, since: g.since, rank, granted: true, grantedAt: g.at });
+      }
     }
   }
   return out;

@@ -88,7 +88,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, testNameNeedles } from './trunkHold.ts';
+import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
@@ -6785,8 +6785,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (hit.h.phase === 'checking') return `${hit.h.id} was marked merged at ${hit.h.mergedAt}; ${trunkOf(hit.h)}'s check runs (once a ${trunkOf(hit.h)} commit).`;
       hit.h.phase = 'checking';
       hit.h.mergedAt = this.now().toISOString();
+      hit.h.trunkCheck = hit.h.trunkCheck ?? { state: 'pending' };
       this.saveCiHold(hit.h);
-      return `Marked ${hit.h.id} merged. Within 2 min FF Factory stops cancelling ${trunkOf(hit.h)}'s runs and dispatches ${repoCi(hit.h.repo)?.trunkCheck.workflow ?? 'its CI'} on ${trunkOf(hit.h)} once; PR checks stay held. If it fails, clean-up PRs fix ${trunkOf(hit.h)} (mark each [fixes-trunk] in its title or with the fixes-trunk label so its CI runs): each new ${trunkOf(hit.h)} commit gets one check while it is red. The hold clears when one passes, and each held worker is woken once, one a minute, to merge ${trunkOf(hit.h)} and push.`;
+      return `Marked ${hit.h.id} merged. Within 2 min FF Factory stops cancelling ${trunkOf(hit.h)}'s runs and dispatches ${repoCi(hit.h.repo)?.trunkCheck.workflow ?? 'its CI'} on ${trunkOf(hit.h)} once; PR checks stay held and PRs merged by the batch wait on ${trunkOf(hit.h)}'s full check. If it fails, only the merged PRs the failure points to are woken, while clean-up PRs fix ${trunkOf(hit.h)} (mark each [fixes-trunk] in its title or with the fixes-trunk label so its CI runs): each new ${trunkOf(hit.h)} commit gets one check while it is red. When ${trunkOf(hit.h)}'s full check passes, merged PRs' workers are woken once with that commit as their CI evidence (merge-on-green requests close by themselves), and unmerged held workers are woken once, one a minute, to merge ${trunkOf(hit.h)} and push.`;
     }
     if (input.lift?.trim()) {
       const who = whoFor('lift');
@@ -6878,13 +6879,52 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** w9701: clear a hold (any kind): its held requests are given back, paced, by ciHoldsPass. */
-  clearCiHold(h: CiHold, why: string): void {
+  clearCiHold(h: CiHold, why: string, opts?: { builtOnly?: true }): void {
     if (h.cleared) return;
-    h.cleared = { at: this.now().toISOString(), why };
+    h.cleared = { at: this.now().toISOString(), why, ...(opts?.builtOnly ? { builtOnly: true } : {}) };
     const w = [...this.store.work.values()].find((x) => x.ciHolds?.some((y) => y.id === h.id));
     if (w) this.stamp(w, `CI hold ${h.id} cleared: ${why}`);
     this.saveCiHold(h);
     console.log(`ledger: CI hold ${h.id} cleared: ${why}`);
+  }
+
+  /** w11362: whether `holdId` is a mass-merge hold whose full trunk check has not finished yet (merged PRs wait on it). */
+  isMassMergeHold(holdId: string): boolean {
+    const h = this.allCiHolds().find(({ h }) => h.id === holdId)?.h;
+    if (!h || h.kind !== 'mass-merge') return false;
+    if (!h.cleared) return true;
+    return !!h.cleared.builtOnly && h.trunkCheck?.state !== 'green';
+  }
+
+  /** w11362: blocked requests whose PR merged during mass-merge hold `holdId` and are waiting on its full trunk check. */
+  massMergedWaiters(holdId: string): { id: string; ref: string; pr: number; title: string; brief: string; hadMergeOnGreen: boolean }[] {
+    const out: { id: string; ref: string; pr: number; title: string; brief: string; hadMergeOnGreen: boolean }[] = [];
+    for (const w of this.store.work.values()) {
+      if (w.status !== 'blocked' || !w.blocked || w.ciHeld?.hold !== holdId) continue;
+      const g = w.ciHeld.gates.find((x) => x.kind === 'ci' && x.massMerged && x.ref);
+      if (!g?.ref) continue;
+      const pr = numOfRef(g.ref);
+      if (pr === undefined) continue;
+      out.push({ id: w.id, ref: g.ref, pr, title: w.title, brief: w.brief, hadMergeOnGreen: !!g.mergeOnGreen });
+    }
+    return out;
+  }
+
+  /** w11362: wake one merged-in-batch request blamed by a failed mass-merge trunk check (never auto-closes merge-on-green). */
+  wakeMassMergeBlamed(holdId: string, requestId: string, why: string): void {
+    const w = this.store.work.get(requestId);
+    if (!w || w.status !== 'blocked' || !w.blocked || w.ciHeld?.hold !== holdId) return;
+    const gates = gatesOf(w);
+    const mine = gates.filter((g) => g.ciHold === holdId);
+    const left = gates.filter((g) => g.ciHold !== holdId);
+    w.ciHeld = undefined;
+    if (!left.length) {
+      this.store.putWork(w);
+      this.unblock(w.id, why);
+      return;
+    }
+    this.store.putWork(w);
+    this.gatesCleared(w.id, mine, why);
   }
 
   /** w9701: the pull requests a hold lets CI run on: its own, and those its request waits on itself (a batch's own PRs). */
@@ -7378,7 +7418,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * handed back when it is unblocked), and a worker in a turn is told once now; a stopped one is not woken (a wake is what
    * re-ran the cancelled CI on 2026-12-03): it hears of the hold in its one wake after the hold clears (afterHold).
    */
-  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true, readCancelled = false): { held: string[]; told: string[] } {
+  applyCiHold(h: CiHold, only: (g: WorkBlocker) => boolean = () => true, readCancelled = false, isMassMerged?: (g: WorkBlocker) => boolean): { held: string[]; told: string[] } {
     const now = this.now().toISOString();
     const held: string[] = [];
     const told: string[] = [];
@@ -7413,7 +7453,18 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.blocked = next[0];
       w.alsoBlocked = next.length > 1 ? next.slice(1) : undefined;
       const kept = (w.ciHeld?.hold === h.id ? w.ciHeld.gates : []).filter((g) => !aside.some((a) => sameGate(a, g)));
-      w.ciHeld = { hold: h.id, at: w.ciHeld?.hold === h.id ? w.ciHeld.at : now, gates: [...kept, ...aside.map(({ read: _read, ...g }): WorkBlocker => (readCancelled ? { ...g, heldCancelled: true } : g))] };
+      w.ciHeld = {
+        hold: h.id,
+        at: w.ciHeld?.hold === h.id ? w.ciHeld.at : now,
+        gates: [
+          ...kept,
+          ...aside.map(({ read: _read, ...g }): WorkBlocker => ({
+            ...g,
+            ...(readCancelled ? { heldCancelled: true as const } : {}),
+            ...(isMassMerged?.(g) ? { massMerged: true as const } : {}),
+          })),
+        ],
+      };
       const refs = aside.map((g) => g.ref!);
       const setters = [...new Set(aside.map(gateSetter).filter((x): x is string => !!x))];
       const cancelled = setters.map((sid) => this.cancelCheckIns(w, sid)).join('');
@@ -7439,7 +7490,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * unreadable) is given back at once with its worker's other set-aside waits, without afterHold: the verdicts of this look
    * then wake its worker as if it had never been held. A hold never delays a real result. Returns request id to what was done.
    */
-  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | undefined = () => undefined, at?: number): [string, string][] {
+  ciHoldRelease(wouldWake: (w: WorkItem, g: WorkBlocker) => boolean, readNow: (g: WorkBlocker) => 'cancelled' | 'running' | 'merged' | undefined = () => undefined, at?: number): [string, string][] {
     const did: [string, string][] = [];
     const nowIso = new Date(at ?? this.now().getTime()).toISOString();
     for (const w of [...this.store.work.values()]) {
@@ -7447,11 +7498,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (!c || w.status !== 'blocked' || !w.blocked) continue;
       // Runs read cancelled while held (heldCancelled): their wait's clocks start again at their re-run, seen running here
       // (the hung-run clock then counts from it, held or given back), or, with none seen, when the hold gives the wait back.
+      // w11362: under a mass-merge hold, a PR that merges during the batch is marked massMerged and stays waiting on the trunk check.
+      const massHold = this.isMassMergeHold(c.hold);
       let changed = false;
       for (const g of c.gates) {
         if (g.kind !== 'ci' || !g.ref) continue;
         const r = readNow(g);
-        if (!g.heldCancelled && r === 'cancelled') {
+        if (r === 'merged' && massHold) {
+          if (!g.massMerged) {
+            g.massMerged = true;
+            this.stamp(w, `CI hold ${c.hold}: ${g.ref} merged in the mass merge batch; waiting on the full trunk check instead of waking at merge time`);
+            changed = true;
+          }
+        } else if (!g.heldCancelled && r === 'cancelled') {
           g.heldCancelled = true;
           changed = true;
         } else if (g.heldCancelled && r === 'running') {
@@ -7523,20 +7582,26 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w7945, each look of the blocker watch, after CI is read and before any gate clears: a CI wait in a held repo whose runs
    * finished only cancelled waits for the hold's PRs instead of waking its worker. One that passed or failed wakes it as ever.
    */
-  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string } | undefined): [string, string][] {
+  ciHoldCatch(ci: (ref: string, head: string | undefined, g: WorkBlocker) => { done: boolean; cancelled?: true; green?: true; failed?: string; head?: string; merged?: true } | undefined): [string, string][] {
     const did: [string, string][] = [];
     // w9701: a request's holds first, then FF Factory's trunk-red one (a wait is kept by one hold).
     for (const { h } of this.allCiHolds().sort((a, b) => Number(!a.w) - Number(!b.w))) {
-      if (h.cleared) continue;
+      const massWaitingTrunk = h.kind === 'mass-merge' && (!h.cleared || (!!h.cleared.builtOnly && h.trunkCheck?.state !== 'green'));
+      if (h.cleared && !massWaitingTrunk) continue;
       // A wait an earlier hold gave back is caught by this one too (its cancelled runs must not be re-run while this holds).
       // Every CI gate of the worker must read cancelled (applyCiHold): one that failed or runs on keeps all of them.
       // w9701: under a trunk-red hold, also one that failed on the break (its head is among the break's): the trunk's fault.
+      // w11362: under a mass-merge hold (or while its full trunk check has not finished), a PR merged in the batch is also caught so it waits on the trunk check.
       const broke = (r: { failed?: string; head?: string; cancelled?: true } | undefined, g: WorkBlocker) => h.kind === 'trunk-red' && !!r?.failed && !r.cancelled && !!h.trunk?.heads?.some((x) => sameCommit(x, r.head ?? g.head ?? ''));
       const caught = (g: WorkBlocker) => {
         const r = g.ref ? ci(g.ref, g.head, g) : undefined;
-        return g.afterHold?.hold !== h.id && !!r?.done && (!!r.cancelled || broke(r, g));
+        if (!r?.done) return false;
+        if (massWaitingTrunk && r.merged) return true;
+        if (h.cleared) return false;
+        return g.afterHold?.hold !== h.id && (!!r.cancelled || broke(r, g));
       };
-      for (const id of this.applyCiHold(h, caught, true).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
+      const isMerged = (g: WorkBlocker) => massWaitingTrunk && !!(g.ref ? ci(g.ref, g.head, g) : undefined)?.merged;
+      for (const id of this.applyCiHold(h, caught, !h.cleared, isMerged).held) did.push([id, `CI hold ${h.id}: its runs on ${h.repo} were cancelled${h.kind === 'trunk-red' ? ' or failed on the break' : massWaitingTrunk ? ' or its PR merged in the mass merge' : ''}; it waits for ${holdWaitsFor(h)} instead of waking its worker`]);
     }
     return did;
   }
@@ -7570,7 +7635,62 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         this.store.putWork(w);
         continue;
       }
-      if ((h && !h.cleared) || w.status !== 'blocked') continue;
+      if (w.status !== 'blocked') continue;
+      // w11362: a PR merged during a mass merge waits on the hold's full trunk check (not just builtOnly), and on green
+      // closes by itself if it left a merge-on-green report or wakes once with the trunk check as its CI evidence (no stagger).
+      const massMergedGates = c.gates.filter((g) => g.massMerged && mine.some((m) => m.by === g.by));
+      if (massMergedGates.length > 0 && massMergedGates.length === c.gates.filter((g) => mine.some((m) => m.by === g.by)).length) {
+        const trunkGreen = h?.kind === 'mass-merge' && h.trunkCheck?.state === 'green';
+        const holdEndedWithoutGreen = !h || (!!h.cleared && !h.cleared.builtOnly && !trunkGreen);
+        if (!trunkGreen && !holdEndedWithoutGreen) continue;
+        const left = gatesOf(w).filter((g) => g.ciHold !== c.hold);
+        const refs = massMergedGates.map((g) => g.ref).filter((r): r is string => !!r);
+        const trunk = h ? trunkOf(h) : 'the trunk';
+        w.ciHeld = undefined;
+        if (trunkGreen && massMergedGates.length === 1 && massMergedGates[0].mergeOnGreen) {
+          const g = massMergedGates[0];
+          const m = g.mergeOnGreen!;
+          const s = this.store.sessions.get(m.session);
+          const why = massMergeGreenText(h!, trunk, refs);
+          if (s && left.length) {
+            w.blocked = left[0];
+            w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
+            const nowMs = now.getTime();
+            this.stamp(w, `${MERGE_ON_GREEN_MARK}: ${g.ref} merged in mass merge ${h!.id} and ${trunk}'s full check passed (${why}); filing worker ${m.session}'s report; still blocked on ${gatesName(left, nowMs)}`);
+            this.store.putWork(w);
+            this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
+            did.push([w.id, `CI hold ${c.hold} trunk green: auto-closed merge-on-green part`]);
+            continue;
+          }
+          if (s && !left.length) {
+            const handed = this.handBackCheckIns(w, `${w.id} is unblocked: ${why}`, m.session);
+            w.status = 'active';
+            w.blocked = undefined;
+            w.gateEndedAt = now.getTime();
+            w.alsoBlocked = undefined;
+            w.heldCheckIns = undefined;
+            w.gateResumes = undefined;
+            this.stamp(w, `${MERGE_ON_GREEN_MARK}: ${g.ref} merged in mass merge ${h!.id} and ${trunk}'s full check passed (${why}); filing worker ${m.session}'s report${handed.length ? `; handed back ${handed.join(', ')}'s check-in` : ''}`);
+            this.store.putWork(w);
+            console.log(`ledger: ${w.id}: ${g.ref} merged in mass merge ${h!.id} and ${trunk} green (${MERGE_ON_GREEN_MARK}); filing worker ${m.session}'s report`);
+            this.workerTurnEnded(s, m.report, { mergedOnGreen: true });
+            did.push([w.id, `CI hold ${c.hold} trunk green: auto-closed merge-on-green`]);
+            continue;
+          }
+        }
+        const wakeWhy = trunkGreen ? massMergeGreenText(h!, trunk, refs) : massMergeEndedText(h, trunk, refs);
+        if (!left.length) {
+          this.store.putWork(w);
+          this.unblock(w.id, wakeWhy);
+          did.push([w.id, trunkGreen ? `CI hold ${c.hold} trunk green: unblocked merged PR` : `CI hold ${c.hold} ended: unblocked merged PR`]);
+        } else {
+          this.store.putWork(w);
+          this.gatesCleared(w.id, mine, wakeWhy);
+          did.push([w.id, trunkGreen ? `CI hold ${c.hold} trunk green: cleared merged PR gate` : `CI hold ${c.hold} ended: cleared merged PR gate`]);
+        }
+        continue;
+      }
+      if (h && !h.cleared) continue;
       // One request a CI_HOLD_STAGGER_MS, however often the watch looks and however long it did not (a restart).
       if (h?.releasedAt && now.getTime() - Date.parse(h.releasedAt) < CI_HOLD_STAGGER_MS) continue;
       if (h && holder) {
@@ -8809,6 +8929,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     noteWaitedOn(w, gates);
     w.stalled = undefined;
     w.status = 'blocked';
+    // w11362: blocking on anything other than a build slot drops any active slot grant for this worker immediately.
+    if (!a.ffuSlot && w.slotGrants?.some((x) => x.session === sessionId)) {
+      const restGrants = w.slotGrants.filter((x) => x.session !== sessionId);
+      w.slotGrants = restGrants.length ? restGrants : undefined;
+    }
     const resumes = (w.gateResumes ?? []).filter((r) => kept.some((k) => gateSetter(k) === r.session));
     w.gateResumes = resumes.length ? resumes : undefined;
     const cancelled = this.cancelCheckIns(w, sessionId);
@@ -9810,6 +9935,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w3706: its report, whole, joins the Findings / outcome record of each request it was on, before a marker closes one.
     for (const w of findingTargets(this.itemsOf(s.id), text)) if (recordFinding(w, s.id, text)) this.store.putWork(w);
     // w3105: a hand-off's report is kept whole before any marker below can close the request and resume its waiter.
+    // w11362: once a worker's turn ends, drop any active slot grant it held (it either took the slot, blocked on something
+    // else, reported DONE, or stopped without taking one — never hold a slot aside for 10 min for nobody).
+    for (const w of this.itemsOf(s.id)) {
+      if (!w.slotGrants?.some((x) => x.session === s.id)) continue;
+      const restGrants = w.slotGrants.filter((x) => x.session !== s.id);
+      w.slotGrants = restGrants.length ? restGrants : undefined;
+      this.store.putWork(w);
+    }
     this.keepHandoffReports(s, text);
     this.dropCutOffGates(s.id);
     this.intakeMarkers(s, text);

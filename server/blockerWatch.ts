@@ -82,7 +82,7 @@ export const GATE_SLICE_MS = 25;
  * Final-Factory/ffu: the cancelled queued jobs of the 15:53Z clear-out have no runner_name, and their started_at is their
  * created_at, up to 80 min before the cancel).
  */
-export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string; queued?: true };
+export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string; queued?: true; merged?: true };
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
 export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
@@ -97,7 +97,7 @@ export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?:
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
+    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -635,27 +635,34 @@ export class BlockerWatch {
         // Strictly after: a wait given back in this look (its `at` is now) is not caught again in it.
         return seen !== undefined && (Date.parse(g.at) || 0) > seen;
       };
+      const isMergedCi = (r: CiState | undefined, hl: PrHealth | undefined) => hl?.state === 'merged' || !!r?.merged || / is merged$/i.test(r?.text ?? '');
       const wouldWake = (w: WorkItem, g: WorkBlocker) => {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         const hl = g.ref ? health.get(g.ref) : undefined;
+        // w11362: a PR merged during a mass-merge hold waits on the hold's full trunk check instead of waking at merge time.
+        if (w.ciHeld && this.d.orchestrators.isMassMergeHold?.(w.ciHeld.hold) && isMergedCi(r, hl)) return false;
         if (heldCancel(r, g) && !(hl?.state === 'open' && hl.conflict)) return false;
         // w9701: a run that failed on its trunk-red hold's break is the trunk's failure, not the worker's: it stays held.
         if (r?.done && r.failed && !r.cancelled && !(hl?.state === 'open' && hl.conflict) && this.d.orchestrators.brokeOnTrunk?.(w, r.head ?? g.head)) return false;
         if (g.ref && r?.done && !r.cancelled && tickNow - (this.ciDoneAt.get(ciKey(g.ref, g.head)) ?? tickNow) >= RESUME_SWEEP_MS) return true;
         return blockerVerdict({ ...g, afterHold: undefined }, heldFacts, w.id).state === 'clear';
       };
-      const readNow = (g: WorkBlocker): 'cancelled' | 'running' | undefined => {
+      const readNow = (g: WorkBlocker): 'cancelled' | 'running' | 'merged' | undefined => {
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
+        const hl = g.ref ? health.get(g.ref) : undefined;
+        if (isMergedCi(r, hl)) return 'merged';
         return heldCancel(r, g) ? 'cancelled' : r && !r.done && !r.none ? 'running' : undefined;
       };
       // This look's clock (review 10): a wait given back now is stamped tickNow, never a later millisecond that heldCancel
       // would take for a re-block after the cancel was seen.
       for (const [id, why] of this.d.orchestrators.ciHoldRelease?.(wouldWake, readNow, tickNow) ?? []) did.set(id, why);
       // w7945: a CI wait in a held repo whose runs were only cancelled waits for the hold's PRs, before any gate clears below.
-      // A pull request that conflicts, merged or closed is not caught: its verdict wakes its worker with what to do.
+      // A pull request that conflicts or closed unmerged is not caught: its verdict wakes its worker with what to do.
+      // w11362: a PR merged during an active mass-merge hold is passed as `{ done: true, merged: true }` so ciHoldCatch holds it on the trunk check.
       for (const [id, why] of this.d.orchestrators.ciHoldCatch?.((ref, head, g) => {
         const hl = health.get(ref);
         const r = ci.get(ciKey(ref, head));
+        if (isMergedCi(r, hl)) return { done: true, merged: true as const, ...(r?.head ? { head: r.head } : {}) };
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
@@ -1455,7 +1462,8 @@ interface GhCheck {
 
 /** What a pull request's checks say (statusCheckRollup): done when none is still running, or the PR merged or closed. */
 export function checksState(pr: { state?: string; statusCheckRollup?: GhCheck[] }, ref: string, away: readonly string[] = []): CiState {
-  if (pr.state === 'MERGED' || pr.state === 'CLOSED') return { done: true, text: `${ref} is ${pr.state.toLowerCase()}` };
+  if (pr.state === 'MERGED') return { done: true, merged: true, text: `${ref} is merged` };
+  if (pr.state === 'CLOSED') return { done: true, text: `${ref} is closed` };
   // w3147: a leg queued on an away runner label (machine/awayRunners.ts) neither holds nor fails the verdict.
   const all = pr.statusCheckRollup ?? [];
   const checks = all.filter((c) => !isAwayLeg(c, away));

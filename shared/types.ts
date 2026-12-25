@@ -3668,6 +3668,11 @@ export interface WorkBlocker {
   /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
   heldCancelled?: true;
   /**
+   * ci (w11362): a CI wait held by a mass-merge hold whose PR merged during the batch without its own CI; waits on the
+   * hold's full trunk check instead of waking at merge time.
+   */
+  massMerged?: true;
+  /**
    * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
    * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
    * `text` says what the hold was, and travels with the wake.
@@ -3693,7 +3698,7 @@ export interface CiHold {
   why: string;
   at: string;
   /** Set once it cleared: every PR merged or closed, it was lifted, it lapsed, or its request closed. */
-  cleared?: { at: string; why: string };
+  cleared?: { at: string; why: string; /** w11362: mass-merge cleared for unmerged PRs on build-only; merged PRs still wait for full trunk check. */ builtOnly?: true };
   /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
   releasedAt?: string;
   /**
@@ -3714,6 +3719,29 @@ export interface CiHold {
   /** w9701, a mass merge: the trunk commit its last trunk check was dispatched at, and when (one check a trunk commit). */
   checkSha?: string;
   checkAt?: string;
+  /** w11362, a mass merge: state of the full trunk check that merged-in-batch PRs wait on. */
+  trunkCheck?: MassMergeTrunkCheck;
+}
+
+/** w11362: parsed failure details from a red mass-merge trunk check, used to wake only the blamed merged PRs. */
+export interface MassMergeFailure {
+  run: number;
+  sha?: string;
+  tests: string[];
+  files: string[];
+  prs: number[];
+  summary: string;
+}
+
+/** w11362: full trunk check tracking for a mass-merge hold's merged-in-batch PRs. */
+export interface MassMergeTrunkCheck {
+  state: 'pending' | 'red' | 'green';
+  run?: number;
+  sha?: string;
+  at?: string;
+  /** Failed trunk check run ids already inspected for blame so each failed run wakes blamed workers once. */
+  blamedRuns?: number[];
+  failed?: MassMergeFailure;
 }
 
 /**

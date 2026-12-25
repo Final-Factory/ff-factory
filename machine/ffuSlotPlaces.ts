@@ -88,6 +88,24 @@ export const sleepsInLine = (facts: CleanupFacts | undefined, session: string, n
   sleepKnown(facts, now) && !!facts?.owners?.[session]?.slotWait;
 
 /**
+ * w11362: whether fresh portal facts prove this session is no longer waiting for a build slot — its wait changed to
+ * anything other than a slot (blocked on CI/request, waiting on a person, DONE/closed) or it stopped for good without a
+ * slot wait. False when facts are missing, disconnected or stale (never drops a waiter when unsure).
+ */
+export function leftSlotLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
+  if (!sleepKnown(facts, now)) return false;
+  if (sleepsInLine(facts, session, now)) return false;
+  if (!facts?.owners) return false;
+  const o = facts.owners[session];
+  const live = !!facts.live?.includes(session);
+  if (!o) return !live;
+  const mine = o.requests.filter((r) => r.with);
+  if (mine.length > 0 && !mine.some((r) => r.status === 'active')) return true;
+  if (!live) return true;
+  return false;
+}
+
+/**
  * w10337: whether the portal resumed this session for a free slot minutes ago and it has taken none since (held, or given back):
  * it goes before the workers still asleep in line, once.
  */

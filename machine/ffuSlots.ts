@@ -73,7 +73,7 @@ import { heavyBarReader } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantedSlot, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -2629,7 +2629,9 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
     if (v === undefined) rank.set(w.session, (v = sessionPriority(d.facts, w.session)));
     return v;
   };
-  return (st.waiters ?? []).filter((w) => d.now() - t(w.seen) < WAITER_KEEP_MS || sleepsInLine(d.facts, w.session, d.now())).sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
+  return (st.waiters ?? [])
+    .filter((w) => !leftSlotLine(d.facts, w.session, d.now()) && (d.now() - t(w.seen) < WAITER_KEEP_MS || sleepsInLine(d.facts, w.session, d.now())))
+    .sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
 }
 
 /** Whether a waiter in line asks for a slot now: seen lately, or asleep there until the portal resumes it (w10898); one refused for disk only while it asks. */
@@ -3150,6 +3152,18 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
       for (const s of st.slots) if (!s.holder && s.freedContended && s.freedFrom && slotFree(d, s, { ...c, procs }).free) s.freedChecked = now;
       retireSlots(d, st);
     }
+    // w11362: drop waiters whose wait changed to anything other than a build slot (or stopped for good) so stale
+    // entries do not hold places or trigger 10-min reservations for nobody.
+    if (st.waiters?.length) {
+      const gone = st.waiters.filter((w) => leftSlotLine(d.facts, w.session, d.now()));
+      if (gone.length) {
+        for (const w of gone) dropPlace(slotsBase(d.root), w.session);
+        const keep = st.waiters.filter((w) => !leftSlotLine(d.facts, w.session, d.now()));
+        if (keep.length) st.waiters = keep;
+        else delete st.waiters;
+        delete st.refused;
+      }
+    }
     writeSlotState(d.root, st);
     return out;
   });
@@ -3350,6 +3364,23 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
     writeSlotState(d.root, st);
     if (kept.length) throw new Error(`${out.length ? `released ${out.join(', ')}; ` : ''}${kept.join('; ')}. Commit and push first; a slot with work stays yours`);
     return out;
+  });
+}
+
+/** w11362: explicitly remove this session from the ffu build slot wait line (and drop its place file and any stale refusal). */
+export function leaveSlotLine(d: FfuSlotDeps): boolean {
+  return withLock(d, () => {
+    const st = readSlotLine(d.root);
+    const was = !!st.waiters?.some((w) => w.session === d.session) || !!readPlace(slotsBase(d.root), d.session);
+    if (st.waiters?.some((w) => w.session === d.session)) {
+      const rest = st.waiters.filter((w) => w.session !== d.session);
+      if (rest.length) st.waiters = rest;
+      else delete st.waiters;
+    }
+    dropPlace(slotsBase(d.root), d.session);
+    if (was) delete st.refused;
+    writeSlotState(d.root, st);
+    return was;
   });
 }
 
@@ -3559,13 +3590,14 @@ export const recordedCargoHome = (d: Pick<FfuSlotDeps, 'root' | 'cargoHome' | 'm
   return d.lease && own ? fwd(own) : takerCargoHome(d);
 };
 
-export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <minutes>] | where [--branch <b>] | release [--branch <b> | --slot <id>] | list [--json] | sweep
+export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <minutes>] | where [--branch <b>] | release [--branch <b> | --slot <id>] | leave | list [--json] | sweep
   take: eval "$(ffu-slot take --branch <your branch>)" gives you an ffu checkout with a warm cargo target (FFU_DIR, CARGO_TARGET_DIR) and cds into it
     exit 4: no slot is free; --wait <minutes> waits for one. Never build ffu elsewhere: wait, or call blocked_on with ffu_slot: true, end your turn and take when resumed
     exit 5: refused to an agent outside the worker fences (w5870): build in a clone in your own temp folder, as the message says
     a second branch gets a second slot of its own (its own checkout and target), up to ${FFU_SLOTS_PER_WORKER} per worker; never two checkouts in one target
   where: the same lines for the slot you hold on --branch, else the one you used last (exit 1 if none)
   release: give back every slot you hold (or only the one on --branch, or --slot <id>) once your work is pushed; it names each one it gave back (a stopped worker's pushed slot frees itself)
+  leave: step out of the ffu build slot line when you no longer need a build slot
   list: every slot, its holder, branch and whether it is free
   sweep: free every slot whose holder finished or left it unused past its limit, saving its work on a rescue branch first
   --help or -h with any subcommand prints this and changes nothing; a flag a subcommand does not take changes nothing (exit 2)
@@ -3579,6 +3611,7 @@ const SLOT_FLAGS: Record<string, Record<string, boolean>> = {
   take: { '--branch': true, '--base': true, '--wait': true },
   where: { '--branch': true },
   release: { '--branch': true, '--slot': true },
+  leave: {},
   list: { '--json': false },
   sweep: {},
 };
@@ -3688,6 +3721,11 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       d.say(ids.length ? `ffu-slot: released ${ids.join(', ')}${all}; ${targets}\n` : 'ffu-slot: you hold no slot\n');
       // w8814: the daemon's own run leaves the delete to the daemon (ffuSlotRpcHandler), which outlives this run's time limit
       if (d.share && ids.length && process.env[FFU_SLOT_LEASE_VAR] !== 'run') dropTargetsSync(d.root, ids);
+      return 0;
+    }
+    if (cmd === 'leave') {
+      const left = leaveSlotLine(d);
+      d.say(left ? 'ffu-slot: left the ffu build slot line\n' : 'ffu-slot: you were not in the ffu build slot line\n');
       return 0;
     }
     if (cmd === 'list' && opts.has('--json')) {
@@ -4049,9 +4087,9 @@ const BROKER_NAME = /^[A-Za-z0-9._/-]+$/;
  * cannot hand the daemon's run a flag or a path of its own.
  */
 export function brokeredSlotArgs(b: Record<string, unknown>): string[] {
-  const takes: Record<string, string[]> = { take: ['branch', 'base', 'wait'], release: ['branch', 'slot'], sweep: [] };
+  const takes: Record<string, string[]> = { take: ['branch', 'base', 'wait'], release: ['branch', 'slot'], leave: [], sweep: [] };
   const cmd = typeof b.cmd === 'string' && Object.hasOwn(takes, b.cmd) ? b.cmd : undefined;
-  if (!cmd) throw new Error(`cmd is take, release or sweep, not ${JSON.stringify(b.cmd)}`);
+  if (!cmd) throw new Error(`cmd is take, release, leave or sweep, not ${JSON.stringify(b.cmd)}`);
   for (const k of Object.keys(b)) if (k !== 'cmd' && !takes[cmd].includes(k)) throw new Error(`${cmd} takes no ${k}`);
   const argv = [cmd];
   for (const k of ['branch', 'base'] as const) {
@@ -4230,7 +4268,7 @@ export const abortableSleep = (ms: number, signal?: AbortSignal) =>
 
 /** Whether this run asks the daemon: a sandbox worker's take, release or sweep under the lease ("on"), never a Medium agent's. */
 export function brokerWanted(argv: string[], env: NodeJS.ProcessEnv, d: Pick<FfuSlotDeps, 'medium'>): boolean {
-  return env[FFU_SLOT_LEASE_VAR] === 'on' && !d.medium && rpcAvailable(env) && ['take', 'release', 'sweep'].includes(argv[0] ?? '');
+  return env[FFU_SLOT_LEASE_VAR] === 'on' && !d.medium && rpcAvailable(env) && ['take', 'release', 'leave', 'sweep'].includes(argv[0] ?? '');
 }
 
 type BrokerCall = (body: Record<string, unknown>, timeoutMs: number) => Promise<BrokeredAnswer>;

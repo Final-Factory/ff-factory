@@ -11,10 +11,10 @@
 // Holding the requests whose CI waits there, and waking them paced when a hold clears, is Orchestrators' (ciHoldCatch,
 // ciHoldsPass), as for an owner's hold (w7945).
 import type { Runner } from './githubTokens.ts';
-import type { CiHold, TrunkBreak } from '../shared/types.ts';
+import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
 import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
 import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
-import { addToBreak, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, isFix, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, isFix, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
@@ -32,7 +32,11 @@ export interface TrunkHoldsLedger {
   /** Persist a change to a hold kept on a request (a mass merge's phase, its counts). */
   saveCiHold(h: CiHold): void;
   /** Clear a hold (either kind), with why: its held requests are then woken, paced (ciHoldsPass). */
-  clearCiHold(h: CiHold, why: string): void;
+  clearCiHold(h: CiHold, why: string, opts?: { builtOnly?: true }): void;
+  /** w11362: requests whose PR merged in mass-merge hold `holdId` and are waiting on its full trunk check. */
+  massMergedWaiters?: (holdId: string) => { id: string; ref: string; pr: number; title: string; brief: string; hadMergeOnGreen: boolean }[];
+  /** w11362: wake one merged-in-batch request blamed by a failed mass-merge trunk check (leaving the rest waiting). */
+  wakeMassMergeBlamed?: (holdId: string, requestId: string, why: string) => void;
   /** The pull requests (numbers in its repo) whose runs a hold lets through: its own, and its request's own CI waits'. */
   ciHoldThrough(h: CiHold): number[];
   /** w10234: file or raise one frantic fix request for a newly detected trunk-red hold (returns its id and action). */
@@ -62,6 +66,8 @@ export interface TrunkWatchDeps {
   testPasses?: (repo: string, test: string, sinceIso: string) => Promise<TestPass[]> | TestPass[];
   /** w10234: ISO floor (when the rule was deployed) — test failures from before this time are never counted. */
   testBreakSince?: string;
+  /** w11362: failing tests recorded in test_history for a specific trunk CI run (used to blame merged PRs on red mass-merge check). */
+  trunkTestFailures?: (repo: string, runId: number) => Promise<{ test: string; file?: string }[]> | { test: string; file?: string }[];
 }
 
 export class TrunkWatch {
@@ -78,6 +84,8 @@ export class TrunkWatch {
   private said = new Map<string, string>();
   /** w11144: `<run> <test>` → whether that failure is its pull request's own (ownFailure), or how many looks could not tell yet. */
   private own = new Map<string, boolean | number>();
+  /** w11362: `${repo}#${pr}` → cached PR files and title for blaming a failed mass-merge trunk check. */
+  private prInfo = new Map<string, { files: string[]; title: string }>();
   private busy = false;
 
   private d: TrunkWatchDeps;
@@ -195,8 +203,9 @@ export class TrunkWatch {
         this.log(trunkHoldLine(red));
       }
     }
-    // 3. Mass merge: its trunk check, and its clearing.
-    if (mass) await this.massMerge(gh, c, mass.h, mass.holderOpen, now);
+    // 3. Mass merge: its trunk check, and its clearing (also keeps watching a built-only cleared hold while merged PRs wait on its full trunk check).
+    const massChecking = this.holds(c).filter(({ h }) => h.kind === 'mass-merge' && (!h.cleared || (h.cleared.builtOnly && h.trunkCheck?.state !== 'green' && (this.d.ledger.massMergedWaiters?.(h.id).length ?? 0) > 0)));
+    for (const m of massChecking) await this.massMerge(gh, c, m.h, m.holderOpen, now);
     // Cancels under every hold still holding.
     const live = this.holds(c).filter(({ h }) => !h.cleared && (h.kind === 'trunk-red' || h.kind === 'mass-merge')).map(({ h }) => h);
     if (live.length) await this.cancel(gh, c, live);
@@ -591,26 +600,130 @@ export class TrunkWatch {
   private async massMerge(gh: Runner, c: RepoCi, h: CiHold, holderOpen: boolean, now: number) {
     if (h.phase !== 'checking') {
       const why = trunkHoldClears(h, { now }, holderOpen);
-      if (why) this.d.ledger.clearCiHold(h, why);
+      if (why && !h.cleared) this.d.ledger.clearCiHold(h, why);
       return;
     }
-    const checks = await this.trunkRuns(gh, c, [c.trunkCheck.workflow], h.mergedAt ?? h.at);
-    const why = trunkHoldClears(h, { now, trunkRuns: checks, built: await this.built(gh, c, h.mergedAt ?? h.at) }, holderOpen);
-    if (why) {
-      this.d.ledger.clearCiHold(h, why);
-      this.log(`cleared ${h.id}: ${why}`);
+    // Holder closed or hold lapsed ends both unmerged and merged waits.
+    const endedWhy = trunkHoldClears({ ...h, phase: 'merging' }, { now }, holderOpen);
+    if (endedWhy) {
+      if (!h.cleared) this.d.ledger.clearCiHold(h, endedWhy);
+      else if (h.cleared.builtOnly) {
+        h.cleared = { at: new Date(now).toISOString(), why: endedWhy };
+        this.d.ledger.saveCiHold(h);
+      }
+      this.log(`cleared ${h.id}: ${endedWhy}`);
       return;
+    }
+    const since = Date.parse(h.mergedAt ?? '') || 0;
+    const checks = await this.trunkRuns(gh, c, [c.trunkCheck.workflow], h.mergedAt ?? h.at);
+    const afterMerge = checks.filter((r) => (Date.parse(r.created_at ?? '') || 0) >= since);
+    const green = afterMerge.find((r) => r.conclusion === 'success');
+    if (green) {
+      h.trunkCheck = { ...h.trunkCheck, state: 'green', run: green.id, ...(green.head_sha ? { sha: green.head_sha } : {}), at: new Date(now).toISOString() };
+      this.d.ledger.saveCiHold(h);
+      if (!h.cleared) {
+        const why = trunkHoldClears(h, { now, trunkRuns: checks }, holderOpen) ?? `${c.trunk}'s check after the mass merge passed (run ${green.id})`;
+        this.d.ledger.clearCiHold(h, why);
+        this.log(`cleared ${h.id}: ${why}`);
+      } else {
+        this.log(`${h.id}: full ${c.trunk} check passed (run ${green.id}${green.head_sha ? ` at ${green.head_sha.slice(0, 10)}` : ''})`);
+      }
+      return;
+    }
+    // w11362: a failed trunk check wakes only the merged PRs the failure points to; the rest keep waiting until trunk is green.
+    const failedRun = afterMerge.find((r) => r.conclusion === 'failure' && !(h.trunkCheck?.blamedRuns ?? []).includes(r.id));
+    if (failedRun) {
+      const failed = await this.inspectFailedMassMergeRun(gh, c, failedRun);
+      h.trunkCheck = {
+        state: 'red',
+        run: failedRun.id,
+        ...(failedRun.head_sha ? { sha: failedRun.head_sha } : {}),
+        at: new Date(now).toISOString(),
+        blamedRuns: [...(h.trunkCheck?.blamedRuns ?? []), failedRun.id].slice(-20),
+        failed,
+      };
+      this.d.ledger.saveCiHold(h);
+      await this.wakeBlamedForMassMerge(gh, c, h, failed);
+    }
+    // Unmerged PRs may resume once the trunk builds and lints; merged PRs keep waiting on h.trunkCheck until a full green run.
+    if (!h.cleared) {
+      const built = await this.built(gh, c, h.mergedAt ?? h.at);
+      if (built && (Date.parse(built.created_at ?? '') || 0) >= since) {
+        const why = trunkHoldClears(h, { now, trunkRuns: checks, built }, holderOpen);
+        if (why) {
+          h.trunkCheck = h.trunkCheck ?? { state: 'pending' };
+          this.d.ledger.clearCiHold(h, why, { builtOnly: true });
+          this.log(`cleared ${h.id} (unmerged PRs): ${why}`);
+        }
+      }
     }
     // One trunk check a trunk commit: the first once merged, then another each time clean-up lands a new commit on a red one.
-    const running = (await listRuns(gh, c, c.trunkCheck.workflow, { branch: c.trunk, per_page: 10 })).some((r) => r.event !== 'pull_request' && NOT_DONE.includes(r.status ?? '') && (Date.parse(r.created_at ?? '') || 0) >= (Date.parse(h.mergedAt ?? '') || 0));
+    const running = (await listRuns(gh, c, c.trunkCheck.workflow, { branch: c.trunk, per_page: 10 })).some((r) => r.event !== 'pull_request' && NOT_DONE.includes(r.status ?? '') && (Date.parse(r.created_at ?? '') || 0) >= since);
     if (running) return;
     const tip = await trunkTip(gh, c);
     if (h.checkSha === tip) return;
     await dispatch(gh, c, c.trunkCheck.workflow, c.trunk, c.trunkCheck.fields);
     h.checkSha = tip;
     h.checkAt = new Date(now).toISOString();
+    h.trunkCheck = h.trunkCheck ?? { state: 'pending' };
     this.d.ledger.saveCiHold(h);
     this.log(`${h.id}: dispatched ${c.trunkCheck.workflow} on ${c.trunk} at ${tip.slice(0, 10)}`);
+  }
+
+  /** w11362: gather failing tests, files and explicit PRs from a failed mass-merge trunk check (test_history + failed job logs). */
+  private async inspectFailedMassMergeRun(gh: Runner, c: RepoCi, run: ActionsRun): Promise<MassMergeFailure> {
+    const tests = new Set<string>();
+    const files = new Set<string>();
+    const prs = new Set<number>();
+    const hist = this.d.trunkTestFailures ? await Promise.resolve(this.d.trunkTestFailures(c.repo, run.id)).catch(() => []) : [];
+    for (const h of hist) {
+      if (h.test) tests.add(h.test);
+      if (h.file) files.add(h.file);
+    }
+    const jobs = (await runJobs(gh, c, run.id).catch(() => [])).filter((j) => j.conclusion === 'failure');
+    for (const j of jobs.slice(0, LOGS_A_LOOK)) {
+      const log = await jobLog(gh, c, j.id).catch(() => '');
+      if (!log) continue;
+      const parsed = parseTrunkFailureLog(log, c.lang);
+      for (const f of parsed.files) files.add(f);
+      for (const t of parsed.tests) tests.add(t);
+      for (const p of parsed.prs) prs.add(p);
+    }
+    const tList = [...tests];
+    const fList = [...files];
+    const pList = [...prs];
+    const parts: string[] = [];
+    if (tList.length) parts.push(`tests: ${tList.slice(0, 3).join(', ')}${tList.length > 3 ? ` (+${tList.length - 3})` : ''}`);
+    if (fList.length) parts.push(`files: ${fList.slice(0, 3).join(', ')}${fList.length > 3 ? ` (+${fList.length - 3})` : ''}`);
+    if (pList.length) parts.push(`PRs: ${pList.map((n) => `#${n}`).join(', ')}`);
+    const jobNames = jobs.map((j) => j.name).filter((n): n is string => !!n);
+    const summary = parts.length ? parts.join('; ') : jobNames.length ? `failed jobs: ${jobNames.slice(0, 3).join(', ')}` : 'trunk check failed';
+    return { run: run.id, ...(run.head_sha ? { sha: run.head_sha } : {}), tests: tList, files: fList, prs: pList, summary };
+  }
+
+  /** w11362: wake only the merged-in-batch requests that `failed` points to; the others keep waiting until trunk is green. */
+  private async wakeBlamedForMassMerge(gh: Runner, c: RepoCi, h: CiHold, failed: MassMergeFailure) {
+    const waiters = this.d.ledger.massMergedWaiters?.(h.id) ?? [];
+    if (!waiters.length) return;
+    let woke = 0;
+    for (const w of waiters) {
+      const key = `${c.repo.toLowerCase()}#${w.pr}`;
+      let info = this.prInfo.get(key);
+      if (!info) {
+        const fetched = await prFacts(gh, c, w.pr).catch(() => undefined);
+        if (fetched) {
+          info = { files: fetched.files, title: fetched.title };
+          this.prInfo.set(key, info);
+          if (this.prInfo.size > 2000) this.prInfo = new Map([...this.prInfo].slice(-1000));
+        }
+      }
+      const reasons = blameMergedPr(failed, { number: w.pr, files: info?.files ?? [], title: info?.title ?? '' }, { title: w.title, brief: w.brief });
+      if (!reasons.length) continue;
+      this.d.ledger.wakeMassMergeBlamed?.(h.id, w.id, massMergeRedText(h, c.trunk, w.ref, failed, reasons, w.hadMergeOnGreen));
+      woke++;
+      this.log(`${h.id}: ${c.trunk} check run ${failed.run} failed; woke blamed ${w.id} (${w.ref}: ${reasons[0]})`);
+    }
+    if (!woke) this.log(`${h.id}: ${c.trunk} check run ${failed.run} failed (${failed.summary}); 0 of ${waiters.length} merged PRs matched, all keep waiting`);
   }
 
   private async through(gh: Runner, c: RepoCi, h: CiHold, r: ActionsRun, own: ReadonlySet<number>): Promise<boolean> {
