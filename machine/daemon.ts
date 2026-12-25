@@ -7020,7 +7020,7 @@ export class Daemon {
         }
         return JSON.parse(text || '{}') as Record<string, unknown>;
       };
-    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
+    return { 'gh/permit': fwd('gh_permit', 10_000), 'gh/done': fwd('gh_done', 10_000), 'gh/merge': fwd('gh_merge', 10_000), 'gh/runs': fwd('gh_runs', 10 * 60_000), 'gh/jobs': fwd('gh_jobs', 10 * 60_000) };
   }
 
   /** w9186: `evidence/refresh`, so `ff-pr` refreshes `<root>/tools-medium/final-factory-agents` outside the worker fence. */

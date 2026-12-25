@@ -70,6 +70,8 @@ export interface GroupedRecheckBatch {
 export interface GroupedRecheckDeps {
   gh: (repo: string, person?: string) => Runner;
   mode?: () => unknown;
+  /** Live config `ciPairMergeBlock`: 'off' lets a worker merge a held pull request by hand. */
+  mergeBlock?: () => unknown;
   now?: () => number;
   log?: (line: string) => void;
   /** Where the pairs are kept across a portal restart; absent: in memory only (tests, a dry run). */
@@ -102,7 +104,11 @@ interface SavedState {
   pending: GroupedRecheckMember[];
   batches: (Omit<GroupedRecheckBatch, 'mergedPartnerShas' | 'leftUnmerged'> & { mergedPartnerShas: string[]; leftUnmerged: number[] })[];
   soloFallback: [string, number][];
+  letGo?: [string, number][];
 }
+
+/** How long a pull request let go untested stays refused; a new head ends it at once. */
+const LET_GO_MS = 6 * 3600_000;
 
 const memberKey = (ref: string, head: string) => `${ref.toLowerCase()}@${head.toLowerCase()}`;
 
@@ -111,6 +117,8 @@ export class GroupedRecheck {
   private batches = new Map<string, GroupedRecheckBatch>();
   /** PRs at `ref@head` that must run solo (pair failed, conflicted, timed out, or timed out waiting for partner). */
   private soloFallback = new Map<string, number>();
+  /** PRs at `ref@head` dropped because their request stopped waiting: green on an old trunk, and nobody has tested them since. */
+  private letGo = new Map<string, number>();
   private seq = 0;
   /** The state as last written. */
   private savedText = '';
@@ -140,6 +148,7 @@ export class GroupedRecheck {
       this.batches = new Map(batches);
       this.pending = pending;
       this.soloFallback = solo;
+      this.letGo = new Map(saved.letGo ?? []);
       this.savedText = this.stateText();
       for (const b of this.batches.values()) this.log(`resumed ${b.branch} (${b.state}) after a restart`);
     } catch (e) {
@@ -152,6 +161,7 @@ export class GroupedRecheck {
       pending: this.pending,
       batches: [...this.batches.values()].map((b) => ({ ...b, mergedPartnerShas: [...b.mergedPartnerShas], leftUnmerged: [...b.leftUnmerged] })),
       soloFallback: [...this.soloFallback],
+      letGo: [...this.letGo],
     };
     return JSON.stringify(state);
   }
@@ -243,6 +253,7 @@ export class GroupedRecheck {
   noteMerged(ref: string, head: string, mergeSha?: string): void {
     const key = memberKey(ref, head);
     this.soloFallback.delete(key);
+    this.letGo.delete(key);
     this.pending = this.pending.filter((m) => memberKey(m.ref, m.head) !== key);
     const batch = this.findBatch(key);
     if (batch) {
@@ -275,6 +286,9 @@ export class GroupedRecheck {
     for (const [k, at] of this.soloFallback) {
       if (now - at > 6 * 3600_000) this.soloFallback.delete(k);
     }
+    for (const [k, at] of this.letGo) {
+      if (now - at > LET_GO_MS) this.letGo.delete(k);
+    }
 
     // 1. Advance active batches.
     for (const batch of [...this.batches.values()]) {
@@ -283,7 +297,7 @@ export class GroupedRecheck {
 
     // 2. Prune pending members whose wait ended.
     if (this.d.isStillWaiting) {
-      this.pending = this.pending.filter((m) => this.d.isStillWaiting!(m.workId, m.ref, m.head));
+      this.pending = this.pending.filter((m) => this.stillWaits(m));
     }
 
     // 3. If disabled via live config, flush every pending PR to solo immediately.
@@ -337,6 +351,28 @@ export class GroupedRecheck {
     this.pending = stillPending;
   }
 
+  /**
+   * Why a worker's merge by hand must not run now, or undefined. Held: the pull request waits for, is in or has just passed a
+   * pair test, and the merge step takes it from there. Let go: its request stopped waiting while it was held (a restart
+   * resumed its worker), so it is green on an old trunk only; a new head or a new wait gets it tested. `head` is the commit
+   * the command insists on: a pull request that has moved past the tested commit is not held.
+   */
+  mergeRefusal(q: { repo?: string; pr?: number; head?: string; graphql?: boolean }): string | undefined {
+    if (!this.enabled() || this.d.mergeBlock?.() === 'off') return undefined;
+    const held = [...this.pending, ...[...this.batches.values()].flatMap((b) => b.members)].map((m) => memberKey(m.ref, m.head));
+    // A GraphQL merge names its pull request by node id only, so any pair holds it.
+    if (q.graphql)
+      return held.length ? 'pair tests are running, and a GraphQL merge does not say which pull request it is for (w10758). Merge with ff-pr merge, or gh pr merge <number>.' : undefined;
+    if (!q.repo || !q.pr) return undefined;
+    const ref = `${q.repo}#${q.pr}`.toLowerCase();
+    const is = (key: string) => key.startsWith(`${ref}@${(q.head ?? '').toLowerCase()}`);
+    if (held.some(is))
+      return `${q.repo}#${q.pr} is held for a pair test: its checks are green on an older main, and FF Factory is testing it with today's main and merges it by itself on green (about 20 min; w10758). Do not merge it by hand. If your request does not wait on its CI any more, call blocked_on for ci:${q.repo}#${q.pr} again and end your turn.`;
+    if ([...this.letGo.keys()].some(is))
+      return `${q.repo}#${q.pr}'s pair test was stopped because your request no longer waited on it, so this commit is green on an older main only (w10758). Run ff-pr push --merge-base, call blocked_on for its CI with the new head, and merge when that is green.`;
+    return undefined;
+  }
+
   /** Expose active batches for inspection/tests. */
   activeBatches(): readonly GroupedRecheckBatch[] {
     return [...this.batches.values()];
@@ -353,6 +389,13 @@ export class GroupedRecheck {
     if (!merged) for (const m of batch.members) if (memberKey(m.ref, m.head) === key) batch.leftUnmerged.add(m.pr);
     batch.members = batch.members.filter((m) => memberKey(m.ref, m.head) !== key);
     if (!batch.members.length) this.batches.delete(batch.id);
+  }
+
+  /** Whether the request still waits on this pull request at this head; one that does not is noted, for mergeRefusal. */
+  private stillWaits(m: GroupedRecheckMember): boolean {
+    if (!this.d.isStillWaiting || this.d.isStillWaiting(m.workId, m.ref, m.head)) return true;
+    this.letGo.set(memberKey(m.ref, m.head), this.now());
+    return false;
   }
 
   private markSolo(ref: string, head: string): void {
@@ -434,7 +477,7 @@ export class GroupedRecheck {
     // If a passed batch has members whose wait ended externally, prune them.
     if (batch.state === 'passed') {
       if (this.d.isStillWaiting) {
-        for (const m of batch.members.filter((x) => !this.d.isStillWaiting!(x.workId, x.ref, x.head))) {
+        for (const m of batch.members.filter((x) => !this.stillWaits(x))) {
           this.removeMemberFromBatch(batch, memberKey(m.ref, m.head), false);
         }
       }
@@ -449,7 +492,7 @@ export class GroupedRecheck {
 
     // Running batch: if kill-switch turned off or any member is no longer waiting at its head, abort and fall back.
     const anyGone = this.d.isStillWaiting
-      ? batch.members.some((m) => !this.d.isStillWaiting!(m.workId, m.ref, m.head))
+      ? batch.members.filter((m) => !this.stillWaits(m)).length > 0
       : false;
     if (!this.enabled() || anyGone) {
       this.log(`aborting ${batch.branch} (${!this.enabled() ? 'ciGroupedRecheck=off' : 'member no longer waiting'})`);

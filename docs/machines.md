@@ -2461,13 +2461,13 @@ takes such work".
     against 73 s) and spent a median of 0 s (ffu, whose clone and build output are not in the folder) or 9 s (ff-factory,
     one clone) on what was missing.
   - **Loose files (w10897).** Files outside every repository (notes, stills, small scripts) kept a waiting worker's folder.
-    `lightFolderCap.loose` takes the same values as `early`; unset is `"warn"`: the folder stays, and the refusal in the
+    `lightFolderCap.loose` takes the same values as `early`; unset is `"on"` for m3 first and `"warn"` elsewhere: the folder stays, and the refusal in the
     journal says `would copy N file(s)`. With `"on"`, when they are all that keeps it (at most 2,000 files and 200 MB, no
     link among them, one worker waiting in the folder), the daemon copies them to `from-agentN` in that worker's temp folder,
     checks that nothing changed meanwhile, and only then deletes the folder; the worker's `[moved]` note names the copy. A
     worker's own files in a `.cargo` or `.rustup` (a `config.toml`) and data files at the top of a tagged cache folder count as
     loose files too. What tools make again does not: `registry`, `toolchains`, `node_modules`, `.venv`, the rest of a tagged
-    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder. The worker's temp folder stays while its request is
+    cache. A `.cargo` or `.rustup` that cannot be read keeps the folder, as does any folder listed under a name that does not open (not UTF-8). The worker's temp folder stays while its request is
     open, and goes after it like every closed worker's, the copy with it. The way back is `"loose": "off"`.
   - A worker whose folder went gets its next one only once an agent place is free there (`PlaceAgainDeps.agentsFull`,
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
