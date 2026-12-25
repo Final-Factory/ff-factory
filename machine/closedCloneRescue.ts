@@ -191,7 +191,8 @@ const stateHash = (state: string) => createHash('sha256').update(state).digest('
 /** Whether GitHub refused for good exactly what the clone holds now. */
 async function refusedBefore(dir: string): Promise<boolean> {
   const p = path.join(dir, '.git', REFUSED_MARK);
-  if (!fs.lstatSync(p, { throwIfNoEntry: false })?.isFile()) return false;
+  // A worktree's `.git` is a file: lstat throws ENOTDIR for a path under it outside Windows, whatever throwIfNoEntry says.
+  if (!fs.existsSync(p) || !fs.lstatSync(p).isFile()) return false;
   return fs.readFileSync(p, 'utf8') === stateHash(await cloneState(dir));
 }
 

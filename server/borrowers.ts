@@ -354,6 +354,11 @@ export class Borrowers {
     if (this.said) this.said = { pairs: this.said.pairs, ...(f.cut ? { cut: f.cut } : {}) };
   }
 
+  /** Folders the last look could not list can be listed now (machine/shutFolders.ts openShut): only another look tells what is in them. */
+  lookAgain(): void {
+    this.look = undefined;
+  }
+
   private found() {
     const now = this.d.now ?? Date.now;
     if (!this.look || now() - this.look.at > LOOK_MS) {

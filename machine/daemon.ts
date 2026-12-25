@@ -94,7 +94,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { clearShut, shutHelper } from './shutFolders.ts';
+import { settleShut, shutHelper } from './shutFolders.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -3855,11 +3855,11 @@ export class Daemon {
   /** What was found of the folders that cannot be listed (machine/shutFolders.ts). */
   private readonly shutAsked = new Map<string, string>();
 
-  /** Removes the empty ones of folders that cannot be listed: one holds back every folder with a repository, a light agent folder too (w11194). */
+  /** Removes the empty ones of folders that cannot be listed, answers those, and has the others looked into: one holds back every folder with a repository, a light agent folder too (w11194). */
   private async clearShutFolders(dirs: readonly string[]): Promise<string[]> {
     const root = this.cfg.root;
     if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
-    return clearShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked });
+    return settleShut(dirs, { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
   }
 
   private readonly testRepoSeen: TestRepoMemo = new Map();

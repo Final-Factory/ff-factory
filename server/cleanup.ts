@@ -248,6 +248,8 @@ const PROTECTED_SEGMENTS: [RegExp, string][] = [
   [/^(steam|steamapps|steamlibrary)$/, 'a Steam install'],
   [/^(unity ?hub(\.app)?|unity\.app)$|^\d{4}\.\d+\.\d+[abfp]\d+$/, 'a Unity install'],
 ];
+/** Whether a file or folder's name says that it holds a secret. */
+export const looksSecret = (name: string) => SECRET_NAME.test(name.toLowerCase());
 const SECRET_NAME = /secret|credential|password|\.pem$|\.key$|\.p12$|\.pfx$|^id_(rsa|dsa|ecdsa|ed25519)|^\.env(\.|$)|\.keychain/;
 const SYSTEM_TOP_WIN = new Set(['windows', 'program files', 'program files (x86)', 'programdata', 'recovery', 'system volume information', '$recycle.bin']);
 const SYSTEM_TOP_POSIX = new Set(['applications', 'system', 'library', 'usr', 'bin', 'sbin', 'etc', 'opt', 'cores', 'volumes']);
@@ -294,7 +296,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if (seg) return seg;
   const base = parts[parts.length - 1];
   if (/\.(vhdx?|avhdx)$/.test(base)) return 'a virtual disk';
-  if (SECRET_NAME.test(base)) return 'looks like a secret';
+  if (looksSecret(base)) return 'looks like a secret';
   return undefined;
 }
 
@@ -1359,11 +1361,11 @@ export class RepoVerdictCache {
 }
 
 /**
- * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY while their mtime is unchanged (up to
+ * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY, EPERM or EACCES while their mtime is unchanged (up to
  * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
  */
 export class FailedLeftoverCache {
-  private entries = new Map<string, { mtimeMs: number; at: number }>();
+  private entries = new Map<string, { mtimeMs: number; at: number; refused?: boolean }>();
   private loaded = false;
   private dirty = false;
   private readonly file?: string;
@@ -1379,21 +1381,22 @@ export class FailedLeftoverCache {
     this.loaded = true;
     if (!this.file) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown }>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown }>;
       if (!raw || typeof raw !== 'object') return;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at });
+        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
       }
     } catch {
       // missing or unreadable: start fresh
     }
   }
 
-  async shouldSkip(p: string, now = Date.now()): Promise<boolean> {
+  /** `short`: disk space is short, so one that may only have been in use is tried again (w11194). */
+  async shouldSkip(p: string, now = Date.now(), short = false): Promise<boolean> {
     this.load();
     const key = norm(p);
     const hit = this.entries.get(key);
-    if (!hit) return false;
+    if (!hit || (short && hit.refused)) return false;
     if (now < hit.at || now - hit.at >= this.ttlMs) {
       this.entries.delete(key);
       this.dirty = true;
@@ -1409,11 +1412,12 @@ export class FailedLeftoverCache {
   }
 
   async noteFailure(p: string, code: string | undefined, now = Date.now()): Promise<void> {
-    if (code !== 'ENOTEMPTY') return;
+    // w11194: a folder this account may read and not delete in answers EPERM or EACCES on every pass.
+    if (!/^(?:ENOTEMPTY|EPERM|EACCES)$/.test(code ?? '')) return;
     this.load();
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!st) return;
-    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now });
+    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now, ...(code === 'ENOTEMPTY' ? {} : { refused: true }) });
     this.dirty = true;
   }
 
@@ -2266,8 +2270,9 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     let st: fs.Stats;
     try {
       st = await fs.promises.lstat(cur);
-    } catch {
-      continue;
+    } catch (e) {
+      if (/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) continue; // gone since it was listed
+      return 'unreadable'; // w11194: a folder that may be listed and not passed through, off Windows
     }
     if (st.mtimeMs > cutoffMs) return 'changed';
     if (++seen > budget) return 'too-big';
@@ -2610,7 +2615,7 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now))) {
+        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
