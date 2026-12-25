@@ -843,13 +843,17 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   **One process for the trees with links (w8156).** givePlan splits every folder holding a link into one icacls per entry,
   and each slot home (`claude/ff-slots/<slot>`) holds a `projects` junction. On LothDesktop that was about 1,700 icacls
   processes at 2 to 3 a second: 686 s of a rerun that had nothing to change. `giveRootSteps` now walks the worker Claude
-  folder as one tree, plus every lone entry givePlan names beside a link, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
+  folder as one tree, and since w11194 every other tree of the root, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
   That walk skips every reparse point (it neither gives nor enters a junction or symlink, the same rule as givePlan),
   reads only each entry's owner, and writes the owner only where it is another account's, with SeRestorePrivilege. It
   writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names (an
   entry it could not read or give is given alone, a folder it could not list whole, always through givePlan); if it does
   not finish, every step it had goes through icacls (givePlan) as before.
-  Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a progress line at most every 10 s between them.
+  **Private temp folders stay open to their owner (w11194).** Python's temp folders give their owner rights only through an entry for
+  `OWNER RIGHTS`, and Windows makes that entry count no longer whenever an owner is written, even the same one. The root's folders without
+  links went through `icacls /setowner /T`, which writes every entry's owner: each elevated run locked such folders under `tmp` to
+  the very account that made them. The walk writes no owner that is right already, and where it does write one beside such
+  an entry it writes the list with it. Measured on BEAST: 12,635 files in 4.3 s by the walk, 1.8 s by icacls.
   Measured on BEAST, on a copy of 54 slot homes (27,810 files): old route 39.8 s then 24.2 s, the walk 2.6 s then 0.7 s.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key

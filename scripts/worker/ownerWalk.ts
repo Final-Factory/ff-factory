@@ -10,7 +10,8 @@
  * The walk here enumerates each tree in .NET (Windows PowerShell 5.1), skips every reparse point (a junction or a symlink is
  * neither given nor entered: the same rule as givePlan), reads each entry's owner (the owner section only) and writes the
  * owner only where it is another account's, with SeRestorePrivilege enabled (what icacls /setowner uses; an elevated
- * administrator holds it). It writes the owner section and nothing else: no access list, no label, no inheritance.
+ * administrator holds it). It writes the owner section and nothing else: no access list, no label, no inheritance; but where the
+ * list has an entry for OWNER RIGHTS, the same list goes with it, since Windows else makes that entry count no longer (w11194).
  *
  * Whatever it could not read or give it names (FAIL lines: T a folder it could not list, O an entry it could not read or
  * give), and the caller gives those through givePlan's icacls route, a whole tree only for T;
@@ -41,6 +42,7 @@ public static class FfOwnerWalk {
     if (!AdjustTokenPrivileges(t, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return "AdjustTokenPrivileges " + Marshal.GetLastWin32Error();
     return Marshal.GetLastWin32Error() == 1300 ? "not held" : "enabled";
   }
+  static readonly SecurityIdentifier OwnerRights = new SecurityIdentifier("S-1-3-4");
   public static long Checked, Given;
   public static List<string> Failed = new List<string>();
   static Stopwatch clock = Stopwatch.StartNew(); static long nextSay = 5000;
@@ -55,6 +57,13 @@ public static class FfOwnerWalk {
       if (sid.Equals(s.GetOwner(typeof(SecurityIdentifier)))) return;
       Given++;
       if (dryRun) return;
+      // w11194: writing an owner makes the list's entry for OWNER RIGHTS (S-1-3-4) count no longer, which may be all the owner has
+      // (Python's private temp folders). Written together with the list it stays; only a list of the entry's own can hold one alone.
+      FileSystemSecurity all = d != null ? (FileSystemSecurity)d.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access) : ((FileInfo)e).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+      if (all.AreAccessRulesProtected) foreach (FileSystemAccessRule r in all.GetAccessRules(true, false, typeof(SecurityIdentifier))) if (OwnerRights.Equals(r.IdentityReference)) {
+        all.SetAccessRuleProtection(true, true); // marks the list as changed, and changes nothing in it
+        s = all; break;
+      }
       s.SetOwner(sid);
       if (d != null) d.SetAccessControl((DirectorySecurity)s); else ((FileInfo)e).SetAccessControl((FileSecurity)s);
     } catch (Exception x) { Fail(e.FullName, false, x); }
