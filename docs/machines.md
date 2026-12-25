@@ -2474,7 +2474,8 @@ takes such work".
     ReFS drive those copies share blocks: deleting one freed 0 to 1.78 GB, mostly 0.1 to 0.4 GB, whatever size it lists
     (measured, w10653), so the limit is worth the folders' clones and a stop to growth, not the caches' listed sizes.
   - Why a folder over the limit, or numbered above it, stays is in `list_machines` ("not deleted: ...", `PlaceAgain.lightKept`,
-    `unsaved` when it holds what is nowhere else) and in the journal when it changes ("these stay for now"). A refused one is
+    `unsaved` when it holds what is nowhere else) and in the journal when it changes ("these stay for now"); an idle
+    worker's says how long it is idle and what keeps it (worked in the last 30 min, a check-in, a job, a folder lost in the last 4 h; w10337). A refused one is
     asked again after 6 h, once its worker worked again, or at once after `PlaceAgain.retryLight`. One whose work waits for room to be seen to (w10896) is asked again after 1 h.
   - `lightFolderCap` (set_app_config, owner-only, read live): `{ "default": "off"|"warn"|"on", "machines": { "<id>":
     "off"|"warn"|"on"|<limit> } }`. Unset is on everywhere. `"warn"` journals what would go; `{"default":"off"}` is the way
@@ -2570,6 +2571,13 @@ takes such work".
     A clone and its linked worktrees share their refs, so they are asked about once. In a clone with more than 300 listed tips, which tip
     holds which commit is read from one list of its commits. Nothing a comparison found is kept for the next check:
     the default branch may have taken the change back since. A bare clone inside the folder is itself a repository nobody checks and keeps it, with that reason.
+    ffu's row number scan (`tools/row_numbers.py --prs`) keeps the head of every open pull request at `refs/ffu-numbers/pr/<number>`, and
+    those refs stay so that the next scan downloads only what is new (w11492). Such a commit is first compared with that pull request's
+    head as listed now: `commits/<sha>/pulls` names none for a closed one. After a rebase no ref holds it, and it is left out as
+    downloaded only when all of this is so: a ref of the scan names it; GitHub has it (the `commits/<sha>/pulls` call was no 422,
+    remembered as a pair of the commit with itself); and neither it nor a commit below it that the remotes lack is reached by any
+    other ref or a HEAD, or stands in the reflog of HEAD or a branch. So a commit made in the folder counts, amended since or not.
+    Without a reflog, or when git or GitHub cannot say, it counts as unsaved.
     Tests: `server/w11250OnGithub.test.ts`, `server/w11285CleanupGaps.test.ts`.
   - *What a check downloads (w11250).* Never anything into the clone. To see whether a squash merge has the work, the default branch's
     commits (`--filter=tree:0`) and the few trees and files git then compares go to `objects/tmp_ff-fetch-*`, deleted after

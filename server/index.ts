@@ -3739,8 +3739,18 @@ route('POST', '/api/sessions/([\\w-]+)/mode', async (req, [id]) => {
   return {};
 });
 
+// w10945 (docs/privacy.md "What a member does on the portal"): any login with a grant to this project (owner or member)
+// may run these project-scoped actions; a login without a grant here is refused 403.
+const requireProjectMember = (req: http.IncomingMessage) => {
+  if (!auth.userInfo(auth.user(req))) throw new HttpError(403, 'no access to this project');
+};
+
 route('POST', '/api/sessions', async (req) => {
+  requireProjectMember(req);
   const b = await readJson<StartSessionRequest>(req);
+  if (b.permissionMode !== undefined && !['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto'].includes(b.permissionMode)) {
+    throw new HttpError(400, 'bad permissionMode');
+  }
   const heavy = agents.heavyStartRefusal(b.sandboxId || undefined, b.machineId || undefined);
   if (heavy) throw new HttpError(409, heavy);
   // A sandbox a waiting worker released on its own branch is switched to a fresh one first (w640).
@@ -3801,6 +3811,7 @@ route('POST', '/api/orchestrator/reset', async (req) => {
 
 // The New sandbox form: made on the computer it names, else this host's own daemon (docs/beast-machine.md); the portal holds none itself (w510).
 route('POST', '/api/sandboxes', async (req) => {
+  requireProjectMember(req);
   const b = await readJson<CreateSandboxRequest>(req);
   need(b.name, 'name');
   // w8985: a computer's page names its computer; the sidebar's form makes it on this host's own daemon.
@@ -3862,6 +3873,7 @@ route('POST', '/api/standing/([\\w-]+)/(run|stop|pause|resume)', async (req, [id
 });
 
 route('POST', '/api/delegations/([\\w-]+)/(approve|reject|bump)', async (req, [id, action]) => {
+  requireProjectMember(req);
   // w527: approving files it in the ledger for the agent's owner (no free slot needed); bump also asks to start it now.
   if (action === 'approve') return agents.standing.approveDelegation(id, { approvedBy: requesterOf(req) });
   if (action === 'bump') return agents.standing.bumpDelegation(id, requesterOf(req));
@@ -3992,6 +4004,7 @@ setInterval(() => {
 // ---- switch_branch (server/switchBranch.ts)
 
 route('POST', '/api/machines/([\\w-]+)/switch-branch', async (req, [id]) => {
+  requireProjectMember(req);
   const b = await readJson<{ branch?: string; createFrom?: string }>(req);
   return { note: await agents.switchBranch({ machine: id, branch: need(b.branch, 'branch').trim(), createFrom: b.createFrom?.trim() || undefined }) };
 });
@@ -3999,6 +4012,7 @@ route('POST', '/api/machines/([\\w-]+)/switch-branch', async (req, [id]) => {
 // ---- a machine sandbox's page (docs/machines.md, "Machine sandboxes"): its editor, its log, its branch
 
 route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity', async (req, [id, sb]) => {
+  requireProjectMember(req);
   const { action } = await readJson<{ action?: string }>(req);
   if (action !== 'start' && action !== 'stop') throw new HttpError(400, 'action must be start or stop');
   return { note: await machines.unity(id, action, false, sb) };
@@ -4016,6 +4030,7 @@ route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log',async (_r, 
 }));
 
 route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/switch-branch', async (req, [id, sb]) => {
+  requireProjectMember(req);
   const b = await readJson<{ branch?: string; createFrom?: string }>(req);
   return { note: await agents.switchBranch({ machine: id, sandbox: sb, branch: need(b.branch, 'branch').trim(), createFrom: b.createFrom?.trim() || undefined }) };
 });
@@ -4135,6 +4150,7 @@ route('POST', '/api/machines/([\\w-]+)/daemon', async (req, [id]) => {
 
 // The machine panel's activity pause switch (w1574): this machine's config machines.activityPause, told to its daemon.
 route('POST', '/api/machines/([\\w-]+)/activity-pause', async (req, [id]) => {
+  requireProjectMember(req);
   const b = await readJson<{ enabled?: unknown; idleMinutes?: unknown }>(req);
   if (!store.machines.has(id)) throw new HttpError(404, `no machine "${id}"`);
   if (b.enabled !== undefined && typeof b.enabled !== 'boolean') throw new HttpError(400, 'enabled is true or false');
@@ -4148,6 +4164,7 @@ route('POST', '/api/machines/([\\w-]+)/activity-pause', async (req, [id]) => {
 
 // w3730: the Stop button on a bench ticket in the machine's bench line (server/benchStop.ts): bench_revoke in the person's name.
 route('POST', '/api/machines/([\\w-]+)/bench/(t\\d{8})/stop', async (req, [id, ticket]) => {
+  requireProjectMember(req);
   const me = requesterOf(req);
   try {
     return { note: agents.benchStops.stop(id, ticket, me.displayName, 'from the dashboard') };
@@ -4158,6 +4175,7 @@ route('POST', '/api/machines/([\\w-]+)/bench/(t\\d{8})/stop', async (req, [id, t
 });
 
 route('POST', '/api/machines/([\\w-]+)/label', async (req, [id]) => {
+  requireProjectMember(req);
   const { purpose } = await readJson<{ purpose?: string }>(req);
   return machines.setPurpose(id, need(purpose, 'purpose'));
 });

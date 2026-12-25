@@ -18,6 +18,7 @@ import type { Proc } from './unity.ts';
 import type { UnityProcess } from './unitySlots.ts';
 import { BUILD_GATE_CLAIMS_CHILD, buildGateDir } from './buildGate.ts';
 import { UNITY_PEAK_GB } from '../shared/unityMemory.ts';
+import type { CiJobMemory, CiJobsMem } from './ciJobMemory.ts';
 
 /** build_gate.py STALE_S: a claim not rewritten for this long counts nothing. */
 export const CLAIM_STALE_MS = 30_000;
@@ -171,6 +172,10 @@ export interface UnityMemoryDeps {
   /** Resident memory by pid, GB. */
   memOf(pids: number[]): Promise<Map<number, number>>;
   log?(line: string): void;
+  /** w11487: what the CI jobs here hold and may still take; absent, each counts whole. */
+  ciJobs?: Pick<CiJobMemory, 'look'>;
+  /** w11487: the processes a pause holds still now (machine/benchQuiet.ts): a build among them grows into nothing. */
+  paused?(): ReadonlySet<number>;
   /** Where the folder is written and read: here when absent, the daemon's on a thread (w10397: one mkdir held it 6.8 s). */
   files?: {
     write(root: string, pid: number, leftGB: number, now: number): Promise<boolean>;
@@ -186,6 +191,8 @@ export interface MemClaimed {
   buildsGB: number;
   /** Unity running here that still grows. */
   unityGB: number;
+  /** w11487: the CI jobs' own part, measured. */
+  ci?: CiJobsMem;
   /** The folder's part as this look read it. */
   others: Claims;
 }
@@ -206,7 +213,7 @@ export class UnityMemory {
   }
 
   /** One look at the process list and the folder. Nothing thrown: a figure that cannot be read counts as before w10901. */
-  async look(procs: Proc[], unity: UnityProcess[]): Promise<MemClaimed> {
+  async look(procs: Proc[], unity: UnityProcess[], waited = false): Promise<MemClaimed> {
     const now = this.d.now();
     const { claims: c, claimPids } = await this.othersWithPids();
     const young = this.young(unity, now);
@@ -221,11 +228,13 @@ export class UnityMemory {
       if (ch) ch.push(p.pid);
       else children.set(p.ppid, [p.pid]);
     }
+    const paused = this.d.paused?.();
     const growingBuilds: { peak: number; unity: false; pids: number[] }[] = [];
     for (const pid of builds) {
       const age = now - this.buildSeen.get(pid)!;
       if (age >= BUILD_GROWTH_MS) continue;
       const pids = treeOf(pid, children);
+      if (paused?.size && pids.some((id) => paused.has(id))) continue;
       const compiling = pids.some((id) => {
         const p = by.get(id);
         return p ? isBuildTool(p) : false;
@@ -247,7 +256,8 @@ export class UnityMemory {
       if (t.unity) unityGB += left;
       else buildsGB += left;
     }
-    return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, others: c };
+    const ci = await this.d.ciJobs?.look(procs, (pid) => treeOf(pid, children), waited);
+    return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, ...(ci ? { ci } : {}), others: c };
   }
 
   /** What others claim now: read again after this daemon wrote its own, so of two starts at one moment one sees the other. */

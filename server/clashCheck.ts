@@ -18,6 +18,7 @@
 import type { Runner } from './githubTokens.ts';
 import { mergeTrunkIn, trunkSinceGreen, type FreshCheckResult } from './freshBeforeMerge.ts';
 import type { RepoCi } from './repoCi.ts';
+import { isRevertBranch } from './trunkHold.ts';
 
 export type Side = 'old' | 'new';
 
@@ -269,8 +270,8 @@ export const clashOpenLine = (route: ClashRoute, pr: string, why: string) => `cl
 
 export interface ClashRpcDeps {
   on: () => boolean;
-  /** Why this pull request is not held now (it fixes a red trunk, or a hold keeps CI from starting); undefined: checked. */
-  exempt: (repo: string, pr: number, headRef?: string) => string | undefined;
+  /** A CI hold is on (a red trunk is one): the extra gate run could not start, and the trunk's fix must not wait. */
+  paused: (repo: string) => boolean;
   request?: string;
   log: (line: string) => void;
 }
@@ -283,7 +284,9 @@ export function clashRpc(args: Record<string, unknown>, d: ClashRpcDeps): string
   const text = (v: unknown) => (typeof v === 'string' ? v : '');
   if (op === 'ask') {
     if (!d.on()) return JSON.stringify({ on: false, why: 'ciClashCheck is off' });
-    const why = d.exempt(repo, Number(pr), text(args.headRef) || undefined);
+    // Not orchestrators.isTrunkFixWork: with no hold on, it still counts every request linked to a red-trunk one, which
+    // turned this check off for whole groups of ordinary pull requests.
+    const why = d.paused(repo) ? 'the CI queue is paused (a CI hold is on)' : isRevertBranch(text(args.headRef)) ? 'it reverts a merge' : undefined;
     return JSON.stringify(why ? { on: false, why } : { on: true });
   }
   if (op === 'flag') {

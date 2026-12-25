@@ -240,7 +240,7 @@ kept on file (24 h at most, counting for nothing) while the link is lost or the 
 place, and `cleanup-facts.json` carries no disk lines until the portal's welcome: m3's `daemon.json` said 50 GB against the portal's
 15, and takes were refused for disk after each restart. A released slot that a new worker would be refused says so in `ffu-slot
 list` and `list_sandboxes`: `SET ASIDE` for a resumed worker, `NEXT IN LINE` for one that asks or sleeps, or `WAITS FOR DISK` with
-the numbers.
+the numbers and that clean-up takes the target itself (5 min after its last use, 15 on Windows, looked at every 2 min).
 Test: `server/w10337SlotGrant.test.ts`.
 
 **A slot set aside for a resumed worker goes to nobody else** (w11473, lothsahn). On biscuit on 2026-12-25 f023fb5c (high) took slot1

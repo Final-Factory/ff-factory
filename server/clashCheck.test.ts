@@ -105,10 +105,14 @@ test('w11479: the diff parser reads context lines, new and deleted files, and li
 test('w11479: the portal answers ff-pr by the live switch, and logs a flag as one clean line', () => {
   const lines: string[] = [];
   let on: unknown;
-  const d = { on: () => clashCheckOn(on), exempt: (_r: string, pr: number) => (pr === 9 ? 'it fixes a red trunk' : undefined), request: 'w1', log: (l: string) => void lines.push(l) };
-  const ask = (pr: number) => JSON.parse(clashRpc({ op: 'ask', repo: 'Final-Factory/ffu', pr }, d));
+  let paused = false;
+  const d = { on: () => clashCheckOn(on), paused: () => paused, request: 'w1', log: (l: string) => void lines.push(l) };
+  const ask = (pr: number, headRef = 'w2-fix') => JSON.parse(clashRpc({ op: 'ask', repo: 'Final-Factory/ffu', pr, headRef }, d));
   assert.deepEqual(ask(7), { on: true });
-  assert.deepEqual(ask(9), { on: false, why: 'it fixes a red trunk' });
+  assert.deepEqual(ask(9, 'revert-7-abc'), { on: false, why: 'it reverts a merge' });
+  paused = true;
+  assert.deepEqual(ask(7), { on: false, why: 'the CI queue is paused (a CI hold is on)' });
+  paused = false;
   on = 'off';
   assert.equal(ask(7).on, false);
   clashRpc({ op: 'flag', repo: 'Final-Factory/ffu', pr: 7, head: 'a'.repeat(40), types: ['Shown', 'x y', 3], detail: 'one\nclash check: flagged route=forged' }, d);

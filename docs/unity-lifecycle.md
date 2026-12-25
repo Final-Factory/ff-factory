@@ -229,7 +229,7 @@ the task's process group SIGKILLed, then `wait` returns the command's output and
 the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the memory rule below stands in its place.
 - **Memory: a Unity starts only where it fits (w10901, w11443).** One rule, `shared/unityMemory.ts`, for the placement and the start
   itself, on every computer alike. The free memory must hold what the Unity grows to (editor 18 GB, batch build 15 GB,
-  plus 4 GB left free; together at most 60% of the computer's RAM), 10 GB for each CI job there, and what running builds
+  plus 4 GB left free; together at most 60% of the computer's RAM), what each CI job there may still take, and what running builds
   and Unity started lately have yet to take. **A CI job held at its first step by a timed run counts**: it runs as soon as
   that ends. Only the holder of that timed run starts without counting it.
   - *The count.* `<root>/ffu-sandboxes/build-gate`, the claims folder of ffu's `build_gate.py`: every CI step and worker
@@ -240,11 +240,24 @@ the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the
     compiling/linking or starting up (within 10 minutes of start; small test runs with no compiler/linker count no growth,
     and trees under a live `claim-<pid>` ancestor are never double-counted). Non-Unity timing runs (e.g. FFU) pass
     `unity-slot run --count 0 --bench exclusive` to take only an exclusive bench ticket with no Unity slot or memory hold.
+  - *A CI job* counts what its kind has been measured to peak at, less what it holds now (w11487, `machine/ciJobMemory.ts`):
+    the memory it holds is already missing from the free figure. The kind is the job's name, the peak the largest of its last
+    20 runs on that computer (`ci-job-memory.json` beside the daemon's config); a kind with under 3 measured runs counts at
+    least 10 GB. A build that a pause holds still counts nothing.
   - *The start.* It writes its claim, looks again, and only then starts, one start at a time: two starts at once, or a start
     and a CI step, never count on the same memory.
   - *It does not fit.* `unity start` answers "Queued (w10901)" with the free and the needed memory, holds no slot, and
     starts by itself when memory frees: by priority, then the oldest. `unity stop` takes it out. After 30 minutes only CI
     jobs and claims hold it (programs that stay give nothing back), with 14 GB still asked beside a CI job.
+  - *Its turn* (w11487, `machine/editorTurn.ts`, the same on every computer). After 10 minutes at the head of the queue, new
+    worker builds there wait behind it (paused as for a CI job, 15 minutes at most each); one already compiling goes on.
+    No running CI job or build is ever stopped. Once it has started the waiting builds go on one by one as
+    memory allows, all of them after 10 minutes.
+  - *CI runners are never held for memory* (lothsahn, w7010: "They should only be paused when the exclusive lock is held"). When
+    CI alone keeps an editor waiting over 20 minutes the portal's log says so at its start and its end, with how long and for
+    which editor, and does nothing else: `grep "would hold CI runners"` (`server/editorWait.ts` `ciHoldsPass`).
+  - *Over 30 minutes* the request's row says what holds it and which computers have a slot and memory now, and the dispatcher
+    is told the same (`server/editorWait.ts`), again every 2 hours. The daemon's log has each step: `grep "editor turn"`.
   - *Placement* (`server/placement.ts` `pickComputer`) gives game work to a computer whose memory holds an editor now, or
     where a free sandbox already has one up, before any other.
   - *Not covered*: a restart of a running editor keeps its slot and is not checked; a computer without `max_unity` has no

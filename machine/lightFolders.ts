@@ -11,7 +11,7 @@ import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
-import { GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
+import { cameFromGithub, GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import { NO_GIT_REWRITES } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -146,6 +146,9 @@ export const bareRemote = (url: string): string => url.replace(/^([a-z]+:\/\/).*
 /** Refs that are a remote's copy, or that another check reads (the stash). A name with no / at its end is that one ref. Every other ref counts as work: a backup, a note, a tag. */
 const NOT_OWN = ['refs/remotes/', 'refs/prefetch/', 'refs/stash'];
 
+/** Where ffu's row number scan (tools/row_numbers.py) keeps the head of each open pull request it read, by the pull request's number (w11492). */
+const SCANNED = 'refs/ffu-numbers/pr/';
+
 interface TextRef {
   ref: string;
   /** The object it names. */
@@ -213,13 +216,17 @@ async function noLongerListed(repo: string, git: GitRun, tips: Set<string>): Pro
 
 /** At most this many branches of the same request are compared with. */
 const SAME_REQUEST = 6;
+/** And with at most this many pull requests a scan read a commit from. */
+const SCANNED_TIPS = 3;
 
-/** The branches of `remote` a commit most likely went to: those the clone's own branches that hold it are named as or follow, those named for the same request, and the default branch. */
+/** The branches of `remote` a commit most likely went to: those the clone's own branches that hold it are named as or follow, those named for the same request, and the default branch. The pull request a scan read it from comes first. */
 async function likelyRefs(repo: string, git: GitRun, sha: string, remote: Listed): Promise<string[]> {
-  const r = await git(repo, ['for-each-ref', '--contains', sha, '--format=%(refname) %(upstream)', 'refs/heads', 'refs/remotes'], { GIT_NO_LAZY_FETCH: '1' });
+  const r = await git(repo, ['for-each-ref', '--contains', sha, '--format=%(refname) %(upstream)', 'refs/heads', 'refs/remotes', SCANNED], { GIT_NO_LAZY_FETCH: '1' });
   const tracking = `refs/remotes/${remote.name}/`;
   const out = new Set<string>();
   const requests = new Set<string>();
+  // GitHub names no pull request for a commit of a closed one, but still lists its head (w11492: ffu 9fe14517 of #3204).
+  if (r.code === 0) for (const m of r.stdout.matchAll(/^refs\/ffu-numbers\/pr\/(\d+) /gm)) if (out.size < SCANNED_TIPS) out.add(`refs/pull/${m[1]}/head`);
   if (r.code === 0)
     for (const ref of lines(r.stdout).flatMap((l) => l.split(' ')).filter(Boolean)) {
       const branch = ref.startsWith(tracking) ? ref.slice(tracking.length) : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
@@ -301,7 +308,38 @@ async function allHeldBy(repo: string, git: GitRun, shas: string[], by: string[]
 }
 
 /**
+ * Tells which commits only the row number scan brought into `repo` (w11492): one that a ref of the scan names, where neither it
+ * nor anything it leads down to, `known` left out, was made or checked out here. What was is told by every other ref, each HEAD
+ * and the reflogs of HEAD and the branches: a commit made here and amended since is in those alone. In doubt it is no such commit.
+ * That GitHub has it is for the caller to ask: the name of a ref proves nothing.
+ */
+function scannedOnly(repo: string, git: GitRun, known: string[]): (sha: string) => Promise<boolean> {
+  const read = async (): Promise<{ scanned: Set<string>; here: Set<string> } | undefined> => {
+    const refs = await git(repo, ['for-each-ref', '--format=%(objectname)', SCANNED]);
+    const scanned = new Set(refs.code === 0 ? lines(refs.stdout) : []);
+    if (!scanned.size) return undefined;
+    const trees = await git(repo, ['worktree', 'list', '--porcelain']);
+    // A linked worktree's HEAD has a reflog of its own: `--reflog` reads those too, and the remotes' (more than is needed).
+    const linked = lines(trees.stdout).filter((l) => l.startsWith('worktree ')).length > 1;
+    const made = await git(repo, ['log', '-g', '--format=%H', 'HEAD', '--branches', '--']);
+    // No reflog, as in a bare clone: nothing tells what was made here.
+    if (trees.code !== 0 || made.code !== 0 || !made.stdout.trim()) return undefined;
+    const not = ['--not', ...known.slice(0, SHAS_AT_ONCE)];
+    const own = await git(repo, ['rev-list', ...[...NOT_OWN, SCANNED].map((p) => `--exclude=${p}${p.endsWith('/') ? '*' : ''}`), '--all', ...(linked ? ['--reflog'] : []), ...not], { GIT_NO_LAZY_FETCH: '1', GIT_REF_PARANOIA: '1' });
+    return own.code === 0 ? { scanned, here: new Set([...lines(made.stdout), ...lines(own.stdout)]) } : undefined;
+  };
+  let was: ReturnType<typeof read> | undefined;
+  return async (sha) => {
+    const x = await (was ??= read());
+    if (!x?.scanned.has(sha)) return false;
+    const r = await git(repo, ['rev-list', sha, '--not', ...known.slice(0, SHAS_AT_ONCE)], { GIT_NO_LAZY_FETCH: '1' });
+    return r.code === 0 && !lines(r.stdout).some((c) => x.here.has(c));
+  };
+}
+
+/**
  * Which of `shas` GitHub has on a branch or pull request now (w11250), those that `known` or another already holds left out.
+ * One that only a scan brought here (`scannedOnly`) and that GitHub has at all is no work of this folder, so it is among them too.
  * `why`: it could not be asked about them all. One it has on none it was led to counts as unsaved, so then its own limits are no doubt.
  */
 async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: string[], remotes: Listed[]): Promise<{ saved: string[]; why?: string }> {
@@ -318,12 +356,17 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
   let further = false;
   let held = await heldBy(repo, git, shas, known);
   let heldFor = 0;
+  const scanned = scannedOnly(repo, git, known);
   for (const [i, sha] of shas.entries()) {
     if (held && heldFor < saved.length) {
       held = await heldBy(repo, git, shas.slice(i), [...saved, ...known]);
       heldFor = saved.length;
     }
     if (held ? held.has(sha) : !outOfTime(git) && (await allHeldBy(repo, git, [sha], [...saved, ...known]))) continue;
+    if (cameFromGithub(sha) && (await scanned(sha))) {
+      saved.push(sha);
+      continue;
+    }
     if (asked >= MAX_COMMITS || calls >= MAX_CALLS) return { saved, ...(missing ? {} : { why: `there are more commits than GitHub is asked about at one check; ${GITHUB_LATER}` }) };
     // What GitHub said is kept, so the next check gets further. One that got no further would not end by itself.
     if (outOfTime(git)) return { saved, why: further ? `${NO_TIME}; ${GITHUB_LATER}` : NO_TIME };
@@ -340,6 +383,11 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
       saved.push(sha);
       has = true;
       break;
+    }
+    if (!has && cameFromGithub(sha) && (await scanned(sha))) {
+      further ||= calls > before;
+      saved.push(sha);
+      has = true;
     }
     missing ||= !has;
     // One known from before costs no call, so a later check gets further.

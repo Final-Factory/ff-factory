@@ -11,8 +11,25 @@ only their own orchestrator and the workers of the requests they are on: a messa
 answer to anyone else's answers 403. This is on in every factory, Final Factory included, and no setting turns it off.
 
 Computers are an owner's (w8916): adding one (over ssh or with a join code), redeploying or removing it, and starting,
-stopping or restarting its daemon or changing its read fence answer a member 403. So do removing, stopping, pausing and
-resuming a standing agent that is not the member's own.
+stopping or restarting its daemon or changing its read fence answer a member 403 (`POST /api/machines`,
+`POST /api/machines/join`, `GET /api/machines/join/device`, `POST /api/machines/<id>/redeploy`,
+`POST /api/machines/<id>/daemon`, `DELETE /api/machines/<id>`), as does confirming or rejecting a computer's changed
+ssh host key (`POST /api/machines/<id>/ssh-key/(confirm|reject)`, w10946). So do removing, stopping, pausing and
+resuming a standing agent that is not the member's own (`DELETE /api/standing/<id>`,
+`POST /api/standing/<id>/(stop|pause|resume)`).
+
+Project-scoped operational routes are open to any member of that project (Ben, 2026-12-25, w10945), while any login
+without a grant to that project answers 403 (`no access to this project`; and on the hub, `/p/<id>/api/...` for a
+project the login is not granted answers 404):
+
+- **Standing-agent delegations** (`POST /api/delegations/<id>/approve`, `reject`, `bump`): any member of the project.
+- **Direct agent sessions** (`POST /api/sessions`, including picking a computer and permission mode): any member of the
+  project.
+- **Sandboxes, branches, editors, activity pause, bench stop and machine labels** (`POST /api/sandboxes`,
+  `POST /api/machines/<id>/switch-branch`, `POST /api/machines/<id>/sandboxes/<sb>/switch-branch`,
+  `POST /api/machines/<id>/sandboxes/<sb>/unity`, `POST /api/machines/<id>/activity-pause`,
+  `POST /api/machines/<id>/bench/<ticket>/stop`, `POST /api/machines/<id>/label`): any member of the project, across
+  everyone's working copies and running agents in that project.
 
 `config.privacyGuards` turns the worker guard below on or off. Unset, it is on for every factory but Final Factory, whose
 owners decide (`privacyGuardsOn`, server/config.ts).

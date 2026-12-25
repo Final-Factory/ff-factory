@@ -42,7 +42,7 @@ import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressur
 import { FolderSaves } from './folderSaves.ts';
 import { dropLightWithAttachments } from './looseAttachments.ts';
 import { HOLD_PLACE_MS, LIVE_HOLD_MS, PlaceAgain, RELEASE_AFTER_MS, RELEASE_WAKE_NOTE, handOverBranch, keepWhy, moveBranchOf, neverRan, occupies, releasedOn, workerBranch, type PairWant } from './placeAgain.ts';
-import { agentQueueAll, agentQueueFacts, editorSlotRefusal, queueWaitsAll } from '../shared/queueWaits.ts';
+import { agentQueueAll, agentQueueFacts, editorSlotRefusal, longMemoryWaits, queueWaitsAll } from '../shared/queueWaits.ts';
 import { GAME_REPO, otherComputerOf, pairStepLine, pairWaitLine, pairWaitNotice } from './pairRuns.ts';
 import { applyPairRaises, type PairState } from './pairRaise.ts';
 import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitOf, lastOpenLine, liveCounts, otherWorkWait, outsideDeclared, outsideWaitOf, ownWorkWait, noTimedWaitOf, orchestratorAskIn, restartWait, personWaitIn, reportWaitKey, holdsIndex, holdsOf, servedBy, workLiveAll, canonicalPerson, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
@@ -182,6 +182,7 @@ import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarity
 import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, heavyBarredFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
+import { ciHoldsPass, editorWaitPass, type CiHolds } from './editorWait.ts';
 import { SymbolOwners } from './symbolOwners.ts';
 import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } from './steamUpload.ts';
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
@@ -1440,6 +1441,22 @@ export class Agents {
     }, 60_000);
     ffuMoveTick.unref?.();
     this.ticks.push(ffuMoveTick);
+    // w11487: a Unity start over its limit of waiting for memory: the dispatcher is told what holds it and where there is room.
+    const editorWaitTick = setInterval(
+      () =>
+        void setImmediate(() => {
+          try {
+            if (this.closed) return;
+            this.editorWaitPass(Date.now());
+            ciHoldsPass(this.machines.allStats(), this.ciHolds, (line) => console.log(line), Date.now());
+          } catch (e) {
+            console.warn('editor wait notice: pass failed:', (e as Error).message);
+          }
+        }),
+      60_000,
+    );
+    editorWaitTick.unref?.();
+    this.ticks.push(editorWaitTick);
     // w10866: in a turn of the loop of its own: the ffu move timer above is due in the same one, and the two added up.
     this.placeAgainTick = setInterval(() => void setImmediate(() => !this.closed && this.releasePass()), 60_000);
     this.placeAgainTick.unref?.();
@@ -1703,8 +1720,7 @@ export class Agents {
         const work = [...this.workOf(info.id)];
         return clashRpc(args, {
           on: () => clashCheckOn(this.cfg.ciClashCheck),
-          exempt: (repo, pr, headRef) =>
-            this.orchestrators.ciQueuePaused(repo) ? 'the CI queue is paused (a CI hold is on)' : work.some((w) => this.orchestrators.isTrunkFixWork(w, repo, pr, headRef)) ? 'it fixes a red trunk' : undefined,
+          paused: (repo) => this.orchestrators.ciQueuePaused(repo),
           request: work.find((w) => WORK_OPEN.includes(w.status))?.id,
           log: (line) => console.log(line),
         });
@@ -8609,6 +8625,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w7581: when each waiting worker was last offered a move (session to ms), so the dispatcher is told once per FFU_MOVE_AFTER_MS. */
   private readonly ffuMoveTold = new Map<string, number>();
+  private readonly editorWaitTold = new Map<string, number>();
+  private readonly ciHolds = new Map<string, CiHolds>();
 
   /** w7581: offer the dispatcher the move of a long ffu slot waiter to a computer with a free slot (server/ffuMove.ts). */
   ffuMovePass(now: number): string[] {
@@ -8628,6 +8646,24 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           return bar ? workBarText(id, bar) : undefined;
         },
         prefs: this.placement(),
+      },
+      now,
+    );
+  }
+
+  editorWaitPass(now: number): string[] {
+    return editorWaitPass(
+      {
+        waits: Object.entries(this.machines.allStats()).flatMap(([id, st]) => longMemoryWaits(id, st.unity)),
+        places: () => this.places(),
+        prefs: this.placement(),
+        workOf: (w) =>
+          [...this.sessions.sessions.values()]
+            .map((s) => s.info)
+            .filter((s) => s.kind === 'worker' && (w.session ? s.id === w.session : !!w.sandbox && placeId(s.machineId ?? '') === placeId(w.machine) && s.machineSandbox === w.sandbox))
+            .flatMap((s) => this.openWorkOf(s)),
+        told: this.editorWaitTold,
+        report: (text) => this.machines.report?.(text),
       },
       now,
     );
@@ -10692,6 +10728,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // w10901: and the memory they and the builds there claimed and do not hold yet
         ...(st?.unity?.ciClaimGB ? { ciClaimGB: st.unity.ciClaimGB } : {}),
         ...(st?.unity?.claimedGB ? { claimedGB: st.unity.claimedGB } : {}),
+        ...(st?.unity?.ciGrow ? { ciGrow: st.unity.ciGrow } : {}),
         editors: st?.unity?.used ?? sbs.filter((s) => s.unity.state === 'running' || s.unity.state === 'starting').length,
         maxEditors: pool.maxUnity,
         // w2055: editors open in sandboxes no worker holds run nothing: the timing order's "idle" does not count them.
