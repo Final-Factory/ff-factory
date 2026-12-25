@@ -3106,7 +3106,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     const from = `${h.machine}${h.sandbox ? `/${h.sandbox}` : ''}`;
     const now = this.now().toISOString();
-    w.handedBack = { at: now, from, session: s.id, ...(h.branch ? { branch: h.branch } : {}), why: h.why, note: clip(h.note, 600), how: h.how, ...(h.saved ? { saved: h.saved } : {}), ...(h.message ? { message: clip(h.message, 2000) } : {}), ...(h.to ? { to: h.to } : {}) };
+    w.handedBack = { at: now, from, session: s.id, ...(h.branch ? { branch: h.branch } : {}), why: h.why, note: clip(h.note, 600), how: h.how, ...(h.saved ? { saved: h.saved } : {}), ...(h.message ? { message: clip(h.message, 2000) } : {}), ...(h.to ? { to: h.to } : {}), ...(h.siblingIds?.length ? { siblingIds: h.siblingIds } : {}), ...(h.rescuedTo ? { rescuedTo: h.rescuedTo } : {}) };
     // A move (w1600, stop_agent move_to) names the computer it goes to and says its own reason; a pause says the machine's.
     const because = h.to ? `it moves to ${h.to}: ${h.why}` : `${h.machine} is ${h.why}`;
     this.moveOff(w, s.id, `${h.to ? 'moved' : 'handed back'}: ${because} (${h.how})`);
@@ -3137,7 +3137,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   movedForRoom(w: WorkItem, s: Pick<SessionInfo, 'id' | 'title'>, h: HandBack) {
     if (!isOpen(w)) return;
     const from = `${h.machine}${h.sandbox ? `/${h.sandbox}` : ''}`;
-    w.handedBack = { at: this.now().toISOString(), from, session: s.id, ...(h.branch ? { branch: h.branch } : {}), why: h.why, note: clip(h.note, 600), how: h.how, ...(h.saved ? { saved: h.saved } : {}), ...(h.message ? { message: clip(h.message, 2000) } : {}), ...(h.to ? { to: h.to } : {}) };
+    w.handedBack = { at: this.now().toISOString(), from, session: s.id, ...(h.branch ? { branch: h.branch } : {}), why: h.why, note: clip(h.note, 600), how: h.how, ...(h.saved ? { saved: h.saved } : {}), ...(h.message ? { message: clip(h.message, 2000) } : {}), ...(h.to ? { to: h.to } : {}), ...(h.siblingIds?.length ? { siblingIds: h.siblingIds } : {}), ...(h.rescuedTo ? { rescuedTo: h.rescuedTo } : {}) };
     this.moveOff(w, s.id, `moved to ${h.to}: ${h.why}`);
     this.stamp(w, `moved from ${from} to ${h.to} (w2046), from branch ${h.branch ?? 'unknown'}${h.saved ? `; ${h.saved}` : ''}`);
     this.store.putWork(w);

@@ -68,7 +68,7 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   // 5. Sandbox released / worker moved / timed leg started automatically by the harness
   if (
     /^\[machines\] (?:released|reclaiming) \S+ for w\d+/.test(s) ||
-    /^\[machines\] w\d+ moved from \S+ to \S+/.test(s) ||
+    /^\[machines\] w\d+(?:, w\d+)* moved from \S+ to \S+/.test(s) ||
     /^\[machines\] w\d+(?:, w\d+)* stayed with worker /.test(s) ||
     /^\[machines\] timed leg w\d+ started on /.test(s)
   ) {
@@ -190,6 +190,8 @@ export interface AutoDispatchEarlyContext {
   machineIds: readonly string[];
   pinIds: readonly string[];
   allPinnedAway: boolean;
+  /** w11344: another worker already received rescued commits from this request's displaced worker, so do not auto-start a second worker. */
+  rescuedToWorker?: string;
 }
 
 export interface AutoDispatchAssessContext extends AutoDispatchEarlyContext {
@@ -217,6 +219,7 @@ export function earlyDeferReason(w: WorkItem, trigger: AutoDispatchTrigger, ctx:
   if (ctx.gateProblem) return 'open_gate';
   if (ctx.liveWorkersCount > 0) return `live_workers:${ctx.liveWorkersCount}`;
   if (ctx.startUnderWay) return 'start_under_way';
+  if (ctx.rescuedToWorker) return `rescued_to:${ctx.rescuedToWorker}`;
 
   // For new filings and Start-now, check non-blocking keyword overlaps and textual judgement signals.
   // For capacity_freed, the request was already triaged as queued for capacity (w10073: avoids waking
