@@ -12,7 +12,6 @@ import { dryRun } from './dryRun.ts';
 import { autoApproveProblem, capProblem, intakeSettings } from './intakeRules.ts';
 import { testHistorySettings } from './testHistoryCi.ts';
 import { buildScoreboard } from './ciMetrics.ts';
-import { waitsForTrunk } from './ciHold.ts';
 import type { TestHistory } from './testHistory.ts';
 import {
   activeCiMetrics,
@@ -191,18 +190,18 @@ export interface CiMetricsDailyDeps {
   thresholds?: DailyThresholds;
 }
 
-export type TrunkHoldSpan = Pick<CiHold, 'id' | 'repo' | 'kind' | 'at' | 'cleared'>;
+export type MassMergeHoldSpan = Pick<CiHold, 'id' | 'repo' | 'kind' | 'at' | 'cleared'>;
 
-/** w11430: first trunk hold (mass-merge or trunk-red) on `repo` whose active span overlaps [windowStartMs, windowEndMs). */
-export function overlappingTrunkHold(
-  holds: readonly TrunkHoldSpan[],
+/** w11430: first mass-merge hold on `repo` whose active span overlaps [windowStartMs, windowEndMs). Trunk-red holds are NOT skipped. */
+export function overlappingMassMergeHold(
+  holds: readonly MassMergeHoldSpan[],
   repo: string,
   windowStartMs: number,
   windowEndMs: number,
-): TrunkHoldSpan | undefined {
+): MassMergeHoldSpan | undefined {
   const target = repo.toLowerCase();
   for (const h of holds) {
-    if (!waitsForTrunk(h)) continue;
+    if (h.kind !== 'mass-merge') continue;
     if (h.repo.toLowerCase() !== target) continue;
     const startMs = Date.parse(h.at);
     if (!Number.isFinite(startMs)) continue;
@@ -220,8 +219,8 @@ export interface DeathSpiralInput {
   baselineGatesPerMerge: number | null;
   backlogNow: number;
   backlogPrev: number;
-  /** w11430: trunk hold overlapping the 6h window; suppresses the alert when present. */
-  trunkHold?: TrunkHoldSpan;
+  /** w11430: mass-merge hold overlapping the 6h window; suppresses the alert when present. */
+  massMergeHold?: MassMergeHoldSpan;
 }
 
 export const DEATH_SPIRAL_THRESHOLDS = {
@@ -235,7 +234,7 @@ export const DEATH_SPIRAL_THRESHOLDS = {
 
 /** w10758: pure death-spiral detector — fires only when gates/merge rises while the open PR backlog grows. */
 export function evaluateDeathSpiral(input: DeathSpiralInput): string | undefined {
-  if (input.trunkHold) return undefined;
+  if (input.massMergeHold) return undefined;
   const t = DEATH_SPIRAL_THRESHOLDS;
   if (input.recentMergedPrs < t.minMergedPrs || input.recentGatesPerMerge === null) return undefined;
   if (input.backlogNow < t.minBacklog || input.backlogNow - input.backlogPrev < t.minBacklogGrowth) return undefined;
@@ -304,7 +303,7 @@ export class CiMetricsDailyJob {
     if (lastAt > 0 && now - lastAt < DEATH_SPIRAL_THRESHOLDS.cooldownMs) return undefined;
 
     const windowStartMs = now - 6 * 3_600_000;
-    const hold = overlappingTrunkHold(
+    const hold = overlappingMassMergeHold(
       this.d.orchestrators?.allCiHolds?.().map(({ h }) => h) ?? [],
       repo,
       windowStartMs,
@@ -312,7 +311,7 @@ export class CiMetricsDailyJob {
     );
     if (hold) {
       this.d.log?.(
-        `ci death-spiral alert skipped (${repo}): ${hold.kind} hold ${hold.id} (${hold.at}..${hold.cleared?.at ?? 'active'}) overlaps 6h window`,
+        `ci death-spiral alert skipped (${repo}): mass-merge hold ${hold.id} (${hold.at}..${hold.cleared?.at ?? 'active'}) overlaps 6h window`,
       );
       return undefined;
     }
