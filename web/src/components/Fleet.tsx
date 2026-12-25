@@ -10,6 +10,7 @@ import { agentLimitHint, agentsLine, capacityHint, capacityLine, ffuLine, fleetO
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
+import { heavyWorkLine } from '../../../shared/workSettings.ts';
 import { agentView, fmtBytes, fmtRelative, lsGet, lsSet, machineSandboxGlance, navigate, unityLabel, unityTone, useNow, type Glance, type Route, type Tone } from '../util';
 import { PAUSED_STATE } from '../../../shared/availability.ts';
 import { AttentionButton, DrawerButton } from './ShellButtons';
@@ -160,6 +161,7 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         ? 'blue'
         : 'green';
   const state = c.machine?.status === 'deploying' ? 'setting up' : c.machine?.status === 'error' ? 'error' : c.online ? (c.machine?.pause?.paused ? PAUSED_STATE : 'online') : 'offline';
+  const heavy = heavyWorkLine(c.machine ?? c.daemon, now);
   const daemonState = d ? (d.status === 'deploying' ? 'daemon setting up' : !d.online ? 'daemon offline' : d.status === 'error' ? 'daemon error' : '') : '';
   return (
     <>
@@ -177,6 +179,11 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         )}
         {fold && <Icon name="chevron" size={12} />}
       </span>
+      {heavy && (
+        <span className="fl-cap" data-testid="fl-no-heavy" title={heavy}>
+          {heavy}
+        </span>
+      )}
       <Meters c={c} health={health} now={now} />
       <SlotLines c={c} />
       <span className="fl-cap" data-testid="fl-capacity" title={capacityHint(c)}>

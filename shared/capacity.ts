@@ -14,7 +14,7 @@ import { FFU_WAITER_ACTIVE_MS } from './agentBudget.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
 import { slotsToHandOut, slotsToMake } from './ffuSlotCount.ts';
 import { affirmedMention } from './mentions.ts';
-import { workBarText, type WorkBar, type WorkBars } from './workSettings.ts';
+import { workBarText, workSettingOf, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
@@ -894,6 +894,9 @@ export function loadTestYesOf(w: Partial<Pick<WorkItem, 'id' | 'status' | 'loadT
 
 /** w11267: the same for its heavy work under noNewHeavyWork. */
 export const heavyWorkYesOf = (w: Partial<Pick<WorkItem, 'id' | 'status' | 'heavyWorkYes'>> | undefined, id: string | undefined): WorkItem['heavyWorkYes'] => openYes(w, w?.heavyWorkYes, id);
+
+/** w11267: why computer `id` gives `w` no new build slot: its noNewHeavyWork is on, and no owner's yes lets this request past it. */
+export const heavyBarredOn = (w: WorkItem, id: string): string | undefined => (heavyWorkYesOf(w, id) ? undefined : workSettingOf(id, 'noNewHeavyWork'));
 
 /** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every one of `ws` reads as without it. */
 export const heavyLetIn = <P extends { id: string; noNewHeavyWork?: string }>(ws: readonly WorkItem[], places: readonly P[]): P[] =>

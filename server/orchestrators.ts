@@ -79,8 +79,8 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
-import { barredWorkOf, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
-import { noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
+import { barredWorkOf, heavyBarredOn, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
+import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
 import { findLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -8670,6 +8670,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const m = this.store.sessions.get(sessionId)?.machineId?.trim().toLowerCase();
       const report = m ? this.d.ffuSlots?.(m) : undefined;
       if (!m || !report) throw new Error(`ffu_slot: ${m ?? 'your computer'} has reported no ffu build slots, so none can be waited on: run \`ffu-slot take --wait 9 --branch <your branch>\``);
+      const heavy = heavyBarredOn(w, m);
+      if (heavy) throw new Error(`ffu_slot: no new build slot is handed out on ${m}: it takes no new heavy work (${heavy}). ${HEAVY_WORK_CARRY_ON}`);
       const mine = report.slots.find((s) => s.holder === sessionId);
       if (mine) throw new Error(`ffu_slot: you hold ${mine.id} on ${m} already${mine.branch ? ` (${mine.branch})` : ''}: build there. For another branch, push this one and run \`ffu-slot release\`, then take again`);
       asked.push({ kind: 'ffuslot', ref: m, what: `an ffu build slot on ${m}` });

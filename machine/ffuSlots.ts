@@ -69,6 +69,8 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
+import { heavyBarReader } from './heavyBar.ts';
+import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, keepPlace, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, type RefusedLook } from './ffuSlotPlaces.ts';
@@ -2376,9 +2378,18 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
   throw new DiskShort(`${ADMISSION_REFUSED}: ${v.text}. ${NO_SLOT_ADVICE}`);
 }
 
+/** w11267: this computer hands this worker no new slot (noNewHeavyWork). Not a NoFreeSlot: waiting for one gets it nothing. */
+export class HeavyWorkOff extends Error {}
+
+function refuseNewSlot(d: FfuSlotDeps): void {
+  const why = d.session ? heavyBarReader(d.root, d.now())(d.session) : undefined;
+  if (why) throw new HeavyWorkOff(`no new build slot on this computer: it takes no new heavy work (${why}). Do not wait for one. ${HEAVY_WORK_CARRY_ON}`);
+}
+
 /** Take a slot (or keep the one held): its id, after the checkout is ready. Throws NoFreeSlot with the reason when none can be had. */
 export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
   const remote = o.remote ?? FFU_REMOTE;
+  if (!readSlotState(d.root).slots.some((s) => s.holder === d.session || s.freedFrom === d.session)) refuseNewSlot(d); // before it gets a place in line
   // w10397: the place in line is stamped before the lock and while waiting for it, so a held lock costs nobody their place.
   let stamped = -Infinity;
   const stay = () => {
@@ -2730,6 +2741,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     // fifth review: an edit in the checkout counts as a write, as slotFree counts it
     const back = freed?.freedContended && waitersAhead(d, st).length && Math.max(slotLastUsed(d, freed), editedAt(d, freed.id)) <= (Date.parse(freed.freedAt ?? '') || 0) ? undefined : freed;
     // w8726: a slot given back changes nobody's work, but its target may be gone since: judged like any hand-over.
+    if (!(mine ?? back)) refuseNewSlot(d);
     if (mine ?? back) needCurrent(); // w10397: before anything is said or judged of it
     // Given back with no --branch, it keeps its checkout as left: its own branch.
     if (back && !mine) admit(d, st, { ...o, branch: o.branch ?? back.branch }, [back], needCurrent);

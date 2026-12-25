@@ -99,6 +99,8 @@ export interface MoveRequest {
 }
 
 export interface MoveFacts {
+  /** w11267: its first turn never began (placeAgain.ts neverRan). */
+  neverRan?: boolean;
   machine: string;
   /** Its sandbox went to other work while it waited (SessionInfo.placeReleased). */
   released: boolean;
@@ -172,7 +174,8 @@ export function moveDecision(f: MoveFacts): MoveDecision {
   if (!f.released && !f.away && f.git && f.git.dirty + f.git.untracked > 0 && !f.canSave) return { stay: `its sandbox has uncommitted work that ${here}'s daemon cannot save and push` };
   // Ahead counts only against its own remote branch: one tracking origin/master (or nothing) says nothing about what was pushed.
   const tracks = !!f.git?.upstream && f.git.upstream.replace(/^[^/]+\//, '') === f.branch;
-  if (f.git && !f.away && !tracks) return { stay: `its branch ${f.branch} does not track its own remote branch (${f.git.upstream ? `it tracks ${f.git.upstream}` : 'no upstream'}): its commits may exist only on ${here}` };
+  // w11267: a worker that never ran committed nothing: a fresh sandbox's branch tracks origin/master, and nothing is lost by a move.
+  if (f.git && !f.away && !tracks && !(f.neverRan && f.git.upstream)) return { stay: `its branch ${f.branch} does not track its own remote branch (${f.git.upstream ? `it tracks ${f.git.upstream}` : 'no upstream'}): its commits may exist only on ${here}` };
   if (f.git && !f.away && (f.git.ahead ?? 0) > 0) return { stay: `${f.git.ahead} commit(s) on ${f.branch} are not pushed: only ${here} has them` };
   const kind: NeedKind = f.requests.some((r) => r.kind === 'game') ? 'game' : 'agent';
   const ids = f.requests.map((r) => r.id);

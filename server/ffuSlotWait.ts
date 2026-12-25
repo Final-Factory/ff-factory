@@ -7,7 +7,7 @@
  * (SessionOwner.slotWait), so the place is kept and a worker behind it does not take the slot first (machine/ffuSlots.ts
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
-import { ffuSlotFreeOf, ffuWaiterAsking } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredOn } from '../shared/capacity.ts';
 import { gateSetter, gatesOf } from '../shared/blockers.ts';
 import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
 
@@ -32,7 +32,8 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number): SlotWait[] 
     if (w.status === 'blocked' && w.blocked) {
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
-        if (session && g.ref) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+        // w11267: no slot there is coming to work the computer takes no more of: it holds no place before work that may have one
+        if (session && g.ref && !heavyBarredOn(w, g.ref)) out.push({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
       }
     }
     for (const g of w.slotGrants ?? []) {
