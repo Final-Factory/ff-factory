@@ -304,6 +304,12 @@ export class SandboxWorkers {
     return why ?? (gone ? this.say(who, only) : undefined);
   }
 
+  /** What a look now finds in the sandbox that the next worker would lose or mix with its own: a program at work there, or unsaved files. */
+  async left(id: string): Promise<string[]> {
+    const p = this.place(id);
+    return p ? this.found(id, p.path) : ['this computer does not list it'];
+  }
+
   private async found(id: string, dir: string): Promise<string[]> {
     const process = await this.d.processIn(id, dir);
     return process ? [process] : unsavedIn(dir, this.d.git);

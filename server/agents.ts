@@ -142,7 +142,7 @@ import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
-import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
+import { ANOTHER_PROJECT, FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
 import type { LabFixtures } from './labFixtures.ts';
@@ -15175,7 +15175,14 @@ function intakeLines(w: WorkItem): string {
 /** " (old agent host … still being stopped)" for a sandbox an old host's tree still holds (w799), else "". Exported for tests. */
 export function lingeringLine(sb: Pick<MachineSandbox, 'lingering' | 'kept'>): string {
   const l = sb.lingering ?? [];
-  return l.length ? ` (not free: the old agent host of ${l.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it)` : sb.kept ? ` (not free: ${sb.kept})` : '';
+  const hosts = l.filter((x) => x.sessionId !== ANOTHER_PROJECT);
+  const why = [
+    ...(hosts.length ? [`the old agent host of ${hosts.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it`] : []),
+    // w11545: no process: another project's daemon on that computer has it, or is about to.
+    ...(hosts.length < l.length ? ['another project on this computer uses it, or is about to get it'] : []),
+    ...(sb.kept ? [sb.kept] : []),
+  ];
+  return why.length ? ` (not free: ${why.join('; ')})` : '';
 }
 
 /** The host guard's state for system_status. */

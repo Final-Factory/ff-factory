@@ -212,6 +212,67 @@ test('w11545: while the game sandboxes wait to change hands, no new worker is pl
   assert.match(d.localStartRefusal({}, 'dddddddd')!, AGENT_CAP_REFUSAL);
 });
 
+test('w11545: a stalled request whose worker left nothing holds no hand-over; one with unsaved files, a live worker, a check-in or open work does', async (t) => {
+  const { parent } = pair(t);
+  const d = parent as unknown as Omit<Inner, 'children'> & {
+    pool: Record<string, unknown>;
+    workersOf: { left(id: string): Promise<string[]> };
+    handoverHeld(): Map<string, string>;
+    sessionLiveOwn(id: string): boolean;
+    wakesOwn: Map<string, number>;
+    stalledLooks: Map<string, { at: number }>;
+  };
+  d.pool.list = () => [{ id: 'slot2', path: '/x/slot2', status: 'ready', createdAt: '2026-12-26T00:00:00Z' }];
+  let left: string[] | Error = [];
+  let looks = 0;
+  d.workersOf.left = async () => {
+    looks++;
+    if (left instanceof Error) throw left;
+    return left;
+  };
+  const owner = (...status: string[]) => (d.owners = { dddddddd: { requests: status.map((s, i) => ({ id: `w${i + 1}`, status: s })), sandbox: 'slot2' } });
+  const held = () => d.handoverHeld().get('slot2');
+  const looked = async () => (held(), await new Promise((r) => setImmediate(r)), held());
+  const again = () => d.stalledLooks.clear();
+
+  owner('stalled', 'done');
+  assert.match(held()!, /slot2 \(w1, w2, stalled: its files are being looked at\)/, 'held until it was looked at');
+  assert.equal(await looked(), undefined);
+  assert.equal(looks, 1, 'one look serves the next asks');
+
+  d.stalledLooks.get('slot2')!.at -= 10 * 60_000;
+  left = ['notes.md'];
+  assert.match(held()!, /being looked at/, 'an old look frees nothing');
+  assert.match((await looked())!, /stalled: unsaved there: notes\.md/);
+  again();
+  left = new Error('EACCES');
+  assert.match((await looked())!, /could not be read \(EACCES\)/);
+
+  again();
+  left = [];
+  assert.equal(await looked(), undefined);
+  for (const s of ['active', 'queued', 'blocked', 'question', 'a status of a newer portal']) {
+    owner('stalled', s);
+    assert.equal(await looked(), 'slot2 (w1, w2)', s);
+  }
+  owner('done');
+  assert.equal(await looked(), 'slot2 (w1)', 'only a stalled one is passed over');
+
+  owner('stalled');
+  d.wakesOwn = new Map([['dddddddd', Date.now() + 60_000]]);
+  assert.equal(await looked(), 'slot2 (w1)', 'its check-in brings it back');
+  d.wakesOwn = new Map();
+  assert.equal(await looked(), undefined);
+  // It ran again and stopped: the look from before does not count, nor does one that was under way.
+  const live = d.sessionLiveOwn;
+  d.sessionLiveOwn = () => true;
+  assert.equal(held(), 'slot2 (w1)');
+  d.sessionLiveOwn = live;
+  left = ['new.txt'];
+  assert.match(held()!, /being looked at/);
+  assert.match((await looked())!, /new\.txt/);
+});
+
 test('w11545: a project being unassigned lets an idle worker\'s job end, and goes once its portal has its last words; neither holds it for ever', (t) => {
   const { child } = pair(t);
   const stops: [string, unknown[]][] = [];
