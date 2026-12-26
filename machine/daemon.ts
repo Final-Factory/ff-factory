@@ -755,8 +755,8 @@ export interface DaemonConfig {
   testReposAsideMode?: 'off' | 'warn' | 'on';
   /**
    * w11194: daemon.json `closedTempPackMode`, every OS: what a clean-up pass does with what is left of a closed worker's temp folder
-   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on (the default): save it as one checked archive in
-   * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
+   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on: save it as one checked archive in
+   * <root>/backups/closed-temp, kept for good, then remove the folder; warn (the default): only log it; off: neither. Takes effect at the next start.
    */
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
