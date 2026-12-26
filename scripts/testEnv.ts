@@ -93,6 +93,8 @@ export const KEPT_FF_ENV = new Set([
   'FF_TEST_SCCACHE',
   'FF_NETWORK_TESTS',
   'FF_TEST_FILE_TIMES',
+  // w11543: where CI keeps the stripped TypeScript files (scripts/stripCache.ts); no code under test reads it
+  'FF_STRIP_CACHE',
   'FF_TEST_INFLIGHT',
   'FF_PWSH',
   'FF_PYTHON',
