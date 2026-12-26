@@ -56,7 +56,7 @@ test('w10985: each check that keeps a closed worker\'s folder is named', async (
     await only({ noProcs: true }, w.session, /processes could not be listed/);
     await only({ inUse: [w.session] }, w.session, /in use/);
     await only({ now: Date.now() }, w.clone, /changed recently/);
-    await only({}, w.clone, /commits on no remote/);
+    await only({}, w.clone, /work that may be nowhere else/);
     assert.deepEqual(await why({ closed: [] }), [], 'a worker that is not closed is not said here');
   }
 });
