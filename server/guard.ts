@@ -1,6 +1,7 @@
 import { gitOffThread } from './safeGit.ts';
 import { runOffThread } from './hostProbe.ts';
-import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGh, trustedGit } from '../machine/evidenceGate.ts';
+import { ghOffThread } from './guardGh.ts';
+import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGit } from '../machine/evidenceGate.ts';
 import { repoIsPublic } from './publicGit.ts';
 import { checkStrayWrite } from './strayWrite.ts';
 import { checkGitBashPathInPowerShell } from './gitBashPath.ts';
@@ -1163,7 +1164,7 @@ export type PrBaseResolver = (pr: string | undefined, repo: string | undefined, 
 
 /** The trusted gh's trimmed output, run on the probe thread (w6237), or undefined when it failed or said nothing. */
 async function trustedGhOut(args: string[], dir: string | undefined): Promise<string | undefined> {
-  const r = await runOffThread(trustedGh(), args, 15_000, dir ? { cwd: dir } : {});
+  const r = await ghOffThread(args, 15_000, dir ? { cwd: dir } : {});
   return r.code === 0 ? r.stdout.trim() || undefined : undefined;
 }
 

@@ -226,6 +226,16 @@ jobs:
           # green only when the root test ran (a skipped one passes unseen otherwise, w7106 B1)
           t='w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them'
           grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+      # This is CI's only macOS runner: a project daemon's git and file work under the real seatbelt too (w11555).
+      - name: The worker fence, live (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts 2>&1 | tee fence-tests.txt
+          # green only when every live test ran (a skipped one passes unseen otherwise)
+          grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
+
       # w11147: the daemon ends git processes it proves abandoned. Proven with real git on Linux and macOS here (as this
       # job already has both), on Windows in windows.yml.
       - name: Real git, what is left of a cut-off fetch is found and ended

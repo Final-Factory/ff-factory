@@ -12,6 +12,7 @@ import { slotPortsText } from '../machine/compileCache.ts';
 import { pidAlive } from '../machine/pids.ts';
 import { writeInPlace } from '../machine/readFence.ts';
 import { serveChecks } from './checkLane.ts';
+import { fenceThread } from './fenceGuard.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
 import { makeSessionGit } from './sessionGit.ts';
 
@@ -41,4 +42,4 @@ const CHECKS = {
 
 export type Checks = typeof CHECKS;
 
-serveChecks(CHECKS);
+serveChecks(CHECKS, fenceThread);

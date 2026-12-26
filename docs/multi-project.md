@@ -256,7 +256,8 @@ attachment is written, always hold. The table is what `on` gives:
 | **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
 | **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like), and no `FF_*` variable but the known ones: the daemon drops them. The sandbox root is always the child's own | As its parent |
 | **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
-| **What the daemon writes or deletes for a run** (its folder, attachments, seed files) | Refused when a link stands in the way, looked at right before. An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
+| **The daemon's own `git`**, and the `git` and `gh` of the guard in each agent's host (w11555) | Starts inside the fence, the look at a clone's config too, or does not start. So does a `git` asked for while the daemon is still making the fence at its start | Outside the fence, as its parent's |
+| **What the daemon and an agent's host change in folders the runs can write** (made, written, renamed, deleted) | Every such call is made by a small program inside the fence, or refused (w11555). An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
 | **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
 | **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh`, and those of the guard in each agent's host, use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
 
@@ -272,11 +273,47 @@ attachment is written, always hold. The table is what `on` gives:
   - *Reads.* The write fence stops writes. Unless the read fence is enforced on the computer
     ([worker-root.md](worker-root.md)), a run can read what its user can: SSH keys, the OS keyring, and the `gh` login itself,
     by clearing the two variables above and asking `gh`.
-  - *The daemon's own work in worker folders.* The child daemon runs outside the fence, and runs `git` in clones its workers
-    write. `server/safeGit.ts` puts aside the programs a clone's config names, but a worker that writes one between that look
-    and the call has it run outside the fence. The gap is short, but a hostile project can try again until it wins. The looks
-    for links have the same gap.
-  - *Linux before 7.1.* Landlock there cannot keep a run from the user's `systemd` socket, which starts programs outside it.
+  - *A full-profile child, a parent daemon, and a light child whose fence rule only warns* still run `git` outside the fence.
+    `server/safeGit.ts` puts aside the programs a clone's config names, but one written between that look and the call runs as
+    the daemon.
+  - *What the daemon reads in a run's folder* goes through no fence. A link can show the daemon another file of the computer's
+    user. What it changes there is fenced.
+  - *Programs and worker threads.* The guard below covers the daemon's and the agent hosts' own file calls, and those of their
+    two check threads, which get the fence with each piece of work. A program they start, or another thread of theirs, that
+    writes in a run's folder is outside it. The known ones are fenced, or off in a light child. A new program has to be
+    started through `launchedProgram`, and a new thread has to pass `fenceThread` to `serveChecks`, or it refuses the work.
+  - *Another run of the same project.* Its folders are open to the project's other runs on Windows, where they share one level,
+    and an agent host's `git` there reaches them too.
+  - *Modes, owners and times on Linux.* Landlock has no rule for `chmod`, `chown` and `utimes`: through a link they change a
+    file of the computer's user outside the fence. A run can do that by itself, so the daemon's calls add nothing.
+  - *Linux before 7.1 with `projectsWithoutSocketFence`*, below.
+- **How the daemon works in folders its workers write** (w11555). A look before the work, at a clone's config or for a planted
+  link, always leaves an instant in which a worker can change what was looked at. So the work itself runs where a worker's
+  trick gains nothing: inside the workers' fence. `setGitLauncher` (server/safeGit.ts) gives every `git` of the process one
+  launcher, and machine/childGit.ts makes it: `sandbox-exec` on macOS, `ff-landlock.py` on Linux, a Low copy of node on
+  Windows. An agent's host gets the launcher of its own run's fence, so on macOS and Linux its `git` reaches no
+  other run's folder. With no fence set up, the call is refused, never run outside it.
+  - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
+    (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
+    minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
+    `openSync` and `createWriteStream` are refused there, and said once in the log.
+  - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
+    whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
+    keeps the GitHub login it fetches with, which a run that is lent one has itself.
+  - *Why not a copy of the config:* `git` also reads attributes, `info/`, worktree and submodule settings and hooks from the
+    clone, and still writes through links in it. A copy would have to follow every one of them, in every version of `git`.
+  - *Why not open folder handles:* Node can work from one only on Linux (`/proc/self/fd`), not on macOS or Windows.
+  - *What it costs:* on Linux about 85 ms a `git` call (measured on biscuit, 40 calls: 86 ms against 1 ms), and a call that looks
+    at the config first pays it twice. A file call pays the start of the small node only when none is up.
+  - *What a light child does without:* the rescue of commits from closed clones, whose `git` writes in the daemon's own folder
+    (the clone stays where it is), the packing of closed temp folders, whose archive every run can read and is made outside
+    the fence (the folder stays), setting closed test repositories aside, FFU slots and their ports, per-sandbox copies of the
+    tool caches, a cargo cache filled from the user's own, the Unity bridge, packed game players and timed runs.
+- **Linux before 7.1** (Landlock ABI 9). Landlock there cannot keep a run from the user's `systemd` socket, which starts
+  programs outside the fence. With `childFenceMode` `on`, a light child on such a kernel starts no run and no `git`, and says
+  why on the computer's page; with `warn` its log says that it would. To accept the gap for every project on that computer, set
+  `"projectsWithoutSocketFence": true` in its own `daemon.json` and restart its daemon; no portal and no project can set it.
+  On 2026-12-26 biscuit (7.0) was the only Linux computer connected, and it ran no project's daemon.
 - **Side effects.** A run inherits the emptied list of credential helpers, so a helper named in its repository's own config is
   not asked either (one given with `git -c` is). The folder a run without a sandbox gets (`own-<name>`) stays after it ends.
 
