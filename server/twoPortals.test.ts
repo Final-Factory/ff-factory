@@ -16,14 +16,10 @@ const HANDOVER = "needs w11545's hand-over between the two daemons";
 const NOBODY = 'no change for it yet';
 const OPEN: Record<string, string> = {
   "the main portal's clean-up keeps the cached builds of both portals' workers": HANDOVER,
-  "connecting takes no game sandbox or editor from the main portal's worker": HANDOVER,
   "the second portal starts no editor past the computer's limit while the main portal's runs": HANDOVER,
   "the main portal starts no editor past the computer's limit while the second portal's runs": HANDOVER,
-  "the main portal cannot take the sandbox or its editor from the second portal's worker": HANDOVER,
   "a disconnect waits for the second portal's worker's turn to end, and leaves its folder": HANDOVER,
-  "the main portal does not show a sandbox the second portal's worker is in as free": HANDOVER,
   "the computer's number of FFU slots holds for both portals' workers together": NOBODY,
-  "the second portal cannot delete the main portal's light folder, and no clean-up removes it": NOBODY,
   "a computer drained for agents takes no new worker of the second portal, and its CI runners' setting stands": NOBODY,
   "low space holds new workers of both portals, and removes nothing by itself": NOBODY,
 };
@@ -249,7 +245,7 @@ computer('game sandboxes: a second portal\'s worker is in one', { limit: 20, max
 
 computer('light folders', { limit: 20 }, async (r, sub) => {
   await create(r, 'hub', 'agent1');
-  const light = [r.root].flatMap((d) => (fs.readdirSync(d, { recursive: true }) as string[]).filter((p) => path.basename(p) === 'agent1').map((p) => path.join(d, p)));
+  const light = [r.root].flatMap((d) => (fs.readdirSync(d, { recursive: true }) as string[]).filter((p) => path.basename(p) === 'agent1' && !p.includes('.ff-workers')).map((p) => path.join(d, p)));
   assert.equal(light.length, 1, `one folder made: ${light.join(', ')}`);
   const [one] = light;
   await r.connect(5);
