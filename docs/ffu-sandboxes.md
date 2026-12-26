@@ -211,7 +211,9 @@ and end its turn, or end it with a wake_me check-in (its place is kept meanwhile
 
 **No new slot: `noNewHeavyWork`** (w11267). On a computer whose `machine_settings` `noNewHeavyWork` is on, `ffu-slot take` hands a
 worker no new slot and says how to go on without one (exit 3, not 4: there is no line to wait in); the slot it holds stays its
-own ([machines.md](machines.md), "A computer's work settings").
+own ([machines.md](machines.md), "A computer's work settings"). While the setting has an end that comes within a day of when it was
+set (w11596), the line is kept instead: the take is refused with exit 4 and the time it ends, the worker waits asleep with
+`blocked_on` `ffu_slot`, nobody asleep is woken, and slots go out in the same order when it ends.
 
 **Waiting asleep: `blocked_on` with `ffu_slot: true`** (w10898, lothsahn). On 2026-12-24 two m3 workers that found both slots held
 opened ffu #3412 and #3413 with code nothing had compiled, so CI was the first compile: a plain error there costs a CI run and

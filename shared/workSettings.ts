@@ -13,7 +13,8 @@
  *   work and headless agent work still go there.
  * - noNewHeavyWork (w11267): nothing new that builds or tests FFU or Unity, opens an editor, plays or takes timings
  *   (shared/capacity.ts heavyWorkOf); agents whose work needs only an agent slot still start there, by themselves too. Off
- *   everywhere by default. It ends at a time or with a request (`until`, `untilRequest`) by itself. It holds only this portal's own project's work: each project's portal keeps its own machine
+ *   everywhere by default. It ends at a time or with a request (`until`, `untilRequest`) by itself. FFU slot waiters keep
+ *   their places meanwhile, a day at most, and are released past that (linePauseEnd). It holds only this portal's own project's work: each project's portal keeps its own machine
  *   records, so another project's work on the same computer never reads it.
  */
 export const WORK_SETTINGS = ['noBuildWork', 'noLoadTests', 'noGpuWork', 'noNewHeavyWork'] as const;
@@ -71,6 +72,23 @@ export function untilText(e: Pick<WorkSettingEntry, 'until' | 'untilRequest'>): 
   return ends.length > 1 ? `${ends.join(' or ')}, whichever is first` : (ends[0] ?? '');
 }
 
+const DAY_MS = 24 * 3_600_000;
+const minute = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
+/**
+ * w11596: how long a noNewHeavyWork keeps the FFU build slot line as it is (nobody woken, every place kept), or undefined when
+ * the workers waiting there are released to carry on without a slot. It keeps the line when it has an end, for a day from when
+ * it was set at most: an `until` past that day, with no request that may end it sooner, releases them at once, and one still on
+ * after the day (an `untilRequest` open for long) releases them then, so nobody waits for days unseen. A day is what a slot
+ * wait may last before a person looks at it (shared/blockers.ts BLOCKER_STUCK_MS).
+ */
+export function linePauseEnd(e: Pick<WorkSettingEntry, 'at' | 'until' | 'untilRequest'>, now: number): { ends: string } | undefined {
+  const last = (Date.parse(e.at) || 0) + DAY_MS;
+  const until = e.until ? Date.parse(e.until) : NaN;
+  if (now >= last || !(e.untilRequest || until <= last)) return undefined;
+  return { ends: until <= last ? untilText(e) : `until ${e.untilRequest} closes, or ${minute(last)} at the latest` };
+}
+
 const idOf = (m: { id: string } | string | undefined) => (typeof m === 'string' ? m : m?.id)?.toLowerCase();
 
 /** Why setting `key` is on for machine `m` (its own entry, else the default), or undefined when it is off. */
@@ -81,6 +99,15 @@ export function workSettingOf(m: { id: string } | string | undefined, key: WorkS
   if (e?.on && ended?.(e)) return undefined;
   if (e) return e.on ? `${e.why.trim() || 'no reason given'} (set by ${e.by}, ${e.at.slice(0, 10)}${untilText(e) ? `, ${untilText(e)}` : ''}; ${key === 'noNewHeavyWork' ? 'w11267' : 'w8509'})` : undefined;
   return Object.hasOwn(WORK_SETTING_DEFAULTS, id) ? WORK_SETTING_DEFAULTS[id]![key] : undefined;
+}
+
+/** w11596: why and until when machine `m`'s noNewHeavyWork keeps its FFU slot line waiting (linePauseEnd), or undefined: it is off, or releases the waiters. */
+export function heavyPauseOf(m: { id: string } | string | undefined, now: number): { why: string; ends: string } | undefined {
+  const id = idOf(m);
+  const why = workSettingOf(id, 'noNewHeavyWork');
+  const e = why && id ? source?.(id)?.noNewHeavyWork : undefined;
+  const p = e && linePauseEnd(e, now);
+  return why && p ? { why, ...p } : undefined;
 }
 
 /** Every setting in force on machine `m`. */
@@ -170,10 +197,22 @@ export interface HeavyBar {
   why: string;
   until?: string;
   sessions: string[];
+  /** w11596: the slot line is kept as it is, and until when in words (linePauseEnd); absent: whoever asks is told to carry on without a slot. */
+  keeps?: string;
 }
 
 /** w11267: what a worker already on such a computer does when it needs a new build slot there. */
 export const HEAVY_WORK_CARRY_ON = 'A slot you hold stays yours. Carry on without a new one: commit and push your branch and let CI build and test it (say in the pull request that nothing was built here), or, when the work needs builds of its own, push and end your turn with a report that it needs another computer (the dispatcher moves it with stop_agent move_to)';
+
+/** w11596: the same while the slot line is kept (linePauseEnd). */
+export const HEAVY_WORK_WAIT = 'A slot you hold stays yours. To wait for a new one, call blocked_on with ffu_slot: true and end your turn: your place in line is kept, and slots go out in the same order when this ends. When the work can go on without a build here, commit and push your branch and let CI build and test it';
+
+const PAUSED = '; paused: ';
+/** w11596: a slot wait's `what` in its worker's words, saying `paused` (slotPausedText) after them, or no more when the pause is over. */
+export const slotWaitWhat = (what: string, paused?: string) => `${what.split(PAUSED)[0]}${paused ? `${PAUSED}${paused}` : ''}`;
+
+/** w11596: what a request waits for in a slot line that is kept, in the words every view of it shows. */
+export const slotPausedText = (machine: string, ends: string) => `no new slot is handed out on ${machine} ${ends} (noNewHeavyWork); its place in line is kept`;
 
 /** w11267: a computer's noNewHeavyWork in plain words for its row on the dashboard, or undefined when it is off or its time is over. */
 export function heavyWorkLine(m: { workSettings?: WorkSettingsRecord } | undefined, now: number): string | undefined {
