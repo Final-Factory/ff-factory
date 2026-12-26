@@ -26,6 +26,11 @@ function daemon(t: { after: (f: () => void) => void }, bashTmp?: Probes['bashTmp
   return { d: d as unknown as Inside, tempDir };
 }
 
+/** The portal's welcome named these workers: only a worker it knows has its folder removed with it (w11545). */
+const knows = (d: unknown, ...ids: string[]) => {
+  (d as { portalSessions: Set<string> }).portalSessions = new Set(ids);
+};
+
 test("w603: the session folder that became Git Bash's /tmp is kept by clean-up and by the session's removal", async (t) => {
   let pinned = '';
   let asked = 0;
@@ -36,6 +41,7 @@ test("w603: the session folder that became Git Bash's /tmp is kept by clean-up a
   await d.ensureBashTmp();
   assert.equal(asked, 1);
   assert.ok(d.cleanupGuard().inUse.includes(pinned), JSON.stringify(d.cleanupGuard().inUse));
+  knows(d, 'pinned', 'other');
   d.onMessage({ type: 'remove', sessionId: 'pinned' });
   d.onMessage({ type: 'remove', sessionId: 'other' });
   for (let i = 0; i < 100 && fs.existsSync(other); i++) await new Promise((r) => setTimeout(r, 20));
@@ -53,6 +59,7 @@ test("w3559: a session's removal looks /tmp up again: a folder that became /tmp 
   await d.ensureBashTmp();
   // Every MSYS process ended and a new first bash pinned /tmp to ffa-fresh: the daemon's 5-minute check has not run yet.
   pinned = fresh;
+  knows(d, 'fresh', 'old');
   d.onMessage({ type: 'remove', sessionId: 'fresh' });
   d.onMessage({ type: 'remove', sessionId: 'old' });
   for (let i = 0; i < 100 && fs.existsSync(old); i++) await new Promise((r) => setTimeout(r, 20));
