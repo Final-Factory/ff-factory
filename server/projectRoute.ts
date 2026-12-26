@@ -1,12 +1,12 @@
 // The hub's side of `route_to_project` (w9008, w10807, shared/projectRoute.ts): route one or more parts of a person's
 // message from their master ("All projects") orchestrator to the same person's own orchestrator in a target project
-// (a cell via POST /internal/route, or the built-in hub project in-process on a legacy non-H4 hub), persist pending
+// (a cell via POST /internal/route, or the built-in hub project in-process on a legacy non-H4 hub), keep and retry a
+// message its cell does not take (w11553, server/keptSends.ts), persist pending
 // reply polls to disk so they survive hub restarts/deploys, attach harness-signed `personWords` proof for verified
 // human-originated hops, poll for its initial reply and async follow-up turns referencing `id`, and hand them back.
 
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { HUB_PROJECT } from './auth.ts';
 import type { AskReply } from '../shared/projectAsk.ts';
 import type { PersonWordsProof } from '../shared/masterMessage.ts';
 import {
@@ -17,9 +17,24 @@ import {
   routeReplyLine,
 } from '../shared/projectRoute.ts';
 import { readJsonDurable } from './durable.ts';
+import { errorOf, KEEP_MS, KEPT_MAX, KEPT_RETRY_MS, KeptSends, mayHaveArrived, whyNot, type Attempt, type Kept } from './keptSends.ts';
 import { saveJsonSoon } from './writeLane.ts';
 
 export const PROJECT_ROUTES_FILE = 'project-routes.json';
+/** w11553: routed messages whose cell has not taken them yet. */
+export const KEPT_ROUTES_FILE = 'project-routes-kept.json';
+
+/** A routed message, as it is kept while its cell does not take it. */
+interface RouteSend {
+  project: { id: string; name: string };
+  username: string;
+  displayName: string;
+  askerSession: string;
+  message: string;
+  personWords?: string;
+  /** The sending harness verified `personWords` against the person's own message. */
+  verified?: boolean;
+}
 
 export interface PendingProjectRoute {
   id: string;
@@ -71,9 +86,24 @@ export class ProjectRoutes {
   private readonly active = new Map<string, PendingProjectRoute>();
   private readonly d: ProjectRouteDeps;
   private readonly file?: string;
+  private readonly kept: KeptSends<RouteSend>;
 
   constructor(d: ProjectRouteDeps) {
     this.d = d;
+    this.kept = new KeptSends<RouteSend>({
+      dataDir: d.dataDir,
+      file: KEPT_ROUTES_FILE,
+      attempt: (k) => this.retry(k),
+      onSent: (k) => this.delivered(k.id, k.data),
+      onGivenUp: (k) =>
+        d.send(
+          k.data.askerSession,
+          routeReplyLine({ id: k.id, project: k.data.project.name, problem: `It was NEVER delivered and is no longer kept: ${k.why}. What it said: ${k.data.message.slice(0, 600)}` }),
+        ),
+      now: d.now,
+      later: d.later,
+      log: d.log,
+    });
     this.file = d.dataDir ? path.join(d.dataDir, PROJECT_ROUTES_FILE) : undefined;
     if (this.file) {
       const saved = readJsonDurable<PersistedProjectRoutes>(this.file, { generations: 0 });
@@ -116,7 +146,8 @@ export class ProjectRoutes {
     if (!p) {
       return `refused: ${a.displayName} holds no project "${a.project.slice(0, 40)}". Theirs: ${tabs.map((t) => `${t.id} (${t.name})`).join(', ') || 'none'}.`;
     }
-    const isBuiltIn = p.builtIn ?? p.id === HUB_PROJECT;
+    // Only the project this hub serves itself, never by its id: Final Factory has a cell of its own now (w11553).
+    const isBuiltIn = p.builtIn === true;
     if (isBuiltIn && !a.askerPortal) {
       return `refused: ${p.name} is this project: handle it directly with your own tools.`;
     }
@@ -142,40 +173,64 @@ export class ProjectRoutes {
       }
       this.inFlight.set(a.askerSession, (this.inFlight.get(a.askerSession) ?? 0) + 1);
       this.d.log?.(`w9008: route_to_project ${id}: ${a.username}'s portal orchestrator ${a.askerSession} routed to built-in ${p.id}`);
-      const entry: PendingProjectRoute = { id, project: p, username: a.username, askerSession: a.askerSession, until: now + ROUTE_WAIT_MS, local: true };
+      const entry: PendingProjectRoute = { id, project: { id: p.id, name: p.name }, username: a.username, askerSession: a.askerSession, until: now + ROUTE_WAIT_MS, local: true };
       this.active.set(entry.id, entry);
       this.save();
       this.poll(entry);
       return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.`;
     }
-    const personWordsProof =
-      trimmedWords && a.verifiedPersonWords && this.d.signPersonWords
-        ? this.d.signPersonWords(p.id, { id, person: a.username, at: now, personWords: trimmedWords })
-        : undefined;
-    const payload = {
-      id,
-      person: a.username,
+    const data: RouteSend = {
+      project: { id: p.id, name: p.name },
+      username: a.username,
+      displayName: a.displayName,
+      askerSession: a.askerSession,
       message: a.message,
       ...(trimmedWords ? { personWords: trimmedWords } : {}),
-      ...(personWordsProof ? { personWordsProof } : {}),
+      ...(trimmedWords && a.verifiedPersonWords ? { verified: true } : {}),
     };
-    const r = await this.d.call(p.id, '/internal/route', payload);
+    const r = await this.sendToCell(id, now, data);
     if (r.status !== 200) {
-      const why =
-        r.status === 0
-          ? 'its portal is not answering'
-          : r.status === 404
-            ? 'its portal runs an older release without route_to_project (it updates with the next deploy)'
-            : `it refused (${r.status}): ${errorOf(r.body)}`;
-      return `not routed to ${p.name}: ${why}.`;
+      const why = whyNot(r, 'route_to_project');
+      if (!this.kept.hasRoom(a.askerSession)) return `not routed to ${p.name}: ${why}. Not kept either: ${KEPT_MAX} messages of yours already wait to be delivered.`;
+      this.kept.keep({ id, sender: a.askerSession, since: now, why, data });
+      return `NOT delivered to ${p.name} yet: ${why}. The message is kept as ${id} and tried again every ${KEPT_RETRY_MS / 1000} seconds for ${KEEP_MS / 3_600_000} hours, across portal restarts: do not send it again. Nobody in ${p.name} has seen it, so tell ${a.displayName} that. Its reply comes back as a [routed reply ${id}] line once it is delivered and answered; if it never is, a line says so.`;
     }
-    this.inFlight.set(a.askerSession, (this.inFlight.get(a.askerSession) ?? 0) + 1);
-    this.d.log?.(`w9008: route_to_project ${id}: ${a.username}'s orchestrator ${a.askerSession} routed to ${p.id}`);
-    const entry: PendingProjectRoute = { id, project: p, username: a.username, askerSession: a.askerSession, until: now + ROUTE_WAIT_MS, local: false };
+    this.delivered(id, data);
+    return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.`;
+  }
+
+  /** One try at the project's cell. `at`: when it was first sent; its words' proof keeps that time, so it ages as it waits. */
+  private sendToCell(id: string, at: number, m: RouteSend): Promise<{ status: number; body: string }> {
+    const personWordsProof = m.personWords && m.verified ? this.d.signPersonWords?.(m.project.id, { id, person: m.username, at, personWords: m.personWords }) : undefined;
+    return this.d.call(m.project.id, '/internal/route', {
+      id,
+      person: m.username,
+      message: m.message,
+      ...(m.personWords ? { personWords: m.personWords } : {}),
+      ...(personWordsProof ? { personWordsProof } : {}),
+    });
+  }
+
+  /** The cell has it: watch for the reply. */
+  private delivered(id: string, m: RouteSend): void {
+    this.inFlight.set(m.askerSession, (this.inFlight.get(m.askerSession) ?? 0) + 1);
+    this.d.log?.(`w9008: route_to_project ${id}: ${m.username}'s orchestrator ${m.askerSession} routed to ${m.project.id}`);
+    const entry: PendingProjectRoute = { id, project: m.project, username: m.username, askerSession: m.askerSession, until: this.now() + ROUTE_WAIT_MS, local: false };
     this.active.set(entry.id, entry);
     this.save();
     this.poll(entry);
-    return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.`;
+  }
+
+  /** Another try at a kept message (w11553). */
+  private async retry(k: Kept<RouteSend>): Promise<Attempt> {
+    const m = k.data;
+    if (!this.d.tabs(m.username).some((t) => t.id === m.project.id)) return { ok: false, final: true, why: `${m.displayName} no longer holds that project` };
+    // An earlier try may have arrived with its answer lost: never deliver it twice.
+    const seen = await this.d.call(m.project.id, '/internal/route-reply', { id: k.id, person: m.username });
+    if (mayHaveArrived(seen.status)) return { ok: false, why: whyNot(seen, 'route_to_project') };
+    if (seen.status === 200 && !(JSON.parse(seen.body) as AskReply).missing) return { ok: true };
+    const r = await this.sendToCell(k.id, k.since, m);
+    return r.status === 200 ? { ok: true } : { ok: false, why: whyNot(r, 'route_to_project') };
   }
 
   private now() {
@@ -196,6 +251,15 @@ export class ProjectRoutes {
     };
     const step = async () => {
       if (!this.active.has(q.id)) return;
+      // w11553: routed in-process before its project moved to a cell. What the old chat here says is no answer of that project.
+      if (q.local && !this.d.tabs(q.username).some((t) => t.id === q.project.id && t.builtIn)) {
+        const waiting = q.deliveredSeq === undefined;
+        stop();
+        if (!waiting) return;
+        this.decInFlight(q.askerSession);
+        this.d.send(q.askerSession, routeReplyLine({ id: q.id, project: q.project.name, problem: `${q.project.name} moved to its own portal after this was routed, so its orchestrator there never got it. Route it again if it still matters.` }));
+        return;
+      }
       // Phase 1: waiting for initial reply turn.
       if (q.deliveredSeq === undefined) {
         let reply: (AskReply & { seq?: number }) | undefined;
@@ -275,14 +339,4 @@ export class ProjectRoutes {
     };
     later(() => void step(), ROUTE_POLL_MS);
   }
-}
-
-function errorOf(body: string): string {
-  try {
-    const v = JSON.parse(body) as { error?: unknown };
-    if (typeof v.error === 'string') return v.error.slice(0, 200);
-  } catch {
-    // not JSON
-  }
-  return body.slice(0, 200);
 }

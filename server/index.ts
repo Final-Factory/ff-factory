@@ -12,7 +12,7 @@ import path from 'node:path';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
-import { migrateConfig, readableConfigFiles, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { migrateConfig, readableConfigFiles, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -63,7 +63,6 @@ import { parseEscalation } from './escalationRules.ts';
 import { benchText, holdReason } from './placement.ts';
 import { groupIntake } from '../shared/intake.ts';
 import { Notifier } from './notify.ts';
-import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { standingControlRefusal } from './standing.ts';
@@ -196,6 +195,7 @@ import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { checkRouteBody, routeFollowUpTo, routeLine, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
@@ -257,6 +257,16 @@ if (!dryRun()) {
     for (const w of m.warnings) console.warn(`config: WARNING config.json ${w} looks like a credential (not shown): agents cannot read config.json until it is moved out (w1078)`);
   } catch (e) {
     console.error(`config: could not take the secrets out of config.json (w1078): ${(e as Error).message}. It stays closed to every agent until this works.`);
+  }
+}
+// w11558: a cell split off the main portal inherited paths it cannot see, FFBox's connector hash among them.
+if (!dryRun()) {
+  try {
+    const m = repairCellConfig(configPath(), secretsDirOf(configPath()));
+    if (m.changes.length) console.warn(`config: took the main portal's paths out of this cell's config.json (w11558): ${m.changes.join(', ')}; the file as it was is ${m.backup}`);
+    for (const w of m.warnings) console.warn(`config: WARNING ${w} (w11558)`);
+  } catch (e) {
+    console.error(`config: could not check this cell's config.json for the main portal's paths (w11558): ${(e as Error).message}`);
   }
 }
 const cfg = loadConfig();
@@ -1582,8 +1592,8 @@ function waitingCounts(users: readonly string[]): Record<string, number> {
 
 /** What waits on `me` in this project: the list their own Waiting tab shows (onYou), from inputs kept a few seconds. */
 function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
-  // personalOf, not personalFor: counting makes no orchestrator for anyone.
-  return waiting.onYou(me, agents.orchestrators.personalOf(me.userId)?.info.id);
+  // homeOf, not homeFor: counting makes no orchestrator for anyone.
+  return waiting.onYou(me, agents.orchestrators.homeOf(me.userId)?.info.id);
 }
 
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
@@ -2178,11 +2188,7 @@ const ciMetricsDaily = new CiMetricsDailyJob({
   orchestrators: agents.orchestrators,
   spend,
   // w10758: alert lothsahn's FF Factory chat when gates/merged PR rises while the FFU PR backlog grows.
-  alertChat: (text) => {
-    const loth = identity.list().find((u) => u.userId.toLowerCase() === 'lothsahn' || u.displayName.toLowerCase() === 'lothsahn');
-    const sid = loth ? agents.orchestrators.personalFor({ userId: loth.userId, displayName: loth.displayName }).info.id : undefined;
-    if (sid) sessions.note(sid, text);
-  },
+  alertChat: (text) => agents.ciMetricsAlert(text),
   log: (line) => console.log(line),
 });
 if (!projectFeatureSkips('CI metrics daily check')) ciMetricsDaily.start();
@@ -2534,7 +2540,7 @@ function forPortal(url: URL, userId: string): boolean {
 route('GET', '/api/for-me/line', async (req, _p, url) => {
   const me = auth.userInfo(auth.user(req));
   if (!me) throw new HttpError(401, 'login required');
-  const mine = agents.orchestrators.personalOf(me.userId)?.info;
+  const mine = agents.orchestrators.homeOf(me.userId)?.info;
   const text = mine ? forMeChat.whole(mine.id, Number(url.searchParams.get('seq'))) : undefined;
   if (text === undefined) throw new HttpError(404, 'no such line in your chat here');
   return { text };
@@ -4260,15 +4266,7 @@ route('POST', '/api/dismiss', async (req) => {
   return store.settings;
 });
 
-// Each person's heartbeat wakes their own orchestrator, with their own busy workers.
-setInterval(() => {
-  const describe = (s: SessionInfo) => describeBusy(s, { machine: s.machineId });
-  for (const [userId, minutes] of Object.entries(store.settings.heartbeat ?? {})) {
-    const chat = agents.orchestrators.personalOf(userId);
-    if (!chat) continue;
-    agents.waker.heartbeat(chat.info.id, minutes, describe, (s) => agents.orchestrators.audienceOf(s).some((r) => r.userId.toLowerCase() === userId.toLowerCase()), () => agents.orchestrators.intakeLine(userId));
-  }
-}, 60_000);
+setInterval(() => agents.beatHearts(), 60_000);
 
 // ---- switch_branch (server/switchBranch.ts)
 
@@ -5944,6 +5942,7 @@ agents.portalActConsts = { PROJECT_PATH, DEVICE_DECISION_PATH };
 if (cellProxy) {
   const proxy = cellProxy;
   const asks = new ProjectAsks({
+    dataDir: cfg.dataDir,
     tabs: (u) => projects.tabsFor(auth, u),
     call: async (project, p, body) => {
       const cell = projects.cellOf(project);
@@ -6078,8 +6077,10 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   proxy.onMasterMessage = (cellId, projectName, msg) => masterInbox.receiveFromCell(cellId, projectName, msg);
-  agents.messageMaster = (a) =>
-    masterInbox.sendLocalToMaster({
+  agents.messageMaster = (a) => {
+    // w11553: on a hub with no project of its own, a project chat left here speaks for no project.
+    if (isPortalOnlyHub(cfg)) return `refused: ${movedChatNotice(projectOf(cfg).name)}`;
+    return masterInbox.sendLocalToMaster({
       projectId: HUB_PROJECT,
       projectName: projectOf(cfg).name,
       username: a.username,
@@ -6090,6 +6091,7 @@ if (cellProxy) {
       verifiedPersonWords: a.verifiedPersonWords,
       humanTurn: a.humanTurn,
     });
+  };
   agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
   // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
   agents.orchestrators.remotePersonAsks = async (userId) => {

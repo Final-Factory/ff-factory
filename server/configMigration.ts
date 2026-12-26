@@ -40,16 +40,110 @@ const last4 = (v: unknown) => (typeof v === 'string' && v.length >= 8 ? ` …${v
  * Undefined when there is none, or the file does not hold one hash (never shown).
  */
 export function ffboxTokenHash(cfg: Pick<Config, 'providers'>): string | undefined {
+  return readFfboxToken(cfg).hash;
+}
+
+/** Why there is no hash to check FFBox's token against (w11558), as a clause: the file and the error, never what it holds. */
+export function ffboxTokenProblem(cfg: Pick<Config, 'providers'>): string | undefined {
+  return readFfboxToken(cfg).problem;
+}
+
+function readFfboxToken(cfg: Pick<Config, 'providers'>): { hash?: string; problem?: string } {
   const f = cfg.providers?.ffbox;
   if (f?.tokenSha256File) {
+    let text: string;
     try {
-      const h = fs.readFileSync(f.tokenSha256File, 'utf8').trim();
-      return HASH.test(h) ? h : undefined;
-    } catch {
-      return undefined;
+      text = fs.readFileSync(f.tokenSha256File, 'utf8').trim();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? 'unknown error';
+      return { problem: code === 'ENOENT' ? `the connector token's hash file ${f.tokenSha256File} is missing` : `the connector token's hash file ${f.tokenSha256File} cannot be read (${code})` };
+    }
+    return HASH.test(text) ? { hash: text } : { problem: `the connector token's hash file ${f.tokenSha256File} does not hold one SHA-256` };
+  }
+  if (typeof f?.tokenSha256 === 'string' && HASH.test(f.tokenSha256)) return { hash: f.tokenSha256 };
+  return { problem: 'no connector token is set' };
+}
+
+const inside = (root: string, p: string) => {
+  const rel = path.relative(root, p);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+/**
+ * A project cell's config without the paths it inherited from the main portal (w11558). A cell sees only its own folder and
+ * the app (deploy/vm/guest/units/fff-cell@.service puts an empty tmpfs over the rest of /srv/fff), so FFBox's hash file is
+ * the one in the cell's own secrets folder, and hostDiskPaths keeps only paths in the cell: /srv/fff there is that tmpfs,
+ * measured in place of the cell's data volume. Pure; `changes` names each key.
+ */
+export function ownCellPaths(raw: Record<string, unknown>, cellRoot: string): { out: Record<string, unknown>; changes: string[] } {
+  const out = { ...raw };
+  const changes: string[] = [];
+  const providers = isObj(raw.providers) ? raw.providers : undefined;
+  const ffbox = isObj(providers?.ffbox) ? providers.ffbox : undefined;
+  if (typeof ffbox?.tokenSha256File === 'string' && !inside(cellRoot, ffbox.tokenSha256File)) {
+    const own = path.join(cellRoot, 'secrets', FFBOX_HASH_FILE);
+    out.providers = { ...providers, ffbox: { ...ffbox, tokenSha256File: own } };
+    changes.push(`providers.ffbox.tokenSha256File (${ffbox.tokenSha256File} -> ${own})`);
+  }
+  if (Array.isArray(raw.hostDiskPaths)) {
+    const gone = raw.hostDiskPaths.filter((p) => typeof p === 'string' && !inside(cellRoot, p));
+    if (gone.length) {
+      out.hostDiskPaths = raw.hostDiskPaths.filter((p) => !gone.includes(p));
+      changes.push(`hostDiskPaths (without ${gone.join(', ')})`);
     }
   }
-  return typeof f?.tokenSha256 === 'string' && HASH.test(f.tokenSha256) ? f.tokenSha256 : undefined;
+  return { out, changes };
+}
+
+/** The keys whose value is a path in the main portal's folder, outside the cell and the app: `key (path)`. */
+function hubPaths(v: unknown, cellRoot: string, hubRoot: string, at: string[] = []): string[] {
+  if (typeof v === 'string') return path.isAbsolute(v) && inside(hubRoot, v) && !inside(cellRoot, v) && !inside(path.join(hubRoot, 'app'), v) ? [`${at.join('.')} (${v})`] : [];
+  if (Array.isArray(v)) return v.flatMap((x, i) => hubPaths(x, cellRoot, hubRoot, [...at, String(i)]));
+  if (isObj(v)) return Object.entries(v).flatMap(([k, x]) => hubPaths(x, cellRoot, hubRoot, [...at, k]));
+  return [];
+}
+
+const canRead = (file: string) => {
+  try {
+    fs.accessSync(file, fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * At a cell's start: ownCellPaths on its config.json, the file as it was kept in its secrets folder first (as migrateConfig
+ * does). Nothing on a portal that is not a cell, nor the second time. When the cell has no copy of the hash file, its config
+ * keeps the path it names and `warnings` says so. A cell at <hub>/projects/<id> is also told of any other path of the hub's.
+ */
+export function repairCellConfig(configFile: string, secretsDir: string, now = new Date()): { changes: string[]; warnings: string[]; backup?: string } {
+  const text = fs.readFileSync(configFile, 'utf8');
+  const raw = parse(text);
+  if (!isObj(raw) || !isObj(raw.cellMode)) return { changes: [], warnings: [] };
+  const cellRoot = path.dirname(path.resolve(secretsDir));
+  const warnings: string[] = [];
+  let { out, changes } = ownCellPaths(raw, cellRoot);
+  const own = path.join(cellRoot, 'secrets', FFBOX_HASH_FILE);
+  const named = isObj(raw.providers) && isObj(raw.providers.ffbox) ? raw.providers.ffbox.tokenSha256File : undefined;
+  if (out.providers !== raw.providers && !fs.existsSync(own)) {
+    out = { ...out, providers: raw.providers };
+    changes = changes.filter((c) => !c.startsWith('providers.'));
+    if (typeof named === 'string' && !canRead(named)) warnings.push(`FFBox cannot connect: providers.ffbox.tokenSha256File names ${named}, which this cell cannot read, and its own copy ${own} is missing`);
+  }
+  const res: { changes: string[]; warnings: string[]; backup?: string } = { changes, warnings };
+  if (changes.length) {
+    const mode = fs.statSync(configFile).mode & 0o777;
+    res.backup = path.join(secretsDir, `config.json.before-w11558-${now.toISOString().replace(/[:.]/g, '-')}`);
+    writeSecret(res.backup, text, configFile);
+    writeFileDurable(configFile, JSON.stringify(out, null, 2) + '\n', { generations: 0, mode });
+    fs.chmodSync(configFile, mode);
+  }
+  if (path.basename(path.dirname(cellRoot)) === 'projects') {
+    const rest = hubPaths(out, cellRoot, path.dirname(path.dirname(cellRoot))).filter((p) => !p.startsWith('providers.ffbox.tokenSha256File '));
+    if (rest.length) warnings.push(`config.json still names paths of the main portal, which this cell cannot see: ${rest.join(', ')}`);
+  }
+  return res;
 }
 
 /** Make the secrets folder (0700) if it is missing. */

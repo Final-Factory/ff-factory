@@ -1,4 +1,5 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { childRuleMode } from './childRuns.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts';
@@ -107,7 +108,7 @@ export function readChildFence(appDir: string): ChildFence | undefined {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
 const MACHINE_WIDE_OFF = {
@@ -215,6 +216,8 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
 }
 
 const PATH_KEY = /^path$/i;
+/** The computer's own GitHub login as gh reads it from the environment: never a project's (w11548). */
+const GITHUB_TOKEN_VAR = /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i;
 /** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
 const MACHINE_SWITCH = /^FF_ABANDONED_GIT$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
@@ -222,13 +225,14 @@ const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION
 /**
  * A child's environment from its parent's (review F12; w8946 sharedRoot):
  * - Light child: nothing that names the parent's root or its own settings (no FF_* but MACHINE_SWITCH, no CLAUDE_CONFIG_DIR, PATH without parent root).
+ * - `noLogin` (childGithubMode "on", w11548): no GitHub token of the computer's either.
  * - Full-profile sharedRoot child: strips per-daemon/per-session FF_* and TMP/TEMP/TMPDIR while keeping PATH and tool env vars intact.
  */
-export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: string, platform: NodeJS.Platform = process.platform, sharedRoot = false): Record<string, string> {
+export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: string, platform: NodeJS.Platform = process.platform, sharedRoot = false, noLogin = true): Record<string, string> {
   const out: Record<string, string> = {};
   if (sharedRoot) {
     for (const [k, v] of Object.entries(env)) {
-      if (typeof v !== 'string') continue;
+      if (typeof v !== 'string' || (noLogin && GITHUB_TOKEN_VAR.test(k))) continue;
       if (SHARED_ROOT_STRIP.test(k)) continue;
       out[k] = v;
     }
@@ -237,7 +241,7 @@ export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: 
   const delim = platform === 'win32' ? ';' : ':';
   const inParent = (v: string) => v.length > 0 && (path.isAbsolute(v) || /^[A-Za-z]:[\\/]/.test(v)) && inside(v, parentRoot, platform);
   for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string') continue;
+    if (typeof v !== 'string' || (noLogin && GITHUB_TOKEN_VAR.test(k))) continue;
     if ((/^FF_/i.test(k) && !MACHINE_SWITCH.test(k)) || /^CLAUDE_CONFIG_DIR$/i.test(k)) continue;
     const parts = v.split(delim);
     if (PATH_KEY.test(k)) {
@@ -674,7 +678,7 @@ export class ChildDaemons {
     try {
       proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
         cwd: path.dirname(path.dirname(this.d.script)),
-        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full'),
+        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(this.d.cfg.childGithubMode) === 'on'),
         stdio: ['pipe', fd, fd],
         windowsHide: true,
       });
