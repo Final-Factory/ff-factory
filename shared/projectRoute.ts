@@ -11,6 +11,8 @@ import { checkPersonWordsProof, type PersonWordsProof } from './masterMessage.ts
 
 /** The routed message's own id, in the line the target project's orchestrator gets: how its reply is found again. */
 export const ROUTE_ID = /^r[0-9a-z]{6,20}$/;
+/** What a routed message's line starts with; its id follows. */
+export const ROUTED_TAG = '[routed from All projects ';
 /** Max length of the routed instruction. */
 export const ROUTE_MSG_MAX = 6000;
 /** Max length of the quoted person's own words. */
@@ -70,7 +72,7 @@ const fence = (s: string) => s.replace(/\r\n?/g, '\n').replace(/[`~]{3,}/g, (m) 
  */
 export function routeLine(a: { id: string; displayName: string; message: string; personWords?: string; personWordsVerified?: boolean }): string {
   const lines = [
-    `[routed from All projects ${a.id}] ${a.displayName} sent a message in their All projects (master) chat, and their master orchestrator routed this part to you to act on for ${a.displayName}.`,
+    `${ROUTED_TAG}${a.id}] ${a.displayName} sent a message in their All projects (master) chat, and their master orchestrator routed this part to you to act on for ${a.displayName}.`,
     `Handle it in this project as requested (file work, check status, update requests, or answer), and reply clearly in this turn so your summary goes back to the All projects chat. ` +
       `If the outcome is asynchronous (e.g. waiting on a worker or approval), include ${a.id} in your follow-up turn when it completes so the update goes back to All projects too.`,
     '~~~text',
@@ -86,6 +88,7 @@ export function routeLine(a: { id: string; displayName: string; message: string;
       fence(a.personWords).slice(0, ROUTE_WORDS_MAX),
       '~~~',
     );
+    if (a.personWordsVerified) lines.push("If they decide a machine hold or its lift, quote them verbatim in update_work's `words` with `hold`: it is set at once.");
   }
   return lines.join('\n');
 }

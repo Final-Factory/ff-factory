@@ -93,6 +93,7 @@ import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, h
 import { repoCi, type RepoCi } from './repoCi.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
+import { ROUTED_TAG, routeLine } from '../shared/projectRoute.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import {
@@ -616,8 +617,8 @@ export interface OrchestratorsDeps {
   holdMachine?: (a: HoldInput & { words?: string; who?: string }, by: string, workId?: string) => string;
   /** w5895: machine `id`'s hold read back live (Agents.holdReadbackOf). */
   holdReadback?: (machine: string) => string;
-  /** w5895: spend request `workId`'s hold ask if it is already in force as recorded (Agents.spendHoldAskIfInForce). */
-  spendHoldAsk?: (workId: string) => boolean;
+  /** w11585: what a hold or lift ask would change of the holds in force (Agents.holdAskState). */
+  holdAskState?: (a: HoldInput) => 'same' | 'except' | 'open';
   /** w9223: deterministic auto-dispatch tracker (shadow comparison & live counters) and planner/executor. */
   autoDispatch?: AutoDispatchTracker;
   autoAssessAndRun?: (w: WorkItem, trigger: AutoDispatchTrigger) => Promise<'handled' | 'wake_model'>;
@@ -1003,6 +1004,9 @@ export class PermissionAnswerRefused extends Error {
 export const DECISION_WORDS_HOURS = 72;
 type PersonEvent = Extract<TranscriptEvent, { kind: 'user' }>;
 export const DECISION_WORDS_MIN = 4;
+const wordCount = (quoted: string) => quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '').split(/\s+/).filter(Boolean).length;
+/** w11585: how many verified routed messages' words a chat keeps. */
+const ROUTED_WORDS_KEPT = 20;
 
 /** w10866: Orchestrators.trunkFixFacts. */
 interface TrunkFixFacts {
@@ -3941,10 +3945,21 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const machine = h.machine.trim().toLowerCase();
     // Checked before the ask is written, so an unknown machine leaves no ghost NOT SET line behind (w5940's review).
     if (!this.machineIds().map(placeId).includes(placeId(machine))) throw new Error(`hold: ${h.machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
+    const mine = this.turnOwnWords(chat, words);
+    // w11585: a hold or lift also rests on their words from All projects, when the hub signed that they wrote them there.
+    const routed = !mine.own && this.routedPersonWords(chat, owner, said);
+    const own = mine.own || routed;
+    if (!own) {
+      const state = this.d.holdAskState?.({ ...h, machine });
+      if (state === 'same') return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ALREADY IN FORCE on ${machine}: this ask changes nothing, so nothing is recorded or spent; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
+      if (state === 'except' || (h.action === 'lift' && this.turnIsRouted(chat))) {
+        const what = h.action === 'lift' ? `lift the hold on ${machine}` : `change what the hold in force on ${machine} lets through`;
+        throw new GateRefused(`only ${owner.displayName}, in their own words, may ${what}${mine.hint}. Words routed from All projects pass only when they came as verified verbatim words (route_to_project person_words, sent in the turn ${owner.displayName} wrote them in; at least ${DECISION_WORDS_MIN} words)`);
+      }
+    }
     const was = w.holdAsk;
     const at = this.now().toISOString();
     w.holdAsk = { machine, action: h.action, words: clip(said || `lift ${machine}`, 300), who: owner.displayName, at, ...(h.except?.length ? { except: h.except } : {}), ...(h.hours ? { hours: h.hours } : {}), ...(h.resumes ? { resumes: h.resumes } : {}), ...(h.action === 'hold' && h.scope ? { scope: h.scope } : {}) };
-    const own = this.turnOwnWords(chat, words).own;
     if (own && this.d.holdMachine) {
       // Set by the shared path, which marks w.holdAsk set: it reads the request from the store, so it is put first.
       this.store.putWork(w);
@@ -3959,7 +3974,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       const now = this.store.work.get(w.id);
       if (now?.holdAsk) w.holdAsk = now.holdAsk;
-      console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) set in ${owner.displayName}'s own turn (w5895)`);
+      console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) set ${routed ? `on ${owner.displayName}'s words routed from All projects (w11585)` : `in ${owner.displayName}'s own turn (w5895)`}`);
       const flat = back.replace(/\n/g, ' | ');
       // The headline is the ask's own state, read back: a lift while config placement.hold still holds is not set (w5978, P1).
       if (now?.holdAsk?.set) return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} SET on ${machine}: ${flat}`;
@@ -3967,14 +3982,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return `HOLD ASKED, NOT SET on ${machine}: ${flat}`;
     }
     this.store.putWork(w);
-    if (this.d.spendHoldAsk?.(w.id)) {
-      const now = this.store.work.get(w.id);
-      if (now?.holdAsk) w.holdAsk = now.holdAsk;
-      console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) already in force when recorded: spent (w5895)`);
-      return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ALREADY IN FORCE on ${machine}: nothing to set, and the ask is spent; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
-    }
     console.log(`ledger: ${w.id} hold ask (${h.action} ${machine}) recorded NOT SET: not ${owner.displayName}'s own turn; the dispatcher sets it (w5895)`);
-    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action}${w.holdAsk.scope ? ` scope=${w.holdAsk.scope}` : ''} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
+    return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: this turn is not one ${owner.displayName} started with their own message, so the dispatcher sets it (hold_machine machine=${machine} action=${h.action}${w.holdAsk.scope ? ` scope=${w.holdAsk.scope}` : ''}${w.holdAsk.except ? ` except=${w.holdAsk.except.join(',')}` : ''} work_id=${w.id}; it is told now). Do not tell ${owner.displayName} it is held until system_status or list_machines shows ${machine} HELD; ${this.d.holdReadback ? `now: ${this.d.holdReadback(machine).replace(/\n/g, ' | ')}` : ''}`;
   }
 
   private updateNow(chat: SessionHandle, input: UpdateInput): string {
@@ -4880,8 +4889,43 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       .filter((e): e is Extract<typeof e, { kind: 'user' }> => e.kind === 'user' && e.from === 'human' && Date.parse(e.t) >= since);
     const hit = mine.findLast((e) => inPersonWords(quoted, [e.text]));
     if (!hit) return undefined;
-    const words = quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '').split(/\s+/).filter(Boolean).length;
-    return words >= DECISION_WORDS_MIN ? { at: hit.t } : { short: true };
+    return wordCount(quoted) >= DECISION_WORDS_MIN ? { at: hit.t } : { short: true };
+  }
+
+  /**
+   * w9008, w11585: a message routed from person `me`'s All projects chat, to their own orchestrator here. `verified`: the
+   * hub's signature shows they wrote `personWords` there (routeWordsVerified); only then are the words kept as theirs.
+   */
+  deliverRouted(me: Requester, a: { id: string; message: string; personWords?: string }, verified: boolean): SessionHandle {
+    const mine = this.personalFor(me, false);
+    this.sessions.send(mine.info.id, routeLine({ id: a.id, message: a.message, personWords: a.personWords, displayName: me.displayName, personWordsVerified: verified }), 'system', undefined, { requestedBy: me });
+    if (verified && a.personWords?.trim()) {
+      const kept = this.routedWordsOf(mine).filter((r) => r.id !== a.id);
+      mine.info.routedWords = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords }].slice(-ROUTED_WORDS_KEPT);
+      this.store.putSession(mine.info);
+    }
+    return mine;
+  }
+
+  /** The verified routed words of this chat still young enough to stand for a decision. */
+  private routedWordsOf(chat: SessionHandle) {
+    const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
+    return (chat.info.routedWords ?? []).filter((r) => Date.parse(r.at) >= since);
+  }
+
+  /**
+   * w11585: whether `quoted` is in words `owner` wrote in All projects, by the hub's signature. Read by machine holds alone:
+   * every other gate still takes only their messages in this chat (turnOwnWords).
+   */
+  private routedPersonWords(chat: SessionHandle, owner: Requester, quoted: string): boolean {
+    return wordCount(quoted) >= DECISION_WORDS_MIN && this.routedWordsOf(chat).some((r) => same(r.userId, owner.userId) && inPersonWords(quoted, [r.words]));
+  }
+
+  /** Whether a message routed from All projects opened this turn. */
+  private turnIsRouted(chat: SessionHandle): boolean {
+    if (!chat.turnId) return false;
+    const e = this.store.readTranscript(chat.info.id, 400).find((x) => x.kind === 'user' && x.uuid === chat.turnId);
+    return e?.kind === 'user' && e.from === 'system' && e.text.startsWith(ROUTED_TAG);
   }
 
   /**

@@ -776,6 +776,13 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      line until the dispatcher's `hold_machine` (with that work_id, which its guard lets through) sets it. Every hold and
      setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
      ([machines.md](machines.md), "A person's hold reaches what sets it").
+     - An ask that changes nothing is answered ALREADY IN FORCE and is neither recorded nor spent; `scope` and `except` are
+       compared too (w11585). `except` replaces the list in force. Only the person's own words change what a hold in force
+       lets through: an ask without them is refused, not left for the dispatcher.
+     - Words the person wrote in All projects count here when `route_to_project` carried them as `person_words` and the hub's
+       signature verifies: the project keeps them on the chat (`routedWords`, 72 hours) and `update_work hold`, quoting them
+       verbatim, sets the hold, its exception or its lift at once. A quote without that signature is refused. No other gate
+       reads them.
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
    - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
      settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
@@ -4518,7 +4525,8 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
-  matches nothing (the attack test in `orchestratorsPeople.test.ts`). Not carried: `delete_memory`/`restore_memory`
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which
+  also takes words the hub signed (w11585, `routedPersonWords`). Not carried: `delete_memory`/`restore_memory`
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.

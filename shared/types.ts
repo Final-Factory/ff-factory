@@ -329,6 +329,8 @@ export interface SessionInfo {
    * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
    */
   displayDigest?: string[];
+  /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
+  routedWords?: { id: string; at: string; userId: string; words: string }[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**

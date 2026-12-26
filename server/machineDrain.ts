@@ -59,6 +59,15 @@ export function heldOver<A extends { hours?: number; except?: string[]; resumes?
   return { ...a, except: a.except ?? was.except, resumes: a.resumes ?? was.resumes ?? 'all', ...(a.hours || !was.until ? {} : { until: was.until }) };
 }
 
+/** The request ids of an exception list, as a drain keeps them. */
+const exceptIds = (ids: readonly string[] | undefined) => (ids ?? []).map((x) => x.trim().toLowerCase()).filter((x) => /^w\d+$/.test(x));
+
+/** w11585: whether two exception lists let the same requests through, whatever their order. */
+export function sameExcept(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const [x, y] = [new Set(exceptIds(a)), new Set(exceptIds(b))];
+  return x.size === y.size && [...x].every((id) => y.has(id));
+}
+
 /** A drain from hold_machine's arguments, or why not. */
 export function newDrain(a: { words?: string; who?: string; hours?: number; /** Its end, kept from the drain in force. */ until?: string; except?: string[]; resumes?: 'running' | 'all'; scope?: HoldScope; running?: readonly string[] }, by: string, now: Date): MachineDrain | string {
   const words = (a.words ?? '').trim().replace(/\s+/g, ' ');
@@ -66,9 +75,9 @@ export function newDrain(a: { words?: string; who?: string; hours?: number; /** 
   if (words.length < 8) return "words: the person's own words asking for the hold, quoted (at least a few words): a drain is a person's, never the dispatcher's own idea";
   if (!who) return 'who: the person who said them';
   const until = a.hours ? new Date(now.getTime() + a.hours * 3_600_000).toISOString() : a.until;
-  const except = a.except?.map((x) => x.trim().toLowerCase()).filter((x) => /^w\d+$/.test(x));
+  const except = exceptIds(a.except);
   const resumes = a.resumes ?? 'running';
-  return { words: words.slice(0, 300), who: who.slice(0, 60), by, at: now.toISOString(), ...(until ? { until } : {}), ...(except?.length ? { except } : {}), resumes, scope: scopeOf(a), ...(resumes === 'running' ? { running: [...(a.running ?? [])] } : {}) };
+  return { words: words.slice(0, 300), who: who.slice(0, 60), by, at: now.toISOString(), ...(until ? { until } : {}), ...(except.length ? { except } : {}), resumes, scope: scopeOf(a), ...(resumes === 'running' ? { running: [...(a.running ?? [])] } : {}) };
 }
 
 /** A worker on a held machine, as the read-back sees it live (w5895). */
