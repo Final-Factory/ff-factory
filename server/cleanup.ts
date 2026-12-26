@@ -10,10 +10,10 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { namedGitDir, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
+import { PACK_MARK, namedGitDir, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
-import { isLink, removeLink } from './fsLink.ts';
+import { isLink, presentAt, removeLink } from './fsLink.ts';
 import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -2854,6 +2854,13 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `refused: ${no}${await putBack()}` });
       return;
     }
+    // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
+    if (was && presentAt(path.join(it.path, PACK_MARK))) {
+      const back = await putBackInto(was, it.path);
+      if (back) await fs.promises.rm(path.join(was, PACK_MARK), { force: true }).catch(() => {});
+      out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
+      return;
+    }
     // w11194: such a folder goes unchecked, so nothing is taken on trust when nobody can be asked whether its worker is back.
     if (it.saidDone && !busyNow) {
       out.failed.push({ path: it.path, why: 'kept: it cannot be asked whether its worker is back' });
@@ -2935,7 +2942,7 @@ const PUT_BACK_MS = 300;
  * where the worker and the clones that borrow from it look for it; one whose place is taken goes into `before-clean-up-<n>` beside
  * it. What was done, or undefined when something is still under the renamed copy's name.
  */
-async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
+export async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
   const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
   const move = (from: string, to: string) => fs.promises.rename(from, to).then(() => true, () => false);
   await fs.promises.rmdir(p).catch(() => {});

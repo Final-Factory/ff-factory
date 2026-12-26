@@ -8,7 +8,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { PACK_IDLE_LOW_MS, PACK_IDLE_MS, badArchive, closedTempPackMode, listAll, packClosedTemp, packStore, type PackDeps } from '../machine/closedTempPack.ts';
 import { Borrowers } from './borrowers.ts';
-import { RESCUE_BEGUN } from './cleanup.ts';
+import { FailedLeftoverCache, RESCUE_BEGUN, runCleanup, type CleanupGuard } from './cleanup.ts';
+import { mountOps } from './deadMounts.ts';
+import { PACK_MARK, goesAway } from './renameAway.ts';
 import { NO_CONFIG } from './testGitConfig.ts';
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
@@ -119,6 +121,9 @@ test('a folder written to within two days stays, one day while the disk is low; 
   assert.ok(fs.existsSync(path.join(w.session, 'f')));
   w.s.now = Date.now() + PACK_IDLE_LOW_MS - 60_000;
   assert.deepEqual(await w.pass({ low: true }), []);
+  assert.match(w.log.join('\n'), /something in it was written at .*; it is packed once that is 48 hours ago/);
+  // A file dated years ahead is no write that happened.
+  fs.utimesSync(path.join(w.session, 'f'), new Date('2099-01-01'), new Date('2099-01-01'));
   // A mark of ours, new on the clean-up's clock.
   const mark = path.join(w.session, RESCUE_BEGUN);
   put(mark);
@@ -146,6 +151,20 @@ test('a resumed worker, a process, a guard and a clone outside that borrows from
   await w.stays(/another clone borrows its git objects/);
 });
 
+test('a clone in it that borrows from one outside keeps the folder: the archive would lack what it borrows', async (t) => {
+  const w = world(t);
+  const lender = path.join(w.root, 'lender');
+  fs.renameSync(w.repo('r'), lender);
+  git(w.root, 'clone', '-q', '--shared', lender, path.join(w.session, 'deep', 'c'));
+  await w.stays(/borrows git objects from .*lender.*outside it/);
+  fs.rmSync(path.join(w.session, 'deep'), { recursive: true });
+  git(w.root, 'clone', '-q', '--bare', '--shared', lender, path.join(w.session, 'bare'));
+  await w.stays(/borrows git objects from .*lender/);
+  fs.rmSync(path.join(w.session, 'bare'), { recursive: true });
+  git(w.root, 'clone', '-q', '--shared', w.repo('a'), path.join(w.session, 'b'));
+  assert.equal((await w.pass()).length, 1, w.log.join('\n'));
+});
+
 test('a write while it is packed or after its rename keeps the folder with the new bytes, and no archive', async (t) => {
   const w = world(t);
   put(path.join(w.session, 'a', 'f'), 'one');
@@ -171,7 +190,7 @@ test('a write while it is packed or after its rename keeps the folder with the n
     }
 });
 
-test('a folder made under its name after the rename: both stay, and so does the archive', async (t) => {
+test('a folder made under its name after the rename: what was in it is put back there, and nothing is lost', async (t) => {
   const w = world(t);
   put(path.join(w.session, 'f'), 'one');
   const done = await w.pass({
@@ -182,9 +201,47 @@ test('a folder made under its name after the rename: both stay, and so does the 
     },
   });
   assert.deepEqual(done, []);
-  assert.equal(fs.readdirSync(path.join(w.root, 'tmp')).length, 2);
-  assert.equal(w.archives().length, 1);
-  assert.match(w.log.join('\n'), /something took its name meanwhile/);
+  assert.deepEqual(all(w.session), { f: 'two', new: 'x' });
+  assert.deepEqual(fs.readdirSync(path.join(w.root, 'tmp')), ['ffa-0a1b2c3d']);
+  assert.deepEqual(w.archives(), []);
+  assert.match(w.log.join('\n'), /its folder was made again/);
+});
+
+test('a pass cut off after the rename: the next clean-up puts the folder back instead of deleting it on its name', async (t) => {
+  const w = world(t);
+  put(path.join(w.session, 'f'), 'one');
+  let cut = '';
+  // The daemon stops here: nothing after this runs. A copy of the folder as it is then stands for that.
+  await w.pass({
+    during: (s, dir) => {
+      if (s !== 'renamed') return;
+      fs.writeFileSync(path.join(dir, 'f'), 'two, in no archive');
+      cut = path.join(w.root, 'tmp', path.basename(dir));
+      fs.cpSync(dir, path.join(w.root, 'cut'), { recursive: true });
+    },
+  });
+  fs.rmSync(w.session, { recursive: true });
+  fs.renameSync(path.join(w.root, 'cut'), cut);
+  assert.ok(fs.existsSync(path.join(cut, PACK_MARK)));
+  assert.equal(goesAway(cut), false);
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(w.root, 'home') };
+  const run = await runCleanup([{ path: cut, why: 'left over', rule: 'leftover' }], guard, undefined, new FailedLeftoverCache());
+  assert.deepEqual(run.removed, []);
+  assert.match(run.failed[0]!.why, /its last look before the delete never came \(put back/);
+  assert.deepEqual(all(w.session), { f: 'two, in no archive' });
+  // Looked at to the end, such a name carries no mark, and what is left of a failed delete goes as ever.
+  fs.renameSync(w.session, cut);
+  assert.equal(goesAway(cut), true);
+  assert.equal((await runCleanup([{ path: cut, why: 'left over', rule: 'leftover' }], guard)).removed.length, 1);
+});
+
+test('a live mount in it keeps the folder', { skip: process.platform === 'win32' }, async (t) => {
+  const w = world(t);
+  put(path.join(w.session, 'm', 'f'));
+  const was = mountOps.mountinfo;
+  t.after(() => void (mountOps.mountinfo = was));
+  mountOps.mountinfo = async () => `36 35 98:0 / ${path.join(w.session, 'm')} rw - ext4 /dev/x rw\n`;
+  await w.stays(/a live mount is in it/);
 });
 
 test('too large, no room, a full store: the folder stays, with the reason', async (t) => {
@@ -208,6 +265,12 @@ test('a folder that stays is not walked again for hours, nor one that is not due
   await pass({ low: true });
   assert.equal(walks, 2);
   assert.equal(w.log.length, 1, 'said once');
+  // One that was packed and then stayed is not packed again on every pass of a short disk.
+  let packs = 0;
+  const again: Partial<PackDeps> = { seen: new Map(), max: undefined, low: true, during: (s) => (s === 'packed' ? (packs++, put(path.join(w.session, 'f'), `${packs}`)) : undefined) };
+  await pass(again);
+  await pass(again);
+  assert.equal(packs, 1);
   w.s.now += 7 * 3600_000;
   assert.equal((await pass({ max: undefined })).length, 1);
 });
@@ -263,8 +326,9 @@ test('only a worker\'s own temp folder in the install folder; a dry run changes 
   assert.deepEqual(w.archives(), []);
   put(path.join(packStore(w.root), 'ffa-9.tar.gz.part'));
   put(path.join(packStore(w.root), 'ffa-8.tar.gz'));
+  put(path.join(packStore(w.root), 'mine.part'));
   await w.pass({ closed: [] });
-  assert.deepEqual(w.archives(), ['ffa-8.tar.gz']);
+  assert.deepEqual(w.archives(), ['ffa-8.tar.gz', 'mine.part']);
 });
 
 test('an archive with one byte changed, cut short or with a file missing is found', async (t) => {

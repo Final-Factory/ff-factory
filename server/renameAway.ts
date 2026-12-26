@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLink, removeLink } from './fsLink.ts';
+import { isLink, presentAt, removeLink } from './fsLink.ts';
 
 /**
  * Remove-by-rename (w5268). Clean-up renames a folder to `<name>.ffclean-<ms>` before it deletes it, so an entry with a file
@@ -27,6 +27,9 @@ export function hasCleanSuffix(p: string): boolean {
 /** In a clone's git folder from right before that rename until its delete (machine/closedCloneRescue.ts): one that keeps it gets its own name back. */
 export const SAVED_MARK = 'ff-renamed-for-delete';
 
+/** At the top of a closed worker's temp folder while machine/closedTempPack.ts has it renamed and not yet looked at for the last time: its archive may lack something. */
+export const PACK_MARK = 'ff-pack-not-checked-yet';
+
 /**
  * The git folder that holds the marks, the index and the HEAD of the checkout at `dir`: `<dir>/.git`, or for a linked worktree its
  * own `<repository>/.git/worktrees/<id>`, which its `.git` file names (w11194). Any other `.git` file is not followed.
@@ -50,7 +53,7 @@ export function namedGitDir(dir: string): string {
 
 /** Whether `p` was renamed for its delete and will not come back. */
 export function goesAway(p: string): boolean {
-  return hasCleanSuffix(p) && !fs.existsSync(path.join(gitDirOf(p), SAVED_MARK));
+  return hasCleanSuffix(p) && !fs.existsSync(path.join(gitDirOf(p), SAVED_MARK)) && !presentAt(path.join(p, PACK_MARK));
 }
 
 /** The name `p` is renamed to before its delete: one `.ffclean-<now>` suffix, never more. */

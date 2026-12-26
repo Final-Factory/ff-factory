@@ -10212,7 +10212,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.unfiledInReport(s, text, served);
     // w3248: before its DONE lines, so a request said to be superseded closes as that, not as done.
     this.supersededMarkers(s, text);
-    this.doneMarkers(s, text, undefined, o.mergedOnGreen);
+    this.doneMarkers(s, text);
     this.legDoneMarkers(s, text);
     this.noteSaidDone(s, text, began, o.mergedOnGreen);
     this.mergedMentions(s, text);
@@ -10789,7 +10789,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * becomes one of its workers; and the ops worker for the requests its job was sent for (`ops`: OpsWorker's job), whose
    * answers go to the person whose job it is rather than back to it. Both requests' people hear the close.
    */
-  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }, mergedOnGreen?: true) {
+  private doneMarkers(s: SessionInfo, text: string, ops?: { workIds: ReadonlySet<string>; by: Requester; tell: (lines: string[]) => void }) {
     const ids = doneIdsIn(text);
     if (!ids.length) {
       const bad = malformedDoneLine(text);
@@ -10809,7 +10809,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const refused: string[] = [];
     const parts: string[] = [];
-    let recorded = 0;
     const live: string[] = [];
     const also = new Map<string, readonly Requester[]>();
     const report = clip(firstLine(text), 300);
@@ -10877,7 +10876,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         }
         const who = others.map((id) => this.workerLine(id)).join(', ');
         parts.push(`${id}: your part is recorded as done; ${id} stays open while ${who} ${others.length > 1 ? 'are' : 'is'} still on it, and closes once each has said DONE or ended with nothing pending. Nothing more is needed from you, and you are not told this again unless that changes`);
-        recorded++;
         this.stamp(w, `${speaker} said DONE for its part; still on it: ${still}`);
         this.store.putWork(w);
         continue;
@@ -10897,17 +10895,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.closeOnDone(w, s.id, report, `${speaker} said DONE: ${w.id}`, also.get(id));
     }
     if (parts.length && ops) ops.tell(parts);
-    // w8912: a report FF Factory files after a merge on green is not the worker's turn ending, and the pilot saves that turn
-    // ("with no model turn"): its "part recorded" notice would start one (and raced the w2153 test's Blocked read on CI).
-    // w11194: nor does it start a turn alone: that turn, an "understood" with no DONE, took back the worker's word that its temp
-    // folder may go (bfe0742b on m5, 2026-12-26). It goes along with what else there is to say; the request's log has it anyway.
-    else if (parts.length > recorded && !mergedOnGreen) {
-      try {
-        this.sessions.send(s.id, `[ledger] ${parts.map((r) => `- ${r}`).join('\n')}`, 'system', undefined, { requestedBy: s.requestedBy });
-      } catch {
-        // it is at a limit: the requests' logs have it
-      }
-    }
+    // w11194: a worker's own turn gets no message for this. The turn it started, an "understood" with no DONE, took back the worker's
+    // word that its temp folder may go (bfe0742b on m5, 2026-12-26), and one after a merge on green cost a turn too (w8912). The
+    // request's log has it.
     if (!live.length) return this.tellRefused(s, refused, ops?.tell);
     void Promise.all(
       live.map(async (id) => {
