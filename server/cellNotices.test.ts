@@ -163,7 +163,9 @@ test('the hub collects a cell\'s notices and counts, relays only fresh ones, and
   assert.equal(relayed.length, 1);
 
   assert.equal(proxy.badgeOf('wingman', 'Ben'), undefined, 'no count before the cell said one');
+  assert.equal(proxy.answering('wingman'), undefined, 'w11540: not asked yet');
   await proxy.pollBadges();
+  assert.equal(proxy.answering('wingman'), true);
   assert.equal(proxy.badgeOf('wingman', 'Ben'), 4);
   assert.equal(proxy.badgeOf('wingman', 'cassidy'), 0);
   clock += BADGE_MAX_AGE_MS + 1;
@@ -177,9 +179,11 @@ test('the hub collects a cell\'s notices and counts, relays only fresh ones, and
   assert.equal(proxy.downOf('wingman'), true, 'w8984: a cell behind a 503 is down');
   clock += BADGE_MAX_AGE_MS + 1;
   assert.equal(proxy.downOf('wingman'), false, 'an old miss says nothing');
+  assert.equal(proxy.answering('wingman'), false, 'w11540: still not answering');
   assert.equal(lines.filter((l) => /badge failed/.test(l)).length, 1, 'a cell that is down is logged once');
   down = false;
   await proxy.pollBadges();
   assert.ok(lines.some((l) => /answers again/.test(l)));
   assert.equal(proxy.downOf('wingman'), false, 'a cell that answers again is not down');
+  assert.equal(proxy.answering('wingman'), true);
 });

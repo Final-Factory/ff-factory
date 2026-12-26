@@ -510,7 +510,7 @@ everything while `/run/fff/watchdog.pause` exists (`fffctl watchdog pause`; gone
 restart in a row waits `WATCHDOG_BACKOFF_SEC` (30) `* 2^(n-1)` seconds, at most 900; after `WATCHDOG_MAX_ATTEMPTS` (6)
 restarts that did not hold it gives up on that unit, tells the dispatcher once, and stops (`fffctl watchdog reset` tries
 again); a unit that ran `WATCHDOG_HEALTHY_SEC` (600) starts over. A unit whose file is missing or that is masked is reported
-as given up, never restarted. **Every restart is logged** (`journalctl -t fff-watchdog`, and `fff-health.service`'s journal)
+as given up, never restarted. Project cells have rules of their own (docs/multi-project.md, §4.7). **Every restart is logged** (`journalctl -t fff-watchdog`, and `fff-health.service`'s journal)
 and written, with the unit, the time and the reason, to `data/unit-watchdog.json`: `fffctl status` / `fffctl units` list the
 last five, and the portal shows them (a banner for a unit it gave up on, a dismissible one for the restarts of the last 24 h,
 and `system_status`). `fffctl units --check` exits 1 while a critical unit is down: the FFBox host's `fff-vm watch` asks it

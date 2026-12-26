@@ -22,8 +22,8 @@
 #       another cell holds is refused with the free one named.
 #       --no-wait: runs the pre-flight checks, writes data/migrate-h4.request and starts fff-migrate-h4.service (the
 #       ops-worker route, outside fff-ops@.service's sandbox so it survives fff-portal.service stopping).
-#       Without --no-wait: requires fff-portal.service stopped; provisions the cell (--copy-vault-key --memory-max 1.5G
-#       --no-start), takes a hard-link undo snapshot of the hub's config/ and data/, splits, sets ownership, verifies
+#       Without --no-wait: requires fff-portal.service stopped; provisions the cell (--copy-vault-key, its memory
+#       cap from fff-cell memory-for, --no-start), takes a hard-link undo snapshot of the hub's config/ and data/, splits, sets ownership, verifies
 #       both vaults and fff-agent-views. A failure after the split began puts the hub's config/ and data/ back.
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service.
@@ -39,7 +39,8 @@
 #       first backup pass (GNU tar level 0, streamed over fff-ops-ssh to --backup-target, sha256-checked) while the
 #       portal runs; then pauses the watchdog, stops the portal, sends the final pass (level 1: only what changed since
 #       the first began), re-checks the port, applies, starts fff-cell@final-factory.service and fff-portal.service,
-#       waits for /api/health, resumes the watchdog and writes data/migrate-h4.result.json (with the measured
+#       waits for /api/health, watches the cell (restarts, health, memory: 2 minutes before the portal starts, 5 after),
+#       resumes the watchdog and writes data/migrate-h4.result.json (with the measured
 #       downtime). Every failure (and SIGTERM) runs one EXIT trap: it puts the hub back from the undo snapshot when
 #       the split had begun, archives a cell this run made, starts fff-portal.service again when this run stopped it,
 #       resumes the watchdog, records the stage that failed and tells the dispatcher. Its one exception: when the hub
@@ -53,7 +54,17 @@ load_conf
 
 FF_CELL_ID=final-factory
 FF_CELL_ROOT=$FFF_ROOT/projects/$FF_CELL_ID
-FF_CELL_MEMORY=1.5G
+# How long the new cell is watched before the migration says done (w11540): on 2026-12-24 the cell answered its first health
+# check and was out of memory seconds later. WATCH_SEC runs before the portal starts again, so a failure still puts the hub
+# back whole; WATCH_AFTER_SEC runs with the portal up. Measured: the live cell died 10-25 s after each start, and test cells
+# reach their start's peak within 11 s and settle by 20 s; the longer times are margin.
+WATCH_SEC=${FFF_H4_WATCH_SEC:-120}
+WATCH_AFTER_SEC=${FFF_H4_WATCH_AFTER_SEC:-300}
+WATCH_STEP_SEC=${FFF_H4_WATCH_STEP_SEC:-5}
+# No answer for this long fails the watch: one slow answer does not.
+WATCH_MISS_SEC=${FFF_H4_WATCH_MISS_SEC:-60}
+# Memory the cell cannot give back (anon), as a share of its cap: over this it is about to be killed.
+WATCH_MEM_PCT=90
 RUN_DIR=${FFF_RUN_DIR:-/run/fff}
 PAUSE_FILE=$RUN_DIR/watchdog.pause
 # While live data is half changed this exists, so nothing starts the portal on it (fff-portal.service's ExecCondition,
@@ -90,6 +101,7 @@ CELL_REC_NEW=0
 CELL_ROOT_NEW=0
 SPLIT_STARTED=0
 UNDO_DIR=""
+WATCHING_LIVE=0 # 1 while the new cell is watched with the portal already back
 UNDO_RESULT=""
 DONE_OK=0
 BACKUP_JSON='null'
@@ -203,6 +215,60 @@ public_url_for() {
 # pick_port: the port the apply takes without --port: the cell's recorded one, else the lowest free one (w9964).
 pick_port() { "$FFF_LIB/fff-cell" free-port "$FF_CELL_ID"; }
 
+# ff_cell_memory: the cell's memory cap, from the sessions the hub holds before the split (the cell gets most of them).
+ff_cell_memory() { "$FFF_LIB/fff-cell" memory-for "$FF_CELL_ID" --from-hub; }
+
+# watch_cell SECS PORT: the started cell held for SECS: its unit active and never restarted by systemd, /api/health
+# answering, no out-of-memory kill, and its memory under WATCH_MEM_PCT of its cap. Else 1, with why in WATCH_WHY. A
+# deliberate restart (another process, systemd's restart count still 0: a deploy's) starts the time over, twice at most.
+# The highest memory seen, the cap and the time watched add up over both watches (WATCH_PEAK_MB, WATCH_CAP_MB, WATCH_TOTAL).
+WATCH_WHY="" WATCH_PID="" WATCH_PEAK_MB=0 WATCH_CAP_MB=0 WATCH_TOTAL=0
+watch_cell() {
+  local secs=$1 port=$2 u=fff-cell@$FF_CELL_ID.service t0 last now state pid n cg anon cap kills again=0 answered
+  WATCH_WHY=""
+  t0=$(now_epoch) last=$t0
+  while :; do
+    now=$(now_epoch) answered=0
+    state=$(unit_get "$u" ActiveState)
+    n=$(unit_get "$u" NRestarts)
+    if [[ $n =~ ^[1-9][0-9]*$ ]]; then WATCH_WHY="it stopped and was restarted $n time(s) within $((now - t0)) s: $(cell_cause "$FF_CELL_ID")"; return 1; fi
+    if [ "$state" = failed ] || [ "$state" = inactive ]; then WATCH_WHY="it is $state after $((now - t0)) s: $(cell_cause "$FF_CELL_ID")"; return 1; fi
+    if [ "$state" = active ]; then
+      pid=$(unit_get "$u" MainPID)
+      if [ -n "$WATCH_PID" ] && [ "$pid" != "$WATCH_PID" ]; then
+        again=$((again + 1))
+        if [ "$again" -gt 2 ]; then WATCH_WHY="it was restarted $again times during the watch"; return 1; fi
+        log "watch: $u was restarted on purpose; its time starts over"
+        t0=$now
+      fi
+      WATCH_PID=$pid
+      cg=$(unit_cgroup "$u")
+      if [ -n "$cg" ] && [ -r "$cg/memory.stat" ]; then
+        anon=$(awk '$1 == "anon" { printf "%d", $2 / 1048576 }' "$cg/memory.stat" 2>/dev/null || true)
+        cap=$(awk '$1 != "max" { printf "%d", $1 / 1048576 }' "$cg/memory.max" 2>/dev/null || true)
+        kills=$(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events" 2>/dev/null || true)
+        [ "${anon:-0}" -le "$WATCH_PEAK_MB" ] || WATCH_PEAK_MB=$anon
+        WATCH_CAP_MB=${cap:-0}
+        if [ "${kills:-0}" -gt 0 ]; then WATCH_WHY="it ran out of memory: $kills process(es) killed at its cap of $WATCH_CAP_MB MB"; return 1; fi
+        if [ "$WATCH_CAP_MB" -gt 0 ] && [ $((${anon:-0} * 100)) -ge $((WATCH_CAP_MB * WATCH_MEM_PCT)) ]; then
+          WATCH_WHY="it uses $anon MB of its cap of $WATCH_CAP_MB MB: it is about to run out of memory"
+          return 1
+        fi
+      fi
+      if cell_health_json "$port" >/dev/null 2>&1; then last=$(now_epoch) answered=1; fi
+    fi
+    now=$(now_epoch)
+    if [ $((now - last)) -ge "$WATCH_MISS_SEC" ]; then WATCH_WHY="it has not answered /api/health for $((now - last)) s ($(cell_cause "$FF_CELL_ID"))"; return 1; fi
+    # The watch ends on an answer, never on a miss still being counted.
+    if [ $((now - t0)) -ge "$secs" ] && [ "$answered" = 1 ]; then
+      WATCH_TOTAL=$((WATCH_TOTAL + now - t0))
+      log "watch: $u held for $((now - t0)) s: no restart, no out-of-memory kill, at most $WATCH_PEAK_MB MB of $WATCH_CAP_MB MB"
+      return 0
+    fi
+    sleep "$WATCH_STEP_SEC"
+  done
+}
+
 # vault_key_leak PARTS...: why the backup would hold the vault key, or nothing.
 vault_key_leak() {
   local leak
@@ -261,8 +327,8 @@ preflight_checks() {
   if [ -n "$url" ]; then check_pass "public URL $url"; else check_fail "--public-url is required (hub config.json has no publicUrl)"; fi
   # Every check fff-cell create makes before it changes anything: the port (w9964: 7411 was cell legal's), the URL,
   # the memory cap, an existing cell config's port.
-  if out=$("$FFF_LIB/fff-cell" check "$FF_CELL_ID" --port "$port" ${url:+--public-url "$url"} --memory-max "$FF_CELL_MEMORY" 2>&1); then
-    check_pass "fff-cell check: port $port is free for $FF_CELL_ID"
+  if out=$("$FFF_LIB/fff-cell" check "$FF_CELL_ID" --port "$port" ${url:+--public-url "$url"} --memory-max "$(ff_cell_memory)" 2>&1); then
+    check_pass "fff-cell check: port $port is free for $FF_CELL_ID, memory cap $(ff_cell_memory)"
   else
     check_fail "fff-cell check: ${out##*ERROR: }"
   fi
@@ -625,7 +691,7 @@ measure_downtime() {
   log "measure: final backup pass after ${waited}s of live changes: ${l1_bytes} bytes compressed in ${l1_sec}s; at $((rate / 1000)) kB/s to ${target:-the target (rate of 2026-12-19)} about ${ship_sec}s to send (both overlap: the larger counts)"
   log "measure: split ${COPY_SPLIT_SEC}s and vault checks ${COPY_VERIFY_SEC}s on the copy (idle priority; the apply runs them at normal priority); undo snapshot ${undo_sec}s; chown over ${files} hub files"
   local est=$(( (l1_sec > ship_sec ? l1_sec : ship_sec) + COPY_SPLIT_SEC + COPY_VERIFY_SEC + undo_sec ))
-  log "measure: estimated portal downtime for an apply: ${est}s measured here, plus the portal's and the cell's starts (/api/health) and fff-cell create, which only the apply measures (result.json downtimeSec)"
+  log "measure: estimated portal downtime for an apply: ${est}s measured here, plus the portal's and the cell's starts (/api/health), ${WATCH_SEC}s of watching the cell and fff-cell create, which only the apply measures (result.json downtimeSec)"
   rm -f "$snar0"
 }
 
@@ -664,7 +730,7 @@ resolve_apply_port() {
 
 # apply_core PORT URL AGY: the cut-over itself, portal stopped. Sets the trap's state as it goes.
 apply_core() {
-  local port=$1 public_url=$2 agy_owner=$3 sec
+  local port=$1 public_url=$2 agy_owner=$3 sec mem
   STAGE=provision
   rm -f "$DATA/alive.json"
   [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ] || CELL_REC_NEW=1
@@ -679,7 +745,9 @@ apply_core() {
   else
     log "hub secret $sec exists: reused"
   fi
-  "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max "$FF_CELL_MEMORY" --no-start
+  mem=$(ff_cell_memory)
+  log "apply: the cell's memory cap is $mem"
+  "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max "$mem" --no-start
   STAGE=undo-snapshot
   take_undo
   hold_portal apply
@@ -810,6 +878,15 @@ on_exit() {
   [ -z "$BACKUP_WORK" ] || rm -rf "$BACKUP_WORK"
   if [ "$DONE_OK" = 1 ]; then
     [ -z "$UNDO_DIR" ] || rm -rf "$UNDO_DIR"
+    exit "$rc"
+  fi
+  # The cell failed (or the watch was cut short) with the portal already back: nothing is put back, the snapshot is kept.
+  if [ "$WATCHING_LIVE" = 1 ]; then
+    [ "$rc" -ne 0 ] || rc=1
+    REQ_ERR=${REQ_ERR:-the watch over the new cell was cut short (exit $rc)}
+    log "migrate-h4: failed at stage $STAGE: $REQ_ERR; the hub runs and keeps its split data; undo snapshot kept in $UNDO_DIR"
+    write_result false failed "$REQ_ERR" "$(jq -nc --arg u "$UNDO_DIR" '{hubRestored: "no", portal: "running", undoSnapshot: $u}')"
+    tell_dispatcher "fff-migrate-h4 apply: the split is done and the hub runs, but project $FF_CELL_ID's portal did not hold: $REQ_ERR. Nothing was put back (the hub has new data since). Roll back with: fffctl migrate-h4 rollback. The hub's data from before the split is kept in $UNDO_DIR."
     exit "$rc"
   fi
   # Nothing of the cut-over began (dry run, status, help, no request, a check refused): nothing to put back.
@@ -979,6 +1056,9 @@ cmd_run_request() {
         fail_req "fff-cell@$FF_CELL_ID.service did not become healthy on 127.0.0.1:$port"
       local cell_health
       cell_health=$(cell_health_json "$port" 2>/dev/null || echo '{}')
+      # The hub is still stopped and its undo snapshot whole: a cell that does not hold is undone like any failure.
+      log "run-request: watching fff-cell@$FF_CELL_ID.service for $WATCH_SEC s before the portal starts"
+      watch_cell "$WATCH_SEC" "$port" || fail_req "fff-cell@$FF_CELL_ID.service did not hold: $WATCH_WHY"
 
       STAGE=start-portal
       log "run-request: starting fff-portal.service"
@@ -992,12 +1072,19 @@ cmd_run_request() {
       rm -f "$PAUSE_FILE"
       PAUSED_BY_US=0
       log "run-request: watchdog resumed ($PAUSE_FILE removed)"
+      # The hub runs and writes from here on, so its old data is never put back over the new: a cell that fails now is
+      # reported, and the undo snapshot is kept for the person who decides.
+      WATCHING_LIVE=1
+      STAGE=watch-cell
+      log "run-request: watching fff-cell@$FF_CELL_ID.service for another $WATCH_AFTER_SEC s"
+      watch_cell "$WATCH_AFTER_SEC" "$port" || fail_req "fff-cell@$FF_CELL_ID.service did not hold after the portal was back: $WATCH_WHY"
+      WATCHING_LIVE=0
       STAGE="done"
       DONE_OK=1
       local extra
-      extra=$(jq -nc --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
+      extra=$(jq -nc --argjson peak "$WATCH_PEAK_MB" --argjson cap "$WATCH_CAP_MB" --argjson watched "$WATCH_TOTAL" --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
         --arg cellHealth "$cell_health" --arg hubHealth "$hub_health" \
-        '{port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
+        '{port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellWatch: {seconds: $watched, peakMb: $peak, capMb: $cap, restarts: 0}, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
       write_result true "done" "" "$extra"
       log "run-request: H4 apply complete and healthy (portal down $((PORTAL_BACK_EPOCH - PORTAL_STOPPED_EPOCH))s)"
       ;;

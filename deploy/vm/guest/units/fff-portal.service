@@ -52,6 +52,8 @@ KillMode=mixed
 TimeoutStopSec=75
 ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-agent@*.service'
 LimitNOFILE=65536
+# When the whole VM runs short, the kernel takes an agent or a project cell before the hub (w11540).
+OOMScoreAdjust=-500
 # The token vault's key (docs/vault.md, w512): root's file, opened by systemd and handed to the server as a descriptor
 # (OpenFile=, systemd 253+), which it reads and closes before it starts anything (server/vault.ts takeOpenedKey). Unlike
 # LoadCredential= (before w5506), nothing on disk holds the key for the fff account to read. install.sh makes the key
