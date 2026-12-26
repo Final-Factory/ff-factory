@@ -399,7 +399,7 @@ No two portals hand out the same new request number (server/requestNumbers.ts, s
 - **How the cell learns it:** with its settings (`PUT /internal/project`), kept in `cell-project.json`. It counts on in its
   block from then, and answers the highest number it had used before (`usedBefore`). The hub notes that once and goes on
   above it. A cell that has not answered yet still counts as it did, so a project's numbers are its own from the first
-  answer on, seconds after both run this release.
+  answer on, within about 15 seconds of both running this release (the hub sends the settings again until it answers).
 - **Requests filed before keep their numbers.** Between Final Factory's move and this change both portals counted on from
   the same number, so one id there can name two requests. The record's `both` (`above`, `upTo`) says which, and `read_work`
   of such a request says whose it is and to check the title.

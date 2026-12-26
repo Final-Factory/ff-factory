@@ -230,6 +230,8 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** w11590: until a project has said that it took its request numbers: the release before took the settings without them. */
+const NUMBERS_RESEND_MS = 5_000;
 /** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
 const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
 const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
@@ -799,6 +801,11 @@ export class CellProxy {
     return entry.done;
   }
 
+  private numbersOpen(id: string): boolean {
+    const n = this.d.projects.list().find((p) => p.id === id)?.requestNumbers;
+    return !!n && n.usedBefore === undefined;
+  }
+
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
     const people = this.peopleOf(cell.id);
@@ -831,7 +838,7 @@ export class CellProxy {
     for (const [p, initialBody, opts] of bodies) {
       let body = initialBody;
       const key = `${cell.id} ${p}`;
-      const resendMs = opts?.resendMs ?? RESEND_MS;
+      const resendMs = opts?.resendMs ?? (p === '/internal/project' && this.numbersOpen(cell.id) ? NUMBERS_RESEND_MS : RESEND_MS);
       let text = createHash('sha256').update(JSON.stringify(opts?.hashBody ?? body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < resendMs) continue;
