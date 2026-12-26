@@ -39,7 +39,7 @@ import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitF
 import * as win from '../../server/machineDeployWin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSettings } from '../../shared/types.ts';
 import { slotsPointer } from '../../machine/unitySlots.ts';
-import { FFU_SERVER_GROUP, ffuServerExes, readSlotsOrNone } from '../../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, ffuServerExes, FFU_SLOTS_DIR, readSlotsOrNone } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
@@ -2111,11 +2111,17 @@ export function strangersLeft(root: string, sandboxes: string, daemonDir: string
     (inside(dir) ?? []).flatMap((n) => {
       const at = path.join(dir, n);
       const theirs = n.startsWith('.') || inside(at)?.length === 0 ? [] : (workersNoted(at) ?? []).filter(strange);
+      if (!inside(path.join(dir, '.ff-workers', n))) return [`${at} (who used it could not be read)`];
       return theirs.length ? [`${at} (worker ${theirs.join(', ')})`] : [];
     }),
   );
   try {
-    return [...folders, ...readSlotsOrNone(root).slots.flatMap((s) => (s.holder && strange(s.holder) ? [`ffu ${s.id} (worker ${s.holder})`] : []))];
+    const { slots, rescues = [] } = readSlotsOrNone(root);
+    return [
+      ...folders,
+      ...slots.flatMap((s) => [s.holder ?? s.freedFrom].flatMap((w) => (w && strange(w) ? [`ffu ${s.id} (worker ${w})`] : []))),
+      ...rescues.flatMap((r) => (!r.pushed && strange(r.holder) ? [`branch ${r.branch} in ${path.join(root, FFU_SLOTS_DIR, 'repo')}, on no remote (worker ${r.holder})`] : [])),
+    ];
   } catch (e) {
     return [...folders, `the ffu slots (slots.json could not be read: ${(e as Error).message})`];
   }
@@ -2132,7 +2138,7 @@ export function reinstallProblems(i: { root: string; windows: boolean; elevated:
   if (!i.agents) problems.push('the portal could not be asked which agents run here: it must say none do');
   else if (i.agents.length) problems.push(`${i.agents.length} agent(s) run here: ${i.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}; let them finish their turns`);
   if (i.others?.length) problems.push(`workers of another portal run on this install (${i.others.join(', ')}), and a reinstall would end them: take the project off this computer first`);
-  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them, or run ffu-slot release for a slot. If the workers are this portal's own, let the daemon connect once first; where it cannot, and nothing there is worth keeping, delete the folder's notes in .ff-workers beside it`);
+  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them; for an ffu slot or branch, push it, then take its entry out of ffu-sandboxes/slots.json. If the workers are this portal's own, let the daemon connect once first; where it cannot, and nothing there is worth keeping, delete the folder's notes in .ff-workers beside it`);
   if (i.processes.length) problems.push(`${i.processes.length} process(es) use the install or its drive (Unity, a player, a build, the nightly lab?): ${i.processes.slice(0, 6).join('; ')}`);
   if (i.underDaemon) problems.push("this runs under the install's own daemon (an agent's shell or the daemon's update link), which the reinstall stops: run it over ssh or from a terminal");
   for (const l of i.leftover ?? []) problems.push(`${l} holds an earlier reinstall's old install, which never finished or went back: look at it (move it back or delete it) first`);

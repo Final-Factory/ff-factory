@@ -172,6 +172,8 @@ test('w11563: a reinstall says which folders workers of a portal that is gone fr
   const slots = path.join(root, 'ffu-sandboxes', 'slots.json');
   fs.writeFileSync(slots, JSON.stringify({ slots: [{ id: 'slot1', holder: '04aee803' }, { id: 'slot2', holder: 'b27e1b00' }, { id: 'slot3' }] }));
   assert.deepEqual(strangersLeft(root, sandboxes, daemon), ['ffu slot2 (worker b27e1b00)']);
+  fs.writeFileSync(slots, JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'b27e1b00' }], rescues: [{ holder: 'b27e1b00', branch: 'rescue/a', pushed: false }, { holder: 'b27e1b00', branch: 'rescue/b', pushed: true }] }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), ['ffu slot2 (worker b27e1b00)', `branch rescue/a in ${path.join(root, 'ffu-sandboxes', 'repo')}, on no remote (worker b27e1b00)`]);
   fs.writeFileSync(slots, '{');
   assert.match(strangersLeft(root, sandboxes, daemon).join(), /could not be read/);
   fs.rmSync(slots);
