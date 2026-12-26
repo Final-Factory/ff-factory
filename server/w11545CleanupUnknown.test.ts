@@ -20,7 +20,7 @@ import type { Machine } from '../shared/types.ts';
 import { planWorktrees } from './ownLeftovers.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
-import { splitTime, splitWorkers } from './splitWorkers.ts';
+import { PeerSplit, splitTime, splitWord, splitWorkers } from './splitWorkers.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
 
 /** m5 on 2026-12-26, by its rescue worker's table: the main portal's workers, and those that went to Final Factory's portal. */
@@ -276,6 +276,31 @@ test("w11545: who had requests on both sides is read from the split's backup, on
   assert.deepEqual(of(split), ['238732e7', 'early']);
   fs.rmSync(backup, { recursive: true });
   assert.deepEqual(of(read()!), ['238732e7', 'early'], 'kept after the backup went');
+});
+
+test("w11545: Final Factory's portal hears from the hub who is in both; until then, and when the hub cannot say, nobody is judged", (t) => {
+  const w = place(t);
+  const data = path.join(w.root, 'data');
+  fs.mkdirSync(data, { recursive: true });
+  const at = Date.now();
+  const old = { createdAt: new Date(at - MIN).toISOString() };
+  const later = { createdAt: new Date(at + MIN).toISOString() };
+  const read = () => new PeerSplit(data, () => undefined);
+  const first = read();
+  assert.deepEqual([first.part({ id: 'any', ...later }), first.at()], [true, Infinity], 'not told yet');
+  for (const bad of [undefined, 'x', [], { ids: 3 }, { ids: [1] }]) first.take(bad);
+  assert.equal(first.part({ id: 'any' }), true, 'an older hub says nothing');
+  // the hub could not read who they were
+  first.take(splitWord(at, (s) => !(Date.parse(s.createdAt ?? '') > at), Array.from({ length: 301 }, (_, i) => ({ id: `s${i}`, ...old }))));
+  assert.deepEqual([first.part({ id: 'any', ...old }), first.part({ id: 'any', ...later }), first.at()], [true, false, at]);
+  first.take(splitWord(at, (s) => s.id === 'both', [{ id: 'both' }, { id: 'mine' }]));
+  const again = read();
+  assert.deepEqual([again.part({ id: 'both' }), again.part({ id: 'mine', ...old }), again.at()], [true, false, at], 'kept over a restart');
+  for (const less of [null, { at, ids: [] }, { at }]) again.take(less);
+  assert.equal(again.part({ id: 'both' }), true, 'never taken back');
+  const never = new PeerSplit(path.join(w.root, 'none'), () => undefined);
+  never.take(splitWord(undefined, undefined, []));
+  assert.deepEqual([never.part({ id: 'any' }), never.at()], [false, undefined]);
 });
 
 /** An agent as the daemon holds one: `live` while its process runs; `stopped` counts the times it was told to end. */

@@ -879,6 +879,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     `machines` in projects.json.
   - Unassign sends `project_unassign` and asks the cell to revoke. If the cell does not answer, the unassign is still
     recorded, and the answer carries a warning.
+  - **A full-profile share is let go in two steps (w11545).** The hub marks it `leaving`, keeps its credential, and sends
+    `project_unassign`. The computer starts nothing more of the project, waits until its workers' turns have ended (a job an
+    idle worker left running gets up to an hour, and a portal that is away up to 15 minutes to take their last words), stops the
+    child, takes the game sandboxes back and answers `project_unassigned`; only then does the hub revoke and forget it. An
+    offline computer is asked at its next hello (`project_sync` leaves the share out). Assigning it again meanwhile takes
+    the mark away. The admin asking a second time, of a computer that is offline or whose program is too old to answer,
+    ends it at once.
   - Archiving a project unassigns its machines' children. Bringing it back needs a new assign.
   - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects. A child whose
     project is not listed stops.
@@ -887,6 +894,9 @@ the page used to show a login form for it, a second sign-in that could not work.
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
   output goes to `<child root>/logs/daemon.log`. Past 50 MB, the log is moved aside at the child's next start. Its stdin is a pipe, and the child quits when
   the pipe closes, so it cannot outlive its parent.
+  - `children.json` is saved before anything acts on it, with a copy beside it (`children.json.last`) read when the first cannot be.
+    With neither readable the computer does not guess who owns its folders: it cleans up nothing, refuses to assign and unassign,
+    and reads again until one is.
   - A child that exits is restarted with backoff. A new credential restarts it at once.
   - The parent's own start (after an update, say) starts its children again on the new code.
   - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin

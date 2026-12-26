@@ -281,6 +281,7 @@ export function childGitHome(dir: string, settings: string): Record<string, stri
  */
 const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   activity_config: true,
+  agents_hold: true,
   bench_priorities: true,
   cell_secret: true,
   ci_memory: true,

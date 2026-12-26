@@ -6,7 +6,9 @@ import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts'
 import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type ChildReportReply, type MachineHolds } from './childAdmission.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
+import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { addSecretValues } from '../server/secrets.ts';
+import { readSharedRootFacts, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { Turns } from '../shared/turns.ts';
 
 /**
@@ -34,6 +36,8 @@ export const CHILDREN = {
   UP_RESET_MS: 10 * 60_000,
   /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
   STOP_KILL_MS: 30_000,
+  /** w11545: how often a wait for the game sandboxes to change hands, either way, is looked at again. */
+  HANDOVER_LOOK_MS: 5_000,
   /** And one that ignored that is killed outright after this much more: its project's next change waits for its end (w11546). */
   STOP_FORCE_MS: 10_000,
   /** A child's log past this size is moved to daemon.log.1 at its next start. */
@@ -209,8 +213,9 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
     project,
     tray: false,
     foregroundLockGuard: false,
+    // Its own workers' programs only; the shared disk is the parent's to clean (w11545, Daemon.cleansRoot).
     leftovers: true,
-    cleanup: parent.cleanup,
+    cleanup: { everyMinutes: 0, softFreeGB: 0 },
     sandboxes: {
       ...(parent.sandboxes ?? { root: path.join(parent.root ?? childDir, 'sandboxes'), maxSandboxes: 0, maxAgentsPerSandbox: 2 }),
       maxAgents: cap,
@@ -266,23 +271,46 @@ export interface ChildRecord {
   reserve: number;
   profile?: 'light' | 'full';
   assignedAt: string;
+  /** w11545, full profile: the parent's game sandboxes are this child's (its sandboxes.json is the one in force). Absent: it waits for them. */
+  handedOver?: true;
+  /** w11545, full profile, while it waits for them: who held one when the wait began ("<session> <sandbox>"). Nobody else counts as holding one. */
+  holders?: string[];
+  /** w11545, full profile: unassigned; it lets its workers' turns end and gives the sandboxes back, then it is gone. */
+  leaving?: true;
+  leavingSince?: string;
 }
 
 /** The parent's list of its children: `<parent appDir>/children.json`. */
 export const childrenFile = (appDir: string) => path.join(appDir, 'children.json');
 
+/** A second copy of the list, written first: read when the list itself is damaged (a power cut can leave it empty). */
+export const childrenCopy = (file: string) => `${file}.last`;
+
+/**
+ * w11545: none when there is no file. A list that is there but cannot be read (nor its copy) throws: taken as "no children",
+ * the parent would work in the game sandboxes that are a child's.
+ */
 export function readChildren(file: string): ChildRecord[] {
-  try {
-    const list = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-    if (!Array.isArray(list)) return [];
-    return list.filter((r): r is ChildRecord => {
-      if (!r || typeof r.project !== 'string' || !CHILD_PROJECT.test(r.project)) return false;
-      if (r.project === HUB_PROJECT && r.profile !== 'full') return false;
-      return Number.isInteger(r.cap) && Number.isInteger(r.reserve);
-    });
-  } catch {
-    return [];
+  let why: Error | undefined;
+  for (const f of [file, childrenCopy(file)]) {
+    try {
+      return parseChildren(fs.readFileSync(f, 'utf8'));
+    } catch (e) {
+      if (f === file && (e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      why ??= e as Error;
+    }
   }
+  throw new Error(`the list of the projects assigned here cannot be read (${file}): ${why!.message}`);
+}
+
+function parseChildren(text: string): ChildRecord[] {
+  const list = JSON.parse(text) as unknown;
+  if (!Array.isArray(list)) throw new Error('it is not a list');
+  return list.filter((r): r is ChildRecord => {
+    if (!r || typeof r.project !== 'string' || !CHILD_PROJECT.test(r.project)) return false;
+    if (r.project === HUB_PROJECT && r.profile !== 'full') return false;
+    return Number.isInteger(r.cap) && Number.isInteger(r.reserve);
+  });
 }
 
 /** The process a child runs in (a ChildProcess; tests give a fake). */
@@ -318,6 +346,14 @@ export interface ChildDaemonsDeps {
   holds(): MachineHolds;
   /** w8946: parent control state piggybacked onto /report responses. */
   reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
+  /** w11545: why the parent's game sandboxes cannot change hands yet (a worker holds one, one is being made), or undefined. */
+  handoverBlock?(): string | undefined;
+  /** w11545: "<session> <sandbox>" of each of the parent's workers that keeps a game sandbox now; undefined: not known yet. */
+  handoverHolders?(): string[] | undefined;
+  /** w11545: a wait for the sandboxes began or ended: the parent reports them again (none is free while it lasts). */
+  onHandoverWait?(): void;
+  /** w11545: an agent host of the child whose appDir this is still runs. */
+  hostsRun?(childAppDir: string): boolean;
   /** w8946: called whenever a full-profile child becomes active or inactive (parent yields/resumes game subsystems). */
   onFullProfileChange?(active: boolean): void;
   send(msg: FromDaemon): void;
@@ -347,7 +383,30 @@ interface Child {
   failed?: boolean;
   /** w8946: last idleForGrow reported by a full-profile child. */
   idleForGrow?: boolean;
+  /** w11545: its last report said it starts nothing in a sandbox (devDriveHold), and that nothing of it runs (leaving). */
+  holding?: boolean;
+  drained?: boolean;
+  /** w11545: the wait for a handover, either way. */
+  wait?: NodeJS.Timeout;
+  waitSaid?: string;
   exited?: Promise<void>;
+  /** w11545: its config or channel could not be written at the parent's start: written before it is launched. */
+  unwritten?: boolean;
+}
+
+/**
+ * w11545: the list of game sandboxes, from one daemon's file to the other's, on disk before anything says that it changed
+ * hands: a plain copy could be read back as zeros after a power cut. False: there is no list to copy. In place, as the pool
+ * writes it (machine/sandboxes.ts save).
+ */
+function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
+  // One that cannot be read now (a lock on Windows) throws, and is tried again: only a damaged one falls back to an older.
+  const rows = readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true, strict: true });
+  // What an earlier assignment left is as old as that: never what a damaged file falls back to.
+  if (fresh) for (const file of [to, ...[1, 2, 3].map((k) => generationPath(to, k))]) fs.rmSync(file, { force: true });
+  if (!rows) return false;
+  writeJsonDurable(to, rows, { indent: 2, inPlace: true });
+  return true;
 }
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
@@ -383,13 +442,117 @@ export class ChildDaemons {
 
   /** w8946: true when a full-profile child daemon owns the machine's game sandboxes and Unity editors in place. */
   hasFullProfile(): boolean {
-    for (const c of this.children.values()) if (c.rec.profile === 'full') return true;
+    // Not known: then they may be another daemon's.
+    if (this.unreadable) return true;
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return true;
     return false;
+  }
+
+  /** w11545: the project whose full-profile child waits for this machine's game sandboxes: no new worker of the parent goes in one. */
+  waitingForSandboxes(): string | undefined {
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && !c.rec.handedOver) return c.rec.project;
+    return undefined;
+  }
+
+  /** w11545: who held a game sandbox when the wait for them began; undefined: no wait, or not known yet. */
+  handoverHolders(): string[] | undefined {
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && !c.rec.handedOver) return c.rec.holders;
+    return undefined;
+  }
+
+  /** w11545: the project the game sandboxes are handed over to. */
+  sandboxOwner(): string | undefined {
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.rec.project;
+    return undefined;
+  }
+
+  leaving(project: string): { leaving: boolean; leavingSince?: string } {
+    const rec = this.children.get(project)?.rec;
+    return { leaving: !!rec?.leaving, ...(rec?.leavingSince ? { leavingSince: rec.leavingSince } : {}) };
+  }
+
+  /**
+   * w11545: who else says what holds work on this root: the full-profile child that runs, and each one that ran here before
+   * (its folder stays, and so do its workers' folders: nobody says any more which of them are finished).
+   */
+  sharedRootPeers(): SharedRootPeer[] {
+    // No facts are read from that file: who else holds what here is not known, so nothing is judged free (w11545).
+    if (this.unreadable) return [{ file: this.file }];
+    const now = [...this.children.values()].filter((c) => c.rec.profile === 'full' && c.rec.handedOver).map((c) => ({ file: sharedRootFactsFile(childFiles(c.root).appDir) }));
+    // One that runs here again says itself what it holds.
+    const again = [...this.children.values()].filter((c) => c.rec.profile === 'full' && c.rec.handedOver).map((c) => this.retiredCopy(c.rec.project));
+    return [...now, ...this.retired().filter((file) => !again.includes(file)).map((file) => ({ file, retired: true }))];
+  }
+
+  private retiredMemo?: string[];
+  private get retiredFile() {
+    return path.join(this.d.appDir, 'shared-root-retired.json');
+  }
+  private retired(): string[] {
+    if (this.retiredMemo) return this.retiredMemo;
+    try {
+      const l = JSON.parse(fs.readFileSync(this.retiredFile, 'utf8')) as unknown;
+      this.retiredMemo = Array.isArray(l) ? l.filter((x): x is string => typeof x === 'string') : [];
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.d.log(`child daemons: ${this.retiredFile} cannot be read (${(e as Error).message}): nothing on this root is judged finished until it can`);
+        return [this.retiredFile];
+      }
+      this.retiredMemo = [];
+    }
+    return this.retiredMemo;
+  }
+  private retiredCopy(project: string) {
+    return path.join(this.d.appDir, 'shared-root-retired', `${project}.json`);
+  }
+  /**
+   * Kept before the child is dropped: a restart in between must still know whose folders these are. Its last facts are
+   * copied here, so they outlive its own folder. A child that never ran a worker leaves nothing to keep.
+   */
+  private retire(project: string, appDir: string) {
+    const file = this.retiredCopy(project);
+    let last: string | undefined;
+    try {
+      last = fs.readFileSync(sharedRootFactsFile(appDir), 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const ran = this.hostIds(path.join(appDir, 'hosts'));
+      if (ran.length) {
+        // Its word is gone, its workers' records are not: each keeps its folders.
+        const facts: SharedRootFacts = { at: new Date(this.now()).toISOString(), project, pid: 0, connected: false, live: [], sessions: ran, folders: [], resumable: ran, wakes: [] };
+        last = JSON.stringify(facts);
+      }
+    }
+    if (last === undefined) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, last, { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+    if (!readSharedRootFacts(file)) this.d.log(`child daemons: what project ${project}'s daemon said last cannot be read (${file}): nothing on this root is judged finished while it is there`);
+    const all = [...new Set([...this.retired(), file])];
+    const tmp = `${this.retiredFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2));
+    fs.renameSync(tmp, this.retiredFile);
+    this.retiredMemo = all;
+  }
+
+  private hostIds(dir: string): string[] {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw e;
+    }
   }
 
   /** w8946: true when there is no full-profile child or it reported idleForGrow (0 live editors & 0 live sandbox workers). */
   isFullProfileIdleForGrow(): boolean {
-    for (const c of this.children.values()) if (c.rec.profile === 'full') return c.idleForGrow === true;
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.idleForGrow === true;
+    return true;
+  }
+
+  /** w11545: idle, and it said it starts nothing there until the hold ends (its last report is up to 15 s old). */
+  isFullProfileHoldingForGrow(): boolean {
+    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.idleForGrow === true && c.holding === true;
     return true;
   }
 
@@ -413,10 +576,37 @@ export class ChildDaemons {
     }));
   }
 
+  /** w11545: why the list of the children cannot be read; the game sandboxes are left alone until it can. */
+  private unreadable?: string;
+  private readTimer?: ReturnType<typeof setTimeout>;
+  private readAgain(e: Error | undefined): void {
+    const was = this.unreadable;
+    this.unreadable = e?.message;
+    if (this.stopped) return;
+    if (!e) {
+      // The file is gone (a person removed the damaged one): no children.
+      if (was) this.d.onFullProfileChange?.(false);
+      return;
+    }
+    if (was !== e.message) this.d.log(`child daemons: ${e.message}: this computer's game sandboxes are left alone until it can be read (tried again every ${CHILDREN.HANDOVER_LOOK_MS / 1000} s)`);
+    if (!was) this.d.onFullProfileChange?.(true);
+    this.readTimer = setTimeout(() => void this.start().catch((x: Error) => this.d.log(`child daemons: could not start them: ${x.message}`)), CHILDREN.HANDOVER_LOOK_MS);
+    this.readTimer.unref?.();
+  }
+
   /** At the parent's start: its children again, on its own (possibly new) code. No children.json: nothing at all. */
   async start(): Promise<void> {
-    if (!fs.existsSync(this.file)) return;
-    for (const rec of readChildren(this.file)) {
+    if (this.stopped || !fs.existsSync(this.file)) return this.readAgain(undefined);
+    let list: ChildRecord[];
+    try {
+      list = readChildren(this.file);
+    } catch (e) {
+      return this.readAgain(e as Error);
+    }
+    const were = this.unreadable !== undefined;
+    this.unreadable = undefined;
+    if (were && !list.some((c) => c.profile === 'full' && c.handedOver)) this.d.onFullProfileChange?.(false);
+    for (const rec of list) {
       try {
         const root = childRootOf(this.d.cfg.root ?? '', rec.project, this.platform, { allowFinalFactory: rec.profile === 'full' });
         this.children.set(rec.project, { rec, root, attempts: 0 });
@@ -427,16 +617,18 @@ export class ChildDaemons {
     }
     if (!this.children.size) return;
     if (this.hasFullProfile()) this.d.onFullProfileChange?.(true);
-    this.writeFences();
-    await this.ensureServer();
+    try {
+      this.writeFences();
+    } catch (e) {
+      this.d.log(`child daemons: could not write their fences: ${(e as Error).message}`);
+    }
+    await this.ensureServer().catch((e: Error) => this.d.log(`child daemons: the machine's admission could not listen: ${e.message}`));
     for (const c of this.children.values()) {
-      try {
-        this.writeConfig(c);
-        this.writeChannel(c);
-        this.launch(c);
-      } catch (e) {
-        this.failRollout(c, `could not start its child daemon: ${(e as Error).message}`);
-      }
+      c.unwritten = true;
+      if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
+      else this.launchOrAgain(c);
+      // Whatever became of its start: one being unassigned is seen to its end.
+      if (c.rec.leaving) this.drain(c);
     }
   }
 
@@ -450,60 +642,72 @@ export class ChildDaemons {
   }
 
   private async assignNow(project: string, cap: number, reserve: number, token: string, profile: 'light' | 'full'): Promise<void> {
+    let taken: Child | undefined;
     try {
       if (!this.d.cfg.root) throw new Error('this daemon has no worker root: a child daemon needs a root install');
+      if (this.unreadable) throw new Error(this.unreadable);
       if (!Number.isInteger(cap) || cap < 1 || cap > 64 || !Number.isInteger(reserve) || reserve < 0 || reserve > cap) throw new Error(`cap ${cap} and reserve ${reserve}: a cap from 1 to 64 and a reserve from 0 to the cap`);
       if (typeof token !== 'string' || !token.trim() || /\s/.test(token.trim())) throw new Error('no credential came with it');
       if (profile === 'full') {
         const other = [...this.children.values()].find((x) => x.rec.project !== project && x.rec.profile === 'full');
         if (other) throw new Error(`project ${other.rec.project} already holds the full-profile assignment on this machine`);
       }
+      let was = this.children.get(project)?.rec;
+      if (was && (was.profile === 'full') !== (profile === 'full')) throw new Error(`it is assigned with the ${was.profile ?? 'light'} profile here: unassign it first`);
       const root = childRootOf(this.d.cfg.root, project, this.platform, { allowFinalFactory: profile === 'full' });
       const f = childFiles(root);
       for (const dir of [root, f.appDir, f.logs, f.tmp]) fs.mkdirSync(dir, { recursive: true });
-      // w8946: in-place sandboxes.json handover before launching a full-profile child.
-      if (profile === 'full') {
-        const parentSb = path.join(this.d.appDir, 'sandboxes.json');
-        const childSb = path.join(f.appDir, 'sandboxes.json');
-        if (!fs.existsSync(childSb) && fs.existsSync(parentSb)) {
-          fs.copyFileSync(parentSb, childSb);
-          this.d.log(`child daemons: handed over sandboxes.json to full-profile child ${project}`);
-        }
-      }
       // Owner-only before the credential is in it.
       await (this.d.lockSecrets ?? ((dir) => lockSecrets(dir, this.platform)))(f.secrets);
       fs.writeFileSync(f.token, `${token.trim()}\n`, { mode: 0o600 });
-      const hadFull = this.hasFullProfile();
+      // Read again: while that ran, its sandboxes may have gone back to the parent (giveBack), and two daemons would have them.
+      was = this.children.get(project)?.rec;
       const rec: ChildRecord = {
         project,
         cap,
         reserve,
-        ...(profile === 'full' ? { profile: 'full' } : {}),
-        assignedAt: this.children.get(project)?.rec.assignedAt ?? new Date(this.now()).toISOString(),
+        ...(profile === 'full' ? { profile: 'full' as const } : {}),
+        ...(was?.handedOver ? { handedOver: true as const } : {}),
+        ...(was?.holders && !was.handedOver ? { holders: was.holders } : {}),
+        assignedAt: was?.assignedAt ?? new Date(this.now()).toISOString(),
       };
       let c = this.children.get(project);
-      if (c) c.rec = rec;
-      else {
+      if (c) {
+        this.commit(c, rec);
+        clearTimeout(c.wait);
+        c.waitSaid = undefined;
+      } else {
+        this.save([...this.projects(), rec]);
         c = { rec, root, attempts: 0 };
         this.children.set(project, c);
       }
+      taken = c;
       // Never in the parent's log, whatever line names it (review of S3, item 7).
       addSecretValues([token.trim()]);
       this.admission.set(project, { cap, reserve });
       this.writeConfig(c);
       this.writeFences();
-      this.save();
       await this.ensureServer();
       this.writeChannel(c);
-      if (!hadFull && this.hasFullProfile()) this.d.onFullProfileChange?.(true);
+      c.unwritten = false;
       this.d.log(`child daemons: assigned to project ${project} (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''}); its root ${root}`);
       if (c.proc) {
         c.restart = true;
         this.stopProc(c);
-      } else this.launch(c);
+      } else if (profile === 'full' && !rec.handedOver) this.takeSandboxes(c);
+      else this.launch(c);
     } catch (e) {
       this.d.log(`child daemons: could not take project ${project}: ${(e as Error).message}`);
       this.d.send({ type: 'project_rollout', project, ok: false, why: `the machine could not take the assignment: ${(e as Error).message}` });
+      // Written down as assigned: its start is tried again, as at the main daemon's start.
+      if (!taken) return;
+      taken.failed = true;
+      taken.unwritten = true;
+      if (taken.proc) {
+        taken.restart = true;
+        this.stopProc(taken);
+      } else if (profile === 'full' && !taken.rec.handedOver) this.again(taken, () => this.takeSandboxes(taken!));
+      else this.exited(taken);
     }
   }
 
@@ -513,33 +717,158 @@ export class ChildDaemons {
   }
 
   private async unassignNow(project: string): Promise<void> {
+    if (this.unreadable) throw new Error(this.unreadable);
     const c = this.children.get(project);
-    if (!c) return;
-    const wasFull = c.rec.profile === 'full';
-    this.children.delete(project);
-    this.admission.drop(project);
-    this.save();
-    this.writeFences();
+    if (!c) return this.d.send({ type: 'project_unassigned', project });
+    if (c.rec.handedOver) {
+      // w11545: the sandboxes are its until nothing of it runs; only then do they come back and does it go.
+      if (c.rec.leaving) return this.drain(c);
+      try {
+        this.commit(c, { ...c.rec, leaving: true, leavingSince: new Date(this.now()).toISOString() });
+      } catch (e) {
+        return this.unassignLater(c, e as Error);
+      }
+      c.drained = false;
+      this.d.log(`child daemons: project ${project} is being unassigned: its daemon starts nothing more, and goes once its workers' turns have ended`);
+      this.drain(c);
+      return;
+    }
+    try {
+      this.drop(c);
+    } catch (e) {
+      return this.unassignLater(c, e as Error);
+    }
     this.d.log(`child daemons: unassigned from project ${project}; its daemon stops and its folder ${c.root} stays`);
     c.stopping = true;
     clearTimeout(c.rollout);
     clearTimeout(c.backoff);
     this.stopProc(c);
     await c.exited;
-    if (wasFull) {
-      // w8946: restore sandboxes.json back to parent before parent resumes game ownership.
-      const childSb = path.join(childFiles(c.root).appDir, 'sandboxes.json');
-      const parentSb = path.join(this.d.appDir, 'sandboxes.json');
+    this.d.send({ type: 'project_unassigned', project });
+  }
+
+  /** It could not be written down (a full disk): asked again here, unless it is assigned again first (assignNow ends the wait). */
+  private unassignLater(c: Child, e: Error) {
+    this.sayWait(c, `could not be unassigned: ${e.message}; tried again`);
+    this.again(c, () => void this.unassign(c.rec.project));
+  }
+
+  private drop(c: Child) {
+    // First: with the child gone from here and not from the disk, nobody would try again (w11545).
+    this.save(this.projects().filter((r) => r.project !== c.rec.project));
+    clearTimeout(c.wait);
+    this.children.delete(c.rec.project);
+    this.admission.drop(c.rec.project);
+    this.writeFences();
+    if (c.rec.profile === 'full' && !c.rec.handedOver) this.d.onHandoverWait?.();
+  }
+
+  private again(c: Child, next: () => void) {
+    clearTimeout(c.wait);
+    if (this.stopped) return;
+    c.wait = setTimeout(next, CHILDREN.HANDOVER_LOOK_MS);
+    c.wait.unref?.();
+  }
+
+  private sayWait(c: Child, why: string) {
+    if (c.waitSaid === why) return;
+    c.waitSaid = why;
+    this.d.log(`child daemons: project ${c.rec.project}: ${why}`);
+  }
+
+  /**
+   * w11545: the game sandboxes change hands only when no worker of the parent holds one (its uncommitted files are there, its
+   * editor is in use) and nothing of the pool is under way. Until then the child is not started, and the hub is told why.
+   */
+  private takeSandboxes(c: Child) {
+    if (this.stopped || c.stopping || this.children.get(c.rec.project) !== c || c.rec.handedOver) return;
+    if (!c.rec.holders) {
+      const holders = this.d.handoverHolders?.();
       try {
-        if (fs.existsSync(childSb) && (!fs.existsSync(parentSb) || fs.statSync(childSb).mtimeMs >= fs.statSync(parentSb).mtimeMs)) {
-          fs.copyFileSync(childSb, parentSb);
-          this.d.log(`child daemons: restored sandboxes.json from full-profile child ${project}`);
-        }
+        if (holders) this.commit(c, { ...c.rec, holders });
       } catch (e) {
-        this.d.log(`child daemons: could not restore sandboxes.json from ${project}: ${(e as Error).message}`);
+        this.sayWait(c, `could not write down who holds the game sandboxes: ${(e as Error).message}; tried again`);
+        return this.again(c, () => this.takeSandboxes(c));
       }
-      if (!this.hasFullProfile()) this.d.onFullProfileChange?.(false);
     }
+    const block = this.d.handoverBlock?.();
+    if (block) {
+      if (!c.waitSaid) this.d.onHandoverWait?.();
+      const why = `waits for this computer's game sandboxes: ${block}`;
+      if (c.waitSaid !== why) this.d.send({ type: 'project_rollout', project: c.rec.project, ok: false, why });
+      c.failed = true;
+      this.sayWait(c, why);
+      return this.again(c, () => this.takeSandboxes(c));
+    }
+    try {
+      const parentSb = path.join(this.d.appDir, 'sandboxes.json');
+      const childSb = path.join(childFiles(c.root).appDir, 'sandboxes.json');
+      fs.mkdirSync(path.dirname(childSb), { recursive: true });
+      moveSandboxList(parentSb, childSb, true);
+      const { holders: _waited, ...rec } = c.rec;
+      this.commit(c, { ...rec, handedOver: true });
+    } catch (e) {
+      this.sayWait(c, `could not hand the game sandboxes over: ${(e as Error).message}; tried again`);
+      return this.again(c, () => this.takeSandboxes(c));
+    }
+    c.waitSaid = undefined;
+    this.d.log(`child daemons: the game sandboxes are project ${c.rec.project}'s now`);
+    // The parent's pool is empty before the child starts: never two daemons with them.
+    this.d.onFullProfileChange?.(true);
+    this.launchOrAgain(c);
+  }
+
+  /** w11545: until nothing of a leaving child runs; then its daemon stops, and the parent has the sandboxes as it left them. */
+  private drain(c: Child) {
+    if (this.stopped || c.stopping || this.children.get(c.rec.project) !== c || !c.rec.leaving) return;
+    const appDir = childFiles(c.root).appDir;
+    // A child that cannot run says nothing: then its agent hosts alone tell.
+    const over = c.proc ? c.drained === true : !(this.d.hostsRun?.(appDir) ?? false);
+    if (!over) {
+      this.sayWait(c, 'being unassigned; its workers still run here');
+      return this.again(c, () => this.drain(c));
+    }
+    void this.giveBack(c, appDir).catch((e: Error) => {
+      this.sayWait(c, `could not give the game sandboxes back: ${e.message}; tried again`);
+      c.stopping = false;
+      this.again(c, () => this.drain(c));
+    });
+  }
+
+  private async giveBack(c: Child, appDir: string): Promise<void> {
+    const project = c.rec.project;
+    c.stopping = true;
+    clearTimeout(c.rollout);
+    clearTimeout(c.backoff);
+    if (c.proc) {
+      this.stopProc(c);
+      await c.exited;
+    }
+    if (this.stopped) return;
+    if (!c.rec.leaving) {
+      // Assigned again while it stopped: it goes on, the sandboxes still its.
+      c.stopping = false;
+      return this.launchOrAgain(c);
+    }
+    if (this.d.hostsRun?.(appDir)) {
+      // It started one after its last word (it may have come back from a crash): it goes on until that one has ended too.
+      c.stopping = false;
+      c.drained = false;
+      this.launchOrAgain(c);
+      return this.again(c, () => this.drain(c));
+    }
+    const own = path.join(this.d.appDir, 'sandboxes.json');
+    if (!moveSandboxList(path.join(appDir, 'sandboxes.json'), own, false) && fs.existsSync(own)) {
+      // It was handed one, so every version of it is damaged or gone. No retry brings it back: the older list serves, and a person is told.
+      const why = `project ${project}'s list of game sandboxes is lost: the one from before it was assigned is used again. A sandbox made since is not in it; its folder and files stay on this computer`;
+      this.d.log(`child daemons: ${why}`);
+      this.d.send({ type: 'project_rollout', project, ok: false, why });
+    }
+    this.retire(project, appDir);
+    this.drop(c);
+    this.d.log(`child daemons: unassigned from project ${project}; its folder ${c.root} stays, and the game sandboxes are the hub's again`);
+    this.d.onFullProfileChange?.(false);
+    this.d.send({ type: 'project_unassigned', project });
   }
 
   /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
@@ -557,10 +886,9 @@ export class ChildDaemons {
       return;
     }
     if (Number.isInteger(p.cap) && Number.isInteger(p.reserve) && p.cap >= 1 && p.reserve >= 0 && p.reserve <= p.cap && (c.rec.cap !== p.cap || c.rec.reserve !== p.reserve)) {
-      c.rec = { ...c.rec, cap: p.cap, reserve: p.reserve };
+      this.commit(c, { ...c.rec, cap: p.cap, reserve: p.reserve });
       this.admission.set(project, { cap: p.cap, reserve: p.reserve });
       this.writeConfig(c);
-      this.save();
     }
   }
 
@@ -569,6 +897,8 @@ export class ChildDaemons {
     const c = this.children.get(project);
     if (!c) return;
     if (r.idleForGrow !== undefined) c.idleForGrow = r.idleForGrow;
+    c.holding = r.holding === true;
+    c.drained = !!c.rec.leaving && r.drained === true;
     if (!r.linked) return;
     if (r.version !== undefined && r.version !== this.d.version) {
       this.failRollout(c, `its child daemon says hello on ${r.version}, not the parent's ${this.d.version}`);
@@ -585,9 +915,11 @@ export class ChildDaemons {
   /** With the parent: each child is asked to stop (its stdin ends), then killed if it has not. */
   async stopAll(): Promise<void> {
     this.stopped = true;
+    clearTimeout(this.readTimer);
     const all = [...this.children.values()];
     for (const c of all) {
       c.stopping = true;
+      clearTimeout(c.wait);
       clearTimeout(c.rollout);
       clearTimeout(c.backoff);
       this.stopProc(c);
@@ -628,11 +960,27 @@ export class ChildDaemons {
     }
   }
 
-  private save() {
+  /** On the disk whole before it counts (a full disk or a locked file throws, and nothing has changed). */
+  private save(list: ChildRecord[] = this.projects()) {
     fs.mkdirSync(this.d.appDir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.projects(), null, 2));
-    fs.renameSync(tmp, this.file);
+    const text = JSON.stringify(list, null, 2);
+    for (const file of [childrenCopy(this.file), this.file]) {
+      const tmp = `${file}.tmp`;
+      const fd = fs.openSync(tmp, 'w');
+      try {
+        fs.writeFileSync(fd, text);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, file);
+    }
+  }
+
+  /** w11545: a child's record changes here only once it has on the disk: a restart must find the owner that this process acts on. */
+  private commit(c: Child, rec: ChildRecord) {
+    this.save(this.projects().map((r) => (r.project === rec.project ? rec : r)));
+    c.rec = rec;
   }
 
   private writeConfig(c: Child) {
@@ -659,10 +1007,16 @@ export class ChildDaemons {
       ...(this.d.reportReply ? { reportReply: (project) => this.d.reportReply!(project) } : {}),
       log: (line) => this.d.log(line),
       now: this.now,
-    }).then((s) => {
-      this.server = s;
-      this.d.log(`child daemons: the machine's admission listens at ${s.url}`);
-    });
+    }).then(
+      (s) => {
+        this.server = s;
+        this.d.log(`child daemons: the machine's admission listens at ${s.url}`);
+      },
+      (e: Error) => {
+        this.serving = undefined;
+        throw e;
+      },
+    );
     return this.serving;
   }
 
@@ -701,6 +1055,8 @@ export class ChildDaemons {
         over = true;
         clearTimeout(c.killTimer);
         if (c.proc === proc) c.proc = undefined;
+        // What it said of its workers was that process's: the next one says it anew.
+        c.drained = false;
         this.d.log(`child daemons: project ${c.rec.project}'s daemon ${how}`);
         resolve();
         this.exited(c);
@@ -711,19 +1067,39 @@ export class ChildDaemons {
     });
   }
 
+  /** w11545: a start that fails at once (no log file, no more processes) is tried again as after any exit, never thrown from a timer. */
+  private launchOrAgain(c: Child) {
+    if (this.stopped || c.stopping || c.proc) return;
+    try {
+      if (c.unwritten) {
+        // Listened for again, for the next try.
+        if (!this.server) void this.ensureServer().catch(() => {});
+        this.writeConfig(c);
+        this.writeChannel(c);
+        c.unwritten = false;
+      }
+      this.launch(c);
+    } catch (e) {
+      const why = `could not start its child daemon: ${(e as Error).message}`;
+      if (c.failed) this.d.log(`child daemons: project ${c.rec.project}: ${why}`);
+      else this.failRollout(c, why);
+      this.exited(c);
+    }
+  }
+
   private exited(c: Child) {
     if (this.stopped || c.stopping || this.children.get(c.rec.project) !== c) return;
     if (c.restart) {
       c.restart = false;
       c.attempts = 0;
-      this.launch(c);
+      this.launchOrAgain(c);
       return;
     }
     if (c.startedAt !== undefined && this.now() - c.startedAt >= CHILDREN.UP_RESET_MS) c.attempts = 0;
     const wait = Math.min(CHILDREN.BACKOFF_MAX_MS, CHILDREN.BACKOFF_MS * 2 ** c.attempts);
     c.attempts++;
     this.d.log(`child daemons: project ${c.rec.project}'s daemon starts again in ${Math.round(wait / 1000)} s`);
-    c.backoff = setTimeout(() => this.launch(c), wait);
+    c.backoff = setTimeout(() => this.launchOrAgain(c), wait);
     c.backoff.unref?.();
   }
 

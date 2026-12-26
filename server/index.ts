@@ -13,7 +13,7 @@ import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, readableConfigFiles, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
-import { splitTime, splitWorkers } from './splitWorkers.ts';
+import { PeerSplit, splitTime, splitWord, splitWorkers, type SplitWord } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -372,6 +372,9 @@ if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger'
 else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
 // w11545: a worker of both sides is never judged finished here: its Final Factory requests are not in this portal's books.
 if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.work.has(id));
+const peerSplit = cfg.cellMode?.project === 'final-factory' ? new PeerSplit(cfg.dataDir) : undefined;
+if (peerSplit) store.split = peerSplit.part;
+const splitAtNow = () => (peerSplit ? peerSplit.at() : splitTime(cfg.dataDir));
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -1049,6 +1052,8 @@ if (!cfg.cellMode) {
   };
   // w11546: a share whose credential ended with no new one delivered (a change that failed half way) gets one now.
   machines.onChildDaemonsHello = (mid) => {
+    // w11545: its answer (project_unassigned) is sent once, and lost with the link: asked again, it says so again.
+    for (const project of projects.leavingOn(mid)) machines.post(mid, { type: 'project_unassign', project }, false);
     if (!cellProxy) return;
     for (const project of projects.renewalsFor(mid)) void shareTurns.run(`${project} ${mid}`, () => renewCredential(mid, project)).catch((e) => console.warn(`w11546: ${mid} got no new credential for "${project}": ${(e as Error).message}`));
   };
@@ -1066,6 +1071,20 @@ if (!cfg.cellMode) {
     machines.post(mid, { type: 'project_assign', project, token, ...keep });
     projects.setMachine(project, mid, keep);
     console.log(`w11546: ${mid} has a new credential for "${project}", with the share it had (cap ${was.cap}, reserve ${was.reserve})`);
+  };
+  // w11545: a full-profile share being ended goes once the computer says nothing of the project runs there. One assigned
+  // again meanwhile has no `leaving` mark, and stays.
+  machines.onUnassigned = (mid, project) => {
+    if (!cellProxy || !projects.isLeaving(project, mid)) return;
+    void shareTurns
+      .run(`${project} ${mid}`, async () => {
+        if (!projects.isLeaving(project, mid)) return;
+        const cell = projects.cellOf(project);
+        const said = cell ? await revokeCredential(cell, mid) : 'it has no cell to revoke a credential';
+        projects.setMachine(project, mid, null);
+        console.log(`w11545: ${mid} has let "${project}" go once nothing of it ran there: it is no longer assigned; ${said}`);
+      })
+      .catch((e) => console.warn(`w11545: ${mid} let "${project}" go but the hub could not record it: ${(e as Error).message}; it is asked again at its next hello`));
   };
   // w11546: a computer removed from the portal is nobody's, whatever enrols under its name later.
   machines.onRemoved = (mid) => {
@@ -1478,7 +1497,7 @@ agents.reports = reports;
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
-attachments.keepBefore = splitTime(cfg.dataDir);
+attachments.keepBefore = splitAtNow();
 attachments.keep = () => [...reports.attachmentIds(), ...pairPlayerIds(store.work.values(), isOpen)];
 
 /**
@@ -1766,7 +1785,7 @@ const hostHealth = new HostHealthMonitor({
       // The pictures and videos of idle conversations (w2268, server/mediaRetention.ts): only inside data/uploads and the
       // review folder, which the guard above keeps whole, so they get a pass of their own, logged with this one. A dry-run
       // portal can share the real review folder: it removes nothing there.
-      const splitAt = splitTime(cfg.dataDir);
+      const splitAt = splitAtNow();
       const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun, split: splitAt === undefined ? undefined : { at: splitAt, part: (s) => store.split?.(s) ?? false } });
       return withMedia(r, media, opts.dryRun);
     },
@@ -2933,7 +2952,7 @@ function ownerProblem(id: string, mid: string, want: { cap: number; reserve: num
 function shareNow(id: string, mid: string) {
   const all = projects.list().find((p) => p.id === id)?.machines;
   const m = all && Object.hasOwn(all, mid) ? all[mid] : undefined;
-  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}) };
+  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}), ...(m.leaving ? { leaving: true as const } : {}) };
 }
 /** What an owner is told of their project after a change: its computers, never the record's other fields. */
 const projectFor = (a: MachineActor, p: ProjectRecord) => (a.admin ? p : { id: p.id, name: p.name, machines: p.machines ?? {} });
@@ -3123,6 +3142,21 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
         console.log(`w11546: refused ${by} unassigning machine ${mid} from "${id}": ${no}`);
         throw new HttpError(409, no);
       }
+    }
+    // w11545: a full-profile share holds game sandboxes, editors and files not saved yet: its workers finish first, still
+    // linked to their cell, and the share goes at the computer's project_unassigned. Offline, it is asked at its next hello.
+    // Asked a second time of a computer that cannot answer that (offline, or on an older program), it goes at once, below.
+    const share = shareNow(id, mid);
+    if (share?.profile === 'full' && !share.pendingAssign && !share.lapsed && (!share.leaving || machines.fullProfileShared(mid))) {
+      let p: ProjectRecord;
+      try {
+        p = projects.markLeaving(id, mid);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      machines.post(mid, { type: 'project_unassign', project: id }, false);
+      console.log(`w11545: ${by} is unassigning machine ${mid} from "${id}": ${machines.isOnline(mid) ? 'its workers there finish first' : 'it is offline, and is told when it connects'}`);
+      return { project: projectFor(actor, p), leaving: true };
     }
     // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
     machines.post(mid, { type: 'project_unassign', project: id }, false);
@@ -4767,6 +4801,10 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         ledger: (body) => {
           if (!store.peer) return { status: 404, body: { error: 'this ledger has no other half' } };
           const bad = store.peer.take(body);
+          if (!bad && peerSplit) {
+            peerSplit.take((body as { split?: unknown }).split);
+            attachments.keepBefore = splitAtNow();
+          }
           return bad ? { status: 400, body: { error: bad } } : { status: 200, body: store.peer.message(blockerWatch.ownLedger()) };
         },
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
@@ -5178,7 +5216,10 @@ if (cellProxy) {
   setInterval(() => void cellProxy.pollAccountEvents(), 5_000).unref();
   // w11534: the waits between the portal's ledger and Final Factory's: what each asks of the other, and the answers.
   const peer = store.peer;
-  if (peer) setInterval(() => void cellProxy.exchangeLedger(peer, () => blockerWatch.ownLedger()), 5_000).unref();
+  // w11545: the workers in both portals are those of the split: read once
+  let word: SplitWord | undefined;
+  const splitSaid = () => (word ??= splitWord(splitTime(cfg.dataDir), store.split, store.sessions.values()));
+  if (peer) setInterval(() => void cellProxy.exchangeLedger(peer, () => blockerWatch.ownLedger(), splitSaid), 5_000).unref();
 }
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();

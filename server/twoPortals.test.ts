@@ -12,17 +12,7 @@ import path from 'node:path';
 import { Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
-const HANDOVER = "needs w11545's hand-over between the two daemons";
-const NOBODY = 'no change for it yet';
-const OPEN: Record<string, string> = {
-  "the main portal's clean-up keeps the cached builds of both portals' workers": HANDOVER,
-  "the second portal starts no editor past the computer's limit while the main portal's runs": HANDOVER,
-  "the main portal starts no editor past the computer's limit while the second portal's runs": HANDOVER,
-  "a disconnect waits for the second portal's worker's turn to end, and leaves its folder": HANDOVER,
-  "the computer's number of FFU slots holds for both portals' workers together": NOBODY,
-  "a computer drained for agents takes no new worker of the second portal, and its CI runners' setting stands": NOBODY,
-  "low space holds new workers of both portals, and removes nothing by itself": NOBODY,
-};
+const OPEN: Record<string, string> = {};
 
 type Sub = (name: string, fn: () => Promise<void>) => Promise<void>;
 /** One computer for the cases in `fn`, each a subtest, one after another. */

@@ -14,6 +14,7 @@ import type { Auth } from './auth.ts';
 import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
 import { clientAddress } from './clientAddress.ts';
 import type { OwnLedger, PeerLedger } from './peerLedger.ts';
+import type { SplitWord } from './splitWorkers.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
 import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
 import type { Notice } from './notify.ts';
@@ -1029,10 +1030,10 @@ export class CellProxy {
    * w11534: one exchange between the hub's ledger and the Final Factory cell's (server/peerLedger.ts), with no other cell:
    * their ids are their own. A cell that is down, or of a release without the call, leaves its requests not read here.
    */
-  exchangeLedger(peer: PeerLedger, own: () => OwnLedger): Promise<void> {
+  exchangeLedger(peer: PeerLedger, own: () => OwnLedger, /** w11545: the workers in both portals (server/splitWorkers.ts). */ split?: () => SplitWord): Promise<void> {
     return this.poll('ledger', async (cell) => {
       if (cell.id !== 'final-factory') return undefined;
-      const r = await this.call(cell, 'POST', '/internal/ledger', peer.message(own()), true);
+      const r = await this.call(cell, 'POST', '/internal/ledger', { ...peer.message(own()), ...(split ? { split: split() } : {}) }, true);
       if (r.status !== 200) {
         peer.failed(r.status === 404 ? 'its release has no such call yet' : r.status ? `it answered ${r.status}` : 'it is unreachable');
         return `POST /internal/ledger failed (${r.status || 'unreachable'})`;

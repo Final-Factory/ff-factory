@@ -3290,7 +3290,8 @@ export async function planInstallLeftovers(o: {
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
-    if (ids.some((id) => open.has(id))) continue;
+    // w11545: nor while the ledger's word is missing, as when another daemon on this root has not given its portal's
+    if (ids.some((id) => open.has(id) || !ctx)) continue;
     const unsure = ids.filter((id) => !closedHere.has(id));
     if (unsure.length) {
       if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);

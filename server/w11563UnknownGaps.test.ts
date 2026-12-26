@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
+import { peerView, type PeerView } from '../machine/sharedRoot.ts';
 import { SandboxWorkers, onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
 import { fenced } from '../machine/fencedTestKit.ts';
 import { guardFiles } from './fenceGuard.ts';
@@ -65,6 +66,7 @@ interface Sent {
   list?: { id: string; kept?: string }[];
 }
 interface Inner {
+  rootPeers: { view: () => PeerView | undefined };
   onMessage(m: unknown): void;
   send(m: Sent): void;
   out(m: Sent): void;
@@ -784,4 +786,23 @@ test("a project's fenced daemon, which opens no file for writing where its runs 
   alive = false;
   assert.equal(await mine.alone('agent1', async () => 'taken over'), 'taken over', "a dead daemon's claim");
   assert.equal(fs.existsSync(claim), false);
+});
+
+test("w11563: a game sandbox only the other daemon on this computer lists is cleaned only when every worker noted there is known", async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  i.pool.list = () => [];
+  i.rootPeers.view = () => ({ ...peerView([]), known: new Set([OTHER]), pool: [{ id: 'slot1', path: dir, ready: true, editorRunning: false }] });
+  const out = path.join(dir, 'Builds', 'w100-player');
+  const why = () => neverDelete(out, { ...i.cleanupGuard(), keep: [] });
+  writeWorkers(dir, [KNOWN, OTHER]);
+  assert.equal(why(), undefined, 'the control: each is known to one of the two portals');
+  assert.equal(judgeSandbox('slot1', i.cleanupFacts()).verdict, 'delete', 'the control');
+  const third = '33333333-3333-4333-8333-333333333333';
+  writeWorkers(dir, [KNOWN, third]);
+  assert.match(why() ?? '', new RegExp(third));
+  assert.equal(judgeSandbox('slot1', i.cleanupFacts()).verdict, 'keep');
+  fs.rmSync(path.join(root, 'sandboxes', '.ff-workers'), { recursive: true });
+  assert.match(why() ?? '', /nobody has a record of/);
 });
