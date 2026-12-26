@@ -189,7 +189,7 @@ import { unknownWorkerWhy } from '../server/knownWorker.ts';
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
+import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, readRunnerTemps, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
 import { McpEditorList } from './mcpEditorList.ts';
 import { takeListings } from './procListings.ts';
@@ -2357,7 +2357,7 @@ export class Daemon {
       cfg.root && !poolDeps
         ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
             // w11487: of a CI job only what it may still grow by is reserved, and a paused build is not growing
-            ciJobs: new CiJobMemory({ stateFile: path.join(appDirOfConfig(cfg), 'ci-job-memory.json'), now: () => Date.now(), memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) }),
+            ciJobs: new CiJobMemory({ stateFile: path.join(appDirOfConfig(cfg), 'ci-job-memory.json'), now: () => Date.now(), memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line), ...(platform === 'win32' ? { runnerTemps: readRunnerTemps } : {}) }),
             peers: () => this.peerDaemons(),
             paused: () => new Set(this.benchQuiet?.pausedNow().map((p) => p.pid)),
             files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
