@@ -99,6 +99,7 @@ import { quietChatOn } from '../shared/quietTurns.ts';
 import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
 import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
+import { NO_COMPUTERS_FILE, NoComputersAlert } from './noComputersAlert.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
@@ -1913,6 +1914,33 @@ const cellDown = cellProxy
             // the orchestrator is not there; the notification still went out
           }
         }
+      },
+    })
+  : undefined;
+// A project's own portal with no computer connected, told to its owners and the admins (server/noComputersAlert.ts, w11545).
+const noComputersFile = path.join(cfg.dataDir, NO_COMPUTERS_FILE);
+const noComputers = cellProxy
+  ? new NoComputersAlert({
+      now: () => Date.now(),
+      load: () => {
+        try {
+          return JSON.parse(fs.readFileSync(noComputersFile, 'utf8'));
+        } catch {
+          return undefined;
+        }
+      },
+      save: (v) => {
+        try {
+          writeJsonDurable(noComputersFile, v);
+        } catch (e) {
+          console.warn(`no computers alert: could not write ${NO_COMPUTERS_FILE}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      },
+      report: (project, title, body) => {
+        console.log(`no computers alert: ${title}: ${body}`);
+        if (isDryRun) return;
+        const owners = cellProxy.peopleOf(project).filter((u) => u.role === 'owner').map((u) => u.userId);
+        notifier.host(title, body, [...new Set([...auth.admins(), ...owners])]);
       },
     })
   : undefined;
@@ -4885,6 +4913,15 @@ function applyCellSettings(s: CellSettings) {
     console.log(`cell mode: the hub set this project's settings (${s.publicUrl ?? 'no publicUrl'})`);
   }
   if (s.publicUrl) cfg.publicUrl = s.publicUrl;
+  noteProjectLinks(s);
+}
+/** w11545: each computer's record says where it stands with this project, so an unconnected one is not just "offline". */
+function noteProjectLinks(s: CellSettings) {
+  if (!s.machines) return;
+  for (const m of store.machines.values()) {
+    const link = Object.hasOwn(s.machines, m.id) ? s.machines[m.id] : 'none';
+    if (m.projectLink !== link) store.putMachine({ ...m, projectLink: link });
+  }
 }
 if (cellIdentity) {
   // The settings the hub sent last, until it sends them again.
@@ -4892,6 +4929,7 @@ if (cellIdentity) {
   if (kept !== undefined) cellSettingsKept = `${JSON.stringify(kept, null, 2)}\n`;
   const s = kept === undefined ? undefined : checkCellSettings(cellIdentity.project, kept);
   if (s && typeof s !== 'string' && s.publicUrl) cfg.publicUrl = s.publicUrl;
+  if (s && typeof s !== 'string') noteProjectLinks(s);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -5208,6 +5246,7 @@ if (cellProxy) {
   const pollBadges = () =>
     cellProxy.pollBadges().then(() => {
       cellDown?.tick(watchedCells());
+      noComputers?.tick(projects.cells().flatMap((c) => projects.list().filter((x) => x.id === c.id && !x.archived)));
       providers.homePolled();
     });
   // Sockets whose grant went another way (a login deleted from the command line) close within 15 s; each cell hears its
