@@ -781,7 +781,7 @@ test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SES
       strictEnvOf: strictRead,
       inspect: (pids: number[]) => realInspect('win32')(pids),
       ciMarks: ciRead,
-      kill: async (pid: number, sig: NodeJS.Signals) => {
+      kill: async (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
         // Hard guard: this test must NEVER signal any process it did not spawn.
         assert.ok(owned.has(pid), `refusing to signal non-test pid ${pid}`);
         signalled.push(`${sig} ${pid}`);
