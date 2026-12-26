@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, SLOT_HOMES_CHILD, slotProjectsLinked } from '../server/claudeHome.ts';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
+import { FENCE_READ_ALLOW, codeReadBack, fenceRootReadBack } from '../server/daemonReads.ts';
 import { openChildren } from './lowIntegrity.ts';
 import { sharedLockParents } from './sharedLockPaths.ts';
 import { STORE_CHILD } from './storeLock.ts';
@@ -101,7 +101,7 @@ export function readLockArgs(p: { root: string; appDir?: string; codeAppDir?: st
   const app = p.appDir ? path.resolve(p.appDir) : path.join(root, 'daemon');
   const codeApp = p.codeAppDir ? path.resolve(p.codeAppDir) : undefined;
   const closed = [...new Set([app, path.join(root, 'daemon'), path.join(root, 'secrets'), path.join(root, 'root.json'), ...DAEMON_ONLY_CHILDREN.map((c) => path.join(root, c)), ...(p.noRead ?? [])])];
-  const codeBack = codeApp && codeApp !== app ? [path.join(codeApp, 'app'), path.join(codeApp, 'code')] : [];
+  const codeBack = codeApp && codeApp !== app ? codeReadBack(codeApp) : [];
   const back = [...FENCE_READ_ALLOW.map((a) => path.join(app, a)), ...codeBack, ...fenceRootReadBack(root), ...(p.read ?? [])];
   return [...closed.flatMap((c) => ['--no-read', c]), ...back.flatMap((b) => ['--read', b])];
 }

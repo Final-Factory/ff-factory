@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
 import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
+import { readChildFence } from './childDaemons.ts';
 import { rpcAvailable, rpcCall, type RpcHandler } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -399,8 +400,12 @@ export function trustedPython(o: {
   const exists = o.exists ?? isFileOnDisk;
   if (!host.FF_PYTHON) {
     // w6899 (Windows), w6923 (Mac and Linux: tools.sh places python-build-standalone's build there).
-    const own = daemonOwnPythonPath(o.appDir, platform, P.join);
-    if (exists(own)) return { python: own, env };
+    // w11595: a project's daemon has none of its own: the main install's, in the folder that install names in its fence.json.
+    const main = readChildFence(o.appDir)?.codeAppDir;
+    for (const dir of main ? [o.appDir, main] : [o.appDir]) {
+      const own = daemonOwnPythonPath(dir, platform, P.join);
+      if (exists(own)) return { python: own, env };
+    }
   }
   const skipped: string[] = [];
   const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);

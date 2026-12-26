@@ -265,6 +265,12 @@ attachment is written, always hold. The table is what `on` gives:
   `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
   `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
   Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
+- **A child runs the main install's pinned tools** (w11595), light or full, and places none of its own: Rust, node, the
+  agents' Python, uv, gh, agy, ShellCheck, gitleaks and git-lfs. On Windows they are under the main root's `tools`; on macOS and
+  Linux in the main daemon's folder, where the workers' read fence gives back `app`, `code` and exactly the pinned tool folders
+  (`codeReadBack`, server/daemonReads.ts), read only. The child's log says `project tools (w11595): ready: ...` or `NOT READY: ...`,
+  and list_machines shows a NOT READY line while one is missing. The agents' Git on Windows is not shared with a light child: it
+  uses the computer's own.
 - **A full-profile child uses the main daemon's fence** (w11579). It shares its parent's root and owns the computer's game
   sandboxes, so there is no smaller root to fence it to: its sandbox workers get the fence the main daemon's own get, with the
   same locks on the main clone, the shared caches, `players`, `seed` and `tools`. It starts none until the main daemon has said,

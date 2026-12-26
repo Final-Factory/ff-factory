@@ -6,7 +6,7 @@ import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, 
 import { agentOthersLine } from './machineCensus.ts';
 import { capacityOf } from './computerCapacity.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
-import { baselineDrift, driftLine, pinnedToolsLine, portalSettings } from '../shared/machineBaseline.ts';
+import { baselineDrift, driftLine, pinnedToolsLine, projectToolsLine, portalSettings } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
 import { devDriveDefenderLine, helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
@@ -12254,6 +12254,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
+      // w11595: always shown, not only in detail: work placed there would have no compiler or run the computer's own versions.
+      ...(projectToolsLine(m.info?.baseline?.flags) ? [`  ${projectToolsLine(m.info?.baseline?.flags)}`] : []),
       // w10887: the setup lines below are most of a machine's text and place no work: detail prints them, else their names.
       ...(detail ? [] : this.setupNote(m)),
       // w6603: where it differs from the other machines of its OS (warn only).

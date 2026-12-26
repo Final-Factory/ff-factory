@@ -76,22 +76,30 @@ export const pinnedAgentPythonReady = (root: string, version: string = DAEMON_PY
 
 /**
  * The folder the daemon puts on agents' PATH for the agents' python: Windows `<root>\tools\python` when its stamp checks, Mac
- * and Linux `<appDir>/agent-python-<version>/bin` when bin/python3 is a file; else undefined, and `why` says why. Never throws.
+ * and Linux `<appDir>/agent-python-<version>/bin` when bin/python3 is a file; else the main install's own (`parentRoot`,
+ * `parentAppDir`: a project's daemon, w11595); else undefined, and `why` says why. Never throws.
  */
 export function pinnedAgentPython(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: { parentRoot?: string; parentAppDir?: string; ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
 ): string | undefined {
   const no = (why: string) => {
     d.why?.(why);
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedAgentPythonReady(x)))(root);
-    return r.ok ? agentPythonDir(root) : no(r.why);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedAgentPythonReady(x));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) return agentPythonDir(rRoot);
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no agents' python for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => {
@@ -101,8 +109,14 @@ export function pinnedAgentPython(
       return false;
     }
   });
-  const bin = path.join(appDir, AGENT_PYTHON_FOLDER, 'bin');
-  return isFile(path.join(bin, 'python3')) ? bin : no(`no file at ${path.join(bin, 'python3')}`);
+  let last = '';
+  for (const dir of [appDir, d.parentAppDir]) {
+    if (!dir) continue;
+    const bin = path.join(dir, AGENT_PYTHON_FOLDER, 'bin');
+    last = path.join(bin, 'python3');
+    if (isFile(last)) return bin;
+  }
+  return no(`no file at ${last}`);
 }
 
 /**
