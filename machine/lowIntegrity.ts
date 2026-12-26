@@ -675,16 +675,19 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
 
 /**
  * w11555: `<root>/tools` and what the daemon keeps in it, as far as Low workers can still change it: a link, or a label below
- * Medium (or unread) after labelling. A light child's daemon works there outside the fence, so it starts no run with one left.
+ * Medium (or one this cannot read, as on a Windows in another language) after labelling. A light child's daemon works there
+ * outside the fence, so it starts no run with one left. The sessions' Gits are looked at one by one: one from before the label may be Low of its own.
  */
 export async function openKeptTools(root: string, exec: Exec): Promise<string[]> {
   const tools = path.join(root, 'tools');
   const open: string[] = [];
-  for (const p of [tools, ...[...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(tools, c))]) {
+  const gits = path.join(tools, 'git-session');
+  const sessions = fs.lstatSync(gits, { throwIfNoEntry: false })?.isDirectory() ? fs.readdirSync(gits).map((n) => path.join(gits, n)) : [];
+  for (const p of [tools, ...[...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(tools, c)), ...sessions]) {
     const st = fs.lstatSync(p, { throwIfNoEntry: false });
     if (!st) continue;
     const now = st.isSymbolicLink() ? undefined : await exec('icacls', [p], { timeoutMs: 60_000 });
-    if (now?.code !== 0 || isLabelledBelowMedium(now.stdout)) open.push(p);
+    if (now?.code !== 0 || isLabelledBelowMedium(now.stdout) || (/\(NW\)/.test(now.stdout) && !/Mandatory Label\\(Medium|High|System) /i.test(now.stdout))) open.push(p);
   }
   return open;
 }

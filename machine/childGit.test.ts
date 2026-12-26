@@ -346,6 +346,25 @@ test('the folders Windows keeps Medium in tools are no place the runs write; els
   assert.ok(!at('win32', 'tools') && !at('win32', 'tools/git'), 'the rest of tools is theirs');
 });
 
+test("the Low node's check each minute asks for itself once, and one that fails is tried again", async (t) => {
+  const { Daemon } = await import('./daemon.ts');
+  const d = Object.create(Daemon.prototype) as { gitNode: { copy: string; at: number }; lowCheck(c: string): string | undefined; gitLowNode(): string | undefined };
+  const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  let calls = 0;
+  let works = true;
+  d.lowCheck = (c) => (calls++, assert.equal(d.gitLowNode(), undefined, 'none while it is checked'), works ? `${c}2` : undefined);
+  d.gitNode = { copy: 'n', at: Date.now() - 61_000 };
+  assert.deepEqual([d.gitLowNode(), d.gitLowNode(), calls], ['n2', 'n2', 1]);
+  works = false;
+  d.gitNode.at -= 61_000;
+  assert.deepEqual([d.gitLowNode(), d.gitLowNode(), calls], [undefined, undefined, 2]);
+  works = true;
+  d.gitNode.at -= 61_000;
+  assert.deepEqual([d.gitLowNode(), calls], ['n22', 3]);
+});
+
 test('a link at the name of a tool Windows keeps Medium takes no run folder out of the fence', (t) => {
   const root = path.join(fs.realpathSync.native(tmpDir('w11555-kept-', t)), 'root');
   const runs = path.join(root, 'sandboxes');

@@ -245,10 +245,10 @@ test('openKeptTools names what Low workers could still change of tools: Low, unr
   const root = tmpDir('w11555-tools-');
   const at = (n: string) => path.join(root, 'tools', n);
   assert.deepEqual(await openKeptTools(root, async () => ({ code: 0, stdout: '', stderr: '' })), [], 'nothing there yet');
-  for (const n of ['node', 'low', 'uv', 'git']) fs.mkdirSync(at(n), { recursive: true });
+  for (const n of ['node', 'low', 'uv', 'gh', 'git', 'git-session/old', 'git-session/new']) fs.mkdirSync(at(n), { recursive: true });
   fs.symlinkSync(at('git'), at('shims'), 'junction');
-  const exec: Exec = async (_c, [p]) => ({ code: p === at('uv') ? 5 : 0, stdout: `${p} Mandatory Label\\${p === at('low') || p === at('git') ? 'Low' : 'Medium'} Mandatory Level:(OI)(CI)(NW)`, stderr: '' });
-  assert.deepEqual(await openKeptTools(root, exec), [at('low'), at('uv'), at('shims')]);
+  const exec: Exec = async (_c, [p]) => ({ code: p === at('uv') ? 5 : 0, stdout: `${p} Mandatory Label\\${['low', 'git', 'git-session/old'].some((n) => p === at(n)) ? 'Low' : 'Medium'} Mandatory Level:(OI)(CI)(NW)`.replace(p === at('gh') ? /Mandatory.*Level/ : /$^/, 'Verbindliche Beschriftung\\Niedrige Verbindlichkeitsstufe'), stderr: '' });
+  assert.deepEqual(await openKeptTools(root, exec), [at('low'), at('uv'), at('gh'), at('shims'), at('git-session/old')]);
 });
 
 test("keepRunnerMedium labels a moved runner folder that came in Low Medium, granting Full first when denied, and throws when it stays Low (BEAST's ffu-beast, w7229)", async () => {

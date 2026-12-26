@@ -8800,7 +8800,7 @@ export class Daemon {
         return this.lowFail('not every folder could be labelled Low');
       }
       const openTools = fencesAll(this.cfg) ? await openKeptTools(root, exec) : [];
-      if (openTools.length) return this.lowFail(`Low workers could still change ${openTools.join(', ')}, where this daemon works outside the fence (w11555)`);
+      if (openTools.length) return this.lowFail(`Low workers could still change ${openTools.join(', ')}, where this daemon works outside the fence: remove a link or an old folder there, or label it Medium, and restart the daemon (w11555)`);
       // w5614 (w5764's review): "store lock: on" was logged before the labels; say so when the Medium label did not take.
       const sl = this.storeLock;
       if (sl.locked && sl.gitDir) {
@@ -9420,14 +9420,18 @@ export class Daemon {
   }
 
   /** The Low node a light child's git starts through, hashed again (lowCheck, about 100 ms) at most once a minute. */
-  private gitNode?: { copy: string; at: number };
+  private gitNode?: { copy: string; at: number; bad?: boolean };
   private gitLowNode(): string | undefined {
     if (process.platform !== 'win32' || !this.gitNode) return undefined;
-    if (Date.now() - this.gitNode.at > 60_000) {
-      const copy = this.lowCheck(this.gitNode.copy);
-      this.gitNode = copy ? { copy, at: Date.now() } : undefined;
+    const n = this.gitNode;
+    if (Date.now() - n.at > 60_000) {
+      // Set first: the check's own file work asks for this node again. One that fails is tried again a minute later.
+      n.at = Date.now();
+      n.bad = true;
+      const copy = this.lowCheck(n.copy);
+      if (copy) this.gitNode = { copy, at: Date.now() };
     }
-    return this.gitNode?.copy;
+    return this.gitNode.bad ? undefined : this.gitNode.copy;
   }
 
   /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
