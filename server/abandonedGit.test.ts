@@ -130,6 +130,9 @@ test('w11147: a setting that is not text ends nothing, and a misspelt one is nam
     assert.deepEqual(got, { FF_ABANDONED_GIT: String(v), A: 'b' });
     assert.equal(abandonedGitMode(got.FF_ABANDONED_GIT), 'log');
   }
+  assert.deepEqual(daemonJsonEnv({ FF_ABANDONED_GIT: [], FF_ABANDON_GIT: false }), [['FF_ABANDONED_GIT', 'log'], ['FF_ABANDON_GIT', 'false']]);
+  assert.deepEqual(strayAbandonedGitKeys({ ff_abandoned_git: 'off' }, false), ['ff_abandoned_git']);
+  assert.deepEqual(strayAbandonedGitKeys({ ff_abandoned_git: 'off' }, true), []);
   assert.deepEqual(strayAbandonedGitKeys({ FF_ABANDONED_GITS: 'off', FF_ABANDON_GIT: 'off', FF_ABANDONED_GIT: 'off', FF_ABANDONED_GIT_FILES: 'log' }), ['FF_ABANDONED_GITS', 'FF_ABANDON_GIT']);
 });
 

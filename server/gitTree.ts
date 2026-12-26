@@ -22,10 +22,10 @@ export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABA
 
 /** daemon.json's `env` as it reaches the process: text only, but `FF_ABANDONED_GIT: false` must not be dropped, since unset means end. */
 export const daemonJsonEnv = (env: Record<string, unknown> | undefined): [string, string][] =>
-  Object.entries(env ?? {}).flatMap(([k, v]): [string, string][] => (typeof v === 'string' ? [[k, v]] : /^FF_ABANDONED_GIT/i.test(k) ? [[k, String(v)]] : []));
+  Object.entries(env ?? {}).flatMap(([k, v]): [string, string][] => (typeof v === 'string' ? [[k, v]] : /^FF_ABANDON/i.test(k) ? [[k, String(v) || 'log']] : []));
 
-/** Names that look like these settings and are none: a misspelt off switch leaves the default on. */
-export const strayAbandonedGitKeys = (env: NodeJS.ProcessEnv): string[] => Object.keys(env).filter((k) => /^FF_ABANDON/i.test(k) && !/^FF_ABANDONED_GIT(_FILES)?$/i.test(k));
+/** Names that look like these settings and are none: a misspelt off switch leaves the default on. Only Windows ignores a name's case. */
+export const strayAbandonedGitKeys = (env: NodeJS.ProcessEnv, windows = process.platform === 'win32'): string[] => Object.keys(env).filter((k) => /^FF_ABANDON/i.test(k) && !/^FF_ABANDONED_GIT(_FILES)?$/.test(windows ? k.toUpperCase() : k));
 
 /**
  * The mark of one daemon: its install folder, or the daemon's own folder where two daemons share an install (fullChildConfig), so that
