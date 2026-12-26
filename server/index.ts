@@ -1931,7 +1931,7 @@ const intake = new IntakeManager({
 // w8913 (§4.8): the intake (nightly, FFBox, Discord) and the bug threads are the host's; a cell starts neither.
 if (!projectFeatureSkips('intake')) intake.start();
 // Every bug thread has an owner (w1783, docs/intake.md): an owner's acknowledgement files their request, and the coverage
-// check files every thread nothing owns, for a reviewer. Read from FFBox's stored copy (the portal holds no Discord token;
+// check files each crash, hang or desync thread nothing owns (w11574). Read from FFBox's stored copy (the portal holds no Discord token;
 // FFBox's bug_threads and thread_messages queries); nothing reaches Discord. On unless config intake.bugThreads says off.
 const bugThreads = new BugThreadWatch({
   cfg,

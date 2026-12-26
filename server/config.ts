@@ -138,8 +138,8 @@ export interface IntakeConfig {
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:
    * an owner's reply that a model judges acknowledges the bug files their own approved request, and a coverage check lists
-   * every thread of the last `windowDays` that nothing owns and files, for a reviewer, those that report a crash, a hang or
-   * a desync (`coverage.file: false` files none); the rest are left for lothsahn (w11574). `channels`: aliases from the ffbox config
+   * every thread of the last `windowDays` that nothing owns and files those that report a crash, a hang or a desync, approved
+   * under `ffbox.crash` and `ffbox.desync`'s daily counts (`coverage.file: false` files none); the rest are left for lothsahn (w11574). `channels`: aliases from the ffbox config
    * (default bug_reports and dev_bug_reports). `owners`: { "<discord id>": "<login>" }, added to intake.discord.trusted's
    * ben and lothsahn and the ffbox config's operators. `judgeModel` default "haiku".
    */

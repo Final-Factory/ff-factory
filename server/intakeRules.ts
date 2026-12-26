@@ -462,6 +462,18 @@ export function stopWaits(r: Pick<BugReport, 'title' | 'text'>): boolean {
   return matches(STEER, text).length > 0 || matches(RISK, text).includes('money') || matches(DESIGN, text).includes('a wish');
 }
 
+/**
+ * The policy a player's thread goes ahead under when its report says the game crashed, hung or desynced (w11574): worked at
+ * once under that policy and its daily cap. Undefined for every other report, and for one a person reads first (stopWaits).
+ * `how`: how it came, for the reason.
+ */
+export function stopPolicy(r: Pick<BugReport, 'title' | 'text'>, how: string): { policy: 'crash' | 'desync'; triage: WorkTriage } | undefined {
+  const stop = stopWaits(r) ? undefined : gameStop(r);
+  if (!stop) return undefined;
+  const policy = stop === 'a desync' ? 'desync' : 'crash';
+  return { policy, triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, ${how}: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
+}
+
 type AutoApproveRule = Parameters<typeof autoApproveProblem>[1];
 
 /**
@@ -829,6 +841,9 @@ export function ownApprovalCount(c: WorkTriage['class'] | undefined): string {
   return c === 'ffbox-desync' || c === 'ffbox-crash' ? c : '';
 }
 
+/** The sources whose crash, hang and desync approvals share those two counts: FFBox's, and a player's own thread (w11574). */
+export const POLICY_KINDS: readonly WorkSourceKind[] = ['ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'discord-bug'];
+
 /** The overlap check's title-only match (work.ts overlapOf): for crash requests it says nothing (CRASH_PEERS_RULE). */
 export const titleOnly = (o: { why: string }): boolean => o.why === 'similar title';
 
@@ -971,8 +986,12 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
             '',
             `When the fix is on master (or it turns out to be a misunderstanding, a duplicate or already fixed): reply in the thread (open with the reporter's @-mention, a sentence or two), then close it (\`ffdiscord close ${s.threadId}\`). A design question is not answered in the thread beyond "logged, thanks".`,
           ]),
+      ...(w.triage?.class === 'ffbox-desync' ? ['', DESYNC_PR_POLICY] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? ['', CRASH_FIX_POLICY] : []),
       '',
       END_RULES,
+      ...(w.triage?.class === 'ffbox-desync' ? [DESYNC_END_RULE] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? [CRASH_END_RULE] : []),
     ].join('\n');
   }
   if (s.kind === 'discord-request') {

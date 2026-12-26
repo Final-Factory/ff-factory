@@ -3,7 +3,7 @@
 // FFBox's host posts it to POST /api/intake/ffbox with a key scoped to that endpoint alone. This is the check of that
 // body and what it becomes in the ledger. Pure: server/intake.ts files it.
 import { z } from 'zod';
-import { classifyBug, cleanBlock, cleanLine, gameStop, quoteUntrusted, stopWaits } from './intakeRules.ts';
+import { classifyBug, cleanBlock, cleanLine, quoteUntrusted, stopPolicy } from './intakeRules.ts';
 import { DiagnosisSchema, type Diagnosis } from './diagnosisRules.ts';
 import { HandoffSchema, type Handoff } from './reportRules.ts';
 import { MAX_ATTACHMENTS } from '../shared/attachments.ts';
@@ -82,11 +82,7 @@ export function escalationTriage(e: Escalation): WorkTriage {
  */
 export function escalationStop(e: Escalation): { triage: WorkTriage; policy: 'crash' | 'desync' } | undefined {
   if (e.kind !== 'bug') return undefined;
-  const words = { title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000) };
-  const stop = stopWaits(words) ? undefined : gameStop(words);
-  if (!stop) return undefined;
-  const policy = stop === 'a desync' ? 'desync' : 'crash';
-  return { policy, triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, passed on by Max: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
+  return stopPolicy({ title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000) }, 'passed on by Max');
 }
 
 export function escalationTitle(e: Escalation): string {

@@ -15,8 +15,8 @@ threads by default, and the ledger check both ways (provider protocol 2) is buil
   reports a merged fix there. The intake never files a player's new thread from them, whatever config.json says, and no
   worker posts in or closes their threads; a worker that fixes one adds `Discord: <thread url>` to its PR
   ([below](#ffbox-owns-bug-reports)). Since w1783 **every thread there has an owner**: an owner's reply that acknowledges
-  the bug files their own approved request, and an hourly check files, for a reviewer, each thread nothing owns that
-  reports a crash, a hang or a desync; every other one is left for lothsahn to read (w11574). Both are read-only ([below](#every-bug-thread-has-an-owner)).
+  the bug files their own approved request, and an hourly check files each thread nothing owns that
+  reports a crash, a hang or a desync, and it goes ahead by itself; every other one is left for lothsahn to read (w11574). Both are read-only ([below](#every-bug-thread-has-an-owner)).
 - **Players do not steer the game** (Lothsahn's rule). Fixed code classifies each report: an **obvious bug** (a clear
   defect, a game version, no design ask) or not. Only a **crash, a hang or a desync** is worked without a person
   (lothsahn, 2026-12-26, w11574; [below](#only-a-crash-a-hang-or-a-desync-goes-ahead-by-itself)). Everything else
@@ -110,7 +110,7 @@ text; only the owner's message decides. What a yes becomes:
 |---|---|
 | an open, approved request (its source, a thread merged into it, its `subjects` or listed `scope.threads`) | nothing filed and nothing judged: a second reply never duplicates it (`owned`) |
 | a request that is done, a sweep only for a thread its merged PR names in a `Discord:` line (w2844, `deliveredThread`) | nothing filed (`owned`) |
-| a request waiting for a reviewer (one the coverage check filed) | approved in the owner's name (`approved`) |
+| a request waiting for a reviewer (such as one the coverage check left for a person) | approved in the owner's name (`approved`) |
 | nothing, but the ledger check's high band matches an open request by meaning | the thread joins it as a subject (`joined`) |
 | nothing | filed at once as the owner's own request, approved by that owner (`approval.by`), triage `person`, source `discord-bug` with the thread, so the worker gets the FFBox-owned channel's rules (`filed`) |
 
@@ -128,15 +128,18 @@ first miss happened. A finished sweep that lists a thread still owns it here (w2
 decision, so the check does not send it back for review; an owner's acknowledgement there, a dev request and FFBox's
 `board_check` treat that sweep as done only for a thread its merged PR fixed. An unowned thread whose
 title or first post says the game crashed, hung or desynced (`gameStop`, [below](#only-a-crash-a-hang-or-a-desync-goes-ahead-by-itself))
-is filed once through the intake for the system payer, `needs-human`, so it
-waits on the Waiting on input tab for a reviewer to approve (a fix) or decline with why (not a bug, a feature request,
-already fixed); the reason names which of the three it is. **Every other unowned thread files nothing and shows no card**: lothsahn
+is filed once through the intake for the system payer and **goes ahead by itself** (`stopPolicy`), under the crash-fix
+or the desync PR policy and its daily count, shared with FFBox's own crash and desync requests (`POLICY_KINDS`). It
+waits for a reviewer, `needs-human`, when its report touches money, wishes for a change to the game or argues its own
+approval (`stopWaits`), when that policy is off, or when an FFBox conversation on it is blocked or left a fix branch
+with no PR; past the daily count it waits too. **While FFBox has a turn running or queued on the thread, nothing is
+filed**: the next pass looks again (`ffboxOnThread`). Once it is filed, FFBox's `board_check` finds the request. **Every other unowned thread files nothing and shows no card**: lothsahn
 reads those by hand and sends over the ones to fix (lothsahn, 2026-12-26: "don't auto process bug reports. I review those
 manually"). It is read once, then listed each pass from the record (`covLeft` in `bug-threads.json`). A thread the check filed counts as owned from then on,
-and an owner's acknowledgement there approves it. At most `coverage.perDay` (15) a day, inside `workLimits.intake`; with
+and an owner's acknowledgement there approves one that waits. At most `coverage.perDay` (15) a day, inside `workLimits.intake`; with
 the game repo's PRs unreadable it files nothing that pass. Each pass logs `bug threads: coverage since <day>: N
-thread(s), M owned, K unowned, F filed, L left for lothsahn` and one `bug threads: unowned: …` line per thread, with
-`filed as w…` or `left for lothsahn` (`portal_logs` grep "bug threads").
+thread(s), M owned, K unowned, F filed, L left for lothsahn` (and `, B with FFBox now`) and one `bug threads: unowned: …` line per thread, with
+`filed as w…`, `left for lothsahn` or the FFBox conversation working on it (`portal_logs` grep "bug threads").
 This replaces the orchestrators' hourly bug-thread timers.
 
 Why here and not in FFBox: FFBox's listener sees an operator's plain reply but declines it at the engage gate
@@ -369,7 +372,7 @@ A hang is worked like a crash. The desync PR policy above and the Discord thread
   - **verdict `NOT-A-BUG`, no PR** (w1822's shape): no game worker. The dispatcher reads FFBox's reason in the brief
     and, when it holds, closes the request with `decide_work done` and that reason.
 - **Its own daily count**: at most `intake.ffbox.crash.maxPerDay` a day (default 10), apart from
-  `intake.ffbox.autoApprove` and from the desync policy's count (`ownApprovalCount`); past it, it waits for a reviewer,
+  `intake.ffbox.autoApprove` and from the desync policy's count (`ownApprovalCount`), and counting the crash and hang threads the coverage check files; past it, it waits for a reviewer,
   still under the policy. The FFBox daily cap, `workLimits.intake` and the duplicate checks (the same conversation or
   keys; a diagnosis joins a request already holding its report, PR or branch) apply as to any intake item.
   `intake.ffbox.crash.enabled: false` gives it the usual triage again.

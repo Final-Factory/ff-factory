@@ -67,7 +67,7 @@ import {
   type PoolEntry,
   type TextRead,
 } from './work.ts';
-import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
+import { POLICY_KINDS, autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
@@ -11771,11 +11771,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         : autoApproveProblem(
             this.store.work.values(),
             f.autoApprove,
-            f.kinds,
+            ownApprovalCount(f.triage.class) ? POLICY_KINDS : f.kinds,
             now.getTime(),
             inFlight ? `${inFlight.ref} "${clip(inFlight.title, 60)}"` : undefined,
             // The desync PR policy's and the crash-fix policy's daily counts are their own, apart from the source's
-            // auto-approve and each other's (w358, w1827).
+            // auto-approve and each other's (w358, w1827), and one count whichever source they came from (w11574).
             (x) => ownApprovalCount(x.triage?.class) === ownApprovalCount(f.triage.class),
           );
     w.approval = why ? { state: 'pending', why } : { state: 'approved', by: f.approved && f.approvedBy ? asRequester(f.approvedBy) : 'auto', at: now.toISOString() };
