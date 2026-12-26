@@ -1,0 +1,164 @@
+/**
+ * w11545: two daemons on one worker root (a full-profile project child and its parent) share the temp root, the game
+ * sandboxes, the FFU slots and the light folders, but each hears only its own portal's requests. Judged on its own facts
+ * alone, each took the other's workers for finished ones and could delete their folders. So each writes what its portal
+ * says holds work here, and judges by both. Fail closed: while the other's facts are missing, old or not from its portal,
+ * nothing here can be shown finished.
+ *
+ * A daemon writes only its OWN facts here, never the merged ones (or a closed request would echo between the two for ever).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SessionOwner } from '../server/resumable.ts';
+import type { StaleContext } from '../server/staleOutput.ts';
+
+export const SHARED_ROOT = {
+  /** How often each daemon writes its facts. */
+  WRITE_MS: 15_000,
+  /** Older than this they may be wrong: the other daemon is stopped, hung or cut off. */
+  MAX_AGE_MS: 90_000,
+  /** How long one read of the other's file answers for. */
+  READ_MS: 1000,
+};
+
+export const sharedRootFactsFile = (appDir: string) => path.join(appDir, 'shared-root-facts.json');
+
+/** What one daemon's portal and its own process table say holds work on the shared root. */
+export interface SharedRootFacts {
+  at: string;
+  project: string;
+  pid: number;
+  /** Linked to its portal and welcomed: its owners are as the portal last said. */
+  connected: boolean;
+  /** Sessions whose process or agent host runs. */
+  live: string[];
+  /** Every session it has an entry or a host folder for. */
+  sessions: string[];
+  /** Sandboxes and light folders a live session works in. */
+  folders: string[];
+  resumable: string[];
+  owners?: Record<string, SessionOwner>;
+  /** When its portal last sent them (ISO). */
+  ownersAt?: string;
+  wakes: [string, number][];
+  mayReturn?: string[];
+  context?: StaleContext;
+}
+
+export interface SharedRootPeer {
+  /** The other daemon's facts file. */
+  file: string;
+  /** It ran here and was unassigned: its last facts hold its workers' folders for good, whatever their age. */
+  retired?: boolean;
+}
+
+export function readSharedRootFacts(file: string): SharedRootFacts | undefined {
+  try {
+    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as SharedRootFacts;
+    const lists = [f?.live, f?.sessions, f?.folders, f?.resumable, f?.wakes];
+    return lists.every(Array.isArray) && Number.isFinite(Date.parse(f.at)) ? f : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Atomic: the other daemon reads whole facts or the last ones. */
+export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(f), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/** What the other daemons on this root hold, as one view. */
+export interface PeerView {
+  /** Why it cannot be said what they hold, or undefined when every one is known. */
+  unknown?: string;
+  /** Not even where its workers work can be said: its word is missing, old, or from before its portal's first. */
+  silent?: string;
+  /** The oldest of the running ones' words, and of what their portals said (ms): a session newer than it may be missing here. */
+  at?: number;
+  ownersAt?: number;
+  live: Set<string>;
+  sessions: Set<string>;
+  /** Lower case. */
+  folders: Set<string>;
+  resumable: Set<string>;
+  owners: Record<string, SessionOwner>;
+  wakes: Map<string, number>;
+  mayReturn: Set<string>;
+  open: Set<string>;
+  closed: Set<string>;
+}
+
+export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
+  const v: PeerView = {
+    live: new Set(),
+    sessions: new Set(),
+    folders: new Set(),
+    resumable: new Set(),
+    owners: {},
+    wakes: new Map(),
+    mayReturn: new Set(),
+    open: new Set(),
+    closed: new Set(),
+  };
+  for (const p of peers) {
+    const f = readSharedRootFacts(p.file);
+    if (!f) {
+      v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
+      v.silent ??= v.unknown;
+      continue;
+    }
+    if (p.retired) {
+      // Its processes are gone, and nobody says any more which of its sessions are done: each keeps its folders. The game
+      // sandboxes they worked in are the parent's again, whose portal saves what a worker left there (w2358).
+      for (const id of [...f.sessions, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(f.mayReturn ?? [])]) {
+        v.sessions.add(id);
+        v.resumable.add(id);
+        v.mayReturn.add(id);
+      }
+      continue;
+    }
+    // What it held last still holds, however old: only "nothing else is held" needs fresh facts.
+    for (const id of f.live) v.live.add(id);
+    for (const id of f.sessions) v.sessions.add(id);
+    for (const id of f.folders) v.folders.add(id.toLowerCase());
+    for (const id of f.resumable) v.resumable.add(id);
+    Object.assign(v.owners, f.owners);
+    for (const [id, at] of f.wakes) v.wakes.set(id, at);
+    for (const id of f.mayReturn ?? []) v.mayReturn.add(id);
+    for (const id of f.context?.open ?? []) v.open.add(id);
+    for (const id of f.context?.closed ?? []) v.closed.add(id);
+    v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));
+    v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
+    const age = now - Date.parse(f.at);
+    if (age > SHARED_ROOT.MAX_AGE_MS || !f.owners) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
+    if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
+    else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
+    else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;
+  }
+  return v;
+}
+
+/** The view, read again at most once a second (one clean-up pass asks for it hundreds of times). */
+export class SharedRootPeers {
+  private memo?: { at: number; key: string; view: PeerView };
+  private readonly peers: () => SharedRootPeer[];
+  private readonly now: () => number;
+
+  constructor(peers: () => SharedRootPeer[], now: () => number = Date.now) {
+    this.peers = peers;
+    this.now = now;
+  }
+
+  /** Undefined: this daemon has its root to itself. */
+  view(): PeerView | undefined {
+    const peers = this.peers();
+    if (!peers.length) return undefined;
+    const now = this.now();
+    const key = peers.map((p) => `${p.file}|${!!p.retired}`).join('\n');
+    if (this.memo?.key !== key || now - this.memo.at >= SHARED_ROOT.READ_MS || now < this.memo.at) this.memo = { at: now, key, view: peerView(peers, now) };
+    return this.memo.view;
+  }
+}

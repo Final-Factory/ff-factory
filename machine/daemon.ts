@@ -299,6 +299,7 @@ import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
+import { SHARED_ROOT, SharedRootPeers, sharedRootFactsFile, writeSharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1061,6 +1062,18 @@ export function trimLogEntry(e: object): Record<string, unknown> {
 
 export const cleanupConfigFile = (appDir: string) => path.join(appDir, 'cleanup.json');
 /** The ledger facts a clean-up worker's `ff-leftovers folders` judges its deletes by (server/cleanupFolders.ts, w1379). */
+/** w11545: how long the full-profile child holds its starts after a Dev Drive grow last asked for it (the guard looks each minute). */
+const GROW_ASK_MS = 3 * 60_000;
+
+/** w11545: whether an agent host runs in `hostsRoot`; one that cannot be read counts as running. */
+function liveHosts(hostsRoot: string): boolean {
+  try {
+    return hostFolders(hostsRoot).some((h) => !!h.record?.pid && pidAlive(h.record.pid));
+  } catch {
+    return true;
+  }
+}
+
 export const cleanupFactsFile = (appDir: string) => path.join(appDir, 'cleanup-facts.json');
 
 /** How the daemon measures its Mac and reads its login's plan usage; tests pass fakes (no CLI, no tools). */
@@ -1359,7 +1372,7 @@ export class Daemon {
   private benchWritten = '';
   private benchRaised = '';
   /** The pending wake_me check-ins of this machine's sessions (ms), as the portal last said (welcome, `resumable`; w1196). */
-  private wakes = new Map<string, number>();
+  private wakesOwn = new Map<string, number>();
   /** w10895: what deleted light folders left under the worker root (machine/slotLeavings.ts), and what of it stays. */
   private leavings?: SlotLeavings;
   private leavingsKept: Leaving[] = [];
@@ -1496,13 +1509,13 @@ export class Daemon {
    * Sessions here that a request still waits for, as the portal last said (welcome, `resumable`; server/resumable.ts, w1097):
    * their temp folders stay while they are stopped. A portal from before w1097 sends none, and the sweep works as before.
    */
-  private resumable = new Set<string>();
+  private resumableOwn = new Set<string>();
   /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
-  private owners?: Record<string, SessionOwner>;
+  private ownersOwn?: Record<string, SessionOwner>;
   /** w11174: sessions that may start again though no request or check-in names them; undefined: this portal does not say. */
-  private mayReturn?: Set<string>;
+  private mayReturnOwn?: Set<string>;
   /** w11194: closed workers that said DONE themselves, told that their temp folder is erased then (server/saidDone.ts); empty: this portal names none. */
-  private saidDone = new Set<string>();
+  private saidDoneOwn = new Set<string>();
   /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
@@ -1539,7 +1552,169 @@ export class Daemon {
     return staleOutputSettings(this.cleanupSettings.staleOutput).rescueRefusals;
   }
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
-  private staleCtx?: StaleContext;
+  private staleCtxOwn?: StaleContext;
+
+  /**
+   * w11545: the daemons that share this worker root (machine/sharedRoot.ts): a full-profile child's parent, and a parent's
+   * full-profile child, now or before. What each says holds a folder here holds it for this daemon too, so every rule below
+   * reads the two together; the setters take this daemon's own portal's word. While the other's word is missing or old,
+   * `owners`, `mayReturn` and `staleCtx` are undefined, as before the portal's welcome: nothing here is judged finished.
+   */
+  private readonly rootPeers = new SharedRootPeers(() => this.sharedRootPeers());
+  private sharedRootPeers(): SharedRootPeer[] {
+    if (this.cfg.parentAdmission) {
+      if (!this.cfg.sharedRoot) return [];
+      const parent = readChildFence(appDirOfConfig(this.cfg))?.codeAppDir;
+      // No fence file: the parent's folder is not known, and a file that cannot be there says "unknown".
+      return [{ file: sharedRootFactsFile(parent ?? path.join(appDirOfConfig(this.cfg), 'no-parent-known')) }];
+    }
+    return this.children?.sharedRootPeers() ?? [];
+  }
+  private get resumable(): Set<string> {
+    const v = this.rootPeers.view();
+    return v ? new Set([...this.resumableOwn, ...v.resumable]) : this.resumableOwn;
+  }
+  private set resumable(x: Set<string>) {
+    this.resumableOwn = x;
+  }
+  private get wakes(): Map<string, number> {
+    const v = this.rootPeers.view();
+    return v ? new Map([...v.wakes, ...this.wakesOwn]) : this.wakesOwn;
+  }
+  private set wakes(x: Map<string, number>) {
+    this.wakesOwn = x;
+  }
+  private get owners(): Record<string, SessionOwner> | undefined {
+    const v = this.rootPeers.view();
+    if (!v || !this.ownersOwn) return this.ownersOwn;
+    return v.unknown ? undefined : { ...v.owners, ...this.ownersOwn };
+  }
+  private set owners(x: Record<string, SessionOwner> | undefined) {
+    this.ownersOwn = x;
+  }
+  private get mayReturn(): Set<string> | undefined {
+    const v = this.rootPeers.view();
+    if (!v || !this.mayReturnOwn) return this.mayReturnOwn;
+    return v.unknown ? undefined : new Set([...this.mayReturnOwn, ...v.mayReturn]);
+  }
+  private set mayReturn(x: Set<string> | undefined) {
+    this.mayReturnOwn = x;
+  }
+  private get saidDone(): Set<string> {
+    const v = this.rootPeers.view();
+    if (!v) return this.saidDoneOwn;
+    return v.unknown ? new Set() : new Set([...this.saidDoneOwn].filter((id) => !this.heldByPeer(id)));
+  }
+  private set saidDone(x: Set<string>) {
+    this.saidDoneOwn = x;
+  }
+  private get staleCtx(): StaleContext | undefined {
+    const v = this.rootPeers.view();
+    if (!v || !this.staleCtxOwn) return this.staleCtxOwn;
+    if (v.unknown) return undefined;
+    const open = new Set([...this.staleCtxOwn.open, ...v.open]);
+    return { at: this.staleCtxOwn.at, open: [...open], closed: [...new Set([...this.staleCtxOwn.closed, ...v.closed])].filter((id) => !open.has(id)) };
+  }
+  private set staleCtx(x: StaleContext | undefined) {
+    this.staleCtxOwn = x;
+  }
+  /** Whether another daemon on this root says session `id` runs, is waited for or may come back. */
+  private heldByPeer(id: string): boolean {
+    const v = this.rootPeers.view();
+    return !!v && (v.live.has(id) || v.resumable.has(id) || !!v.owners[id] || v.wakes.has(id) || v.mayReturn.has(id));
+  }
+
+  /** w11545: an ISO time as the older of this daemon's and the other's: a session newer than it may be missing from the two together. */
+  private olderOf(own: string, peer: number | undefined): string {
+    return peer !== undefined && peer < Date.parse(own) ? new Date(peer).toISOString() : own;
+  }
+
+  /** w11545: why the game sandboxes cannot change hands now: a worker is in one or a request keeps one, or something of theirs runs. */
+  private handoverBlock(): string | undefined {
+    if (!this.welcomed || !this.ownersOwn) return 'the main portal has not said yet which workers its requests are on';
+    const game = new Set(this.pool.list().map((s) => s.id.toLowerCase()));
+    const held = new Map<string, string>();
+    for (const [id, o] of Object.entries(this.ownersOwn)) if (o.sandbox && game.has(o.sandbox.toLowerCase())) held.set(o.sandbox.toLowerCase(), `${o.sandbox} (${o.requests.map((r) => r.id).join(', ') || `worker ${id.slice(0, 8)}`})`);
+    for (const [id, e] of this.entries) if (e.spec?.sandbox && game.has(e.spec.sandbox.toLowerCase()) && this.sessionLiveOwn(id) && !held.has(e.spec.sandbox.toLowerCase())) held.set(e.spec.sandbox.toLowerCase(), `${e.spec.sandbox} (worker ${id.slice(0, 8)})`);
+    for (const l of this.lingeringHosts()) if (l.sandbox && game.has(l.sandbox.toLowerCase()) && !held.has(l.sandbox.toLowerCase())) held.set(l.sandbox.toLowerCase(), `${l.sandbox} (an agent host still closing)`);
+    for (const [id, until] of this.startingIn) if (until > Date.now() && game.has(id) && !held.has(id)) held.set(id, `${id} (a worker starting)`);
+    if (held.size) return `the main portal's workers still hold ${[...held.values()].sort().join(', ')}; each is handed over once its request closes or moves`;
+    if (this.hostOfUnknownFolder()) return 'an agent host runs whose sandbox is not known';
+    if (this.renaming.size) return `sandbox ${[...this.renaming].join(', ')} is being renamed`;
+    const timed = this.timed?.active() ?? [];
+    if (timed.length) return 'a timed run plays or waits here';
+    return this.pool.inFlight();
+  }
+
+  /** w11545: told by its parent that the project is being unassigned here. */
+  private leavingRoot = false;
+  /** w11545: idle workers are stopped (each keeps its files), a turn under way ends first; then nothing of this daemon runs. */
+  private leaveRoot(on: boolean): void {
+    if (on !== this.leavingRoot) log(on ? 'shared root: this project is being unassigned here: no worker starts, and each stops once its turn ends' : 'shared root: this project is assigned here again');
+    this.leavingRoot = on;
+    if (!on) return;
+    const timed = new Set(this.timed?.active() ?? []);
+    for (const [id, e] of this.entries) if (e.s.live && !isMidTurn(e.s.info) && !timed.has(id)) e.s.stop();
+  }
+  private drained(): boolean {
+    return (
+      ![...this.entries.keys()].some((id) => this.sessionLiveOwn(id)) &&
+      ![...this.hostSessions.values()].some((h) => h.live) &&
+      !this.lingeringHosts().length &&
+      !(this.timed?.active().length ?? 0) &&
+      !this.pool.inFlight()
+    );
+  }
+
+  /** w11545: when the Dev Drive's grow last asked the full-profile child to start nothing. */
+  private growAskedAt = 0;
+  private otherGrowHolds(): string | undefined {
+    const owner = this.children?.sandboxOwner();
+    if (!owner) return undefined;
+    // Asked to hold only when it is idle: until then its workers go on starting.
+    if (!this.children!.isFullProfileIdleForGrow()) return `project ${owner} has no worker and no editor in a sandbox`;
+    this.growAskedAt = Date.now();
+    return this.children!.isFullProfileHoldingForGrow() ? undefined : `project ${owner}'s daemon has said that it starts nothing there`;
+  }
+
+  private peerFolders = '';
+  private sharedRootTick(): void {
+    this.writeSharedRootFacts();
+    // The portal places no worker in a light folder the other project's worker is in: told when that changes.
+    const now = this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => l.id).join(' ');
+    if (now === this.peerFolders) return;
+    this.peerFolders = now;
+    this.reportSandboxes();
+  }
+
+  /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
+  private writeSharedRootFacts(): void {
+    if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
+    const hosted = this.hosted ? hostFolders(this.hostsRoot).map((h) => h.sessionId) : [];
+    const sessions = [...new Set([...this.entries.keys(), ...hosted])];
+    const live = sessions.filter((id) => this.sessionLiveOwn(id));
+    const starting = [...this.startingIn].filter(([, until]) => until > Date.now()).map(([id]) => id);
+    const file = sharedRootFactsFile(appDirOfConfig(this.cfg));
+    try {
+      writeSharedRootFacts(file, {
+        at: new Date().toISOString(),
+        project: this.cfg.project ?? 'hub',
+        pid: process.pid,
+        connected: this.ws?.readyState === WebSocket.OPEN && this.welcomed,
+        live,
+        sessions,
+        folders: [...new Set([...live.map((id) => this.entries.get(id)?.spec?.sandbox), ...starting, ...this.lingeringHosts().map((l) => l.sandbox)])].filter((x): x is string => !!x),
+        resumable: [...this.resumableOwn],
+        ...(this.ownersOwn ? { owners: this.ownersOwn, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
+        wakes: [...this.wakesOwn],
+        // A portal too old to say who may come back leaves this out, and the others then judge nothing finished.
+        ...(this.mayReturnOwn ? { mayReturn: [...this.mayReturnOwn] } : {}),
+        ...(this.staleCtxOwn ? { context: this.staleCtxOwn } : {}),
+      });
+    } catch (e) {
+      log(`shared root: could not write ${file}: ${(e as Error).message}`);
+    }
+  }
   /** Each place's Unity MCP status folder, kept holding only its own editor (machine/unityMcp.ts). */
   private readonly mcpScopes = new McpScopes();
   /** w5746: the machine's top-level Unity processes at the last McpScopes look (refreshMcpScopes); undefined: not read yet. */
@@ -1699,15 +1874,27 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
-        reportReply: () => ({
+        reportReply: (project) => ({
           paused: this.pause.current(),
-          devDriveHold: !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
+          // w11545: and from when a grow asked for it, until it has not asked for some looks
+          devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
+          leaving: this.children?.leaving(project) ?? false,
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
         }),
         onFullProfileChange: (active) => {
           log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
-          if (!active) void this.pool.tick();
+          // w11545: with no sandbox in its pool, nothing here can start in one, change it or delete it.
+          if (active) {
+            this.pool.yieldAll(`the game sandboxes of ${cfg.id} are project ${this.children?.sandboxOwner() ?? '?'}'s now`);
+            this.writeSharedRootFacts();
+          } else {
+            this.pool.takeBack();
+            void this.pool.tick();
+          }
+          this.writeCleanupFacts();
         },
+        handoverBlock: () => this.handoverBlock(),
+        hostsRun: (appDir) => liveHosts(path.join(appDir, 'hosts')),
         send: (msg) => this.send(msg),
         log: (line) => log(line),
       });
@@ -1947,7 +2134,7 @@ export class Daemon {
       machineId: cfg.id,
       ...(cfg.root ? { root: cfg.root } : {}),
       scope: cfg.project ?? 'hub',
-      sparedSessions: () => this.parentHubSessions,
+      sparedSessions: () => new Set([...this.parentHubSessions, ...(this.rootPeers.view()?.sessions ?? [])]),
       procs: real ? () => pd.procs() : async () => [],
       envOf: (pids) => readEnvs(platform, pids),
       inspect: realInspect(platform),
@@ -1971,7 +2158,7 @@ export class Daemon {
       holdsTicket: (id) => cfg.root !== undefined && holdsOwnTicket(this.benchTickets(cfg.root), id),
       hostSince: (id) => (this.hosted && /^[\w-]+$/.test(id) ? this.hostSinceCached(id) : undefined),
       liveSandboxes: () => new Set([...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox).map((e) => e.spec!.sandbox!)),
-      ready: () => this.welcomed,
+      ready: () => this.welcomed && !this.rootPeers.view()?.unknown,
       slotRoots,
       tempRoot: () => agentTempRoot(cfg.tempDir),
       mediumTempRoot: () => this.mediumFolders().tempRoot,
@@ -2864,7 +3051,7 @@ export class Daemon {
         folderThere: (id) => this.light.onDisk(id),
         inUse: (id) => this.lightNumberInUse(id),
         blocked: () => (this.hostOfUnknownFolder() ? 'an agent runs here whose folder is not known, so nothing more is judged left over' : undefined),
-        sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)),
+        sessionKept: (short) => [...this.wakes.keys()].some((s) => s.startsWith(short)) || [...this.entries.keys()].some((s) => s.startsWith(short) && this.sessionLive(s)) || this.lingeringHosts().some((l) => l.sessionId.startsWith(short)) || !!this.rootPeers.view()?.unknown || [...(this.rootPeers.view()?.sessions ?? [])].some((s) => s.startsWith(short)),
         remove: (dir) => removeTree(dir, { run: (cmd, args, o) => run(cmd, args, { ...o, timeoutMs: SLOT_REMOVE_TIMEOUT_MS }) }),
       });
     }
@@ -3803,10 +3990,13 @@ export class Daemon {
 
   private cleanupGuard(): CleanupGuard {
     const c = this.cfg;
+    const peer = this.rootPeers.view();
     return {
       keep: [c.repoPath, this.sandboxRoot(), appDirOfConfig(c), this.voice?.v.toolsDir, c.unityEditorRoot, c.unityPath, this.maxEventsFile && path.dirname(this.maxEventsFile), ...(this.currentPool()?.protectedPaths ?? [])].filter((x): x is string => !!x),
       inUse: [
         ...[...this.entries.values()].filter((e) => e.s.live).flatMap((e) => this.sessionTemps(e.s.info.id)),
+        // w11545: the other daemon's running workers on this root
+        ...[...(peer?.live ?? [])].flatMap((id) => this.sessionTemps(id)),
         // Every bash of this user uses it as /tmp, whichever session's folder it was.
         ...[keepGitBashTmp(this.bashTmp, [systemTempDir(), os.tmpdir(), ...this.agentTempRoots()])].filter((x): x is string => !!x),
       ],
@@ -3815,7 +4005,8 @@ export class Daemon {
       ...(this.unlock ? { unlock: this.unlock } : {}),
       openWhole: (dir) => this.openWhole(dir),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
-      resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
+      // w11545: and so before the other daemon's word.
+      resumable: this.welcomed && !peer?.unknown ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
     };
   }
@@ -3827,7 +4018,7 @@ export class Daemon {
   private finishedSessionDirs(): string[] {
     if (!this.welcomed || !this.owners) return [];
     const owners = this.owners;
-    return [...this.resumable].filter((id) => !owners[id] && !this.sessionLive(id)).flatMap((id) => this.sessionTemps(id));
+    return [...this.resumableOwn].filter((id) => !owners[id] && !this.sessionLive(id) && !this.heldByPeer(id)).flatMap((id) => this.sessionTemps(id));
   }
 
   /**
@@ -3941,7 +4132,7 @@ export class Daemon {
 
   /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
-    return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.hostSessions.get(id)?.hostRunning;
+    return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.heldByPeer(id) && !this.hostSessions.get(id)?.hostRunning;
   }
 
   /**
@@ -4121,11 +4312,11 @@ export class Daemon {
     // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
     if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
-    const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
+    const ids = new Map([...this.resumableOwn].filter((id) => !this.heldByPeer(id)).flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
       const id = ids.get(dir);
       // One due back within the half hour would only get them back again.
-      return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
+      return !!id && this.welcomed && this.resumable.has(id) && !this.sessionLive(id) && !this.heldByPeer(id) && (this.wakes.get(id) ?? Infinity) > Date.now() + 30 * 60_000;
     };
     const done = await sweepPausedClones({
       root,
@@ -4223,7 +4414,7 @@ export class Daemon {
    * Skipped while a sandbox's Library is copied from the seed, or any process names it.
    */
   private async trimSeedLibrary(dryRun?: boolean): Promise<void> {
-    if (!this.cfg.root) return;
+    if (!this.cfg.root || !this.gameOwner()) return;
     const seed = seedLibrary(this.cleanupFacts());
     if (!seed) return;
     const procs = await this.procs().catch(() => undefined);
@@ -4285,17 +4476,20 @@ export class Daemon {
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
     const c = this.cfg;
+    const peer = this.rootPeers.view();
     // w3217: a session whose agent host runs counts even with no entry here (one not adopted, or not yet listed).
     const hosted = this.hosted ? hostFolders(this.hostsRoot).map((h) => h.sessionId) : [];
-    const sessionIds = [...new Set([...this.entries.keys(), ...hosted])].filter((id) => this.sessionLive(id));
+    const sessionIds = [...new Set([...this.entries.keys(), ...hosted, ...(peer?.live ?? [])])].filter((id) => this.sessionLive(id));
     return {
-      at: new Date().toISOString(),
-      connected: this.ws?.readyState === WebSocket.OPEN && this.welcomed,
+      at: this.olderOf(new Date().toISOString(), peer?.at),
+      // w11545: and the other daemon on this root is linked too, or its workers' slots and folders would read as nobody's.
+      connected: this.ws?.readyState === WebSocket.OPEN && this.welcomed && !peer?.unknown,
+      ...(peer?.unknown ? { peersUnknown: peer.unknown } : {}),
       ...(c.root ? { root: c.root, tempRoot: agentTempRoot(c.tempDir), ...(this.mediumFolders().tempRoot ? { mediumTempRoot: this.mediumFolders().tempRoot } : {}) } : {}),
       sandboxes: this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })),
       live: sessionIds,
       resumable: [...this.resumable],
-      ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
+      ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.olderOf(this.ownersAt, peer?.ownersAt) } : {}) } : {}),
       ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
@@ -4544,6 +4738,7 @@ export class Daemon {
       // a blocked_on or CI wait's resume) no longer holds it (lothlaptop's 98 to 137 GB grow waited ~8 min, 2026-12-02, for
       // agent1 waiting on CI): the check-in is the portal's and outlives the stop, and a resume its daemon refuses while the
       // drive grows waits in the portal's queue and goes once it is back (server/machines.ts DEV_DRIVE_GROW_REFUSAL).
+      otherHolds: () => this.otherGrowHolds(),
       idleHold: (id: string) => (this.timed?.active().includes(id) ? 'a timed run' : undefined),
       stopIdle: async (id: string) => {
         const e = this.entries.get(id);
@@ -4886,6 +5081,9 @@ export class Daemon {
     if (this.cfg.leftovers !== false) this.timers.push(setInterval(this.timerFn('leftovers.tick', () => void this.leftovers.tick().then(() => this.feedPersonPlay())), 15_000));
     // The ledger facts for a clean-up worker's deletes (w1379): written every 30 s, so a stale file means a daemon that is not running.
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
+    // w11545: also while paused, or the other daemon on this root could judge nothing
+    this.timers.push(setInterval(this.timerFn('writeSharedRootFacts', () => this.sharedRootTick()), SHARED_ROOT.WRITE_MS));
+    this.writeSharedRootFacts();
     if (!this.pause.paused) this.writeCleanupFacts();
     // Agent hosts nobody follows (w799): an orphan is stopped, a gone host's folder removed after a while.
     if (this.hosted) {
@@ -5863,7 +6061,7 @@ export class Daemon {
       // w10659: its light folder delete takes `retire` (refuses what a new clone would lack, answers what the folder held).
       lightRetire: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
-      ...(this.children ? { childDaemons: true, fullProfileChild: true } : {}),
+      ...(this.children ? { childDaemons: true, fullProfileChild: true, fullProfileShared: true } : {}),
       // w10802: this daemon is a child daemon managed and rolled by its parent daemon on the hub.
       ...(this.cfg.parentAdmission ? { childManaged: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
@@ -6367,6 +6565,8 @@ export class Daemon {
     // w5924: the light agent folders ride along, `kind: "light"`; a portal that predates them never asks for one, so finds none.
     const light = this.light.list().map((sb) => {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
+      // w11545: nor is a light folder where the other project's worker is
+      if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
       return here.length ? { ...sb, lingering: here } : sb;
     });
     this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
@@ -7126,6 +7326,7 @@ export class Daemon {
     if (!spec.sandbox) return;
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
     this.startingIn.set(spec.sandbox.toLowerCase(), Date.now() + STARTING_MS);
+    this.writeSharedRootFacts();
     await this.startClones(spec.sandbox);
     const root = this.cfg.root;
     const run: PreparedRun = { at: 0, dirs: new Set() };
@@ -9391,6 +9592,11 @@ export class Daemon {
    * a host runs before the daemon takes it back). A host folder still starting counts while it is fresh.
    */
   private sessionLive(id: string): boolean {
+    return this.sessionLiveOwn(id) || !!this.rootPeers.view()?.live.has(id);
+  }
+
+  /** Of this daemon's own workers alone. */
+  private sessionLiveOwn(id: string): boolean {
     if (this.entries.get(id)?.s.live) return true;
     if (!this.hosted || !/^[\w-]+$/.test(id)) return false;
     const dir = path.join(this.hostsRoot, id);
@@ -9628,7 +9834,7 @@ export class Daemon {
     if (!this.welcomed || !this.owners) return true;
     const lower = id.toLowerCase();
     if ((this.startingIn.get(lower) ?? 0) > Date.now()) return true;
-    if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower)) return true;
+    if (Object.values(this.owners).some((o) => o.sandbox?.toLowerCase() === lower) || this.rootPeers.view()?.folders.has(lower)) return true;
     for (const [sid, e] of this.entries) {
       if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
     }
@@ -9641,7 +9847,7 @@ export class Daemon {
    * to it since `since` (its process may not be up yet).
    */
   private lightBusy(id: string, since: number): number {
-    return this.liveIn(id) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
+    return this.liveIn(id) + (this.peerHoldsFolder(id) ? 1 : 0) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
   }
 
   /**
@@ -9650,11 +9856,18 @@ export class Daemon {
    * resumes under another number.
    */
   private lightNumberInUse(id: string): boolean {
-    if (!this.welcomed) return true;
+    if (!this.welcomed || this.peerHoldsFolder(id)) return true;
     if ((this.startingIn.get(id) ?? 0) > Date.now()) return true;
     if (this.lingeringHosts().some((l) => l.sandbox === id)) return true;
     for (const [sid, e] of this.entries) if (e.spec?.sandbox === id && this.sessionLive(sid)) return true;
     return this.hostOfUnknownFolder();
+  }
+
+  /** w11545: another daemon on this root has a worker in light folder or sandbox `id`, or cannot be asked. */
+  private peerHoldsFolder(id: string): boolean {
+    const v = this.rootPeers.view();
+    const lower = id.toLowerCase();
+    return !!v && (!!v.silent || v.folders.has(lower) || Object.values(v.owners).some((o) => o.sandbox?.toLowerCase() === lower));
   }
 
   private hostOfUnknownFolder(): boolean {
@@ -9767,6 +9980,8 @@ export class Daemon {
       ...(linked ? { linked: true, version: readVersion() } : {}),
       ...(idleForGrow !== undefined ? { idleForGrow } : {}),
       ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
+      ...(this.cfg.sharedRoot && this.parentDevDriveHold ? { holding: true } : {}),
+      ...(this.leavingRoot && this.drained() ? { drained: true } : {}),
     }).then((reply) => {
       if (!reply) {
         if (linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
@@ -9775,6 +9990,7 @@ export class Daemon {
       if (this.cfg.sharedRoot) {
         if (reply.paused) this.pauseStop?.update(reply.paused.paused, reply.paused.detail ?? '');
         if (reply.devDriveHold !== undefined) this.parentDevDriveHold = reply.devDriveHold;
+        this.leaveRoot(reply.leaving === true);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
     });
@@ -9798,6 +10014,16 @@ export class Daemon {
     return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now()) : undefined);
   }
 
+  /** w11545: a folder where the other project's worker is, or a game sandbox that is about to be another project's. */
+  private sharedStartRefusal(sandbox: string, sessionId: string): string | undefined {
+    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${this.rootPeers.view()?.silent ? ` or may be: ${this.rootPeers.view()!.silent}` : ''}`;
+    if (isLightId(sandbox)) return undefined;
+    const waiting = this.children?.waitingForSandboxes();
+    // A worker whose request already keeps this sandbox goes on, so that it can finish and give it up.
+    if (waiting && this.ownersOwn?.[sessionId]?.sandbox?.toLowerCase() !== sandbox.toLowerCase()) return `this machine's game sandboxes are being handed over to project ${waiting}: no new worker of this portal starts in one`;
+    return undefined;
+  }
+
   private localStartRefusal(spec: LaunchSpec, sessionId: string): string | undefined {
     // The worker fence failed its setup or probe (w5555): no sandbox agent starts unfenced on this machine.
     const fenced = spec.sandbox ? this.fence.startGate(true) : undefined;
@@ -9806,6 +10032,9 @@ export class Daemon {
     // disk clean-up request's worker down to DISK_CLEANUP_FLOOR_GB (w3328: the worker sent to free the space was refused by it).
     const gate = spec.sandbox ? this.guard?.blockReason('agent', { diskCleanup: spec.diskCleanup === true }) : undefined;
     if (gate) return gate;
+    if (this.leavingRoot) return 'this project is being unassigned from this machine: no worker starts here';
+    const shared = spec.sandbox ? this.sharedStartRefusal(spec.sandbox, sessionId) : undefined;
+    if (shared) return shared;
     if (spec.sandbox && this.parentDevDriveHold) return 'this machine is growing its Dev Drive (parent hold); send again when it finishes';
     // An old agent host's tree still runs there (w799): the sandbox is not free until it is gone.
     const lingering = lingeringRefusal(spec.sandbox, sessionId, this.lingeringHosts());
@@ -10113,6 +10342,7 @@ export class Daemon {
           this.ownersAt = new Date().toISOString();
         }
         this.ffuQueued = msg.ffuQueued ?? [];
+        this.writeSharedRootFacts();
         this.writeCleanupFacts();
         return;
       case 'welcome': {
@@ -10154,6 +10384,7 @@ export class Daemon {
           this.reportSandboxes();
         }
         this.pool.settle();
+        this.writeSharedRootFacts();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         const known = new Set(msg.sessions.map((s) => s.id));
         let dropped = 0;
@@ -10372,7 +10603,8 @@ export class Daemon {
         // w5924: a light agent folder (an id agent1, agent2, ...): a plain folder, no worktree, no Library, no editor.
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
-          if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
+          if (msg.op !== 'log' && this.peerHoldsFolder(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
+          else if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if (msg.op === 'create') {
             reply(this.dropLightCache(msg.sandbox).then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
           }

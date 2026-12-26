@@ -722,6 +722,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w11545: a project_unassign is carried out: nothing of the project runs here, and its credential can go. */
+  | { type: 'project_unassigned'; project: string }
   /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
   | { type: 'cell_secret_saved'; project: string; ok: boolean; file?: string; why?: string }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */

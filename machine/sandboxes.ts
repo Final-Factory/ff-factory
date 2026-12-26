@@ -611,6 +611,46 @@ export class SandboxPool {
     return !!this.settings;
   }
 
+  /** w11545: why this pool holds no sandbox (another daemon on this root manages them all), or undefined. */
+  private yielded?: string;
+
+  /** w11545: what of this pool still runs, so its sandboxes cannot change hands yet; undefined: nothing. */
+  inFlight(): string | undefined {
+    const ids = [...new Set([...this.provisioning.keys(), ...this.busy, ...this.trimming.keys(), ...this.queuedBoots.keys(), ...this.slotTaken])];
+    if (ids.length) return `sandbox ${ids.join(', ')} is being made, changed or started`;
+    if (this.ticking || this.reseeding || this.converting || this.lfsSweeping || this.seedCopies > 0) return 'the sandboxes are being looked over';
+    return undefined;
+  }
+
+  /**
+   * w11545: another daemon on this root takes every sandbox here over. This one forgets them, its file untouched, so whatever
+   * asks it for one (a start, a delete, an editor, a live view, a bench turn) finds none; the folders and editors stay as they are.
+   */
+  yieldAll(why: string): void {
+    this.yielded = why;
+    this.forget();
+    this.o.onChange();
+  }
+
+  /** w11545: the sandboxes are this daemon's again, as the file now says (the other daemon's last word). */
+  takeBack(): void {
+    if (this.yielded === undefined) return;
+    this.forget();
+    this.yielded = undefined;
+    this.load();
+    this.o.onChange();
+  }
+
+  private forget() {
+    for (const e of this.editors.values()) e.unity.release?.();
+    for (const t of [...this.queuedBoots.values(), ...[...this.bootTickets.values()].map((b) => b.ticket)]) t.release();
+    for (const m of [this.recs, this.unityState, this.bridgeSince, this.launchedAt, this.editors, this.git, this.occupied, this.queuedBoots, this.bootTickets, this.ticketRetryAt, this.stoppedAt, this.idleClosedPids, this.convertSkip, this.convertFailedAt, this.lfsSwept]) m.clear();
+    this.remade.clear();
+    this.pendingTrim.clear();
+    this.looked = false;
+    this.lastGitAt = 0;
+  }
+
   private load() {
     // A damaged file (a hard reset, BEAST's WHEA errors) falls back to its newest good version: read as empty, the pool
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
@@ -639,6 +679,8 @@ export class SandboxPool {
   }
 
   private save() {
+    // The file is the other daemon's now, or its last word waits to be read back (w11545).
+    if (this.yielded !== undefined) return;
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
       // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
@@ -859,6 +901,7 @@ export class SandboxPool {
   }
 
   private need(): SandboxPoolSettings {
+    if (this.yielded !== undefined) throw new Error(this.yielded);
     if (!this.settings) throw new Error('this machine has no sandboxes: give add_machine a sandbox_root (and redeploy)');
     return this.settings;
   }
@@ -2014,7 +2057,7 @@ export class SandboxPool {
    * minutes, the disk guard and the idle-editor stop. Never throws; overlapping calls are dropped.
    */
   async tick(): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || this.yielded !== undefined) return;
     this.ticking = true;
     // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
     try {

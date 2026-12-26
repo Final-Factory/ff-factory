@@ -3277,7 +3277,8 @@ export async function planInstallLeftovers(o: {
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
-    if (ids.some((id) => open.has(id))) continue;
+    // w11545: nor while the ledger's word is missing, as when another daemon on this root has not given its portal's
+    if (ids.some((id) => open.has(id) || !ctx)) continue;
     await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} not open` : ''}`, s.scratchDays * DAY);
   }
 

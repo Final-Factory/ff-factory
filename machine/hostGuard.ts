@@ -92,6 +92,8 @@ export interface MachineGuardPorts {
    * portal's idle release; it resumes at its next message as any stopped worker does. Resolves true once its host is gone.
    */
   stopIdle?(sessionId: string): Promise<boolean>;
+  /** w11545: what another project's daemon on this drive has open there, or undefined once it has nothing and starts nothing until the grow is over. */
+  otherHolds?(): string | undefined;
   /**
    * w5916: these runners' listeners ended in a grow while a person's hold is on (machine/loadRunners.ts): answers true when
    * the hold takes them, to start when it lifts; false (or absent) and the guard starts them again at once.
@@ -320,6 +322,8 @@ export class MachineGuard {
     const onDrive = runners.filter((r) => sameDrive(r.root, this.cfg.sandboxRoot));
     const jobs = onDrive.filter((r) => r.busy);
     if (jobs.length) return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no CI job runs on a runner on the drive; ${jobs.length} runner(s) (${jobs.map((r) => runnerName(r.root)).join(', ')}) run one now`);
+    const other = this.ports.otherHolds?.();
+    if (other) return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once ${other}`);
     // w5906: only now, with nothing else in the way, are the idle agents' hosts stopped; one still up waits for the next look.
     if (idle.length) {
       this.ports.log(`host guard: stopping ${idle.length} idle agent(s) (${idle.map((s) => `${s.id.slice(0, 8)} in ${s.sandboxId}`).join(', ')}) for the Dev Drive grow; each resumes at its next message`);

@@ -173,6 +173,10 @@ export interface ChildReport {
   idleForGrow?: boolean;
   /** w8946: number of live Unity editors owned by this child. */
   unityEditors?: number;
+  /** w11545: it starts nothing in a sandbox now, as the parent's devDriveHold asked. */
+  holding?: boolean;
+  /** w11545: asked to leave (ChildReportReply.leaving), and nothing of it runs here any more: no worker, no agent host, no sandbox work. */
+  drained?: boolean;
 }
 
 /** w8946: parent state returned in POST /report answers so a shared-root child stays in sync with parent pause/grow/sessions. */
@@ -181,6 +185,8 @@ export interface ChildReportReply {
   paused?: { paused: boolean; reason?: string; detail?: string };
   devDriveHold?: boolean;
   hubSessions?: string[];
+  /** w11545: the project is being unassigned: start nothing, let each turn end, end the workers, then report `drained`. */
+  leaving?: boolean;
 }
 
 export interface AdmissionServerDeps {
@@ -247,6 +253,8 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(typeof body.version === 'string' ? { version: body.version.slice(0, 80) } : {}),
           ...(typeof body.idleForGrow === 'boolean' ? { idleForGrow: body.idleForGrow } : {}),
           ...(typeof body.unityEditors === 'number' && Number.isInteger(body.unityEditors) && body.unityEditors >= 0 ? { unityEditors: body.unityEditors } : {}),
+          ...(body.holding === true ? { holding: true } : {}),
+          ...(body.drained === true ? { drained: true } : {}),
         });
         const extra = d.reportReply?.(project) ?? {};
         return reply(200, { ok: true, ...extra });
