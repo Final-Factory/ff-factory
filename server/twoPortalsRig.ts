@@ -1,0 +1,451 @@
+// w11552: what server/twoPortals.test.ts drives: one computer in a scratch folder, its own daemon on the main portal (the hub)
+// and, once connected, a full-profile project daemon on a second portal (the cell), on the same worker folders. The portals are
+// real MachineManagers in the test's process; each daemon is a process of its own (server/twoPortalsDaemon.ts), the project's
+// one started by the real ChildDaemons. The assignment is the hub's own messages (project_assign, project_unassign), with the
+// credential issued as server/cellMachines.ts issues it. Nothing here reads or writes outside the scratch folder.
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import type { WorkItem } from '../shared/types.ts';
+import type { Config } from './config.ts';
+import type { FromDaemon, ToDaemon } from './machineProtocol.ts';
+import type { FakeProgram } from './twoPortalsDaemon.ts';
+import { machineCredential } from './cellMachines.ts';
+import { issueMachineToken, MachineManager, revokeMachineToken } from './machines.ts';
+import { gitSpawnSync } from './safeGit.ts';
+import { SessionManager } from './sessions.ts';
+import { staleContextOf } from './staleOutput.ts';
+import { Store } from './store.ts';
+import { testRepos } from './testMachine.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
+import { childRootOf } from '../machine/childDaemons.ts';
+
+export const MACHINE = 'mx';
+export const PROJECT = 'game';
+const DAEMON = path.join(import.meta.dirname, 'twoPortalsDaemon.ts');
+/** A safety net only, for a hang: no test waits for time to pass, and none measures any. */
+const HANG_MS = 30_000;
+
+export async function until<T>(what: string, cond: () => T | Promise<T>, detail: () => string = () => ''): Promise<NonNullable<T>> {
+  const end = Date.now() + HANG_MS;
+  for (;;) {
+    const r = await cond();
+    if (r) return r;
+    if (Date.now() > end) throw new Error(`never came: ${what}${detail()}`);
+    await new Promise((res) => setTimeout(res, 25));
+  }
+}
+
+type Side = 'hub' | 'cell';
+interface Place {
+  cwd: string;
+  sandbox?: string;
+}
+
+/** One portal: its store, sessions and machine link, and where each of its workers runs. */
+function makePortal(dataDir: string, url: () => string) {
+  const cfg = { dataDir, limits: { maxSessions: 50 }, repo: { url: 'x' }, worker: { effort: 'high' } } as unknown as Config;
+  const store = new Store(dataDir);
+  const sessions = new SessionManager(cfg, store);
+  const mm = new MachineManager(cfg, store, sessions);
+  const places = new Map<string, Place>();
+  mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0 });
+  mm.cleanupContext = () => staleContextOf(store.work.values());
+  mm.hooks = {
+    specFor: (info: { id: string; model?: string }) => {
+      const at = places.get(info.id);
+      if (!at) throw new Error(`no folder for ${info.id}`);
+      return { cwd: at.cwd, ...(at.sandbox ? { sandbox: at.sandbox } : {}), settingSources: [], append: '', strictMcp: true, guard: { id: info.id, ownPath: at.cwd, protectedPaths: [], gameRepos: [] }, model: info.model };
+    },
+    handlersFor: () => ({}),
+  } as unknown as MachineManager['hooks'];
+  return { dataDir, store, sessions, mm, places, url };
+}
+
+export interface Look {
+  pid: number;
+  welcomed: boolean;
+  live: string[];
+  sandboxes: { id: string; path: string; status: string }[];
+  tempRoot: string;
+  holds: { paused?: string; total: number; parentUsed: number };
+  ended: number[];
+  scalesRunners: boolean;
+  watchesDisk: boolean;
+}
+
+export interface Worker {
+  id: string;
+  side: Side;
+  request: string;
+  /** Its temp folder, whether or not it exists. */
+  temp: string;
+}
+
+export interface RigOptions {
+  /** The computer's agent limit (default 6). */
+  limit?: number;
+  maxUnity?: number;
+  /** More of the parent's daemon.json. */
+  config?: Record<string, unknown>;
+}
+
+const OLD = new Date(Date.now() - 10 * 24 * 3600_000);
+
+export class Rig {
+  readonly scratch: string;
+  readonly root: string;
+  readonly childRoot: string;
+  readonly hub: ReturnType<typeof makePortal>;
+  readonly cell: ReturnType<typeof makePortal>;
+  readonly limit: number;
+  private readonly server = http.createServer();
+  private readonly token: string;
+  private readonly origin: string;
+  private parent?: ChildProcess;
+  private share?: { cap: number; reserve: number };
+  private requests = 0;
+  /** The portals answer no daemon while true: a portal that restarts, or a network that is gone. */
+  portalsDown = false;
+
+  private constructor(o: RigOptions, url: string, server: http.Server) {
+    this.server = server;
+    this.limit = o.limit ?? 6;
+    // macOS's temp folder is behind a link; a daemon names its folders by their real path.
+    this.scratch = fs.realpathSync.native(tmpDir('ff2p-'));
+    this.root = path.join(this.scratch, 'ffw');
+    this.childRoot = childRootOf(this.root, PROJECT);
+    for (const d of ['daemon', 'secrets', 'tmp', 'sandboxes']) fs.mkdirSync(path.join(this.root, d), { recursive: true });
+    for (const d of ['home', 'rigtmp', 'hubdata', 'celldata']) fs.mkdirSync(path.join(this.scratch, d));
+    const repos = testRepos('repos-', this.scratch);
+    this.origin = repos.origin;
+    fs.renameSync(repos.main, path.join(this.root, 'repo'));
+    this.hub = makePortal(path.join(this.scratch, 'hubdata'), () => url);
+    this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${PROJECT}`);
+    this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: 'full' as const }] : []);
+    this.token = this.hub.mm.register({
+      id: MACHINE,
+      host: MACHINE,
+      purpose: 'the test computer',
+      status: 'ready',
+      platform: process.platform as 'darwin',
+      repoPath: path.join(this.root, 'repo'),
+      home: path.join(this.scratch, 'home'),
+      appDir: path.join(this.root, 'daemon'),
+      tempDir: path.join(this.root, 'tmp'),
+      sandboxRoot: path.join(this.root, 'sandboxes'),
+      maxSandboxes: 6,
+      maxAgentsPerSandbox: 2,
+      maxUnity: o.maxUnity ?? 1,
+      agentLimit: this.limit,
+      portalUrl: url,
+      noSsh: true,
+    }).token;
+    fs.writeFileSync(path.join(this.root, 'secrets', 'machine-token'), `${this.token}\n`);
+    fs.writeFileSync(
+      path.join(this.root, 'daemon', 'daemon.json'),
+      JSON.stringify({
+        portalUrl: url,
+        id: MACHINE,
+        root: this.root,
+        repoPath: path.join(this.root, 'repo'),
+        sandboxes: { root: path.join(this.root, 'sandboxes'), maxSandboxes: 6, maxAgentsPerSandbox: 2, maxAgents: this.limit, maxUnity: o.maxUnity ?? 1 },
+        cleanup: { everyMinutes: 0, softFreeGB: 0 },
+        hostGuard: { pollSeconds: 3600, warnFreeGB: 50, criticalFreeGB: 20, hysteresisGB: 5, remountMinFreeGB: 10, hostDiskPaths: [], reapBrowsersAfterHours: 0, reapEveryMinutes: 0 },
+        claude: 'no-such-claude',
+        pinnedClaude: 'off',
+        maxEventsFile: null,
+        tray: false,
+        agentHosts: false,
+        ...o.config,
+      }),
+    );
+    server.on('upgrade', (req, socket, head) => {
+      if (this.portalsDown) return void socket.destroy();
+      // The hub's proxy (server/cellProxy.ts) takes /p/<project>/machine to the project's portal.
+      (req.url?.startsWith(`/p/${PROJECT}/`) ? this.cell : this.hub).mm.upgrade(req, socket, head, '127.0.0.1');
+    });
+  }
+
+  static async start(o: RigOptions = {}): Promise<Rig> {
+    const server = http.createServer((_q, res) => void res.writeHead(404).end());
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const rig = new Rig(o, `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server);
+    await rig.startParent();
+    return rig;
+  }
+
+  /** The computer's own daemon, up and (unless the portals are down) welcomed by the hub. */
+  async startParent(): Promise<void> {
+    const env: Record<string, string> = {};
+    // Only what a process needs to run: a worker's own environment names this computer's live caches (UV_CACHE_DIR, CARGO_HOME).
+    const NEEDED = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMDATA|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|USER|USERNAME|LOGNAME|SHELL|LANG)$/i;
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && NEEDED.test(k)) env[k] = v;
+    const live = process.env.FF_WORKER_ROOT;
+    if (live) for (const k of Object.keys(env)) if (/^path$/i.test(k)) env[k] = env[k].split(path.delimiter).filter((d) => path.relative(live, d).startsWith('..')).join(path.delimiter);
+    const at = (...p: string[]) => path.join(this.scratch, ...p);
+    const tmp = at('rigtmp');
+    Object.assign(env, { HOME: at('home'), USERPROFILE: at('home'), LOCALAPPDATA: at('home', 'local'), APPDATA: at('home', 'roaming'), RIG_TMP: tmp, TMP: tmp, TEMP: tmp, TMPDIR: tmp });
+    Object.assign(env, { FF_REAL_PROCS: 'off', FF_KEEP_AWAKE: 'off', GIT_CONFIG_GLOBAL: at('home', '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1' });
+    fs.writeFileSync(at('home', '.gitconfig'), '[user]\n\tname = test\n\temail = test@example.com\n[protocol "file"]\n\tallow = always\n');
+    fs.rmSync(this.rigFile('hub'), { force: true });
+    this.parent = spawn(process.execPath, ['--no-warnings', DAEMON, path.join(this.root, 'daemon', 'daemon.json')], { env, stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+    let err = '';
+    this.parent.stderr!.on('data', (d) => (err = `${err}${d}`.slice(-4000)));
+    const p = this.parent;
+    await until('the computer\'s own daemon up', () => {
+      if (p.exitCode !== null) throw new Error(`the computer's daemon ended at its start (${p.exitCode}): ${err}`);
+      return this.up('hub');
+    });
+    if (!this.portalsDown) await until('the main portal\'s welcome', async () => this.said(this.hub) && (await this.look('hub')).welcomed, () => this.tail('hub'));
+  }
+
+  appDir(side: Side): string {
+    return path.join(side === 'hub' ? this.root : this.childRoot, 'daemon');
+  }
+  private rigFile(side: Side): string {
+    return path.join(this.appDir(side), 'rig.json');
+  }
+  /** The last lines a daemon logged, for a failure's message. */
+  tail(side: Side, lines = 25): string {
+    return `\n--- ${side} daemon's log\n${this.logOf(side).split('\n').slice(-lines).join('\n')}`;
+  }
+  private logOf(side: Side): string {
+    try {
+      return fs.readFileSync(path.join(this.appDir(side), 'rig.log'), 'utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  async up(side: Side): Promise<boolean> {
+    try {
+      await this.op(side, 'look');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async op<T = unknown>(side: Side, op: string, args: unknown = {}): Promise<T> {
+    const { port } = JSON.parse(fs.readFileSync(this.rigFile(side), 'utf8')) as { port: number };
+    const text = await new Promise<string>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST', agent: false }, (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve(body));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ op, args }));
+    });
+    const r = JSON.parse(text) as { ok?: T; error?: string };
+    if (r.error) throw new Error(`${side} ${op}: ${r.error}${this.tail(side)}`);
+    return r.ok as T;
+  }
+  look = (side: Side) => this.op<Look>(side, 'look');
+  portal = (side: Side) => (side === 'hub' ? this.hub : this.cell);
+
+  private asked = 0;
+  /** Hand a daemon a portal's message and wait for its answer. */
+  ask<R extends FromDaemon['type']>(side: Side, msg: Record<string, unknown>): Promise<Extract<FromDaemon, { type: R }>> {
+    return this.op(side, 'deliver', { msg: { id: `rig-${++this.asked}`, ...msg } });
+  }
+
+  // --- connecting and disconnecting, as server/index.ts does
+
+  /** The credential and the hub's message, not waiting for anything. */
+  assign(cap = 3, reserve = 0): void {
+    const c = this.cell;
+    const r = machineCredential(
+      {
+        has: (id) => c.store.machines.has(id),
+        register: (id, n) => c.mm.register({ id, host: id, purpose: `assigned to ${PROJECT} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: c.url(), noSsh: true, agentLimit: n }).token,
+        issue: (id) => issueMachineToken(c.dataDir, id),
+        revoke: (id) => revokeMachineToken(c.dataDir, id),
+        log: () => undefined,
+      },
+      PROJECT,
+      { machine: MACHINE, action: 'issue', cap },
+    );
+    this.share = { cap, reserve };
+    this.hub.mm.post(MACHINE, { type: 'project_assign', project: PROJECT, cap, reserve, token: String(r.body.token), profile: 'full' } satisfies ToDaemon, false);
+  }
+  async connect(cap = 3, reserve = 0): Promise<void> {
+    this.assign(cap, reserve);
+    await this.cellUp();
+  }
+  cellUp = () => until('the project daemon welcomed by the second portal', async () => this.said(this.cell) && (await this.up('cell')) && (await this.look('cell')).welcomed, () => this.tail('hub') + this.tail('cell'));
+  /** The computer is connected to this portal and has said what it can do. */
+  private said(p: { mm: { requireSandboxDaemon(id: string): void } }): boolean {
+    try {
+      p.mm.requireSandboxDaemon(MACHINE);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  /** The project daemon is not started yet because the main portal's workers are still in the game sandboxes. */
+  waitsForSandboxes = () => /waits for this computer's game sandboxes/.test(this.logOf('hub'));
+  /** The hub's half of a disconnect. */
+  unassign(): void {
+    this.share = undefined;
+    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT } satisfies ToDaemon, false);
+  }
+  cellDown = () =>
+    until('the project daemon stopped', async () => {
+      if (await this.up('cell')) await this.tick('cell').catch(() => undefined);
+      return !this.cell.mm.isOnline(MACHINE) && !(await this.up('cell'));
+    }, () => this.tail('hub') + this.tail('cell'));
+  tick = (side: Side) => this.op(side, 'tick');
+  /** Each daemon that is up says what it holds. */
+  async tickBoth(): Promise<void> {
+    for (const s of ['cell', 'hub'] as const) if (await this.up(s)) await this.tick(s);
+  }
+
+  /** End the project daemon at once, as a crash does. Its parent starts it again. */
+  async crashCell(): Promise<void> {
+    const { pid } = await this.look('cell');
+    process.kill(pid, 'SIGKILL');
+    await until('the project daemon gone', async () => !(await this.up('cell')) || (await this.look('cell')).pid !== pid);
+  }
+  /** Stop the computer's own daemon (its project daemon goes with it), as an update does. */
+  async stopParent(): Promise<void> {
+    const p = this.parent;
+    if (!p || p.exitCode !== null || p.signalCode) return;
+    const gone = new Promise((r) => p.once('exit', r));
+    p.stdin!.end();
+    const hang = setTimeout(() => p.kill('SIGKILL'), 20_000);
+    await gone;
+    clearTimeout(hang);
+    await until('the project daemon gone with it', async () => !(await this.up('cell')));
+  }
+  async restart(): Promise<void> {
+    await this.stopParent();
+    await this.startParent();
+    if (this.share && !this.portalsDown) await this.cellUp();
+  }
+
+  // --- workers
+
+  /** A worker of `side`'s portal, on an open request. It runs in its own folder, or in game sandbox `sandbox`. */
+  async worker(side: Side, o: { sandbox?: string; long?: boolean; start?: boolean } = {}): Promise<Worker> {
+    const p = this.portal(side);
+    // A standing worker's folder is no clean-up rule's subject.
+    const cwd = o.sandbox ? path.join(this.root, 'sandboxes', ...(/^agent\d/.test(o.sandbox) ? ['agent-work'] : []), o.sandbox) : path.join(this.scratch, 'standing');
+    fs.mkdirSync(cwd, { recursive: true });
+    const h = p.mm.createSession(MACHINE, { kind: o.sandbox ? 'worker' : 'standing', title: 'a made-up worker', permissionMode: 'default', ...(o.sandbox ? { sandbox: o.sandbox } : {}) });
+    const id = h.info.id;
+    p.places.set(id, { cwd, ...(o.sandbox ? { sandbox: o.sandbox } : {}) });
+    const request = `w${++this.requests}`;
+    p.store.putWork({ id: request, title: request, status: 'active', sessionIds: [id] } as unknown as WorkItem);
+    if (o.start !== false) p.sessions.send(id, o.long ? 'long task' : 'hello');
+    return { id, side, request, temp: path.join(this.root, 'tmp', `ffa-${id}`) };
+  }
+  info = (w: Worker) => this.portal(w.side).sessions.get(w.id)!.info;
+  running = (w: Worker) => until(`${w.side}'s worker ${w.id} mid-turn`, () => this.info(w).status === 'running', () => ` (it is ${this.info(w).status}; ${this.queuedWhy(w) ?? 'not queued'})${this.tail(w.side)}`);
+  queuedWhy = (w: Worker) => this.portal(w.side).sessions.queued().find((q) => q.id === w.id)?.why;
+  /** Why the worker's start waits, once it does. A worker that started instead is a failure at once. */
+  refused = (w: Worker) =>
+    until(`${w.side}'s worker ${w.id} refused`, async () => {
+      if ((await this.up(w.side)) && (await this.look(w.side)).live.includes(w.id)) throw new Error(`${w.side}'s worker ${w.id} was started; it had to wait`);
+      return this.logOf(w.side).match(new RegExp(`start of ${w.id} refused: (.*)`))?.[1] ?? this.queuedWhy(w);
+    });
+  endTurn = async (w: Worker) => {
+    await this.op(w.side, 'endTurn', { session: w.id });
+    await until('its turn over', () => this.info(w).status !== 'running');
+  };
+
+  /** Close a worker's request and stop it: its folder is its portal's to clean from now on. */
+  async finish(w: Worker): Promise<void> {
+    const p = this.portal(w.side);
+    p.sessions.get(w.id)?.stop?.();
+    await until('it stopped', async () => !(await this.look(w.side)).live.includes(w.id));
+    p.store.putWork({ ...p.store.work.get(w.request)!, status: 'done' } as WorkItem);
+    this.tellWork(w.side);
+  }
+  /** What the portal says of its workers, told to its daemon now rather than at the next heartbeat. */
+  tellWork(side: Side): void {
+    (this.portal(side).mm as unknown as { pushResumable(): void }).pushResumable();
+  }
+
+  // --- files
+
+  /** Write files under `dir` and date everything there ten days back, past every rule's age. */
+  files(dir: string, names: Record<string, string>): string {
+    for (const [n, text] of Object.entries(names)) {
+      const f = path.join(dir, n);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, text);
+    }
+    this.age(dir);
+    return dir;
+  }
+  age(dir: string): void {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) this.age(p);
+      else if (!e.isSymbolicLink()) fs.utimesSync(p, OLD, OLD);
+    }
+    fs.utimesSync(dir, OLD, OLD);
+  }
+  git(cwd: string, ...args: string[]): string {
+    const r = gitSpawnSync(['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8', windowsHide: true });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')} in ${cwd}: ${r.stderr}`);
+    return String(r.stdout);
+  }
+  /** A clone of the test repository at `dir`: with nothing unsaved, or with an uncommitted change and an untracked file. */
+  clone(dir: string, unsaved: boolean): string {
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    this.git(this.scratch, 'clone', '-q', this.origin, dir);
+    if (unsaved) {
+      fs.appendFileSync(path.join(dir, 'README.md'), 'an uncommitted change\n');
+      fs.writeFileSync(path.join(dir, 'untracked.txt'), 'an untracked file');
+    }
+    this.age(dir);
+    return dir;
+  }
+
+  /**
+   * One whole clean-up pass by `side`'s daemon, on its low-space rules (a pass asked for by hand takes those whatever the disk
+   * holds). It is planned first, and nothing is removed if the plan names a path outside the test's own folder.
+   */
+  async cleanup(side: Side) {
+    // A pass's own git calls make a clone look used: every folder is old again for the plan, and for the pass.
+    const old = () => {
+      for (const e of fs.readdirSync(path.join(this.root, 'tmp'), { withFileTypes: true })) if (e.isDirectory() && e.name.startsWith('ffa-')) this.age(path.join(this.root, 'tmp', e.name));
+    };
+    old();
+    await this.tickBoth();
+    const plan = await this.ask<'cleanup_result'>(side, { type: 'cleanup_now', dryRun: true });
+    for (const x of plan.summary?.planned ?? []) {
+      const rel = path.relative(this.scratch, x.path);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`STOP: the clean-up of the test's daemon would remove ${x.path}, outside ${this.scratch}`);
+    }
+    old();
+    const r = await this.ask<'cleanup_result'>(side, { type: 'cleanup_now' });
+    if (!r.ok) throw new Error(`${side}'s clean-up did not run: ${r.error}${this.tail(side)}`);
+    return r.summary!;
+  }
+
+  async reap(side: Side, list: FakeProgram[]): Promise<number[]> {
+    await this.tickBoth();
+    return this.op<number[]>(side, 'reap', { list });
+  }
+
+  async stop(): Promise<void> {
+    await this.stopParent();
+    // To look at a failure: RIG_LOGS names a folder that gets both daemons' logs.
+    const logs = process.env.RIG_LOGS;
+    if (logs) for (const s of ['hub', 'cell'] as const) if (fs.existsSync(path.join(this.appDir(s), 'rig.log'))) fs.copyFileSync(path.join(this.appDir(s), 'rig.log'), path.join(logs, `${path.basename(this.scratch)}-${s}.log`));
+    this.server.closeAllConnections();
+    this.server.close();
+    for (const p of [this.hub, this.cell]) {
+      p.store.flush();
+      await p.store.saved();
+    }
+    removeTmp(this.scratch);
+  }
+}
