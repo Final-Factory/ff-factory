@@ -685,7 +685,35 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
     if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
   }
   if (!work.length && rescueMarkDirs(dir).some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
+  if (!work.length && (await lockedGitFile(dir))) work.push(GIT_REFUSED);
   return work.length ? work.join(', ') : undefined;
+}
+
+/**
+ * w11194: whether a pack, or a file that names commits, in the git folder of `dir` may not be read by this account. Git calls a commit in
+ * such a pack missing, and passes over such a branch, so "nothing unpushed" would only mean "nothing seen". A loose object it may
+ * not read git names itself (NOT_ALLOWED). Asked last, only of a repository that would go.
+ */
+async function lockedGitFile(dir: string): Promise<boolean> {
+  const shut = (e: unknown) => /^(?:EACCES|EPERM)$/.test((e as NodeJS.ErrnoException).code ?? '');
+  const stack = isBareRepo(dir) ? [dir] : rescueMarkDirs(dir);
+  while (stack.length) {
+    const d = stack.pop()!;
+    try {
+      for (const n of await fs.promises.readdir(d, { withFileTypes: true })) {
+        const p = path.join(d, n.name);
+        if (n.isDirectory()) {
+          if (path.basename(d) !== 'objects' || n.name === 'pack' || n.name === 'info') stack.push(p);
+        } else if (n.isFile()) {
+          const e = await fs.promises.open(p, 'r').then((f) => f.close(), (x: unknown) => x);
+          if (shut(e ?? {})) return true;
+        }
+      }
+    } catch (e) {
+      if (shut(e)) return true;
+    }
+  }
+  return false;
 }
 
 const GIT_LATE = 'git did not answer in time';

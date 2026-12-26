@@ -115,6 +115,8 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
 const TEMP_NAME = /^(?:_?te?mp|\.pytest_cache|pytest-of-.+)$/i;
 /** No folder is begun past this in one call: ShutRounds goes on with the others. One begun is finished. */
 export const OPEN_MS = 60_000;
+/** More than touchedWhy (server/cleanup.ts) reads is not judged, so it need not be opened. */
+const WHOLE_MAX = 200_000;
 /** The files git keeps its lenders in (server/borrowers.ts `lenders`); of a locked folder's files only these are ever read. */
 const GIT_FILES = new Set(['commondir', 'config', 'gitdir', 'alternates']);
 const WHY: Record<string, string> = {
@@ -262,7 +264,12 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
         });
       };
       let level: { p: string; git: boolean }[] = [{ p: at, git: false }];
+      let seen = 0;
       while (level.length) {
+        if (d.whole && seen > WHOLE_MAX) {
+          stays(top, `it holds over ${WHOLE_MAX} entries, too many to open and judge`);
+          break;
+        }
         const next: typeof level = [];
         const shut: typeof level = [];
         const files: string[] = [];
@@ -279,6 +286,7 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
             return;
           }
           if (x.p === at) opened.push(top);
+          seen += names.length;
           const git = x.git || path.basename(x.p) === '.git' || ['HEAD', 'objects', 'refs'].every((n) => names.some((y) => y.name === n));
           for (const n of names) {
             const p = path.join(x.p, n.name);
@@ -327,7 +335,14 @@ export async function unlockDoomed(dir: string, d: Pick<ShutFoldersDeps, 'root' 
       // A file with a second name, as `git clone` of a folder makes its objects: the rights are the other name's too, so this name goes here.
       const linked = top ? [] : level.flatMap((_, i) => (said[i] === 'linked' ? [i] : []));
       if (linked.length) {
-        const did = await d.helper(linked.map((i) => level[i]!), 'name');
+        // In small lots: each has the helper's whole time, so that it is not ended between giving a right and taking it back.
+        const did: string[] = [];
+        for (let n = 0; n < linked.length; n += 1000) {
+          const lot = linked.slice(n, n + 1000);
+          const its = await d.helper(lot.map((i) => level[i]!), 'name');
+          if (its.length !== lot.length) throw new Error(`its helper answered for ${its.length} of ${lot.length}`);
+          did.push(...its);
+        }
         linked.forEach((i, n) => (said[i] = did[n] ?? 'no answer'));
         // Its other names were in here too, and went first.
         const last = linked.filter((i) => said[i] === 'not-linked');

@@ -3032,10 +3032,12 @@ export class Daemon {
         } finally {
           this.dryPass = false;
         }
-        const guard = this.cleanupGuard();
         const root = this.sandboxRoot();
         const floorMode = runnerFirstSettings(this.cfg).ffuFloorMode;
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
+        const { openWhole, ...lookOnly } = this.cleanupGuard();
+        // A dry run changes no right.
+        const guard: CleanupGuard = opts.dryRun || settings.mode === 'dry-run' || !openWhole ? lookOnly : { ...lookOnly, openWhole };
         // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
         // w1755: on Windows the plan reads only the install drive (and the Dev Drive's folders): no rule on C:, none in Never Games.
         const roots = this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined;
@@ -3049,7 +3051,8 @@ export class Daemon {
         const appDir = appDirOfConfig(cfg);
         const repoCache = new RepoVerdictCache(path.join(appDir, 'repo-verdict-cache.json'));
         const failedLeftovers = new FailedLeftoverCache(path.join(appDir, 'failed-leftovers.json'));
-        return cleanupPass({
+        this.dryPass = !!opts.dryRun; // its plans look for clones too
+        return await cleanupPass({
           opts: passOpts,
           guard,
           mode: settings.mode,
@@ -3141,7 +3144,7 @@ export class Daemon {
           root: roots,
           // FF Factory's own leftovers (w626): full plan while free space is low or dry-run; on hourly passes check idle player slots (w9569).
           own: this.ownLeftovers(guard, low, !low && !opts.dryRun),
-        });
+        }).finally(() => (this.dryPass = false));
       },
       // w1755: on Windows only the install drive is measured (biggestConsumers' root).
       consumers: () => biggestConsumers(env, [], { root: this.cfg.root }),

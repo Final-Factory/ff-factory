@@ -230,6 +230,25 @@ const repoIn = (w: ReturnType<typeof world>, remote: boolean) => {
   return [path.join(repo, '.git', 'refs'), ...fs.readdirSync(objects).map((n) => path.join(objects, n))];
 };
 
+test('w11194: a commit in a pack this account may not read is unsaved work, not "missing"', async (t) => {
+  const w = world(t);
+  repoIn(w, false);
+  const repo = path.join(w.priv, 'made');
+  execFileSync('git', ['-C', repo, 'repack', '-adq'], { windowsHide: true });
+  w.age();
+  const packs = path.join(repo, '.git', 'objects', 'pack');
+  const them = fs.readdirSync(packs).map((n) => path.join(packs, n));
+  assert.ok(them.length);
+  w.lock(them.map((p) => [p, '']));
+  try {
+    fs.closeSync(fs.openSync(them[0]!, 'r'));
+    return t.skip('this user reads every file');
+  } catch {}
+  const plan = await w.plan();
+  assert.deepEqual(plan.items.filter((i) => repo.startsWith(i.path) || i.path.startsWith(repo)), [], JSON.stringify(plan.closedKept));
+  assert.match(JSON.stringify(plan.closedKept), /git refused to say what it holds/);
+});
+
 for (const remote of [true, false])
   test(`w11194: a closed worker's locked repository is opened and judged: ${remote ? 'its commits are on a remote, so it goes' : 'its commit is nowhere else, so it stays, with that reason'}`, async (t) => {
     const w = world(t);
