@@ -28,7 +28,7 @@ export function nameShape(n: string): string {
 }
 
 /** Programs whose temp names may be told: anything else in a system temp folder may be a person's own file (w11505 review). */
-const KNOWN = /^(xcrun_db|TemporaryItems|\.LINKS|\.X11|\.ICE|claude|node|npm|tsx|v8|clr-debug-pipe|dotnet|CoreFx|MSBuild|VBCS|NuGet|\.NET|Unity|ilpp|Bee|rust|cargo|sccache|uv|pip|pytest|playwright|puppeteer|\.org\.chromium|scoped_dir|gh|go-build|cc|clang|ffa|ffu|ffmpeg|systemd|snap|ssh|vscode|orca|w\d{3,5})(?=$|[^A-Za-z])/i;
+const KNOWN = /^(xcrun_db|TemporaryItems|\.LINKS|\.X11|\.ICE|claude|node|npm|tsx|v8|clr-debug-pipe|dotnet|CoreFx|MSBuild|VBCS|NuGet|\.NET|Unity|ilpp|Bee|rust|cargo|sccache|uv|pip|pytest|playwright|puppeteer|\.org\.chromium|scoped_dir|gh|go-build|cc|clang|ffa|ffu|ffmpeg|systemd|snap|ssh|vscode|orca|zeb_def_ipc|w\d{3,5})(?=$|[^A-Za-z])/i;
 
 /** nameShape for a folder a person uses too: a shape that is all placeholders, a known program, or `<other>`. */
 export function systemShape(n: string): string {
