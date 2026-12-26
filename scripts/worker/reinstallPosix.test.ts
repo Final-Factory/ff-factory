@@ -145,7 +145,7 @@ test('w11563: an install that another portal shares says which project it is, an
   const dir = tmpDir('ff-others-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   assert.deepEqual(otherPortals(dir), []);
-  fs.writeFileSync(path.join(dir, 'children.json'), JSON.stringify([{ project: 'final-factory', cap: 4, reserve: 0, profile: 'full' }]));
+  fs.writeFileSync(path.join(dir, 'children.json'), JSON.stringify([{ project: 'final-factory', cap: 4, reserve: 0, profile: 'full' }, { project: 'wingman', cap: 2, reserve: 1 }]));
   assert.deepEqual(otherPortals(dir), ['final-factory']);
   fs.writeFileSync(path.join(dir, 'children.json'), '[{"proj');
   assert.match(otherPortals(dir)[0] ?? '', /could not be read/);

@@ -18,7 +18,7 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
-import { childrenFile } from '../../machine/childDaemons.ts';
+import { childrenFile, type ChildRecord } from '../../machine/childDaemons.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
@@ -2072,11 +2072,11 @@ interface ReinstallCarry {
  * instead of importing for an hour), deletes the old drive and its tasks, puts the clone, the nightly lab, tmp and scratch
  * aside in <root>\.reinstall, and deletes everything else of the old install. Everything it deletes is inside the root.
  */
-/** w11563: the projects whose own daemon runs beside this install's and may keep workers in its root (machine/childDaemons.ts): this portal knows none of them. Exported for tests. */
+/** w11563: the projects whose own daemon keeps workers in this install's root (a full profile, machine/childDaemons.ts; a light one has a root of its own): this portal knows none of them. Exported for tests. */
 export function otherPortals(daemonDir: string): string[] {
   const file = childrenFile(daemonDir);
   try {
-    return (JSON.parse(fs.readFileSync(file, 'utf8')) as { project: string }[]).map((r) => r.project);
+    return (JSON.parse(fs.readFileSync(file, 'utf8')) as ChildRecord[]).filter((r) => r.profile === 'full').map((r) => r.project);
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? [] : [`${file} could not be read: ${(e as Error).message}`];
   }
