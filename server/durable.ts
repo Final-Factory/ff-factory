@@ -346,6 +346,9 @@ export const checkStringMap: Check = (v) => (isObject(v) && Object.values(v).eve
 
 type Read = { ok: true; value: unknown; text: string; missing?: undefined } | { ok: false; problem: string; missing?: boolean; locked?: boolean };
 
+/** Errors of a file held by another program, or of a computer short of something; any other (EIO: a bad sector) is damage. */
+const HELD = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM']);
+
 /** The file is there and could not be read now (a lock, its access): nothing says that it is damaged. */
 export class UnreadableNow extends Error {}
 
@@ -355,7 +358,7 @@ function readCandidate(p: string, check: Check | undefined): Read {
     buf = retrySync(() => fs.readFileSync(p), 4, 100);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})`, locked: true };
+    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})`, locked: HELD.has(code ?? '') };
   }
   if (!buf.length) return { ok: false, problem: 'empty (0 bytes)' };
   if (!buf.some((b) => b !== 0)) return { ok: false, problem: `all zero bytes (${buf.length} bytes)` };

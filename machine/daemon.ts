@@ -1681,7 +1681,7 @@ export class Daemon {
     if (this.renaming.size) return `sandbox ${[...this.renaming].join(', ')} is being renamed`;
     const timed = this.timed?.active() ?? [];
     if (timed.length) return 'a timed run plays or waits here';
-    return this.pool.inFlight();
+    return this.pool.inFlight() ?? this.pool.saveForHandover();
   }
 
   /** w11545: the game sandboxes that a worker of this portal keeps, each with who. */
@@ -10386,6 +10386,7 @@ export class Daemon {
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     // w11545: sent before the portal heard of the hand-over: back to the queue, which places it on another computer (handedOver).
     if (!sb && this.children?.sandboxOwner?.()) return `the game sandboxes of this machine are project ${this.children.sandboxOwner()}'s now ${ADMISSION_TAG}`;
+    if (!sb && this.pool.listUnread) return `${this.pool.listUnread} ${ADMISSION_TAG}`;
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
     if (sb.status !== 'ready') return `sandbox ${sb.id} is ${sb.status}${sb.statusDetail ? ` (${sb.statusDetail})` : ''}`;
     if (path.resolve(sb.path).toLowerCase() !== path.resolve(spec.cwd).toLowerCase()) return `sandbox ${sb.id} is at ${sb.path}, not ${spec.cwd}`;
@@ -10783,6 +10784,10 @@ export class Daemon {
           if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: false, error: "this computer's disk is cleaned by its main daemon, for every project on it: ask for the pass in the main portal (w11545)" });
           return;
         }
+        if (this.pool.listUnread) {
+          if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: false, error: this.pool.listUnread });
+          return;
+        }
         void this.cleaner.run('asked', { dryRun: !!msg.dryRun }).then(
           (summary) => {
             if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: !!summary, ...(summary ? { summary } : { error: 'a clean-up pass is already running; try again in a few minutes' }) });
@@ -10800,6 +10805,7 @@ export class Daemon {
           log(`clean-up for FFU room (w10337; ${msg.why}): not started, ffuFloorMode is off`);
           return;
         }
+        if (this.pool.listUnread) return log(`clean-up for FFU room (${msg.why}): not started, ${this.pool.listUnread}`);
         void this.cleaner.forRoom().then(
           (did) => log(`clean-up for FFU room (w10337; ${msg.why}): ${did === 'ran' ? 'a pass ran' : did === 'running' ? 'a pass is running already' : did === 'recent' ? 'a pass ended minutes ago' : 'waits for the timed run here'}`),
           (e) => log(`clean-up for FFU room failed: ${(e as Error).message}`),

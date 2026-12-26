@@ -168,6 +168,29 @@ it('a daemon that starts while its list cannot be read holds it as unread, not a
   assert.deepEqual(fs.readdirSync(path.dirname(r.its)).filter((f) => f.includes('damaged')), [], 'the file was not moved');
 });
 
+it('a disk that cannot give the file back (a bad sector) is damage: the older version serves, as before', async (t) => {
+  const r = rig(t);
+  await r.adopt(r.pool, 'old1');
+  await r.adopt(r.pool, 'old2');
+  const real = fs.readFileSync as (...a: unknown[]) => unknown;
+  t.mock.method(fs, 'readFileSync', ((p: unknown, ...a: unknown[]) => {
+    if (p === r.main) throw Object.assign(new Error('EIO: made up'), { code: 'EIO' });
+    return real(p, ...a);
+  }) as typeof fs.readFileSync);
+  const again = r.poolOn(r.main);
+  assert.equal(again.listUnread, undefined);
+  assert.deepEqual(ids(again), ['old1']);
+});
+
+it('a file torn while the pool ran is written again from what the pool knows before it changes hands', async (t) => {
+  const r = rig(t);
+  await r.adopt(r.pool, 'old1');
+  await r.adopt(r.pool, 'new2');
+  fs.writeFileSync(r.main, '[{"id":');
+  assert.equal(r.pool.saveForHandover(), undefined);
+  assert.deepEqual(inFile(r.main), ['new2', 'old1']);
+});
+
 it('a list that is lost, every version of it: the hub is told that the older one serves', async (t) => {
   const r = rig(t);
   await r.adopt(r.pool, 'old1');

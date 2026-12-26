@@ -616,6 +616,7 @@ export class SandboxPool {
 
   /** w11545: why its list could not be read yet: it holds none, writes none and says none until a look (tick) has read it. */
   private unread?: string;
+  private unreadSaid = 0;
   /** w11545: a save failed: the file is older than what this pool knows, so it is tried again and its sandboxes do not change hands. */
   private unsaved = false;
 
@@ -633,6 +634,12 @@ export class SandboxPool {
     if (ids.length) return `sandbox ${ids.join(', ')} is being made, changed or started`;
     if (this.ticking || this.reseeding || this.converting || this.lfsSweeping || this.seedCopies > 0) return 'the sandboxes are being looked over';
     return undefined;
+  }
+
+  /** w11545: the list as this pool knows it, on disk now, just before it is read for the hand-over; else why not. */
+  saveForHandover(): string | undefined {
+    this.save();
+    return this.inFlight();
   }
 
   /**
@@ -679,7 +686,11 @@ export class SandboxPool {
     } catch (e) {
       if (e instanceof UnreadableNow) {
         this.unread = `the list of sandboxes cannot be read yet: ${e.message}`;
-        if (was !== this.unread) this.o.onEvent({ text: `${this.unread}; tried again at each look` });
+        // Again every 10 minutes: the first may come before the portal is linked, and nothing starts here until a person helps.
+        if (was === undefined || Date.now() - this.unreadSaid >= 10 * 60_000) {
+          this.unreadSaid = was === undefined ? Date.now() - 9 * 60_000 : Date.now();
+          this.o.onEvent({ text: `${this.unread}; tried again at each look, and no sandbox is used until then` });
+        }
         return;
       }
       this.unread = undefined;
