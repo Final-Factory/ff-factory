@@ -109,11 +109,18 @@ export const KEPT_FF_ENV = new Set([
   // w11174: whose test run this is, set below; the leftovers sweep reads it, no code under test does
   'FF_TEST_OWNER',
 ]);
-/** What the guard sets for git in every test (w6273, below): no credential helper of the machine's, no prompt. */
+/** What the guard sets for git in every test (w6273, below): no credential helper of the machine's, no prompt, no background maintenance (w11575). */
 export const TEST_GIT_ENV: Record<string, string> = {
-  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_COUNT: '3',
   GIT_CONFIG_KEY_0: 'credential.helper',
   GIT_CONFIG_VALUE_0: '',
+  // w11575: a commit or a fetch starts `git maintenance run --auto --detach`. In git 2.56.1 its detached child holds
+  // .git/objects/maintenance.lock and deletes it after the commit has returned (git 2.53.0 deletes it before), so a repository
+  // a test had just aged with utimes read as "changed recently" on a busy machine (14 of 56 runs of w11194LockedTemp).
+  GIT_CONFIG_KEY_1: 'maintenance.auto',
+  GIT_CONFIG_VALUE_1: 'false',
+  GIT_CONFIG_KEY_2: 'gc.auto',
+  GIT_CONFIG_VALUE_2: '0',
   GIT_TERMINAL_PROMPT: '0',
   GCM_INTERACTIVE: 'never',
 };
