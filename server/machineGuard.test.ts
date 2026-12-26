@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { MachineGuard, machineGuardConfig, runnerRestartScript, type MachineGuardEffects, type MachineGuardPorts } from '../machine/hostGuard.ts';
+import { GROW_RUNNER_RETRY_MS, MachineGuard, machineGuardConfig, runnerRestartScript, stopAnswer, type GuardRunner, type MachineGuardEffects, type MachineGuardPorts } from '../machine/hostGuard.ts';
 import { HostHealthMonitor, type HostDeps } from './hostHealth.ts';
 import { Store } from './store.ts';
 import { SessionManager, type SessionHandle } from './sessions.ts';
@@ -403,6 +403,7 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => {
       restarted.push(root);
       if (root.endsWith('ffu-2')) throw new Error('no scheduled task and no run.cmd');
@@ -411,7 +412,7 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
     runHelper: async (a) => {
       w.log.push(`helper ${a}`);
       state = { letter: 'F', maxGB: 112 };
-      runners = runners.filter((r) => r.root.startsWith('C')); // the detach ends what ran from F:
+      assert.deepEqual(runners.map((r) => r.root), ['C:/Users/x/ffu-runner'], 'every runner on F: is stopped before the detach, C: left alone');
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };
@@ -431,14 +432,118 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
   assert.deepEqual(restarted, ['F:/ffsb/ffu-runners/ffu-1', 'f:/ffsb/ffu-runners/ffu-2']);
   assert.ok(w.reports.includes('Dev Drive: CI runners still down'));
   assert.ok(said.some((l) => /ffu-1: started again \(scheduled task ffu-1\); ffu-2: could not start it again \(no scheduled task/.test(l)), said.join('\n'));
+});
 
-  // A listener that came back by itself is not started twice.
-  restarted.length = 0;
-  state = { letter: 'F', maxGB: 112, wantGB: 120 };
-  runners = [{ root: 'F:/ffsb/ffu-runners/ffu-1', busy: false }];
-  fx2.runHelper = async (a) => ({ action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew' });
-  await g.tick();
-  assert.deepEqual(restarted, []);
+/** A pending 80 -> 112 GB grow of F: with these runners and nobody in a sandbox; `events` is the order things happened in. */
+function growWorld(runners: GuardRunner[], over: Partial<MachineGuardEffects> = {}) {
+  const { w, fx, ports: base } = world();
+  w.sessions = [];
+  w.sandboxes = [];
+  const g = { events: [] as string[], said: [] as string[], runners, state: { letter: 'F', maxGB: 80, wantGB: 112 } as Record<string, unknown> };
+  const short = (root: string) => root.split('/').pop();
+  const fx2: MachineGuardEffects = {
+    ...fx,
+    readJson: () => g.state,
+    runners: async () => g.runners,
+    stopRunner: async (r) => {
+      g.events.push(`stop ${short(r.root)}`);
+      g.runners = g.runners.filter((x) => x.root !== r.root);
+      return undefined;
+    },
+    restartRunner: async (root) => {
+      g.events.push(`start ${short(root)}`);
+      return 'run.cmd';
+    },
+    runHelper: async (a) => {
+      g.events.push(a);
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
+    },
+    ...over,
+  };
+  const ports: MachineGuardPorts = { ...base, report: (title, text) => void g.said.push(`${title}: ${text}`) };
+  const guard = new MachineGuard({ ...SETTINGS, hostDiskPaths: ['C:/', 'D:/'], devDriveVhdx: 'D:/work/ffw/devdrive.vhdx', devDriveMaxGB: 80 }, String.raw`F:\ffsb`, fx2, ports);
+  return { w, g, guard };
+}
+const ffu = (n: number, busy = false): GuardRunner => ({ root: `F:/ffsb/ffu-runners/ffu-${n}`, busy, pid: 100 + n });
+
+test('w11541: every idle runner on the drive is stopped before the grow and started afresh after it, and nothing else starts one meanwhile', async () => {
+  const taken: (string | undefined)[] = [];
+  const { g, guard } = growWorld([ffu(1), ffu(2), { root: 'C:/Users/x/ffu-runner', busy: true, pid: 9 }], {
+    runHelper: async (a) => {
+      g.events.push(a);
+      taken.push(guard.runnerTaken('f:\\ffsb\\ffu-runners\\ffu-1'), guard.runnerTaken('C:/Users/x/ffu-runner'));
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: '', detail: 'grew' };
+    },
+  });
+  await guard.tick();
+  assert.deepEqual(g.events, ['stop ffu-1', 'stop ffu-2', 'grow', 'start ffu-1', 'start ffu-2']);
+  assert.match(taken[0] ?? '', /being grown/);
+  assert.equal(taken[1], undefined, 'a runner on another drive is not held');
+  assert.equal(guard.runnerTaken('F:/ffsb/ffu-runners/ffu-1'), undefined, 'let go once they are started again');
+});
+
+test('w11541: a runner the process list shows again after the grow is still told to start (the old skip left LothDesktop\'s on the dead mount)', async () => {
+  const { g, guard } = growWorld([ffu(1)], {
+    runHelper: async (a) => {
+      g.events.push(a);
+      g.runners = [ffu(1)];
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: '', detail: 'grew' };
+    },
+  });
+  await guard.tick();
+  assert.deepEqual(g.events, ['stop ffu-1', 'grow', 'start ffu-1']);
+});
+
+test('w11541: a busy runner makes the grow wait with no runner touched; a job taken at the last moment waits too and the stopped ones start again', async () => {
+  const { g, guard } = growWorld([ffu(1), ffu(2, true)]);
+  await guard.tick();
+  assert.deepEqual(g.events, [], 'the idle one keeps running while the other works');
+
+  // The look says idle, but the stop finds a job on ffu-2: ffu-1 comes back, and no churn at the next look.
+  let job: string | undefined = 'its log says it took a job';
+  const late = growWorld([ffu(1), ffu(2)], {
+    stopRunner: async (r) => {
+      late.g.events.push(`stop ${r.root.slice(-5)}`);
+      if (r.root.endsWith('2') && job) return job;
+      late.g.runners = late.g.runners.filter((x) => x.root !== r.root);
+      return undefined;
+    },
+  });
+  await late.guard.tick();
+  assert.deepEqual(late.g.events, ['stop ffu-1', 'stop ffu-2', 'start ffu-1']);
+  assert.ok(late.g.said.some((l) => /grow pending: .*ffu-2 has a job/.test(l)), late.g.said.join('\n'));
+  assert.equal(late.guard.blockReason('agent'), undefined, 'agents are let in again');
+  await late.guard.tick();
+  assert.equal(late.g.events.length, 3);
+  job = undefined;
+  late.g.runners = [ffu(1), ffu(2)];
+  late.w.now += GROW_RUNNER_RETRY_MS;
+  await late.guard.tick();
+  assert.deepEqual(late.g.events.slice(3), ['stop ffu-1', 'stop ffu-2', 'grow', 'start ffu-1', 'start ffu-2']);
+});
+
+test('w11541: a runner that cannot be stopped, or a process list that cannot be read, keeps the drive; a failed grow starts the runners again', async () => {
+  const stuck = growWorld([ffu(1)], { stopRunner: async () => Promise.reject(new Error('OpenProcess failed: error 5')) });
+  await stuck.guard.tick();
+  assert.deepEqual(stuck.g.events, []);
+  assert.ok(stuck.g.said.some((l) => /still running: ffu-1 \(OpenProcess failed: error 5\)/.test(l)), stuck.g.said.join('\n'));
+
+  const blind = growWorld([ffu(1)], { runners: async () => Promise.reject(new Error('no process list')) });
+  await blind.guard.tick();
+  assert.deepEqual(blind.g.events, []);
+
+  const failed = growWorld([ffu(1)], { runHelper: async (a) => (failed.g.events.push(a), { action: a, ok: false, at: '', detail: 'diskpart failed' }) });
+  await failed.guard.tick();
+  assert.deepEqual(failed.g.events, ['stop ffu-1', 'grow', 'start ffu-1']);
+});
+
+test('w11541: the stop script\'s exit is read as ended, a job, or a failure', () => {
+  assert.equal(stopAnswer({ code: 0, stdout: '', stderr: '' }), undefined);
+  assert.equal(stopAnswer({ code: 6, stdout: '', stderr: 'FFW-JOB-RUNNING: a Runner.Worker runs under it' }), 'a Runner.Worker runs under it');
+  assert.throws(() => stopAnswer({ code: 4, stdout: '', stderr: 'OpenProcess failed: error 5' }), /error 5/);
 });
 
 test('w3721: the runner restart script starts the scheduled task naming the runner folder, else its run.cmd, and refuses a path it cannot quote', () => {
@@ -676,10 +781,11 @@ test('w5916: listeners a Dev Drive grow ended while the machine is held are left
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => (restarted.push(root), 'started'),
     runHelper: async (a) => {
+      assert.deepEqual(runners, [], 'stopped before the drive goes');
       state = { letter: 'F', maxGB: 112 };
-      runners = [];
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };
@@ -704,10 +810,11 @@ test('w8413: listeners a Dev Drive grow ended on a machine that runs no CI runne
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => (restarted.push(root), 'started'),
     runHelper: async (a) => {
+      assert.deepEqual(runners, [], 'stopped before the drive goes');
       state = { letter: 'F', maxGB: 112 };
-      runners = [];
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };

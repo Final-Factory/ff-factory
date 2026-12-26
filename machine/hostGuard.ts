@@ -18,6 +18,13 @@ import type { Proc } from './unity.ts';
 
 export type { MachineGuardSettings };
 
+/** A CI runner as the guard sees it; no pid: a job (Runner.Worker) whose listener is gone. */
+export interface GuardRunner {
+  root: string;
+  busy: boolean;
+  pid?: number;
+}
+
 /** What the guard does on the machine: the daemon's own effects (tests give fakes). */
 export interface MachineGuardEffects {
   exists(p: string): boolean;
@@ -30,8 +37,10 @@ export interface MachineGuardEffects {
   now?(): number;
   /** A JSON file (the Dev Drive's devdrive.json beside its VHDX, w1918), undefined when it cannot be read. */
   readJson?(p: string): unknown;
-  /** The GitHub Actions runner listeners running here (root: the runner's folder; busy: a job runs on it), w3721. */
-  runners?(): Promise<{ root: string; busy: boolean }[]>;
+  /** The GitHub Actions runners running here (root: the runner's folder; busy: a job runs on it; pid: its listener), w3721. */
+  runners?(): Promise<GuardRunner[]>;
+  /** End an idle runner's listener for good (w11541): answers undefined once told to end, or why not when it has a job; throws on another failure. */
+  stopRunner?(r: GuardRunner): Promise<string | undefined>;
   /** Start a runner's listener again (its scheduled task, else its run.cmd); answers how, or throws (w3721). */
   restartRunner?(root: string): Promise<string>;
 }
@@ -41,6 +50,11 @@ const HOLDS_SANDBOX = new Set(['starting', 'running', 'waiting_permission', 'idl
 const EDITOR_HELD = new Set(['running', 'starting', 'blocked']);
 /** A grow that failed is tried again after this long, not on every look. */
 export const GROW_RETRY_MS = 30 * 60_000;
+/** w11541: a grow a runner's new job stopped at the last moment looks again after this long, so its idle runners are not stopped and started at every look. */
+export const GROW_RUNNER_RETRY_MS = 2 * 60_000;
+/** w11541: how long a stopped runner listener may take to leave the process list, looked at every half second. */
+export const RUNNER_GONE_LOOKS = 40;
+export const RUNNER_GONE_LOOK_MS = 500;
 /** w5906: a pending grow's reason is said again when what holds it changes, at most this often (logged; the portal's report less often). */
 export const GROW_NOTE_LOG_MS = 2 * 60_000;
 export const GROW_NOTE_REPORT_MS = 15 * 60_000;
@@ -146,6 +160,14 @@ export function runnerRestartScript(root: string): string {
   ].join('\n');
 }
 
+/** w11541: winStopScript's exit as stopRunner's answer: undefined (ended), why it was refused for a job, or a throw. */
+export function stopAnswer(x: { code: number | null; stdout: string; stderr: string }): string | undefined {
+  if (x.code === 0) return undefined;
+  const job = /FFW-JOB-RUNNING:? ?([^\r\n]*)/.exec(x.stderr);
+  if (job) return job[1] || 'a job runs under it';
+  throw new Error((x.stderr || x.stdout || `exit ${x.code}`).trim());
+}
+
 /** The guard on this machine: tick() on a timer, blockReason() before an agent or editor starts in a sandbox. */
 export class MachineGuard {
   readonly monitor: HostHealthMonitor;
@@ -155,6 +177,8 @@ export class MachineGuard {
   private readonly ports: MachineGuardPorts;
   /** The Dev Drive's maximum being grown to (w1918): new agents and editors wait meanwhile. */
   private growing?: number;
+  /** w11541: from before the first runner on the drive is stopped until the last is started again: no one else starts one. */
+  private runnersTaken = false;
   /**
    * The last grow that waited or failed: said at once for each wanted size and outcome, and again (rate-limited, w5906)
    * when what holds it changes, so the line never names agents that left long ago. And when a failed one is tried again.
@@ -207,6 +231,11 @@ export class MachineGuard {
   blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean; commit?: string; ram?: boolean } = {}): string | undefined {
     if (this.growing) return `the Dev Drive is being grown to ${this.growing} GB (detached for a minute or two, w1918); try again in a few minutes`;
     return this.monitor.blockReason(kind, o);
+  }
+
+  /** w11541: why nothing else may start the runner in this folder now (a grow has stopped it and starts it again), or undefined. */
+  runnerTaken(root: string): string | undefined {
+    return this.runnersTaken && sameDrive(root, this.cfg.sandboxRoot) ? 'the Dev Drive it runs from is being grown, which starts it again (w11541)' : undefined;
   }
 
   get health(): HostHealth {
@@ -276,10 +305,16 @@ export class MachineGuard {
       return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no agent that would lose work and no editor is in a sandbox; ${what} there now`);
     }
     if (this.monitor.status.sandboxRoot !== 'ok' || now < this.growRetryAt) return;
-    // w3721: the grow detaches the drive, which ends every process run from it, CI runners' listeners included (LothDesktop's
-    // ffu-lothdesktop-1 and -2 live on V:, and the 2026-11-08 20:33Z grow left both offline: nothing starts them again). So
-    // it waits for a job on such a runner to end, and starts every listener that was up again once the drive is back.
-    const runners = (await this.fx.runners?.().catch(() => [])) ?? [];
+    // w3721, w11541: the grow detaches the drive (ffsb-helper.ps1 grow: Dismount-DiskImage) and ends no process itself. A CI
+    // runner's listener run from it either ends there, or lives on over a file mapping that is gone and crashes later
+    // (LothDesktop 2026-12-25: detached 23:12:33Z, Runner.Listener.exe c0000006 / STATUS_VOLUME_DISMOUNTED at 23:23Z and
+    // 23:47Z). So it waits for a job on such a runner to end, stops every idle one, and starts each again afterwards.
+    let runners: GuardRunner[];
+    try {
+      runners = (await this.fx.runners?.()) ?? [];
+    } catch (e) {
+      return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once the CI runners on the drive can be read (${(e as Error).message.slice(0, 200)})`);
+    }
     const onDrive = runners.filter((r) => sameDrive(r.root, this.cfg.sandboxRoot));
     const jobs = onDrive.filter((r) => r.busy);
     if (jobs.length) return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no CI job runs on a runner on the drive; ${jobs.length} runner(s) (${jobs.map((r) => runnerName(r.root)).join(', ')}) run one now`);
@@ -294,27 +329,85 @@ export class MachineGuard {
       if (back.length) return;
     }
     this.growing = p.wantGB;
-    this.ports.log(`host guard: growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB (ffsb-helper-grow); new agents and editors wait`);
+    this.runnersTaken = true;
+    const stopped: string[] = [];
     try {
-      const r = await this.fx.runHelper('grow');
-      if (r.ok) {
-        this.growNote = undefined;
-        this.growRetryAt = 0;
-        // daemon.json still says the old maximum until the next update writes it: judge the host's room by the new one now.
-        this.cfg.hostGuard.devDriveMaxGB = p.wantGB;
-        // w9543: the grown volume as this daemon reads it, and the VHDX, so the requester gets a measured size, not only the helper's word.
-        const detail = `${r.detail}; measured now: ${await this.volumeText()}; VHDX ${this.settings.devDriveVhdx}`;
-        this.ports.log(`host guard: ${detail}`);
-        this.ports.report('Dev Drive: grown', detail);
-      } else {
-        this.growRetryAt = now + GROW_RETRY_MS;
-        say('Dev Drive: grow failed', `growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB failed (${r.detail}); tried again in ${GROW_RETRY_MS / 60_000} min`);
+      const no = await this.stopRunners(onDrive, stopped);
+      if (no) {
+        this.growRetryAt = now + (no.job ? GROW_RUNNER_RETRY_MS : GROW_RETRY_MS);
+        return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once every CI runner on the drive is stopped; ${no.why}; looked at again in ${(this.growRetryAt - now) / 60_000} min`);
       }
+      await this.grow(p, now, say);
     } finally {
       this.growing = undefined;
-      if (onDrive.length) await this.restartRunners(onDrive.map((r) => r.root));
+      try {
+        if (stopped.length) await this.restartRunners(stopped);
+      } finally {
+        this.runnersTaken = false;
+      }
     }
     await this.monitor.tick();
+  }
+
+  /**
+   * w11541: stop every idle runner on the drive and see each gone, before the drive is taken away. `stopped` gets each folder
+   * whose listener ended (they are started again whatever follows). Answers why the grow may not go on: one took a job since
+   * the look (job), or one could not be stopped.
+   */
+  private async stopRunners(onDrive: GuardRunner[], stopped: string[]): Promise<{ job: boolean; why: string } | undefined> {
+    if (!onDrive.length) return undefined;
+    if (!this.fx.stopRunner) return { job: false, why: 'this daemon cannot stop a runner here' };
+    this.ports.log(`host guard: stopping ${onDrive.length} idle CI runner(s) on the drive (${onDrive.map((r) => runnerName(r.root)).join(', ')}) for the Dev Drive grow; each is started again after it (w11541)`);
+    const failed = new Map<string, string>();
+    let job: string | undefined;
+    for (const r of onDrive) {
+      try {
+        const busy = await this.fx.stopRunner(r);
+        if (busy) {
+          job = `${runnerName(r.root)} has a job (${busy})`;
+          break;
+        }
+        stopped.push(r.root);
+      } catch (e) {
+        failed.set(flatLower(r.root), (e as Error).message.slice(0, 200));
+      }
+    }
+    if (job) return { job: true, why: job };
+    // The process list decides, not the stop's word: one that failed to be told but is gone counts as stopped, and one still
+    // there (or started meanwhile) keeps the drive.
+    let left: GuardRunner[] = [];
+    for (let i = 0; i < RUNNER_GONE_LOOKS; i++) {
+      if (i) await new Promise((r) => setTimeout(r, RUNNER_GONE_LOOK_MS));
+      try {
+        left = (await this.fx.runners!()).filter((r) => sameDrive(r.root, this.cfg.sandboxRoot));
+      } catch (e) {
+        return { job: false, why: `the runners could not be read after the stop (${(e as Error).message.slice(0, 200)})` };
+      }
+      // waited for only while one that was told to end is still there
+      if (!left.some((l) => stopped.some((s) => flatLower(s) === flatLower(l.root)))) break;
+    }
+    for (const r of onDrive) if (failed.has(flatLower(r.root)) && !left.some((l) => flatLower(l.root) === flatLower(r.root))) stopped.push(r.root);
+    if (!left.length) return undefined;
+    return { job: left.some((l) => l.busy), why: `still running: ${left.map((l) => `${runnerName(l.root)}${failed.has(flatLower(l.root)) ? ` (${failed.get(flatLower(l.root))})` : ''}`).join(', ')}` };
+  }
+
+  /** The grow itself, with nothing of ours left on the drive. */
+  private async grow(p: { wantGB: number; maxGB: number }, now: number, say: (title: string, text: string) => void) {
+    this.ports.log(`host guard: growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB (ffsb-helper-grow); new agents and editors wait`);
+    const r = await this.fx.runHelper('grow');
+    if (r.ok) {
+      this.growNote = undefined;
+      this.growRetryAt = 0;
+      // daemon.json still says the old maximum until the next update writes it: judge the host's room by the new one now.
+      this.cfg.hostGuard.devDriveMaxGB = p.wantGB;
+      // w9543: the grown volume as this daemon reads it, and the VHDX, so the requester gets a measured size, not only the helper's word.
+      const detail = `${r.detail}; measured now: ${await this.volumeText()}; VHDX ${this.settings.devDriveVhdx}`;
+      this.ports.log(`host guard: ${detail}`);
+      this.ports.report('Dev Drive: grown', detail);
+    } else {
+      this.growRetryAt = now + GROW_RETRY_MS;
+      say('Dev Drive: grow failed', `growing the Dev Drive from ${p.maxGB} to ${p.wantGB} GB failed (${r.detail}); tried again in ${GROW_RETRY_MS / 60_000} min`);
+    }
   }
 
   /** "V: 280.0 GB total, 169.3 GB free": the sandbox drive's volume as statfs reads it (w9543). */
@@ -324,11 +417,12 @@ export class MachineGuard {
     return s ? `${where} ${(s.total / 1024 ** 3).toFixed(1)} GB total, ${(s.free / 1024 ** 3).toFixed(1)} GB free` : `${where}: its size could not be read`;
   }
 
-  /** Start again each runner listener of these folders that the grow ended (w3721), and say what came back. */
-  private async restartRunners(roots: string[]) {
-    const up = new Set(((await this.fx.runners?.().catch(() => [])) ?? []).map((r) => flatLower(r.root)));
-    const gone = roots.filter((r) => !up.has(flatLower(r)));
-    if (!gone.length) return;
+  /**
+   * Start again each runner listener the grow stopped (w3721), and say what came back. Every one of them: it once skipped
+   * those the process list still showed, which were the ones left on the old mount (w11541). One that already runs again is
+   * refused by the start itself (RUNNER_ALREADY_RUNS).
+   */
+  private async restartRunners(gone: string[]) {
     // w5916: a held machine's runners stay off: the hold starts them when it lifts.
     const defer = this.ports.deferRunners?.(gone);
     // w8413: a string is why they never start here (a machine that runs no CI runner), not a hold
@@ -381,7 +475,19 @@ export async function realGuardEffects(procs?: () => Promise<Proc[]>): Promise<M
       ? {
           runners: async () => {
             const c = runnerCensus(await procs());
-            return c.listeners.map((l) => ({ root: l.root, busy: l.busy || c.workers.some((w) => w.root === l.root) }));
+            const same = (a: string, b: string) => flatLower(a) === flatLower(b);
+            return [
+              ...c.listeners.map((l) => ({ root: l.root, pid: l.pid, busy: l.busy || c.workers.some((w) => same(w.root, l.root)) })),
+              // w11541: a job whose listener is gone still runs from the drive
+              ...c.workers.filter((w) => !c.listeners.some((l) => same(l.root, w.root))).map((w) => ({ root: w.root, busy: true })),
+            ];
+          },
+          // w7019's stop: exit code 0, so run.cmd ends too, and refused while a job runs or the listener's log says it took one
+          stopRunner: async (r: GuardRunner) => {
+            if (r.pid === undefined) return 'a Runner.Worker runs without its listener';
+            const { winStopScript } = await import('./runnerMove.ts');
+            const x = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winStopScript(r.pid, r.root)], { timeoutMs: 60_000 });
+            return stopAnswer(x);
           },
           restartRunner: async (root: string) => {
             const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeoutMs: 60_000 });
