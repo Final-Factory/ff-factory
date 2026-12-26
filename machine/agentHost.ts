@@ -39,6 +39,7 @@ import { TRANSCRIPTS } from './transcriptLock.ts';
 import { addSecretEnv, redactSecrets, redactValue } from '../server/secrets.ts';
 import type { FromDaemon, SignalName, SignalPos } from '../server/machineProtocol.ts';
 import type { DeliveredAttachment, ImageInput, PermissionMode, Requester, SessionInfo, TranscriptEvent } from '../shared/types.ts';
+import { NO_GITHUB_TOKEN } from '../shared/ghLogin.ts';
 import { meterStates } from '../server/meterStates.ts';
 import { sealStore } from '../server/transcriptSeal.ts';
 import { scopeEndCause, scoped } from './linuxScope.ts';
@@ -499,6 +500,13 @@ export function hostCommand(dir: string, start: HostStart, scope: { platform?: N
 }
 
 /**
+ * The environment a host starts with: the daemon's. In a project whose runs are fenced it takes the run's own GitHub token or none,
+ * not the last one the daemon was given: the host's `gh` runs in the clone of a run that was sent without one (w11555).
+ */
+export const hostEnv = (spec: Pick<LaunchSpec, 'childFenced' | 'env'>, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv =>
+  spec.childFenced ? { ...env, GH_TOKEN: spec.env?.GH_TOKEN || NO_GITHUB_TOKEN, GITHUB_TOKEN: '' } : env;
+
+/**
  * Start a host: detached (outside node's own kill-on-exit job on Windows, its own session on a Mac, its own systemd scope
  * on Linux: machine/linuxScope.ts, w2474), output to host.log. `setup` (w11342): the folder removal, creation and initial
  * files, handed to the spawn thread with the launch so none of them run synchronously on the daemon's event loop.
@@ -943,7 +951,7 @@ export class HostedSession implements SessionHandle {
     };
     let pid: number | Promise<number>;
     try {
-      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, process.env, setup);
+      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, hostEnv(start.spec), setup);
     } catch (e) {
       failed(e);
       return false;

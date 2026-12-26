@@ -8831,6 +8831,13 @@ export class Daemon {
       const sdkClaude = this.agentClaude() ?? path.join(path.dirname(createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')), 'claude.exe');
       // w5877: one per daemon run, which never takes over another run's copies; w6417: made at the first ask (lowCopiesNow).
       this.lowCopiesNow();
+      // w11555: first of all, since what follows works in folders the runs write, inside the fence this node starts.
+      if (fencesAll(this.cfg)) {
+        const copy = await this.lowMakeAsync(process.execPath);
+        if (!copy) return this.lowFail('no Low copy of node could be made for this daemon\'s git');
+        this.gitNode = { copy, at: Date.now() };
+        makeSharedLockDirs(root);
+      }
       // w6284: the slot caches' first tick may have run before the Low node copy its copies need; try what it lacks again now.
       if (this.slotCaches) {
         this.slotCaches.retryNow();
@@ -8878,11 +8885,6 @@ export class Daemon {
       const gh = ghConfigDirFor(process.env);
       const editor = versions.length && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
       const transcripts = await this.lowTranscripts(root, exec, say);
-      if (fencesAll(this.cfg)) {
-        const copy = await this.lowMakeAsync(process.execPath);
-        if (!copy) return this.lowFail('no Low copy of node could be made for this daemon\'s git');
-        this.gitNode = { copy, at: Date.now() };
-      }
       this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(transcripts ? { transcripts } : {}) };
       log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor ? `start at Low too (launcher ${editor.launcher}), from their next start` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (no Low launcher or no Unity junction)'}`);
       await this.lowGhSelfTest(root, gh, exec, say);
@@ -11109,14 +11111,21 @@ export function useChildLogins(cfg: DaemonConfig): void {
   // The folders the start below needs, before the guard has a fence to make them in. The root is no run's to write, and a plain
   // mkdir makes nothing through a link that stands at the name.
   // One level down on Linux alone: Seatbelt lets a run take `cache` itself away and put a link there.
-  const under = process.platform === 'linux' ? WORKER_CACHE_CHILDREN.map((n) => path.join('cache', n)) : [];
-  for (const c of ['claude', 'cache', 'tmp', 'sandboxes', 'unity-slots', 'ffu-sandboxes', 'test-history', ...under]) {
+  // On Windows only in a `cache` made here, before any run: a run may write in one that was there, so those wait for the Low node
+  // (lowSetup). `home` is the Low programs' (lowEnv), and `transcripts` where the lock moves them (linkTranscripts).
+  const caches = WORKER_CACHE_CHILDREN.map((n) => path.join('cache', n));
+  const more = process.platform === 'linux' ? [...caches, ...(cfg.transcriptLock === 'on' ? [TRANSCRIPTS] : [])] : process.platform === 'win32' ? ['home'] : [];
+  const make = (c: string): boolean => {
     try {
-      fs.mkdirSync(path.join(cfg.root, c));
+      fs.mkdirSync(path.join(cfg.root!, c));
+      return true;
     } catch {
-      // there already
+      return false; // there already
     }
-  }
+  };
+  const fresh = make('cache');
+  for (const c of ['claude', 'tmp', 'sandboxes', 'unity-slots', 'ffu-sandboxes', 'test-history', ...more]) make(c);
+  if (fresh && process.platform === 'win32') makeSharedLockDirs(cfg.root);
   setGitLauncher(() => ({ ...places, refuse: "this project's daemon starts git only inside the worker fence, which is not set up yet (w11555)" }));
   guardFiles((line) => log(line));
 }

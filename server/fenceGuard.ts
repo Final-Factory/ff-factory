@@ -81,6 +81,8 @@ const answer = (m) => {
   Atomics.notify(flag, 0);
 };
 const lost = (why) => { gone ??= why; Atomics.store(flag, 1, 1); for (const i of [...open]) answer({ i, e: { code: 'EIO', message: 'the node inside the worker fence ' + gone } }); };
+// Said at once: on Windows the Low node below this one may keep the pipes open, so 'close' may never come. It ends as they shut.
+const end = (why) => { c.kill('SIGKILL'); lost(why + ' and was ended'); process.exit(); };
 const c = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 let err = '', rest = '';
 c.on('error', (e) => { lost('did not start: ' + e.message); process.exit(); });
@@ -93,14 +95,14 @@ c.stdout.setEncoding('utf8').on('data', (d) => {
     const line = rest.slice(0, at);
     rest = rest.slice(at + 1);
     let m;
-    try { m = JSON.parse(line); } catch { return void c.kill('SIGKILL'); }
+    try { m = JSON.parse(line); } catch { return end('answered no JSON'); }
     if (m && open.has(m.i)) answer(m);
   }
-  if (rest.length > max) c.kill('SIGKILL');
+  if (rest.length > max) end('answered too much');
 });
 const take = (m) => {
   if (m === 'end') return void c.stdin.end();
-  if (m === 'kill') return void c.kill('SIGKILL');
+  if (m === 'kill') return end('did not answer');
   open.add(m.i);
   if (m.s) sync.add(m.i);
   if (gone) return lost(gone);

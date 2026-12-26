@@ -339,3 +339,9 @@ test('a folder a person keeps on another disk through a link is still one the ru
   const { open } = runPlaces({ root, work: [path.join(root, 'sandboxes')] });
   assert.ok(open.includes(path.join(root, 'sandboxes')) && open.includes(far), open.join());
 });
+
+test('the folders Windows keeps Medium in tools are no place the runs write; elsewhere they are', () => {
+  const at = (platform: NodeJS.Platform, p: string) => runPlaces({ root: '/r', platform }).shut.includes(path.resolve('/r', p));
+  for (const p of ['tools/low', 'tools/unity-low', 'tools/git-session', 'tools/shims']) assert.deepEqual([at('win32', p), at('linux', p), at('darwin', p)], [true, false, false], p);
+  assert.ok(!at('win32', 'tools') && !at('win32', 'tools/git'), 'the rest of tools is theirs');
+});

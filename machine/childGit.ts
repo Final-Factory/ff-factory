@@ -15,7 +15,7 @@ import { gitExePath } from '../server/agentGit.ts';
 import type { GitLaunch, GitRefusal } from '../server/safeGit.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, LOCKED_CHILDREN } from './writeLock.ts';
-import { lowEnv, openChildren } from './lowIntegrity.ts';
+import { lowEnv, MEDIUM_TOOLS, OLD_TOOLS_SHIMS, openChildren } from './lowIntegrity.ts';
 
 /** Where the child daemon's git finds its home (childRuns.ts childGitHome): a folder its workers can read and not write, and Low too. */
 export const childGitHomeDir = (root: string): string => path.join(root, 'tools-medium', 'git-home');
@@ -48,14 +48,17 @@ export interface ChildGitFence {
 }
 
 /** Where a light child's runs can write and where never, for this process's own work there (safeGit.ts workersReach). */
-export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'>): Required<Pick<GitLaunch, 'open' | 'shut'>> {
+export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'> & { platform?: NodeJS.Platform }): Required<Pick<GitLaunch, 'open' | 'shut'>> {
   const root = path.resolve(f.root);
   const work = (f.work ?? []).filter((w): w is string => !!w).map((w) => path.resolve(w));
+  // Windows labels what the daemon keeps in `tools` Medium (lowTargets): a Low helper could not write there, and its own node is
+  // made in one of them. On the others the runs may write there while the shared lock is off.
+  const kept = (f.platform ?? process.platform) === 'win32' ? [...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(root, 'tools', c)) : [];
   const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d), whole(d)]))];
   return {
     // A folder that holds the root (a sandboxes folder above it) opens nothing of it but these.
     open: both([...openChildren(root, work).map((c) => path.join(root, c)), ...work.filter((w) => !root.startsWith(w + path.sep) && w !== root)]),
-    shut: both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])]),
+    shut: both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...kept, ...(f.appDir ? [path.resolve(f.appDir)] : [])]),
   };
 }
 /** The same place by its real name (/var and /private/var on a Mac); the root is there, a folder in it maybe not yet. */
