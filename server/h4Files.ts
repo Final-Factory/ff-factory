@@ -233,8 +233,8 @@ export async function references(cellData: string, now: Date) {
   // Open requests and waiting cards name recent files, however old the name is.
   const json = (f: string) => (lstat(path.join(cellData, f)) ? JSON.parse(fs.readFileSync(path.join(cellData, f), 'utf8')) : {}) as { items?: WorkItem[]; sessions?: SessionInfo[] };
   const live: [string, unknown][] = [
-    ...(json('state.json').sessions ?? []).map((s): [string, unknown] => [`waiting card of ${s.id}`, s.waitingOn]),
-    ...(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)).map((w): [string, unknown] => [`request ${w.id} (${w.title})`, w]),
+    ...(json('state.json').sessions ?? []).map((s): [string, unknown] => [`waiting card of ${s.id} (${s.status}, since ${s.waitingOn?.at})`, s.waitingOn]),
+    ...(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)).flatMap((w) => Object.entries(w).map(([field, v]): [string, unknown] => [`request ${w.id} (${w.status}: ${w.title}), in its ${field}`, v])),
   ];
   for (const [where, v] of live) {
     const open: Named = { pictures: new Set(), attachments: new Set(), recent: new Map() };

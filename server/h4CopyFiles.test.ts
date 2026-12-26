@@ -377,9 +377,13 @@ describe('w11564: files a finished split left behind', () => {
     const { items } = JSON.parse(read(cell, 'work.json')) as { items: object[] };
     put(cell, 'data/work.json', { items: [...items, { id: 'w92', title: 'belts', status: 'active', brief: id('open') }, { id: 'w93', status: 'done', brief: id('closed') }] });
     const state = JSON.parse(read(cell, 'state.json')) as { sessions: object[] };
-    put(cell, 'data/state.json', { ...state, sessions: [...state.sessions, { id: 's-wait', waitingOn: { who: 'x', about: '/api/uploads/s-ff/card' } }] });
-    const { counts, missing } = await checkH4CopyFiles(hub, cell);
-    assert.deepEqual(missing.recent, [`${id('first')}: chat s-ff`, `${id('new')}: chat s-ff`, `${id('open')}: request w92 (belts)`, 's-ff/card: waiting card of s-wait', 's-ff/newpic: chat s-ff', 's-ff/newurl: chat s-ff']);
+    put(cell, 'data/state.json', { ...state, sessions: [...state.sessions, { id: 's-wait', status: 'idle', waitingOn: { at: '2026-11-20T00:00:00Z', who: 'x', about: '/api/uploads/s-ff/card' } }] });
+    const mock = path.join('review', 'w5475-mocks', `map-${id('open')}-1080.png`);
+    put(cell, mock, 'a copy');
+    put(cell, 'review/w5475-mocks/other-att_zzzzzzzzzzzz.png', 'not missing');
+    const { counts, missing, copiesInReview } = await checkH4CopyFiles(hub, cell);
+    assert.deepEqual(copiesInReview, { [id('open')]: path.join(cell, mock) });
+    assert.deepEqual(missing.recent, [`${id('first')}: chat s-ff`, `${id('new')}: chat s-ff`, `${id('open')}: request w92 (active: belts), in its brief`, 's-ff/card: waiting card of s-wait (idle, since 2026-11-20T00:00:00Z)', 's-ff/newpic: chat s-ff', 's-ff/newurl: chat s-ff']);
     assert.equal(counts.recent.picturesMissing, 3);
     assert.equal(counts.recent.attachmentsMissing, 3);
     for (const x of [id('ancient'), id('closed')]) assert.ok(missing.attachments.includes(x), x);

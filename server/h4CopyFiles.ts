@@ -68,6 +68,21 @@ function reviewRemoved(hubRoot: string, cellRoot: string, splitAt: number) {
   return n;
 }
 
+/** Copies among the report media of either portal, by the attachment id in the file's name: a missing attachment may be there. */
+function inReview(roots: string[], ids: readonly string[]) {
+  const wanted = new Set(ids);
+  const found: Record<string, string> = {};
+  for (const root of ids.length ? roots : []) {
+    const dir = path.join(root, 'review');
+    if (!fs.existsSync(dir)) continue;
+    for (const e of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      const id = e.isFile() ? /att_[a-z0-9]{12}(?![a-z0-9])/.exec(e.name)?.[0] : undefined;
+      if (id && wanted.has(id)) found[id] ??= path.join(e.parentPath, e.name);
+    }
+  }
+  return found;
+}
+
 /** After how many days each portal deletes attachments nobody used and pictures (0: never). */
 function cleanUpDays(root: string) {
   const c = readJson<{ attachments?: { retentionDays?: number }; hostGuard?: { cleanup?: { mediaDays?: number } } }>(path.join(root, 'config', 'config.json'));
@@ -80,6 +95,7 @@ export async function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
   return {
     counts: { ...found, reportMedia: reviewRemoved(hubRoot, cellRoot, splitTime(readMarker(hubRoot).dir)), cleanUpDays: { mainPortal: cleanUpDays(hubRoot), cell: cleanUpDays(cellRoot) } },
     missing,
+    copiesInReview: inReview([cellRoot, hubRoot], missing.attachments),
   };
 }
 
@@ -110,8 +126,8 @@ async function main(argv: string[]) {
   } else if (flags[0] === '--originals' || flags[0] === '--free-originals') {
     out = { action: 'free-originals', ...(await freeH4Originals(hub, cell, { apply: flags[0] === '--free-originals' })) };
   } else {
-    const { counts, missing } = await checkH4CopyFiles(hub, cell);
-    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}) };
+    const { counts, missing, copiesInReview } = await checkH4CopyFiles(hub, cell);
+    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing, copiesInReview } : {}) };
   }
   console.log(JSON.stringify({ ok: true, ...out }, null, 2));
 }
