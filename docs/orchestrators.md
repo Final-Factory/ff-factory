@@ -2215,6 +2215,12 @@ from the other pilots, server/mergeOnGreen.ts) is in the arm:
   in a gated repository) is run, and a failure refused with its lines and the section to add (Kind:, a claims table, Not
   verified:). Before, FinalFactory #3741 (a draft), #3748 and #3760 (no Evidence section) were each refused only after
   green CI, a worker turn each. `ff-pr push` runs the same check after its push and prints a WARNING when it fails.
+- w11565: a merge FF Factory was stopped in the middle of finishes itself. Just before it asks GitHub, the blocker watch
+  records the head on the gate (`mergeOnGreen.merging`) and waits for the ledger to be on disk
+  (Orchestrators.mergeBegun). At the next start a pull request found merged at that very head is FF Factory's own merge:
+  the worker's report is filed as after any merge on green. Before, ffu#3585 (merged 2026-12-26 at 03:59:03Z as the cell was
+  killed for memory) was logged as "FF Factory did not merge it" and the report was dropped. Merged at another head, or with
+  no such record, it is still somebody else's merge.
 - w5549 (the rogue-worker audit w5451, item 17; lothsahn: "merge_on_green only merges the worker's own PR"): FF Factory
   merges on green only the worker's own pull request, read from GitHub, never from the worker's word. When it arms,
   blocked_on reads the pull request (the same health read, now with `headRefName`, `headRepository`,
@@ -3464,6 +3470,10 @@ what changed there and pushes it (`server/memoryGit.ts`, on every backup pass: a
 - **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the neutral noreply
   identity (`FF Factory <ff-factory@users.noreply.github.com>`, w10192), never a single person's or this machine's global identity.
 - It never pulls, merges or force-pushes. One machine owns a memory root; a push that is refused stays local and says so.
+- **A project's cell has its own branch** (w11565): `cell/<project>` in the same repository, asked for and pushed with its
+  vault's GitHub token (docs/vault.md 13.1). A cell moved off the main portal starts with a copy of that portal's memory,
+  repository included, and both go on committing: on one branch the second to push is refused for good, and a merge would
+  carry the folders one of them removed into the other. The main portal keeps the branch it has.
 
 To switch it on (the owner does this once; nothing in config changes):
 

@@ -799,7 +799,8 @@ export interface Config {
     referenceRepo?: string;
     /**
      * Every how many minutes the base clone, which the orchestrators read, is fetched and moved to defaultBase
-     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it).
+     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it), except
+     * in a project's cell, which always refreshes its own clone (w11565: 0 is the default there).
      */
     refreshMinutes?: number;
   };
@@ -1464,6 +1465,16 @@ export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' |
   if (!cfg.cellMode) return true;
   if (cfg.cellMode.project === 'final-factory') return true;
   return cfg.project?.community === true;
+}
+
+/**
+ * w11565: whether this process looks after the CI of the game's repositories (server/repoCi.ts: ffu and FinalFactory): the
+ * CI queue, the trunk watch and what they do (hold and cancel runs, file a trunk's fix). Exactly one portal does: Final
+ * Factory's own cell, or the one portal of an install not split yet. Two would each file a red trunk's fix.
+ */
+export function ownsGameCi(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (cfg.cellMode) return cfg.cellMode.project === 'final-factory';
+  return !isPortalOnlyHub(cfg) && isFinalFactoryInstall(cfg);
 }
 
 export function loadConfig(): Config {

@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
+import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, ownsGameCi, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, readableConfigFiles, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { splitTime, splitWorkers } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
@@ -110,7 +110,8 @@ import { deleteLogin, LOGIN_DELETE_DIR, serveLoginDeletes } from './loginDelete.
 import { goneProbeChats } from './probeChat.ts';
 import { PROBE_STILLS_DIR, serveProbeStills } from './probeStills.ts';
 import { addRemoteProject, serveProjectAdds } from './projectAdd.ts';
-import { describeMemoryGit, versionMemory } from './memoryGit.ts';
+import { describeMemoryGit, memoryBranchOf, versionMemory } from './memoryGit.ts';
+import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
@@ -132,7 +133,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } fr
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { GithubTokens, PORTAL_MACHINE, ghRunner, githubFromVault, githubPersonOf, githubTokens, setGithubTokens } from './githubTokens.ts';
+import { GithubTokens, ghRunner, githubFromVault, githubPersonOf, githubTokens, portalFromVault, setGithubTokens } from './githubTokens.ts';
 import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
@@ -403,7 +404,11 @@ const versionMemoryNow = () => {
   // A dry run pushes nothing: the memory's remote is the real portal's.
   if (isDryRun) return;
   // w10192: orchestrator memory backups belong to no single person; use the neutral noreply identity rather than a person's.
-  void versionMemory(memoryRoot, { identity: { ...NEUTRAL_GIT_IDENTITY } })
+  // w11565: a cell's account has no GitHub login: it asks and pushes with its vault's token, on a branch of its own. The
+  // first pass can come before the vault is open: the next one, ten minutes on, does it.
+  if (cfg.cellMode && !githubTokens()) return;
+  const cell = cfg.cellMode ? { gh: ghRunner(undefined, 'the orchestrator memory'), access: (url: string) => portalGitAccess(url), branch: memoryBranchOf(cfg) } : {};
+  void versionMemory(memoryRoot, { identity: { ...NEUTRAL_GIT_IDENTITY }, ...cell })
     .then((r) => {
       const line = describeMemoryGit(r);
       // A push that keeps failing says so once, not every ten minutes.
@@ -1977,7 +1982,11 @@ const ledgerSweep = new LedgerSweep({
 let nightlyAt: number | undefined;
 const githubStatus = new GithubStatus();
 // w9702 / w10750 / w10758: the CI priority queue (server/ciQueue.ts), read and acted on with the portal's token; ci_hold lists it.
+// w11565: only the portal that looks after the game's repositories polls them, or could act on what it reads.
+const gameCi: { repos?: readonly [] } = ownsGameCi(cfg) ? {} : { repos: [] };
+if (gameCi.repos) agents.orchestrators.ciElsewhere = "Final Factory's own portal looks after the CI of ffu and FinalFactory (its queue, its trunks' state, mass merges); this one does not poll them";
 const ciQueue = new CiQueueWatch({
+  ...gameCi,
   ledger: agents.orchestrators,
   gh: (repo) => ghRunner(undefined, `w9702 CI queue on ${repo}`),
   conflictsMode: () => cfg.ciQueueConflicts,
@@ -1985,7 +1994,7 @@ const ciQueue = new CiQueueWatch({
   scaleMode: () => cfg.ciQueueScale,
   earlyConflictFront: () => cfg.ciEarlyConflictFront,
 });
-agents.orchestrators.ciQueueListing = () => ciQueue.listing();
+agents.orchestrators.ciQueueListing = () => agents.orchestrators.ciElsewhere ?? ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
 const blockerWatch = new BlockerWatch({
@@ -1993,6 +2002,7 @@ const blockerWatch = new BlockerWatch({
   orchestrators: agents.orchestrators,
   // w9701 / w10234: PR CI held while a repo's trunk does not build or has a broken test, and an operator's mass merge.
   trunkWatch: new TrunkWatch({
+    ...gameCi,
     ledger: agents.orchestrators,
     gh: (repo) => ghRunner(undefined, `w9701 trunk hold on ${repo}`),
     testFailures: (repo, since) => recentPrGateTestFailures(testHistory, repo, since),
@@ -2085,7 +2095,7 @@ sendDispatcherNotice = (line) => agents.orchestrators.toDispatcher(line);
 agents.daemonSha = (id) => machines.daemonVersions().find((d) => d.id === id.toLowerCase())?.sha;
 agents.lastDaemonSha = (id) => machines.lastDaemonCommit(id.toLowerCase());
 // The orchestrators' base clone, kept on origin's newest code (w467, server/baseRefresh.ts; config repo.refreshMinutes).
-startBaseRefresh(cfg);
+startBaseRefresh(cfg, console.log, hostNotice);
 max.onEvent = (ev) => intake.onMaxEvent(ev);
 providers.onConversation = (c) => intake.onConversation(c);
 providers.onRequest = (m) => intake.onRequest(m);
@@ -3251,7 +3261,7 @@ const vaultView = () => ({
   machines: machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), claudeFromVault: true, githubFromVault: githubFromVault(cfg, m.id) })),
   enrolled: enrolledMachines(cfg.dataDir),
   github: github.list(),
-  githubPortal: githubFromVault(cfg, PORTAL_MACHINE),
+  githubPortal: portalFromVault(cfg),
   githubApps: githubApps.list(),
   gemini: gemini.list(),
   antigravity: agyAccounts.list(),
