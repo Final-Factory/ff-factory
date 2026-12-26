@@ -3694,6 +3694,11 @@ export interface WorkBlocker {
     rechecks?: number;
     /** w10234: this head is an in-flight pre-merge freshness recheck; the CI queue never cancels/re-queues it. */
     recheck?: boolean;
+    /**
+     * w11565: FF Factory asked GitHub to merge `head`, on disk before it asked. A portal that is killed before it reads the
+     * answer finds the pull request merged at its next start, and files the report as after any merge of its own.
+     */
+    merging?: { head: string; at: string };
   };
   /**
    * deploy (w2140): the portal's automatic deploy is held because CI failed on the head of its main, so this gate cannot

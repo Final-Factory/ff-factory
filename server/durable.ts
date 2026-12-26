@@ -597,6 +597,8 @@ export class SnapshotFile {
   private committed = 0;
   private lastStart = 0;
   private failures = 0;
+  /** writtenNow: who waits for which version. */
+  private readonly waiters = new Set<{ v: number; done: (ok: boolean) => void }>();
   /** changedNow: the next write starts without waiting (w2044). */
   private urgent = false;
   /** The last background write, for tests and shutdown. */
@@ -635,6 +637,26 @@ export class SnapshotFile {
     this.schedule();
   }
 
+  /**
+   * Saves what is in memory now and resolves once it is on disk (w11565: before an act another start must know of), or
+   * false when it is not within `timeoutMs`. Off the main thread, like changedNow.
+   */
+  writtenNow(timeoutMs = 10_000): Promise<boolean> {
+    // A write already running may have read the text before this change: the one after it has it.
+    const v = this.version + 1;
+    return new Promise((resolve) => {
+      const w = { v, done: (ok: boolean) => (clearTimeout(timer), this.waiters.delete(w), resolve(ok)) };
+      const timer = setTimeout(() => w.done(false), timeoutMs);
+      this.waiters.add(w);
+      this.changedNow();
+    });
+  }
+
+  private commit(v: number) {
+    this.committed = v;
+    for (const w of [...this.waiters]) if (v >= w.v) w.done(true);
+  }
+
   get pending() {
     return this.dirty || this.writing;
   }
@@ -659,7 +681,7 @@ export class SnapshotFile {
     const v = ++this.version;
     try {
       const text = this.serializeAsync ? await this.serializeAsync() : this.serialize();
-      if (await writeFileDurableAsync(this.file, text, { ...this.o, stillWanted: () => v > this.committed })) this.committed = v;
+      if (await writeFileDurableAsync(this.file, text, { ...this.o, stillWanted: () => v > this.committed })) this.commit(v);
       this.failures = 0;
     } catch (e) {
       const dir = await fileWrites.run(this.file, 'exists', path.dirname(this.file)).catch(() => true);
@@ -675,6 +697,7 @@ export class SnapshotFile {
     // The folder is gone (a test's temp folder, or the data drive): nothing to retry into.
     if (gone) {
       this.dirty = false;
+      for (const w of [...this.waiters]) w.done(false);
       return;
     }
     this.dirty = true;
@@ -689,7 +712,7 @@ export class SnapshotFile {
     const v = ++this.version;
     try {
       writeFileDurable(this.file, this.serialize(), this.o);
-      this.committed = v;
+      this.commit(v);
       this.dirty = false;
       this.failures = 0;
     } catch (e) {

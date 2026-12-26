@@ -1315,6 +1315,11 @@ export class Store {
     this.stateFile.changedNow();
   }
 
+  /** Saves the ledger and resolves once it is on disk; false when it is not within ten seconds (w11565). */
+  workSaved(): Promise<boolean> {
+    return this.workFile.writtenNow();
+  }
+
   /** Resolves once no background save is running or due (tests). */
   async saved() {
     await Promise.all([this.stateFile.idle(), this.workFile.idle()]);

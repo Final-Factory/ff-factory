@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { run, type RunResult } from './proc.ts';
 import { approvedRemote } from './remoteGuard.ts';
+import { portalGitAccess, type PortalGitAccess } from './portalGit.ts';
 import { gitFolderOf, isolatedFetch, plainRefName, type RawGit } from './isolatedFetch.ts';
 
 export interface BaseFetchOptions {
@@ -28,6 +29,8 @@ export interface BaseFetchOptions {
   what: string;
   raw?: RawGit;
   warn?: (line: string) => void;
+  /** The credential for the fetch itself (tests); default server/portalGit.ts: a cell's vault token, nothing on the main portal. */
+  access?: (url: string) => PortalGitAccess;
 }
 
 const defaultRaw: RawGit = (args, o = {}) => run('git', args, { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...o.env }, timeoutMs: o.timeoutMs ?? 120_000, signal: o.signal });
@@ -52,6 +55,9 @@ export async function fetchBaseClone(o: BaseFetchOptions): Promise<RunResult> {
     return r.code === 0 ? r.stdout : undefined;
   }, `${o.what} in the base clone ${o.basePath}`, remote);
   if (ok.refused !== undefined) return fail(ok.refused);
-  const res = await isolatedFetch({ raw, gitDir, scratch: scratchFor(o.dataDir, gitDir), url: ok.url, remote, branches: o.branches, prune: !o.branches, timeoutMs: o.timeoutMs, message: `ff-factory: ${o.what} (w7790)` });
-  return res.ok ? { code: 0, stdout: '', stderr: '' } : fail(res.line ?? 'the fetch failed');
+  // Only the call that talks to GitHub gets the token (w11565).
+  const access = (o.access ?? portalGitAccess)(ok.url);
+  const withAccess: RawGit = (args, x = {}) => raw(args, args.includes('fetch') ? { ...x, env: { ...x.env, ...access.env } } : x);
+  const res = await isolatedFetch({ raw: withAccess, gitDir, scratch: scratchFor(o.dataDir, gitDir), url: ok.url, remote, branches: o.branches, prune: !o.branches, timeoutMs: o.timeoutMs, message: `ff-factory: ${o.what} (w7790)` });
+  return res.ok ? { code: 0, stdout: '', stderr: '' } : fail(`${res.line ?? 'the fetch failed'}${access.missing ? ` (${access.missing})` : ''}`);
 }

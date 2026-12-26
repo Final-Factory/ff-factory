@@ -98,10 +98,14 @@ const ranLongText = (s: CiState): CiState => ({ ...s, ranLong: true, text: `${s.
 /** A pull request's state (w754): open, merged, or closed without merging, and a line saying how. */
 export type PrState = { state: 'open' | 'merged' | 'closed'; text: string; sha?: string };
 
+/** w11565: this gate's pull request is merged at the very head FF Factory had asked GitHub to merge: its own merge, whose answer it never read. */
+const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { head: string } } }, s: CiState | undefined): boolean =>
+  g.kind === 'ci' && !!s?.merged && !!g.mergeOnGreen?.merging && sameCommit(g.mergeOnGreen.merging.head, g.mergeOnGreen.head) && sameCommit(s.head, g.mergeOnGreen.head);
+
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -1060,6 +1064,7 @@ export class BlockerWatch {
   private async clearAll(w: WorkItem, gates: readonly { kind: string; ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string } }[], why: string, ci: ReadonlyMap<string, CiState | undefined>) {
     const g = gates.length === 1 && gates[0].kind === 'ci' && gates[0].ref && gates[0].mergeOnGreen ? gates[0] : undefined;
     if (!g || !this.d.orchestrators.mergedOnGreen) return this.d.orchestrators.unblock(w.id, why);
+    if (ownMerge(g, ci.get(ciKey(g.ref!, g.head)))) return this.finishMerge(w, g.ref!, why);
     if (!ci.get(ciKey(g.ref!, g.head))?.green) return this.d.orchestrators.unblock(w.id, `${why}; FF Factory did not merge it (the checks are not all green), and the report you left with merge_on_green was not filed`);
     let unchecked: string | undefined;
     try {
@@ -1067,6 +1072,8 @@ export class BlockerWatch {
       const fresh = await this.checkFreshBeforeMerge(w, g);
       if (fresh.defer) return;
       unchecked = fresh.why;
+      // On disk before GitHub is asked (w11565): a portal killed in between knows the merge as its own at its next start.
+      if (this.d.orchestrators.mergeBegun && !(await this.d.orchestrators.mergeBegun(w.id, g as WorkBlocker))) return;
       await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
     } catch (e) {
       const said = clipLine((e as Error).message, 1200);
@@ -1080,6 +1087,13 @@ export class BlockerWatch {
     this.freshRechecks.delete(`${w.id} ${g.ref}`);
     this.d.orchestrators.mergedOnGreen(w.id, why);
     await this.noteMerged(g.ref!, this.d.githubPerson?.(w));
+  }
+
+  /** w11565: a merge FF Factory began and was stopped in the middle of (ownMerge): the rest of it, the report included. */
+  private async finishMerge(w: WorkItem, ref: string, why: string, g?: WorkBlocker) {
+    console.log(`blocker watch: ${w.id}: ${ref} was merged by FF Factory before it was stopped; finishing that merge now (w11565)`);
+    this.d.orchestrators.mergedOnGreen!(w.id, `${why}; FF Factory merged it, and was stopped before it read GitHub's answer`, g);
+    await this.noteMerged(ref, this.d.githubPerson?.(w));
   }
 
   /**
@@ -1190,7 +1204,9 @@ export class BlockerWatch {
     const merge = this.d.orchestrators.mergedOnGreen
       ? cleared.filter((x) => x.g.kind === 'ci' && x.g.ref && x.g.mergeOnGreen && ci.get(ciKey(x.g.ref, x.g.head))?.green && by(x.g) && gates.every((y) => by(y.g) !== by(x.g) || cleared.includes(y)))
       : [];
-    const rest = cleared.filter((x) => !merge.includes(x));
+    const own = this.d.orchestrators.mergedOnGreen ? cleared.filter((x) => x.g.ref && ownMerge(x.g, ci.get(ciKey(x.g.ref, x.g.head))) && gates.every((y) => by(y.g) !== by(x.g) || cleared.includes(y))) : [];
+    const rest = cleared.filter((x) => !merge.includes(x) && !own.includes(x));
+    for (const x of own) await this.finishMerge(w, x.g.ref!, x.v.why, x.g);
     for (const x of merge) {
       const g = x.g;
       let unchecked: string | undefined;
@@ -1199,6 +1215,8 @@ export class BlockerWatch {
         const fresh = await this.checkFreshBeforeMerge(w, g);
         if (fresh.defer) continue;
         unchecked = fresh.why;
+        // As in clearAll (w11565).
+        if (this.d.orchestrators.mergeBegun && !(await this.d.orchestrators.mergeBegun(w.id, g))) continue;
         await (this.d.merge ? this.d.merge(g.ref!, g.mergeOnGreen!.head, this.d.githubPerson?.(w)) : ghMerge(g.ref!, g.mergeOnGreen!.head, ghRunner(this.d.githubPerson?.(w), `the merge of ${g.ref}`), this.d.evidenceScript));
       } catch (e) {
         const said = clipLine((e as Error).message, 1200);
@@ -1985,7 +2003,7 @@ export async function ghChecks(ref: string, run: Runner = runProc, online?: (mac
     if (p.code !== 0) throw new Error(`gh pr view ${ref}: ${ghSaid(p)}`);
     pr = JSON.parse(p.stdout) as { state?: string; headRefOid?: string };
   }
-  if (pr.state === 'MERGED' || pr.state === 'CLOSED') return checksState(pr, ref);
+  if (pr.state === 'MERGED' || pr.state === 'CLOSED') return { ...checksState(pr, ref), ...(pr.headRefOid ? { head: pr.headRefOid } : {}) };
   if (!pr.headRefOid) throw new Error(`gh pr view ${ref} gave no head commit; its checks: ${ghSaid(r)}`);
   // w3786: the runs of the commit waited on, whatever head the (possibly cached) health read gave.
   const a = await get(`repos/${m[1]}/actions/runs?head_sha=${want ?? pr.headRefOid}&per_page=100`);

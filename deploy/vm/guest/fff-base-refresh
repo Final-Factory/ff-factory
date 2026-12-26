@@ -21,25 +21,5 @@ if [ -d "$BASE_PATH/.git" ]; then
 else
   log "no hub base clone at $BASE_PATH (fffctl base-clone)"
 fi
-# w8946: refresh active cells that carry their own base clone (e.g. final-factory cell). Non-fatal per cell.
-for rec in "$FFF_CELLS_ETC"/*/cell.json; do
-  [ -f "$rec" ] || continue
-  [ "$(jq -r '.state // empty' "$rec" 2>/dev/null)" = active ] || continue
-  cid=$(basename "$(dirname "$rec")")
-  cbase=$FFF_ROOT/projects/$cid/base
-  [ -d "$cbase/.git" ] || continue
-  cbranch=$(runuser -u "fff-$cid" -- git -C "$cbase" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo "$BASE_BRANCH")
-  if ! runuser -u "fff-$cid" -- git -C "$cbase" fetch --prune --quiet origin; then
-    warn "cell $cid: base clone fetch failed"
-    continue
-  fi
-  if [ -n "$(runuser -u "fff-$cid" -- git -C "$cbase" status --porcelain --untracked-files=no)" ]; then
-    warn "cell $cid: base clone has modified files; HEAD left where it is"
-    continue
-  fi
-  if runuser -u "fff-$cid" -- git -C "$cbase" checkout --quiet --detach "origin/$cbranch"; then
-    log "cell $cid: base clone at $(runuser -u "fff-$cid" -- git -C "$cbase" log -1 --format='%h %cr')"
-  else
-    warn "cell $cid: base clone checkout origin/$cbranch failed"
-  fi
-done
+# A project's cell refreshes its own base clone (server/baseRefresh.ts, w11565): the token its fetch needs is in the cell's
+# vault, which only the cell opens. Fetching it here as fff-<id> failed every time (that account has no GitHub login).
