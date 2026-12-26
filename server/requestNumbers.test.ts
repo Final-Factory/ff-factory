@@ -122,6 +122,8 @@ test('over the wire: the hub sends the block, the portal takes it and answers wh
   registry(hubDir, [FF]);
   const cell = new Store(cellDir);
   const got: CellSettings[] = [];
+  let old = true;
+  let now = Date.now();
   const deps = {
     project: 'final-factory',
     readJson: async (req: http.IncomingMessage) => {
@@ -130,20 +132,29 @@ test('over the wire: the hub sends the block, the portal takes it and answers wh
       return JSON.parse(b) as unknown;
     },
     send: (res: http.ServerResponse, status: number, body: unknown) => (res.writeHead(status), res.end(JSON.stringify(body))),
-    applySettings: (s: CellSettings) => (got.push(s), s.requestNumbers && takeCellNumbers(cell, s.requestNumbers, true)),
+    applySettings: (s: CellSettings) => (got.push(s), old || !s.requestNumbers ? undefined : takeCellNumbers(cell, s.requestNumbers, true)),
   } as unknown as CellInternalDeps;
   const server = http.createServer((req, res) => (req.url === '/internal/project' ? void cellInternal(deps, req, res, req.url) : void (res.writeHead(200), res.end('{}'))));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => (server.closeAllConnections(), server.close()));
   registry(hubDir, [{ ...FF, cell: { port: (server.address() as { port: number }).port } }]);
   const hub = openHub(hubDir);
-  const proxy = new CellProxy({ auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth, projects: hub.projects, secretsDir: hubDir, machineLinkMode: () => 'tailnet' as never, publicUrl: () => undefined, send: () => undefined, tookNumbers: (id, from, used) => hub.numbers.took(id, from, used) });
+  const proxy = new CellProxy({ auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth, projects: hub.projects, secretsDir: hubDir, machineLinkMode: () => 'tailnet' as never, publicUrl: () => undefined, send: () => undefined, now: () => now, tookNumbers: (id, from, used) => hub.numbers.took(id, from, used) });
+  // The main portal restarts first: the cell still on the release before takes the settings, and not the numbers.
   await proxy.pushAll(true);
+  assert.equal(hub.store.nextWorkId(), 'w11561');
+  old = false;
+  now += 6_000;
+  await proxy.pushAll();
   assert.deepEqual(got[0]?.requestNumbers, { from: 100_000, to: 199_999 });
   assert.equal(hub.store.nextWorkId(), 'w11591');
   assert.equal(cell.nextWorkId(), 'w100000');
-  await proxy.pushAll(true);
+  await proxy.pushAll();
   assert.deepEqual(got.at(-1)?.requestNumbers?.both, { above: 11499, upTo: 11560 }, 'and then which numbers both had used');
+  const n = got.length;
+  now += 6_000;
+  await proxy.pushAll();
+  assert.equal(got.length, n, 'taken: no more often than the other settings');
 });
 
 test('settings: the numbers are checked, and only what a project is told is kept', () => {
