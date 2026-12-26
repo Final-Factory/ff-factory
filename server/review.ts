@@ -147,26 +147,27 @@ export class ReviewStore {
   // ---------------------------------------------------------------- a machine's daemon sends them
 
   /** A machine's publish_review: check the call, and give its daemon one upload per file to send (PUT /machine/review/<id>). */
-  plan(machineId: string, input: { topic: unknown; files: unknown }): { topic: string; uploads: { uploadId: string; name: string; size: number; chunkBytes: number }[] } {
-    this.expire();
+  async plan(machineId: string, input: { topic: unknown; files: unknown }): Promise<{ topic: string; uploads: { uploadId: string; name: string; size: number; chunkBytes: number }[] }> {
+    await this.expire();
     const raw = Array.isArray(input.files) ? (input.files as PlannedFile[]) : [];
     const files = raw.map((f) => ({ name: f?.name, size: Number(f?.size), sha256: String(f?.sha256 ?? '').toLowerCase() }));
     const { topic, names } = this.check(input.topic, files);
     for (const [i, f] of files.entries()) if (!SHA256.test(f.sha256)) throw new ReviewError(400, `${names[i]}: sha256 must be 64 hex digits`);
-    fs.mkdirSync(this.partialDir, { recursive: true });
-    const uploads = files.map((f, i) => {
+    await fs.promises.mkdir(this.partialDir, { recursive: true });
+    const uploads = [];
+    for (const [i, f] of files.entries()) {
       const u: Upload = { uploadId: `rv_${randomBytes(12).toString('hex')}`, machineId, topic, name: names[i], size: f.size, sha256: f.sha256, createdAt: this.now() };
-      fs.writeFileSync(this.partPath(u.uploadId), '');
+      await fs.promises.writeFile(this.partPath(u.uploadId), '');
       this.uploads.set(u.uploadId, u);
-      return { uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: REVIEW_CHUNK };
-    });
+      uploads.push({ uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: REVIEW_CHUNK });
+    }
     return { topic, uploads };
   }
 
   /** How far a machine's upload got (where its daemon resumes). */
-  status(machineId: string, uploadId: string): { received: number; size: number } {
+  async status(machineId: string, uploadId: string): Promise<{ received: number; size: number }> {
     const u = this.upload(machineId, uploadId);
-    return { received: this.received(u.uploadId), size: u.size };
+    return { received: await this.received(u.uploadId), size: u.size };
   }
 
   /**
@@ -175,36 +176,37 @@ export class ReviewStore {
    */
   async append(machineId: string, uploadId: string, offset: number, body: AsyncIterable<Buffer | string> | Iterable<Buffer | string>): Promise<{ received: number; size: number; path?: string }> {
     const u = this.upload(machineId, uploadId);
-    if (this.writing.has(uploadId)) throw new ReviewError(409, 'a chunk of this upload is still being written', this.received(uploadId));
+    if (this.writing.has(uploadId)) throw new ReviewError(409, 'a chunk of this upload is still being written', await this.received(uploadId));
     this.writing.add(uploadId);
     try {
-      const have = this.received(uploadId);
+      const have = await this.received(uploadId);
       if (offset !== have) throw new ReviewError(409, `resume at ${have}`, have);
-      const fd = fs.openSync(this.partPath(uploadId), 'a');
+      const fd = await fs.promises.open(this.partPath(uploadId), 'a');
       let got = 0;
       try {
         for await (const c of body) {
           const b = typeof c === 'string' ? Buffer.from(c) : c;
           got += b.length;
           if (got > MAX_CHUNK || have + got > u.size) {
-            // Closed once, below (w10825): the throw first awaits the body's end, and by then the number may be another file's.
-            fs.ftruncateSync(fd, have);
+            // Closed once, below (w10825).
+            // By path: Windows refuses to cut a file through a handle opened to append.
+            await fs.promises.truncate(this.partPath(uploadId), have);
             throw new ReviewError(413, got > MAX_CHUNK ? `a chunk is at most ${fmtBytes(MAX_CHUNK)}` : `more than the ${u.size} bytes announced`, have);
           }
-          fs.writeSync(fd, b);
+          await fd.appendFile(b); // all of it: write() may stop short
         }
       } finally {
-        fs.closeSync(fd);
+        await fd.close();
       }
       const received = have + got;
       if (received < u.size) return { received, size: u.size };
       const sha = await sha256Of(this.partPath(uploadId));
       if (sha !== u.sha256) {
-        this.drop(uploadId);
+        await this.drop(uploadId);
         throw new ReviewError(422, `${u.name} arrived damaged (sha256 ${sha.slice(0, 12)}…, expected ${u.sha256.slice(0, 12)}…); publish it again`);
       }
-      const dest = this.place(u.topic, u.name, (to) => fs.linkSync(this.partPath(uploadId), to));
-      this.drop(uploadId);
+      const dest = await this.place(u.topic, u.name, (to) => fs.promises.link(this.partPath(uploadId), to));
+      await this.drop(uploadId);
       this.onPublished?.(dest);
       return { received, size: u.size, path: dest };
     } finally {
@@ -216,15 +218,16 @@ export class ReviewStore {
 
   /** A worker on this host: copy its files into the topic. Returns where each went. */
   async publishLocal(input: { topic: unknown; files: string[] }): Promise<{ topic: string; files: { from: string; path: string; size: number; sha256: string }[] }> {
-    const stats = input.files.map((f) => {
-      const st = fs.statSync(f, { throwIfNoEntry: false });
+    const stats: { from: string; size: number }[] = [];
+    for (const f of input.files) {
+      const st = await statIf(f);
       if (!st?.isFile()) throw new ReviewError(404, `${f}: no such file`);
-      return { from: f, size: st.size };
-    });
+      stats.push({ from: f, size: st.size });
+    }
     const { topic, names } = this.check(input.topic, stats.map((s) => ({ name: s.from, size: s.size })));
     const out: { from: string; path: string; size: number; sha256: string }[] = [];
     for (const [i, s] of stats.entries()) {
-      const p = this.place(topic, names[i], (to) => fs.copyFileSync(s.from, to, fs.constants.COPYFILE_EXCL));
+      const p = await this.place(topic, names[i], (to) => fs.promises.copyFile(s.from, to, fs.constants.COPYFILE_EXCL));
       out.push({ from: s.from, path: p, size: s.size, sha256: await sha256Of(p) });
       this.onPublished?.(p);
     }
@@ -232,31 +235,31 @@ export class ReviewStore {
   }
 
   /** A note beside the files (`note.md`, `note-2.md`, …): who published what, and their words. */
-  writeNote(topic: string, by: string, note: string, files: string[]): string {
+  async writeNote(topic: string, by: string, note: string, files: string[]): Promise<string> {
     const text = `# ${topic}\n\nPublished ${new Date(this.now()).toISOString()} by ${by}.\n\n${note.trim()}\n\n${files.map((f) => `- ${path.basename(f)}`).join('\n')}\n`;
     const tmp = path.join(this.partialDir, `note-${randomBytes(6).toString('hex')}.md`);
-    fs.mkdirSync(this.partialDir, { recursive: true });
-    fs.writeFileSync(tmp, text);
+    await fs.promises.mkdir(this.partialDir, { recursive: true });
+    await fs.promises.writeFile(tmp, text);
     try {
-      return this.place(reviewTopic(topic), 'note.md', (to) => fs.linkSync(tmp, to));
+      return await this.place(reviewTopic(topic), 'note.md', (to) => fs.promises.link(tmp, to));
     } finally {
-      fs.rmSync(tmp, { force: true });
+      await fs.promises.rm(tmp, { force: true });
     }
   }
 
   // ---------------------------------------------------------------- inside
 
   /** Put a file in `<root>/<topic>/` under `name` or the first free "-n" variant; `write` must fail when `to` exists. */
-  private place(topic: string, name: string, write: (to: string) => void): string {
+  private async place(topic: string, name: string, write: (to: string) => Promise<void>): Promise<string> {
     const dir = path.join(this.root, reviewTopic(topic));
     // Belt and braces: whatever the names, the file stays in its topic folder under the root.
     if (path.dirname(dir) !== this.root) throw new ReviewError(400, 'topic: not a folder name');
-    fs.mkdirSync(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true });
     for (let n = 1; n < 1000; n++) {
       const to = path.join(dir, nthName(reviewName(name), n));
       if (path.dirname(to) !== dir) throw new ReviewError(400, 'name: not a file name');
       try {
-        write(to);
+        await write(to);
         return to;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
@@ -275,19 +278,26 @@ export class ReviewStore {
     return path.join(this.partialDir, `${uploadId}.part`);
   }
 
-  private received(uploadId: string): number {
-    return fs.statSync(this.partPath(uploadId), { throwIfNoEntry: false })?.size ?? 0;
+  private async received(uploadId: string): Promise<number> {
+    return (await statIf(this.partPath(uploadId)))?.size ?? 0;
   }
 
-  private drop(uploadId: string) {
+  private async drop(uploadId: string): Promise<void> {
     this.uploads.delete(uploadId);
-    fs.rmSync(this.partPath(uploadId), { force: true });
+    await fs.promises.rm(this.partPath(uploadId), { force: true });
   }
 
-  private expire() {
-    for (const u of this.uploads.values()) if (this.now() - u.createdAt > UPLOAD_MAX_AGE_MS && !this.writing.has(u.uploadId)) this.drop(u.uploadId);
+  private async expire(): Promise<void> {
+    for (const u of [...this.uploads.values()]) if (this.now() - u.createdAt > UPLOAD_MAX_AGE_MS && !this.writing.has(u.uploadId)) await this.drop(u.uploadId);
   }
 }
+
+/** A file's stat, or undefined when there is none. */
+const statIf = (file: string) =>
+  fs.promises.stat(file).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return undefined;
+    throw e;
+  });
 
 export async function sha256Of(file: string): Promise<string> {
   const h = createHash('sha256');
@@ -306,7 +316,7 @@ export async function reviewHttp(store: ReviewStore, machineId: string | undefin
   };
   try {
     if (!machineId) return reply(401, { error: 'a machine token is required' });
-    if (req.method === 'GET') return reply(200, store.status(machineId, uploadId));
+    if (req.method === 'GET') return reply(200, await store.status(machineId, uploadId));
     if (req.method !== 'PUT') return reply(405, { error: 'GET or PUT' });
     return reply(200, await store.append(machineId, uploadId, offset, req));
   } catch (e) {

@@ -87,7 +87,7 @@ test('w11540: a host that ended between the cut\'s seal and the cut itself: the 
   const sum = (s: string) => ({ size: Buffer.byteLength(s), sha256: sha(s) });
   const store = sealStore(path.join(dir, 'seals'));
   assert.equal(await store.save('c', { v: 1, ...sum(kept), at: 'x', final: false, was: sum(all) }), true, 'on disk once it says so');
-  const seal = sealStore(path.join(dir, 'seals')).load('c') as TranscriptSeal;
+  const seal = (await sealStore(path.join(dir, 'seals')).load('c')) as TranscriptSeal;
   assert.deepEqual(seal.was, sum(all));
   for (const body of [all, kept]) {
     fs.writeFileSync(file, body);
@@ -135,13 +135,13 @@ test('w11540: AgentSession cuts a very large transcript before Claude Code reads
   for (const n of [1, 2]) {
     const s = new AgentSession({ ...info }, store, () => ({ cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: home } }), new EventEmitter());
     s.send(`ask ${n}`);
-    for (let i = 0; i < 500 && (s.live || read.length < n || store.seals.load(sid)?.size !== fs.statSync(file).size); i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 500 && (s.live || read.length < n || (await store.seals.load(sid))?.size !== fs.statSync(file).size); i++) await new Promise((r) => setTimeout(r, 10));
     assert.equal(read[n - 1]?.resume, sid, `run ${n} resumed`);
     assert.equal(s.info.sdkSessionId, sid);
   }
   assert.equal(read[0].text, kept, 'Claude Code read the cut transcript');
   assert.equal(read[1].text, kept + say(101), 'and went on from it');
-  assert.equal(store.seals.load(sid)?.was, undefined, 'the next seal is the cut file\'s own');
+  assert.equal((await store.seals.load(sid))?.was, undefined, 'the next seal is the cut file\'s own');
   const wholes = fs.readdirSync(path.dirname(file)).filter((f) => f.endsWith('.whole.log'));
   assert.equal(wholes.length, 1);
   assert.equal(fs.readFileSync(path.join(path.dirname(file), wholes[0]), 'utf8'), all);
