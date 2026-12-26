@@ -729,13 +729,19 @@ test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SES
   });
 
   const owned = new Set<number>();
-  const alive = (pid: number) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+  const spawned = [ownerParent, sessionOrphan, ciMarked, liveWorker, unreadable];
+  // Windows hands an ended process's pid to the next one that starts, here another test file's node: a pid is ours only
+  // while its command line names this test's own folder, and a process we spawned is asked by its handle (w11545).
+  const mark = path.basename(root).toLowerCase();
+  const list = async () => (await localReaders('win32').procs()).filter((p) => owned.has(p.pid) && p.cmd.toLowerCase().includes(mark));
+  const running = async (pid: number) => {
+    const p = spawned.find((x) => x.pid === pid);
+    return p ? p.exitCode === null && p.signalCode === null : (await list()).some((x) => x.pid === pid);
+  };
+  /** TerminateProcess returns before the process is gone, and node hears of the exit later still. */
+  const ended = async (pid: number) => {
+    for (let i = 0; i < 50 && (await running(pid)); i++) await new Promise((r) => setTimeout(r, 200));
+    return !(await running(pid));
   };
   try {
     const ownerChildPid = Number(await readyLine(ownerParent));
@@ -758,8 +764,7 @@ test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SES
     assert.equal(ownerRead.get(ownerChildPid)?.session, 'gone1', 'strict readEnvs reads FF_TEST_OWNER on child');
 
     const m = machine({ ...WIN, root, node: `"${daemonNode}"` }, [], { mode: 'end', live: ['live1'], scope: 'hub', root });
-    // Scope the process list strictly to processes this test spawned so nothing else on the host can ever be seen or touched.
-    const list = async () => (await localReaders('win32').procs()).filter((p) => owned.has(p.pid));
+    // `list` holds only processes this test spawned, so nothing else on the host can ever be seen or touched.
     const winKill = realDeps('win32').kill;
     const signalled: string[] = [];
     const strictRead = (pids: number[], unread: Set<number>) => {
@@ -785,7 +790,7 @@ test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SES
         // Hard guard: this test must NEVER signal any process it did not spawn.
         assert.ok(owned.has(pid), `refusing to signal non-test pid ${pid}`);
         signalled.push(`${sig} ${pid}`);
-        return winKill(pid, sig);
+        return (await running(pid)) ? winKill(pid, sig) : undefined;
       },
       sleep: () => new Promise((r) => setTimeout(r, 300)),
     } satisfies Partial<LeftoverDeps>);
@@ -798,26 +803,28 @@ test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SES
 
     const logs = m.st.logs.join('\n');
     // Ended: FF_TEST_OWNER child before parent, plus FF_SESSION_ID daemon-node orphan.
-    assert.equal(alive(ownerChildPid), false, `FF_TEST_OWNER child ${ownerChildPid} should be ended\n${logs}`);
-    assert.equal(alive(ownerParentPid), false, `FF_TEST_OWNER parent ${ownerParentPid} should be ended\n${logs}`);
-    assert.equal(alive(sessionOrphanPid), false, `FF_SESSION_ID orphan ${sessionOrphanPid} should be ended\n${logs}`);
+    assert.equal(await ended(ownerChildPid), true, `FF_TEST_OWNER child ${ownerChildPid} should be ended\n${logs}`);
+    assert.equal(await ended(ownerParentPid), true, `FF_TEST_OWNER parent ${ownerParentPid} should be ended\n${logs}`);
+    assert.equal(await ended(sessionOrphanPid), true, `FF_SESSION_ID orphan ${sessionOrphanPid} should be ended\n${logs}`);
     const childIdx = signalled.findIndex((s) => s.endsWith(` ${ownerChildPid}`));
     const parentIdx = signalled.findIndex((s) => s.endsWith(` ${ownerParentPid}`));
     assert.ok(childIdx >= 0 && parentIdx >= 0 && childIdx < parentIdx, `expected child before parent: ${signalled.join(', ')}\n${logs}`);
 
     // Kept: CI-marked, live worker, and unreadable environment.
-    assert.equal(alive(ciMarkedPid), true, `CI-marked ${ciMarkedPid} should stay alive\n${logs}`);
-    assert.equal(alive(liveWorkerPid), true, `live worker ${liveWorkerPid} should stay alive\n${logs}`);
-    assert.equal(alive(unreadablePid), true, `unreadable ${unreadablePid} should stay alive\n${logs}`);
+    assert.equal(await running(ciMarkedPid), true, `CI-marked ${ciMarkedPid} should stay alive\n${logs}`);
+    assert.equal(await running(liveWorkerPid), true, `live worker ${liveWorkerPid} should stay alive\n${logs}`);
+    assert.equal(await running(unreadablePid), true, `unreadable ${unreadablePid} should stay alive\n${logs}`);
     for (const kept of [ciMarkedPid, liveWorkerPid, unreadablePid]) {
       assert.ok(!signalled.some((s) => s.endsWith(` ${kept}`)), `kept pid ${kept} must never be signalled: ${signalled.join(', ')}\n${logs}`);
     }
     assert.ok(m.st.logs.some((x) => x.includes(`kept pid ${ciMarkedPid} `) && x.includes("CI runner's or job's")), `expected CI kept log\n${logs}`);
     assert.ok(m.st.logs.some((x) => x.includes(`kept pid ${unreadablePid} `) && x.includes('cannot be read')), `expected unreadable kept log\n${logs}`);
   } finally {
-    for (const pid of owned) {
+    // By handle: never a pid that is another process's by now. The one child we hold no handle of is looked up again first.
+    for (const p of spawned) p.kill('SIGKILL');
+    for (const p of await list().catch(() => [])) {
       try {
-        process.kill(pid, 'SIGKILL');
+        process.kill(p.pid, 'SIGKILL');
       } catch {
         // ended already
       }
