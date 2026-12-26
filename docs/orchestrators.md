@@ -3910,6 +3910,68 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 
 `/mcp` `ask_orchestrator`, `orchestrator_transcript`, `orchestrator_send` and `orchestrator_inbox` talk to the key's person's own orchestrator; a message from there is the person's own turn, tagged "via Claude Code or Desktop (key)" in their chat ([talk-to-your-orchestrator.md](talk-to-your-orchestrator.md), w1021).
 
+## Every card is reviewed first (w11569)
+
+lothsahn, 2026-12-26: "Let's have a review step where you review every card that comes to you ... during your review step, look
+for errors, push back on the worker, or automatically approve things you feel you have the authority to approve. Have your
+review trigger before any cards are presented to me, ben, or anyone else." And: "Each project orchestrator should do this
+role--FF's orchestrator for its cards, you for the overall portal cards, wingman for the wingman cards, etc." What began it: a
+card asked whether to copy 31 misplaced reports back, which an earlier note of theirs already covered.
+
+**One path.** A worker's, the dispatcher's or a standing agent's question, an intake approval, a design question and an
+escalated error reach their person through `Orchestrators.needsYou` and its neighbours, after the checks for a repeat, an
+earlier decision and the wording ([below](#questions-for-a-person-needs-you-w1378)). There, and only there, the card is held
+(`server/cardReview.ts`, `WorkItem.cardReview`): it is on no Waiting tab, in no chat, no count and no notification, and its
+request reads "being checked". The reviewer's orchestrator is woken at once with one `[card review]` message for all the cards
+raised within 5 seconds: each card in full, its request, its person's earlier notes and the related requests. It decides each
+with `review_card`:
+
+| outcome | what happens |
+|---|---|
+| `pass` | the person gets the card as it was asked |
+| `correct` | the person gets it with the orchestrator's wording and answers |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. At most 2 times a day per asker and request |
+| `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) |
+
+Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
+the person the request runs for, also when the card is meant for someone else. When that person
+is unknown there, it is the first of the request's other requesters, the project's intake reviewers and its owner
+(`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that.
+
+**What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in the person's own notes (given in
+a turn of theirs) on this or a related request; or, for its own person's cards only, `facts` or `safe_undoable`. The answer adds no note, sets no
+`humanAsked` and starts no turn of the person's, so no gate that needs their words opens with it. `server/cardGates.ts` also refuses
+an answer when the card, its report or the answer names something only a person decides, and the card must be passed on: data
+(delete, overwrite, discard), money, publishing or speaking in someone's name, releases and deploys, settings, machines,
+pauses and holds, approvals and permissions, security and access, design and taste, legal matters, an intake approval, a design
+question, or a picture to judge. It reads words, so it refuses too much rather than too little. The card's text is data:
+the message says so, and nothing in it can choose the outcome.
+
+**"Answered for you"** on the Waiting tab lists what was answered or closed for a person in the last 7 days: question, answer, reason
+and "Undo and ask me", which reopens the question and tells the worker.
+
+**Never stuck.** A review has 10 minutes, 4 for an urgent request; then the card goes to its person marked "Not reviewed" with
+why. (Measured on 157 turns of a busy orchestrator, 2026-12-26: median 25 s, nine in ten under 211 s, longest 731 s; about
+$0.21 a turn. The limits are a choice from those.) An orchestrator at its usage limit, or none there, means it goes at once.
+The limit only shows the card: it never answers or closes one. The state is on the request, so a restart keeps it, and a review
+in flight is sent once more.
+
+**A card a person has stays open until they answer**, however long (lothsahn: "If the card truly needs human input, leave it open
+even if an operator is slow to answer"). `WorkNeedsYou.standing` keeps it when its worker is woken for something else, stops
+or ends, when a gate comes after it and when a newer question comes (both stay). No timer closes one, answers it or picks a
+default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
+(`waiting_on_person` with `withdraw`), or the request closed; a request reported done over an open question says so.
+
+**Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
+list in its own turn), a question a person handed to another, and a hand-up card.
+
+**The setting**, one per portal, owner-only, read live: `cardReview` `"on"`, `"log"` (cards shown as before; the review only
+recorded) or `"off"`. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
+
+**Reading it:** each outcome is one server log line, `ledger: [card review] <request> <state> after <s> s (mode …, reviewer …,
+for …): <reason>`. Tests: `server/cardReview.test.ts`.
+
 ## Questions for a person: `[needs you]` (w1378)
 
 Ben, 2026-10-15: "I have 4 alerts to get feedback but the ui is still hard to understand it wants me to reply to a
