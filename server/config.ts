@@ -381,6 +381,13 @@ export interface Config {
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
   /**
+   * w11569 (server/cardReview.ts, docs/orchestrators.md "Every card is reviewed first"): whether this project's own
+   * orchestrator reviews each question card before its person sees it. "on" holds the card until the review; "log" shows it
+   * as before and records what the review would have done; "off" reviews nothing (the recovery switch). Unset is the code
+   * default (shared/cardReview.ts CARD_REVIEW_DEFAULT), so a new project has it too. Read live.
+   */
+  cardReview?: 'off' | 'log' | 'on';
+  /**
    * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
    * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
    * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to

@@ -3085,6 +3085,12 @@ export interface WorkItem {
    * full with its context, so the page shows it whole and the message goes once per question (server/needsYou.ts).
    */
   needsYou?: WorkNeedsYou;
+  /** w11569: open questions of other workers of this request that the one card slot above has no room for, oldest first. */
+  needsYouMore?: WorkNeedsYou[];
+  /** w11569: the orchestrator's review of this request's newest card (server/cardReview.ts), held or done. */
+  cardReview?: WorkCardReview;
+  /** w11569: the finished reviews, newest last (at most CARD_REVIEWS_KEPT): the round limit, the "answered for you" list and the counts. */
+  cardReviews?: WorkCardReview[];
   /**
    * w2870: the step only an orchestrator can take that a worker of it ended its turn waiting for (its still-open line: "the
    * orchestrator runs the live ffbox_activity demo …"), sent once to its requester's orchestrator as `[orchestrator step]`.
@@ -3492,6 +3498,58 @@ export interface WorkHandedUp {
   droppedItems?: { n: number; at: string; by: string; why: string }[];
 }
 
+/** What became of a card's review (w11569, server/cardReview.ts). */
+export type CardReviewState =
+  /** Waiting for the reviewer. */
+  | 'held'
+  /** Shown to its person as it was, or with corrected wording. */
+  | 'passed'
+  | 'corrected'
+  /** Sent back to who asked, with what is wrong. */
+  | 'returned'
+  /** Answered by the orchestrator, under its person's standing delegation. */
+  | 'answered'
+  /** Closed with a reason: it no longer needs anyone. */
+  | 'moot'
+  /** Shown to its person as "not reviewed": no review came in time, or none could. */
+  | 'timed-out'
+  /** It ended before the review did (a newer card, an answer elsewhere, the request closed). */
+  | 'overtaken'
+  /** An answer or a close its person took back: the question is open again. */
+  | 'undone';
+
+/** One card's review by its project's orchestrator (w11569). Kept on the request, so a restart keeps it. */
+export interface WorkCardReview {
+  /** The card: a needsYou key, `flag:<at>` or `approval:<at>`. */
+  key: string;
+  kind: 'needsYou' | 'flag' | 'approval';
+  /** "log": the card was shown as before, and the outcome is only recorded. */
+  mode: 'on' | 'log';
+  state: CardReviewState;
+  /** When the card was raised, when its review was sent, when it goes on unreviewed, and when it ended (ISO). */
+  at: string;
+  sentAt?: string;
+  due: string;
+  doneAt?: string;
+  urgent?: boolean;
+  /** The person whose orchestrator reviews it. */
+  reviewer: Requester;
+  /** The people the card asks. */
+  to: Requester[];
+  /** The worker that asked. */
+  worker?: string;
+  question: string;
+  /** A flag's or an approval's message, delivered when the review passes it. */
+  message?: string;
+  /** The reviewer's one-line reason, or why it went on without a review. */
+  reason?: string;
+  answer?: string;
+  /** What an answer rests on: the person's own earlier words, checked facts, or a safe and undoable step already asked for. */
+  basis?: 'their_words' | 'facts' | 'safe_undoable';
+  /** The card as it was, for undo. */
+  card?: WorkNeedsYou;
+}
+
 /** One pull request linked to a request: where it is, and what it did. */
 /** A wait on a person that reached their orchestrators as `[needs you]` (w1378, server/needsYou.ts). */
 export interface WorkNeedsYou {
@@ -3531,6 +3589,15 @@ export interface WorkNeedsYou {
   after?: string;
   /** Sent in the one-off digest of waits already open when w1378 shipped, or after a restart. */
   digest?: boolean;
+  /** w11569: its project's orchestrator is reviewing it: no person is shown it yet (also on the requests that share it). */
+  held?: boolean;
+  /** w11569: why its person sees it without a review. */
+  notReviewed?: string;
+  /**
+   * w11569 (lothsahn: "If the card truly needs human input, leave it open even if an operator is slow to answer"): it stays
+   * open until it is answered, withdrawn with a reason, replaced by the same worker's newer card, or its request closes.
+   */
+  standing?: boolean;
   /**
    * A person answered it with a note in their own turn: who and when, and on which request when not this one (w1812).
    * `outcome` (w2433): the request's Latest line when it was answered; while it is still that line, the Latest shows the
