@@ -122,6 +122,8 @@ export class AttachmentStore {
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
   keep: () => Iterable<string> = () => [];
+  /** w11545: records made up to then (ms) are never too old, but for a packed player, which is built again: the portal was split, and one may belong to a request or report that moved. */
+  keepBefore?: number;
 
   constructor(dataDir: string, config: () => Partial<AttachmentConfig> | undefined = () => undefined, now: () => number = Date.now) {
     this.root = path.join(dataDir, 'attachments');
@@ -463,6 +465,7 @@ export class AttachmentStore {
       for (const r of [...this.records.values()]) {
         // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
         const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
+        if (this.keepBefore !== undefined && !playerAttachmentOf(r.name) && !(Date.parse(r.createdAt) > this.keepBefore)) continue;
         if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
           this.records.delete(r.id);
           records++;

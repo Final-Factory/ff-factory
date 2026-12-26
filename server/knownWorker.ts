@@ -9,5 +9,9 @@ import type { CleanupFacts } from './cleanupFolders.ts';
 /** Why what a worker the portal does not know has here stays. */
 export const unknownWorkerWhy = (id: string) => `worker ${id} is not known to this computer's portal (it may have moved to a project's own portal), so it is never judged finished: kept`;
 
-/** Whether the portal these facts come from knows worker `id`. Facts with no `known` (before the welcome, an older daemon) know only the workers they name. */
-export const knowsWorker = (f: CleanupFacts, id: string): boolean => !!f.known?.includes(id) || f.live.includes(id) || !!f.owners?.[id] || !!f.resumable?.includes(id);
+/**
+ * Whether the portal these facts come from knows worker `id`. `known` has the last word: a worker with requests in both portals, or
+ * one that runs here unlisted, is in `live` or `resumable` and still not this portal's to judge. Facts with no `known` (before the
+ * welcome, an older daemon) know only the workers they name.
+ */
+export const knowsWorker = (f: CleanupFacts, id: string): boolean => f.known ? f.known.includes(id) : f.live.includes(id) || !!f.owners?.[id] || !!f.resumable?.includes(id);

@@ -1155,7 +1155,7 @@ async function unlessBorrowed(r: FolderRow, f: CleanupFacts): Promise<FolderRow>
 }
 
 /** Worker `sid` finished (w2223): stopped, no request that has not closed is on it, and only a pending check-in keeps its folder (the 7-day reopen hold went in w3656). */
-export const finishedSession = (sid: string, f: CleanupFacts) => !f.live.includes(sid) && !f.owners?.[sid] && f.resumable.includes(sid);
+export const finishedSession = (sid: string, f: CleanupFacts) => knowsWorker(f, sid) && !f.live.includes(sid) && !f.owners?.[sid] && f.resumable.includes(sid);
 
 /**
  * The DELETE and KEEP rows inside a finished worker's folder (w2223, installLeftovers.ts finishedBulkIn): its clones with

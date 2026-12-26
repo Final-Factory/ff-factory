@@ -1165,8 +1165,8 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   const taken = Date.parse(s.takenAt ?? '') || 0;
   const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
   // w11545: a holder this portal does not know is never judged finished, stopped or idle: it may work for a project's own portal, and a
-  // take would reset its checkout. (A take newer than the facts counts as running, below.)
-  if (!live && !knowsWorker(f, s.holder)) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
+  // take would reset its checkout. (A take newer than the facts counts as running until they are written again.)
+  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder)) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
   const said = holderState(f, s.holder);
   const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
