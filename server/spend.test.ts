@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ContextMeter, nextPhase, toolKind, stripCd, listUsd, priceOf, zeroTok, type ModelTok, type PhaseDay, type TurnUsage } from '../shared/spend.ts';
-import { SpendStore, aboutIds, addPhaseDay, attribute, buildReport, costLine, estimateTurn, kindOfWork, namedIdsIn, phaseLine, phaseRow, renderReport, renderRequest, renderSession, servedAt, type SpendContext } from './spend.ts';
+import { SpendStore, aboutIds, addPhaseDay, attribute, buildReport, costLine, estimateTurn, kindOfWork, namedIdsIn, phaseLine, phaseRow, renderReport, renderRequest, renderSession, servedAt, slimForSpend, type SpendContext } from './spend.ts';
 import { DATA_GUARD_DEFAULTS, dataGuardSettings, footprint, gzipFile, planGuard, runDataGuard, type TranscriptFile } from './dataGuard.ts';
 import { Store } from './store.ts';
 import type { Requester, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
@@ -458,6 +458,28 @@ test('backfillSession: dollars from the recorded cost totals, per turn, tied to 
   // again: nothing
   assert.deepEqual(w.spend.backfillSession('s1', events, w.sessions[0]), { turns: 0, usd: 0 });
   assert.equal(w.spend.session('s1')!.total.usd, 3);
+});
+
+test('w11540: a transcript cut to what the spend rules read gives the same record as the whole one', () => {
+  const record = (cut: (e: TranscriptEvent) => TranscriptEvent) => {
+    const w = world([item('w1', { sessionIds: ['s1'] }), item('w2', { sessionIds: ['s1'] })], [session('s1', { costUsd: 3 })]);
+    seq = 0;
+    const whole: TranscriptEvent[] = [
+      userEvent(T0 + 1000, `[about w2] ${'go '.repeat(4000)}`),
+      { seq: ++seq, t: iso(T0 + 1500), kind: 'thinking', text: 'z'.repeat(900) },
+      { seq: ++seq, t: iso(T0 + 2000), kind: 'assistant', text: 'x'.repeat(3500) },
+      { seq: ++seq, t: iso(T0 + 2500), kind: 'tool_use', toolUseId: 't', name: 'Bash', input: { command: 'c'.repeat(30_000) } } as TranscriptEvent,
+      { seq: ++seq, t: iso(T0 + 3000), kind: 'tool_result', toolUseId: 't', isError: false, text: 'y'.repeat(7000) },
+      resultEvent(T0 + 600_000, undefined, 1),
+      userEvent(T0 + 3_700_000, '[about w1] next'),
+      resultEvent(T0 + 4_200_000, undefined, 3),
+    ];
+    w.spend.backfillSession('s1', whole.map(cut), w.sessions[0]);
+    return JSON.parse(JSON.stringify([w.spend.session('s1'), w.spend.request('w1'), w.spend.request('w2')]));
+  };
+  const whole = record((e) => e);
+  assert.ok(whole[2].total.usd > 0 && whole[2].total.out > 0);
+  assert.deepEqual(record(slimForSpend), whole);
 });
 
 test('backfillSession: only the events before the first live one', () => {
