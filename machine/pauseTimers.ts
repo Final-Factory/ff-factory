@@ -25,6 +25,8 @@ export interface PauseTimerState {
 export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   // ---- Keep while paused: portal link, tray, pause/unpause, supervisor health, self-update ----
   parentReport: 'keep',
+  // What the other daemon on this root keeps its hands off; once it is old, that one stops judging at all (w11545).
+  writeSharedRootFacts: 'keep',
   trayState: 'keep',
   bootAnchor: 'keep',
   offerSelfUpdate: 'keep',
@@ -46,6 +48,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
+  sandboxRootAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
   'runnerUnits.tick': 'skip-when-paused',
@@ -75,7 +78,10 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   portalSshAudit: 'skip-when-paused',
 
   // ---- Skip once paused and drained (0 live agents and 0 running sandbox editors) ----
+  // Workers still winding down read the files it gives back (w11582).
+  readBackWatch: 'skip-when-paused-quiet',
   'pool.tick': 'skip-when-paused-quiet',
+  sandboxWorkers: 'skip-when-paused-quiet',
   'ticketLook.refresh': 'skip-when-paused-quiet',
   slotTick: 'skip-when-paused-quiet',
   'benchTurn.tick': 'skip-when-paused-quiet',

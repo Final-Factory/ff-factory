@@ -41,6 +41,7 @@ function world(t: { after: (fn: () => void) => void }, slots: { id: string; hold
     tempRoot: path.join(root, 'tmp'),
     sandboxes: [],
     live: ['a1a1a1a1'],
+    known: ['a1a1a1a1', 'deadbeef'],
     resumable: [],
     owners: {},
     open: [],

@@ -15,14 +15,22 @@ import {
   ROUTE_POLL_MS,
   ROUTE_WAIT_MS,
   routeReplyLine,
+  type RouteBody,
 } from '../shared/projectRoute.ts';
 import { readJsonDurable } from './durable.ts';
 import { errorOf, KEEP_MS, KEPT_MAX, KEPT_RETRY_MS, KeptSends, mayHaveArrived, whyNot, type Attempt, type Kept } from './keptSends.ts';
+import { verifyPersonWordsProof } from './masterMessage.ts';
 import { saveJsonSoon } from './writeLane.ts';
 
 export const PROJECT_ROUTES_FILE = 'project-routes.json';
 /** w11553: routed messages whose cell has not taken them yet. */
 export const KEPT_ROUTES_FILE = 'project-routes-kept.json';
+
+/** w11585: whether the hub's signature shows that the person wrote a routed message's `personWords`, for this project. */
+export function routeWordsVerified(secret: string | undefined, project: string | undefined, b: RouteBody, now = Date.now()): boolean {
+  if (!secret || !project || !b.personWords?.trim() || !b.personWordsProof) return false;
+  return verifyPersonWordsProof(secret, { project, id: b.id, person: b.person, personWords: b.personWords, proof: b.personWordsProof }, now);
+}
 
 /** A routed message, as it is kept while its cell does not take it. */
 interface RouteSend {

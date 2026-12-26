@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
+import { knowsWorker } from '../server/knownWorker.ts';
 import type { FfuSlotState, FfuWaiter } from './ffuSlots.ts';
 import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 
@@ -20,6 +21,90 @@ export const PLACES_DIR = '.line-seen';
 export const REFUSAL_FRESH_MS = 60_000;
 /** How often a take waiting for the lock stamps its place. */
 export const PLACE_STAMP_MS = 15_000;
+
+/**
+ * w11593: the slots set aside on this computer, one file per resumed worker, whichever portal resumed it. Two daemons on one
+ * worker root each hear only their own portal, and a daemon's clean-up facts drop what both said while the other is silent; on
+ * LothDesktop (2026-12-26) four workers held every slot while a fifth was told one was set aside for it. A take reads this
+ * folder with the facts, so a set-aside binds every worker here at once, and each ends SLOT_GRANT_MS after its time by itself.
+ */
+export const SET_ASIDE_DIR = '.set-aside';
+
+export type SetAsides = NonNullable<CleanupFacts['setAside']>;
+
+function parseSetAside(text: string): { since: number; at: number; by: string } | undefined {
+  const m = /^since=(\d+) at=(\d+) by=(\S*)\n/.exec(text);
+  return m ? { since: Number(m[1]), at: Number(m[2]), by: m[3] } : undefined;
+}
+
+/** The set-asides on file that stand at `now`. One dated a whole SLOT_GRANT_MS ahead is a clock gone wrong and counts for nothing. */
+export function readSetAsides(base: string, now: number): SetAsides {
+  const out: SetAsides = {};
+  let names: string[];
+  try {
+    names = fs.readdirSync(path.join(base, SET_ASIDE_DIR));
+  } catch {
+    return out;
+  }
+  for (const session of names) {
+    if (session.endsWith('.tmp')) continue;
+    try {
+      const x = parseSetAside(fs.readFileSync(path.join(base, SET_ASIDE_DIR, session), 'utf8'));
+      if (x && now < x.at + SLOT_GRANT_MS && x.at < now + SLOT_GRANT_MS) out[session] = { since: new Date(x.since).toISOString(), at: new Date(x.at).toISOString() };
+    } catch {
+      // removed since the folder was read
+    }
+  }
+  return out;
+}
+
+/**
+ * Make the folder say what `by`'s portal says (`owners`: its own word, never the merged one): its set-asides written, those it
+ * ended or that ran out removed; another daemon's are left alone until they run out. True when anything changed.
+ */
+export function keepSetAsides(base: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number): boolean {
+  const dir = path.join(base, SET_ASIDE_DIR);
+  const want = new Map<string, string>();
+  for (const [session, o] of Object.entries(owners)) {
+    const at = Date.parse(o.slotGranted ?? '');
+    if (at && now < at + SLOT_GRANT_MS && /^[\w-]+$/.test(session)) want.set(session, `since=${Date.parse(o.slotWait ?? '') || at} at=${at} by=${by}\n`);
+  }
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    if (!want.size) return false;
+  }
+  let changed = false;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    if (text === want.get(name)) {
+      want.delete(name);
+      continue;
+    }
+    const x = parseSetAside(text);
+    if (want.has(name) || (x && x.by !== by && now < x.at + SLOT_GRANT_MS) || (!x && name.endsWith('.tmp'))) continue;
+    fs.rmSync(file, { force: true });
+    changed = true;
+  }
+  if (want.size) fs.mkdirSync(dir, { recursive: true });
+  for (const [session, text] of want) {
+    const tmp = path.join(dir, `${session}.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, path.join(dir, session));
+    changed = true;
+  }
+  return changed;
+}
+
+/** The facts with the set-asides on file. */
+export const withSetAsides = (facts: CleanupFacts | undefined, base: string, now: number): CleanupFacts | undefined => (facts ? { ...facts, setAside: readSetAsides(base, now) } : facts);
 
 export interface RefusedLook {
   at: string;
@@ -87,12 +172,17 @@ const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!
  * is SLOT_GRANT_MS old (w11473), by this computer's own clock, should the portal's word of the end come late.
  */
 export function sleepsInLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
+  if (facts?.setAside?.[session] && now < grantEnds(facts, session)) return true;
   const o = sleepKnown(facts, now) ? facts?.owners?.[session] : undefined;
   return !!o?.slotWait && !(o.slotGranted && now >= grantEnds(facts, session));
 }
 
 /** When (ms) the slot set aside for a resumed worker is anybody's again. */
-export const grantEnds = (facts: CleanupFacts | undefined, session: string): number => (Date.parse(facts?.owners?.[session]?.slotGranted ?? '') || 0) + SLOT_GRANT_MS;
+export const grantEnds = (facts: CleanupFacts | undefined, session: string): number => grantedAt(facts, session) + SLOT_GRANT_MS;
+
+/** When (ms) a slot was last set aside for the session, by its portal's word or the file here, the newer; 0: never. */
+export const grantedAt = (facts: CleanupFacts | undefined, session: string): number =>
+  Math.max(Date.parse(facts?.owners?.[session]?.slotGranted ?? '') || 0, Date.parse(facts?.setAside?.[session]?.at ?? '') || 0);
 
 /**
  * w11362: whether fresh portal facts prove this session is no longer waiting for a build slot — its wait changed to
@@ -100,7 +190,8 @@ export const grantEnds = (facts: CleanupFacts | undefined, session: string): num
  * slot wait. False when facts are missing, disconnected or stale (never drops a waiter when unsure).
  */
 export function leftSlotLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
-  if (!sleepKnown(facts, now)) return false;
+  if (!facts || !sleepKnown(facts, now)) return false;
+  if (facts.known && !knowsWorker(facts, session)) return false; // another portal's worker: its place in line is that portal's (w11563)
   if (sleepsInLine(facts, session, now)) return false;
   if (!facts?.owners) return false;
   const o = facts.owners[session];
@@ -117,7 +208,7 @@ export function leftSlotLine(facts: CleanupFacts | undefined, session: string, n
  * that slot is its and nobody else's (w11473), once. One that holds a slot has what it was resumed for.
  */
 export function grantedSlot(facts: CleanupFacts | undefined, st: FfuSlotState, session: string, now: number): boolean {
-  const at = sleepsInLine(facts, session, now) ? Date.parse(facts?.owners?.[session]?.slotGranted ?? '') : NaN;
+  const at = sleepsInLine(facts, session, now) ? grantedAt(facts, session) : 0;
   if (!at) return false;
   const since = (iso: string | undefined) => (Date.parse(iso ?? '') || 0) >= at;
   return !st.slots.some((s) => (s.freedFrom === session && since(s.freedAt)) || s.holder === session) && !st.released?.some((r) => r.session === session && since(r.at));
@@ -141,7 +232,7 @@ export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | 
     return [s.id, s.holder ?? '', s.branch ?? '', s.freedFrom ?? '', s.holder ? !!facts?.live?.includes(s.holder) : '', o?.requests.map((r) => `${r.id}:${r.status}:${r.with ? 1 : 0}:${r.priority ?? ''}`) ?? ''];
   });
   const asleep = (st.waiters ?? []).filter((w) => facts?.owners?.[w.session]?.slotWait).map((w) => w.session);
-  return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders, asleep]);
+  return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders, asleep, Object.keys(facts?.setAside ?? {}).sort()]);
 }
 
 /**
@@ -170,8 +261,8 @@ export async function lookWithoutRun(o: { base: string; factsFile: string; sessi
   try {
     const st = o.state(await fs.promises.readFile(path.join(o.base, 'slots.json'), 'utf8'));
     if (!st.refused) return undefined;
-    const facts = JSON.parse(await fs.promises.readFile(o.factsFile, 'utf8')) as CleanupFacts;
     const now = o.now();
+    const facts = withSetAsides(JSON.parse(await fs.promises.readFile(o.factsFile, 'utf8')) as CleanupFacts, o.base, now);
     const why = standingRefusal(st, { session: o.session, branch: o.branch, max: o.max, facts, rank: o.rank(facts, o.session), now, freshMs: REFUSAL_FRESH_MS, inLine: true });
     if (why === undefined) return undefined;
     const f = placeFile(o.base, o.session);

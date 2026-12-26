@@ -12,6 +12,9 @@ import fs from 'node:fs';
 import { fileKey } from './fileStamps.ts';
 import type http from 'node:http';
 import { NOT_FROM_HUB } from './machineProtocol.ts';
+import { MACHINE_ID } from './machineTokens.ts';
+import { numbersProblem, type RequestNumbers } from './requestNumbers.ts';
+import type { ProjectLink } from '../shared/projectLink.ts';
 
 /** The hub-cell channel's version (§4.5): both sides accept this one and the one before. */
 export const CELL_CHANNEL = 1;
@@ -231,6 +234,10 @@ export interface CellSettings {
   basePath: string;
   publicUrl?: string;
   github: { login: string; token?: string } | null;
+  /** w11545: the computers with a share for this project; absent from a hub that does not say. */
+  machines?: Record<string, Exclude<ProjectLink, 'none'>>;
+  /** w11590: the numbers its requests get; absent from a hub that does not say. */
+  requestNumbers?: RequestNumbers;
 }
 
 export const CELL_SETTINGS_FILE = 'cell-project.json';
@@ -256,7 +263,23 @@ export function checkCellSettings(project: string, b: unknown): CellSettings | s
     if (g.token !== undefined && (typeof g.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(g.token))) return 'github.token names a vault entry';
     github = { login: g.login, ...(g.token ? { token: g.token as string } : {}) };
   }
-  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github };
+  let machines: CellSettings['machines'];
+  if (o.machines !== undefined) {
+    if (!o.machines || typeof o.machines !== 'object' || Array.isArray(o.machines)) return 'machines is an object';
+    machines = {};
+    for (const [id, link] of Object.entries(o.machines)) {
+      if (!MACHINE_ID.test(id) || (link !== 'connected' && link !== 'queued' && link !== 'leaving')) return 'machines names machine ids, each connected, queued or leaving';
+      machines[id] = link;
+    }
+  }
+  let requestNumbers: CellSettings['requestNumbers'];
+  if (o.requestNumbers !== undefined) {
+    const why = numbersProblem(o.requestNumbers);
+    if (why) return why;
+    const { from, to, both } = o.requestNumbers as RequestNumbers;
+    requestNumbers = { from, to, ...(both ? { both: { above: both.above, upTo: both.upTo } } : {}) };
+  }
+  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github, ...(machines ? { machines } : {}), ...(requestNumbers ? { requestNumbers } : {}) };
 }
 
 /** Why a PUT /internal/people body is refused, or the people in it. */
@@ -283,8 +306,11 @@ export interface CellInternalDeps {
   writePeople(people: { userId: string; displayName: string; role: 'owner' | 'member' }[]): { removed: string[]; changed: boolean };
   /** Close every page and live-view socket of a person the hub took away. */
   closeUser(user: string): void;
-  /** Keep and apply the hub's settings (publicUrl at once; basePath and github are read by S2b and S3). */
-  applySettings(s: CellSettings): void;
+  /**
+   * Keep and apply the hub's settings (publicUrl at once; basePath and github are read by S2b and S3). w11590: returns the
+   * highest request number this portal used below its own, when the hub sent it its numbers.
+   */
+  applySettings(s: CellSettings): number | undefined;
   readJson(req: http.IncomingMessage): Promise<unknown>;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
@@ -363,8 +389,8 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   if (pathname === '/internal/project' && req.method === 'PUT') {
     const s = checkCellSettings(d.project, await d.readJson(req));
     if (typeof s === 'string') return d.send(res, 400, { error: s });
-    d.applySettings(s);
-    return d.send(res, 200, { ok: true });
+    const usedBefore = d.applySettings(s);
+    return d.send(res, 200, { ok: true, ...(s.requestNumbers && usedBefore !== undefined ? { requestNumbers: { from: s.requestNumbers.from, usedBefore } } : {}) });
   }
   if (pathname === '/internal/machine-credential' && req.method === 'POST' && d.machineCredential) {
     const r = d.machineCredential(await d.readJson(req));

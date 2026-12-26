@@ -268,7 +268,7 @@ export async function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps =
   const env: NodeJS.ProcessEnv = { ...(d.env ?? process.env), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
   // w6237: the guard refreshes this inside the portal: its clone and fetch run on the probe thread, never on the loop.
   const git = d.git ?? (async (args: string[]) => {
-    const r = await gitOffThread([...ANON_GIT, ...args], { env, timeoutMs: 2 * 60_000 });
+    const r = await gitOffThread([...ANON_GIT, ...args], { env, timeoutMs: 2 * 60_000, daemonOnly: true }); // workers cannot write this checkout
     return { code: r.code < 0 ? 1 : r.code, stderr: r.stderr };
   });
   const said = (r: { code: number; stderr: string }) => r.stderr.replace(/\s+/g, ' ').trim().slice(0, 200) || `exit ${r.code}`;

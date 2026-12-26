@@ -18,6 +18,9 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
+import type { ChildRecord } from '../../machine/childDaemons.ts';
+import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
+import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
@@ -36,7 +39,7 @@ import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitF
 import * as win from '../../server/machineDeployWin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSettings } from '../../shared/types.ts';
 import { slotsPointer } from '../../machine/unitySlots.ts';
-import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, ffuServerExes, FFU_SLOTS_DIR, readSlotsOrNone } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
@@ -51,7 +54,7 @@ import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
 import { ensureAgentAgy, ensureAgentGh, ensureAgentGitleaks, ensureAgentShellcheck, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
-import { gitFence, gitFenceEnv, isGit, NO_GIT_REWRITES, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { type Fenced, gitFence, gitFenceEnv, gitStart, isGit, NO_GIT_REWRITES, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
 import { HEAL, healFlag, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
@@ -494,10 +497,11 @@ interface Ran {
 /** Run a program, its output captured; `live` streams its stderr (git's own progress) instead. */
 export async function exec(cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; live?: boolean; timeoutMs?: number; onLine?: (line: string) => void } = {}): Promise<Ran> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
+  const f: Pick<Fenced, 'args' | 'env' | 'refused' | 'launch'> = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
-    const child = spawn(cmd, f.args, { cwd: o.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', o.live ? 'inherit' : 'pipe'] });
+    const g = isGit(cmd) ? gitStart(f, f.args, cmd) : { cmd, args: f.args };
+    const child = spawn(g.cmd, g.args, { cwd: o.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', o.live ? 'inherit' : 'pipe'] });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -2072,8 +2076,60 @@ interface ReinstallCarry {
  * instead of importing for an hour), deletes the old drive and its tasks, puts the clone, the nightly lab, tmp and scratch
  * aside in <root>\.reinstall, and deletes everything else of the old install. Everything it deletes is inside the root.
  */
+/**
+ * w11563: the projects whose own daemon this install runs (machine/childDaemons.ts): this portal knows none of their workers, and a stop
+ * of the install ends them all. Exported for tests.
+ */
+export function otherPortals(daemonDir: string): string[] {
+  const file = path.join(daemonDir, 'children.json');
+  try {
+    return (JSON.parse(fs.readFileSync(file, 'utf8')) as ChildRecord[]).map((r) => r.project);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? [] : [`${file} could not be read: ${(e as Error).message}`];
+  }
+}
+
+/**
+ * w11563: the sandboxes, light folders and ffu slots that hold something of a worker this portal has no record of, its project gone from
+ * this computer or not. What cannot be read counts. Exported for tests.
+ */
+export function strangersLeft(root: string, sandboxes: string, daemonDir: string): string[] {
+  let known: string[] = [];
+  try {
+    const facts = JSON.parse(fs.readFileSync(path.join(daemonDir, 'cleanup-facts.json'), 'utf8')) as Pick<CleanupFacts, 'known' | 'lastKnown'>;
+    known = [...(facts.known ?? []), ...(facts.lastKnown?.ids ?? [])];
+  } catch {}
+  const mine = new Set([UNRECORDED, ...known].map((w) => w.toLowerCase()));
+  const strange = (w: string) => !mine.has(w.toLowerCase());
+  const inside = (dir: string) => {
+    try {
+      return fs.readdirSync(dir);
+    } catch (e) {
+      return ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') ? [] : undefined;
+    }
+  };
+  const folders = [sandboxes, path.join(sandboxes, 'agent-work')].flatMap((dir) =>
+    (inside(dir) ?? []).flatMap((n) => {
+      const at = path.join(dir, n);
+      const theirs = n.startsWith('.') || inside(at)?.length === 0 ? [] : (workersNoted(at) ?? []).filter(strange);
+      if (!inside(path.join(dir, '.ff-workers', n))) return [`${at} (who used it could not be read)`];
+      return theirs.length ? [`${at} (worker ${theirs.join(', ')})`] : [];
+    }),
+  );
+  try {
+    const { slots, rescues = [] } = readSlotsOrNone(root);
+    return [
+      ...folders,
+      ...slots.flatMap((s) => [s.holder ?? s.freedFrom].flatMap((w) => (w && strange(w) ? [`ffu ${s.id} (worker ${w})`] : []))),
+      ...rescues.flatMap((r) => ((!r.pushed || r.leftOut?.some((f) => !f.build)) && strange(r.holder) ? [`branch ${r.branch} in ${path.join(root, FFU_SLOTS_DIR, 'repo')}, not all of it on a remote (worker ${r.holder})`] : [])),
+    ];
+  } catch (e) {
+    return [...folders, `the ffu slots (slots.json could not be read: ${(e as Error).message})`];
+  }
+}
+
 /** What stops a reinstall (nothing changes then), and whether the Library seed fits beside the new drive meanwhile. Exported for tests. */
-export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] }; leftover?: string[]; underDaemon?: boolean }): { problems: string[]; keepSeed: boolean } {
+export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] }; leftover?: string[]; underDaemon?: boolean; others?: string[]; strangers?: string[] }): { problems: string[]; keepSeed: boolean } {
   const problems: string[] = [];
   if (i.home && i.home.entries.length) problems.push(`${i.home.path}, where the drive, the daemon and the credential go, already holds ${i.home.entries.slice(0, 5).join(', ')}: give an empty or new folder`);
   // w6919: a Mac or Linux install is made again in place (reinstallPosix.ts); only Windows' Dev Drive needs an elevated session.
@@ -2082,6 +2138,8 @@ export function reinstallProblems(i: { root: string; windows: boolean; elevated:
   if (i.windows && i.manifest?.devDrive?.rootOnDrive) problems.push(`${i.root}'s root is on its Dev Drive already`);
   if (!i.agents) problems.push('the portal could not be asked which agents run here: it must say none do');
   else if (i.agents.length) problems.push(`${i.agents.length} agent(s) run here: ${i.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}; let them finish their turns`);
+  if (i.others?.length) problems.push(`workers of another portal run on this install (${i.others.join(', ')}), and a reinstall would end them: take the project off this computer first`);
+  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them; for an ffu slot or branch, push it, then take its entry out of ffu-sandboxes/slots.json. If the workers are this portal's own, let the daemon connect once first; where it cannot, and nothing there is worth keeping, delete the folder's notes in .ff-workers beside it`);
   if (i.processes.length) problems.push(`${i.processes.length} process(es) use the install or its drive (Unity, a player, a build, the nightly lab?): ${i.processes.slice(0, 6).join('; ')}`);
   if (i.underDaemon) problems.push("this runs under the install's own daemon (an agent's shell or the daemon's update link), which the reinstall stops: run it over ssh or from a terminal");
   for (const l of i.leftover ?? []) problems.push(`${l} holds an earlier reinstall's old install, which never finished or went back: look at it (move it back or delete it) first`);
@@ -2102,7 +2160,7 @@ async function reinstallPrepare(o: InstallOptions, l: Layout): Promise<Reinstall
   const seedLib = oldDrive ? path.join(oldDrive.seed, 'Library') : path.join(l.seed, 'Library');
   const seedBytes = fs.existsSync(seedLib) ? bytesUnder(seedLib, SEED_REBUILT) : 0;
   const home = o.driveHome && path.resolve(o.driveHome) !== path.resolve(l.root) ? { path: path.resolve(o.driveHome), entries: fs.existsSync(o.driveHome) ? fs.readdirSync(o.driveHome) : [] } : undefined;
-  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
+  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -3079,6 +3137,8 @@ export interface UpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
+  /** w11589, Windows: daemon.json sandboxRootLock: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Left out: daemon.json as it is. */
+  sandboxRootLock?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
@@ -3573,6 +3633,18 @@ export function applyOwnTemp(config: Record<string, unknown>, setting: 'off' | '
   return setting ? { ...config, ownTemp: setting } : config;
 }
 
+/** `--sandbox-root-lock off|warn|on` (w11589): anything else is refused, never guessed at. Exported for tests. */
+export function sandboxRootLockFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--sandbox-root-lock is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with sandboxRootLock set (w11589); every platform. Exported for tests. */
+export function applySandboxRootLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, sandboxRootLock: setting } : config;
+}
+
 /** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
 export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotClaudeHome: setting } : config;
@@ -3685,7 +3757,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySandboxRootLock(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.sandboxRootLock), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3947,7 +4019,7 @@ async function reinstallInPlace(l: Layout, m: Manifest, config: Record<string, u
   const procs = processesNaming(ps.stdout, [l.root], process.pid, isDaemon);
   const underDaemon = ancestorsRun(ps.stdout, process.pid, isDaemon);
   const risks = await sandboxRisks(l.sandboxes);
-  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
+  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -4154,6 +4226,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.ownTemp) say(`own temp: ${f.ownTemp}`);
+  if (f.sandboxRootLock) say(`sandbox root lock: ${f.sandboxRootLock}`);
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
   if (f.ffuCacheShare) say(`ffu cache share: ${f.ffuCacheShare}`);
@@ -5334,7 +5407,13 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const c of r.unpushed) say(`- unpushed commit ${c}`);
     if (r.dirty.length) say(`- ${r.dirty.length} uncommitted file(s): ${r.dirty.slice(0, 8).join(', ')}${r.dirty.length > 8 ? ', …' : ''}`);
   }
-  if ((busy.length || risks.length) && !o.force) {
+  const others = otherPortals(l.daemon);
+  if (others.length) say(`
+Workers of another portal run on this install (${others.join(', ')}): they would be ended.`);
+  const strangers = strangersLeft(l.root, l.sandboxes, l.daemon);
+  if (strangers.length) say(`
+These folders were used by workers this portal does not know, and would be deleted: ${strangers.join('; ')}.`);
+  if ((busy.length || risks.length || others.length || strangers.length) && !o.force) {
     say('\nNot uninstalling: the work above would be lost. Push it or let the agents finish, then run this again, or pass --force to discard it.');
     process.exitCode = 3;
     return;
@@ -5725,6 +5804,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
              to another folder in the temp root is refused with the right folder named; off, the default, is the way back; applies to
              workers started after it; daemon.json ownTemp; default: as daemon.json has it, off if it has none)
+            [--sandbox-root-lock off|warn|on] (w11589, acts on Windows: whether a worker may make files and folders right in <root>/sandboxes
+             and its agent-work; warn, the default, changes no label and counts what on would refuse; on refuses it; off is the way
+             back; applies at the daemon's start; daemon.json sandboxRootLock; default: as daemon.json has it, warn if it has none)
             [--slot-claude-home off|warn|on] (w5616, every OS: warn makes each sandbox slot's own Claude
              Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
              plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
@@ -5944,6 +6026,7 @@ export async function main(argv = process.argv.slice(2)) {
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const ownTemp = flags.has('own-temp') ? ownTempFlag('') : ownTempFlag(opts['own-temp']);
+    const sandboxRootLock = flags.has('sandbox-root-lock') ? sandboxRootLockFlag('') : sandboxRootLockFlag(opts['sandbox-root-lock']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
     const rustBuildJobs = flags.has('rust-build-jobs') ? rustBuildJobsFlag('') : rustBuildJobsFlag(opts['rust-build-jobs']);
@@ -6000,6 +6083,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
       ...(ownTemp ? { ownTemp } : {}),
+      ...(sandboxRootLock ? { sandboxRootLock } : {}),
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(ffuSlotLease ? { ffuSlotLease } : {}),
       ...(ffuCacheShare ? { ffuCacheShare } : {}),

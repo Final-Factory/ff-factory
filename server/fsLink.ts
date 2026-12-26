@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { launchedProgram, workersReach } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
 
 /**
@@ -377,7 +378,9 @@ export function pinnedOps(root: string, folder: string, opts: { make?: boolean; 
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
     // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
-    execFileOffThread(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: opts.timeoutMs ?? 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16, input: arg }, (err, _out, stderr) => {
+    // In a folder a project's fenced run writes, the child stands inside that fence too (w11555): it reads what it copies by path.
+    const p = (workersReach(folder) && launchedProgram(process.execPath, ['-e', PINNED_CHILD])) || { cmd: process.execPath, args: ['-e', PINNED_CHILD], env: undefined };
+    execFileOffThread(p.cmd, p.args, { ...(p.env ? { env: p.env } : {}), cwd: path.resolve(root), timeout: opts.timeoutMs ?? 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16, input: arg }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
@@ -410,23 +413,15 @@ export function writeFresh(file: string, text: string, rename = false): void {
     }
   }
   const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
-  let made = false;
   try {
-    const fd = fs.openSync(tmp, 'wx');
-    made = true;
-    try {
-      fs.writeFileSync(fd, text);
-    } finally {
-      fs.closeSync(fd);
-    }
+    // One call by path, so that a project's daemon can have it made inside the worker fence (w11555, fenceGuard.ts).
+    fs.writeFileSync(tmp, text, { flag: 'wx' });
     fs.renameSync(tmp, file);
   } catch (e) {
-    if (made) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        // gone already
-      }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // never made, or gone already
     }
     throw e;
   }
@@ -445,13 +440,8 @@ export function createOnly(file: string, text: string): void {
     return;
   }
   const own = `${file}.${crypto.randomBytes(12).toString('hex')}.new`;
-  const fd = fs.openSync(own, 'wx');
   try {
-    try {
-      fs.writeFileSync(fd, text);
-    } finally {
-      fs.closeSync(fd);
-    }
+    fs.writeFileSync(own, text, { flag: 'wx' });
     fs.linkSync(own, file);
   } finally {
     try {

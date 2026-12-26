@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { safeRename } from './fencedFiles.ts';
 import { isLink, presentAt, removeLink } from './fsLink.ts';
+import { removeTree as removeTreeByProgram } from './proc.ts';
+import { workersReach } from './safeGit.ts';
 
 /**
  * Remove-by-rename (w5268). Clean-up renames a folder to `<name>.ffclean-<ms>` before it deletes it, so an entry with a file
@@ -73,13 +76,13 @@ export async function renameAway(p: string, now = Date.now(), unlock?: Unlock): 
   if (hasCleanSuffix(p)) return p;
   const doomed = doomedName(p, now);
   try {
-    await fs.promises.rename(p, doomed);
+    await safeRename(p, doomed);
     return doomed;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENAMETOOLONG') return p;
     if (!unlock || (code !== 'EPERM' && code !== 'EACCES') || !(await unlock(p, true).catch(() => 0))) throw e;
-    await fs.promises.rename(p, doomed);
+    await safeRename(p, doomed);
     return doomed;
   }
 }
@@ -181,9 +184,15 @@ async function rmTree(p: string): Promise<void> {
  * (makeTreeWritable) and is tried once more (w9768). On Windows, EPERM/EACCES/ENOTEMPTY clears any dangling/Global
  * junctions inside via removeLinksInTree (never following them) and retries once (w10361), and `unlock` gives this account
  * the rights it is refused in it (w11194, machine/shutFolders.ts unlockDoomed), what makeTreeWritable is elsewhere. Any other
- * error, or the second refusal, is thrown.
+ * error, or the second refusal, is thrown. A tree a fenced run can write goes inside the fence (w11555): fs.rm walks it over many
+ * turns, and a folder changed for a link in between led it out of the tree (measured on Linux).
  */
 export async function removeTree(p: string, platform: NodeJS.Platform = process.platform, unlock?: Unlock): Promise<void> {
+  if (workersReach(p)) {
+    const r = await removeTreeByProgram(p);
+    if (r.code) throw Object.assign(new Error((r.stderr || r.stdout).trim().split('\n').pop() || `exit ${r.code}`), { code: 'EPERM' });
+    return;
+  }
   try {
     await rmTree(p);
   } catch (e) {

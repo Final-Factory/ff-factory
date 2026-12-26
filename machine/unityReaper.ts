@@ -108,6 +108,9 @@ export interface ReaperDeps {
   runs?(): { pid: number; session?: string }[];
 }
 
+/** w11563: why a build there may be the work of a worker this portal does not know, or undefined when it is this portal's to end. */
+export type UnknownWork = (sandbox: string, session?: string) => string | undefined;
+
 /** A worker asking about its own builds (`unity clear_batch`): its session and its sandbox. */
 export interface Asker {
   session: string;
@@ -238,6 +241,9 @@ export class UnityReaper {
   private chain: Promise<unknown> = Promise.resolve();
   private lastLook = 0;
 
+  /** Set by the daemon once it can tell. */
+  unknownWork?: UnknownWork;
+
   constructor(d: ReaperDeps) {
     this.d = d;
   }
@@ -292,6 +298,8 @@ export class UnityReaper {
     const procs = await this.d.procs();
     const c = this.batches(procs).find((x) => x.u.pid === pid);
     if (!c) return 'gone already, or no batch Unity of a sandbox here';
+    const unknown = this.unknownWork?.(c.place.id, this.runSession(c.u, procs));
+    if (unknown) return `left running: ${unknown} (w11563)`;
     const cmd = procs.find((p) => p.pid === pid)?.cmd ?? '';
     const label = `batch Unity pid ${pid} of sandbox ${c.place.id}${methodOf(cmd) ? ` (${methodOf(cmd)})` : ''}`;
     return (await this.kill(c.u, c.place, procs, why, label)).line;
@@ -377,6 +385,11 @@ export class UnityReaper {
       const stalledMs = now - Math.min(now, Math.max(s.cpuAt, logAt ?? 0, s.firstSeen));
       const owned = this.ownedBy(asker, u, place, procs, runs);
       const v = verdict({ ageMs: Math.max(0, now - born), owner, orphanLooks: s.orphanLooks, stalledMs, logStalledMs, owned, logKnown: logAt !== undefined });
+      const unknown = v.kill ? this.unknownWork?.(place.id, this.runSession(u, procs)) : undefined;
+      if (unknown) {
+        out.push({ pid: u.pid, sandbox: place.id, killed: false, line: `${label}: kept: ${unknown} (w11563)` });
+        continue;
+      }
       if (!v.kill) {
         out.push({ pid: u.pid, sandbox: place.id, killed: false, line: `${label}: ${v.why}` });
         continue;

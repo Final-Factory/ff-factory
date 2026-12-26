@@ -12,6 +12,7 @@ import type { AppState, Machine, SessionInfo, StandingAgent, WorkItem } from '..
  */
 export const PAGE_OMITTED_SESSION_FIELDS = [
   'labelAt',
+  'routedWords',
   'timedVerdict',
   'followUpOn',
   'sdkSessionId',
@@ -68,6 +69,7 @@ export const PAGE_OMITTED_WORK_FIELDS = [
   'ciHoldTold',
   'keptMergeReport',
   'gateResumes',
+  'resumesTaken',
   'slotGrants',
   'resumeOn',
   'waitRecorded',

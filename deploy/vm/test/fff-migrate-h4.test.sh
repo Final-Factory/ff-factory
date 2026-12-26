@@ -7,6 +7,7 @@
 #       it takes the free one; apply refuses the held port before anything stops.
 #  4.   the two-pass apply: the first backup pass while the portal runs, the final pass (what changed) while it is
 #       stopped; both parts restore to the hub as it was at the stop; the downtime is recorded.
+#  4b.  the computers: refused until each is named; the result and status name those not connected yet (w11545).
 #  5.   a failure forced at every stage of run-request: the portal runs again, the watchdog is resumed, the hub's
 #       config/ and data/ are as before, a cell this run made is archived, the result names the stage. Real failures
 #       too: errexit deep in a function (w9964's "started: unbound variable"), a half-done split, a port taken mid-run,
@@ -19,6 +20,8 @@ set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=deploy/vm/guest
 REAL_CELL=$PWD/$G/fff-cell
+REAL_NODE=$(command -v node) || { echo "FAIL: node is required"; exit 1; }
+REAL_COMPUTERS=$PWD/server/h4Computers.ts
 fail() { echo "FAIL: $*"; exit 1; }
 matches() { grep "$@" >/dev/null; }
 tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fff-migrate-h4-test.XXXXXX")" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
@@ -129,6 +132,7 @@ cat >"$tmp/bin/node" <<'EOF'
 set -euo pipefail
 echo "$*" >>"$NODE_LOG"
 case "${1:-}" in
+  server/h4Computers.ts) shift; exec "$REAL_NODE" "$REAL_COMPUTERS" "$@" ;; # the real one: it only reads
   server/h4FinalFactoryCell.ts)
     if [ "${2:-}" = --join-undo ]; then rm -rf "$3"/.h4-join-*; exit 0; fi
     if [ "${2:-}" = --join ]; then
@@ -152,6 +156,8 @@ case "${1:-}" in
     mkdir -p "$cell/config" "$cell/data"
     [ ! -f "$hub/data/ff-only.json" ] || cp "$hub/data/ff-only.json" "$cell/data/ff-only.json"
     rm -f "$hub/data/ff-only.json"
+    # $FAKE_PROJECTS: the project record the real split writes for --computers.
+    [ -z "${FAKE_PROJECTS:-}" ] || printf '%s\n' "$FAKE_PROJECTS" >"$hub/data/projects.json"
     if [ "$copy" = 0 ] && [ "${FAKE_SPLIT_FAIL:-}" = partial ]; then echo "fake split died half way" >&2; exit 1; fi
     if [ "$copy" = 0 ] && [ -n "${FAKE_SPLIT_HANG:-}" ]; then # DIR: say so, wait for DIR/split-release, then fail
       touch "$FAKE_SPLIT_HANG/split-started"
@@ -165,6 +171,7 @@ case "${1:-}" in
     printf 'split\n' >"$hub/data/h4-final-factory-cell.md"
     ;;
   server/h4Reports.ts | server/h4CopyFiles.ts)
+    [ -z "${FAKE_NODE_KILLED:-}" ] || kill -9 $$
     [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
     echo '{"toRestore": 3}'
     ;;
@@ -211,6 +218,7 @@ world() {
     "$r/app/current/server" "$W/etc/legal" "$W/run" "$W/lib" "$W/remote" "$W/units"
   : >"$r/app/current/server/h4FinalFactoryCell.ts"
   : >"$r/app/current/server/vaultCli.ts"
+  : >"$r/app/current/server/h4Computers.ts"
   printf '{"port":7410,"publicUrl":"https://fff.example.ts.net"}\n' >"$r/config/config.json"
   printf '{"entries":{}}\n' >"$r/data/vault.json"
   printf '{"ff":1}\n' >"$r/data/ff-only.json"
@@ -250,7 +258,7 @@ h4() {
     FFF_OPS_SSH_WRAPPER=${SSH_WRAPPER:-$tmp/bin/fake-ops-ssh} FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=2 \
     FFF_H4_WATCH_SEC=1 FFF_H4_WATCH_AFTER_SEC=1 FFF_H4_WATCH_STEP_SEC=1 FFF_H4_WATCH_MISS_SEC=2 FFF_MEMINFO=$W/meminfo FFF_CGROUP_ROOT=$W/cgroup \
     FFF_H4_LEGACY_SCRATCH=$W/legacy-var-tmp \
-    UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
+    REAL_NODE=$REAL_NODE REAL_COMPUTERS=$REAL_COMPUTERS UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
     REMOTE=$W/remote CELLS_ETC=$W/etc CELL_ROOT_BASE=$W/srv/fff/projects \
     bash "$G/fff-migrate-h4" "$@" 2>&1
 }
@@ -287,7 +295,8 @@ rm -f "$W/sr.log"
 cp "$W/fff.conf" "$W/fff.conf.before-cap"
 echo H4_COPY_WRITE_MBPS=0 >>"$W/fff.conf"
 out=$(h4 dry-run --agy-owner hub) || fail "dry-run with the cap off failed: $out"
-[ ! -e "$W/sr.log" ] || fail "H4_COPY_WRITE_MBPS=0 still capped: $(cat "$W/sr.log")"
+! matches -F -- IOWriteBandwidthMax "$W/sr.log" || fail "H4_COPY_WRITE_MBPS=0 still caps the writes: $(cat "$W/sr.log")"
+[ "$(grep -c -F -- "-p MemoryMax=3G -- " "$W/sr.log")" = 3 ] || fail "the memory cap went with the write cap: $(cat "$W/sr.log")"
 echo H4_COPY_WRITE_MBPS=25 >>"$W/fff.conf"
 out=$(h4 dry-run --agy-owner hub) || fail "dry-run at 25 MB/s failed: $out"
 mv "$W/fff.conf.before-cap" "$W/fff.conf"
@@ -400,12 +409,20 @@ if out=$(FAKE_JOIN_FAIL=copy h4 rehearse-rollback); then fail "rehearse-rollback
 printf '%s\n' "$out" | matches -F "work.json cannot be read" || fail "rehearse-rollback does not say why: $out"
 echo "ok: rehearse-rollback joins copies, stops nothing, leaves nothing and says why when the join refuses"
 
+# in_scope COMMAND...: the last command ran in its own scope, memory and writes capped, not in the caller's (the ops worker's).
+in_scope() {
+  matches -F -- "-p MemoryMax=1G -p IOWriteBandwidthMax=$W/srv/fff 40M -- node $*" "$W/sr.log" || fail "not in a capped scope: $* ($(cat "$W/sr.log"))"
+  : >"$W/sr.log"
+}
+
 # check-reports and restore-reports (w11551): beside the running portals.
+: >"$W/sr.log"
 : >"$W/sc.log"
 : >"$W/node.log"
 out=$(h4 check-reports) || fail "check-reports failed: $out"
 printf '%s\n' "$out" | matches -F '"toRestore": 3' || fail "check-reports prints no counts: $out"
 ! matches -F -- --apply "$W/node.log" || fail "check-reports restored"
+in_scope "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory"
 for bad in 'check-reports x' 'restore-reports' 'restore-reports --by' 'restore-reports --by ben x'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
@@ -418,6 +435,7 @@ done
 ! matches -F -- --apply "$W/node.log" || fail "a refused restore-reports restored"
 out=$(h4 restore-reports --by lothsahn) || fail "restore-reports failed: $out"
 matches -F -- "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply" "$W/node.log" || fail "restore-reports did not restore: $(cat "$W/node.log")"
+in_scope "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply"
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-reports does not say who asked: $out"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the reports commands touched a service: $(cat "$W/sc.log")"
 echo "ok: check-reports only counts; restore-reports needs a name, waits for no migration to be pending, and stops nothing"
@@ -429,7 +447,8 @@ files_js="server/h4CopyFiles.ts $W/srv/fff $W/srv/fff/projects/final-factory"
 out=$(h4 check-files) || fail "check-files failed: $out"
 h4 check-files --missing >/dev/null || fail "check-files --missing failed"
 matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
-for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing'; do
+in_scope "$files_js --missing"
+for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing' 'free-originals --apply' 'free-originals --by ben' 'free-originals --apply --by'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
 done
@@ -437,16 +456,29 @@ for f in migrate-h4.mutating migrate-h4.request; do
   touch "$W/srv/fff/data/$f"
   if out=$(h4 copy-files --by lothsahn); then fail "copy-files ran beside $f"; fi
   if out=$(h4 undo-copy-files --by lothsahn); then fail "undo-copy-files ran beside $f"; fi
+  if out=$(h4 free-originals --apply --by lothsahn); then fail "free-originals --apply ran beside $f"; fi
   rm -f "$W/srv/fff/data/$f"
 done
-! matches -E -- '--(apply|undo)' "$W/node.log" || fail "a check or a refused command copied: $(cat "$W/node.log")"
+out=$(h4 free-originals) || fail "free-originals failed: $out"
+matches -F -- "$files_js --originals" "$W/node.log" || fail "free-originals did not count: $(cat "$W/node.log")"
+in_scope "$files_js --originals"
+! matches -E -- '--(apply|undo|free)' "$W/node.log" || fail "a check or a refused command copied: $(cat "$W/node.log")"
 out=$(h4 copy-files --by lothsahn) || fail "copy-files failed: $out"
 matches -F -- "$files_js --apply" "$W/node.log" || fail "copy-files did not copy: $(cat "$W/node.log")"
+in_scope "$files_js --apply"
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "copy-files does not say who asked: $out"
 h4 undo-copy-files --by lothsahn >/dev/null || fail "undo-copy-files failed"
 matches -F -- "$files_js --undo" "$W/node.log" || fail "undo-copy-files did not undo: $(cat "$W/node.log")"
+in_scope "$files_js --undo"
+out=$(h4 free-originals --apply --by lothsahn) || fail "free-originals --apply failed: $out"
+matches -F -- "$files_js --free-originals" "$W/node.log" || fail "free-originals --apply did not delete: $(cat "$W/node.log")"
+in_scope "$files_js --free-originals"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
-echo "ok: check-files only counts; copy-files and undo-copy-files need a name, wait for no migration to be pending, and stop nothing"
+echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name, wait for no migration to be pending, and stop nothing"
+
+if out=$(FAKE_NODE_KILLED=1 h4 check-files 2>&1); then fail "a killed check-files passed"; fi
+printf '%s\n' "$out" | matches -F "node was killed: most likely it needed more than its 1G of memory" || fail "a killed check-files does not say why: $out"
+echo "ok: a check over its memory cap ends alone and says so"
 
 # A rollback whose join refuses on the copies stops nothing.
 h4 rollback --no-wait --by ben >/dev/null || fail "refused rollback: request failed"
@@ -474,6 +506,32 @@ matches -F "server/h4FinalFactoryCell.ts --join $W/srv/fff $W/srv/fff/projects/f
 [ "$(res .ok)" = true ] && [ "$(res .action)" = rollback ] || fail "rollback result: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
 [ "$(jq -r .state "$W/etc/final-factory/cell.json")" = archived ] || fail "cell not archived by rollback"
 echo "ok: rollback runs --join, archives the cell, restarts the portal and resumes the watchdog"
+
+# ---- 4b. the computers (w11545) ----
+world computers
+printf '{"machines":[{"id":"beast"},{"id":"lothlaptop"}]}\n' >"$W/srv/fff/data/state.json"
+if out=$(h4 dry-run); then fail "dry-run passed though nothing says what happens to the computers: $out"; fi
+printf '%s\n' "$out" | matches -F "check: FAIL computers: say what happens to each computer Final Factory has (beast, lothlaptop)" || fail "dry-run did not name the computers: $out"
+for bad in "" beast=12/6 beast=12/6,lothlaptop=out,m9=1/1 beast=1/2,lothlaptop=out; do
+  if out=$(h4 apply --no-wait --computers "$bad" --backup-target biscuit --by ben); then fail "apply --computers '$bad' was accepted: $out"; fi
+  [ ! -e "$W/srv/fff/data/migrate-h4.request" ] || fail "apply --computers '$bad' wrote a request"
+done
+! matches -F "fff-migrate-h4.service" "$W/sc.log" 2>/dev/null || fail "a refused apply started the service"
+out=$(h4 dry-run --computers beast=12/6,lothlaptop=out --backup-target biscuit) || fail "dry-run with the computers named failed: $out"
+printf '%s\n' "$out" | matches -F "connected after the split: beast (at most 12 agents, 6 kept); left with the main portal: lothlaptop" || fail "dry-run did not list the computers: $out"
+out=$(h4 apply --no-wait --computers beast=12/6,lothlaptop=out --backup-target biscuit --by ben) || fail "apply with the computers named failed: $out"
+share='"cap":12,"reserve":6,"profile":"full"'
+out=$(FAKE_PROJECTS="{\"projects\":[{\"id\":\"final-factory\",\"machines\":{\"beast\":{$share,\"pendingAssign\":true}}}]}" h4 run-request) || fail "run-request with computers failed: $out"
+no_unbound "$out" "run-request with computers"
+[ "$(grep -c -- '--apply.* --computers beast=12/6,lothlaptop=out' "$W/node.log")" -ge 2 ] || fail "the split was not told of the computers: $(cat "$W/node.log")"
+[ "$(res .ok)" = true ] && [ "$(res .complete)" = false ] && [ "$(res '.computers.waiting[0].id')" = beast ] || fail "the result calls the move complete with a computer missing: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
+out=$(h4 status) || fail "status failed: $out"
+printf '%s\n' "$out" | matches -F "computers now: 0 of 1 connected; NOT COMPLETE, waiting for beast (queued" || fail "status does not name the missing computer: $out"
+printf '{"projects":[{"id":"final-factory","machines":{"beast":{%s}}}]}\n' "$share" >"$W/srv/fff/data/projects.json"
+printf '{"machines":[{"id":"beast","online":true}]}\n' >"$W/srv/fff/projects/final-factory/data/state.json"
+out=$(h4 status) || fail "status failed: $out"
+printf '%s\n' "$out" | matches -x "computers now: 1 of 1 connected" || fail "status does not say the computer is connected: $out"
+echo "ok: every computer is named before the move, and the result and status say which are still missing"
 
 # ---- 5. a failure at every stage ----
 # expect_put_back NAME STAGE [ENV...]: run-request fails at STAGE; everything is as before the run.

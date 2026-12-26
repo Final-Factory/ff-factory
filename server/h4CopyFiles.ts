@@ -4,14 +4,17 @@
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --missing    the same, with the names of what is nowhere
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --apply      copies them into the cell, whose clean-up it stops first
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --undo       takes the copies back, and puts the clean-up back
+//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --originals  counts the main portal's originals the cell has too (h4FreeOriginals.ts); writes nothing
+//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --free-originals  deletes those
 //
-// Both portals may run. The main portal is only read.
+// Both portals may run. Only --free-originals writes in the main portal.
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkItem } from '../shared/types.ts';
 import { ATTACHMENT_DEFAULTS } from './attachments.ts';
 import { DEFAULT_CLEANUP } from './config.ts';
 import { classifySessions, listFiles } from './h4FinalFactoryCell.ts';
+import { freeOriginals, type FreeOptions } from './h4FreeOriginals.ts';
 import { copyH4Files, planH4Files, undoH4Files, type FileSide, type H4FilesOptions } from './h4Files.ts';
 import { readMarker } from './h4Join.ts';
 import { keepCellFiles, releaseCellFiles } from './h4KeepSettings.ts';
@@ -65,28 +68,46 @@ function reviewRemoved(hubRoot: string, cellRoot: string, splitAt: number) {
   return n;
 }
 
+/** Copies among the report media of either portal, by the attachment id in the file's name: a missing attachment may be there. */
+function inReview(roots: string[], ids: readonly string[]) {
+  const wanted = new Set(ids);
+  const found: Record<string, string> = {};
+  for (const root of ids.length ? roots : []) {
+    const dir = path.join(root, 'review');
+    if (!fs.existsSync(dir)) continue;
+    for (const e of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      const id = e.isFile() ? /att_[a-z0-9]{12}(?![a-z0-9])/.exec(e.name)?.[0] : undefined;
+      if (id && wanted.has(id)) found[id] ??= path.join(e.parentPath, e.name);
+    }
+  }
+  return found;
+}
+
 /** After how many days each portal deletes attachments nobody used and pictures (0: never). */
 function cleanUpDays(root: string) {
   const c = readJson<{ attachments?: { retentionDays?: number }; hostGuard?: { cleanup?: { mediaDays?: number } } }>(path.join(root, 'config', 'config.json'));
   return { attachments: c?.attachments?.retentionDays ?? ATTACHMENT_DEFAULTS.retentionDays, pictures: c?.hostGuard?.cleanup?.mediaDays ?? DEFAULT_CLEANUP.mediaDays };
 }
 
-export function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
-  const { counts, missing } = planH4Files(hubRoot, cellRoot, { ownerOf: sessionSides(hubRoot, cellRoot) });
+export async function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
+  const { counts, missing } = await planH4Files(hubRoot, cellRoot, { ownerOf: sessionSides(hubRoot, cellRoot) });
   const { copied: _, damaged: __, ...found } = counts;
   return {
     counts: { ...found, reportMedia: reviewRemoved(hubRoot, cellRoot, splitTime(readMarker(hubRoot).dir)), cleanUpDays: { mainPortal: cleanUpDays(hubRoot), cell: cleanUpDays(cellRoot) } },
     missing,
+    copiesInReview: inReview([cellRoot, hubRoot], missing.attachments),
   };
 }
 
 export const applyH4CopyFiles = (hubRoot: string, cellRoot: string, o: Omit<H4FilesOptions, 'ownerOf' | 'asOwner'> = {}) => copyH4Files(hubRoot, cellRoot, { ...o, ownerOf: sessionSides(hubRoot, cellRoot), asOwner: ownerOf(path.join(cellRoot, 'data')) });
 
+export const freeH4Originals = (hubRoot: string, cellRoot: string, o: Omit<FreeOptions, 'ownerOf' | 'asOwner'> = {}) => freeOriginals(hubRoot, cellRoot, { ...o, ownerOf: sessionSides(hubRoot, cellRoot), asOwner: ownerOf(path.join(hubRoot, 'data')) });
+
 async function main(argv: string[]) {
   const flags = argv.filter((a) => a.startsWith('-'));
   const pos = argv.filter((a) => !a.startsWith('-'));
-  if (pos.length !== 2 || flags.length > 1 || (flags[0] && !['--apply', '--undo', '--missing'].includes(flags[0]))) {
-    console.error('Usage: node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> [--missing | --apply | --undo]');
+  if (pos.length !== 2 || flags.length > 1 || (flags[0] && !['--apply', '--undo', '--missing', '--originals', '--free-originals'].includes(flags[0]))) {
+    console.error('Usage: node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> [--missing | --apply | --undo | --originals | --free-originals]');
     process.exit(2);
   }
   const [hub, cell] = pos.map((p) => path.resolve(p));
@@ -95,17 +116,18 @@ async function main(argv: string[]) {
     readMarker(hub);
     const asOwner = ownerOf(path.join(cell, 'data'));
     // The copies first: they do not depend on the cell's portal running.
-    const undone = undoH4Files(cell, { asOwner });
+    const undone = undoH4Files(hub, cell, { asOwner });
     console.error(`h4CopyFiles: taken back: ${JSON.stringify(undone)}`);
     out = { action: 'undo-copy-files', ...undone, settings: await releaseCellFiles(cell, { asOwner }) };
   } else if (flags[0] === '--apply') {
     readMarker(hub);
     const settings = await keepCellFiles(cell, { asOwner: ownerOf(path.join(cell, 'data')) });
-    out = { action: 'copy-files', settings, ...applyH4CopyFiles(hub, cell) };
-  }
-  else {
-    const { counts, missing } = checkH4CopyFiles(hub, cell);
-    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}) };
+    out = { action: 'copy-files', settings, ...(await applyH4CopyFiles(hub, cell)) };
+  } else if (flags[0] === '--originals' || flags[0] === '--free-originals') {
+    out = { action: 'free-originals', ...(await freeH4Originals(hub, cell, { apply: flags[0] === '--free-originals' })) };
+  } else {
+    const { counts, missing, copiesInReview } = await checkH4CopyFiles(hub, cell);
+    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing, copiesInReview } : {}) };
   }
   console.log(JSON.stringify({ ok: true, ...out }, null, 2));
 }

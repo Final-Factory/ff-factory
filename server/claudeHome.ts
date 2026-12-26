@@ -413,19 +413,14 @@ export function readOwnJson(file: string): Record<string, unknown> | undefined {
 /**
  * `content` written to `file` by a new name beside it, renamed in. The name has 24 random hex characters (w8332): a worker
  * can write the folder, and on Windows 'wx' follows a junction or a dangling file link planted at a name it could guess (the
- * pid and a time, before) and makes its target (measured in CI, w8299). Only a temp this call made is removed on failure.
+ * pid and a time, before) and makes its target (measured in CI, w8299). On failure the temp of that name is removed.
  */
 export function writeBeside(file: string, content: string, stamp: string): void {
   const tmp = `${file}.writing-${stamp}-${randomBytes(12).toString('hex')}`;
-  let made = false;
+  let made = true;
   try {
-    const fd = fs.openSync(tmp, 'wx');
-    made = true;
-    try {
-      fs.writeFileSync(fd, content);
-    } finally {
-      fs.closeSync(fd);
-    }
+    // One call by path, so that a project's daemon can have it made inside the worker fence (w11555, fenceGuard.ts).
+    fs.writeFileSync(tmp, content, { flag: 'wx' });
     // A rename replaces the name only: a link standing at `file` goes, what it led to is never touched.
     fs.renameSync(tmp, file);
     made = false;

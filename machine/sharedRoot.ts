@@ -1,0 +1,292 @@
+/**
+ * w11545: two daemons on one worker root (a full-profile project child and its parent) share the temp root, the game
+ * sandboxes, the FFU slots and the light folders, but each hears only its own portal's requests. Judged on its own facts
+ * alone, each took the other's workers for finished ones and could delete their folders. So each writes what its portal
+ * says holds work here, and judges by both. Fail closed: while the other's facts are missing, old or not from its portal,
+ * nothing here can be shown finished.
+ *
+ * A daemon writes only its OWN facts here, never the merged ones (or a closed request would echo between the two for ever).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { isLightId } from './lightFolders.ts';
+import type { SessionOwner } from '../server/resumable.ts';
+import type { WorkerFenceReport } from '../shared/types.ts';
+import type { StaleContext } from '../server/staleOutput.ts';
+import type { BenchWord } from './sharedBench.ts';
+import type { PeerUnity } from './unitySlots.ts';
+
+export const SHARED_ROOT = {
+  /** How often each daemon writes its facts. */
+  WRITE_MS: 15_000,
+  /** Older than this they may be wrong: the other daemon is stopped, hung or cut off. */
+  MAX_AGE_MS: 90_000,
+  /** How long one read of the other's file answers for. */
+  READ_MS: 1000,
+  /** w11579: how long a project's daemon waits for the main daemon to say anything about its fence, and how often it looks. */
+  FENCE_WAIT_MS: 180_000,
+  FENCE_LOOK_MS: 1000,
+};
+
+export const sharedRootFactsFile = (appDir: string) => path.join(appDir, 'shared-root-facts.json');
+
+export interface PeerSandbox {
+  id: string;
+  path: string;
+  ready: boolean;
+  /** Not known to be stopped. */
+  editorRunning: boolean;
+}
+
+/** What one daemon's portal and its own process table say holds work on the shared root. */
+export interface SharedRootFacts {
+  at: string;
+  project: string;
+  pid: number;
+  /** Linked to its portal and welcomed: its owners are as the portal last said. */
+  connected: boolean;
+  /** Sessions whose process or agent host runs. */
+  live: string[];
+  /** Every session it has an entry or a host folder for. */
+  sessions: string[];
+  /** Sandboxes and light folders a live session works in. */
+  folders: string[];
+  /** The light folders that are its own (w11587: the main daemon's too, every one no project made): only its workers start there, and only it deletes them. Absent: an older daemon, which cannot say. */
+  made?: string[];
+  /** w11579, a project's daemon: the light folders it waits for the main daemon to make caches for. */
+  clones?: string[];
+  /** w11579: the main daemon's own worker fence in this run of it. */
+  fence?: Pick<WorkerFenceReport, 'state' | 'why'>;
+  resumable: string[];
+  /** The game sandboxes it manages (one daemon on a root manages them all), for the daemon that cleans the disk. */
+  pool?: PeerSandbox[];
+  owners?: Record<string, SessionOwner>;
+  /** When its portal last sent them (ISO). */
+  ownersAt?: string;
+  wakes: [string, number][];
+  mayReturn?: string[];
+  /** The workers its portal knows whole, and those it knows only in part (moved to another portal). Absent (an older daemon): it knows none. */
+  known?: string[];
+  partKnown?: string[];
+  context?: StaleContext;
+  /** w11584: its Unity starts and its bench marks, for the limits that are one per computer. Absent: an older daemon, or none yet. */
+  unity?: PeerUnity;
+  bench?: BenchWord;
+  /** The requests its portal holds queued for an FFU slot (server/cleanupFolders.ts ffuQueued). */
+  ffuQueued?: number[];
+  /** Its portal has never said anything to it, and it has run no worker here: it holds only what is listed above. */
+  neverLinked?: boolean;
+}
+
+/**
+ * What a daemon's portal said last, for a daemon that has started again and not heard it yet: `last` is its own facts file
+ * as it found it. Not linked, so nothing is judged finished by it; but where its workers work can still be told.
+ */
+export function withLastWord(said: SharedRootFacts, last: SharedRootFacts | undefined): SharedRootFacts {
+  const own = said.bench || !last?.bench ? said : { ...said, bench: last.bench };
+  if (own.owners || !last) return own;
+  return {
+    ...own,
+    connected: false,
+    resumable: [...new Set([...last.resumable, ...own.resumable])],
+    ...(last.owners ? { owners: last.owners } : {}),
+    ...(last.owners && last.ownersAt ? { ownersAt: last.ownersAt } : {}),
+    ...(last.mayReturn ? { mayReturn: last.mayReturn } : {}),
+    ...(last.neverLinked && !last.owners ? { neverLinked: true } : {}),
+  };
+}
+
+export interface SharedRootPeer {
+  /** The other daemon's facts file. */
+  file: string;
+  /** It ran here and was unassigned: its last facts hold its workers' folders for good, whatever their age. */
+  retired?: boolean;
+}
+
+export function readSharedRootFacts(file: string): SharedRootFacts | undefined {
+  try {
+    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as SharedRootFacts;
+    const lists = [f?.live, f?.sessions, f?.folders, f?.resumable, f?.wakes];
+    return lists.every(Array.isArray) && Number.isFinite(Date.parse(f.at)) ? f : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * w11579: whether the main daemon's fence is there for a project's daemon to use, by a word of its that is fresh and from a
+ * process that still runs: `on`, `why` it is not (for good), or `wait` with what is missing meanwhile.
+ */
+export function mainFence(f: SharedRootFacts | undefined, alive: (pid: number) => boolean, now = Date.now()): { on: true } | { why: string } | { wait: string; settingUp?: true } {
+  if (!f) return { wait: 'it has said nothing yet' };
+  if (!alive(f.pid)) return { wait: 'the process that spoke last has ended' };
+  const age = now - Date.parse(f.at);
+  if (Math.abs(age) > SHARED_ROOT.MAX_AGE_MS) return { wait: `its last word is ${Math.round(age / 1000)} s old` };
+  if (!f.fence) return { wait: 'it does not say how its fence is' };
+  if (f.fence.state === 'on') return { on: true };
+  if (f.fence.state === 'setting_up') return { wait: 'it is still setting its fence up', settingUp: true };
+  return { why: f.fence.state === 'off' ? 'the main daemon\'s worker fence is off' : `the main daemon's worker fence failed: ${f.fence.why ?? 'no reason given'}` };
+}
+
+/** Atomic: the other daemon reads whole facts or the last ones. */
+export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(f), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/** w11587: said of a light folder of another portal's; the portal goes by it (server/machines.ts, PEER_FOLDER_REFUSAL). */
+export const PEER_OWNS = 'belongs to another portal on this machine (its daemon made it)';
+
+/** What the other daemons on this root hold, as one view. */
+export interface PeerView {
+  /** Why it cannot be said what they hold, or undefined when every one is known. */
+  unknown?: string;
+  /** Not even where its workers work can be said: its word is missing, old, or from before its portal's first. */
+  silent?: string;
+  /** The oldest of the running ones' words, and of what their portals said (ms): a session newer than it may be missing here. */
+  at?: number;
+  ownersAt?: number;
+  live: Set<string>;
+  sessions: Set<string>;
+  /** Lower case. */
+  folders: Set<string>;
+  /** w11587: the light folders that are theirs, lower case; `madeUnknown`: why one of them cannot say which, so any not known as this daemon's own may be. */
+  made: Set<string>;
+  madeUnknown?: string;
+  resumable: Set<string>;
+  owners: Record<string, SessionOwner>;
+  wakes: Map<string, number>;
+  mayReturn: Set<string>;
+  /** The light folders one of them waits for caches for (w11579). */
+  clones: Set<string>;
+  pool: PeerSandbox[];
+  /** w11576: where every sandbox one of them ever listed last was, a retired one's too, and why one may be missing here. */
+  places: string[];
+  poolUnknown?: string;
+  /** Lower case: known whole to one of them; known in part to one of them, which wins. */
+  known: Set<string>;
+  partKnown: Set<string>;
+  open: Set<string>;
+  closed: Set<string>;
+  /** w11584: the processes of the running ones that spoke lately, and their Unity starts. */
+  pids: number[];
+  unity: (PeerUnity & { project: string })[];
+  /** Their bench marks, however old: a daemon that restarts still has its workers. */
+  bench: BenchWord[];
+  ffuQueued: number[];
+}
+
+export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
+  const v: PeerView = {
+    live: new Set(),
+    sessions: new Set(),
+    folders: new Set(),
+    made: new Set(),
+    resumable: new Set(),
+    owners: {},
+    wakes: new Map(),
+    mayReturn: new Set(),
+    pool: [],
+    clones: new Set(),
+    places: [],
+    known: new Set(),
+    partKnown: new Set(),
+    open: new Set(),
+    closed: new Set(),
+    pids: [],
+    unity: [],
+    bench: [],
+    ffuQueued: [],
+  };
+  for (const p of peers) {
+    const f = readSharedRootFacts(p.file);
+    if (!f) {
+      v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
+      // Of one unassigned nothing runs any more: it uses no folder now, whatever is finished.
+      if (!p.retired) {
+        v.silent ??= v.unknown;
+        v.madeUnknown ??= v.unknown;
+      }
+      v.poolUnknown ??= v.unknown;
+      continue;
+    }
+    v.places.push(...(f.pool ?? []).map((s) => s.path));
+    if (!f.pool) v.poolUnknown ??= `project ${f.project}'s daemon has not said which sandboxes it has`;
+    // A light folder it made is its own to delete, used or not, connected or not.
+    for (const id of f.made ?? []) {
+      v.folders.add(id.toLowerCase());
+      v.made.add(id.toLowerCase());
+    }
+    if (!f.made && !p.retired) v.madeUnknown ??= `project ${f.project}'s daemon does not say which light folders are its own (older code)`;
+    if (p.retired) {
+      // Its processes are gone, and nobody says any more which of its sessions are done: each keeps its folders. The game
+      // sandboxes they worked in are the parent's again, whose portal saves what a worker left there (w2358).
+      for (const id of [...f.sessions, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(f.mayReturn ?? [])]) {
+        v.sessions.add(id);
+        v.resumable.add(id);
+        v.mayReturn.add(id);
+      }
+      // A light folder that one of them works in may be the parent's: nobody else is put beside its files.
+      for (const id of [...f.folders, ...Object.values(f.owners ?? {}).map((o) => o.sandbox)]) if (id && isLightId(id)) v.folders.add(id.toLowerCase());
+      continue;
+    }
+    // What it held last still holds, however old: only "nothing else is held" needs fresh facts.
+    for (const id of f.live) v.live.add(id);
+    for (const id of f.sessions) v.sessions.add(id);
+    for (const id of f.folders) v.folders.add(id.toLowerCase());
+    for (const id of f.resumable) v.resumable.add(id);
+    Object.assign(v.owners, f.owners);
+    for (const [id, at] of f.wakes) v.wakes.set(id, at);
+    for (const id of f.mayReturn ?? []) v.mayReturn.add(id);
+    v.pool.push(...(f.pool ?? []));
+    for (const id of f.known ?? []) v.known.add(id.toLowerCase());
+    for (const id of f.partKnown ?? []) v.partKnown.add(id.toLowerCase());
+    for (const id of f.context?.open ?? []) v.open.add(id);
+    for (const id of f.context?.closed ?? []) v.closed.add(id);
+    if (f.bench) v.bench.push(f.bench);
+    if (now - Date.parse(f.at) <= SHARED_ROOT.MAX_AGE_MS) {
+      v.pids.push(f.pid);
+      v.ffuQueued.push(...(f.ffuQueued ?? []));
+      if (f.unity) v.unity.push({ ...f.unity, project: f.project });
+    }
+    v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));
+    v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
+    const age = now - Date.parse(f.at);
+    if (age > SHARED_ROOT.MAX_AGE_MS || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
+    if (age <= SHARED_ROOT.MAX_AGE_MS) for (const id of f.clones ?? []) v.clones.add(id.toLowerCase());
+    if (age > SHARED_ROOT.MAX_AGE_MS) v.poolUnknown ??= `project ${f.project}'s daemon has not said lately which sandboxes it has`;
+    if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
+    else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
+    else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;
+  }
+  return v;
+}
+
+/** The view, read again at most once a second (one clean-up pass asks for it hundreds of times). */
+export class SharedRootPeers {
+  private memo?: { at: number; key: string; view: PeerView };
+  private readonly peers: () => SharedRootPeer[];
+  private readonly now: () => number;
+
+  constructor(peers: () => SharedRootPeer[], now: () => number = Date.now) {
+    this.peers = peers;
+    this.now = now;
+  }
+
+  /** w11580: the next view reads the files, however young the last one is. */
+  reread(): void {
+    this.memo = undefined;
+  }
+
+  /** Undefined: this daemon has its root to itself. */
+  view(): PeerView | undefined {
+    const peers = this.peers();
+    if (!peers.length) return undefined;
+    const now = this.now();
+    const key = peers.map((p) => `${p.file}|${!!p.retired}`).join('\n');
+    if (this.memo?.key !== key || now - this.memo.at >= SHARED_ROOT.READ_MS || now < this.memo.at) this.memo = { at: now, key, view: peerView(peers, now) };
+    return this.memo.view;
+  }
+}

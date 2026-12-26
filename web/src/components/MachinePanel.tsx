@@ -4,6 +4,7 @@ import { benchGlance } from '../../../shared/benchGlance';
 import { playGlance } from '../../../shared/personPlay';
 import { heavyWorkLine } from '../../../shared/workSettings';
 import { runnerHoldText } from '../../../shared/runnerHold';
+import { projectLinkText } from '../../../shared/projectLink';
 import { machineKind, type AppState, type Machine } from '../../../shared/types';
 import { api, type JoinAnswer } from '../api';
 import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
@@ -54,6 +55,8 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const purpose = isUnused(m.purpose) ? undefined : displayName(m);
   // An offline computer's page says since when: "Offline" alone over an empty page was a dead end (a fresh critic).
   const seen = m.online ? undefined : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected';
+  // w11545: in a project's own portal, a computer the main portal has not connected to it says so, not only "Offline".
+  const linkWhy = m.online ? undefined : projectLinkText(m.projectLink);
   const computer = fleetFor(app).find((c) => (c.machine ?? c.daemon)?.id === m.id);
   const [details, setDetails] = useDetailsOpen('machine');
   // A person playing Final Factory there (w1894), as its daemon's last stats said.
@@ -95,6 +98,11 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         </div>
       )}
       {m.status === 'error' && <div className="banner banner-error">{m.statusDetail ?? 'Error'}</div>}
+      {linkWhy && (
+        <div className="banner banner-warn" data-testid="machine-project-link">
+          {name} is {linkWhy}.
+        </div>
+      )}
       {/* w11267: machine_settings noNewHeavyWork */}
       {heavyWorkLine(m, now) && (
         <div className="banner" data-testid="machine-no-heavy">

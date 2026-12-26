@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { retrySync } from './durable.ts';
 
 /**
  * w8269: each Windows worker session's own Git Bash, so its `/tmp` is its own temp folder.
@@ -70,7 +71,7 @@ export const realSessionGitFs: SessionGitFs = {
 };
 
 /** Mirror `src` at `dest` as above: links in LINKED folders, junctions for the rest. `rel` is the path below the Git. */
-function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
+export function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
   f.mkdir(dest);
   const linked = LINKED.has(rel.toLowerCase());
   for (const e of f.readdir(src)) {
@@ -92,14 +93,35 @@ function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
 /** The bash a session's Claude Code runs (CLAUDE_CODE_GIT_BASH_PATH), as agentGitBash names the shared one. */
 export const sessionGitBash = (dir: string) => path.join(dir, 'bin', 'bash.exe');
 
+/** How often the rename into place is tried, and the first wait between tries (then twice it, three times it, ...: durable.ts retrySync). */
+export interface RenameTries {
+  tries: number;
+  ms: number;
+}
+/** On the file-check thread, before a start: 2.5 s of waits in all. */
+export const START_RENAME: RenameTries = { tries: 5, ms: 250 };
+/** On the daemon's event loop, which answers nothing meanwhile: 0.15 s of waits in all. */
+export const LOOP_RENAME: RenameTries = { tries: 3, ms: 50 };
+
+export interface MadeSessionGit {
+  dir?: string;
+  error?: string;
+  /** How many times the rename into place was refused (w11594); absent: never. */
+  refused?: number;
+  /** The whole `<session>.part` whose rename was refused to the last try; it stays for the sweep, or for this session's next start. */
+  held?: string;
+}
+
 /**
  * Make (or find made) the session Git for `session` from the shared Git `gitDir`. Returns its folder, or why it could not:
- * the caller then keeps the shared Git.
+ * the caller then keeps the shared Git. w11594: Windows refuses to rename a folder while a file in it is held open (EPERM on
+ * LothDesktop, 2026-12-26, 2 of 26 setups; the holder is not known), so a refused rename is tried again, on every OS alike.
  */
-export function makeSessionGit(root: string, gitDir: string, session: string, f: SessionGitFs = realSessionGitFs): { dir?: string; error?: string } {
+export function makeSessionGit(root: string, gitDir: string, session: string, f: SessionGitFs = realSessionGitFs, again: RenameTries = START_RENAME): MadeSessionGit {
   if (!/^[\w-]+$/.test(session)) return { error: `the session id ${JSON.stringify(session)} is not a folder name` };
   const dir = sessionGitDir(root, session);
   const part = `${dir}${PART}`;
+  let refused = 0;
   try {
     for (const p of [path.join(root, 'tools'), sessionGitParent(root), dir, part]) if (isLinkPath(p) || viaLink(root, p)) throw new Error(`${p} is a link or junction`);
     if (f.exists(path.join(dir, DONE))) {
@@ -120,11 +142,31 @@ export function makeSessionGit(root: string, gitDir: string, session: string, f:
       if (!f.exists(need)) throw new Error(`${need} is missing after making it`);
     if (!sameFiles(part, gitDir)) throw new Error(`${part} does not hold the shared Git's own programs after making it`);
     f.write(path.join(part, DONE), `${JSON.stringify({ source: gitDir, session })}\n`);
-    f.rename(part, dir);
-    return { dir };
+    retrySync(() => {
+      try {
+        f.rename(part, dir);
+      } catch (e) {
+        refused++;
+        throw e;
+      }
+    }, again.tries, again.ms);
+    return refused ? { dir, refused } : { dir };
   } catch (e) {
-    return { error: (e as Error).message };
+    return { error: (e as Error).message, ...(refused ? { refused, held: part } : {}) };
   }
+}
+
+/**
+ * w11594: the log line that says what holds `part` open, after its rename was refused to the last try. `read` is the daemon's
+ * open-handle finder; it sees only processes below Medium integrity, so a virus scanner is never named, and the line says so.
+ */
+export async function heldPartLine(part: string, read: (dir: string) => Promise<{ holders: string[]; unread: number } | { error: string }>): Promise<string> {
+  const got = await read(part).catch((e: unknown) => ({ error: (e as Error).message }));
+  const start = `session git (w11594): what held ${part} when its rename was refused`;
+  if ('error' in got) return `${start} could not be read (${got.error})`;
+  const unread = got.unread ? `; ${got.unread} process(es) could not be read` : '';
+  if (got.holders.length) return `${start}, read just after: ${got.holders.join(', ')}${unread}`;
+  return `${start}: no worker's process holds it now${unread}. It was let go since, or a program this read cannot see holds it (a virus scanner, a service)`;
 }
 
 /** The programs msys and the launchers load: in a session Git each is a hard link of the shared Git's own file. */

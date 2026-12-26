@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasAccountDirFull, hasLabel, isExplicitLow, isLabelledLow, isLabelledBelowMedium, isLabelledMedium, keepRunnerMedium, runnerStageCheck, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
+import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasAccountDirFull, hasLabel, isExplicitLow, isLabelledLow, isLabelledBelowMedium, isLabelledMedium, keepRunnerMedium, runnerStageCheck, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { FENCE_READ_ALLOW } from './daemonReads.ts';
 import { ensureDaemonOnlyDirs } from '../machine/readFence.ts';
 import { probeFence, probeFenceAsync } from '../machine/fenceProbe.ts';
@@ -239,6 +239,16 @@ test("lowRunners names each runner whose Runner.Worker.exe is labelled Low (BEAS
   const list = (d: string) => (d === path.join(R, 'ffu-runners') ? ['cargo', 'ffu-beast-3', 'ffu-beast-4'] : []);
   const exists = (p: string) => p === worker('ffu-beast-3') || p === worker('ffu-beast-4');
   assert.deepEqual(await lowRunners(R, exec, { list, exists }), [worker('ffu-beast-4')]);
+});
+
+test('openKeptTools names what Low workers could still change of tools: Low, unread, or a link (w11555)', async () => {
+  const root = tmpDir('w11555-tools-');
+  const at = (n: string) => path.join(root, 'tools', n);
+  assert.deepEqual(await openKeptTools(root, async () => ({ code: 0, stdout: '', stderr: '' })), [], 'nothing there yet');
+  for (const n of ['node', 'low', 'uv', 'gh', 'git', 'git-session/old', 'git-session/new']) fs.mkdirSync(at(n), { recursive: true });
+  fs.symlinkSync(at('git'), at('shims'), 'junction');
+  const exec: Exec = async (_c, [p]) => ({ code: p === at('uv') ? 5 : 0, stdout: `${p} Mandatory Label\\${['low', 'git', 'git-session/old'].some((n) => p === at(n)) ? 'Low' : 'Medium'} Mandatory Level:(OI)(CI)(NW)`.replace(p === at('gh') ? /Mandatory.*Level/ : /$^/, 'Verbindliche Beschriftung\\Niedrige Verbindlichkeitsstufe'), stderr: '' });
+  assert.deepEqual(await openKeptTools(root, exec), [at('low'), at('uv'), at('gh'), at('shims'), at('git-session/old')]);
 });
 
 test("keepRunnerMedium labels a moved runner folder that came in Low Medium, granting Full first when denied, and throws when it stays Low (BEAST's ffu-beast, w7229)", async () => {

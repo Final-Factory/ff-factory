@@ -310,7 +310,7 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   const uses = src.split('\n').filter((l) => /this\.cfg\.claude\b/.test(l));
   assert.equal(uses.length, 2, `only agentClaude() reads daemon.json claude: ${uses.join(' | ')}`);
   assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
-  assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
+  assert.ok(src.includes('return this.agentClaude() ?? '), 'the Low copy');
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
   assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
@@ -405,4 +405,22 @@ test("w7004: the baseline's rustc and cargo lines use the daemon's decision, nev
   assert.ok(ran.includes('X:/w/rustc.exe') && ran.includes('X:/w/cargo.exe'));
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('rust: this.pinnedRustDecision() ?? null').length - 1, 2, 'both daemon probes pass it');
+});
+
+test("w11555: the agents' own bash is asked for its version without this daemon's tokens", async () => {
+  const kept = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret';
+  try {
+    const seen: { cmd: string; env?: NodeJS.ProcessEnv }[] = [];
+    await probeBaseline({
+      run: async (cmd: string, _a: string[], o: { env?: NodeJS.ProcessEnv }) => (seen.push({ cmd, env: o.env }), { code: 0, stdout: '1.2.3', stderr: '' }),
+      cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true,
+    } as never);
+    const bash = seen.find((s) => /bash\.exe$/.test(s.cmd));
+    assert.ok(bash?.env, seen.map((s) => s.cmd).join());
+    assert.equal(bash.env.GH_TOKEN, undefined);
+  } finally {
+    if (kept === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = kept;
+  }
 });

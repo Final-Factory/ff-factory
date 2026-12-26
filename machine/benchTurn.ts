@@ -213,6 +213,8 @@ export interface BenchTurnDeps {
   outranksHolder?(sandbox: string | undefined, holderSession: string | undefined, session?: string): boolean;
   /** w1860: end a batch Unity and what it started (it has no window to ask), answering what happened. */
   stopBuild?(pid: number, sandbox: string, why: string): Promise<string>;
+  /** w11563: why a program there may be the work of a worker this portal does not know: it is left running, and the turn goes on beside it. */
+  unknownWork?(sandbox: string | undefined, session?: string): string | undefined;
   /** w1860: the note for every worker in a sandbox, given at its next message. */
   noteSandbox?(sandbox: string, text: string): void;
   /** w1894: drop a batch Unity and what it started to idle priority (a person's turn), answering what happened. */
@@ -393,7 +395,7 @@ export class BenchTurn {
     // w6850: a worker's turn leaves the editors and players of higher-priority work. A person's turn (w1894) and a turn with no
     // worker session (a person's own timed run) are a person's, ranked by nobody: they still get the quiet machine.
     const outranks = (sandbox: string | undefined, session?: string) => !!h.session && !h.person && !!this.d.outranksHolder?.(sandbox, h.session, session);
-    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now && !outranks(e.id));
+    const editors = this.d.editors().filter((e) => !holdsSandbox(h, e.id) && e.running && !marked.has(e.id) && !this.closing.has(e.id) && (this.retryAt.get(e.id) ?? 0) <= now && !outranks(e.id) && !this.left(`the editor of sandbox ${e.id}`, e.id));
     // A holder with no worker session (a person's own timed run, from the main clone) cannot be told apart from the players
     // its script started with --detach (their parent is gone): no player is asked to quit then.
     const players =
@@ -402,6 +404,7 @@ export class BenchTurn {
             if (!p.slot && !p.session) return false; // a person's own game
             if (holdsSandbox(h, p.sandbox) || (h.session && p.session === h.session)) return false;
             if (outranks(p.sandbox, p.session)) return false; // w6850: higher-priority work's player
+            if (this.left(`player pid ${p.pid}`, p.sandbox, p.session)) return false;
             const last = this.asked.get(p.pid);
             return last === undefined || now - last >= PLAYER_ASK_AGAIN_MS;
           })
@@ -434,6 +437,7 @@ export class BenchTurn {
           );
           continue;
         }
+        if (this.left(`batch Unity pid ${b.pid} of sandbox ${b.sandbox}`, b.sandbox, b.session)) continue;
         this.stopping.add(b.pid);
         const why = `${by} holds this machine's exclusive bench ticket ${h.ticket} (w1860: no build or test run beside a timed run)`;
         void this.d
@@ -490,6 +494,16 @@ export class BenchTurn {
     this.write(marks);
   }
 
+  private readonly leftSaid = new Set<string>();
+
+  /** w11563: whether `what` is left running because it may be an unknown worker's; said once in the log. */
+  private left(what: string, sandbox: string | undefined, session?: string): boolean {
+    const why = this.d.unknownWork?.(sandbox, session);
+    if (why && !this.leftSaid.has(what)) this.d.log(`bench turn: ${what} is left running: ${why} (w11563)`);
+    if (why) this.leftSaid.add(what);
+    return !!why;
+  }
+
   private write(marks: Record<string, string>) {
     const j = JSON.stringify(marks);
     if (j === this.written) return;
@@ -520,9 +534,14 @@ export async function askPlayerToQuit(pid: number, platform: NodeJS.Platform, ru
 /** The guard's file of sandboxes a turn keeps closed: <root>/daemon/bench.queue/closed.json, {sandbox: refusal} (w5545: where no worker writes). */
 export const closedFile = (root: string) => path.join(root, 'daemon', 'bench.queue', 'closed.json');
 
-/** Write it whole (a reader never sees half a file); errors are logged by the caller's log, never thrown. */
-export function writeClosedFile(root: string, marks: Record<string, string>, log: (t: string) => void = () => undefined) {
+/**
+ * Write it whole (a reader never sees half a file); errors are logged by the caller's log, never thrown. w11584: `keep`, the
+ * sandboxes of the other daemon on this root: their marks are its own to change.
+ */
+export function writeClosedFile(root: string, own: Record<string, string>, log: (t: string) => void = () => undefined, keep: ReadonlySet<string> = new Set()) {
   const file = closedFile(root);
+  const others = keep.size ? Object.entries(readMarks(root)).filter(([id, t]) => keep.has(id) && typeof t === 'string') : [];
+  const marks = { ...Object.fromEntries(others), ...own };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
@@ -536,11 +555,14 @@ export function writeClosedFile(root: string, marks: Record<string, string>, log
 /** The refusal for a Unity MCP call into this sandbox's editor while a turn keeps it closed, or undefined. */
 export function closedRefusalFor(root: string | undefined, sandbox: string): string | undefined {
   if (!root) return undefined;
+  const t = readMarks(root)[sandbox];
+  return typeof t === 'string' && t ? t : undefined;
+}
+
+function readMarks(root: string): Record<string, unknown> {
   try {
-    const marks = JSON.parse(fs.readFileSync(closedFile(root), 'utf8')) as Record<string, unknown>;
-    const t = marks[sandbox];
-    return typeof t === 'string' && t ? t : undefined;
+    return (JSON.parse(fs.readFileSync(closedFile(root), 'utf8')) as Record<string, unknown> | null) ?? {};
   } catch {
-    return undefined;
+    return {};
   }
 }

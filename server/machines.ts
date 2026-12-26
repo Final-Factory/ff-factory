@@ -48,7 +48,7 @@ import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
-import { liveLostNote, movedNote, savedNote } from './placeAgain.ts';
+import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
@@ -69,6 +69,7 @@ import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh
 import { decideSshRegistration, heldText, keyFingerprint, sshChangeId, sshDeviceOf, sshHolder, sshResolve, sshUnchanged, type SshDevice, type SshEvidence } from './machineSshOwn.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
+import { drainHold, drainOf } from './machineDrain.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
 import { DiskRefusals } from './diskRefusals.ts';
@@ -215,6 +216,16 @@ export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
  * being set up. The message waits in the queue; before, it left the worker in error and a check-in was gone.
  */
 export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
+
+/**
+ * w11587: the daemon's refusals of a folder that a later try there does not cure (machine/daemon.ts sharedStartRefusal,
+ * machine/sandboxWorkers.ts startRefusal): it is another portal's, another project's worker is in it, or an unknown worker's
+ * files may be. The worker is placed in another one. Not while the other daemon is only silent ("or may be: ..."): every folder
+ * is refused then, for a minute or two, and its own is as good as any.
+ */
+export const PEER_FOLDER_REFUSAL = /belongs to another portal on this machine|in use by another project's worker on this machine(?! or may be)|^sandbox \S+ is not free: /;
+/** A light folder's create refused as another portal's. */
+const PEER_MADE = /belongs to another portal on this machine|in use by another project's worker on this machine/;
 
 /** What the send queue takes of a kept message. */
 const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>) => ({ uuid: m.uuid, text: m.text, from: m.from, images: m.images, requestedBy: m.requestedBy, attachments: m.attachments });
@@ -526,6 +537,9 @@ export function mergeSandboxes(prev: MachineSandbox[] | undefined, list: DaemonS
   });
 }
 
+/** Whether `branch`, checked out in `sb`, has nothing there that GitHub does not. */
+const wholeOnGitHub = ({ git: g }: Pick<MachineSandbox, 'git'>, branch: string): boolean => !!g && g.branch === branch && !g.dirty && !g.untracked && g.ahead === 0;
+
 /** "lothdesktop/sb1" as a machine sandbox reference, or undefined for a plain (host) sandbox id. */
 export function parseSandboxRef(ref: string): { machine: string; sandbox: string } | undefined {
   const m = /^\s*([A-Za-z0-9][A-Za-z0-9-]*)\s*[/:]\s*([A-Za-z0-9][A-Za-z0-9 _.-]*?)\s*$/.exec(ref);
@@ -647,7 +661,7 @@ export class RemoteSession implements SessionHandle {
 
   dispose() {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -728,6 +742,7 @@ export class MachineManager {
       Object.assign(m, { status: 'error', statusDetail: `a portal restart interrupted its deploy${m.statusDetail ? ` (at: ${m.statusDetail})` : ''}` });
       store.putMachine(m);
     }
+    for (const m of store.machines.values()) this.forgetRestored(m);
     // max_agents went with main-clone workers (w536): an old record's is dropped, and said once, after index.ts has
     // wired report.
     const dropped: string[] = [];
@@ -1268,6 +1283,8 @@ export class MachineManager {
   cellSecretsFor?: (machineId: string) => { project: string; secret: string }[];
   /** w8913 S5a: what each machine last said of a remote cell's secret (cell_secret_saved), by "<machine>/<project>". */
   readonly cellSecretSaid = new Map<string, { ok: boolean; said: string }>();
+  /** w11545: a parent daemon carried out a project_unassign (project_unassigned). Wired by index.ts on the hub. */
+  onUnassigned?: (machineId: string, project: string) => void;
   /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
@@ -1667,6 +1684,7 @@ export class MachineManager {
   syncRunnerHolds(only?: string, now = Date.now()) {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
+      this.syncAgentsHold(id, false, now);
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1674,6 +1692,20 @@ export class MachineManager {
       if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold on its CI runners (none, or one of agents only, w11510): they take jobs'} (w5916)`);
       this.post(id, { type: 'runner_hold', why }, false);
     }
+  }
+
+  private agentsHoldSent = new Map<string, { key: string; at: number }>();
+
+  /** w11545: tell `id`'s daemon the hold on new agents there, for the other portals' daemons under it. `again`: whatever it was last told. */
+  syncAgentsHold(id: string, again = false, now = Date.now()) {
+    if (!this.links.has(id)) return;
+    const d = drainOf(this.store.machines.get(id), now);
+    const why = d ? drainHold(d) : (this.runnerHoldFor?.(id) ?? null);
+    const key = JSON.stringify([why, d?.until]);
+    const last = this.agentsHoldSent.get(id);
+    if (!again && last?.key === key && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) return;
+    this.agentsHoldSent.set(id, { key, at: now });
+    this.post(id, { type: 'agents_hold', why, ...(d?.until ? { until: d.until } : {}) }, false);
   }
 
   /** w9551: GitHub's runner lists, read by index.ts every few minutes (server/ciRunners.ts); absent: no plan is sent. */
@@ -3609,6 +3641,11 @@ export class MachineManager {
     this.store.putSession(s.info);
   }
 
+  /** w11563: some of the worker's requests are in another portal. */
+  isSplit(info: SessionInfo): boolean {
+    return !!this.store.split?.(info);
+  }
+
   forget(s: RemoteSession) {
     this.liveRemoteIds.delete(s.info.id);
     const m = this.store.machines.get(s.info.machineId ?? '');
@@ -3641,6 +3678,7 @@ export class MachineManager {
       if (must) throw new Error(`machine ${machineId} is offline`);
       return;
     }
+    if (msg.type === 'project_assign') this.syncAgentsHold(machineId, true); // w11545: before its first agent can start
     link.ws.send(JSON.stringify(msg));
   }
 
@@ -3823,6 +3861,13 @@ export class MachineManager {
     return m.id;
   }
 
+  /** w11563: a removed session the store has again was restored: forgotten as removed, so it is not stopped once it moves to another portal. */
+  private forgetRestored(m: Machine) {
+    if (!m.removedSessions?.some((id) => this.store.sessions.has(id))) return;
+    m.removedSessions = m.removedSessions.filter((id) => !this.store.sessions.has(id));
+    this.store.putMachine(m);
+  }
+
   /** The welcome a daemon gets on connecting, and again when its hello moved its pool (w513). */
   private welcomeOf(m: Machine, sessions = m.sessionIds.filter((sid) => this.store.sessions.has(sid)).map((sid) => ({ id: sid, lastSeq: this.store.lastSeq(sid) }))) {
     // w2313: every session the machine has NOW. The daemon stops each one the welcome does not name, and attach's list is
@@ -3840,7 +3885,8 @@ export class MachineManager {
     const split = this.store.split;
     const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
     const named = new Set(sessions.map((s) => s.id));
-    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id));
+    this.forgetRestored(this.store.machines.get(m.id) ?? m);
+    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id) && !split?.({ id }));
     return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
@@ -4035,6 +4081,7 @@ export class MachineManager {
         if (c && this.links.get(id)?.ws === ws) ws.send(JSON.stringify(c satisfies ToDaemon));
       })
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
+    this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
     if (this.runnerHoldFor) {
       const why = this.runnerHoldFor(id) ?? null;
@@ -4175,6 +4222,44 @@ export class MachineManager {
     }
     this.unreportedPass(now);
     this.pushResumable();
+  }
+
+  /**
+   * w11545: this machine's game sandboxes are another project's now. A stopped worker of this portal that was to work in one
+   * (its start was refused while they changed hands) is placed on another computer when its message goes: left as it is, each
+   * delivery fails on a sandbox that is not listed, and the message is dropped after a day. One whose branch may not be
+   * whole on GitHub is left alone: a new sandbox would start that branch without its commits.
+   */
+  private sandboxesGone(m: Machine, list: DaemonSandbox[], project: string) {
+    const gone = new Map((m.sandboxes ?? []).filter((s) => !isLightId(s.id) && !list.some((x) => x.id === s.id)).map((s) => [s.id, s]));
+    if (!gone.size) return;
+    for (const s of this.store.sessions.values()) {
+      const sb = s.machineId === m.id && s.machineSandbox ? gone.get(s.machineSandbox) : undefined;
+      if (!sb || s.kind !== 'worker' || s.placeReleased || this.sessions.sessions.get(s.id)?.live) continue;
+      const branch = workerBranch(s, sb);
+      if (!branch || !(neverRan(s) || wholeOnGitHub(sb, branch))) {
+        console.warn(`machine ${m.id}: worker ${s.id} was in ${sb.id}, which is project ${project}'s now; its branch ${branch ?? '(none)'} may not be whole on GitHub, so it is not placed elsewhere by itself (w11545)`);
+        continue;
+      }
+      s.placeReleased = { at: new Date().toISOString(), sandbox: sb.id, branch, why: `the game sandboxes of ${m.id} are project ${project}'s now` };
+      this.store.putSession(s);
+    }
+  }
+
+  /**
+   * w11587: worker `s` leaves the folder its daemon refused it (PEER_FOLDER_REFUSAL): it is placed in another one when its
+   * message goes (server/placeAgain.ts). False: a game sandbox whose branch may not be whole on GitHub, or a session that is
+   * no worker: another sandbox would start that branch without its commits, so it is asked for again.
+   */
+  private leaveRefused(m: Machine, s: SessionInfo, why: string): boolean {
+    if (s.placeReleased) return true;
+    const sb = m.sandboxes?.find((x) => x.id === s.machineSandbox);
+    const light = isLightId(s.machineSandbox);
+    const branch = light ? '' : sb && workerBranch(s, sb);
+    if (s.kind !== 'worker' || branch === undefined || (!light && !(branch && (neverRan(s) || wholeOnGitHub(sb!, branch))))) return false;
+    s.placeReleased = { at: new Date().toISOString(), sandbox: s.machineSandbox!, branch, why, ...(sb ? { path: sb.path } : {}), refused: true };
+    this.store.putSession(s);
+    return true;
   }
 
   private handle(sessionId: string) {
@@ -4381,6 +4466,12 @@ export class MachineManager {
         this.starting.delete(msg.sessionId);
         // Back in the send queue below, or said to have failed: either way not lost (w10691).
         this.unreported.dropAll(msg.sessionId);
+        // w11587: that folder is not for it: its message goes in another one on that computer.
+        if (sent && s.info.machineSandbox && PEER_FOLDER_REFUSAL.test(msg.error)) {
+          const moves = this.leaveRefused(m, s.info, msg.error);
+          this.sessions.requeueRefused(msg.sessionId, messageOf(sent), `${id}/${s.info.machineSandbox} is not free for it (${msg.error})${moves ? '; it is placed in another folder' : '; it waits for that one, as its branch may not be whole on GitHub'}`, Date.now(), 'machine');
+          return;
+        }
         // w3597: refused at an agent cap (a slot the portal counted free was not): the message waits for a slot in the
         // send queue, Queued, instead of the worker ending in error with nothing to retry it.
         if (sent && AGENT_CAP_REFUSAL.test(msg.error)) {
@@ -4452,6 +4543,7 @@ export class MachineManager {
       }
       case 'sandboxes': {
         if (!Array.isArray(msg.list)) return;
+        if (typeof msg.handedOver === 'string') this.sandboxesGone(m, msg.list, msg.handedOver);
         m.sandboxes = mergeSandboxes(m.sandboxes, msg.list);
         if (msg.disk) this.disks.set(id, msg.disk);
         this.noteFfuTakes(id);
@@ -4536,6 +4628,10 @@ export class MachineManager {
       case 'project_rollout':
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
+        return;
+      case 'project_unassigned':
+        // w11545: nothing of the project runs there any more: its share and its credential can go.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.onUnassigned?.(id, msg.project);
         return;
       case 'cell_secret_saved':
         // w8913 S5a: whether the machine kept a remote cell's secret.
@@ -5033,10 +5129,11 @@ export class MachineManager {
     if (!this.offersLight(m.id)) throw new Error(`${m.id}'s daemon makes no light agent folders yet (w5924): it is updated once no agent runs there`);
     const making = this.lightMaking.get(m.id) ?? new Set<string>();
     this.lightMaking.set(m.id, making);
+    const others = new Set<string>();
     for (let attempt = 1; ; attempt++) {
       // w10895: a folder still being deleted is listed until it is gone, so its number is taken until then.
       const live = this.lightSessions(m.id).filter((s) => this.sessions.sessions.get(s.id)?.live);
-      const id = lightName([...lightFolders(this.store.machines.get(m.id)?.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making]);
+      const id = lightName([...lightFolders(this.store.machines.get(m.id)?.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making, ...others]);
       making.add(id);
       try {
         const text = await this.sandboxCall(m.id, { op: 'create', sandbox: id, branch: '', base: '' }, 60_000);
@@ -5054,6 +5151,11 @@ export class MachineManager {
         if (now) this.store.putMachine(now);
         console.log(`light folder: ${m.id}/${id} made for ${why}`);
         return sb;
+      } catch (e) {
+        // w11587: the other portal on that computer took this number a moment ago, and it is not listed yet.
+        if (attempt >= 3 || !PEER_MADE.test((e as Error).message)) throw e;
+        others.add(id);
+        console.log(`light folder: ${m.id}/${id} is another portal's; another number is taken for ${why}`);
       } finally {
         making.delete(id);
       }

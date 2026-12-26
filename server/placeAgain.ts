@@ -26,7 +26,7 @@ import { lightNumber, RETIRED_HELD, type LightCapMode } from './lightCap.ts';
 import { looseAttachmentsMode } from './looseAttachments.ts';
 import { kindBarOf, settingSays, workBarsOf, type WorkBar } from '../shared/workSettings.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
-import { gameSandboxes, isLight } from '../shared/sandboxKind.ts';
+import { gameSandboxes, isLight, ownLightFolders } from '../shared/sandboxKind.ts';
 import { agentState, holdsSandbox, HOLD_PLACE_MS, OVERDUE_MS, utcTime } from '../shared/agentState.ts';
 
 export { HOLD_PLACE_MS };
@@ -58,6 +58,8 @@ export const LIVE_HOLD_MS = 12 * 60 * 60_000;
 
 /** A sandbox a placement failed in is not tried again for this long (another is tried first). */
 export const RETRY_FAILED_MS = 10 * 60_000;
+/** w11587: how long a worker refused its light folder waits after a new one could not be made. */
+const REFUSED_RETRY_MS = 60_000;
 
 const BUSY = new Set(['running', 'starting', 'waiting_permission']);
 
@@ -416,14 +418,18 @@ export function releaseStep(s: SessionInfo, sb: MachineSandbox | undefined, f: P
 /** Whether `sb` is on `branch`: an agent there works on that branch, as the released worker did with it (w656). */
 const sameBranch = (sb: MachineSandbox, branch: string) => sb.git?.branch === branch;
 
+/** w11587: the daemon refused `s` a start in `sandbox` a short while ago (placeReleased.refused). */
+const refusedThere = (s: SessionInfo, sandbox: string, now: number): boolean => !!s.placeReleased?.refused && s.placeReleased.sandbox === sandbox && now - Date.parse(s.placeReleased.at) < RETRY_FAILED_MS;
+
 /**
  * Whether a released worker `s` may be placed in `sb`: ready, no other agent there, not claimed for another, no
  * uncommitted change (a switch refuses one), no Unity batch run, and not a sandbox a placement just failed in.
  */
 function usable(s: SessionInfo, sb: MachineSandbox, f: PlaceFacts, taken: ReadonlyMap<string, string>, failed: (sandbox: string) => boolean): boolean {
-  if (sb.status !== 'ready') return false;
+  if (sb.status !== 'ready' || refusedThere(s, sb.id, f.now)) return false;
   // Another agent's old host still runs there while its daemon stops it (w799).
   if (sb.lingering?.some((l) => l.sessionId !== s.id)) return false;
+  if (sb.kept && s.placeReleased?.sandbox !== sb.id) return false; // w11563: an unknown worker's work may be there
   const by = taken.get(sb.id);
   if (by && by !== s.id) return false;
   if ((sb.git?.dirty ?? 0) > 0 || f.unityHolders.includes(`sandbox:${sb.id}`) || failed(sb.id)) return false;
@@ -463,7 +469,7 @@ export function placeFor(s: SessionInfo, m: Pick<Machine, 'id' | 'sandboxes'>, f
  */
 export function seatFor(s: SessionInfo, m: Pick<Machine, 'id' | 'sandboxes'>, f: PlaceFacts, max: number): { sandbox: MachineSandbox } | { wait: string } {
   // w5924: a seat is in a game sandbox; a light folder is one worker's own (it resumes in its own one before this).
-  const sbs = gameSandboxes(m.sandboxes).filter((sb) => sb.status === 'ready' && !sb.lingering?.some((l) => l.sessionId !== s.id));
+  const sbs = gameSandboxes(m.sandboxes).filter((sb) => sb.status === 'ready' && !refusedThere(s, sb.id, f.now) && !sb.lingering?.some((l) => l.sessionId !== s.id) && (!sb.kept || s.placeReleased?.sandbox === sb.id));
   const agents = (sb: MachineSandbox) => f.sessions.filter((o) => o.id !== s.id && o.machineSandbox === sb.id && occupies(o, f.live(o.id), f.now)).length;
   const own = sbs.find((x) => x.id === s.placeReleased!.sandbox);
   if (own && agents(own) < max) return { sandbox: own };
@@ -491,6 +497,10 @@ export function liveLostNote(l: NonNullable<SessionInfo['liveLost']>): string {
 /** The line that tells a moved worker where it is now, put before the message that resumes it. */
 export function movedNote(m: Pick<Machine, 'id'>, from: NonNullable<SessionInfo['movedFrom']>, to: Pick<MachineSandbox, 'id' | 'path'>): string {
   const branch = from.branch;
+  // w11587: before the texts below, which say its files are where it left them or gone.
+  if (from.refused && from.light) {
+    return `[moved] Your computer refused to start you in ${m.id}/${from.sandbox} (\`${from.path}\`): ${from.why}. You work in a new, empty light agent folder of your own now, ${m.id}/${to.id} (\`${to.path}\`). The old folder was not deleted by this move, but it is another portal's or may hold another worker's files: read there what you need of your own, and change, commit or delete nothing in it. Clone what you need here and check out your branch. Your temp folder ($TMPDIR) is as you left it.`;
+  }
   // w5924: agent-only work resumes in a light agent folder of its own.
   if (from.retired !== undefined) {
     return `[moved] While you were stopped your light agent folder ${m.id}/${from.sandbox} (\`${from.path}\`) is gone: ${from.why}. You work in a new, empty one now, ${m.id}/${to.id} (\`${to.path}\`). ${from.retired ? `The old one held, each on its remote or where this says: ${from.retired}. Clone what you need again here and check out the branch you were on.` : `What it held was not recorded: clone what you need again here and check out your branch; files you had outside a repository, if any, are in your temp folder, in the newest of the folders named \`from-${from.sandbox}\` or \`from-${from.sandbox}-<number>\`.`} Paths into the old folder are dead, or another worker's by now. Your temp folder ($TMPDIR) and what is in it are as you left them. Files people attached are fetched again by id (fetch_attachment). Then carry on.`;
@@ -1452,7 +1462,7 @@ export class PlaceAgain {
       if (this.d.daemonUpdating?.(m.id)) continue;
       // w10897: also on a held, paused or drained computer: a hold stops work from being placed there, not its clean-up.
       for (const sb of m.sandboxes ?? []) {
-        if (!isLight(sb) || sb.status !== 'ready') continue;
+        if (!isLight(sb) || sb.otherPortal || sb.status !== 'ready') continue;
         const key = `${m.id}/${sb.id}`;
         if (this.dropping.has(key) || now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) continue;
         const saving = savingOf?.(m.id, sb.id);
@@ -1602,7 +1612,7 @@ export class PlaceAgain {
    */
   private lightRetire(m: Machine, sessionsIn: (id: string) => SessionInfo[], did: string[], known: ReadonlySet<string>) {
     const now = this.now();
-    const folders = (m.sandboxes ?? []).filter((sb) => isLight(sb) && sb.status === 'ready' && !this.dropping.has(`${m.id}/${sb.id}`));
+    const folders = ownLightFolders(m.sandboxes).filter((sb) => sb.status === 'ready' && !this.dropping.has(`${m.id}/${sb.id}`));
     const limit = this.d.lightCap?.(m);
     const above = (sb: MachineSandbox) => lightNumber(sb.id) > limit!.cap;
     if (!limit || !this.d.retireLight || limit.mode === 'off' || (folders.length <= limit.cap && !folders.some(above))) {
@@ -1804,7 +1814,7 @@ export class PlaceAgain {
       let f: PlaceFacts | undefined;
       for (const sb of m.sandboxes ?? []) {
         const g = sb.git;
-        if (sb.status !== 'ready' || !g || g.dirty <= 0 || sb.unity.state !== 'stopped' || sb.lingering?.length) continue;
+        if (sb.status !== 'ready' || !g || g.dirty <= 0 || sb.unity.state !== 'stopped' || sb.lingering?.length || sb.kept) continue;
         if (g.branch === 'detached HEAD' || g.branch === '?') continue;
         const key = `${m.id}/${sb.id}`;
         f ??= this.facts(m.id);
@@ -1948,7 +1958,8 @@ export class PlaceAgain {
       const own = m.sandboxes?.find((x) => x.id === info.machineSandbox);
       // w6993: not a folder the light sweep is deleting (its work would go with it), and not a folder made after it left:
       // lightName reuses the first free id, so that one is another worker's, not the one it left.
-      if ((r.retired !== 'gone' || this.stillThere(info, own, this.now())) && isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
+      // w11587: nor one its daemon refused it for good.
+      if (!r.refused && (r.retired !== 'gone' || this.stillThere(info, own, this.now())) && isLight(own) && own!.status === 'ready' && !this.dropping.has(`${m.id}/${own!.id}`) && !madeAfter(own!, r.at)) {
         // Its own folder is still there: it resumes in it, as it left it.
         this.changes++;
         delete info.placeReleased;
@@ -1964,6 +1975,8 @@ export class PlaceAgain {
       const coming = [...this.placing.values()].filter((p) => p.machine === m.id && p.sandbox === NEW_LIGHT).length;
       const full = this.d.agentsFull?.(m, coming);
       if (full) return `waiting for an agent place before its light agent folder is made: ${full}`;
+      // w11587: each try is an answer from its daemon, and the queue asks again as soon as one ends.
+      if (r.refused && this.now() - (this.failed.get(`${info.id}/${NEW_LIGHT}`) ?? -Infinity) < REFUSED_RETRY_MS) return `no light agent folder could be made for it on ${m.id} just now (its own, ${r.sandbox}, was refused: ${r.why}); tried again within a minute or two`;
       void this.toLight(info, m);
       return `being placed in a new light agent folder on ${m.id} (its work needs only an agent slot, w5924)`;
     }
@@ -2025,7 +2038,7 @@ export class PlaceAgain {
       const fresh = this.d.machine(m.id) ?? m;
       const from = info.machineSandbox!;
       const old = fresh.sandboxes?.find((x) => x.id === from);
-      info.movedFrom = { sandbox: from, path: r.path ?? old?.path ?? from, at: new Date(this.now()).toISOString(), why: r.why, branch: r.branch, light: true, ...(r.retired ? { retired: r.held ?? '' } : {}) };
+      info.movedFrom = { sandbox: from, path: r.path ?? old?.path ?? from, at: new Date(this.now()).toISOString(), why: r.why, branch: r.branch, light: true, ...(r.refused ? { refused: true as const } : {}), ...(r.retired ? { retired: r.held ?? '' } : {}) };
       info.machineSandbox = sb.id;
       for (const x of fresh.sandboxes ?? []) x.sessionIds = x.id === sb.id ? [...x.sessionIds.filter((i) => i !== info.id), info.id] : x.sessionIds.filter((i) => i !== info.id);
       this.d.saveMachine(fresh);
@@ -2039,6 +2052,7 @@ export class PlaceAgain {
       console.log(`place again: ${info.id} placed ${where}`);
     } catch (e) {
       const why = (e as Error).message;
+      this.failed.set(`${info.id}/${NEW_LIGHT}`, this.now());
       this.d.note(info.id, `Could not make a light agent folder on ${m.id} for it: ${why}. Tried again with its next message.`);
       console.warn(`place again: ${info.id} light folder on ${m.id} failed: ${why}`);
     } finally {

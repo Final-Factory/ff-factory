@@ -186,6 +186,10 @@ test('the registry checks its cell fields, and the hub makes each cell secret on
   assert.equal(checkCellMode(undefined), undefined, 'the hub and every portal today');
   assert.deepEqual(checkCellSettings('wingman', { basePath: '/p/wingman', publicUrl: 'https://hub.example/p/wingman', github: null }), { basePath: '/p/wingman', publicUrl: 'https://hub.example/p/wingman', github: null });
   assert.match(String(checkCellSettings('wingman', { basePath: '/p/other' })), /basePath/);
+  // w11545: which computers are connected to the project; a hub that does not say leaves it out.
+  const machines = { beast: 'connected', m3: 'queued', m5: 'leaving' };
+  assert.deepEqual(checkCellSettings('wingman', { basePath: '/p/wingman', github: null, machines }), { basePath: '/p/wingman', github: null, machines });
+  for (const bad of [[], 'beast', { beast: 'none' }, { '../x': 'connected' }]) assert.match(String(checkCellSettings('wingman', { basePath: '/p/wingman', machines: bad })), /machines/);
 });
 
 interface Portal {
@@ -487,6 +491,7 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   assert.deepEqual((JSON.parse(pushed.body) as { people: { userId: string }[] }).people.map((p) => p.userId).sort(), ['ben', 'scott'], 'the admin holds every project');
   const settings = seen.find((s) => s.url === '/internal/project');
   assert.equal((JSON.parse(settings?.body ?? '{}') as { basePath?: string }).basePath, '/p/wingman');
+  assert.deepEqual((JSON.parse(settings?.body ?? '{}') as { machines?: unknown }).machines, {}, 'w11545: it says when no computer is connected');
 
   // Sockets: the page's own origin only, and none without an Origin (F16).
   assert.equal((await openSocket(`ws://127.0.0.1:${hub.port}/p/wingman/ws`, { cookie: scott })).status, 401, 'no Origin');

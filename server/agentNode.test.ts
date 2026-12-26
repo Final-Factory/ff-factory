@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -723,6 +723,60 @@ test("w5839: a planted node held open by no process below Medium stays, nothing 
     assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled \(no record of its install.*is still in use \((EBUSY|EPERM)[^;]*\); nothing is ended, and the node there stays/);
     assert.equal(fs.readFileSync(agentNodeExe(root), 'utf8'), 'planted');
     assert.deepEqual(fs.readdirSync(agentNodeHome(root)), [AGENT_NODE.zip], 'no stage left, only the kept zip');
+  });
+});
+
+/** Refuse the move of an unpacked node into `dir` with each of `codes` in turn; every other rename runs. */
+function refuseMoves(t: TestContext, dir: string, codes: string[]) {
+  const real = fs.renameSync;
+  const tried = { n: 0 };
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === dir && String(from).includes('.part')) {
+      tried.n++;
+      const code = codes.shift();
+      if (code) throw Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
+    }
+    real(from, to);
+  });
+  return tried;
+}
+
+test('w11578: a move of a fresh node refused for a moment (EPERM, EACCES, EBUSY) is tried again and succeeds, for the daemon node and the agent node', async (t) => {
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    for (const [install, dirOf] of [[ensureDaemonNode, daemonNodeDir], [ensureAgentNode, agentNodeDir]] as const) {
+      const root = tmp();
+      const f = fake(zip);
+      const tried = refuseMoves(t, dirOf(root), ['EPERM', 'EACCES', 'EBUSY']);
+      await install(root, f.d);
+      t.mock.restoreAll();
+      assert.equal(tried.n, 4);
+      assert.equal(fs.readFileSync(path.join(dirOf(root), 'node.exe'), 'utf8'), AGENT_NODE.version);
+      assert.ok(!f.said.some((l) => l.startsWith('WARNING')), f.said.join('\n'));
+    }
+  });
+});
+
+test('w11578: a move of a fresh node refused every time gives up after five tries with the same warning; another error is not retried', async (t) => {
+  const zip = Buffer.from('a zip');
+  await pinned(zip, async () => {
+    for (const [codes, tries] of [[Array(9).fill('EPERM'), 5], [['ENOSPC'], 1]] as const) {
+      const root = tmp();
+      const f = fake(zip);
+      const tried = refuseMoves(t, daemonNodeDir(root), [...codes]);
+      assert.equal(await ensureDaemonNode(root, f.d), undefined);
+      t.mock.restoreAll();
+      assert.equal(tried.n, tries);
+      assert.match(f.said.at(-1)!, /^WARNING: Daemon node: could not put .*E(PERM|NOSPC).*the daemon keeps the node it had, and the next update tries again\.$/);
+      assert.deepEqual(fs.readdirSync(path.join(root, 'daemon')).filter((n) => n.startsWith('node-')), [], 'no stage left');
+    }
+    const root = tmp();
+    const f = fake(zip);
+    const tried = refuseMoves(t, agentNodeDir(root), Array(9).fill('EBUSY'));
+    assert.equal(await ensureAgentNode(root, f.d), 'failed');
+    t.mock.restoreAll();
+    assert.equal(tried.n, 5);
+    assert.match(f.said.at(-1)!, /^WARNING: Agent node: node not reinstalled .* is MISSING: there was none and the new one could not be moved in \(EBUSY/);
   });
 });
 

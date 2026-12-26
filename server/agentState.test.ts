@@ -293,6 +293,26 @@ test('w799: a sandbox where an old agent host still runs is not free: its daemon
   assert.equal(d.startRefusal(spec, '6cc70ea1'), undefined);
 });
 
+test('w11563 case 4: a sandbox the daemon keeps for an unknown worker\'s unsaved work is not free to the portal, and it is again once that is gone', async (t) => {
+  const { store, agents, pc } = await setup(t);
+  const d = pc.daemon as unknown as { workersOf: { kept(id: string): string | undefined }; reportSandboxes(): void };
+  const beta = () => store.machines.get('pc')!.sandboxes!.find((x) => x.id === 'beta')!;
+  const free = () => agents.places().find((p) => p.id === 'pc')?.freeSandboxes;
+  assert.match(agents.describeAllSandboxes(), /- pc\/beta FREE/);
+  const before = free();
+  let why: string | undefined = 'an unknown worker left notes.local there';
+  d.workersOf.kept = (id) => (id === 'beta' ? why : undefined);
+  d.reportSandboxes();
+  await until('the portal has it from the daemon', () => !!beta().kept);
+  assert.match(agents.describeAllSandboxes(), /- pc\/beta \(not free: an unknown worker left notes\.local there\)/);
+  assert.equal(free(), before! - 1, 'placement does not count it free');
+  why = undefined;
+  d.reportSandboxes();
+  await until('free again', () => !beta().kept);
+  assert.match(agents.describeAllSandboxes(), /- pc\/beta FREE/);
+  assert.equal(free(), before);
+});
+
 test('w656: a worker stopped on purpose keeps its sandbox until the release pass saves and releases it', async (t) => {
   const { store, sessions, agents } = await setup(t);
   const alpha = sessions.get('eb9632fd') as unknown as RemoteSession;

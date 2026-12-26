@@ -29,6 +29,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { cygpathCandidates } from './gitBashTmp.ts';
+import { bareEnv } from '../machine/maxEventsFence.ts';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { SHELL_PAYLOAD_FLAGS, SUBSTITUTION, statements, unquote, verbOf, words } from './rootFence.ts';
@@ -78,8 +79,9 @@ export function gitBashTmpSync(env: Record<string, string | undefined> = process
   try {
     const cygpath = cygpathCandidates(env as NodeJS.ProcessEnv).find((p) => fs.existsSync(p));
     if (cygpath) {
+      // w11555: this Git may be one the workers write, so it gets no token of this process.
       // the worker's env: should cygpath be the first MSYS process, the mount it fixes is the worker's temp folder
-      const r = spawnSync(cygpath, ['-w', '/tmp'], { encoding: 'utf8', timeout: 5_000, windowsHide: true, env: { ...process.env, ...env } as NodeJS.ProcessEnv });
+      const r = spawnSync(cygpath, ['-w', '/tmp'], { encoding: 'utf8', timeout: 5_000, windowsHide: true, env: bareEnv({ ...process.env, ...env }) });
       const out = r.status === 0 ? (r.stdout ?? '').trim().split(/\r?\n/).pop()?.trim() : undefined;
       dir = out && /^[a-zA-Z]:\\/.test(out) ? out.replace(/\\+$/, '') : undefined;
     }

@@ -11,6 +11,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
+import { numberAfter, seqInBlock, usedBelow, type NumberRule, type RequestNumbers } from './requestNumbers.ts';
 import type { PeerLedger } from './peerLedger.ts';
 import type { AppSettings, DelegationRequest, Machine, Sandbox, ServerEvent, SessionInfo, StandingAgent, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { LEGACY_FRANTIC, WORK_OPEN } from '../shared/types.ts';
@@ -360,6 +361,12 @@ export class Store {
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
   workSeq = 0;
+  /** w11590: which numbers this portal hands out (server/requestNumbers.ts); unset: every number. */
+  numberRule?: NumberRule;
+  /** w11590: for an id this portal does not hand out, whose it is, as a sentence. */
+  whose?: (id: string) => string | undefined;
+  /** w11590: for a request in this ledger, a warning that the other portal may have used its number too. */
+  usedTwice?: (id: string) => string | undefined;
   /** The dispatcher's session id (the key keeps its old name: it was the one shared orchestrator). */
   orchestratorId?: string;
   settings: AppSettings = { heartbeatMinutes: null };
@@ -591,6 +598,27 @@ export class Store {
   }
 
   /** Save a work item (data/work.json, its own file: state.json is rewritten on every session update). */
+  /** The id the next request gets, not taken yet. */
+  nextWorkId(): string {
+    return `w${numberAfter(this.workSeq, this.numberRule)}`;
+  }
+
+  /** The id of a new request: the only way to a new number. */
+  takeWorkId(): string {
+    this.workSeq = numberAfter(this.workSeq, this.numberRule);
+    return `w${this.workSeq}`;
+  }
+
+  private usedBefore = 0;
+  /** w11590: this portal is a project's, and `own` are its numbers. Returns the highest number it used below them. */
+  useNumbers(own: RequestNumbers): number {
+    // from - 1 is where the migration starts the counter: no number used
+    if (this.workSeq < own.from - 1) this.usedBefore = Math.max(this.usedBefore, this.workSeq);
+    this.numberRule = { own };
+    this.workSeq = seqInBlock(this.workSeq, own, this.work.keys());
+    return Math.max(this.usedBefore, usedBelow(own, this.work.keys()));
+  }
+
   putWork(w: WorkItem) {
     if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
@@ -1394,6 +1422,17 @@ export class Store {
   flushSoon() {
     if (this.workFile.pending) this.workFile.changedNow();
     this.stateFile.changedNow();
+  }
+
+  /** Saves the ledger and resolves once it is on disk; false when that write failed or took over `timeoutMs` (w11565). */
+  async workSaved(timeoutMs = 10_000): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs)));
+    try {
+      return await Promise.race([this.workFile.savedNow(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Resolves once no background save is running or due (tests). */

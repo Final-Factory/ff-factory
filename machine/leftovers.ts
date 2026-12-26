@@ -229,6 +229,8 @@ export interface LeftoverDeps {
    * itself: its worker may have moved to a project's own portal, where its request is still open, so what it left running stays.
    */
   stranger?(id: string): string | undefined;
+  /** w11563: the same for a program that names no session, by the sandbox it was started from, where that is recorded. */
+  strangerAt?(sandbox: string | undefined): string | undefined;
   /** A request still waits for the session (the portal's `resumable`, w1097). */
   resumable(id: string): boolean;
   /**
@@ -959,10 +961,11 @@ export class LeftoverReaper {
       const age = born !== undefined ? now - born : undefined;
       let v: { end: boolean; until?: number; why: string };
       let owner: PlayerLine['owner'];
+      let stranger: string | undefined;
       if (c.session) {
         v = sessionVerdict({ live: d.sessionLive(c.session), resumable: d.resumable(c.session), moved: d.movedRequests?.(c.session), wakeAt: d.wakeAt(c.session), holdsTicket: d.holdsTicket?.(c.session), busy: atWork.get(c.p.pid), stoppedSince: this.stopped.get(c.session) ?? now, now });
         owner = d.sessionLive(c.session) ? 'live' : 'stopped';
-        const stranger = d.sessionLive(c.session) ? undefined : d.stranger?.(c.session);
+        stranger = d.stranger?.(c.session);
         // Named by an argument only: another worker's shell may be reading that folder, so it ends once its starter is gone too.
         const starter = c.via === 'arg' && v.end ? liveParent(c.p, procs, facts, d.platform) : undefined;
         if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
@@ -970,12 +973,6 @@ export class LeftoverReaper {
         // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
         const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
         if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
-        // Last, so nothing above ends it: not its grace, a bench ticket or a wait loop.
-        if (stranger && v.end) {
-          v = { end: false, why: stranger };
-          if (!this.strangersSaid.has(id)) d.log(`leftovers: pid ${c.p.pid} is left running: ${stranger}: ${c.p.cmd.slice(0, 160)} (w11545)`);
-          this.strangersSaid.add(id);
-        }
       } else {
         // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
         // of another pid is another player's: runs of one build share a slot, so it says nothing about this one.
@@ -986,6 +983,7 @@ export class LeftoverReaper {
         else look.orphanSince ??= now;
         v = orphanVerdict({ parent, heldBy: held ? `${held.host === d.host ? '' : `${held.host} `}pid ${held.pid}${held.session ? ` (session ${held.session})` : ''}` : undefined, sandboxLive: sb, firstSeen: look.orphanSince ?? now, now });
         owner = parent || held || sb ? 'held' : 'orphan';
+        stranger = d.strangerAt?.(c.sandbox);
       }
       // A shared build server ends only once it is idle: another worker's build may be compiling through it.
       const cpu = facts.get(c.p.pid)?.cpuMs;
@@ -993,7 +991,13 @@ export class LeftoverReaper {
       look.cpuMs = cpu;
       const paused = d.pauseEnds?.();
       if (paused) v = { end: true, why: `${paused} (w2443): ${v.why}` };
-      else if (!ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
+      // Last, so nothing above ends it: not its grace, a bench ticket, a wait loop or a pause (each daemon ends its own workers' then).
+      if (stranger && v.end) {
+        v = { end: false, why: stranger };
+        if (!this.strangersSaid.has(id)) d.log(`leftovers: pid ${c.p.pid} is left running: ${stranger}: ${c.p.cmd.slice(0, 160)} (w11545)`);
+        this.strangersSaid.add(id);
+      }
+      if (!paused && !ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
       look.n++;
       if (c.kind === 'player') players.push({ pid: c.p.pid, ...(c.slot ? { slot: c.slot } : {}), ...(c.session ? { session: c.session } : {}), ...(c.sandbox ? { sandbox: c.sandbox } : {}), ...(age !== undefined ? { ageMin: Math.round(age / MIN) } : {}), owner, ...(v.until !== undefined ? { endsInMin: Math.max(0, Math.ceil((v.until - now) / MIN)) } : {}) });
       else if (owner === 'stopped') others++;

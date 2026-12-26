@@ -415,6 +415,20 @@ test('set_app_config intake.nightly.run and .enabled (w864): checked, written, a
   assert.equal(OWNER_ONLY_KEYS.has('intake.nightly.run'), false);
 });
 
+test("w11574: intake.bugThreads.coverage.file is a live off switch that keeps the block's other settings", () => {
+  assert.equal(normalizeSetting('intake.bugThreads.coverage.file', 'false'), false);
+  assert.equal(normalizeSetting('intake.bugThreads.coverage.file', true), true);
+  assert.throws(() => normalizeSetting('intake.bugThreads.coverage.file', 'yes'), /is true or false/);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-bugthreads-')), 'config.json');
+  const intake = { bugThreads: { windowDays: 3, coverage: { perDay: 4 } } };
+  fs.writeFileSync(file, JSON.stringify({ intake }));
+  const cfg = { intake: structuredClone(intake) } as unknown as Config;
+  setAppConfig(file, cfg, 'intake.bugThreads.coverage.file', false);
+  const want = { bugThreads: { windowDays: 3, coverage: { perDay: 4, file: false } } };
+  assert.deepEqual(cfg.intake, want);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).intake, want);
+});
+
 test('toggleNightly (w903): the Intake tab chips flip the flag through set_app_config\'s path and keep the rest of the run block', (t) => {
   const { file, cfg } = setup(t);
   const users = ['ben', 'lothsahn'];

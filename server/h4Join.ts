@@ -17,10 +17,11 @@ import { DatabaseSync } from 'node:sqlite';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
-import { COPIED_FILE } from './h4Files.ts';
+import { COPIED_FILE, FREED_SUFFIX } from './h4Files.ts';
 import { KEEP_RECORD, KEEP_REQUEST } from './h4KeepSettings.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
+import { numbersProblem, type ProjectNumbers } from './requestNumbers.ts';
 import { checkState } from './store.ts';
 
 export { H4JoinRefusal } from './h4Rejoin.ts';
@@ -320,6 +321,11 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string, opts: H4JoinOpti
       if (fs.existsSync(path.join(root, 'data', 'alive.json'))) throw new H4JoinRefusal(`${who} seems to be running (its data/alive.json exists): stop it first`);
     }
   }
+  // w11564: the hub would drop, at its start, the attachments this join brings back to it.
+  const imports = path.join(hubRoot, 'data', 'attachments', 'import');
+  if (fs.existsSync(imports) && fs.readdirSync(imports).some((d) => !d.startsWith('.') && d.endsWith(FREED_SUFFIX))) {
+    throw new H4JoinRefusal('the hub has not yet dropped the attachments free-originals listed: let its portal run a minute, then try again');
+  }
   clearCutOff(hubRoot);
   const base = readMarker(hubRoot);
   const at = opts.now ?? new Date();
@@ -369,10 +375,15 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   }
 
   // A computer handed to the Final Factory project runs a daemon of the cell's: taken back by the join, its agents are orphans.
+  // One only queued runs none yet (w11545): its entry goes with the project's record below.
   const projects = hubJson<{ projects?: Record<string, any>[] }>('projects.json');
   const ffProject = projects?.projects?.find((p) => p?.id === HUB_PROJECT);
-  const assigned = Object.keys(isObj(ffProject?.machines) ? ffProject.machines : {});
+  const assigned = Object.entries(isObj(ffProject?.machines) ? ffProject.machines : {}).flatMap(([id, m]) => (isObj(m) && m.pendingAssign === true ? [] : [id]));
   if (assigned.length) throw new H4JoinRefusal(`computers are assigned to the Final Factory project (${assigned.join(', ')}): unassign them on its project page first, so their agents end cleanly`);
+
+  // w11590: a cell that handed out none of its own numbers leaves the hub's counter where it is.
+  const cellFrom = numbersProblem(ffProject?.requestNumbers) ? undefined : (ffProject!.requestNumbers as ProjectNumbers);
+  const cellSeq = cellFrom && cellWork.seq === cellFrom.from - 1 ? Math.max(splitSeq, cellFrom.usedBefore ?? 0) : cellWork.seq;
 
   // ---- ids both sides gave out
   const renumber = (hubIds: readonly string[], cellIds: readonly string[], seqs: readonly number[]): Renumbered[] => {
@@ -380,7 +391,7 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
     let next = Math.max(...seqs, 0, ...hubIds.map(numberOf), ...cellIds.map(numberOf));
     return cellIds.filter((id) => have.has(id)).sort((a, b) => numberOf(a) - numberOf(b)).map((from) => ({ from, to: `${from[0]}${++next}` }));
   };
-  const requests = renumber(hubWork.items.map((w) => w.id), cellWork.items.map((w) => w.id), [hubWork.seq, cellWork.seq]);
+  const requests = renumber(hubWork.items.map((w) => w.id), cellWork.items.map((w) => w.id), [hubWork.seq, cellSeq]);
   const before = requests.filter((r) => split.hubWorkIds.has(r.from) || split.ffWorkIds.has(r.from));
   if (before.length) throw new H4JoinRefusal(`requests from before the split are in both ledgers: ${before.map((r) => r.from).join(', ')}`);
   const reportIds = (dir: string) => listDirs(path.join(dir, 'reports')).filter((d) => /^r\d+$/.test(d));
@@ -424,7 +435,7 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   });
   const hubItems = hubWork.items.map((w) => (split.hubWorkIds.has(w.id) || w.ledger ? w : { ...w, ledger: 'portal' as const }));
   const items = (rejoin(split.workRaw.items, split.hubWorkItems, split.ffWorkItems, hubItems, cellItems, 'work.json', 'hub', ctx('work.json', { strictIds: true })) as WorkItem[]).sort((a, b) => numberOf(a.id) - numberOf(b.id));
-  stage.json('data/work.json', { ...hubWork, seq: Math.max(hubWork.seq, cellWork.seq, ...items.map((w) => numberOf(w.id))), items });
+  stage.json('data/work.json', { ...hubWork, seq: Math.max(hubWork.seq, cellSeq, ...items.map((w) => numberOf(w.id))), items });
 
   // ---- state.json
   const hubState = hubJson<StateFileRaw>('state.json');

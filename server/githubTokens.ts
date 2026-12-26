@@ -38,6 +38,14 @@ export function githubFromVault(cfg: Pick<Config, 'machines'>, machineId: string
 }
 
 /**
+ * Whether the portal's own GitHub calls use the vault: machines.githubFromVault "portal", and always in a project's cell
+ * (w11565), whose account has no gh login of its own to fall back on.
+ */
+export function portalFromVault(cfg: Pick<Config, 'machines' | 'cellMode'>): boolean {
+  return !!cfg.cellMode || githubFromVault(cfg, PORTAL_MACHINE);
+}
+
+/**
  * Whose GitHub token a request's portal-side reads use: the person whose tokens its runs get (docs/vault.md section 10):
  * the configured person for intake, FFBox and nightly work nobody named, else its requester, else the system payer.
  */
@@ -123,7 +131,7 @@ const access = (status: number, notFound: GithubAccess = 'not-selected'): Github
 
 export interface GithubTokensOptions {
   vault: () => Vault | undefined;
-  cfg: Pick<Config, 'machines'>;
+  cfg: Pick<Config, 'machines' | 'cellMode'>;
   fetch?: Fetch;
   /** gh, for the portal's calls; tests give their own. */
   run?: Runner;
@@ -283,8 +291,21 @@ export class GithubTokens {
    * portal's own gh login. Never another person's own token.
    */
   tokenFor(person: string | undefined): { entry: VaultEntryMeta; token: string } | undefined {
-    if (!githubFromVault(this.o.cfg, PORTAL_MACHINE)) return undefined;
+    if (!portalFromVault(this.o.cfg)) return undefined;
     return this.o.vault()?.githubFor(person ?? this.o.payer?.(), this.usable);
+  }
+
+  /**
+   * The token the portal's own `git` uses for a GitHub repository (w11565, server/portalGit.ts): undefined on the main
+   * portal, whose account has a login. In a project's cell, a GitHub App's token for the repository, else the system
+   * payer's vault token; with neither, `missing` says what to add.
+   */
+  gitAccess(repo: string): { token: string; missing?: undefined } | { token?: undefined; missing: string } | undefined {
+    if (!this.o.cfg.cellMode) return undefined;
+    const payer = this.o.payer?.();
+    const token = this.o.apps?.forPortal(payer, repo)?.token ?? this.tokenFor(undefined)?.token;
+    if (token) return { token };
+    return { missing: `this project's vault has no usable GitHub token for ${payer ?? 'its system payer'} (Settings, Token vault, on this project's page)` };
   }
 
   /**
@@ -306,7 +327,7 @@ export class GithubTokens {
     return async (cmd, args, opts = {}) => {
       const plain = { ...(opts.env ?? process.env), GH_PROMPT_DISABLED: '1' };
       // A repository a GitHub App is installed on (w1519): the app's token, where the portal's reads use the vault at all.
-      const app = githubFromVault(this.o.cfg, PORTAL_MACHINE) ? this.o.apps?.forPortal(person ?? this.o.payer?.(), ghRepoOf(args, plain)) : undefined;
+      const app = portalFromVault(this.o.cfg) ? this.o.apps?.forPortal(person ?? this.o.payer?.(), ghRepoOf(args, plain)) : undefined;
       if (app) {
         const r = await run(cmd, args, { ...opts, env: { ...plain, GH_TOKEN: app.token } });
         const said = `${r.stderr || r.stdout}`;
@@ -546,7 +567,7 @@ export class GithubTokens {
 
   /** system_status lines, one per GitHub token and the portal login: WARNING when something required is missing. Never a value. */
   statusLines(): string[] {
-    const on = githubFromVault(this.o.cfg, PORTAL_MACHINE);
+    const on = portalFromVault(this.o.cfg);
     return [...this.list().map((h) => `${h.problems?.length || h.rateLimit ? 'WARNING: ' : ''}${githubHealthLine(h, on, this.now())}`), ...(this.o.apps?.statusLines() ?? [])];
   }
 

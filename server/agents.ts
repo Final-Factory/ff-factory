@@ -1,5 +1,6 @@
 import { movedChatBrief } from '../shared/movedChat.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
+import { projectLinkText } from '../shared/projectLink.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine } from './machineCensus.ts';
@@ -55,7 +56,8 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
-import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
+import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -100,7 +102,7 @@ import { ownerDeviceApprovalAnswer } from './devices.ts';
 import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
-import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { gameSandboxes, isLight, lightFolders, lightUseText, ownLightFolders } from '../shared/sandboxKind.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
@@ -130,7 +132,7 @@ import { activityLine, describeBusy, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker, sameExcept } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -141,7 +143,7 @@ import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
 import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
-import { FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
+import { ANOTHER_PROJECT, FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
 import type { TimedDelivery, TimedRuns } from './timedRuns.ts';
 import type { LabFixtures } from './labFixtures.ts';
@@ -1228,6 +1230,8 @@ export class Agents {
     this.ticks.push(buildTick);
     // w1128: a gate's resume that waited while its request was blocked again is kept for the new gates, not delivered.
     sessions.staleResume = (work, sid, note) => this.orchestrators?.staleResume(work, sid, note);
+    sessions.resumeNow = (work, sid, note) => this.orchestrators?.resumeNow(work, sid, note);
+    sessions.resumeRefused = (work, sid) => this.orchestrators?.resumeRefused(work, sid);
     sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
@@ -1486,7 +1490,7 @@ export class Agents {
       workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
-      spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
+      holdAskState: (a) => this.holdAskState(a),
       autoDispatch: this.autoDispatch,
       autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
       autoAssess: (w, trigger) => this.assessAutoDispatch(w, trigger),
@@ -1550,6 +1554,11 @@ export class Agents {
           ...(t.nextFireAt ? { nextFireAt: t.nextFireAt } : {}),
         })),
       slotGranted: () => this.machines.tellOwnersSoon(),
+      slotStands: (machine, session, slot) => {
+        if (slotUnconfirmed(this.machines.statsOf(machine)?.ffuSlots, session, Date.parse(slot.at) || 0, Date.now())) return 'unsure';
+        const turn = this.ffuSlotTurn(machine, session, slot);
+        return turn.ready && !turn.why.startsWith(NO_SLOT_COMING);
+      },
       restoreWake: (id, note, resumeOf) => {
         try {
           // w2417: a resume carries a quoted report and the files its request published: 2000 characters cut the ids off.
@@ -1590,7 +1599,7 @@ export class Agents {
       // A job sent for ledger requests (w631): open or stalled ones only; its DONE lines for them close them.
       workProblem: (ids) => {
         const bad = ids.map((id) => ({ id, w: this.store.work.get(id) })).find((x) => !x.w || !(isOpen(x.w) || x.w.status === 'stalled'));
-        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : `no request ${bad.id}`) : undefined;
+        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : missingWork(this.store, bad.id, `no request ${bad.id}`)) : undefined;
       },
       workTurnEnded: (info, text, job) => this.orchestrators.opsTurnEnded(info, text, job),
       // A machine update or installer rerun (w855) runs for one of the person's own open requests.
@@ -1600,7 +1609,7 @@ export class Agents {
       },
       ownRequestProblem: (id, personId) => {
         const w = store.work.get(id);
-        if (!w) return `no request ${id}`;
+        if (!w) return missingWork(store, id, `no request ${id}`);
         if (!(isOpen(w) || w.status === 'stalled')) return `${id} is ${w.status}`;
         return w.requesters.some((r) => r.userId.toLowerCase() === personId.toLowerCase()) ? undefined : `${id} is not one of their own requests`;
       },
@@ -2002,13 +2011,13 @@ export class Agents {
    * ciReleaseWhy), and it is resumed when the checks finish (Orchestrators.unblock).
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
-  ffuSlotTurn(machine: string, session: string): { ready: boolean; why: string } {
+  ffuSlotTurn(machine: string, session: string, standing?: { since: string; at: string }): { ready: boolean; why: string } {
     // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
     const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
     const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
-    if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
+    if (off) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
     const ranks = new Map<string, number>();
     const rankOf = (sid: string) => {
@@ -2016,14 +2025,25 @@ export class Agents {
       if (r === undefined) ranks.set(sid, (r = slotLineRank(bySession.get(sid) ?? [], sid)));
       return r;
     };
+    const report = this.machines.statsOf(machine)?.ffuSlots;
+    const waits = [...slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })), ...this.slotsElsewhere(machine, report)];
+    // Its set-aside ran out before it could start: it stands in line as it did before it.
+    const m = machine.toLowerCase();
+    if (standing && !waits.some((w) => w.session === session && w.machine === m)) waits.push({ session, machine: m, since: standing.since, rank: rankOf(session) });
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })),
-      report: this.machines.statsOf(machine)?.ffuSlots,
+      standing: !!standing,
+      waits,
+      report,
       ...(disk ?? {}),
       rankOf,
     });
+  }
+
+  /** w11593: the set-asides of the other portals' workers on a computer they share with this one. */
+  private slotsElsewhere(machine: string, r: FfuSlotsReport | undefined): SlotWait[] {
+    return slotsSetAsideElsewhere(r, machine, Date.now(), (sid) => this.store.sessions.has(sid));
   }
 
   ciWait(i: SessionInfo): string | undefined {
@@ -3381,7 +3401,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none)), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none), { whose: (id) => this.store.whose?.(id), usedTwice: (id) => this.store.usedTwice?.(id) }), warnings);
   }
 
   /**
@@ -6011,7 +6031,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w10894: machine `id`'s folder limit read back beside its agent limit: the folders kept on disk, which stop no start. */
   folderLimitLine(id: string): string {
     const m = this.machines.require(placeId(id));
-    const folders = lightFolders(m.sandboxes).length;
+    const folders = ownLightFolders(m.sandboxes).length;
     if (!this.machines.offersLight(m.id) && this.machines.isOnline(m.id) && !folders) return 'folder limit: none, it makes no light agent folders';
     const c = lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m));
     const own = Object.entries(this.cfg.lightFolderCap?.machines ?? {}).some(([k, v]) => placeId(k) === m.id && typeof v === 'number');
@@ -6087,7 +6107,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const id = workId?.trim().toLowerCase();
     const w = id ? this.store.work.get(id) : undefined;
-    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (no request ${id} here)` : ''}. Nothing was changed.`);
+    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (${missingWork(this.store, id, `no request ${id} here`)})` : ''}. Nothing was changed.`);
     if (!isOpen(w)) throw new Error(`${rule}: ${w.id} is ${w.status}; pass an open request of an owner's. Nothing was changed.`);
     const owner = [w.requestedBy, ...w.requesters].find((r) => this.orchestrators.isOwnerRole(r.userId));
     if (!owner) throw new Error(`${rule}: no owner asked for ${w.id}. Nothing was changed.`);
@@ -6112,7 +6132,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (id) {
       const w = findWork(this.store, id);
       // w11534: taken when the other ledger cannot be read now; it ends once that ledger says the request closed or has none.
-      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: no such request here`);
+      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: ${missingWork(this.store, id, 'no such request here')}`);
       if (w && !isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
       out.untilRequest = w?.id ?? id;
     }
@@ -6337,7 +6357,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   markHoldAsksSet(machine: string, action: 'hold' | 'lift', by: string, workId?: string): void {
     const at = (this.orchestrators?.now() ?? new Date()).toISOString();
     for (const w of this.store.work.values()) {
-      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine) || !this.holdAskInForce(machine, action, w.holdAsk.scope)) continue;
+      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine) || !this.holdAskInForce(w.holdAsk)) continue;
       w.holdAsk = { ...w.holdAsk, set: { at, by: workId && w.id !== workId.trim().toLowerCase() ? `${by} (through ${workId})` : by } };
       this.store.putWork(w);
     }
@@ -6366,12 +6386,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * work off); a lift once neither the person's drain nor a config hold holds it. One test for marking an ask set and for the
    * NOT SET line, so they never disagree (w5969's review at d4df9ff1).
    */
-  holdAskInForce(machine: string, action: 'hold' | 'lift', scope?: HoldScope): boolean {
+  holdAskInForce({ machine, action, scope, except }: Pick<NonNullable<WorkItem['holdAsk']>, 'machine' | 'action' | 'scope' | 'except'>): boolean {
     if (action === 'lift') {
       const p = this.personHeld(machine);
       return !p.drain && !p.config;
     }
     if (scope && this.personScope(machine) !== scope) return false;
+    if (except && !sameExcept(except, this.personExcept(machine))) return false;
     return Object.keys(this.placement().hold ?? {}).some((k) => placeId(k) === placeId(machine));
   }
 
@@ -6382,33 +6403,37 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return d && scopeOf(d);
   }
 
+  /** w11585: the requests a person's hold of `machine` lets through now: config placement.hold's list while it holds, else the drain's. */
+  private personExcept(machine: string): string[] {
+    if (this.personHeld(machine).config) return exceptOf(this.cfg.placement ?? {}, placeId(machine));
+    return drainOf(this.store.machines.get(placeId(machine)), this.orchestrators?.now().getTime() ?? Date.now())?.except ?? [];
+  }
+
   /**
-   * w5895: an ask already in force when it is recorded (a lift while nothing of a person's holds the machine, a hold while
-   * a person's drain or config hold is on) is spent at once, else it stays unset and the dispatcher's guard opens for it
-   * later against someone else's new drain (w5978's review at ff84e75d, probe P3). A pause, a build or a person playing does
-   * not count for a hold: they end by themselves, and the person's hold would go with them.
+   * w5895, w11585: a hold or lift ask against the person's holds in force. `same`: it changes nothing, so it is not
+   * recorded: kept unset, it would open the dispatcher's guard later against someone else's new drain (w5978's review at
+   * ff84e75d, probe P3). `except`: it changes what a hold in force lets through. `open`: there is something to set. A pause,
+   * a build or a person playing does not count for a hold: they end by themselves, and the person's hold would go with them.
    */
-  spendHoldAskIfInForce(workId: string): boolean {
-    const w = this.store.work.get(workId.trim().toLowerCase());
-    const h = w?.holdAsk;
-    if (!w || !h || h.set) return false;
-    const p = this.personHeld(h.machine);
-    if (h.action === 'lift' ? p.drain || p.config : (!p.drain && !p.config) || (h.scope && this.personScope(h.machine) !== h.scope)) return false;
-    w.holdAsk = { ...h, set: { at: (this.orchestrators?.now() ?? new Date()).toISOString(), by: 'already in force when asked' } };
-    this.store.putWork(w);
-    return true;
+  holdAskState(a: { machine: string; action: 'hold' | 'lift'; except?: string[]; scope?: HoldScope }): 'same' | 'except' | 'open' {
+    const p = this.personHeld(a.machine);
+    const held = p.drain || p.config;
+    if (a.action === 'lift') return held ? 'open' : 'same';
+    if (!held) return 'open';
+    if (a.except && !sameExcept(a.except, this.personExcept(a.machine))) return 'except';
+    return a.scope && this.personScope(a.machine) !== a.scope ? 'open' : 'same';
   }
 
   unsetHoldAsks(machine?: string): string[] {
     return [...this.store.work.values()]
       .filter((w) => isOpen(w) && w.holdAsk && !w.holdAsk.set && (!machine || placeId(w.holdAsk.machine) === placeId(machine)))
-      .filter((w) => !this.holdAskInForce(w.holdAsk!.machine, w.holdAsk!.action, w.holdAsk!.scope))
+      .filter((w) => !this.holdAskInForce(w.holdAsk!))
       .map((w) => {
         const h = w.holdAsk!;
         // A lift of a hold set in config is a set_app_config placement.hold change, not hold_machine (w5969, B4).
         const how = h.action === 'lift' && this.personHeld(h.machine).config
           ? `${h.who}'s orchestrator sets it in ${h.who}'s own turn with set_app_config placement.hold without ${h.machine} (the dispatcher's guard opens only hold_machine)${this.personHeld(h.machine).drain ? `, and the dispatcher lifts the drain with hold_machine machine=${h.machine} action=lift work_id=${w.id}` : ''}`
-          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action}${h.scope ? ` scope=${h.scope}` : ''} work_id=${w.id}`;
+          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action}${h.scope ? ` scope=${h.scope}` : ''}${h.except?.length ? ` except=${h.except.join(',')}` : ''} work_id=${w.id}`;
         return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: ${w.id}: ${h.who} asked at ${h.at.slice(11, 16)}Z to ${h.action} ${h.machine}${h.scope ? ` (scope ${h.scope})` : ''} ("${h.words.slice(0, 120)}"); ${how} (w5895).`;
       });
   }
@@ -8011,7 +8036,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
     const live = (id: string) => !!this.sessions.sessions.get(id)?.live;
     const agentsIn = (sb: MachineSandbox) => this.sessionsOf(sb.sessionIds).filter((s) => occupies(s, live(s.id))).length;
-    const fits = (sb: MachineSandbox) => (agent ? sb.status === 'ready' && !sb.lingering?.length && agentsIn(sb) < seats && !this.handing.has(`${to}/${sb.id}`) : this.free(sb, to));
+    const fits = (sb: MachineSandbox) => (agent ? sb.status === 'ready' && !sb.lingering?.length && !sb.kept && agentsIn(sb) < seats && !this.handing.has(`${to}/${sb.id}`) : this.free(sb, to));
     const rank = (sb: MachineSandbox) => (agent ? agentsIn(sb) : sb.git?.branch === branch ? 0 : sb.unity.state === 'stopped' ? 1 : 2);
     // w5924: agent-only work moves into a new light agent folder there, where its daemon makes them.
     const sb = agent && this.machines.offersLight(to) ? await this.machines.createLightFolder(to, `${w.id} moved from ${info.machineId}`) : gameSandboxes(m.sandboxes).filter(fits).sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))[0];
@@ -9796,7 +9821,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * A sandbox ready for new work: ready, with no live agent and none between turns to come back to it (w475). Its label is
    * its name and says nothing about use (w575).
    */
-  private free(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private free(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     // w6428: within pageRead, each sandbox's answer once: a page's state build asked every sandbox three times (its machine
     // view, then placesNow's freeSandboxes and idleEditors), 75-90 ms of 'machines' and much of 'room' on 2026-11-27.
     const memo = this.freeMemo;
@@ -9844,7 +9869,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   /** w6428: pageMemo's requests by worker, and the ledger's holdsIndex, kept across page builds at one Store.workRev. */
   private pageKept?: { rev: number; work: Map<string, { rev: number; title: string | undefined; ids: string[] }>; holds?: { rev: number } & ReturnType<typeof holdsIndex> };
 
-  private freeNow(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private freeNow(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     this.freeMade++;
     return timedCost(this.placeCost.free, () => this.freeWork(x, machineId));
   }
@@ -9855,7 +9880,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    */
   readonly placeCost: { free: Cost; places: Cost } = { free: newCost(), places: newCost() };
 
-  private freeWork(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private freeWork(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     if (x.status !== 'ready') return false;
     // w5924: a light agent folder is one worker's own, never a FREE game sandbox (agent work gets a new one: lightTarget).
     if (isLight(x)) return false;
@@ -9866,7 +9891,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // A timed run from its folder holds the machine's bench lock (w1607): its worktree must not change under it.
     if (machineId && x.path && benchLockIn(this.machines.statsOf(machineId)?.benchLock, x.path)) return false;
     // An old agent host's tree still runs there while its daemon stops it (w799: one ran on beside the next worker).
-    if (x.lingering?.length) return false;
+    if (x.lingering?.length || x.kept) return false;
     // Being handed to a new worker that does not exist yet (w1944, prepareForNewWork).
     if (machineId && this.handing.has(`${machineId}/${x.id}`)) return false;
     // A worker that released its sandbox while it waits (w640) does not keep it; one placed again there does (claims).
@@ -10485,7 +10510,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => this.agentAtWork(s, true));
   }
 
+  /** lightUseText of a machine's light folders, another portal's apart (w11587). */
+  private lightUse(lights: MachineSandbox[], offers: boolean): string {
+    const own = lights.filter((x) => !x.otherPortal);
+    return lightUseText(own.map((x) => this.lightBusy(x)), offers, lights.length - own.length);
+  }
+
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
+    if (sb.otherPortal) return `- ${m.id}/${sb.id} (light folder of another portal on this computer: no worker of this portal starts in it, and this portal does not delete it): ${sb.path}`;
     const kept = this.placeAgain.lightKept(m.id, sb);
     return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
@@ -10714,7 +10746,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const legsHere = legs.filter((w) => w.legs!.some((l) => l.needs.includes(m.id.toLowerCase()))).map((w) => ({ id: w.id, since: w.legs!.find((l) => l.needs.includes(m.id.toLowerCase()))!.at }));
       // w5924: light agent folders are no game sandboxes; where its daemon makes them, agent work's seats are the agent cap.
       const sbs = gameSandboxes(m.sandboxes);
-      const lights = lightFolders(m.sandboxes);
+      const lights = ownLightFolders(m.sandboxes);
       const offersLight = this.machines.offersLight(m.id);
       const mine = placed.get(m.id) ?? [];
       const waiting = this.machines.queueWaiting(m.id);
@@ -10734,7 +10766,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
       const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
-      if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
+      if (st?.ffuSlots) for (const sid of slotSleepers([...(slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), ...this.slotsElsewhere(m.id, st.ffuSlots)], m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length + this.ffuStartingOn(m.id);
       // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
       const freeSbs = new Set<string>();
@@ -10957,8 +10989,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const a = this.longAwayOf(on);
     const held = a ? undefined : holdReason(on, this.placement(), w ? [w.id] : []);
     if (!a && !held) return undefined;
+    const linkWhy = projectLinkText(this.store.machines.get(on)?.projectLink);
     const room = this.places().filter((p) => p.id !== placeId(on) && hasRoom(p)).map((p) => p.id);
-    return `${a ? (a.away.kind === 'paused' ? `${a.line} is ${PAUSED_STATE}` : `${a.line} is away past the ${Math.round(this.timedBlip().ms / 60_000)} min grace`) : held}: no new work goes there. ${room.length ? `Room now: ${room.join(', ')}.` : 'No other computer has room now: queue it.'} Only work that needs exactly ${placeId(on)} (its setup, repair, update or clean-up, or the only computer with what it names) waits for it: decide_work pin ${placeId(on)} with why in note, or the person's words in pin_words.${a?.away.kind === 'paused' ? ` Its update needs no pin and no unpause: the rollout after a deploy and ops_worker machine_update reach it while paused (w6873).` : ''}`;
+    return `${a ? (a.away.kind === 'paused' ? `${a.line} is ${PAUSED_STATE}` : `${a.line} is away past the ${Math.round(this.timedBlip().ms / 60_000)} min grace${linkWhy ? ` (${linkWhy})` : ''}`) : held}: no new work goes there. ${room.length ? `Room now: ${room.join(', ')}.` : 'No other computer has room now: queue it.'} Only work that needs exactly ${placeId(on)} (its setup, repair, update or clean-up, or the only computer with what it names) waits for it: decide_work pin ${placeId(on)} with why in note, or the person's words in pin_words.${a?.away.kind === 'paused' ? ` Its update needs no pin and no unpause: the rollout after a deploy and ops_worker machine_update reach it while paused (w6873).` : ''}`;
   }
 
   pinOf(w: WorkItem | undefined): MachinePin | undefined {
@@ -11107,7 +11140,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       parts.push('', `## ${m.id} (${noun}, ${state}; ${this.agentsOf(m)}; ${limits}${diskPart}${ciPart})`, ...(sbs.length ? sbs.map((s) => this.describeMachineSandbox(m, s, detail)) : ['(none yet)']));
       // w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, made when it starts.
       const offers = this.machines.offersLight(m.id);
-      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${lightUseText(lights.map((x) => this.lightBusy(x)), offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
+      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${this.lightUse(lights, offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
       const left = this.machines.leavingsOf(m.id);
       if (left.length) parts.push(`Left by deleted light folders and still on disk (w10895; looked at again every 10 min): ${left.map((l) => `${l.path}: ${l.why}`).join('; ')}`);
       // Its ffu build slots (w5912), a set of their own beside the game sandboxes: who holds each, and which holds are stale.
@@ -11613,6 +11646,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
             slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
             own_temp: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11505: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md \"Own temp folder only\"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. Written as daemon.json ownTemp. Unset: as daemon.json has it."),
+            sandbox_root_lock: z.enum(['off', 'warn', 'on']).optional().describe('action machine_update: w11589, Windows: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers\' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Takes effect at the daemon\'s next start. Left out: the install keeps what it has.'),
             slot_claude_home: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): each sandbox slot's own Claude Code home, every OS (docs/worker-fence.md \"Per-slot Claude Code home\"). warn makes each slot's home (<root>/claude/ff-slots/<slot>, its projects a link, a junction on Windows, to the shared transcripts) and has the agent tools publish install the plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's, else in the shared home as before; off, the default and the way back, starts every sandbox agent in the shared home. Restarts the daemon."),
             ffu_slot_lease: z.enum(['off', 'on', 'start']).optional().describe("action machine_update: w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. Restarts the daemon."),
             ffu_cache_share: z.enum(['off', 'cargo', 'on']).optional().describe("action machine_update: w8814/w9593: daemon.json `ffuCacheShare`, every OS. cargo (w9593): ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping each slot's target warm on release and the existing sccache store. on (w8814): shared cargo home plus one sccache store (`<root>/cache/ffu-shared/sccache`, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is deleted. Off by default. Takes effect at the daemon's next start. Restarts the daemon."),
@@ -11639,7 +11673,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             worker_pref_fence: z.enum(['true', 'false']).optional().describe("action machine_update, macOS only: w6340 (w5659): refuse macOS fenced workers' and sandbox editors' preference writes (cfprefsd); false is the recovery."),
             rust_build_jobs: z.number().int().min(0).max(256).optional().describe("action machine_update: w5768: daemon.json `rustBuildJobs`, every OS: cap the parallel rustc and linker jobs of this machine's workers, a whole number from 1 to 256. Every worker started after the update gets CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS set to it (cargo's own job cap, and FFU's build_gate linker-thread cap). 0 clears it. Omitted: kept (unset, the default, gives cargo's own default and sets neither variable). Set it where a build's memory use nears the worker's cap (w5768: biscuit, 12). Takes effect for each worker started after the update; the update restarts the daemon."),
           },
-          wrap(async ({ action, text, cell, memory_max, fresh, follow_up, diagnose, work_ids, machine, project, install_tools, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, own_temp, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_cache_share, rust_build_jobs, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, ffu_take_admission, runner_target_cap, small_leavings, player_cache, runner_env_heal, runner_listener_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
+          wrap(async ({ action, text, cell, memory_max, fresh, follow_up, diagnose, work_ids, machine, project, install_tools, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, own_temp, sandbox_root_lock, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_cache_share, rust_build_jobs, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, ffu_take_admission, runner_target_cap, small_leavings, player_cache, runner_env_heal, runner_listener_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             // w8913 (§4.8): the ops worker is the host's; a project's cell has none.
@@ -11650,8 +11684,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (action === 'cell_start') return this.ops.startCell(caller, { cell, memoryMax: memory_max, note: text, workIds: work_ids, words });
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              if (project?.trim()) return await this.ops.cellMachineInstall(caller, { project, machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
+              if (project?.trim()) return await this.ops.cellMachineInstall(caller, { project, machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, sandboxRootLock: sandbox_root_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, sandboxRootLock: sandbox_root_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
             }
             if (action === 'ffu_runner_adopt') {
               // w7650: the daemon's named runner adoption, answered by it directly (no ops worker job, no shell).
@@ -12069,7 +12103,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'set_app_config',
-          `Change one cosmetic setting of this app in its config.json (the old file is kept as config.json.prev). It applies at once and survives restarts. Allowed keys only: ${SETTABLE_KEYS.join(', ')}. ownerName: the user's name, which agents' prompts then use (new sessions); voice.vocabulary: extra words the speech-to-text should spell right (a list, or one comma-separated string); voice.ttsVoice: the default Kokoro voice ("af_heart", "bm_george", …); publicGitIdentity.name / .email: the identity agents commit with in public repos such as this app's own (the guard refuses pushes there with other emails; GitHub noreply addresses are always fine); hostGuard.devDriveVhdx: the sandbox Dev Drive's .vhdx path; publicUrl: the portal's base URL that machines and the outside watchdog reach it at (the Tailscale Funnel URL); claudeAccounts.dispatcher (an owner's only): "vault:<vault entry name>" (e.g. "vault:vault-lothsahn-1") runs the dispatcher on that one vault token, and its reserve (docs/vault.md, section 4) is kept there; "pool:<login>" (e.g. "pool:ben", w5891) runs it on any token of that person's own pool with room, moving within that pool when its token runs out; null runs it on the system payer's pool; a change restarts the dispatcher on it between turns (w5921); if the vault cannot give that token the dispatcher does not start and system_status says why (w1078: every Claude process runs on a vault token, nothing falls back); it applies to the dispatcher's next process start; vault.pool.sessionHoldPercent (80) / onePerWeeklyPercent (95) / retireWeeklyPercent (99) / reservePerDayPercent (5) / reserveSessionPercent (20) / dispatcherStopPercent (95: at this on either meter of the dispatcher's pinned token its workers are asked to save their work and stop, and no new worker starts on it, w1109) / nearResetHours (12: inside these last hours before a token's weekly reset its one-at-a-time and retire caps are lifted; 0 turns it off, at most 168, w1539) / nearResetFloorTokens (1: that only while at least this many other tokens of the pool can take a new process, 0-10) / vault.pool.weeklyCapPercent (a token's own weekly cap, w2785: a map of vault entry name to percent, merged into the ones set, e.g. {"vault-ben-3": 90} or "vault-ben-3=90"; "vault-ben-3=off" or a name set to null drops it; at or above its cap a token is retired for all work, the orchestrators and ops worker included, until its weekly reset) (anyone may set these; one system-wide set, percent 0-100 unless named otherwise, the one-at-a-time limit not above the retire limit): the Claude token pool's limits, read at each process start (docs/vault.md, section 4); vault.unattributed.intake / vault.unattributed.ffbox / vault.unattributed.nightly (an owner's only, w1289): the user id (a login that exists, e.g. "ben") whose Claude pool and GitHub token work nobody asked for by name runs on: intake requests (Discord and FFBox reports, release follow-ups, lab regressions), FFBox-filed work naming no operator, and the nightly run and review jobs with the nightly regression sentry and its delegations (default lothsahn each, docs/vault.md section 10); that person must have an enabled Claude token in the vault that its key opens, or the change is refused and nothing is written; null removes the key (back to the default, lothsahn); it applies at once, to the next run or process start of that kind, with no restart (a request someone has acted on runs for that person, as before); machines.githubFromVault (an owner's only; optionally with machine: a machine id, or "portal" for the portal's own gh reads of PR states and CI checks): true gives that machine's runs the GitHub token of the person their work is for (the vault's vault-<person>-github, as GH_TOKEN, docs/vault.md section 13), false keeps the gh login they had; a person with no usable token keeps it too; systemPayer: the user id automatic work (scheduled standing runs, intake-triggered FFBox work) is attributed and billed to (default the owner); providers.ffbox.enabled: true lets FFBox's connector connect (read-only reports: capacity, conversations, intake), false drops it at once (default false); providers.ffbox.token: FFBox's connector token (ffpv1_…), write-only, stored only as its SHA-256, in a file of the secrets folder that config providers.ffbox.tokenSha256File names (w1078; null removes it); providers.ffbox.devRequests (an owner's only, the whole block): { enabled (default true), perHour (0-1000, default 20), maxFiles (0-10, default 10), maxRequestMB (1-500, default 500) }, unknown keys refused; placement.prefer: the computers new game-repo work goes to first, in order (machine ids such as "lothdesktop", "m5", "beast"; a list or one comma-separated string; null clears), placement.avoid: computers kept off unless nothing else has room, each with why ({ "beast": "BEAST unstable, 2026-10-05" }; null clears), and placement.hold: computers that take NO new work at all (game or not) and resume none of their workers, each with who holds it and why ({ "m5": "Ben testing, 2026-10-12" }, or { "lothdesktop": { "why": "...", "except": ["w1785"] } } to let those requests' workers resume, w1863; null clears; a Queued request then says the computer has room but is held, w1089), and placement.minPriority: the lowest priority of work each computer takes ({ "beast": "urgent" }: normal takes all work, low included, high takes high and urgent, urgent only urgent; machine ids that list_machines shows; normal entries are dropped; the whole map is replaced, null clears; work below the level waits Queued rather than go there, w1643) (docs/machines.md, "Placing work"); attachments.maxMB: the largest file a person may attach to a message (1-4096 MB, default 200); attachments.retentionDays: how many days an attached file nobody sent on is kept (1-3650, default 30); attachments.maxPerMessage: the most files in one message or passed by id in one tool call (1-100, default 25; a request's own files go to its worker in full on top; the tools' list limit follows at each agent's next process start) (docs/attachments.md); orchestrator.compactAtTokens: an orchestrator (the dispatcher too) compacts its conversation by itself between turns once its context reaches this many tokens (0 = off, else 50,000-900,000, default 200,000); orchestrator.compactAtTurnUsd: or once a turn cost at least this many USD with the context at 100,000 tokens or more (0 = off, else 0.05-50, default 1); orchestrator.compactIdleSeconds: under orchestrator.compactHardAtTokens a compaction that is due waits until the conversation has had no turn for this many seconds, and any message starts the wait again (0 = at once, else up to 3,600, default 120); orchestrator.compactHardAtTokens: from this context on it compacts at the turn's end without waiting (0, or at or under compactAtTokens: never waits; else 50,000-900,000, default 100,000) (w1538) (docs/orchestrators.md, "Compacting a conversation"); orchestrator.messagesPerPerson: message_person messages a person's orchestrator may send one person until either of the two writes to their own orchestrator (1-100, default 10; Lothsahn's and Ben's orchestrators have no count between them, w627); orchestrator.filingsPerMessage / orchestrator.followUpsPerMessage: filings, and follow-ups to one worker, between two messages of its person (1-100, defaults 20 and 3) (docs/orchestrators.md, "Loops, limits and safety"); orchestrator.timerFilingsPerMessage (an owner's only, w1867): per person, the filings limit in turns their own timers started, counted with the rest since they last wrote ({ "lothsahn": 100 }: logins that exist, each 1-100; the whole map replaced, null removes it; a person not named has orchestrator.filingsPerMessage there too); orchestrator.quietChat (w7859): per person, their own orchestrator chat hides the routine turns no person started that ask them nothing ({ "lothsahn": true }: logins that exist, true or false, merged into the map in effect, so one person's entry keeps the others'; { "lothsahn": null } drops that person; off for a person not named). Their page applies it at its next load, and their orchestrator's brief line about it from its next restart; orchestrator.routineModel: the model of the coordinators' turns no person's own message started (w1158, w10137; default sonnet; "off" runs every coordinator turn on orchestrator.model at once, null back to the default), and orchestrator.routineAfterMinutes: how long after a turn on orchestrator.model those turns stay on it (0-1440, default 60) (docs/orchestrators.md, "Which model answers a turn"); orchestrator.gemini (an owner's only, w8996): every coordinator (each person's orchestrator, the portal's chats, the dispatcher) runs on Gemini through the Antigravity CLI: "neon" (gemini-4-neon), "neon-xhigh", a gemini-* model id, or "off"/null for Claude (orchestrator.model); one running on the other restarts between turns within 30 s; when agy fails to start or its quota or sign-in is refused, that coordinator answers on orchestrator.model for an hour and its chat says so; orchestrator.agySignIn (an owner's only): the vault Antigravity sign-in they run on, by entry name (e.g. "agy-ben"; null: the system payer's own) (docs/agy-runtime.md, "Coordinators on Neon"); hostGuard.cleanup.ageRules: JSON list of { "path", "olderThanDays" (>= 3) } whose old entries each clean-up pass removes (never a drive root, the home folder, the sandboxes, this app or a protected path); hostGuard.cleanup.everyMinutes: how often this host's clean-up runs (0 = only below the soft threshold, else 15-1440, default 60); hostGuard.cleanup.mediaDays: the pictures and videos (data/uploads, the review folder) of conversations idle this many days go at the hourly clean-up, never ones an open request, a pending question or a waiting card points at; the transcript text stays (0 = never, else 1-3650, default 14, w2268); hostGuard.cleanup.softFreeGB: below this much free space it runs every 15 minutes with the cache-emptying rules, and tells you when it cannot get back above (default: hostGuard.warnFreeGB; above hostGuard.criticalFreeGB); hostGuard.warnFreeGB / hostGuard.criticalFreeGB: the portal's own disk levels in GB free (defaults 20 and 10, w1101): below warn the portal is low and you are told, below critical a clean-up pass runs with every rule; critical stays below warn; the machines' levels are their own; machines.cleanup.everyMinutes / machines.cleanup.softFreeGB (optionally with machine): the same for the machines' daemons (defaults 60 and 80 GB). usagePollMinutes: how often every Claude account's plan usage is polled, here and by the machines' daemons (5-240, default 15; the usage endpoint rate-limits). intake.ffbox (an owner's only: refused unless the person who asked is an owner): the FFBox intake's whole block, replaced, so a key left out takes its default (docs/intake.md): an object with enabled (default false), branches, diagnoses, requests (default true once enabled), boardCheck (answer FFBox's ledger check), escalations (both default false), repo ("owner/name" as board answers name the game repo; default from repo.url), dailyCap (0-200, default 10), match { high (default 0.7), medium (default 0.45) } (board_check's match bands, 0-1), autoApprove { enabled (default false), maxPerDay (0-100, default 3) } and desync { enabled (default true), maxPerDay (0-100, default 10) } (Lothsahn's FFBox desync PR policy: such a PR is approved at once into a review-and-merge request under the policy); unknown keys are refused; it applies at once, and FFBox's connection stays up (a board_check or request while it is off is answered not_enabled). value null removes the key (back to the default). intake.reviewers (an owner's only, like intake.ffbox): who may approve or decline intake requests and answer design questions: a list of user ids (or one comma-separated string), each a login that exists (e.g. ["ben", "lothsahn"]; unknown ids are refused and nothing is written); the whole list is replaced, and null removes it (then only the owner decides); it applies at once (docs/intake.md). intake.nightly.enabled (anyone): true files the nightly e2e lab's regressions as requests (default false; every night is recorded either way). intake.nightly.review (anyone, w905): the nightly merge review's job timer (the Nightly Regression Sentry's duties), the whole block replaced: { enabled (default false), time ("HH:MM", default "06:00"), tz (default "America/New_York"), machine (default "lothdesktop"), person (a login: the review is theirs and they hear when it could not be filed or ended without reviewing) }; intake.nightly.autoApprove (anyone, w2142): { enabled (true or false), maxPerDay (1-100) }, both given: whether the nightly e2e requests go to the dispatcher without a reviewer, at most maxPerDay a day (null: the default, off, 10 a day; docs/intake.md, "Nightly e2e regressions"); it applies at once (docs/intake.md, "The nightly merge review"). intake.nightly.run (anyone): the portal's nightly schedule, the whole block replaced: { enabled (default false), time ("HH:MM", default "03:00"), tz (IANA, default "America/New_York"), machine (default "lothdesktop"), person (a login: the run is theirs and they hear a missing or broken night), reportWithinHours (1-20, default 5) }; it applies at once (docs/intake.md, "The nightly run"). masterBatch.enabled (anyone, w1180): false stops the portal handing a red master batch of the game repo back to the culprit PR's request as an urgent revert request (default true; applies at once). masterBatch.autoApprove (anyone): { enabled (default true), maxPerDay (0-100, default 10) } for those requests (docs/intake.md, "Master batch reds"). autoDeploy.enabled (anyone, w1634): false stops the portal deploying code merged into main by itself (default true: a commit with green CI goes out once main has had no merge for 15 minutes, 60 at most); deploys then wait for a person (ops_worker deploy); applies within a minute (docs/ops-worker.md, "Automatic deploys"). live.enabled (an owner's only, w1398): true turns on the live view, a sandbox's running game streamed beside its agent's chat with the shader's own properties as knobs (docs/live-view.md); false or null turns it off and stops every running view (default off); it applies at once, and machines whose daemon predates it offer no live view until they are updated. live.idleCloseMinutes (an owner's only, w1746): minutes a Live view sits with no turn, job, check-in or viewer before its sandbox's editor is saved and closed (0-1440, 0 never, default 15; it reopens at the worker's next turn); applies at the next minute. worker.effort (anyone, w2000): a worker's reasoning effort when start_agent names none: low, medium, high or max (default high; null back to high); it is the session's --effort flag, which beats the game repo's settings.json, and applies to workers started after it (docs/orchestrators.md, "A worker's effort"). Only when the user asked for the change.`,
+          `Change one cosmetic setting of this app in its config.json (the old file is kept as config.json.prev). It applies at once and survives restarts. Allowed keys only: ${SETTABLE_KEYS.join(', ')}. ownerName: the user's name, which agents' prompts then use (new sessions); voice.vocabulary: extra words the speech-to-text should spell right (a list, or one comma-separated string); voice.ttsVoice: the default Kokoro voice ("af_heart", "bm_george", …); publicGitIdentity.name / .email: the identity agents commit with in public repos such as this app's own (the guard refuses pushes there with other emails; GitHub noreply addresses are always fine); hostGuard.devDriveVhdx: the sandbox Dev Drive's .vhdx path; publicUrl: the portal's base URL that machines and the outside watchdog reach it at (the Tailscale Funnel URL); claudeAccounts.dispatcher (an owner's only): "vault:<vault entry name>" (e.g. "vault:vault-lothsahn-1") runs the dispatcher on that one vault token, and its reserve (docs/vault.md, section 4) is kept there; "pool:<login>" (e.g. "pool:ben", w5891) runs it on any token of that person's own pool with room, moving within that pool when its token runs out; null runs it on the system payer's pool; a change restarts the dispatcher on it between turns (w5921); if the vault cannot give that token the dispatcher does not start and system_status says why (w1078: every Claude process runs on a vault token, nothing falls back); it applies to the dispatcher's next process start; vault.pool.sessionHoldPercent (80) / onePerWeeklyPercent (95) / retireWeeklyPercent (99) / reservePerDayPercent (5) / reserveSessionPercent (20) / dispatcherStopPercent (95: at this on either meter of the dispatcher's pinned token its workers are asked to save their work and stop, and no new worker starts on it, w1109) / nearResetHours (12: inside these last hours before a token's weekly reset its one-at-a-time and retire caps are lifted; 0 turns it off, at most 168, w1539) / nearResetFloorTokens (1: that only while at least this many other tokens of the pool can take a new process, 0-10) / vault.pool.weeklyCapPercent (a token's own weekly cap, w2785: a map of vault entry name to percent, merged into the ones set, e.g. {"vault-ben-3": 90} or "vault-ben-3=90"; "vault-ben-3=off" or a name set to null drops it; at or above its cap a token is retired for all work, the orchestrators and ops worker included, until its weekly reset) (anyone may set these; one system-wide set, percent 0-100 unless named otherwise, the one-at-a-time limit not above the retire limit): the Claude token pool's limits, read at each process start (docs/vault.md, section 4); vault.unattributed.intake / vault.unattributed.ffbox / vault.unattributed.nightly (an owner's only, w1289): the user id (a login that exists, e.g. "ben") whose Claude pool and GitHub token work nobody asked for by name runs on: intake requests (Discord and FFBox reports, release follow-ups, lab regressions), FFBox-filed work naming no operator, and the nightly run and review jobs with the nightly regression sentry and its delegations (default lothsahn each, docs/vault.md section 10); that person must have an enabled Claude token in the vault that its key opens, or the change is refused and nothing is written; null removes the key (back to the default, lothsahn); it applies at once, to the next run or process start of that kind, with no restart (a request someone has acted on runs for that person, as before); machines.githubFromVault (an owner's only; optionally with machine: a machine id, or "portal" for the portal's own gh reads of PR states and CI checks): true gives that machine's runs the GitHub token of the person their work is for (the vault's vault-<person>-github, as GH_TOKEN, docs/vault.md section 13), false keeps the gh login they had; a person with no usable token keeps it too; systemPayer: the user id automatic work (scheduled standing runs, intake-triggered FFBox work) is attributed and billed to (default the owner); providers.ffbox.enabled: true lets FFBox's connector connect (read-only reports: capacity, conversations, intake), false drops it at once (default false); providers.ffbox.token: FFBox's connector token (ffpv1_…), write-only, stored only as its SHA-256, in a file of the secrets folder that config providers.ffbox.tokenSha256File names (w1078; null removes it); providers.ffbox.devRequests (an owner's only, the whole block): { enabled (default true), perHour (0-1000, default 20), maxFiles (0-10, default 10), maxRequestMB (1-500, default 500) }, unknown keys refused; placement.prefer: the computers new game-repo work goes to first, in order (machine ids such as "lothdesktop", "m5", "beast"; a list or one comma-separated string; null clears), placement.avoid: computers kept off unless nothing else has room, each with why ({ "beast": "BEAST unstable, 2026-10-05" }; null clears), and placement.hold: computers that take NO new work at all (game or not) and resume none of their workers, each with who holds it and why ({ "m5": "Ben testing, 2026-10-12" }, or { "lothdesktop": { "why": "...", "except": ["w1785"] } } to let those requests' workers resume, w1863; null clears; a Queued request then says the computer has room but is held, w1089), and placement.minPriority: the lowest priority of work each computer takes ({ "beast": "urgent" }: normal takes all work, low included, high takes high and urgent, urgent only urgent; machine ids that list_machines shows; normal entries are dropped; the whole map is replaced, null clears; work below the level waits Queued rather than go there, w1643) (docs/machines.md, "Placing work"); attachments.maxMB: the largest file a person may attach to a message (1-4096 MB, default 200); attachments.retentionDays: how many days an attached file nobody sent on is kept (1-3650, default 30); attachments.maxPerMessage: the most files in one message or passed by id in one tool call (1-100, default 25; a request's own files go to its worker in full on top; the tools' list limit follows at each agent's next process start) (docs/attachments.md); orchestrator.compactAtTokens: an orchestrator (the dispatcher too) compacts its conversation by itself between turns once its context reaches this many tokens (0 = off, else 50,000-900,000, default 200,000); orchestrator.compactAtTurnUsd: or once a turn cost at least this many USD with the context at 100,000 tokens or more (0 = off, else 0.05-50, default 1); orchestrator.compactIdleSeconds: under orchestrator.compactHardAtTokens a compaction that is due waits until the conversation has had no turn for this many seconds, and any message starts the wait again (0 = at once, else up to 3,600, default 120); orchestrator.compactHardAtTokens: from this context on it compacts at the turn's end without waiting (0, or at or under compactAtTokens: never waits; else 50,000-900,000, default 100,000) (w1538) (docs/orchestrators.md, "Compacting a conversation"); orchestrator.messagesPerPerson: message_person messages a person's orchestrator may send one person until either of the two writes to their own orchestrator (1-100, default 10; Lothsahn's and Ben's orchestrators have no count between them, w627); orchestrator.filingsPerMessage / orchestrator.followUpsPerMessage: filings, and follow-ups to one worker, between two messages of its person (1-100, defaults 20 and 3) (docs/orchestrators.md, "Loops, limits and safety"); orchestrator.timerFilingsPerMessage (an owner's only, w1867): per person, the filings limit in turns their own timers started, counted with the rest since they last wrote ({ "lothsahn": 100 }: logins that exist, each 1-100; the whole map replaced, null removes it; a person not named has orchestrator.filingsPerMessage there too); orchestrator.quietChat (w7859): per person, their own orchestrator chat hides the routine turns no person started that ask them nothing ({ "lothsahn": true }: logins that exist, true or false, merged into the map in effect, so one person's entry keeps the others'; { "lothsahn": null } drops that person; off for a person not named). Their page applies it at its next load, and their orchestrator's brief line about it from its next restart; orchestrator.routineModel: the model of the coordinators' turns no person's own message started (w1158, w10137; default sonnet; "off" runs every coordinator turn on orchestrator.model at once, null back to the default), and orchestrator.routineAfterMinutes: how long after a turn on orchestrator.model those turns stay on it (0-1440, default 60) (docs/orchestrators.md, "Which model answers a turn"); orchestrator.gemini (an owner's only, w8996): every coordinator (each person's orchestrator, the portal's chats, the dispatcher) runs on Gemini through the Antigravity CLI: "neon" (gemini-4-neon), "neon-xhigh", a gemini-* model id, or "off"/null for Claude (orchestrator.model); one running on the other restarts between turns within 30 s; when agy fails to start or its quota or sign-in is refused, that coordinator answers on orchestrator.model for an hour and its chat says so; orchestrator.agySignIn (an owner's only): the vault Antigravity sign-in they run on, by entry name (e.g. "agy-ben"; null: the system payer's own) (docs/agy-runtime.md, "Coordinators on Neon"); hostGuard.cleanup.ageRules: JSON list of { "path", "olderThanDays" (>= 3) } whose old entries each clean-up pass removes (never a drive root, the home folder, the sandboxes, this app or a protected path); hostGuard.cleanup.everyMinutes: how often this host's clean-up runs (0 = only below the soft threshold, else 15-1440, default 60); hostGuard.cleanup.mediaDays: the pictures and videos (data/uploads, the review folder) of conversations idle this many days go at the hourly clean-up, never ones an open request, a pending question or a waiting card points at; the transcript text stays (0 = never, else 1-3650, default 14, w2268); hostGuard.cleanup.softFreeGB: below this much free space it runs every 15 minutes with the cache-emptying rules, and tells you when it cannot get back above (default: hostGuard.warnFreeGB; above hostGuard.criticalFreeGB); hostGuard.warnFreeGB / hostGuard.criticalFreeGB: the portal's own disk levels in GB free (defaults 20 and 10, w1101): below warn the portal is low and you are told, below critical a clean-up pass runs with every rule; critical stays below warn; the machines' levels are their own; machines.cleanup.everyMinutes / machines.cleanup.softFreeGB (optionally with machine): the same for the machines' daemons (defaults 60 and 80 GB). usagePollMinutes: how often every Claude account's plan usage is polled, here and by the machines' daemons (5-240, default 15; the usage endpoint rate-limits). intake.ffbox (an owner's only: refused unless the person who asked is an owner): the FFBox intake's whole block, replaced, so a key left out takes its default (docs/intake.md): an object with enabled (default false), branches, diagnoses, requests (default true once enabled), boardCheck (answer FFBox's ledger check), escalations (both default false), repo ("owner/name" as board answers name the game repo; default from repo.url), dailyCap (0-200, default 10), match { high (default 0.7), medium (default 0.45) } (board_check's match bands, 0-1), autoApprove { enabled (default false), maxPerDay (0-100, default 3) } and desync { enabled (default true), maxPerDay (0-100, default 10) } (Lothsahn's FFBox desync PR policy: such a PR is approved at once into a review-and-merge request under the policy); unknown keys are refused; it applies at once, and FFBox's connection stays up (a board_check or request while it is off is answered not_enabled). value null removes the key (back to the default). intake.reviewers (an owner's only, like intake.ffbox): who may approve or decline intake requests and answer design questions: a list of user ids (or one comma-separated string), each a login that exists (e.g. ["ben", "lothsahn"]; unknown ids are refused and nothing is written); the whole list is replaced, and null removes it (then only the owner decides); it applies at once (docs/intake.md). intake.bugThreads.coverage.file (anyone): false stops the hourly bug-thread check filing the crash, hang and desync threads nothing owns, and it only lists them (default true; every other bug thread is only listed either way); it applies at the next pass (docs/intake.md, "Every bug thread has an owner"). intake.nightly.enabled (anyone): true files the nightly e2e lab's regressions as requests (default false; every night is recorded either way). intake.nightly.review (anyone, w905): the nightly merge review's job timer (the Nightly Regression Sentry's duties), the whole block replaced: { enabled (default false), time ("HH:MM", default "06:00"), tz (default "America/New_York"), machine (default "lothdesktop"), person (a login: the review is theirs and they hear when it could not be filed or ended without reviewing) }; intake.nightly.autoApprove (anyone, w2142): { enabled (true or false), maxPerDay (1-100) }, both given: whether the nightly e2e requests go to the dispatcher without a reviewer, at most maxPerDay a day (null: the default, off, 10 a day; docs/intake.md, "Nightly e2e regressions"); it applies at once (docs/intake.md, "The nightly merge review"). intake.nightly.run (anyone): the portal's nightly schedule, the whole block replaced: { enabled (default false), time ("HH:MM", default "03:00"), tz (IANA, default "America/New_York"), machine (default "lothdesktop"), person (a login: the run is theirs and they hear a missing or broken night), reportWithinHours (1-20, default 5) }; it applies at once (docs/intake.md, "The nightly run"). masterBatch.enabled (anyone, w1180): false stops the portal handing a red master batch of the game repo back to the culprit PR's request as an urgent revert request (default true; applies at once). masterBatch.autoApprove (anyone): { enabled (default true), maxPerDay (0-100, default 10) } for those requests (docs/intake.md, "Master batch reds"). autoDeploy.enabled (anyone, w1634): false stops the portal deploying code merged into main by itself (default true: a commit with green CI goes out once main has had no merge for 15 minutes, 60 at most); deploys then wait for a person (ops_worker deploy); applies within a minute (docs/ops-worker.md, "Automatic deploys"). live.enabled (an owner's only, w1398): true turns on the live view, a sandbox's running game streamed beside its agent's chat with the shader's own properties as knobs (docs/live-view.md); false or null turns it off and stops every running view (default off); it applies at once, and machines whose daemon predates it offer no live view until they are updated. live.idleCloseMinutes (an owner's only, w1746): minutes a Live view sits with no turn, job, check-in or viewer before its sandbox's editor is saved and closed (0-1440, 0 never, default 15; it reopens at the worker's next turn); applies at the next minute. worker.effort (anyone, w2000): a worker's reasoning effort when start_agent names none: low, medium, high or max (default high; null back to high); it is the session's --effort flag, which beats the game repo's settings.json, and applies to workers started after it (docs/orchestrators.md, "A worker's effort"). Only when the user asked for the change.`,
           {
             key: z.enum(SETTABLE_KEYS),
             // An object (intake.ffbox) is a loose object, unknown keys kept for normalizeSetting to name: z.record breaks the
@@ -12261,14 +12295,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const pool = poolSettingsOf(m);
     const sbs = gameSandboxes(m.sandboxes);
     const lights = lightFolders(m.sandboxes);
-    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${lightUseText(lights.map((x) => this.lightBusy(x)), this.machines.offersLight(m.id))}` : '';
+    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${this.lightUse(lights, this.machines.offersLight(m.id))}` : '';
     const sandboxes = pool
       ? `  sandboxes: ${sandboxUseText(sbs.filter((s) => !this.free(s, m.id)).length, pool.maxSandboxes, sbs.length)}${lightPart} in ${pool.root} (${pool.maxUnity} editors at once; disk guard ${pool.diskWarnGB}/${pool.diskCriticalGB} GB${pool.librarySeed ? `; Library seed ${pool.librarySeed}${pool.librarySeedCopy === 'clone' ? ' (block clone)' : ''}` : ''}${pool.belowNormal ? '; editors below normal priority' : ''}${pool.playerMaxFps ? `; timed legs' players capped at ${pool.playerMaxFps} fps (w7026)` : ''}${pool.playerRefusedArgs?.length ? `; players never started with ${pool.playerRefusedArgs.join(' ')} (w7026)` : ''}${pool.slotRepos ? `; slot repos (${pool.slotRepos})` : ''}${pool.commitCheck === 'off' ? '; commit check off' : ''}): ${sbs.map((s) => s.id).join(', ') || 'none yet'} (list_sandboxes for details)`
       : '  sandboxes: none (no sandbox_root)';
     // Its standing agents here; a sandbox's are under list_sandboxes.
     const standing = m.sessionIds.filter((id) => this.store.sessions.get(id)?.kind === 'standing');
     return [
-      `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
+      `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}${projectLinkText(m.projectLink) ? ` (${projectLinkText(m.projectLink)})` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
@@ -13139,7 +13173,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w11510: and only the scope they asked for.
       if (w.holdAsk.action === 'hold' && args.scope !== w.holdAsk.scope) {
         if (!w.humanAsked) return `${w.id}'s hold ask of ${w.holdAsk.machine} ${w.holdAsk.scope ? `is for scope ${w.holdAsk.scope}: pass scope=${w.holdAsk.scope}` : 'names no scope: leave scope out'}`;
-      } else if (!(w.holdAsk.action === 'lift' && drain && drain.at > w.holdAsk.at)) return undefined;
+      } else if (w.holdAsk.action === 'hold' && !sameExcept(args.except as string[] | undefined, w.holdAsk.except)) {
+        // w11585: and only the exceptions they asked for.
+        if (!w.humanAsked) return `${w.id}'s hold ask of ${w.holdAsk.machine} ${w.holdAsk.except?.length ? `lets through ${w.holdAsk.except.join(', ')}: pass except=${w.holdAsk.except.join(',')}` : 'names no exception: leave except out'}`;
+      } else if (w.holdAsk.action === 'hold' ? this.holdAskState(w.holdAsk) !== 'except' : !(drain && drain.at > w.holdAsk.at)) return undefined;
     }
     const n = w.requestedBy.displayName;
     // w5896: what would pass, said exactly.
@@ -14809,7 +14846,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
     if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
-    const nextId = `w${this.store.workSeq + 1}`;
+    const nextId = this.store.nextWorkId();
     if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
     const requestedBy = actor(a.for_user, a.work_id);
     const files = this.attachmentsFor(a.attachments, w);
@@ -15208,9 +15245,16 @@ function intakeLines(w: WorkItem): string {
 }
 
 /** " (old agent host … still being stopped)" for a sandbox an old host's tree still holds (w799), else "". Exported for tests. */
-export function lingeringLine(sb: Pick<MachineSandbox, 'lingering'>): string {
+export function lingeringLine(sb: Pick<MachineSandbox, 'lingering' | 'kept'>): string {
   const l = sb.lingering ?? [];
-  return l.length ? ` (not free: the old agent host of ${l.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it)` : '';
+  const hosts = l.filter((x) => x.sessionId !== ANOTHER_PROJECT);
+  const why = [
+    ...(hosts.length ? [`the old agent host of ${hosts.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it`] : []),
+    // w11545: no process: another project's daemon on that computer has it, or is about to.
+    ...(hosts.length < l.length ? ['another project on this computer uses it, or is about to get it'] : []),
+    ...(sb.kept ? [sb.kept] : []),
+  ];
+  return why.length ? ` (not free: ${why.join('; ')})` : '';
 }
 
 /** The host guard's state for system_status. */

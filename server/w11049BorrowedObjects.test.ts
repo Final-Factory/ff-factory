@@ -237,7 +237,8 @@ test('w11049: the daemon gives every delete rule the same look', () => {
   assert.match(src, /sweepGitBashStray\([^\n]*this\.borrowers\)/);
   assert.match(src, /dropRetiredSlots\([^\n]*this\.borrowers\)/);
   assert.match(src, /new Borrowers\(\{ roots: \(\) => \[this\.cfg\.root, this\.sandboxRoot\(\), \.\.\.this\.agentTempRoots\(\), [^\n]*gitBashStrayRoot\(/);
-  assert.match(src, /await sweepClosedClones\(\{[\s\S]{0,4000}borrowers: this\.borrowers/);
+  assert.match(src, /sweepClosedClones\(\{[\s\S]{0,4000}borrowers: readsPlain\(this\.borrowers\)/);
+  assert.match(src, /packClosedTemp\(\{[\s\S]{0,4000}borrowers: readsPlain\(this\.borrowers\)/);
 });
 
 const stays = async (w: ReturnType<typeof place>, p: string, b: string) => {

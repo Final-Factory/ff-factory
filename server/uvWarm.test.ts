@@ -428,7 +428,7 @@ test('w8101 (r422 finding 1): the copy is its own process, run with the rights t
 test('w8101 (r422 findings 1 and 6): on macOS and Linux the copy and the prune run inside the workers\' fence or write lock', async () => {
   const { uvWriterArgv } = await import('../machine/sharedCaches.ts');
   const { SANDBOX_EXEC } = await import('./workerFence.ts');
-  const { FF_LANDLOCK } = await import('../machine/writeLock.ts');
+  const { FF_LANDLOCK, LOCK_PYTHON } = await import('../machine/writeLock.ts');
   const fence = { kind: 'seatbelt' as const, root: '/Users/u/ffw', home: '/Users/u', darwinTemp: '/private/var/folders/x/T', darwinCache: '/private/var/folders/x/C' };
   const mac = uvWriterArgv('darwin', { fence }, '/usr/local/bin/node', ['-e', 'x', 'a', 'b'], '/Users/u/ffw/cache/uv');
   assert.equal(mac.cmd, SANDBOX_EXEC);
@@ -436,7 +436,7 @@ test('w8101 (r422 findings 1 and 6): on macOS and Linux the copy and the prune r
   assert.match(mac.argv[1], /\/Users\/u\/ffw\/cache\/uv/, 'the cache is the one folder it adds');
   assert.deepEqual(mac.argv.slice(2), ['/usr/local/bin/node', '-e', 'x', 'a', 'b']);
   const lin = uvWriterArgv('linux', { linuxLock: ['--rw', '/home/u/ffw/sb'] }, '/usr/bin/uv', ['cache', 'prune'], '/home/u/ffw/cache/uv');
-  assert.deepEqual(lin, { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--', '/usr/bin/uv', 'cache', 'prune'] });
+  assert.deepEqual(lin, { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, '--rw', '/home/u/ffw/sb', '--', '/usr/bin/uv', 'cache', 'prune'] });
   // r423 M1, r424: no grant is added on Linux. ff-landlock.py opens one by path, so a folder above it a worker swapped for
   // a link moves it to the link's target (--rw at any part, --rw-nofollow above the last one). The workers' own lock
   // already opens every uv cache they write: checked here with the real lock arguments for each shared-lock setting.
@@ -586,11 +586,11 @@ test('w8101: the warm folder lock reads its answer past PowerShell\'s CLIXML pro
 
 test('w8101 (r425 sweep): cache/uv with the shared lock on runs as a worker locked before the switch would, never as the daemon (macOS, Linux)', async () => {
   const { uvSharedOnArgv } = await import('../machine/sharedCaches.ts');
-  const { FF_LANDLOCK } = await import('../machine/writeLock.ts');
+  const { FF_LANDLOCK, LOCK_PYTHON } = await import('../machine/writeLock.ts');
   const root = path.resolve('/home/u/ffw');
   const dir = path.join(root, 'cache', 'uv');
   // Linux: only /dev and <root>/cache, whole (a worker locked under off or warn writes all of it; <root> is closed to them).
-  assert.deepEqual(uvSharedOnArgv('linux', { linuxLock: ['--rw', '/x'] }, root, 'uv', ['cache', 'prune'], dir), { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', path.join(root, 'cache'), '--', 'uv', 'cache', 'prune'] });
+  assert.deepEqual(uvSharedOnArgv('linux', { linuxLock: ['--rw', '/x'] }, root, 'uv', ['cache', 'prune'], dir), { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', path.join(root, 'cache'), '--', 'uv', 'cache', 'prune'] });
   // macOS: the workers' fence with the shared lock's deny rules dropped (they would win over the grant) and the cache writable.
   const fence = { root: '/Users/u/ffw', home: '/Users/u', darwinTemp: '/var/folders/x/T', darwinCache: '/var/folders/x/C', sharedLocked: ['/Users/u/ffw/cache/uv'], sharedLockParents: ['/Users/u/ffw/cache'] } as unknown as Parameters<typeof uvSharedOnArgv>[1]['fence'];
   const mac = uvSharedOnArgv('darwin', { fence }, '/Users/u/ffw', 'uv', ['cache', 'prune'], '/Users/u/ffw/cache/uv');

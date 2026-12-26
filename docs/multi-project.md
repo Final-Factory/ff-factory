@@ -135,6 +135,7 @@ What B costs:
       },
       "github": { "login": "bryding", "token": "vault-ben-github" },   // §3.4: a vault entry's name, never a token
       "machines": { "m5": { "cap": 3, "reserve": 1 } },               // §5, §7
+      "requestNumbers": { "from": 200000, "to": 299999 },              // §3.5
       "createdBy": "ben", "createdAt": "2026-12-08T…"
     }
   ]
@@ -256,7 +257,8 @@ attachment is written, always hold. The table is what `on` gives:
 | **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
 | **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like), and no `FF_*` variable but the known ones: the daemon drops them. The sandbox root is always the child's own | As its parent |
 | **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
-| **What the daemon writes or deletes for a run** (its folder, attachments, seed files) | Refused when a link stands in the way, looked at right before. An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
+| **The daemon's own `git`**, and the `git` and `gh` of the guard in each agent's host (w11555) | Starts inside the fence, the look at a clone's config too, or does not start. So does a `git` asked for while the daemon is still making the fence at its start | Outside the fence, as its parent's |
+| **What the daemon and an agent's host change in folders the runs can write** (made, written, renamed, deleted) | Every such call is made by a small program inside the fence, or refused (w11555). An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
 | **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
 | **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh`, and those of the guard in each agent's host, use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
 
@@ -264,19 +266,76 @@ attachment is written, always hold. The table is what `on` gives:
   `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
   `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
   Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
-- **Why a full-profile child is not forced into the fence.** It shares its parent's root and owns the computer's game
-  sandboxes, so there is no smaller root to fence it to, and its standing agents watch that machine from outside. Its cell
-  is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
+- **A full-profile child uses the main daemon's fence** (w11579). It shares its parent's root and owns the computer's game
+  sandboxes, so there is no smaller root to fence it to: its sandbox workers get the fence the main daemon's own get, with the
+  same locks on the main clone, the shared caches, `players`, `seed` and `tools`. It starts none until the main daemon has said,
+  within the last 90 seconds and from a process that runs, that its fence is on, and until its own check of that fence passed; it
+  waits while that one is still being set up, and otherwise refuses them with the reason. Only the main daemon labels the shared
+  folders and makes caches in them; the project's daemon asks it for those of a new light folder. Its standing agents run
+  outside the fence, as the main daemon's do: they watch that machine. A computer whose main daemon has no fence starts no worker
+  of such a project, unless `"projectsWithoutWorkerFence": true` stands in its own `daemon.json`; no portal and no project can set
+  that. Which settings the child takes over, and why each other one is left out, is in `machine/childDaemons.ts` (`FULL_COPIED`,
+  `FULL_LEFT_OUT`); a test fails for a new setting in neither. Its cell is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
   profile to a project whose owner you would not trust with the computer.
 - **What this does not close.** Do not connect a computer to a project whose owner you would not trust with it until these are.
   - *Reads.* The write fence stops writes. Unless the read fence is enforced on the computer
     ([worker-root.md](worker-root.md)), a run can read what its user can: SSH keys, the OS keyring, and the `gh` login itself,
     by clearing the two variables above and asking `gh`.
-  - *The daemon's own work in worker folders.* The child daemon runs outside the fence, and runs `git` in clones its workers
-    write. `server/safeGit.ts` puts aside the programs a clone's config names, but a worker that writes one between that look
-    and the call has it run outside the fence. The gap is short, but a hostile project can try again until it wins. The looks
-    for links have the same gap.
-  - *Linux before 7.1.* Landlock there cannot keep a run from the user's `systemd` socket, which starts programs outside it.
+  - *A full-profile child, a parent daemon, and a light child whose fence rule only warns* still run `git` outside the fence.
+    `server/safeGit.ts` puts aside the programs a clone's config names, but one written between that look and the call runs as
+    the daemon.
+  - *What the daemon reads in a run's folder* goes through no fence, but for the two clean-ups below that keep or send what they
+    read (w11561). A link can show the daemon another file of the computer's user. What it changes there is fenced.
+  - *Programs and worker threads.* The guard below covers the daemon's and the agent hosts' own file calls, and those of their
+    two check threads, which get the fence with each piece of work. A program they start, or another thread of theirs, that
+    writes in a run's folder is outside it. The known ones are fenced, or off in a light child. A new program has to be
+    started through `launchedProgram`, and a new thread has to pass `fenceThread` to `serveChecks`, or it refuses the work.
+  - *Another run of the same project.* Its folders are open to the project's other runs on Windows, where they share one level,
+    and an agent host's `git` there reaches them too.
+  - *Modes, owners and times on Linux.* Landlock has no rule for `chmod`, `chown` and `utimes`: through a link they change a
+    file of the computer's user outside the fence. A run can do that by itself, so the daemon's calls add nothing.
+  - *Linux before 7.1 with `projectsWithoutSocketFence`*, below.
+- **How the daemon works in folders its workers write** (w11555). A look before the work, at a clone's config or for a planted
+  link, always leaves an instant in which a worker can change what was looked at. So the work itself runs where a worker's
+  trick gains nothing: inside the workers' fence. `setGitLauncher` (server/safeGit.ts) gives every `git` of the process one
+  launcher, and machine/childGit.ts makes it: `sandbox-exec` on macOS, `ff-landlock.py` on Linux, a Low copy of node on
+  Windows. An agent's host gets the launcher of its own run's fence, so on macOS and Linux its `git` reaches no
+  other run's folder. With no fence set up, the call is refused, never run outside it.
+  - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
+    (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
+    minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
+    `openSync` and `createWriteStream` are refused there, and said once in the log.
+  - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
+    whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
+    keeps the GitHub login it fetches with, which a run that is lent one has itself.
+  - *Why not a copy of the config:* `git` also reads attributes, `info/`, worktree and submodule settings and hooks from the
+    clone, and still writes through links in it. A copy would have to follow every one of them, in every version of `git`.
+  - *Why not open folder handles:* Node can work from one only on Linux (`/proc/self/fd`), not on macOS or Windows.
+  - *What it costs:* on Linux about 85 ms a `git` call (measured on biscuit, 40 calls: 86 ms against 1 ms), and a call that looks
+    at the config first pays it twice. A file call pays the start of the small node only when none is up.
+  - *The two clean-ups that save work first* (w11561), the rescue of commits from closed clones and the packing of closed temp
+    folders, read the closed worker's folder inside the fence too, so a link swapped in while they work shows them no more than a
+    run could read itself. What they read comes out through a pipe:
+    - *The archive* of a temp folder is written by the daemon to `<root>/tmp-daemon/closed-temp`, which no run can read. This
+      needs the read rules on and proven on the computer (`readFence` in `daemon.json`); without them the folder stays, and the log
+      says so once.
+    - *The commits* go as a `git` pack into a repository of the daemon's own that no run can write (`machine/ownPush.ts`). It has
+      no config, hook or link of the clone's, and only the push from there has the GitHub token. It asks origin which commits it
+      has; if origin has lost one that the clone counts on, the push fails and the clone stays. No bundle is made in its place.
+    - *Where they may go:* only to a private repository named in `closedCloneRepos` of `daemon.json` (`["owner/name"]`, none by
+      default). The clone's own config says where its origin is, so a run could otherwise name any repository the computer's login
+      can write. The list is the computer's, set by hand in its `daemon.json`, and holds for every project there: a run of one
+      project can have its commits pushed to another's listed repository, on a `rescue/` branch. And only while the daemon has that login: with `childGithubMode` `on` it has none, cannot tell that a repository is
+      private, and pushes nothing. A clone that is not pushed stays until the packing takes its folder.
+    - *What stays open:* a run that began before the read rules were on, or one after they were turned off, can read the archives
+      (on macOS and Linux; on Windows the rule is on the folder). Archives made before, in `<root>/backups/closed-temp`, are not moved.
+  - *What a light child does without:* setting closed test repositories aside, FFU slots and their ports, per-sandbox copies of the
+    tool caches, a cargo cache filled from the user's own, the Unity bridge, packed game players and timed runs.
+- **Linux before 7.1** (Landlock ABI 9). Landlock there cannot keep a run from the user's `systemd` socket, which starts
+  programs outside the fence. With `childFenceMode` `on`, a light child on such a kernel starts no run and no `git`, and says
+  why on the computer's page; with `warn` its log says that it would. To accept the gap for every project on that computer, set
+  `"projectsWithoutSocketFence": true` in its own `daemon.json` and restart its daemon; no portal and no project can set it.
+  On 2026-12-26 biscuit (7.0) was the only Linux computer connected, and it ran no project's daemon.
 - **Side effects.** A run inherits the emptied list of credential helpers, so a helper named in its repository's own config is
   not asked either (one given with `git -c` is). The folder a run without a sandbox gets (`own-<name>`) stays after it ends.
 
@@ -307,6 +366,7 @@ The hub sends each cell, over the internal channel (§4.5):
 - **The census** (§6). The other projects show only as counts.
 - **The settings the hub owns:** the GitHub identity (§3.4), `basePath` (`/p/<id>`) and `publicUrl`
   (`<hub URL>/p/<id>`).
+- **The numbers its requests get** (§3.5).
 - **A per-cell secret** for the signed identity (§4.2). The hub keeps its copy in `/srv/fff/secrets/cells/<id>`; the
   cell's copy is `<cell dir>/secrets/hub-secret`, mode 0600, owned by the cell's account.
 
@@ -326,6 +386,26 @@ The hub sends each cell, over the internal channel (§4.5):
 - Only the admin changes `github`, on the Projects page. The hub sends it to the cell over `/internal/project`. When it
   is saved, the cell checks that the token answers GitHub's `GET /user` with that login, and says so if not. Every
   change is logged with who made it.
+
+### 3.5 Request numbers (w11590)
+
+No two portals hand out the same new request number (server/requestNumbers.ts, server/portalNumbers.ts).
+
+- **Each project with a portal of its own has a block of 100,000 numbers**, `requestNumbers` in its record (§3.1): the first
+  free one over every number the main portal has used, so the first is w100000 to w199999. An archived project keeps its
+  block. The main portal takes every other number and steps over the blocks.
+- **When it is given:** when a project is added; when the hub starts, to a project that has none; and by
+  `fffctl migrate-h4`, which starts Final Factory's counter there. A rollback goes on after the highest number used.
+- **How the cell learns it:** with its settings (`PUT /internal/project`), kept in `cell-project.json`. It counts on in its
+  block from then, and answers the highest number it had used before (`usedBefore`). The hub notes that once and goes on
+  above it. A cell that has not answered yet still counts as it did, so a project's numbers are its own from the first
+  answer on, within about 15 seconds of both running this release (the hub sends the settings again until it answers).
+- **Requests filed before keep their numbers.** Between Final Factory's move and this change both portals counted on from
+  the same number, so one id there can name two requests. The record's `both` (`above`, `upTo`) says which, and `read_work`
+  of such a request says whose it is and to check the title.
+- **An id of another portal:** the tools that take a request id say which portal it belongs to. A project other than Final
+  Factory is told by its numbers, not its name, since who asks may hold no grant to it (§3.2).
+- A project that uses up its block files no more requests until the admin changes its `requestNumbers`.
 
 ## 4. Where permissions are enforced
 
@@ -492,7 +572,7 @@ run different releases for a while (§4.7).
 | Call | Purpose |
 |---|---|
 | `PUT /internal/people` | the people with a grant here, with their roles |
-| `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode` |
+| `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode`, and `machines`, where each computer stands with the project (`connected`, `queued` or `leaving`; w11545) |
 | `PUT /internal/claude` | the Claude entries its owners lend it from the hub's vault, by their choice (w8926, [vault.md §17](vault.md#17-claude-sign-ins-lent-from-the-main-portal-to-project-cells-w8926)) |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
@@ -657,6 +737,12 @@ the project archived at the hub.
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor
   (`scripts/supervise.ps1`) starts it again.
+- **A cell with no computers (w11545).** A cell keeps a record of every computer it ever knew, so one the hub has not
+  connected to the project used to show there only as offline. The settings push now carries `machines`; the cell notes it on
+  each record (`Machine.projectLink`, `shared/projectLink.ts`), and its list_machines, its refusals and the computer's page say
+  "not connected to this project yet", "waiting to be connected" or "being disconnected". The hub
+  (`server/noComputersAlert.ts`) tells the project's owners and the admins once when a project has had no connected computer for
+  15 minutes, and once when it has one again; what it told is in `data/no-computers.json`.
 - **An owner starts a stopped cell (w11544).** The down message says so in plain words: "Start the <id> project's portal." The
   owner's orchestrator calls `ops_worker` `cell_start` ([ops-worker.md](ops-worker.md#starting-a-projects-stopped-portal-w11544)),
   which ends in a `start` request here. `fff-cell start <id>` takes only a cell that exists, is recorded active and is failed or
@@ -706,6 +792,19 @@ the project archived at the hub.
   build, and an uninstall of a single cell (the host's uninstall removes the whole VM).
 
 ### 4.8 What a cell does not run (F6)
+
+**Whose CI (w11565).** One portal looks after the CI of ffu and FinalFactory (the CI queue, the trunk watch, mass merges):
+Final Factory's cell, or the one portal of an install that has no such cell (`ownsGameCi`, server/config.ts). The main
+portal beside that cell, another project's cell and another project's own portal do not poll them. Polling was not harmless:
+the trunk watch acts on what it reads, so two portals would each have filed a red trunk's fix.
+
+**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good refresh for an hour
+(the fetch failed, or HEAD could not move), and once when it works again (`BaseFetchAlert`, server/baseRefresh.ts; kept in
+`<dataDir>/base-fetch.json`). A cell whose clone is its own (`base/` beside its `data/`) does not stop at modified files:
+it keeps them, staged and not, as a commit under `refs/ff-saved/<time>-<commit>` in that clone, logs the ref, puts them
+back and moves HEAD. `git -C <base> show <ref>` reads one; nothing deletes them. Anywhere else modified files hold HEAD, since
+a person may be working there. Final Factory's cell needed it: the move copied the clone with `fs.cpSync`, which makes
+relative links absolute, so git read `AGENTS.md` as modified and HEAD never moved. The move now copies links as they are.
 
 One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
 that none of the "off" rows runs.
@@ -842,6 +941,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     `machines` in projects.json.
   - Unassign sends `project_unassign` and asks the cell to revoke. If the cell does not answer, the unassign is still
     recorded, and the answer carries a warning.
+  - **A full-profile share is let go in two steps (w11545).** The hub marks it `leaving`, keeps its credential, and sends
+    `project_unassign`. The computer starts nothing more of the project, waits until its workers' turns have ended (a job an
+    idle worker left running gets up to an hour, and a portal that is away up to 15 minutes to take their last words), stops the
+    child, takes the game sandboxes back and answers `project_unassigned`; only then does the hub revoke and forget it. An
+    offline computer is asked at its next hello (`project_sync` leaves the share out). Assigning it again meanwhile takes
+    the mark away. The admin asking a second time, of a computer that is offline or whose program is too old to answer,
+    ends it at once.
   - Archiving a project unassigns its machines' children. Bringing it back needs a new assign.
   - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects. A child whose
     project is not listed stops.
@@ -850,6 +956,9 @@ the page used to show a login form for it, a second sign-in that could not work.
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
   output goes to `<child root>/logs/daemon.log`. Past 50 MB, the log is moved aside at the child's next start. Its stdin is a pipe, and the child quits when
   the pipe closes, so it cannot outlive its parent.
+  - `children.json` is saved before anything acts on it, with a copy beside it (`children.json.last`) read when the first cannot be.
+    With neither readable the computer does not guess who owns its folders: it cleans up nothing, refuses to assign and unassign,
+    and reads again until one is.
   - A child that exits is restarted with backoff. A new credential restarts it at once.
   - The parent's own start (after an update, say) starts its children again on the new code.
   - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin
@@ -883,6 +992,24 @@ Departures from the plan above:
 - **Machine-wide jobs are the parent's alone.** The child's leftover reaper, clean-up, tray, runner and bench-quiet are
   off, so a child's orphaned processes are not reaped yet. Its plugins and Claude login are what a fresh daemon gets;
   nothing of the parent's is copied.
+- **The CI runners are always the parent's (w11583),** a full-profile child's computer included: the two share one worker
+  root, so both would find the same runners. The parent alone writes each runner's `.ff-compile-cache.env`, temp folder, hook
+  copy, start entry and priority; pauses, holds, moves, heals, scales and starts them; keeps their state files in the root
+  (`tmp-daemon/ci-load-gate.json`, `daemon/bench.queue/runners.json`, `quiet.json` and its lock); and sweeps the shared FFU
+  slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
+  `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
+  gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
+- **The limits of one computer count both daemons (w11584)** where a full-profile child shares the parent's root. Each daemon
+  keeps its own queue of Unity starts and says in its `shared-root-facts.json` who waits there for memory, which slots it
+  granted whose Unity has not shown yet, and its portal's bench marks (machine/sharedRoot.ts, machine/sharedLimits.test.ts):
+  - New builds wait behind the longest memory wait of either queue. Only the parent holds builds, the project's workers' too.
+  - A Unity slot the other daemon granted counts before its process shows; running ones are counted from the process list.
+  - The memory a Unity still grows into is claimed once, by the parent. The child claims only the starts it promises.
+  - `bench.queue/priorities.json` is made of both portals' marks; a work bar either portal sets holds.
+  - A bench ticket's number is one holder's, and a daemon leaves the other's `closed.json` marks and `person.json` alone.
+
+  Still per daemon: the order of the two Unity queues, closing an idle editor for a higher priority, and whether a person's
+  game holds the work (`machines.personPlay`). Two starts granted in the same second can still miss each other.
 - **A parent without a root install refuses children.** It says so to the hub in `project_rollout`.
 - **A failed rollout is told to the hub's admin only.** The cell is not told. It sees the machine offline.
 
@@ -1264,10 +1391,12 @@ are Final Factory's, and every portal right is a Final Factory grant. Each step 
   - *What it keeps.* The split's own backup says what each side was given, so a change, a deletion and growth on both sides are told apart in every file. An id both sides gave out stays the hub's; the cell's request or report gets the next free number, in every file of the cell's that names it, and its log says which id it had. Spend is added up from what each side was given. Where both sides changed one value, the newer record's stands, the field is named, and the replaced file is kept in `/srv/fff/.h4-join-<time>/old`.
   - *When it refuses, changing nothing:* a portal is running; the split's marker or its backup (`data/backups/h4-*`) is gone; a file is missing or unreadable; a computer is still assigned to the Final Factory project; an old id is in both ledgers; the joined `state.json` would not load.
   - *A run cut off at any point* is taken back by the next one, which starts over. A rollback that fails puts config/ and data/ back from its snapshot, and the join's journal takes back what it wrote in `home/`, `agents/`, `review/` and `secrets/`.
-  - *Rehearse* (both portals keep running; nothing live is written; disk writes capped at `H4_COPY_WRITE_MBPS`): `sudo fffctl migrate-h4 rehearse-rollback`. It prints counts, `renumbered`, `conflicts`, `leftInCell` and PASS or FAIL, never contents. It does not copy attachments, `agents/`, `review/`, the Antigravity home or clean-up logs, so conflicts there show only in the real run.
+  - *Rehearse* (both portals keep running; nothing live is written; disk writes capped at `H4_COPY_WRITE_MBPS`, memory at 3 GB): `sudo fffctl migrate-h4 rehearse-rollback`. It prints counts, `renumbered`, `conflicts`, `leftInCell` and PASS or FAIL, never contents. It does not copy attachments, `agents/`, `review/`, the Antigravity home or clean-up logs, so conflicts there show only in the real run.
   - *The main portal's reports* (w11551): the split of 2026-12-25 sent every report to the cell. `sudo fffctl migrate-h4 check-reports` counts what would come back and writes nothing. `sudo fffctl migrate-h4 restore-reports --by <login>` (an owner's decision) copies back the reports from before the split whose request was the portal's (by title when the ledger no longer keeps the request), while both portals run; they show after the portal's next start. It never writes over a report the hub has, and the cell keeps its copies, which the join counts as the same report. Undo: delete the folders named in `/srv/fff/data/h4-reports-restored.json` from `/srv/fff/data/reports`.
-  - *Final Factory's chat pictures and attachments* (w11564): the split of 2026-12-25 left them in the main portal; a later split copies them, counts them in its report and leaves the main portal's copies. `sudo fffctl migrate-h4 check-files` counts what Final Factory's chats, requests and reports name (in its portal, to copy, the main portal's own, nowhere), shows both portals' clean-up days, and writes nothing; `--missing` names what is nowhere. `recent` counts the files an open request, a waiting card or a message of the last 30 days names, and how many of those are nowhere; older ones are left to expire. Before copying, see that the main portal's clean-up keeps them (`hostGuard.cleanup.mediaDays` 0, `attachments.retentionDays` 3650) until the copy is checked; `copy-files` has Final Factory's running portal set the same two itself, records what they were in `data/h4-keep-settings.json`, and copies nothing when the portal does not answer in 90 seconds. `sudo fffctl migrate-h4 copy-files --by <login>` (an owner's decision) copies them while both portals run: each file is checked by its SHA-256, nothing in the cell is written over, 2 GB of disk stays free, and a second run does what is left. Pictures show at once; the cell takes the attachments in from `data/attachments/import/` within a minute. The main portal's own files are not copied, nor packed game players. Files from a backup or a snapshot go into `/srv/fff/data/h4-recovered/{uploads,attachments}` first (laid out as in `data/`, with that backup's `attachments/index.json`), and are used where the main portal has none. Undo: `sudo fffctl migrate-h4 undo-copy-files --by <login>` deletes the copies `data/h4-files-copied.json` in the cell lists and that are unchanged, and puts the two settings back unless somebody changed them since. A rollback's join counts a file both sides have as one.
-  - *Before:* unassign every computer from Final Factory on its project page (its agents there end), and let agents finish: a restart ends turns that run in the portal.
+  - *Final Factory's chat pictures and attachments* (w11564): the split of 2026-12-25 left them in the main portal; a later split copies them, counts them in its report and leaves the main portal's copies. `sudo fffctl migrate-h4 check-files` counts what Final Factory's chats, requests and reports name (in its portal, to copy, the main portal's own, nowhere), shows both portals' clean-up days, and writes nothing; `--missing` names what is nowhere, says which request (its status, and the field), waiting card (its date) or chat names each recent one, so that a stale card shows as one, and lists under `copiesInReview` the missing attachments whose id is in the name of a file in either portal's `review` folder. `recent` counts the files an open request, a waiting card or a message of the last 30 days names, and how many of those are nowhere; older ones are left to expire. Before copying, see that the main portal's clean-up keeps them (`hostGuard.cleanup.mediaDays` 0, `attachments.retentionDays` 3650) until the copy is checked; `copy-files` has Final Factory's running portal set the same two itself, records what they were in `data/h4-keep-settings.json`, and copies nothing when the portal does not answer in 90 seconds. `sudo fffctl migrate-h4 copy-files --by <login>` (an owner's decision) copies them while both portals run: each file is checked by its SHA-256, nothing in the cell is written over, 2 GB of disk stays free, and a second run does what is left. Pictures show at once; the cell takes the attachments in from `data/attachments/import/` within a minute. The main portal's own files are not copied, nor packed game players. Files from a backup or a snapshot go into `/srv/fff/data/h4-recovered/{uploads,attachments}` first (laid out as in `data/`, with that backup's `attachments/index.json`), and are used where the main portal has none. Undo: `sudo fffctl migrate-h4 undo-copy-files --by <login>` deletes the copies `data/h4-files-copied.json` in the cell lists and that are unchanged, and puts the two settings back unless somebody changed them since. It leaves a copy the main portal has no original of any more. A rollback's join counts a file both sides have as one, and brings back what only the cell has. Once the copy is checked, `sudo fffctl migrate-h4 free-originals` counts the main portal's originals of those copies, reads both files of each and compares their SHA-256, says how many bytes would be freed and what stays and why (`kept`: the cell has no such file or another one, the session is not Final Factory's alone, the main portal's data names it), and writes nothing. `free-originals --apply --by <login>` (an owner's decision) deletes them, each checked again just before, while both portals run; the attachments' files go with the main portal's next hourly clean-up. Its own clean-up would keep them: it never expires what is older than the split. These and the two reports commands run in a scope of their own, capped at 1 GB of memory and `H4_COPY_WRITE_MBPS`, so one that needs more ends alone and says so; a copy cut off at any point is finished by running it again.
+  - *The computers* (w11545): the split of 2026-12-25 left Final Factory with none, and said it was complete. Now `dry-run` and `apply` refuse until every computer the project has is named: `--computers beast=12/6,lothlaptop=out` (ID=AGENTS/KEPT: at most 12 agents, 6 of them kept for Final Factory; `out` leaves it with the main portal; `none` for all of them). The split records the named ones as queued with the full profile, and the portal connects each at its next hello, under the same refusals as an assignment by hand (`server/projectAssign.ts`); its holds and limits are the machine's own and do not move. The result says `"complete": false` until each has connected, and `fffctl migrate-h4 status` checks again each time and names the ones missing and why (`computers now: …`). See `docs/two-portals-first-connection.md` before the first one connects.
+  - *Standing agents' notes* (w11545): an agent that moved starts in the project daemon's own `agents/<id>`. Before its first run there, `machine/movedNotes.ts` copies the plain files (up to 1 MB each) of its folder with the computer's main daemon and logs what it left; that folder is not changed. A copy that fails fails that run, so blank notes never take the old ones' place.
+  - *Before:* unassign every connected computer from Final Factory on its project page (its agents there end; one that is only queued goes with the rollback), and let agents finish: a restart ends turns that run in the portal.
   - *Roll back* (Ben): `sudo fffctl migrate-h4 rollback --no-wait --by ben`. It joins copies first and stops nothing if that refuses; then it stops both portals, joins, checks the vault and starts the portal. Follow it with `sudo fffctl migrate-h4 status`.
   - *Check afterwards:* `sudo fffctl migrate-h4 status` says `"ok": true` and gives `downtimeSec`; `sudo fffctl status` is healthy; `sudo journalctl -u fff-migrate-h4.service --since today` has the counts, the renumbered ids and the conflicts. In the portal: a request from each side since the split, a renumbered one, the reports list, today's spend, the vault, and FFBox on.
   - *What it cannot do:* branch names, transcripts and pull request texts keep the old number (`Request: w11540` in a merged PR now names the hub's request); a cell text that named the hub's request by a colliding id is read as the cell's own. Working folders and sign-ins of the cell stay in `/srv/fff/projects/final-factory`. That folder and `/srv/fff/.h4-join-*` are deleted by hand once nobody misses anything.

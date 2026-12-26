@@ -1540,7 +1540,8 @@ signalable from a locked worker. Now:
 - `--deny-unix $XDG_RUNTIME_DIR/bus` and `.../systemd` (`writeLockArgs`) refuse `connect()` to the user bus and the
   systemd user manager's sockets with `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, so `systemd-run --user` and `systemctl --user`
   cannot reach it. That right is **ABI 9 (Linux 7.1)**: on biscuit's 7.0 kernel (ABI 8) the option is a no-op that says
-  so on stderr, and the escape stays open until the kernel is 7.1 or newer. seccomp cannot tell one socket path from
+  so on stderr, and the escape stays open until the kernel is 7.1 or newer. (A project's light child daemon with
+  `childFenceMode` `on` therefore starts nothing there: docs/multi-project.md §3.2.) seccomp cannot tell one socket path from
   another, and a mount namespace to hide the socket is refused here (Ubuntu's `apparmor_restrict_unprivileged_userns`,
   above). Other pathname sockets stay reachable: the rule grants each sibling of the denied paths and of their parents
   (`/`, `/run`, `/run/user`, `/run/user/<uid>`), like `--except`, so a socket an outside server makes later directly in
@@ -1741,7 +1742,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
       program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
       linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
-    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+    - **Never under `sharedLock` `"on"`**, nor in a run where a new sandbox holds an asked "on" to "warn" (w11579). Its fence (lockIn.ts) requires the seed's files to have one link each, since a
       link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
       clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
       everywhere (default on; Linux only).
@@ -1958,7 +1959,9 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   tree, as `switch_branch` judges it (`switchHold`: a `unity-slot run` holding slots for it, a batchmode Unity with its
   project open, a night running in it). The holds are read once per tick (`idleForRefresh`, machine/slotCaches.ts); a read
   that fails or takes over 90 s counts every sandbox busy (review w6281), and a tick whose sandbox list takes over 120 s
-  gives up until the next one, so a hung read never stops later refreshes. A first clone is made idle or not (its folder is
+  gives up until the next one, so a hung read never stops later refreshes. Idle is asked again right before each cache is
+  swapped (w11580): the copy takes minutes on a disk without block clones, and a worker of this daemon or of a project's
+  that started, or is starting, meanwhile keeps the cache it has; the copy is dropped. A first clone is made idle or not (its folder is
   renamed in and named only in the next run's environment).
 - **Light agent folders get their clones too** (w6393): `agent1`, `agent2`, ... are in the tick's list beside the game
   sandboxes, and a light folder's create makes its clones before it answers (`SlotCaches.ensure`, `lightClones` in

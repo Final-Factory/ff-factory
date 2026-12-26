@@ -16,7 +16,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
+import { gitFenceSync, type GitLaunch, gitStart, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
@@ -776,9 +776,10 @@ export const realPrDeps: PrDeps = {
       return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
     }
     // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, {}) : { args };
+    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string; launch?: GitLaunch } = isGit(cmd) ? gitFenceSync(args, {}) : { args };
     if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
-    const r = spawnSync(cmd, f.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
+    const g = isGit(cmd) ? gitStart(f, f.args, cmd) : { cmd, args: f.args };
+    const r = spawnSync(g.cmd, g.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
   },
   write: (s) => void process.stdout.write(s),

@@ -65,6 +65,8 @@ function makePortal(t: { after: (fn: () => void | Promise<void>) => void }, opts
     agents.close();
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 60));
+    // a background save still running writes into the folder being removed (ENOTEMPTY on CI, w11591)
+    await store.saved();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return { dir, cfg, store, sessions, agents, o };

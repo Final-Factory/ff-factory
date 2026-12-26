@@ -110,9 +110,10 @@ async function openPart(part: string, append: boolean): Promise<fs.WriteStream> 
 /**
  * fetchAttachment for a folder a run can change meanwhile (w11548): the portal decides how long a download takes, so the bytes
  * go to `stage`, a folder only this daemon writes, and `place` (which looks for links) is asked again once they are all there.
+ * `put` writes it instead: inside the run's fence (w11555), so a link planted after that look leads nowhere the run could not write.
  * A copy, not a move: the file then has the permissions of the folder it lands in (a Low worker's on Windows).
  */
-export async function fetchThrough(portalUrl: string, token: string, ref: AttachmentRef, stage: string, place: () => Promise<string>, o: FetchOptions = {}): Promise<string> {
+export async function fetchThrough(portalUrl: string, token: string, ref: AttachmentRef, stage: string, place: () => Promise<string>, o: FetchOptions = {}, put?: (from: string, to: string) => Promise<boolean>): Promise<string> {
   const there = await place();
   const st = await fs.promises.lstat(there).catch(() => undefined);
   if (st?.isFile() && st.size === ref.size && (await sha256File(there)) === ref.sha256) return there;
@@ -127,6 +128,7 @@ export async function fetchThrough(portalUrl: string, token: string, ref: Attach
     const got = path.join(tmp, 'file');
     await fetchAttachment(portalUrl, token, ref, got, o);
     const dest = await place();
+    if (await put?.(got, dest)) return dest;
     await fs.promises.rm(dest, { force: true });
     await fs.promises.copyFile(got, dest, fs.constants.COPYFILE_EXCL);
     return dest;

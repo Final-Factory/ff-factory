@@ -230,6 +230,8 @@ export interface LinkUpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
+  /** w11589, Windows: daemon.json `sandboxRootLock`: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Unset: carried. A daemon that predates it ignores it. */
+  sandboxRootLock?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json `helperHeal`, off, warn or on (the default): on, every update takes the installer's helper steps and an unattended one that finds the Windows computer off the baseline (firewall rules, slot config, the portal's key) asks one administrator prompt on its desktop; warn reports only and updates keep to what root.json remembers; off also says nothing; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */
@@ -375,7 +377,9 @@ export type ToDaemon =
   /** sessionId: whose image, so its own temp folder counts too (older daemons ignore it). */
   | { type: 'fs'; id: string; op: 'read'; path: string; sessionId?: string }
   | { type: 'fs'; id: string; op: 'list'; dirs?: string[] }
-  | { type: 'stop' | 'remove'; sessionId: string }
+  | { type: 'stop'; sessionId: string }
+  /** `split` (w11563, no bump): some of its requests are in another portal, so what it left there is not ended. */
+  | { type: 'remove'; sessionId: string; split?: boolean }
   /** Interrupt an agent's turn; with an id, answered by interrupt_result (w3673: a daemon before it answers nothing). */
   | { type: 'interrupt'; sessionId: string; id?: string }
   /**
@@ -429,6 +433,11 @@ export type ToDaemon =
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
    */
   | { type: 'runner_hold'; why: string | null }
+  /**
+   * w11545: a person's hold on new agents here (a drain of any scope, or config placement.hold), or null. The portal holds
+   * its own agents by itself; the daemon holds the starts of the other portals' daemons on this computer (childAdmission.ts).
+   */
+  | { type: 'agents_hold'; why: string | null; until?: string }
   /** w9551: the ci_runners setting's plan for this machine's CI runners (shared/ciRunnerCounts.ts planRunners). */
   | { type: 'ci_runner_plan'; plan: CiRunnerPlan }
   /**
@@ -723,6 +732,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w11545: a project_unassign is carried out: nothing of the project runs here, and its credential can go. */
+  | { type: 'project_unassigned'; project: string }
   /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
   | { type: 'cell_secret_saved'; project: string; ok: boolean; file?: string; why?: string }
   /** w7002: its machine config report again (as the hello's info.machineConfig), once its trust check is done; w7038: and when it changed since the last one sent. */
@@ -769,7 +780,7 @@ export type FromDaemon =
   /** The daemon's own Unity watch: a hang or crash noticed, an automatic restart, the budget spent. */
   | { type: 'unity_event'; text: string; restarted: boolean; sandbox?: string }
   /** Every sandbox of the machine, whenever one changes (protocol 5): a full snapshot, at most maxSandboxes entries. */
-  | { type: 'sandboxes'; list: DaemonSandbox[]; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
+  | { type: 'sandboxes'; list: DaemonSandbox[]; /** w11545: the project whose daemon on this machine has its game sandboxes now, so none is listed. */ handedOver?: string; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
   | { type: 'sandbox_result'; id: string; ok: boolean; text: string; /** w11377: loose files outside any repository in a refused finished-worker light-folder delete. An older portal ignores it. */ looseFiles?: LooseFileHash[]; /** w11377: true when those hashed loose files are the only reason the folder was kept. */ onlyLoose?: boolean }
   /** The sandbox pool did something the orchestrator should hear of (the disk guard, an idle editor stopped). */
   | { type: 'sandbox_event'; text: string; sandbox?: string; checkpoint?: boolean }

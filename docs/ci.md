@@ -170,6 +170,10 @@ Known causes, so a future failure can be named at once:
 
   The coverage merge at the end is not the cost: 3-5 s a shard (measured, same run). Node's compile cache
   (`NODE_COMPILE_CACHE`) saved 14% CPU on 59 files, but line coverage read 52.5% instead of 54.5%, so it is not used.
+  What is used instead is `scripts/stripCache.ts` (`FF_STRIP_CACHE`): every test file is a process of its own, and one that
+  loads the portal's code strips the types of about 640 files; a shard now does that once and the others read the result.
+  50 short test files took 25 s of CPU instead of 40 s, with the same coverage but for the noise between two runs
+  (measured). The text must be the one node makes itself, `sourceURL` line included, or the merge counts every line as run.
   Look at the slowest files first: `liveIdleDaemon` waited for two 30 s ticks (62 s, 7 s with the tick called), and
   `prepush` ran shellcheck over every script twice (measured).
   A file that alone takes most of a shard is split by topic, since node shards whole files (w5826): orchestrators.test.ts

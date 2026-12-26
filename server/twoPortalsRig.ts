@@ -164,6 +164,8 @@ export class Rig {
         maxEventsFile: null,
         tray: false,
         agentHosts: false,
+        // These tests are of the two portals; the fence has its own (machine/projectFence.test.ts).
+        projectsWithoutWorkerFence: true,
         ...o.config,
       }),
     );
@@ -346,7 +348,7 @@ export class Rig {
   async worker(side: Side, o: { sandbox?: string; long?: boolean; start?: boolean } = {}): Promise<Worker> {
     const p = this.portal(side);
     // A standing worker's folder is no clean-up rule's subject.
-    const cwd = o.sandbox ? path.join(this.root, 'sandboxes', ...(/^agent\d/.test(o.sandbox) ? ['agent-work'] : []), o.sandbox) : path.join(this.scratch, 'standing');
+    const cwd = o.sandbox ? path.join(this.root, 'sandboxes', ...(/^agent\d/.test(o.sandbox) ? ['agent-work'] : []), o.sandbox) : path.join(this.scratch, 'home', '.ff-factory', 'agents', 'standing');
     fs.mkdirSync(cwd, { recursive: true });
     const h = p.mm.createSession(MACHINE, { kind: o.sandbox ? 'worker' : 'standing', title: 'a made-up worker', permissionMode: 'default', ...(o.sandbox ? { sandbox: o.sandbox } : {}) });
     const id = h.info.id;

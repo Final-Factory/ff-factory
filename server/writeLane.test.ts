@@ -10,6 +10,8 @@ import { FILE_WRITES, overlap } from './fileWriteOps.ts';
 import { WriteLane, withPending } from './writeLane.ts';
 
 const here = (f: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, f)).href);
+/** Shorter than the portal's 10 s each, so a test that waits one out takes seconds. */
+const SHORT = { refusedMs: 2500, startMs: 1500 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function folder(t: TestContext) {
@@ -22,7 +24,7 @@ function folder(t: TestContext) {
  * The write thread on a disk of the test's: while `<dir>/stall` exists every step waits; the step that finds `<dir>/die` ends the
  * thread, `half` of its lines written; one that finds `<dir>/refuse` fails. `<dir>/ran` lists the steps that ran.
  */
-function laneOn(t: TestContext, d: string) {
+function laneOn(t: TestContext, d: string, limits?: ConstructorParameters<typeof WriteLane>[1]) {
   const thread = path.join(d, 'thread.mjs');
   fs.writeFileSync(thread, `
 import fs from 'node:fs';
@@ -57,7 +59,7 @@ const steps = Object.fromEntries(Object.entries(FILE_WRITES).map(([op, run]) => 
 }]));
 serveChecks(steps);
 `);
-  const lane = new WriteLane(pathToFileURL(thread));
+  const lane = new WriteLane(pathToFileURL(thread), limits);
   lane.offLoop();
   t.after(() => lane.stopForTests());
   return lane;
@@ -195,7 +197,7 @@ test('w11167: while the disk refuses a file: its readers go on, a stop names it,
 
 test('w11167: a reader of lines that wait behind refused ones goes on, and a stop gives them up as soon as the refused ones', { timeout: 60_000 }, async (t) => {
   const d = folder(t);
-  const lane = laneOn(t, d);
+  const lane = laneOn(t, d, SHORT);
   const log = path.join(d, 'log.jsonl');
   flag(d, 'refuse-all');
   void lane.appendLines(log, '1\n');
@@ -203,8 +205,8 @@ test('w11167: a reader of lines that wait behind refused ones goes on, and a sto
   void lane.appendLines(log, '2\n'); // waits behind it
   await lane.landed(log);
   const t0 = performance.now();
-  assert.equal(lane.settleSync(50_000), false);
-  assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
+  assert.equal(lane.settleSync(40_000), false);
+  assert.ok(performance.now() - t0 < 30_000, 'not the whole limit');
   clear(d, 'refuse-all');
   await lane.idle();
   assert.equal(text(log), '1\n2\n');
@@ -212,7 +214,7 @@ test('w11167: a reader of lines that wait behind refused ones goes on, and a sto
 
 test('w11167: files that stay refused, each try slow, keep no other write from the disk at a stop', { timeout: 60_000 }, async (t) => {
   const d = folder(t);
-  const lane = laneOn(t, d);
+  const lane = laneOn(t, d, SHORT);
   for (const name of ['1.png', '2.png']) {
     const f = path.join(d, name);
     fs.mkdirSync(path.join(f, 'x'), { recursive: true }); // a folder where the image should go
@@ -221,14 +223,14 @@ test('w11167: files that stay refused, each try slow, keep no other write from t
   const good = path.join(d, 'state.json');
   void lane.write(good, '{}');
   const t0 = performance.now();
-  assert.equal(lane.settleSync(50_000), false);
-  assert.ok(performance.now() - t0 < 40_000, 'not the whole limit');
+  assert.equal(lane.settleSync(40_000), false);
+  assert.ok(performance.now() - t0 < 30_000, 'not the whole limit');
   assert.equal(text(good), '{}');
   // The lane still takes work. Not a path below 1.png: its image is tried again and lands as a file once the folder is gone (ENOTDIR).
   await lane.remove(good);
   assert.ok(!fs.existsSync(good));
   for (const name of ['1.png', '2.png']) fs.rmSync(path.join(d, name), { recursive: true });
-  await lane.idle();
+  assert.ok(lane.settleSync(40_000)); // not idle(): their next try may be 30 s away by now, and a stop tries at once
 });
 
 test('w11315: a file to remove whose folder is a file by now is gone already, and the files beside it still go', async (t) => {
@@ -252,13 +254,13 @@ const { serveChecks } = await import(${here('checkLane.ts')});
 let tries = 0;
 serveChecks({ appendLines: (...a) => {
   if (++tries <= 2) {
-    if (tries === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_000);
+    if (tries === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${SHORT.refusedMs + 1000});
     throw Object.assign(new Error('busy'), { code: 'EBUSY' });
   }
   return FILE_WRITES.appendLines(...a);
 } });
 `);
-  const lane = new WriteLane(pathToFileURL(thread));
+  const lane = new WriteLane(pathToFileURL(thread), SHORT);
   lane.offLoop();
   t.after(() => lane.stopForTests());
   const log = path.join(d, 'log.jsonl');
@@ -303,7 +305,7 @@ test('w11167: a stop waits once for a thread that never starts, not once a file'
   const d = folder(t);
   const never = path.join(d, 'never.mjs');
   fs.writeFileSync(never, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n');
-  const lane = new WriteLane(pathToFileURL(never));
+  const lane = new WriteLane(pathToFileURL(never), SHORT);
   lane.offLoop();
   t.after(() => lane.stopForTests());
   const files = [1, 2, 3, 4, 5].map((i) => path.join(d, `${i}.json`));
@@ -340,7 +342,7 @@ await import(${here('checkLane.ts')}).then((m) => m.serveChecks({ appendLines: (
   console.error = () => {};
   t.after(() => (console.error = err));
   for (const thread of [dies, path.join(d, 'missing.mjs')]) {
-    const lane = new WriteLane(pathToFileURL(thread));
+    const lane = new WriteLane(pathToFileURL(thread), SHORT);
     lane.offLoop();
     const log = path.join(d, `${path.basename(thread)}.jsonl`);
     const lines = lane.appendLines(log, '1\n');

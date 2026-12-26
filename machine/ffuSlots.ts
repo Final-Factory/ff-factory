@@ -74,7 +74,7 @@ import { heavyBarReader } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -442,9 +442,22 @@ export function readSlotStateStrict(root: string): FfuSlotState {
   return slotStateOf(text);
 }
 
+/** w11563: no file is no slot held; one that cannot be read throws, since a take that read it as empty would give away every slot. */
+export function readSlotsOrNone(root: string): FfuSlotState {
+  for (let n = 0; ; n++) {
+    try {
+      return readSlotStateStrict(root);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { slots: [] };
+      if (n >= 4) throw new Error(`who holds which ffu slot could not be read from ${stateFile(root)}: ${(e as Error).message}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); // on Windows a file being replaced cannot be opened for a moment
+    }
+  }
+}
+
 /** w10397: readSlotState with each waiter's place file read too (ffuSlotPlaces.ts): for ffu-slot's own runs, never the daemon's loop. */
 function readSlotLine(root: string): FfuSlotState {
-  const st = readSlotState(root);
+  const st = readSlotsOrNone(root);
   return st.waiters ? { ...st, waiters: mergePlaces(slotsBase(root), st.waiters) } : st;
 }
 
@@ -1137,7 +1150,7 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
       const used = Math.max(slotLastUsed(d, s), editedAt(d, s.id));
       const freedAt = Date.parse(s.freedAt ?? '') || 0;
       if (used > freedAt && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} ${when}, but written to ${mins(d.now() - used)} ago since, so kept for it` };
-      const recent = !!d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS;
+      const recent = !!d.facts && (d.facts.live.includes(s.freedFrom) || !knowsWorker(d.facts, s.freedFrom)) && d.now() - used < FFU_SLOT_IDLE_MS;
       const u = slotInUse(d, s, (o.procs ?? d.procs)?.());
       if (u && u !== 'unknown' && (recent || d.now() - used < FFU_SLOT_IDLE_MS)) return { free: false, why: `freed from ${s.freedFrom} ${when}, but ${u}` };
       // fourth review: an unreadable list proves nothing unused, as for a held slot
@@ -1157,6 +1170,8 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   if (s.holder === d.session) return { free: true, why: `yours${s.branch ? ` (on ${s.branch})` : ''}` };
   const f = d.facts;
   if (!f || !f.at || d.now() - Date.parse(f.at) > FACTS_FRESH_MS) return { free: false, why: `held by ${s.holder} (whether it runs is not known: no fresh cleanup-facts.json)` };
+  // w11545: the other daemon on this root has not said which of its workers run or wait
+  if (f.peersUnknown) return { free: false, why: `held by ${s.holder} (whether it is done is not known: ${f.peersUnknown})` };
   // w9027: facts written before this hold began cannot speak of its holder. On biscuit, 2026-12-12, 30177eae (w8839) took
   // slot1 at 08:04:34Z as a new session the portal had not yet listed among the machine's owners, and e5576da7's take 3 s
   // later freed it as "held by 30177eae, which is on no open request": both then wrote in one checkout. A holder whose take
@@ -1290,6 +1305,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
+    setAside: reservedFor(d, st).map((w) => ({ session: w.session, at: new Date(grantedAt(d.facts, w.session)).toISOString() })),
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
     ...(measured > FFU_COLD_BUILD_GB ? { buildGB: measured } : {}),
     ...(released.length ? { released } : {}),
@@ -2737,7 +2753,9 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   const now = d.now();
   const known = new Set((st.waiters ?? []).map((w) => w.session));
-  const lost = Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait && !known.has(session) ? [{ session, since: o.slotWait, seen: o.slotWait }] : []));
+  const word = new Map(Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait ? [[session, o.slotWait] as const] : [])));
+  for (const [session, x] of Object.entries(d.facts?.setAside ?? {})) if (!word.has(session)) word.set(session, x.since); // w11593: the other portal's
+  const lost = [...word].flatMap(([session, since]) => (known.has(session) ? [] : [{ session, since, seen: since }]));
   const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
   return lineOf(d, all).filter((w) => !w.disk && grantedSlot(d.facts, st, w.session, now));
 }
@@ -3987,7 +4005,10 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
-      return env.FF_CLEANUP_FACTS ? (JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts) : undefined;
+      if (!env.FF_CLEANUP_FACTS) return undefined;
+      const f = JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts;
+      const at = env.FF_WORKER_ROOT || f.root;
+      return at ? withSetAsides(f, slotsBase(at), Date.now()) : f;
     } catch {
       return undefined;
     }

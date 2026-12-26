@@ -171,5 +171,14 @@ describe('w8946 PR 3: final-factory cell enablement behind flag', () => {
     assert.match(desc('biscuit'), /child daemons: childDaemons \(no fullProfileChild\)/);
     assert.match(desc('m3'), /child daemons: none/);
     assert.doesNotMatch(desc('m5'), /child daemons:/);
+
+    // w11545: one the main portal has not connected to this project says so, and one that is only away does not.
+    const linked = (link?: Machine['projectLink']) => {
+      store.putMachine({ ...store.machines.get('m5')!, projectLink: link });
+      return desc('m5');
+    };
+    assert.match(linked('none'), /offline.*not connected to this project/);
+    assert.match(linked('queued'), /offline.*waiting to be connected/);
+    for (const link of [undefined, 'connected'] as const) assert.doesNotMatch(linked(link), /connected to this project|waiting to be connected/);
   });
 });

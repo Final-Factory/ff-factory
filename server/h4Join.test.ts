@@ -9,6 +9,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
+import { tmpDir } from './testTmp.ts';
 import { H4JoinRefusal, joinH4Cell, undoH4Join } from './h4Join.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { Vault } from './vault.ts';
@@ -58,7 +59,7 @@ function history(file: string, prs: string[], runs: string[]) {
   db.close();
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11547-'));
   hub = path.join(base, 'hub');
   cell = path.join(hub, 'projects', 'final-factory');
@@ -102,7 +103,7 @@ beforeEach(() => {
   v.add({ name: 'claude-ben', kind: 'claude', value: `sk-ant-oat01-${'a'.repeat(80)}`, owner: 'ben' });
   v.add({ name: 'steam', kind: 'env', env: 'FFSTEAM_PASSWORD', value: 'steam-secret', owner: 'ben' });
 
-  assert.deepEqual(applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true }).problems, []);
+  assert.deepEqual((await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' })).problems, []);
   // Everything below happens after the split.
   const past = new Date(Date.now() - 60_000);
   for (const root of [hub]) for (const rel of Object.keys(tree(root))) fs.utimesSync(path.join(root, rel), past, past);
@@ -268,6 +269,24 @@ describe('w11547: joining the hub and the Final Factory cell again', () => {
     assert.equal(v.list().filter((e) => e.name.startsWith('claude-ben')).length, 1);
   });
 
+  it('w11590: the split skips a block another project has; joining a cell that filed nothing leaves the counter, one that did goes on after it', async () => {
+    for (const filed of [false, true]) {
+      const root = tmpDir('w11590-join-');
+      const [hub, cell] = [path.join(root, 'hub'), path.join(root, 'cell')];
+      put(hub, 'config/config.json', { project: { name: 'Final Factory' } });
+      put(hub, 'data/projects.json', { projects: [{ id: 'other', requestNumbers: { from: 100_000, to: 199_999 } }] });
+      put(hub, 'data/work.json', { seq: 9000, items: [] });
+      put(hub, 'data/state.json', { machines: [], sandboxes: [], sessions: [], settings: {} });
+      put(hub, 'data/w8945-portal-ledger.md', '# Report');
+      const r = await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+      assert.deepEqual(r.problems, []);
+      assert.equal(get(cell, 'data/work.json').seq, 199_999);
+      if (filed) edit(cell, 'data/work.json', (w) => void (w.seq = 200_003));
+      joinH4Cell(hub, cell);
+      assert.equal(get(hub, 'data/work.json').seq, filed ? 200_003 : 9000);
+    }
+  });
+
   it('refuses, changing nothing, whenever it cannot join safely', () => {
     grow();
     const file = (root: string, rel: string, now: string | undefined, re: RegExp) => {
@@ -296,6 +315,8 @@ describe('w11547: joining the hub and the Final Factory cell again', () => {
 
     const projects = text(hub, 'data/projects.json');
     edit(hub, 'data/projects.json', (p) => void (p.projects.find((x: any) => x.id === 'final-factory').machines = { biscuit: {} }));
+    refusesUnchanged(/assigned to the Final Factory project \(biscuit\)/);
+    edit(hub, 'data/projects.json', (p) => void (p.projects.find((x: any) => x.id === 'final-factory').machines = { biscuit: {}, m3: { cap: 3, reserve: 1, profile: 'full', pendingAssign: true } }));
     refusesUnchanged(/assigned to the Final Factory project \(biscuit\)/);
     put(hub, 'data/projects.json', projects);
 

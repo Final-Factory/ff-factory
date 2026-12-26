@@ -1525,6 +1525,13 @@ reached through a GitHub App that account installs, kind `github-app`: [github-a
 | The portal's blocker watch: `ci:` and `pr:` gates (`gh pr view`, the Actions runs) | the portal's own gh login (D7) | on `portal`: the person of the first request waiting on that PR (its requester, or the configured person for unnamed work, section 10) |
 | The portal's ledger sweep, intake's merged-PR reads, a sandbox's PR look, FFBox's PR summary | D7 | on `portal`: the system payer's token (work no request is behind) |
 | The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | unchanged: D7 is the one with write on `ff-orchestrator-memory`, and the public-repo check reads the portal's own account |
+| A project's cell (`cellMode`, w11565): its base clone's fetch, its memory push, every read of its own | none: a cell's account never gets a GitHub login, and its fetches failed with "could not read Username for 'https://github.com'" | always the cell's own vault, whatever `machines.githubFromVault` says: a GitHub App's token for the repository, else the system payer's `vault-<person>-github` (`server/portalGit.ts`, `GithubTokens.gitAccess`). It goes in the environment of the one git call that talks to GitHub. With no usable token the failure says so; no other login is lent |
+
+**Where a rotated GitHub token is entered (w11565).** Each portal opens its own vault and nothing copies a GitHub entry from
+the main portal to a cell, so a new `vault-<person>-github` goes, before the old one is revoked, into: the FFBox host's file
+`people/<person>/github-token` followed by `fff-vm vault-sync` (section 12.4; that updates the main portal, and the host's
+file wins over a value typed there), and Settings, Token vault on the page of every project whose cell holds an entry of that
+name (`/p/<project>/`). An agent already running keeps the old token until it starts again.
 
 ### 13.2 The CI reads that failed since 2026-10-10 07:45Z, and the permissions each person's token needs
 

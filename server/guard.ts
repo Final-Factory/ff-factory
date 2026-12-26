@@ -1,6 +1,7 @@
 import { gitOffThread } from './safeGit.ts';
 import { runOffThread } from './hostProbe.ts';
-import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGh, trustedGit } from '../machine/evidenceGate.ts';
+import { ghOffThread } from './guardGh.ts';
+import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGit } from '../machine/evidenceGate.ts';
 import { repoIsPublic } from './publicGit.ts';
 import { checkStrayWrite } from './strayWrite.ts';
 import { checkGitBashPathInPowerShell } from './gitBashPath.ts';
@@ -36,6 +37,7 @@ import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
 import { ownerOnlyWhy } from './githubAuthority.ts';
+import { TEXT_FLAG, powershellDir, powershellEnv, powershellReadable, powershellWithoutText, type ShellEnv } from './powershellPaths.ts';
 
 /**
  * A PreToolUse hook that runs even in bypassPermissions mode (canUseTool does not).
@@ -410,7 +412,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos } : {}) })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos } : {}), shell: tool })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -1163,7 +1165,7 @@ export type PrBaseResolver = (pr: string | undefined, repo: string | undefined, 
 
 /** The trusted gh's trimmed output, run on the probe thread (w6237), or undefined when it failed or said nothing. */
 async function trustedGhOut(args: string[], dir: string | undefined): Promise<string | undefined> {
-  const r = await runOffThread(trustedGh(), args, 15_000, dir ? { cwd: dir } : {});
+  const r = await ghOffThread(args, 15_000, dir ? { cwd: dir } : {});
   return r.code === 0 ? r.stdout.trim() || undefined : undefined;
 }
 
@@ -1256,6 +1258,8 @@ export interface ShellContext {
   env?: Record<string, string | undefined>;
   /** w8934: repos this worker may not change (sandboxGuard ownerOnlyRepos, server/githubAuthority.ts). Absent: none. */
   ownerOnly?: string[];
+  /** w11588: the tool that runs the command. For `ownerOnly`, PowerShell's is read by its own rules (server/powershellPaths.ts). Absent: Bash. */
+  shell?: 'Bash' | 'PowerShell';
 }
 
 /** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
@@ -1467,8 +1471,6 @@ function checkPublicIdentity(ctx: ShellContext | undefined, remote: string, srcs
   return `This push publishes commits with the email(s) ${bad.join(', ')} to ${target}, whose history is public. Commit as the public identity instead: in this clone run git config user.name "${name}" and git config user.email "${email}", then rewrite your unpushed commits with git rebase -r @{u} --exec "git commit --amend --no-edit --reset-author" and push again.`;
 }
 
-type ShellEnv = Record<string, string | undefined>;
-
 /**
  * `p` with the variables the worker's shell has filled in ($VAR, ${VAR}, $env:VAR, %VAR%, a leading ~), or undefined when one is
  * unset or the text runs a command ($(...), backticks). Names match without regard to case (Windows). Exported for tests.
@@ -1485,7 +1487,8 @@ export function expandVars(p: string, env: ShellEnv | undefined): string | undef
 }
 
 /** Where a `cd` / `git -C` argument lands, or undefined when that cannot be known from the text. */
-function resolveDir(base: string | undefined, p: string | undefined, env?: ShellEnv): string | undefined {
+function resolveDir(base: string | undefined, p: string | undefined, env?: ShellEnv, ps = false): string | undefined {
+  if (ps) return powershellDir(base, p, env);
   if (!p || p.startsWith('-')) return undefined;
   const e = expandVars(p, env);
   if (e === undefined) return undefined;
@@ -1538,6 +1541,13 @@ export function gitPushAt(lower: readonly string[]): number {
 
 const PUSH_AIM = 'The shell returns to your sandbox after every command: to push another repo (Final-Factory/ffbox master is pushed straight, docs/ffbox.md), name its clone in the same command, `cd <clone> && git push origin HEAD:master` (a path, or one under $TMPDIR), or push to its URL.';
 
+/** w11588: the form the repo guard reads in every shell, for its refusals of a target it could not read. */
+const PLAIN_FORM =
+  'The form this check reads: `cd <full path of the clone>; ff-pr merge <N>`, with the path written out as the first command (git and gh the same way). For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+/** The same, for a `gh api` endpoint. */
+const API_FORM =
+  'The form this check reads: `gh api "repos/<owner>/<repo>/<path>"` with the owner and repository written out. A variable may stand later in the path of a read (in double quotes in Bash) and nowhere else in the call; write out the whole path of a write. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+
 /**
  * w8934: why this worker may not run `what` against an owner-only repo (ShellContext.ownerOnly), else undefined. `named` is
  * what the command names: a git remote's name, a URL or path, or (gh) owner/name; a remote name is read in `dir`. With
@@ -1547,7 +1557,7 @@ const PUSH_AIM = 'The shell returns to your sandbox after every command: to push
 function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: string | undefined, dir: string | undefined, lost: string | undefined, gh = false): string | undefined {
   const only = new Set((ctx?.ownerOnly ?? []).map(repoKey));
   if (!ctx || !only.size) return undefined;
-  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written.`;
+  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written. ${PLAIN_FORM}`;
   if (named && (gh || /[/:\\]/.test(named))) {
     const key = repoKey(gh ? named : plainUrl(named));
     // Also by its owner and name on any host (an IP address of github.com, a proxy).
@@ -1557,8 +1567,8 @@ function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: st
   }
   const remotes = dir ? now(ctx.remotes(dir)) : undefined;
   if (!remotes) {
-    const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` has a variable the shell does not have, or runs a command` : 'no directory is known for it';
-    return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>).`;
+    const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` ${/[$%`~(]/.test(lost) ? 'has a variable the shell does not have, or runs a command' : 'is not a path it could follow'}` : 'no directory is known for it';
+    return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>). ${PLAIN_FORM}`;
   }
   // A remote name the folder does not have (one this same command adds, say) is refused: its URL cannot be read.
   if (named && !remotes.has(named)) return `${what} \`${named}\`, a remote ${dir} does not have, is refused for this worker (w8934): its URL cannot be read, and it might be FF Factory's own repository, which only an owner's worker changes.`;
@@ -1604,8 +1614,8 @@ const GH_API_VALUE_FLAGS = new Set(['-x', '--method', '-h', '--header', '-f', '-
  * `\gh`, `(gh ...)`, `$(gh ...)`, `{ gh ...; }` and `sh -c "gh ..."` read as plain commands. Text arguments (a PR body,
  * a commit message) are blanked first, so words in them stay data.
  */
-function strictText(command: string): string {
-  return withoutTextArgs(command)
+function strictText(command: string, blank: (cmd: string) => string): string {
+  return blank(command)
     .replace(TOPLEVEL_CD, '$1 .')
     .replace(/\$\(|`|[()]|(?<=^|\s)[{}](?=\s|;|$)/g, ' ; ')
     .replace(/['"\\]/g, '')
@@ -1683,9 +1693,11 @@ function githubApiPath(w: string): string | undefined {
  */
 function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined {
   const only = ctx.ownerOnly!.map(repoKey);
-  const plain = withoutTextArgs(command);
-  const text = strictText(command);
-  const env: ShellEnv = { ...ctx.env };
+  const ps = ctx.shell === 'PowerShell';
+  const blank = ps ? powershellWithoutText : withoutTextArgs;
+  const plain = blank(command);
+  const text = strictText(command, blank);
+  const env: ShellEnv = ps ? powershellEnv(command, ctx.env) : { ...ctx.env };
   let dir = ctx.cwd;
   let lost: string | undefined;
   const refuse = (what: string) =>
@@ -1701,7 +1713,7 @@ function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined
     // `env -C dir` / `env --chdir=dir` run what follows in another folder.
     const envDir = /(?:^|\s)env\s+(?:\S+\s+)*?(?:-C\s*|--chdir[=\s]+)(\S+)/.exec(seg);
     if (envDir) {
-      dir = resolveDir(dir, envDir[1], env);
+      dir = resolveDir(dir, envDir[1], env, ps);
       lost = dir === undefined ? envDir[1] : undefined;
     }
     // PowerShell's argument lists (`Start-Process gh -ArgumentList 'pr','merge','5'`) are comma-separated.
@@ -1712,7 +1724,7 @@ function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined
       // Past -P/-L and PowerShell's -Path/-LiteralPath.
       const to = words.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w));
       if (to !== undefined && to !== '.') {
-        dir = resolveDir(dir, to, env);
+        dir = resolveDir(dir, to, env, ps);
         lost = dir === undefined ? to : undefined;
       }
       continue;
@@ -1735,7 +1747,7 @@ function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined
     for (let k = 0; k < words.length; k++) {
       const name = baseWord(lower[k]);
       if (!COMMAND_WORDS.test(name)) continue;
-      const r = judgeStrictCommand(ctx, name, words.slice(k), env, dir, lost, only, refuse);
+      const r = judgeStrictCommand(ctx, name, words.slice(k), env, dir, lost, only, refuse, command);
       if (r) return r;
     }
   }
@@ -1775,12 +1787,13 @@ function ghWrites(g: { sub: string; group: string; rest: string[] }): boolean {
 }
 
 /** w8934: one git, gh, ff-pr or HTTP command in the strict pass, its program word first. */
-function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], env: ShellEnv, dir: string | undefined, lost: string | undefined, only: string[], refuse: (what: string) => string): string | undefined {
+function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], env: ShellEnv, dir: string | undefined, lost: string | undefined, only: string[], refuse: (what: string) => string, command: string): string | undefined {
+  const ps = ctx.shell === 'PowerShell';
   const lower = words.map((w) => w.toLowerCase());
   const pushes = lower.some((w) => /push/.test(w));
   if (name === 'git') {
     if (pushes) {
-      const set = Object.keys(env).find((k) => PUSH_ENV.test(k) && env[k] !== undefined && !(k in (ctx.env ?? {})));
+      const set = Object.keys(env).find((k) => PUSH_ENV.test(k) && env[k] !== undefined && (!(k in (ctx.env ?? {})) || (ps && env[k] !== ctx.env?.[k])));
       if (set) return refuse(`git push with ${set} set`);
     }
     // Read past git's own options to its command.
@@ -1793,7 +1806,7 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
         if (/^alias\./.test(key) || (pushes && PUSH_CONFIG_KEY.test(key))) return refuse(`git ${words[i]} ${words[i + 1] ?? ''}`.trim());
         if (words[i] === '-c' || lower[i] === '--config-env') i++;
       } else if (words[i] === '-C') {
-        gitDir = resolveDir(gitDir, words[i + 1], env);
+        gitDir = resolveDir(gitDir, words[i + 1], env, ps);
         gitLost = gitDir === undefined ? words[i + 1] : undefined;
         i++;
       } else if (/^--(?:git-dir|work-tree|exec-path|namespace)/.test(lower[i])) {
@@ -1843,6 +1856,9 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
     return undefined;
   }
   if (name === 'ff-pr') {
+    // w11588: ff-pr's own git and gh would follow these to another repository (PowerShell only: Bash is read as before).
+    const aimed = ps && ['push', 'merge'].includes(lower[1] ?? '') ? Object.keys(env).find((k) => (k === 'GH_REPO' || PUSH_ENV.test(k)) && env[k] !== ctx.env?.[k]) : undefined;
+    if (aimed) return refuse(`ff-pr ${lower[1]} with ${aimed} set`);
     if (['push', 'merge'].includes(lower[1] ?? '')) return ownerOnlyRefusal(ctx, `ff-pr ${lower[1]} to`, undefined, dir, lost);
     if (/\$|^@/.test(lower[1] ?? '')) return refuse(`ff-pr ${words[1]} (a command the check cannot read)`);
     return undefined;
@@ -1850,7 +1866,11 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
   if (name === 'gh') {
     const g = ghCommand(words);
     const pos = g.rest.filter((w) => !w.startsWith('-'));
-    if (pos.slice(0, 2).some((w) => /\$|^@/.test(w))) return refuse(`gh ${pos.slice(0, 2).join(' ')} (a command the check cannot read)`);
+    if (pos.slice(0, 2).some((w) => /\$|^@/.test(w))) {
+      const refused = refuse(`gh ${pos.slice(0, 2).join(' ')} (a command the check cannot read)`);
+      if (pos[0]?.toLowerCase() !== 'api') return refused;
+      return readsLiteralRepo(words, pos[1], command, ps) ? undefined : `${refused} ${API_FORM}`;
+    }
     if (GH_NEW_COMMANDS.some((c) => g.sub === c)) return refuse(`gh ${g.sub}`);
     if (g.sub === 'codespace create' || g.sub === 'agent-task create') {
       return ownerOnlyRefusal(ctx, `gh ${g.sub} on`, g.repo ?? env.GH_REPO, dir, lost, true);
@@ -1868,6 +1888,8 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
       const r = ownerOnlyRefusal(ctx, `gh ${g.sub} on`, repo, dir, lost, true);
       if (r) return r;
     }
+    // `p=../../ff-factory/x; gh api -X PUT repos/Final-Factory/ffu/$p`: a value the command shows climbs out of the repository.
+    if (g.group === 'api' && words.some((w) => /repos\/.*\$/i.test(w)) && CLIMBS.test(shownValues(command))) return `${refuse('A GitHub API path with a variable, beside a value with `..`,')} ${API_FORM}`;
     if (g.group === 'api') return ownerOnlyApi(ctx, g.rest.slice(1), repo, dir, lost, refuse);
     return undefined;
   }
@@ -1956,6 +1978,47 @@ function httpWrite(words: string[], name: string): string | undefined {
   return undefined;
 }
 
+/**
+ * w11588: whether this `gh api` call, whose endpoint has a variable, only reads a repository written out in full:
+ * `repos/<owner>/<repo>/contents/$f`. The variable may stand only after the repository, and nothing else in the call may be
+ * one. In Bash the endpoint must be in double quotes: an unquoted variable splits into words, and one could be `-X PUT`.
+ */
+function readsLiteralRepo(words: string[], endpoint: string, command: string, ps: boolean): boolean {
+  const m = /^\/?(?:https:\/\/api\.github\.com\/)?repos\/([\w.-]+)\/([\w.-]+)\/[\w.\-/?=&,+:~]*(?:\$(?:\w+|\{\w+\}|env:\w+|\{env:\w+\})[\w.\-/?=&,+:~]*)+$/i.exec(endpoint);
+  if (!m || /^\.+$/.test(m[1]) || /^\.+$/.test(m[2]) || endpoint.includes('..')) return false;
+  // Where its output goes is not part of the call.
+  const args = words.filter((w, i) => !/^\d?>/.test(w) && !/^\d?>>?$/.test(words[i - 1] ?? ''));
+  if (args.some((w) => (w !== endpoint && /\$|^@/.test(w)) || /^-[^-]*[xf]|^--(?:method|field|raw-field|input)\b|method-override/i.test(w))) return false;
+  // A value the command shows that climbs out of the repository, or carries a write's flag.
+  const values = shownValues(command);
+  if (CLIMBS.test(values) || /(?:^|[\s'"=])(?:-X|-f|--method|--field|--raw-field|--input)/im.test(values)) return false;
+  return ps || alwaysDoubleQuoted(command, endpoint);
+}
+
+/** `..` in a path, as written or percent-encoded. */
+const CLIMBS = /\.\.[\\/]|%2e/i;
+
+/** The parts of a command its variables take their values from: all but a `cd` and what git, gh and ff-pr are given. */
+const shownValues = (command: string): string =>
+  command
+    .split(/[;\n]/)
+    .filter((s) => !/^\s*(?:cd|chdir|sl|set-location|push-location|pushd)\s/i.test(s))
+    .map((s) => s.replace(/\b(?:gh|git|ff-pr)\s[\s\S]*$/, ''))
+    .join('\n');
+
+/** Whether every `text` in a Bash command is a double-quoted word of its own, the quotes paired as Bash pairs them. */
+function alwaysDoubleQuoted(command: string, text: string): boolean {
+  // Another shell takes the quotes apart again; $'...', a heredoc and a comment pair quotes in ways not read here.
+  if (/(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|xargs|powershell|pwsh|cmd)(?:\.exe)?(?![\w.-])|\$'|<<|#/i.test(command)) return false;
+  let found = false;
+  const rest = command.replace(/\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g, (q) => {
+    if (q === `"${text}"`) found = true;
+    else if (q.includes(text)) return text;
+    return ' ';
+  });
+  return found && !rest.includes(text) && !/['"]/.test(rest);
+}
+
 /** w8934: `gh api` for a worker that may not change an owner-only repo: its writes, by endpoint, flag or GraphQL. */
 function ownerOnlyApi(ctx: ShellContext, args: string[], repo: string | undefined, dir: string | undefined, lost: string | undefined, refuse: (what: string) => string): string | undefined {
   let method: string | undefined;
@@ -2015,6 +2078,8 @@ function ownerOnlyApi(ctx: ShellContext, args: string[], repo: string | undefine
   if (!writes) return undefined;
   if (/(?:^|\/)repositories\//.test(ep)) return refuse('An API write to a repository named by id');
   const m = /^repos\/([^/]+)\/([^/?]+)/.exec(ep);
+  // `repos/$(...)/x` reads as `repos/`: a write whose owner or repository a command prints (w11588).
+  if (!m && /^repos(?:\/[^/]*)?$/.test(ep)) return `${refuse('An API write to a repository this check cannot read')} ${API_FORM}`;
   if (!m) return undefined;
   const placeholder = /^[{:]/.test(m[1]) || /^[{:]/.test(m[2]);
   return ownerOnlyRefusal(ctx, 'An API write to', placeholder ? repo : `${m[1]}/${m[2]}`, dir, lost, true);
@@ -2095,8 +2160,6 @@ function ghRepoArgument(raw: string[]): string | undefined {
   return undefined;
 }
 
-/** Flags whose value is text for a person (a PR title or body, a commit message), never a command (w2503). */
-const TEXT_FLAG = String.raw`--title|--body|--message|--subject|--notes|--summary|-m|-t|-b`;
 /** The value of a text flag: a quoted string, or a PowerShell literal here-string (@'...'@). */
 const TEXT_ARG = new RegExp(String.raw`(^|\s)(${TEXT_FLAG})(=|\s+)("(?:[^"\\]|\\.)*"|'[^']*'|@'\r?\n[\s\S]*?\r?\n'@)`, 'g');
 /** A heredoc whose delimiter is quoted (its body is not expanded), and the text before it on its line. */
@@ -2223,7 +2286,14 @@ export const RUNTIME_DIR_IN_TEMP = (v: string) =>
 
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
-  if (ctx?.ownerOnly?.length) {
+  if (ctx?.ownerOnly?.length && ctx.shell === 'PowerShell') {
+    // w11588: PowerShell's by its own rules, twice, and either reading refuses: with backslashes dropped and backticks as
+    // breaks, as Bash is read; then with backslashes as path separators, backtick line ends joined and escapes taken out.
+    command = powershellReadable(command, powershellEnv(command, ctx.env)).replace(/\r\n?/g, '\n');
+    const slashed = powershellWithoutText(command).replace(/`\n/g, ' ').replace(/`/g, '').replace(/\\/g, '/');
+    const strict = ownerOnlyStrict(command, ctx) ?? ownerOnlyStrict(slashed, ctx);
+    if (strict) return strict;
+  } else if (ctx?.ownerOnly?.length) {
     const strict = ownerOnlyStrict(command, ctx);
     if (strict) return strict;
   }

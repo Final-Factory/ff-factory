@@ -52,6 +52,16 @@ test('w10362: when the time runs out the step in hand is named and the folders n
   assert.match(renderFolders(rows, facts), /NOT JUDGED: 2 folder/);
 });
 
+test('w11565: a timer that fires a little before the time limit still ends the listing: no further folder is begun', async (t) => {
+  const { facts } = world(t, [], ['b2b2b2b2', 'c3c3c3c3', 'd4d4d4d4']);
+  const real = globalThis.setTimeout;
+  t.after(() => (globalThis.setTimeout = real));
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...a: unknown[]) => real(fn, Math.max(0, (ms ?? 0) - 100), ...a)) as typeof setTimeout;
+  const rows = await planFolders(facts, { sizes: 'none', clock: { stepMs: 60_000, endAt: Date.now() + 1500 }, unpushedWork: never });
+  assert.equal(rows.stalled!.length, 1);
+  assert.equal(rows.unjudged!.length, 2);
+});
+
 test('w10362: each repo of a folder has its own limit, so a folder of many slow repos is judged', async (t) => {
   const { root, facts } = world(t, [], ['b2b2b2b2']);
   for (const n of ['r1', 'r2', 'r3', 'r4']) fs.mkdirSync(path.join(root, 'tmp', 'ffa-b2b2b2b2', n, '.git'), { recursive: true });

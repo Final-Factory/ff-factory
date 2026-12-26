@@ -91,9 +91,9 @@ test('w9686: Windows daemon, runner fallback, proc relay, and ffuTestRunner avoi
   assert.match(spawnThreadSrc, /const opts = \{ windowsHide: true, \.\.\.execOpts \}/);
 
   const safeGitSrc = fs.readFileSync(path.join(ROOT, 'server', 'safeGit.ts'), 'utf8');
-  assert.match(safeGitSrc, /execFileSync\('git', f\.args, \{ windowsHide: true,/);
-  assert.match(safeGitSrc, /spawnSync\('git', f\.args, \{ windowsHide: true,/);
-  assert.match(safeGitSrc, /spawn\('git', f\.args, \{ windowsHide: true,/);
+  assert.match(safeGitSrc, /execFileSync\(g\.cmd, g\.args, \{ windowsHide: true,/);
+  assert.match(safeGitSrc, /spawnSync\(g\.cmd, g\.args, \{ windowsHide: true,/);
+  assert.match(safeGitSrc, /spawn\(g\.cmd, g\.args, \{ windowsHide: true,/);
 });
 
 const WINDOWS_HIDE_FALSE = /windowsHide:\s*false\b/;

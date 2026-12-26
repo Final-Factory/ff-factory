@@ -9,6 +9,7 @@ import { PORTAL_ENTRY } from '../shared/masterRoute.ts';
 import { checkObject, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { fileKey } from './fileStamps.ts';
 import { readOwnerMachines, type OwnerMachinesSetting } from './ownerMachines.ts';
+import { blocksOf, freeBlock, numbersProblem, type ProjectNumbers } from './requestNumbers.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -47,11 +48,15 @@ export interface ProjectRecord {
    * The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946).
    * w11546: `lapsed` marks a share from before the project was archived (or the computer removed): an owner gets no claim from
    * it. `renew` marks one whose credential ended without the computer getting a new one: it gets one at its next hello.
-   * An assignment made anew has neither.
+   * w11545: `leaving` marks a full-profile share being ended: its workers there finish and save first, with the credential
+   * they have; the record goes when the computer says nothing of the project runs there (project_unassigned).
+   * An assignment made anew has none of these.
    */
-  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean; lapsed?: boolean; renew?: boolean }>;
+  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean; lapsed?: boolean; renew?: boolean; leaving?: boolean }>;
   /** w10805: optional admin pool restriction (default omitted = portal pool ON for this project). */
   pool?: ProjectPoolPolicy;
+  /** w11590: the numbers its requests get (server/requestNumbers.ts); kept while it is archived. */
+  requestNumbers?: ProjectNumbers;
   createdBy?: string;
   createdAt?: string;
   /**
@@ -151,7 +156,7 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
       if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
       if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
-      for (const k of ['lapsed', 'renew'] as const) if (m[k] !== undefined && typeof m[k] !== 'boolean') return `machines.${id.slice(0, 40)}.${k} must be true or false`;
+      for (const k of ['lapsed', 'renew', 'leaving'] as const) if (m[k] !== undefined && typeof m[k] !== 'boolean') return `machines.${id.slice(0, 40)}.${k} must be true or false`;
     }
   }
   if (p.pool !== undefined && p.pool !== null) {
@@ -162,6 +167,10 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
       }
     }
   }
+  if (p.requestNumbers !== undefined) {
+    const why = numbersProblem(p.requestNumbers);
+    if (why) return why;
+  }
   if (p.createdBy !== undefined && typeof p.createdBy !== 'string') return 'createdBy is a login name';
   if (p.createdAt !== undefined && (typeof p.createdAt !== 'string' || Number.isNaN(Date.parse(p.createdAt)))) return 'createdAt is a date';
   return undefined;
@@ -171,12 +180,14 @@ export class Projects {
   private readonly file: string;
   private readonly hubName: () => string;
   private readonly finalFactoryCell: boolean;
+  private readonly hubSeq?: () => number;
   /** The refusals already logged, so a bad record warns once, not on every read. */
   private readonly warned = new Set<string>();
-  constructor(dataDir: string, hubName: () => string, opts?: { finalFactoryCell?: boolean }) {
+  constructor(dataDir: string, hubName: () => string, opts?: { finalFactoryCell?: boolean; /** w11590: the last request number the main portal used. */ hubSeq?: () => number }) {
     this.file = path.join(dataDir, 'projects.json');
     this.hubName = hubName;
     this.finalFactoryCell = !!opts?.finalFactoryCell;
+    this.hubSeq = opts?.hubSeq;
   }
 
   /** w8946: true when final-factory is treated as an ordinary project cell (either by config flag or by a record in projects.json). */
@@ -256,7 +267,7 @@ export class Projects {
       const url = p.url.trim().replace(/\/+$/, '');
       const taken = records.find((r) => isObj(r) && isObj(r.cell) && typeof r.cell.url === 'string' && r.cell.url.replace(/\/+$/, '') === url);
       if (taken) throw new Error(`that address is the cell of "${String((taken as Record<string, unknown>).id)}" already`);
-      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, ...this.newNumbers(records), createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
       const why = checkProject(rec, { allowFinalFactory: allowFF });
       if (why) throw new Error(why);
       this.write([...records, rec]);
@@ -266,11 +277,51 @@ export class Projects {
     let port = CELL_PORTS.first;
     while (used.has(port) && port <= CELL_PORTS.last) port++;
     if (port > CELL_PORTS.last) throw new Error(`no free cell port in ${CELL_PORTS.first}-${CELL_PORTS.last}`);
-    const rec: ProjectRecord = { id: p.id, name, cell: { dir: `${CELL_ROOT}/${p.id}`, port }, createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+    const rec: ProjectRecord = { id: p.id, name, cell: { dir: `${CELL_ROOT}/${p.id}`, port }, ...this.newNumbers(records), createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
     const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     this.write([...records, rec]);
     return rec;
+  }
+
+  /** w11590: the numbers a new project's requests get. */
+  private newNumbers(records: readonly unknown[]): Pick<ProjectRecord, 'requestNumbers'> {
+    return this.hubSeq ? { requestNumbers: freeBlock(records, this.hubSeq()) } : {};
+  }
+
+  /** w11590: give each project from before it had its own request numbers a block. The ids given one; none: nothing is written. */
+  giveNumbers(): string[] {
+    if (!this.hubSeq) return [];
+    const records = this.raw();
+    const given: string[] = [];
+    for (const [i, r] of records.entries()) {
+      if (!isObj(r) || typeof r.id !== 'string' || !isObj(r.cell) || r.requestNumbers !== undefined) continue;
+      records[i] = { ...r, ...this.newNumbers(records) };
+      given.push(r.id);
+    }
+    if (given.length) this.write(records);
+    return given;
+  }
+
+  /** w11590: every block given out: the main portal hands out no number in one. */
+  numberBlocks(): ProjectNumbers[] {
+    const raw = readJsonCached<{ projects?: unknown[] }>(this.file, { check: checkObject });
+    return blocksOf(Array.isArray(raw?.projects) ? raw.projects : []);
+  }
+
+  /**
+   * w11590: the project took its block, and says the highest number it had used before (`usedBefore`). Taken once: from then
+   * on it hands out only its own. `both`: the numbers two portals had handed out by then. False when nothing changed.
+   */
+  tookNumbers(id: string, from: number, usedBefore: number, both?: { above: number; upTo: number }): boolean {
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    const n = (records[i] as ProjectRecord | undefined)?.requestNumbers;
+    if (!n || n.from !== from || n.usedBefore !== undefined) return false;
+    if (!Number.isSafeInteger(usedBefore) || usedBefore < 0 || usedBefore >= from) return false;
+    records[i] = { ...(records[i] as object), requestNumbers: { ...n, usedBefore, ...(both && both.upTo > both.above ? { both } : {}) } };
+    this.write(records);
+    return true;
   }
 
   /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back; w10805: optionally set pool restriction. */
@@ -346,7 +397,7 @@ export class Projects {
     const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m || m.pendingAssign) continue;
+      if (p.builtIn || p.archived || !m || m.pendingAssign || m.leaving) continue; // w11545: one leaving is asked again at each hello (leavingOn)
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}) });
     }
     return out;
@@ -363,9 +414,31 @@ export class Projects {
     return out;
   }
 
+  /** w11545: `id`'s share of `machine` is being ended; it goes with setMachine(null) once nothing of it runs there. */
+  markLeaving(id: string, machine: string): ProjectRecord {
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    const rec = records[i] as Record<string, unknown> | undefined;
+    if (!rec || !isObj(rec.machines) || !Object.hasOwn(rec.machines, machine)) throw new Error(`${machine} is not assigned to "${id.slice(0, 40)}"`);
+    records[i] = { ...rec, machines: { ...rec.machines, [machine]: { ...(rec.machines[machine] as Record<string, unknown>), leaving: true } } };
+    this.write(records);
+    return records[i] as unknown as ProjectRecord;
+  }
+
+  /** w11545: the projects whose share of `machine` is being ended: asked again at each hello, as its answer may have been lost. */
+  leavingOn(machine: string): string[] {
+    return this.list().filter((p) => p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].leaving === true).map((p) => p.id);
+  }
+
+  /** w11545: whether `id`'s share of `machine` is being ended. */
+  isLeaving(id: string, machine: string): boolean {
+    const p = this.list().find((x) => x.id === id);
+    return !!p?.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].leaving === true;
+  }
+
   /** w11546: the projects whose share of `machine` needs a new credential (`renew`), as they stand now. */
   renewalsFor(machine: string): string[] {
-    return this.list().filter((p) => !p.builtIn && !p.archived && p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].renew && !p.machines[machine].lapsed && !p.machines[machine].pendingAssign).map((p) => p.id);
+    return this.list().filter((p) => !p.builtIn && !p.archived && p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].renew && !p.machines[machine].leaving && !p.machines[machine].lapsed && !p.machines[machine].pendingAssign).map((p) => p.id);
   }
 
   /** w11546: `id`'s share of `machine` lost its credential: a new one is issued at the computer's next hello. `on` false takes the mark back. */

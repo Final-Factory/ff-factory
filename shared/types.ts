@@ -12,6 +12,7 @@ import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
 import type { LostCheckIn } from './lostCheckIn.ts';
+import type { ProjectLink } from './projectLink.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -328,6 +329,8 @@ export interface SessionInfo {
    * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
    */
   displayDigest?: string[];
+  /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
+  routedWords?: { id: string; at: string; userId: string; words: string }[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -483,6 +486,8 @@ export interface SessionInfo {
     deleted?: true;
     held?: string;
     path?: string;
+    /** w11587: its daemon refused to start it in `sandbox`, which is another portal's or holds others' work (`path`: where it is): not placed in that light folder again, nor for a while in that game sandbox. */
+    refused?: true;
   };
   /**
    * Machine sandbox workers (w3507, server/priorityReclaim.ts): its sandbox was last taken for higher-priority queued work
@@ -509,7 +514,7 @@ export interface SessionInfo {
   lightLeft?: { sandbox: string; path: string; at: string }[];
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
-  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string };
+  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string; /** w11587: its daemon refused to start it in that folder. */ refused?: true };
   /** w10895: when it last lost its light folder while it waited (placeAgain.ts lightRetire), so the next one is left to it for a while. */
   lightRetiredAt?: string;
   /**
@@ -911,6 +916,11 @@ export interface FfuSlotsReport {
    * with a free slot (shared/capacity.ts ffuMoveOffers).
    */
   waiters?: { session: string; since: string; seen: string; branch?: string; disk?: boolean }[];
+  /**
+   * w11593: the resumed workers a slot is set aside for and that have not taken it, whichever portal of the computer resumed
+   * them, in the order they get theirs. Absent from an older daemon.
+   */
+  setAside?: { session: string; at: string }[];
 }
 
 /**
@@ -1383,6 +1393,8 @@ export type AgentIntegrity = 'untrusted' | 'low' | 'medium' | 'high' | 'system';
 import type { RunnerHoldReport } from './runnerHold.ts';
 
 export interface Machine {
+  /** w11545: in a project's own portal, where the computer stands with it (shared/projectLink.ts), as the main portal last said. */
+  projectLink?: ProjectLink;
   /** Short name, e.g. "m5"; also the MCP/label id. Lower-case (MACHINE_ID). */
   id: string;
   /** The id as it was typed when it has capitals, e.g. "LothDesktop" for lothdesktop: shown in its place. */
@@ -1633,12 +1645,16 @@ export interface MachineSandbox {
    * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
    */
   madeHere?: boolean;
+  /** w11587: a light folder of another portal on this computer (its own daemon made it): no worker of this portal starts there, and it is neither counted nor cleaned up here. Sent by the daemon. */
+  otherPortal?: true;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
    * until they are gone. Sent by daemons from w799 on; an older portal ignores it.
    */
   lingering?: { sessionId: string; pid: number; since: string }[];
+  /** w11563: why the sandbox is not free: it may hold unsaved work of a worker its portal does not know (machine/sandboxWorkers.ts). An older portal ignores it. */
+  kept?: string;
   /**
    * Its editor was closed because its Live view sat idle (w1746, docs/live-view.md "Idle editors close"): when, after how
    * many idle minutes, and the scenes saved first. It starts again at the next message to a worker there. Cleared when the
@@ -2724,6 +2740,9 @@ export interface PoolPerson {
  * (docs/orchestrators.md, "Ledger cleanup") moved it out of the active list because nothing is working on it; only its
  * person closes or reopens it.
  */
+/** w11545: `lingering`'s sessionId for no process at all (pid 0): another project's daemon on the computer has the folder, or is about to. */
+export const ANOTHER_PROJECT = 'another-project';
+
 export type WorkStatus = 'new' | 'question' | 'queued' | 'blocked' | 'active' | 'stalled' | 'merged' | 'done' | 'rejected' | 'cancelled';
 export const WORK_OPEN: readonly WorkStatus[] = ['new', 'question', 'queued', 'blocked', 'active'];
 
@@ -3221,7 +3240,9 @@ export interface WorkItem {
    */
   gateResumes?: GateResume[];
   /** w10898: the workers resumed for an ffu build slot: it stays set aside for each for SLOT_GRANT_MS (server/ffuSlotWait.ts). `since`: when its wait began. */
-  slotGrants?: { session: string; machine: string; since: string; at: string }[];
+  slotGrants?: SlotGrant[];
+  /** w11593: the resumes its workers took (one per worker, its last): the same one is not delivered again. */
+  resumesTaken?: { session: string; mark: string; seq: number }[];
   /**
    * w5328: the computers a gate resume must run on, set when a worker's blocked_on deploys:[<machine>] cleared and none of the
    * named machines is the worker's own (w5319 waited on m5's update from lothdesktop, and its check after it is m5's). The
@@ -3707,6 +3728,16 @@ export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deplo
 /** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
 export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
 
+export interface SlotGrant {
+  session: string;
+  machine: string;
+  since: string;
+  /** When its SLOT_GRANT_MS began: as its resume last went out (w11593), so a worker the agent limit held up still has all of it. */
+  at: string;
+  /** When its gate cleared, once `at` is later: what `at` goes back to when the computer refuses the start. */
+  first?: string;
+}
+
 /** A worker a gate's clearing resumed (w1094, WorkItem.gateResumes). */
 export interface GateResume {
   session: string;
@@ -3718,6 +3749,8 @@ export interface GateResume {
   /** Its transcript's last sequence number when it was resumed: the message comes after it. */
   seq: number;
   tries: number;
+  /** w11593: the ffu build slot it was resumed for: judged again as the message goes out (Orchestrators.resumeNow). */
+  slot?: { machine: string; since: string };
 }
 
 export interface WorkBlocker {
@@ -3785,6 +3818,11 @@ export interface WorkBlocker {
     rechecks?: number;
     /** w10234: this head is an in-flight pre-merge freshness recheck; the CI queue never cancels/re-queues it. */
     recheck?: boolean;
+    /**
+     * w11565: FF Factory asked GitHub to merge `head`, on disk before it asked. A portal that is killed before it reads the
+     * answer finds the pull request merged at its next start, and files the report as after any merge of its own.
+     */
+    merging?: { head: string; at: string };
   };
   /**
    * deploy (w2140): the portal's automatic deploy is held because CI failed on the head of its main, so this gate cannot
@@ -4460,7 +4498,8 @@ export interface IntakeSummary {
     boardCheck: boolean;
     sendWork: boolean;
     dailyCap: number;
-    autoApprove: { enabled: boolean; maxPerDay: number };
+    /** `kinds`: which reports may start without a person, the policies below included (w11586). Optional for an older page. */
+    autoApprove: { enabled: boolean; maxPerDay: number; kinds?: readonly ('crash' | 'hang' | 'desync')[] };
     /** The FFBox desync PR policy (w358): such PRs are approved at once, at most maxPerDay a day. Optional for an older page. */
     desync?: { enabled: boolean; maxPerDay: number };
     /** The FFBox crash-fix policy (w1827): crash and hang diagnoses are approved at once, at most maxPerDay a day. Optional for an older page. */

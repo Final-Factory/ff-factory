@@ -22,7 +22,7 @@
 import os from 'node:os';
 import { run } from '../server/proc.ts';
 import { gitMark, LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
-import { leftFiles, removeLeft } from './gitLeftFiles.ts';
+import { deletable, leftFiles, removeLeft, isDownload, NO_DOWNLOAD } from './gitLeftFiles.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
@@ -60,6 +60,14 @@ export function readingGit(p: Pick<Proc, 'cmd' | 'name'>): string | undefined {
 
 /** How often the clones are looked through for what a cut-off fetch left in them (machine/gitLeftFiles.ts). */
 export const FILES_EVERY_MS = 6 * 60 * 60_000;
+/** When a git ran at the delete, the next try. */
+export const FILES_AGAIN_MS = 30 * 60_000;
+
+/**
+ * Whether a process is a git program, whatever it does: none may run while an unfinished pack file is deleted. Which repository one works in
+ * cannot be read on every system, so any counts. Windows gives the program's name; elsewhere it is read off the start of the command line.
+ */
+export const isGit = (p: Pick<Proc, 'cmd' | 'name'>): boolean => (p.name ? /^git(-[\w-]+)?(\.exe)?$/i.test(p.name) : /(^|[\\/])git(-[\w-]+)?(\.exe)?(?=["\s]|$)/i.test(p.cmd.slice(0, 300)));
 
 /** The daemon's own manager as a user service (server/machineDeployLinux.ts). */
 const USER_SYSTEMD = /^(\/usr)?\/lib\/systemd\/systemd\s(.*\s)?--user(\s|$)/;
@@ -111,8 +119,8 @@ export interface LookCount {
 }
 
 /** The count in the daemon's own state folder, which no worker writes; one of its own for a daemon that shares its root. Not readable: none made. */
-export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: string }): LookCount {
-  const name = `abandoned-git-looks${cfg.sharedRoot ? `-${(cfg.project ?? 'shared').replace(/[^\w-]/g, '_')}` : ''}.json`;
+export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: string }, what: '' | '.files' = ''): LookCount {
+  const name = `abandoned-git-looks${what}${cfg.sharedRoot ? `-${(cfg.project ?? 'shared').replace(/[^\w-]/g, '_')}` : ''}.json`;
   return {
     read: () => {
       try {
@@ -143,6 +151,8 @@ export interface AbandonedGitDeps {
   /** `end` only logs until these looks are FIRST_DAY_LOOKS. 'set': somebody set the mode, so it holds from the first look. */
   count: LookCount | 'set';
   procs(): Promise<Proc[]>;
+  /** The same, read now and not from a cache; empty when it may not be whole. */
+  freshProcs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
   inspect(pids: number[]): Promise<ProcFacts[]>;
@@ -153,12 +163,56 @@ export interface AbandonedGitDeps {
   end(gits: AbandonedGit[]): Promise<Map<number, string>>;
   /** The clones whose left-over files are this daemon's to look for. */
   clones(): Promise<string[]>;
+  /** Files are only logged until these looks are FIRST_DAY_LOOKS, whatever the setting says. */
+  filesCount: LookCount;
+  /** The worker install folder, real or not yet; '' when there is none: then no file is deleted. */
+  installRoot: string;
+  /** Why a clone's files stay whatever their age: its worker is not known to this daemon's portal. Undefined: it is known. */
+  stranger(clone: string): string | undefined;
   now(): number;
   log(line: string): void;
 }
 
 /** A command line for the log: no user or token of an address, and not longer than a line reads. */
 const shown = (cmd: string): string => cmd.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s"']*@/gi, '$1').replace(/(authorization|extraheader)[=:\s].*/gi, '$1=...').slice(0, 200);
+
+const GIT_RUNS = 'a git runs on this computer';
+
+/** A daemon's first day of looks, those of earlier runs included. */
+class FirstDay {
+  made?: number;
+  private failed = false;
+  private readonly count: LookCount | 'set';
+  private readonly said: (line: string) => void;
+  private readonly after: () => string;
+  constructor(count: LookCount | 'set', said: (line: string) => void, after: () => string) {
+    this.count = count;
+    this.said = said;
+    this.after = after;
+  }
+
+  on(): boolean {
+    if (this.count === 'set') return false;
+    this.made ??= this.count.read();
+    return this.made < FIRST_DAY_LOOKS;
+  }
+
+  look(): void {
+    if (this.count === 'set' || !this.on()) return;
+    this.made!++;
+    try {
+      this.count.write(this.made!);
+    } catch (e) {
+      if (!this.failed) this.said(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
+      this.failed = true;
+    }
+    if (!this.on()) this.said(`abandoned git: ${this.made} looks made, a day of them: from the next one on the setting holds: ${this.after()} (w11147)`);
+  }
+
+  words(): string {
+    return this.on() ? `, first day: ${this.made} of ${FIRST_DAY_LOOKS} looks` : '';
+  }
+}
 
 export class AbandonedGitFinder {
   private readonly d: AbandonedGitDeps;
@@ -172,33 +226,18 @@ export class AbandonedGitFinder {
   private view?: { why?: string; read: boolean };
   private looks = 0;
   private found = 0;
-  /** Looks made for the first day, those of earlier runs included. */
-  private counted?: number;
-  private countFailed = false;
+  private readonly day: FirstDay;
+  private readonly filesDay: FirstDay;
+  /** What was last said of each left-over file. */
+  private filesTold = new Map<string, string>();
   private summaryAt?: number;
   private filesAt?: number;
   private filesSaid = 'left-over files not looked for yet';
 
   constructor(d: AbandonedGitDeps) {
     this.d = d;
-  }
-
-  private firstDay(): boolean {
-    if (this.d.count === 'set') return false;
-    this.counted ??= this.d.count.read();
-    return this.counted < FIRST_DAY_LOOKS;
-  }
-
-  private countLook(): void {
-    if (this.d.count === 'set' || !this.firstDay()) return;
-    this.counted!++;
-    try {
-      this.d.count.write(this.counted!);
-    } catch (e) {
-      if (!this.countFailed) this.d.log(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
-      this.countFailed = true;
-    }
-    if (!this.firstDay()) this.d.log(`abandoned git: ${this.counted} looks made, a day of them: from the next one on the setting holds: ${this.d.mode()} (w11147)`);
+    this.day = new FirstDay(d.count, d.log, d.mode);
+    this.filesDay = new FirstDay(d.filesCount, d.log, () => `files ${d.filesMode()}`);
   }
 
   private async pick(): Promise<AbandonedGit[]> {
@@ -227,11 +266,12 @@ export class AbandonedGitFinder {
       }
       if (this.view.why) return;
       const now = this.d.now();
-      const first = this.firstDay();
+      const first = this.day.on();
       const mode = first ? 'log' : set;
       const all = await this.pick();
       this.looks++;
-      this.countLook();
+      const dayWords = this.day.words();
+      this.day.look();
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
@@ -240,9 +280,11 @@ export class AbandonedGitFinder {
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
+      // Counted only once the files were looked at in this run: a computer where a git always runs has shown nothing.
+      if (this.filesAt !== undefined) this.filesDay.look();
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
-        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${first ? `, first day: ${this.counted} of ${FIRST_DAY_LOOKS} looks` : ''}, files ${this.d.filesMode()}, w11147)`);
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${dayWords}, files ${this.d.filesMode()}${this.filesDay.words()}, w11147)`);
         this.looks = this.found = 0;
         this.summaryAt = now;
       }
@@ -253,28 +295,50 @@ export class AbandonedGitFinder {
     }
   }
 
+  /** Why no file may be deleted now. */
+  private async hold(clone: string): Promise<string | undefined> {
+    const why = this.d.stranger(clone);
+    if (why) return why;
+    const procs = await this.d.freshProcs();
+    if (!procs.length) return 'the processes could not be read';
+    return procs.some(isGit) ? GIT_RUNS : undefined;
+  }
+
   /** What cut-off fetches left in the clones. Not while any git reads from a remote: the look is tried again at the next tick. */
   private async files(now: number): Promise<void> {
     const procs = await this.d.procs();
     if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && (!p.cmd || p.cmd === p.name)))) return;
     this.filesAt = now;
+    const remove = this.d.filesMode() === 'delete' && !this.filesDay.on();
     const pids = new Set(procs.map((p) => p.pid));
     const o = { now, host: os.hostname(), alive: (pid: number) => pids.has(pid) };
     const clones = await this.d.clones();
+    const told = new Map<string, string>();
     let files = 0;
+    let gone = 0;
     let unread = 0;
+    let again = false;
     for (const clone of clones) {
       try {
         const left = await leftFiles(clone, o);
         files += left.length;
-        const did = left.length && this.d.filesMode() === 'delete' ? await removeLeft(clone, left, o) : undefined;
-        for (const f of left) this.d.log(`abandoned git: ${did ? did.get(f.path) : 'would be deleted'}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
+        const why = left.length ? this.d.stranger(clone) : undefined;
+        const did = left.length && remove ? await removeLeft(clone, left, { now, host: o.host, root: this.d.installRoot, hold: () => this.hold(clone) }) : undefined;
+        for (const f of left) {
+          const what = did?.get(f.path) ?? (!deletable(clone, f) ? 'kept: only unfinished pack files are deleted' : why ? `kept: ${why}` : (await isDownload(f.path).catch(() => false)) ? 'would be deleted' : NO_DOWNLOAD);
+          if (what === 'deleted') gone++;
+          if (what === `kept: ${GIT_RUNS}`) again = true;
+          told.set(f.path, what);
+          if (this.filesTold.get(f.path) !== what) this.d.log(`abandoned git: ${what}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
+        }
       } catch (e) {
         unread++;
         this.d.log(`abandoned git: could not look through ${clone}: ${(e as Error).message.slice(0, 200)} (w11147)`);
       }
     }
-    this.filesSaid = `${files} left-over file(s) in ${clones.length} clone(s) at ${new Date(now).toISOString()}${unread ? `, ${unread} not readable` : ''}`;
+    this.filesTold = told;
+    if (again) this.filesAt = now - FILES_EVERY_MS + FILES_AGAIN_MS;
+    this.filesSaid = `${files} left-over file(s) in ${clones.length} clone(s) at ${new Date(now).toISOString()}${gone ? `, ${gone} of them deleted then` : ''}${again ? `, some kept as ${GIT_RUNS}` : ''}${unread ? `, ${unread} not readable` : ''}`;
   }
 
   /** ps rounds a start to a second, one way or the other: off Windows a process is told by its pid and command line. */

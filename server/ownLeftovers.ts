@@ -533,6 +533,13 @@ export interface OwnLeftoverInputs {
   clones: string[];
   /** Every sandbox's folder: never a leftover. */
   sandboxes: string[];
+  /**
+   * w11576: folders whose every direct subfolder's Unity version is needed: the sandbox roots, where another daemon of this
+   * computer may have made a sandbox this one does not list.
+   */
+  versionRoots?: string[];
+  /** w11576: why another daemon's sandboxes here are not all known: no editor is judged unused then. */
+  sandboxesUnknown?: string;
   /** Sandboxes an agent works in now: no worktree inside one is touched. */
   busy: string[];
   /** Kept folders a worktree may lie in (planWorktrees). */
@@ -552,6 +559,19 @@ export interface OwnLeftoverInputs {
   slotsOnly?: boolean;
 }
 
+/** The Unity versions of every sandbox here, listed or only on disk (w11576), and of the clones; undefined when a sandbox root could not be read. */
+export async function sandboxVersions(i: Pick<OwnLeftoverInputs, 'sandboxes' | 'versionRoots' | 'clones' | 'git'>): Promise<Set<string> | undefined> {
+  const found: string[] = [];
+  for (const r of i.versionRoots ?? []) {
+    try {
+      for (const name of await fs.promises.readdir(r)) found.push(path.join(r, name));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+  }
+  return unityVersionsInUse({ projects: [...new Set([...i.sandboxes, ...found])], clones: i.clones, recentRoots: [], git: i.git });
+}
+
 /** Everything this module would remove now, and what it saw and kept. Reads only. */
 export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftoverPlan & { prune: string[] }> {
   const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs, agentSlots: i.agentSlots });
@@ -561,7 +581,12 @@ export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftove
   const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git, walk });
   // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes. w8616: nor when a
   // folder of the home walk went unread for want of time: a person's project in it would not be in `keep`.
-  const editors = walk.late
+  const inSandboxes = i.homeOffLimits || i.sandboxesUnknown ? undefined : await sandboxVersions(i);
+  for (const v of inSandboxes ?? []) keep.add(v);
+  const unknown = i.sandboxesUnknown ?? (inSandboxes ? undefined : 'a sandbox folder could not be read');
+  const editors = unknown && !i.homeOffLimits
+    ? { items: [], listed: i.editorDirs.length ? [{ path: i.editorDirs[0], why: `Unity editors: none planned, ${unknown}, so what its sandboxes use is not known (w11576)` }] : [] }
+    : walk.late
     ? { items: [], listed: [{ path: i.home, why: 'Unity editors: none planned, a folder of the home folder did not answer in time, so what its projects use is not known (w8616)' }] }
     : await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
   return {
@@ -601,15 +626,15 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
   return out;
 }
 
-/** w11545: why a worktree in a worker's temp folder stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
+/** w11545: why a worktree in a worker's temp folder or sandbox stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
 function workerWhy(p: string, rp: string, g: CleanupGuard): string | undefined {
-  const { resumable, workerTemps } = g;
-  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}) };
+  const { resumable, workerTemps, keptSandboxes } = g;
+  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}), ...(keptSandboxes ? { keptSandboxes } : {}) };
   return neverDelete(p, own, { claudeWorktrees: true }) ?? neverDelete(rp, own, { claudeWorktrees: true });
 }
 
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
-export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low' | 'agentSlots'> & { procs: () => Promise<string[]>; clock?: () => number }) {
+export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low' | 'agentSlots' | 'sandboxesUnknown'> & { versions?: () => Promise<Set<string> | undefined>; procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
     const now = i.clock?.() ?? Date.now();
     if (it.rule === 'leftover') return undefined;
@@ -620,7 +645,15 @@ export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' 
     }
     const procs = await i.procs().catch(() => undefined);
     if (!procs) return 'the process list could not be read';
-    if (it.rule === 'unity-editor') return editorBlocked(it.path, i.guard, procs);
+    if (it.rule === 'unity-editor') {
+      if (i.sandboxesUnknown) return i.sandboxesUnknown;
+      if (i.versions) {
+        const used = await i.versions();
+        if (!used) return 'a sandbox folder could not be read';
+        if (used.has(path.basename(it.path))) return 'a sandbox uses it now';
+      }
+      return editorBlocked(it.path, i.guard, procs);
+    }
     // old-worktree
     const rp = await realAsync(it.path);
     if ((await Promise.all(i.busy.map(realAsync))).some((b) => within(rp, b))) return 'an agent works in its sandbox now';

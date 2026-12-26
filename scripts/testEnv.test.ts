@@ -59,6 +59,23 @@ test('testEnv: npm test and npm run test:coverage load the guard before any test
   for (const s of ['test', 'test:coverage']) assert.match(scripts[s], /^node --import \.\/scripts\/testEnv\.ts --test /, s);
 });
 
+test("w11577: Linux CI's unit-test step runs npm run test:coverage's command, the guard included", () => {
+  const scripts = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).scripts as Record<string, string>;
+  const yml = fs.readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const files = /files=\$\(node scripts\/test-shards\.ts --shard .*\}\} (.+)\)/.exec(yml)?.[1];
+  const step = / -- (node .*--experimental-test-coverage .*\$files) 2>&1/.exec(yml)?.[1];
+  assert.ok(files && step, 'the unit-test step of ci.yml reads differently: update this check with it');
+  // What CI adds on purpose: the types stripped once a shard (w11543), its reporters and the timeout (TEST_FLAGS), and
+  // the coverage as lcov for the coverage job.
+  const command = step
+    .replace(' --import ./scripts/stripCache.ts', '')
+    .replace(' $TEST_FLAGS', '')
+    .replace(' --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov"', '')
+    .replace('$files', files)
+    .replaceAll("'", '');
+  assert.equal(command, scripts['test:coverage']);
+});
+
 test('testEnv: a token planted in the parent environment is not visible inside the tests', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'testenv-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -126,6 +143,29 @@ test('w6273: a git a test starts asks no credential helper the machine names and
   assert.notEqual(guarded.status, 0, 'with no helper and no prompt there is no credential');
   assert.doesNotMatch(guarded.stdout, /password=/);
   assert.equal(fs.existsSync(marker), false, 'the planted helper never ran');
+});
+
+test('w11575: a commit or a fetch in a test starts no background git that writes in the repository after it returned', { skip: spawnSync('git', ['--version']).status !== 0 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'testenv-maint-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const started = (name: string, env: NodeJS.ProcessEnv) => {
+    const repo = path.join(dir, name);
+    const git = (...a: string[]) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { env: { ...env, GIT_TRACE: '1' }, encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stderr;
+    };
+    git('init', '-q', repo);
+    const said = git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'x') + git('-C', repo, 'fetch', '-q', repo);
+    return /(?:maintenance run|gc) .*--auto|gc --auto/.test(said);
+  };
+  // Control: with the guard's entries taken out git starts it (the check below is a real one).
+  const none = path.join(dir, 'no-config'); // git for Windows cannot open os.devNull
+  fs.writeFileSync(none, '');
+  const bare: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: none, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of Object.keys(TEST_GIT_ENV)) if (k.startsWith('GIT_CONFIG_')) delete bare[k];
+  assert.equal(started('bare', bare), true);
+  assert.equal(started('guarded', process.env), false);
 });
 
 test("w6895: on Windows a test's PowerShell keeps its module cache in a real cache file, not in the repo and not off", { skip: process.platform !== 'win32' && 'Windows only' }, () => {

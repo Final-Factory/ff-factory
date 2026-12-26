@@ -11,9 +11,11 @@ import https from 'node:https';
 import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
-import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
+import { HUB_USER, NO_SUCH_CALL, signHeaders, type CellSettings, type Reach } from './cellIdentity.ts';
+import { linkOf } from '../shared/projectLink.ts';
 import { clientAddress } from './clientAddress.ts';
 import type { OwnLedger, PeerLedger } from './peerLedger.ts';
+import type { SplitWord } from './splitWorkers.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
 import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
 import type { Notice } from './notify.ts';
@@ -195,6 +197,8 @@ export interface CellProxyDeps {
   machineLinkMode: () => MachineLinkMode;
   /** The hub's publicUrl, for the cell's (§3.3: <hub URL>/p/<id>). */
   publicUrl: () => string | undefined;
+  /** w11590: a cell took its request numbers (from `from`), and used numbers up to `usedBefore` before. */
+  tookNumbers?(id: string, from: number, usedBefore: number): void;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   now?: () => number;
@@ -226,6 +230,8 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** w11590: until a project has said that it took its request numbers: the release before took the settings without them. */
+const NUMBERS_RESEND_MS = 5_000;
 /** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
 const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
 const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
@@ -693,10 +699,15 @@ export class CellProxy {
   }
 
   /** The settings the hub owns for the cell `id` (§3.3, §4.5 PUT /internal/project). */
-  settingsOf(id: string): { basePath: string; publicUrl?: string; github: { login: string; token?: string } | null } {
+  settingsOf(id: string): CellSettings {
     const p = this.d.projects.list().find((x) => x.id === id);
     const base = this.d.publicUrl()?.replace(/\/+$/, '');
-    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null };
+    const machines = Object.fromEntries(Object.entries(p?.machines ?? {}).flatMap(([mid, m]) => {
+      const link = linkOf(m);
+      return link === 'none' ? [] : [[mid, link] as const];
+    }));
+    const n = p?.requestNumbers;
+    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null, machines, ...(n ? { requestNumbers: { from: n.from, to: n.to, ...(n.both ? { both: n.both } : {}) } } : {}) };
   }
 
   /**
@@ -790,6 +801,11 @@ export class CellProxy {
     return entry.done;
   }
 
+  private numbersOpen(id: string): boolean {
+    const n = this.d.projects.list().find((p) => p.id === id)?.requestNumbers;
+    return !!n && n.usedBefore === undefined;
+  }
+
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
     const people = this.peopleOf(cell.id);
@@ -822,7 +838,7 @@ export class CellProxy {
     for (const [p, initialBody, opts] of bodies) {
       let body = initialBody;
       const key = `${cell.id} ${p}`;
-      const resendMs = opts?.resendMs ?? RESEND_MS;
+      const resendMs = opts?.resendMs ?? (p === '/internal/project' && this.numbersOpen(cell.id) ? NUMBERS_RESEND_MS : RESEND_MS);
       let text = createHash('sha256').update(JSON.stringify(opts?.hashBody ?? body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < resendMs) continue;
@@ -878,6 +894,10 @@ export class CellProxy {
         this.sent.set(key, { at: now, body: text });
         if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
         if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
+        if (p === '/internal/project') {
+          const n = (parsed(r.body) as { requestNumbers?: { from?: unknown; usedBefore?: unknown } } | undefined)?.requestNumbers;
+          if (typeof n?.from === 'number' && typeof n.usedBefore === 'number') this.d.tookNumbers?.(cell.id, n.from, n.usedBefore);
+        }
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
@@ -1029,10 +1049,10 @@ export class CellProxy {
    * w11534: one exchange between the hub's ledger and the Final Factory cell's (server/peerLedger.ts), with no other cell:
    * their ids are their own. A cell that is down, or of a release without the call, leaves its requests not read here.
    */
-  exchangeLedger(peer: PeerLedger, own: () => OwnLedger): Promise<void> {
+  exchangeLedger(peer: PeerLedger, own: () => OwnLedger, /** w11545: the workers in both portals (server/splitWorkers.ts). */ split?: () => SplitWord): Promise<void> {
     return this.poll('ledger', async (cell) => {
       if (cell.id !== 'final-factory') return undefined;
-      const r = await this.call(cell, 'POST', '/internal/ledger', peer.message(own()), true);
+      const r = await this.call(cell, 'POST', '/internal/ledger', { ...peer.message(own()), ...(split ? { split: split() } : {}) }, true);
       if (r.status !== 200) {
         peer.failed(r.status === 404 ? 'its release has no such call yet' : r.status ? `it answered ${r.status}` : 'it is unreachable');
         return `POST /internal/ledger failed (${r.status || 'unreachable'})`;

@@ -674,6 +674,25 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
 }
 
 /**
+ * w11555: `<root>/tools` and what the daemon keeps in it, as far as Low workers can still change it: a link, or a label below
+ * Medium (or one this cannot read, as on a Windows in another language) after labelling. A light child's daemon works there
+ * outside the fence, so it starts no run with one left. The sessions' Gits are looked at one by one: one from before the label may be Low of its own.
+ */
+export async function openKeptTools(root: string, exec: Exec): Promise<string[]> {
+  const tools = path.join(root, 'tools');
+  const open: string[] = [];
+  const gits = path.join(tools, 'git-session');
+  const sessions = fs.lstatSync(gits, { throwIfNoEntry: false })?.isDirectory() ? fs.readdirSync(gits).map((n) => path.join(gits, n)) : [];
+  for (const p of [tools, ...[...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(tools, c)), ...sessions]) {
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st) continue;
+    const now = st.isSymbolicLink() ? undefined : await exec('icacls', [p], { timeoutMs: 60_000 });
+    if (now?.code !== 0 || isLabelledBelowMedium(now.stdout) || (/\(NW\)/.test(now.stdout) && !/Mandatory Label\\(Medium|High|System) /i.test(now.stdout))) open.push(p);
+  }
+  return open;
+}
+
+/**
  * The CI runners whose job process would start at Low (w5440): each `<root>/<CI child>/<runner>/bin/Runner.Worker.exe`
  * that icacls says is labelled Low. The daemon checks this after labelling and says it loudly, since such a runner fails
  * every Windows job before its first step. Exported for tests.
@@ -1902,6 +1921,38 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
   say(`worker integrity: read labels set on ${todo.length - failed.size} of ${todo.length} paths (${o.what ?? "No-Read-Up on the daemon's folder, secrets and root.json; their worker reads given back"})`);
   if (stopped) o.stopUnless?.onStop?.();
   return failed.size === 0;
+}
+
+/** One file as it is now, so one made anew at the same path is told apart; undefined when it is not there. */
+const fileMark = (p: string): string | undefined => {
+  try {
+    const s = fs.statSync(p);
+    return s.isFile() ? `${s.ino}:${s.birthtimeMs}` : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * w11582: gives back the files of noReadUpTargets that were made after the label pass. A pass labels only what is there, and a
+ * file made later in the daemon's folder inherits that folder's No-Read-Up, so a project daemon's first start, whose portal
+ * sends person-play.json and cleanup.json seconds after the labels, had them refused and its read fence taken off. Only
+ * given-back files are looked at: this opens what the pass itself would have opened, and closes nothing. `seen` holds the files
+ * already found labelled (path to fileMark), so a repeated look starts no icacls. False when one could not be labelled.
+ */
+export async function labelMadeLater(t: readonly LabelTarget[], seen: Map<string, string>, exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; mark?: (p: string) => string | undefined } = {}): Promise<boolean> {
+  const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
+  const mark = o.mark ?? fileMark;
+  const fresh: { x: LabelTarget; m: string }[] = [];
+  for (const x of t) {
+    if (x.sddl !== READ_BACK.file) continue;
+    const m = mark(x.path);
+    if (m && seen.get(x.path) !== m && !sys(x.path)) fresh.push({ x, m });
+  }
+  if (!fresh.length) return true;
+  if (!(await labelNoReadUp(fresh.map((f) => f.x), exec, say, { systemDrive: sys, what: 'given-back files made after the label pass, w11582' }))) return false;
+  for (const { x, m } of fresh) seen.set(x.path, m);
+  return true;
 }
 
 /**

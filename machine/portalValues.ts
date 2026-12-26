@@ -120,6 +120,8 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   // refusing the whole message would take the computer away from its portal.
   welcome: null,
   resumable: null,
+  // A reason to show and a time (w11545).
+  agents_hold: null,
   // Their id only finds a running worker, or nothing.
   stop: null,
   interrupt: null,

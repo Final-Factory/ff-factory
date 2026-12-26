@@ -23,6 +23,7 @@ import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
+import { fenceThread } from './fenceGuard.ts';
 import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
@@ -94,4 +95,4 @@ const CHECKS = {
 
 export type StartChecks = typeof CHECKS;
 
-serveChecks(CHECKS);
+serveChecks(CHECKS, fenceThread);

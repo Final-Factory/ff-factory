@@ -776,6 +776,13 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      line until the dispatcher's `hold_machine` (with that work_id, which its guard lets through) sets it. Every hold and
      setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
      ([machines.md](machines.md), "A person's hold reaches what sets it").
+     - An ask that changes nothing is answered ALREADY IN FORCE and is neither recorded nor spent; `scope` and `except` are
+       compared too (w11585). `except` replaces the list in force. Only the person's own words change what a hold in force
+       lets through: an ask without them is refused, not left for the dispatcher.
+     - Words the person wrote in All projects count here when `route_to_project` carried them as `person_words` and the hub's
+       signature verifies: the project keeps them on the chat (`routedWords`, 72 hours) and `update_work hold`, quoting them
+       verbatim, sets the hold, its exception or its lift at once. A quote without that signature is refused. No other gate
+       reads them.
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
    - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
      settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
@@ -2215,6 +2222,12 @@ from the other pilots, server/mergeOnGreen.ts) is in the arm:
   in a gated repository) is run, and a failure refused with its lines and the section to add (Kind:, a claims table, Not
   verified:). Before, FinalFactory #3741 (a draft), #3748 and #3760 (no Evidence section) were each refused only after
   green CI, a worker turn each. `ff-pr push` runs the same check after its push and prints a WARNING when it fails.
+- w11565: a merge FF Factory was stopped in the middle of finishes itself. Just before it asks GitHub, the blocker watch
+  records the head on the gate (`mergeOnGreen.merging`) and waits for the ledger to be on disk
+  (Orchestrators.mergeBegun). At the next start a pull request found merged at that very head is FF Factory's own merge:
+  the worker's report is filed as after any merge on green. Before, ffu#3585 (merged 2026-12-26 at 03:59:03Z as the cell was
+  killed for memory) was logged as "FF Factory did not merge it" and the report was dropped. Merged at another head, or with
+  no such record, it is still somebody else's merge.
 - w5549 (the rogue-worker audit w5451, item 17; lothsahn: "merge_on_green only merges the worker's own PR"): FF Factory
   merges on green only the worker's own pull request, read from GitHub, never from the worker's word. When it arms,
   blocked_on reads the pull request (the same health read, now with `headRefName`, `headRepository`,
@@ -3464,6 +3477,10 @@ what changed there and pushes it (`server/memoryGit.ts`, on every backup pass: a
 - **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the neutral noreply
   identity (`FF Factory <ff-factory@users.noreply.github.com>`, w10192), never a single person's or this machine's global identity.
 - It never pulls, merges or force-pushes. One machine owns a memory root; a push that is refused stays local and says so.
+- **A project's cell has its own branch** (w11565): `cell/<project>` in the same repository, asked for and pushed with its
+  vault's GitHub token (docs/vault.md 13.1). A cell moved off the main portal starts with a copy of that portal's memory,
+  repository included, and both go on committing: on one branch the second to push is refused for good, and a merge would
+  carry the folders one of them removed into the other. The main portal keeps the branch it has.
 
 To switch it on (the owner does this once; nothing in config changes):
 
@@ -3902,7 +3919,7 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 | `[heartbeat]` | each person's own orchestrator, with that person's busy workers, when they turned it on |
 | `[timer <id> "<title>"]` | the orchestrator that set the timer ([Timers](#timers)): after its current turn, coalesced |
 | `[person message]` | the recipient's own orchestrator (message_person), and a notification to the recipient alone |
-| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for an obvious bug), gathered a minute at a time ([intake.md](intake.md)) |
+| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for a crash, a hang or a desync), gathered a minute at a time ([intake.md](intake.md)) |
 | `[intake question]` | the reviewers' own orchestrators, when a worker on an intake request stops at a design decision |
 | `[needs you] wNNN "title"` | the own orchestrator of each person a request waits on: the dispatcher's question, a worker's `waiting_on_person`, or a worker report whose "still open" line names a person; once per question ([Questions for a person](#questions-for-a-person-needs-you-w1378)) |
 | `[needs you] digest` | the same, for the waits open when w1378 shipped (or begun while the portal was down): one message per person, once, 3 minutes after a start |
@@ -4608,7 +4625,8 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
-  matches nothing (the attack test in `orchestratorsPeople.test.ts`). Not carried: `delete_memory`/`restore_memory`
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which
+  also takes words the hub signed (w11585, `routedPersonWords`). Not carried: `delete_memory`/`restore_memory`
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.

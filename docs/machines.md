@@ -354,7 +354,7 @@ commits nothing fetched before accounts for: first the remote's commits alone (n
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
 ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
 nothing and says so. A project's own daemon looks for its own git too, with the leftover reaper off (`leftovers: false`) as well, and one that the computer's own daemon starts follows that daemon's settings. Two daemons that share an install folder have a mark each, so neither takes the other's git. Every 6 hours (not with `off`) the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them). `FF_ABANDONED_GIT_FILES=log` (the default) says `would be deleted`, `delete` deletes them.
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them). Of these only git's unfinished pack files directly in the pack folder (`tmp_pack_*`, `tmp_idx_*`, `tmp_rev_*`) are ever deleted; the rest is only named in the log. One goes when nothing touched it for a day, no git program at all runs on the computer (asked again right before each delete; when one runs, the next try is half an hour later), it lies inside the worker install folder, and every worker that was in the clone's agent folder is known to this computer's portal (its notes, w11563, which must have begun while the folder was new or empty: one that is older keeps its files until it is emptied or deleted; so does one another project's daemon holds). A `tmp_pack_*` whose header counts fewer than 2 objects, or whose first object is no commit or tag, stays: a cut-off `git add` of a large file or `git fast-import` writes such a one, and it may be the only copy. Two rare cases cannot be told from a download, and go after the day: a `git bundle unbundle` cut off part way (or a fetch from another clone on the computer), which matters only when the bundle or that clone was deleted since; and a `git fast-import` whose first commit changes no file, stopped in the moment between git writing the real count and giving the pack its final name. A copy a person names `tmp_pack_` and six letters or digits goes too, as with git's own prune; a git in WSL or a container, or another user's on a Linux with `hidepid`, is not seen, so there only the day without a change protects its file. A daemon first only logs `would be deleted` for a day of looks of its own (288, counted once it has looked at the files since its start). `FF_ABANDONED_GIT_FILES=log` turns the deleting off; so does any value but `delete`, and `FF_ABANDONED_GIT` set to `log`, unless this one says `delete`, or to `off`, whatever this one says.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -1903,6 +1903,35 @@ most one Unity editor. The folder name is also the Unity project name, so the ed
 `<name>@<hash>`, which the guard pins its agents to. They are addressed as `<machine>/<name>`, e.g.
 `lothdesktop/sb1`. The daemon does the work (`machine/sandboxes.ts`, `SandboxPool`); the portal keeps the labels
 and agents and shows what the daemon reports.
+
+**Whose work a sandbox holds (w11563):** two portals can use one computer, each knowing only its own workers. Beside each sandbox,
+`<sandbox_root>/.ff-workers/<name>/` has one file per worker that ran there, `<worker id>.json`: when it was last seen running, and
+its agent host's folder. Every daemon on the computer writes its own workers' files and reads all of them. While one is of a worker this
+daemon's portal does not know, or nobody has a record of who was there:
+
+- While that worker runs (its host's process lives, or it was noted in the last 5 minutes), nobody starts there and nothing there is
+  switched, saved, renamed, deleted or stopped.
+- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an
+  uncommitted or untracked file, or a commit on no branch keeps the sandbox (`kept`, shown as "not free: ..."). `Temp/UnityLockfile`
+  alone does not: a crashed editor leaves it behind, so it counts only while an editor runs that names no project (one that names this
+  project is a process there). A delete also stops at an ignored file Unity does not make again, a stash and a commit on no remote.
+  What cannot be read counts as unsaved.
+- With nothing left there, the sandbox is free and the unknown worker's file goes. With only what a delete would lose left, the file is
+  marked `clean`: others may work there, the ignored files stay where they are, and a delete still keeps the sandbox.
+
+A worker that was in the sandbox last may always come back to it. A light folder is not looked at with git, so while it holds anything of
+an unknown worker, no other worker starts there. Sandboxes without a note get one as soon as the daemon is linked, from its own memory of
+who was there. A start whose note cannot be written (a full disk) is refused.
+
+To free a kept one, commit and push the work or move it out of the sandbox. The clean-up deletes nothing in a kept sandbox, its Library
+caches are not trimmed and its editor is not restarted. A computer pause leaves unknown workers' programs running, the compile cache
+servers of their ffu slots too; the stop of a build that fills the disk and the stop of an idle bench holder leave them alone as well, and
+such a worker keeps its place in the slot line. With a shared worker
+root (`sharedRoot`), a request number this portal has closed is no reason to delete a folder: the other portal may use the same number.
+A daemon that changes a sandbox holds `.ff-workers/<name>.claim` meanwhile, so another one starts nobody there. The
+pool's own repair, reset and cache trimming hold it too. A reinstall or uninstall refuses while `children.json` in the daemon's folder
+lists a project, as its workers run on this install and are not in this portal's list; and, also once that project is gone, while a sandbox
+or light folder that holds anything has a file of a worker missing from `cleanup-facts.json`, or such a worker holds an ffu slot (`uninstall --force` goes on).
 
 **Settings** (`add_machine`, kept on the record and in `daemon.json`, and sent to the daemon in every `welcome`, so a
 change applies on the next reconnect; omitted on a redeploy: kept):
@@ -4763,8 +4792,10 @@ must hold its main clone.
 
 - **At most one per machine:** `Projects.setMachine` refuses a second active `profile: 'full'` project on the same machine.
 - **In-place game root, isolated child secrets:** The child sets `sharedRoot` to the parent's worker root so it uses `<root>/repo`, `<root>/sandboxes`, and Unity in place without cloning or moving 50+ GB of sandboxes, while keeping its own `daemon.json`, `secrets/`, `temp/`, and `rpc/` under `<root>/children/<project>/`.
-- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child; on `project-unassign`, the parent reclaims it.
-- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline records `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
+- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child once no worker of the parent holds a sandbox and nothing of the pool runs; on `project-unassign`, the parent reclaims it once the child's workers have finished (docs/multi-project.md, w11545).
+- **One clean-up per computer (w11545):** Only the parent sweeps, frees low disk and stops slot growth on the shared root. The child does none of it. Each writes what its portal says holds work to `shared-root-facts.json` in its own app folder every 15 s (`machine/sharedRoot.ts`), and judges by both. While the other's facts are missing or older than 90 s, nothing on the root is taken for finished.
+- **Each portal keeps to its own light folders (w11587):** Each daemon also writes which light agent folders it made (`made`), used or not. The main daemon's are those on disk that no project's daemon made. A daemon starts no worker in, makes, releases or deletes none of the other's, empty or not, and its portal lists them as another portal's (`otherPortal`): not counted, not free, not swept. A worker refused a start there gets a new light folder on the same computer, and the old one stays. While the other's facts are missing, or are from code that does not say what it made, a folder this daemon does not know as its own may be the other's: nobody starts there, and the worker waits instead of moving.
+- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline is refused, as its daemon cannot say `fullProfileShared` (w11545). A share queued before that rule has `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1
 
