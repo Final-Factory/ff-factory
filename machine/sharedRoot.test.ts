@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Daemon } from './daemon.ts';
 import { peerView, readSharedRootFacts, SHARED_ROOT, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
+import { AGENT_CAP_REFUSAL } from '../server/machines.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 /** The parts of the daemon these tests ask. */
@@ -118,4 +119,95 @@ test("w11545: a disconnected project's last word keeps its workers' folders for 
   assert.equal(v.unknown, undefined);
   assert.ok(v.resumable.has('bbbbbbbb'));
   assert.equal(v.known.has('bbbbbbbb'), false);
+});
+
+test("w11545: a project's daemon that started again, its portal away: where its workers work is still told, nothing is judged finished", async (t) => {
+  const { parent, child, childFacts } = pair(t);
+  // A first start: its portal has never answered, and no worker ran there.
+  (child as unknown as { welcomed: boolean }).welcomed = false;
+  child.owners = undefined;
+  child.mayReturn = undefined;
+  child.writeSharedRootFacts();
+  await later();
+  let v = peerView([{ file: childFacts }]);
+  assert.equal(v.silent, undefined, 'it holds nothing but what it lists: the main portal goes on starting its own workers');
+  assert.ok(v.unknown);
+  assert.deepEqual(parent.closedSessionDirs(), []);
+
+  // Later: linked once, then started again without its portal.
+  edit(childFacts, (f) => {
+    f.owners = { bbbbbbbb: { requests: [], sandbox: 'agent7' } as never };
+    f.mayReturn = ['bbbbbbbb'];
+    delete f.neverLinked;
+  });
+  delete (child as unknown as { lastWordMemo?: unknown }).lastWordMemo;
+  child.writeSharedRootFacts();
+  await later();
+  v = peerView([{ file: childFacts }]);
+  assert.equal(v.silent, undefined);
+  assert.ok(v.unknown, 'not linked: nothing is finished');
+  assert.equal(v.owners.bbbbbbbb?.sandbox, 'agent7');
+  assert.ok(v.mayReturn.has('bbbbbbbb'));
+  assert.deepEqual(parent.closedSessionDirs(), []);
+
+  // Its facts damaged: where its workers work cannot be told, so no folder is taken for free.
+  fs.writeFileSync(childFacts, '{');
+  delete (child as unknown as { lastWordMemo?: unknown }).lastWordMemo;
+  child.writeSharedRootFacts();
+  assert.ok(peerView([{ file: childFacts }]).silent);
+});
+
+test('w11545: the facts of an unassigned project that cannot be read keep every folder, and hold up no start', (t) => {
+  const file = path.join(tmpDir('w11545-retired-', t), 'x.json');
+  fs.writeFileSync(file, '{');
+  const v = peerView([{ file, retired: true }]);
+  assert.ok(v.unknown);
+  assert.equal(v.silent, undefined);
+});
+
+test('w11545: while the game sandboxes wait to change hands, no new worker is placed in one or counted, and its refusal goes back to the queue', (t) => {
+  const { parent } = pair(t);
+  let holders: string[] | undefined;
+  const sent: { type: string; list?: { id: string; lingering?: unknown[] }[] }[] = [];
+  const d = parent as unknown as Omit<Inner, 'children'> & {
+    pool: Record<string, unknown>;
+    children: unknown;
+    handoverHolders(): string[] | undefined;
+    handoverBlock(): string | undefined;
+    sharedStartRefusal(sandbox: string, id: string): string | undefined;
+    reportSandboxes(): void;
+    send(m: unknown): void;
+    leavingRoot: boolean;
+    localStartRefusal(spec: object, id: string): string | undefined;
+    fence: { startGate(x: boolean): unknown };
+  };
+  d.pool.list = () => ['alpha', 'beta'].map((id) => ({ id, path: `/x/${id}`, status: 'ready', createdAt: '2026-12-26T00:00:00Z' }));
+  d.pool.inFlight = () => undefined;
+  d.send = (m) => void sent.push(m as never);
+  d.sharedRootPeers = () => [];
+  const kids = d.children as { active?(): boolean } | undefined;
+  d.children = { ...kids, waitingForSandboxes: () => 'final-factory', handoverHolders: () => holders, hasFullProfile: () => true, active: () => false, stopAll: async () => {} };
+  d.owners = { aaaaaaaa: { requests: [{ id: 'w1' }], sandbox: 'alpha' } };
+  holders = d.handoverHolders();
+  assert.deepEqual(holders, ['aaaaaaaa alpha']);
+  assert.match(d.handoverBlock()!, /alpha \(w1\)/);
+  d.reportSandboxes();
+  const list = sent.findLast((m) => m.type === 'sandboxes')!.list!;
+  assert.equal(list.find((s) => s.id === 'alpha')!.lingering, undefined, 'its own worker goes on there');
+  assert.equal(list.find((s) => s.id === 'beta')!.lingering?.length, 1, 'nobody else is placed');
+
+  // The portal placed one there all the same, and says so.
+  d.owners = { aaaaaaaa: { requests: [{ id: 'w1' }], sandbox: 'alpha' }, dddddddd: { requests: [{ id: 'w2' }], sandbox: 'beta' } };
+  assert.equal(d.sharedStartRefusal('alpha', 'aaaaaaaa'), undefined);
+  const no = d.sharedStartRefusal('beta', 'dddddddd');
+  assert.match(no!, AGENT_CAP_REFUSAL);
+  assert.doesNotMatch(d.handoverBlock()!, /beta/);
+  d.owners = { dddddddd: { requests: [{ id: 'w2' }], sandbox: 'beta' } };
+  assert.doesNotMatch(d.handoverBlock() ?? '', /still hold/, 'the wait ends with the workers that were there');
+
+  d.sharedRootPeers = () => [{ file: '/nowhere/facts.json' }];
+  assert.match(d.sharedStartRefusal('agent3', 'dddddddd')!, AGENT_CAP_REFUSAL);
+  d.leavingRoot = true;
+  d.fence.startGate = () => ({});
+  assert.match(d.localStartRefusal({}, 'dddddddd')!, AGENT_CAP_REFUSAL);
 });

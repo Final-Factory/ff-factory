@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CHILDREN, ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenFile, type ChildProc } from './childDaemons.ts';
 import type { DaemonConfig } from './daemon.ts';
+import { peerView, sharedRootFactsFile, writeSharedRootFacts, type SharedRootFacts } from './sharedRoot.ts';
 
 function tmpDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -199,5 +200,119 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('w11545: a full-profile project is disconnected', () => {
+  const rig = (t: { after(f: () => unknown): void }) => {
+    const base = tmpDir('ff-w11545-retire-');
+    const root = path.join(base, 'ffw');
+    const appDir = path.join(root, 'daemon');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'sandboxes.json'), '{"sandboxes":[]}');
+    const look = CHILDREN.HANDOVER_LOOK_MS;
+    CHILDREN.HANDOVER_LOOK_MS = 10;
+    const sent: { type: string; ok?: boolean }[] = [];
+    const o = { block: undefined as string | undefined, holders: undefined as string[] | undefined, waits: 0, lock: async () => {} };
+    const make = () =>
+      new ChildDaemons({
+        cfg: { portalUrl: 'http://127.0.0.1:8787', id: 'biscuit', token: 'p', root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 4, maxAgentsPerSandbox: 2, maxAgents: 6, maxUnity: 2 } } as DaemonConfig,
+        appDir,
+        script: '/app/machine/daemon.ts',
+        nodeArgs: [],
+        version: 'v',
+        holds: () => ({ total: 6, parentUsed: 0 }),
+        handoverBlock: () => o.block,
+        handoverHolders: () => o.holders,
+        onHandoverWait: () => void o.waits++,
+        send: (m) => sent.push(m as never),
+        log: () => {},
+        lockSecrets: async (dir) => {
+          fs.mkdirSync(dir, { recursive: true });
+          await o.lock();
+        },
+        spawn: () => fakeProc(),
+      });
+    const children = make();
+    t.after(async () => {
+      CHILDREN.HANDOVER_LOOK_MS = look;
+      await children.stopAll();
+      fs.rmSync(base, { recursive: true, force: true });
+    });
+    const childApp = childFiles(path.join(base, 'ff-final-factory')).appDir;
+    const assign = () => children.assign('final-factory', 4, 2, 'ffm_biscuit_' + 'a'.repeat(48), 'full');
+    const until = async (f: () => boolean) => {
+      for (let i = 0; i < 300 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(f());
+    };
+    const gone = async () => {
+      await children.unassign('final-factory');
+      children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+      await until(() => !children.hasFullProfile());
+    };
+    return { appDir, childApp, children, make, assign, gone, until, sent, o };
+  };
+  const facts = (o: object) => ({ at: new Date().toISOString(), project: 'final-factory', pid: 1, connected: true, live: [], sessions: [], folders: [], resumable: [], wakes: [], ...o }) as SharedRootFacts;
+
+  it('one that never said anything and ran no worker leaves nothing behind', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    await r.gone();
+    assert.deepEqual(r.children.sharedRootPeers(), []);
+  });
+
+  it("its last word is kept in the main daemon's folder, whatever becomes of its own, until it runs here again", async (t) => {
+    const r = rig(t);
+    await r.assign();
+    writeSharedRootFacts(sharedRootFactsFile(r.childApp), facts({ sessions: ['bbbbbbbb'] }));
+    await r.gone();
+    fs.rmSync(r.childApp, { recursive: true, force: true });
+    for (const c of [r.children, r.make()]) {
+      const v = peerView(c.sharedRootPeers());
+      assert.equal(v.unknown, undefined);
+      assert.ok(v.resumable.has('bbbbbbbb'));
+    }
+    await r.assign();
+    assert.deepEqual(r.children.sharedRootPeers(), [{ file: sharedRootFactsFile(r.childApp) }]);
+  });
+
+  it("its word is gone but its workers' records are not: each keeps its folders", async (t) => {
+    const r = rig(t);
+    await r.assign();
+    fs.mkdirSync(path.join(r.childApp, 'hosts', 'cccccccc'), { recursive: true });
+    await r.gone();
+    const v = peerView(r.children.sharedRootPeers());
+    assert.equal(v.unknown, undefined);
+    assert.ok(v.resumable.has('cccccccc'));
+  });
+
+  it('assigned again just as it goes: one daemon has the sandboxes, never two', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    await r.children.unassign('final-factory');
+    r.o.block = 'a worker holds one';
+    r.o.lock = async () => {
+      children_gone();
+      await r.until(() => !r.children.hasFullProfile());
+    };
+    const children_gone = () => r.children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+    await r.assign();
+    assert.equal(r.children.sandboxOwner(), undefined, 'they went back: it waits for them again');
+    assert.equal(r.children.waitingForSandboxes(), 'final-factory');
+  });
+
+  it('who held a sandbox when the wait began is kept across a restart and a second assign, and dropped at the end', async (t) => {
+    const r = rig(t);
+    r.o.block = 'a worker holds one';
+    r.o.holders = ['aaaaaaaa alpha'];
+    await r.assign();
+    assert.equal(r.o.waits, 1);
+    r.o.holders = ['aaaaaaaa alpha', 'dddddddd beta'];
+    await r.assign();
+    assert.deepEqual(r.children.handoverHolders(), ['aaaaaaaa alpha']);
+    assert.deepEqual(readChildren(childrenFile(r.appDir))[0].holders, ['aaaaaaaa alpha']);
+    r.o.block = undefined;
+    await r.until(() => r.children.sandboxOwner() === 'final-factory');
+    assert.equal(readChildren(childrenFile(r.appDir))[0].holders, undefined);
   });
 });

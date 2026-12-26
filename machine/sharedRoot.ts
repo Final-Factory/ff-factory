@@ -58,6 +58,25 @@ export interface SharedRootFacts {
   known?: string[];
   partKnown?: string[];
   context?: StaleContext;
+  /** Its portal has never said anything to it, and it has run no worker here: it holds only what is listed above. */
+  neverLinked?: boolean;
+}
+
+/**
+ * What a daemon's portal said last, for a daemon that has started again and not heard it yet: `last` is its own facts file
+ * as it found it. Not linked, so nothing is judged finished by it; but where its workers work can still be told.
+ */
+export function withLastWord(own: SharedRootFacts, last: SharedRootFacts | undefined): SharedRootFacts {
+  if (own.owners || !last) return own;
+  return {
+    ...own,
+    connected: false,
+    resumable: [...new Set([...last.resumable, ...own.resumable])],
+    ...(last.owners ? { owners: last.owners } : {}),
+    ...(last.owners && last.ownersAt ? { ownersAt: last.ownersAt } : {}),
+    ...(last.mayReturn ? { mayReturn: last.mayReturn } : {}),
+    ...(last.neverLinked && !last.owners ? { neverLinked: true } : {}),
+  };
 }
 
 export interface SharedRootPeer {
@@ -129,7 +148,8 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     const f = readSharedRootFacts(p.file);
     if (!f) {
       v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
-      v.silent ??= v.unknown;
+      // Of one unassigned nothing runs any more: it uses no folder now, whatever is finished.
+      if (!p.retired) v.silent ??= v.unknown;
       continue;
     }
     // A light folder it made is its own to delete, used or not, connected or not.
@@ -160,7 +180,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));
     v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
     const age = now - Date.parse(f.at);
-    if (age > SHARED_ROOT.MAX_AGE_MS || !f.owners) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
+    if (age > SHARED_ROOT.MAX_AGE_MS || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
     if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
     else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
     else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;

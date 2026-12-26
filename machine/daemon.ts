@@ -302,9 +302,9 @@ import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, typ
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
-import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
+import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
-import { SHARED_ROOT, SharedRootPeers, readSharedRootFacts, sharedRootFactsFile, writeSharedRootFacts, type PeerSandbox, type SharedRootPeer } from './sharedRoot.ts';
+import { SHARED_ROOT, SharedRootPeers, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1651,18 +1651,42 @@ export class Daemon {
   /** w11545: why the game sandboxes cannot change hands now: a worker is in one or a request keeps one, or something of theirs runs. */
   private handoverBlock(): string | undefined {
     if (!this.welcomed || !this.ownersOwn) return 'the main portal has not said yet which workers its requests are on';
-    const game = new Set(this.pool.list().map((s) => s.id.toLowerCase()));
-    const held = new Map<string, string>();
-    for (const [id, o] of Object.entries(this.ownersOwn)) if (o.sandbox && game.has(o.sandbox.toLowerCase())) held.set(o.sandbox.toLowerCase(), `${o.sandbox} (${o.requests.map((r) => r.id).join(', ') || `worker ${id.slice(0, 8)}`})`);
-    for (const [id, e] of this.entries) if (e.spec?.sandbox && game.has(e.spec.sandbox.toLowerCase()) && this.sessionLiveOwn(id) && !held.has(e.spec.sandbox.toLowerCase())) held.set(e.spec.sandbox.toLowerCase(), `${e.spec.sandbox} (worker ${id.slice(0, 8)})`);
-    for (const l of this.lingeringHosts()) if (l.sandbox && game.has(l.sandbox.toLowerCase()) && !held.has(l.sandbox.toLowerCase())) held.set(l.sandbox.toLowerCase(), `${l.sandbox} (an agent host still closing)`);
-    for (const [id, until] of this.startingIn) if (until > Date.now() && game.has(id) && !held.has(id)) held.set(id, `${id} (a worker starting)`);
+    const held = this.handoverHeld();
     if (held.size) return `the main portal's workers still hold ${[...held.values()].sort().join(', ')}; each is handed over once its request closes or moves`;
     if (this.hostOfUnknownFolder()) return 'an agent host runs whose sandbox is not known';
     if (this.renaming.size) return `sandbox ${[...this.renaming].join(', ')} is being renamed`;
     const timed = this.timed?.active() ?? [];
     if (timed.length) return 'a timed run plays or waits here';
     return this.pool.inFlight();
+  }
+
+  /** w11545: the game sandboxes that a worker of this portal keeps, each with who. */
+  private handoverHeld(): Map<string, string> {
+    const game = new Set(this.pool.list().map((s) => s.id.toLowerCase()));
+    const held = new Map<string, string>();
+    for (const [id, o] of Object.entries(this.ownersOwn ?? {})) if (o.sandbox && game.has(o.sandbox.toLowerCase()) && this.keepsSandbox(id, o.sandbox)) held.set(o.sandbox.toLowerCase(), `${o.sandbox} (${o.requests.map((r) => r.id).join(', ') || `worker ${id.slice(0, 8)}`})`);
+    for (const [id, e] of this.entries) if (e.spec?.sandbox && game.has(e.spec.sandbox.toLowerCase()) && this.sessionLiveOwn(id) && !held.has(e.spec.sandbox.toLowerCase())) held.set(e.spec.sandbox.toLowerCase(), `${e.spec.sandbox} (worker ${id.slice(0, 8)})`);
+    for (const l of this.lingeringHosts()) if (l.sandbox && game.has(l.sandbox.toLowerCase()) && !held.has(l.sandbox.toLowerCase())) held.set(l.sandbox.toLowerCase(), `${l.sandbox} (an agent host still closing)`);
+    for (const [id, until] of this.startingIn) if (until > Date.now() && game.has(id) && !held.has(id)) held.set(id, `${id} (a worker starting)`);
+    return held;
+  }
+
+  /** w11545: "<session> <sandbox>" of every worker that a request keeps a game sandbox for, for the wait that begins now. */
+  private handoverHolders(): string[] | undefined {
+    if (!this.welcomed || !this.ownersOwn) return undefined;
+    const ids = Object.entries(this.ownersOwn).flatMap(([id, o]) => (o.sandbox && !isLightId(o.sandbox) ? [`${id} ${o.sandbox}`] : []));
+    for (const [id, e] of this.entries) if (e.spec?.sandbox && !isLightId(e.spec.sandbox)) ids.push(`${id} ${e.spec.sandbox}`);
+    return [...new Set(ids.map((x) => x.toLowerCase()))];
+  }
+
+  /**
+   * w11545: whether worker `id`, whose request the portal has in `sandbox`, keeps it from the hand-over: it held it when the
+   * wait began, or it has run there. One the portal placed there since was refused its start, so nothing of it is in there;
+   * counted, each new one would make the wait begin again, for ever on a busy computer.
+   */
+  private keepsSandbox(id: string, sandbox: string): boolean {
+    const holders = this.children?.handoverHolders();
+    return !holders || holders.includes(`${id} ${sandbox}`.toLowerCase()) || this.entries.get(id)?.spec?.sandbox?.toLowerCase() === sandbox.toLowerCase();
   }
 
   /** w11545: told by its parent that the project is being unassigned here. */
@@ -1696,11 +1720,18 @@ export class Daemon {
     return this.children!.isFullProfileHoldingForGrow() ? undefined : `project ${owner}'s daemon has said that it starts nothing there`;
   }
 
+  /** w11545: while the game sandboxes wait to change hands, those that nobody keeps: the portal must place nobody there. */
+  private handingOver(): string[] {
+    if (!this.children?.waitingForSandboxes()) return [];
+    const held = this.handoverHeld();
+    return this.pool.list().filter((s) => !held.has(s.id.toLowerCase())).map((s) => s.id);
+  }
+
   private peerFolders = '';
   private sharedRootTick(): void {
     this.writeSharedRootFacts();
     // The portal places no worker in a light folder the other project's worker is in: told when that changes.
-    const now = this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => l.id).join(' ');
+    const now = [...this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => l.id), ...this.handingOver()].join(' ');
     if (now === this.peerFolders) return;
     this.peerFolders = now;
     this.reportSandboxes();
@@ -1734,6 +1765,17 @@ export class Daemon {
     return (this.lightMadeIds ??= new Set(readSharedRootFacts(sharedRootFactsFile(appDirOfConfig(this.cfg)))?.made ?? []));
   }
 
+  /** w11545: this daemon's facts as its last run left them (read once, before the first write), or that it has none at all yet. */
+  private lastWordMemo?: { facts?: SharedRootFacts };
+  private lastWord(file: string): SharedRootFacts | undefined {
+    if (!this.lastWordMemo) {
+      let facts = readSharedRootFacts(file);
+      if (!facts && !fs.existsSync(file) && !hostFolders(this.hostsRoot).length) facts = { at: new Date().toISOString(), project: '', pid: 0, connected: false, live: [], sessions: [], folders: [], resumable: [], wakes: [], neverLinked: true };
+      this.lastWordMemo = { ...(facts ? { facts } : {}) };
+    }
+    return this.lastWordMemo.facts;
+  }
+
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
   private writeSharedRootFacts(): void {
     if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
@@ -1743,7 +1785,7 @@ export class Daemon {
     const starting = [...this.startingIn].filter(([, until]) => until > Date.now()).map(([id]) => id);
     const file = sharedRootFactsFile(appDirOfConfig(this.cfg));
     try {
-      writeSharedRootFacts(file, {
+      const own: SharedRootFacts = {
         at: new Date().toISOString(),
         project: this.cfg.project ?? 'hub',
         pid: process.pid,
@@ -1760,7 +1802,8 @@ export class Daemon {
         ...(this.mayReturnOwn ? { mayReturn: [...this.mayReturnOwn] } : {}),
         ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])], partKnown: [...this.partKnown] } : {}),
         ...(this.staleCtxOwn ? { context: this.staleCtxOwn } : {}),
-      });
+      };
+      writeSharedRootFacts(file, withLastWord(own, this.lastWord(file)));
     } catch (e) {
       log(`shared root: could not write ${file}: ${(e as Error).message}`);
     }
@@ -1946,6 +1989,8 @@ export class Daemon {
           this.writeCleanupFacts();
         },
         handoverBlock: () => this.handoverBlock(),
+        handoverHolders: () => this.handoverHolders(),
+        onHandoverWait: () => this.reportSandboxes(),
         hostsRun: (appDir) => liveHosts(path.join(appDir, 'hosts')),
         send: (msg) => this.send(msg),
         log: (line) => log(line),
@@ -6720,8 +6765,11 @@ export class Daemon {
     if (!this.pool.configured && !this.pool.list().length) return;
     // A sandbox where an old agent host's tree still runs is not free (w799): the portal sees it in `lingering`.
     const lingering = this.lingeringHosts();
+    const handing = new Set(this.handingOver());
     const list = this.pool.list().map((sb) => {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
+      // w11545: nor is one that is about to be another project's
+      if (handing.has(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
       return here.length ? { ...sb, lingering: here } : sb;
     });
     // w5924: the light agent folders ride along, `kind: "light"`; a portal that predates them never asks for one, so finds none.
@@ -10236,11 +10284,11 @@ export class Daemon {
 
   /** w11545: a folder where the other project's worker is, or a game sandbox that is about to be another project's. */
   private sharedStartRefusal(sandbox: string, sessionId: string): string | undefined {
-    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${this.rootPeers.view()?.silent ? ` or may be: ${this.rootPeers.view()!.silent}` : ''}`;
+    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${this.rootPeers.view()?.silent ? ` or may be: ${this.rootPeers.view()!.silent}` : ''} ${ADMISSION_TAG}`;
     if (isLightId(sandbox)) return undefined;
     const waiting = this.children?.waitingForSandboxes();
     // A worker whose request already keeps this sandbox goes on, so that it can finish and give it up.
-    if (waiting && this.ownersOwn?.[sessionId]?.sandbox?.toLowerCase() !== sandbox.toLowerCase()) return `this machine's game sandboxes are being handed over to project ${waiting}: no new worker of this portal starts in one`;
+    if (waiting && !(this.ownersOwn?.[sessionId]?.sandbox?.toLowerCase() === sandbox.toLowerCase() && this.keepsSandbox(sessionId, sandbox))) return `this machine's game sandboxes are being handed over to project ${waiting}: no new worker of this portal starts in one ${ADMISSION_TAG}`;
     return undefined;
   }
 
@@ -10252,7 +10300,7 @@ export class Daemon {
     // disk clean-up request's worker down to DISK_CLEANUP_FLOOR_GB (w3328: the worker sent to free the space was refused by it).
     const gate = spec.sandbox ? this.guard?.blockReason('agent', { diskCleanup: spec.diskCleanup === true }) : undefined;
     if (gate) return gate;
-    if (this.leavingRoot) return 'this project is being unassigned from this machine: no worker starts here';
+    if (this.leavingRoot) return `this project is being unassigned from this machine: no worker starts here ${ADMISSION_TAG}`;
     const shared = spec.sandbox ? this.sharedStartRefusal(spec.sandbox, sessionId) : undefined;
     if (shared) return shared;
     if (spec.sandbox && this.parentDevDriveHold) return 'this machine is growing its Dev Drive (parent hold); send again when it finishes';
