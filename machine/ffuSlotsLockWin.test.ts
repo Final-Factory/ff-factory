@@ -91,7 +91,7 @@ test('live Windows: under ffuSlotsLock on a worker makes nothing in ffu-sandboxe
     script,
     `globalThis.ffTestLocalRemotes = true;
 const m = await import(${JSON.stringify(FFU_SLOTS_URL)});
-const d = m.realFfuSlotDeps();
+const d = { ...m.realFfuSlotDeps(), freeGB: () => 100 }; // the runner has under the 40 GB a new slot asks for
 if (process.argv[2] === 'take') process.stdout.write(m.envLines(d.root, m.takeSlot(d, { remote: ${JSON.stringify(remote)}, branch: 'feat' }), d.cargoHome));
 else process.stderr.write('released ' + m.releaseSlot(d).join());
 `,
