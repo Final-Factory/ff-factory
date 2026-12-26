@@ -565,7 +565,6 @@ test('w11546: an unassign or a sync without the project, come while its assign s
 });
 
 test('w11546: a child that ignores being asked to stop is killed outright, so the next assign of its project runs', async (t) => {
-  shorten(t, { STOP_KILL_MS: 20, STOP_FORCE_MS: 20 });
   const tmp = tmpDir('w11546-stuck-', t);
   const root = path.join(tmp, 'ffw');
   fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
@@ -575,7 +574,8 @@ test('w11546: a child that ignores being asked to stop is killed outright, so th
     return { pid: 1, stdin: { end: () => undefined }, kill: (s?: string) => (kills.push(s), s === 'SIGKILL' && ev.emit('exit', null, s)), once: (n: string, f: (...a: unknown[]) => void) => ev.once(n, f) } as unknown as ChildProc;
   };
   const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn, lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
-  t.after(() => kids.stopAll());
+  t.after(() => kids.stopAll()); // before the timings are put back
+  shorten(t, { STOP_KILL_MS: 20, STOP_FORCE_MS: 20 });
   await kids.assign('wingman', 2, 1, 'tok-1');
   void kids.unassign('wingman');
   // The kill timers are unref'd: this keeps the test alive while they run.

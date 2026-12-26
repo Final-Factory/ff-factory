@@ -2998,10 +2998,15 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
       const was = shareNow(id, mid);
       return was && !was.pendingAssign && !was.lapsed && projects.cellOf(id) ? was : undefined;
     };
-    if (running()) projects.markRenew(id, mid);
+    const had = running();
+    const marked = () => projects.renewalsFor(mid).includes(id);
+    const before = marked();
+    if (had) projects.markRenew(id, mid);
     const { token, status } = await issueCredential(cell, mid, cap);
     if (!token) {
-      console.log(`w11546: ${by} did not get machine ${mid} for "${id}": its cell did not issue a credential (${status || 'unreachable'})${running() ? '; the share it had gets a new one when the machine next connects' : ''}`);
+      // A plain refusal made no credential: the one it has still works, and a new one would restart its child for nothing.
+      if (had && !before && status >= 400 && status < 500) projects.markRenew(id, mid, false);
+      console.log(`w11546: ${by} did not get machine ${mid} for "${id}": its cell did not issue a credential (${status || 'unreachable'})${marked() ? '; the share it had gets a new one when the machine next connects' : ''}`);
       throw new HttpError(502, `the project's cell did not issue the machine a credential (${status || 'unreachable'})`);
     }
     const letGo = async (e: unknown): Promise<string> => {

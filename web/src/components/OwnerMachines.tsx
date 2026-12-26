@@ -92,7 +92,7 @@ export function OwnerComputers() {
               <li key={m.id} data-testid={`owner-computer-${m.id}`}>
                 <b>{nameOf(m)}</b>{' '}
                 <small className="dim">
-                  {m.share!.lapsed ? 'not connected since the project was archived: Change and Save connects it again' : m.share!.pendingAssign ? 'joins when it is back' : m.online ? 'online' : 'offline'} · up to {m.share!.cap} {m.share!.cap === 1 ? 'agent' : 'agents'}, {m.share!.reserve} kept for this project
+                  {m.share!.lapsed ? `not connected any more${m.usable && m.share!.profile !== 'full' ? ': Change and Save connects it again' : ''}` : m.share!.pendingAssign ? 'joins when it is back' : m.online ? 'online' : 'offline'} · up to {m.share!.cap} {m.share!.cap === 1 ? 'agent' : 'agents'}, {m.share!.reserve} kept for this project
                   {m.usable ? '' : ' · only the admin can change it'}
                 </small>
                 {m.usable && editing !== m.id && (

@@ -366,13 +366,14 @@ export class Projects {
     return this.list().filter((p) => !p.builtIn && !p.archived && p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].renew && !p.machines[machine].lapsed && !p.machines[machine].pendingAssign).map((p) => p.id);
   }
 
-  /** w11546: `id`'s share of `machine` lost its credential: a new one is issued at the computer's next hello. */
-  markRenew(id: string, machine: string): void {
+  /** w11546: `id`'s share of `machine` lost its credential: a new one is issued at the computer's next hello. `on` false takes the mark back. */
+  markRenew(id: string, machine: string, on = true): void {
     const records = this.raw();
     const i = records.findIndex((r) => isObj(r) && r.id === id);
     const rec = records[i] as Record<string, unknown> | undefined;
     if (!rec || !isObj(rec.machines) || !Object.hasOwn(rec.machines, machine)) return;
-    records[i] = { ...rec, machines: { ...rec.machines, [machine]: { ...(rec.machines[machine] as object), renew: true } } };
+    const { renew: _, ...share } = rec.machines[machine] as Record<string, unknown>;
+    records[i] = { ...rec, machines: { ...rec.machines, [machine]: on ? { ...share, renew: true } : share } };
     this.write(records);
   }
 

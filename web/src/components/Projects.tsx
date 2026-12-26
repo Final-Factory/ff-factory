@@ -200,6 +200,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+                {s.lapsed ? ' · not connected any more: assign it again or remove it' : ''}
               </small>{' '}
               <button
                 type="button"

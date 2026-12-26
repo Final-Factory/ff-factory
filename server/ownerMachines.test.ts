@@ -135,6 +135,7 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   // A fake cell for both projects: it issues and revokes credentials. `hold` runs before an answer.
   const calls: { action: string; machine: string }[] = [];
   let hold: ((action: string) => Promise<unknown>) | undefined;
+  let refuse = false;
   const cell = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -148,6 +149,7 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
       } catch {
         return void res.destroy();
       }
+      if (refuse) return void res.writeHead(403).end('{}');
       res.writeHead(200).end(JSON.stringify(b.action === 'issue' ? { token: `tok-${calls.length}` } : {}));
     });
   });
@@ -410,8 +412,14 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
     assert.equal((await archive(false)).status, 200);
   }
 
-  // The cell's answer is lost: the share it had is marked for a new credential, and the next good change clears the mark.
+  // The cell refuses: it made no credential, so the share it had keeps its own and gets no new one.
   assert.equal((await ask('ada', 'PUT', M('mac'), { cap: 1, reserve: 0 })).status, 200);
+  refuse = true;
+  assert.equal((await ask('ada', 'PUT', M('mac'), { cap: 2, reserve: 0 })).status, 502);
+  refuse = false;
+  assert.deepEqual(machinesOf('wingman').mac, { cap: 1, reserve: 0 });
+
+  // The cell's answer is lost: the share it had is marked for a new credential, and the next good change clears the mark.
   hold = async (a) => {
     if (a === 'issue') throw new Error('lost');
   };
