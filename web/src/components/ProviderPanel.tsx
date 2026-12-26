@@ -154,7 +154,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
         </div>
       ) : (
       <>
-      {!p.online && <p className="small pv-offline" data-testid="provider-offline-note">{p.enabled ? 'The connector is not connected: the lists below are what it reported last.' : 'Switched off (providers.ffbox.enabled): the lists below are what it reported last.'}</p>}
+      {!p.online && <p className="small pv-offline" data-testid="provider-offline-note">{offlineNote(p)} The lists below are what it reported last.</p>}
       <nav className="tabs" role="tablist">
         <button role="tab" aria-selected={current === 'conversations'} className={`tab${current === 'conversations' ? ' active' : ''}`} onClick={() => setTab('conversations')}>
           Conversations <span className="dim">{p.counts.conversations}</span>
@@ -186,6 +186,14 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
       </div>
     </section>
   );
+}
+
+/** Why FFBox is not connected here, with the refusal's own reason when there was one. */
+function offlineNote(p: Provider): string {
+  if (p.movedTo) return `FFBox moved to ${p.movedTo}.`;
+  if (!p.enabled) return 'Switched off (providers.ffbox.enabled).';
+  if (p.tokenProblem) return `The connector cannot connect: ${p.tokenProblem}.`;
+  return p.refused ? `The connector is not connected; last refused ${p.refused.at}: ${p.refused.why}.` : 'The connector is not connected.';
 }
 
 /** Off and never connected: the three things it needs, each with whether it is done. */

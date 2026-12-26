@@ -10,6 +10,7 @@ import { updaterHealth } from '../../../shared/updaterHealth';
 /** FFBox in a word or two: off, no token, offline, draining, or its free slots. */
 export function ffboxShort(p: Provider, now: number): { tone: Glance['tone']; text: string } {
   const g = providerGlance(p, now);
+  if (p.movedTo) return { tone: 'grey', text: 'moved' };
   if (!p.enabled) return { tone: 'grey', text: 'off' };
   if (!p.tokenSet) return { tone: g.tone, text: 'no token' };
   if (!p.online) return { tone: g.tone, text: 'offline' };

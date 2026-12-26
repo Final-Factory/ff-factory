@@ -348,7 +348,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
 // w11545 (no bump): `agents_hold` (portal to daemon): a person's hold on new agents, for the other portals' daemons on the computer. An
 // older daemon ignores it; an older portal never sends it, and only the portal's own agents are then held, as before.
-const DECIDED = { protocol: 9, fingerprint: '896179eab1e3ce2e' };
+// w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
+// drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
+const DECIDED = { protocol: 9, fingerprint: '33d1afaa5e6bc4c0' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -1617,7 +1617,9 @@ starting.
 
 **Who runs outside the fence on purpose** (w5555 census, 2026-11-25). Only agents with a sandbox (`LaunchSpec.sandbox`)
 are fenced, and every worker has one (`server/agents.ts` `machineSandboxSpec`; a worker spec without one throws). The
-agents without one stay at the daemon's level (Medium on Windows) and never wait for or are held by the fence:
+agents without one stay at the daemon's level (Medium on Windows) and never wait for or are held by the fence. A project's
+light child daemon is the exception (w11548): nothing runs outside the fence there, standing agents included, and
+`worker_fence off` does not turn it off ([multi-project.md](multi-project.md) §3.2).
 
 | Agent | Where | Why it stays outside |
 |---|---|---|

@@ -74,6 +74,8 @@ export interface ProjectTab {
   role: UserRole;
   /** Where its page is: "/" for the hub's project, "/p/<id>/" for a cell. */
   path: string;
+  /** The project this hub serves itself. Absent for every project with a cell of its own, Final Factory's too (w11553). */
+  builtIn?: true;
   /** w8913 S2c: how many things wait on this login there (its "Waiting on you"); absent when its cell has not said lately. */
   waiting?: number;
   /**
@@ -218,7 +220,7 @@ export class Projects {
     for (const p of this.list()) {
       if (p.archived) continue;
       const role = auth.roleIn(username, p.id);
-      if (role) out.push({ id: p.id, name: p.name, role, path: p.builtIn ? '/' : `/p/${p.id}/` });
+      if (role) out.push({ id: p.id, name: p.name, role, path: p.builtIn ? '/' : `/p/${p.id}/`, ...(p.builtIn ? { builtIn: true as const } : {}) });
     }
     return out;
   }

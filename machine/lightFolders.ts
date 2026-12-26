@@ -1325,6 +1325,8 @@ interface LightOptions {
   borrowers?: Pick<Borrowers, 'of'>;
   /** Asks GitHub for the warn-only look (w11491), in place of its own asker. */
   lookGithub?: AskGithub;
+  /** Throws when a folder about to be made or deleted is not plainly where its path says: a link a worker planted (w11548). */
+  check?: (p: string) => void;
   /** Instead of CHECK_MS, for tests. */
   checkMs?: number;
 }
@@ -1445,6 +1447,7 @@ export class LightFolders {
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
     if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
+    this.o.check?.(p);
     const had = fs.existsSync(p);
     fs.mkdirSync(p, { recursive: true });
     if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
@@ -1472,6 +1475,7 @@ export class LightFolders {
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
+    this.o.check?.(p);
     const asIs = this.o.git ?? realGit;
     const relied = new Map<string, Set<string>>();
     const git: GitRun = noRewrites(
@@ -1633,6 +1637,7 @@ export class LightFolders {
         if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
+      this.o.check?.(p);
       try {
         fs.renameSync(p, trash);
       } catch (e) {
@@ -1640,6 +1645,7 @@ export class LightFolders {
       }
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
+      this.o.check?.(trash);
       const r = await removeTree(trash);
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
@@ -1714,6 +1720,11 @@ export class LightFolders {
   async emptyTrash(): Promise<string[]> {
     const gone: string[] = [];
     for (const p of this.trash()) {
+      try {
+        this.o.check?.(p);
+      } catch {
+        continue; // a link leads out of its place: left alone
+      }
       await removeTree(p);
       if (!fs.existsSync(p)) gone.push(p);
     }

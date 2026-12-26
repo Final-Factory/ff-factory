@@ -17,6 +17,8 @@ import { Daemon, RECONNECT_MS, readToken, withRootDefaults, type DaemonConfig, t
 import { hostFolders, hostsDir } from './agentHost.ts';
 import { sameRoot } from './leftovers.ts';
 import { fenceFor } from '../server/workerFence.ts';
+import type { LaunchSpec } from '../server/launch.ts';
+import { carriesFence } from './childRuns.ts';
 import { Store } from '../server/store.ts';
 import { SessionManager, type SessionHandle, type SessionSink } from '../server/sessions.ts';
 import { MachineManager, issueMachineToken, revokeMachineToken } from '../server/machines.ts';
@@ -376,7 +378,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: parentCfg(parentRoot, cell.url),
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on' },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],
@@ -432,6 +434,12 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   cell.sessions.send(b.info.id, 'long task');
   await until('b mid-turn', () => b.info.status === 'running' && b.live);
   assert.equal(kids.admission.used('wingman', Date.now()), 1);
+  // w11548: the cell sent it without a sandbox; the child runs it inside its root and this OS's fence.
+  const kid = made[0].d as unknown as { entries: Map<string, { spec: LaunchSpec }>; low?: unknown; runSpec(i: { id: string }, s: LaunchSpec): LaunchSpec };
+  const ran = kid.entries.get(b.info.id)!.spec;
+  assert.equal(ran.cwd, path.join(root, 'sandboxes', ran.sandbox!));
+  assert.match(ran.sandbox!, /^own-/);
+  assert.ok(carriesFence(kid.runSpec({ id: b.info.id }, ran), !!kid.low, process.platform));
   const c = cell.mm.createSession('mx', { kind: 'standing', title: 'c', permissionMode: 'default' });
   cell.sessions.send(c.info.id, 'hello');
   await until('c requeued', () => cell.sessions.queued().some((q) => q.id === c.info.id));

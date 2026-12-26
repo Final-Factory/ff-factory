@@ -59,6 +59,8 @@ export const FEATURE_KEYS = [
   'pausedClonesMode',
   'closedCloneRescueMode',
   'testReposAsideMode',
+  'childFenceMode',
+  'childGithubMode',
   'closedTempPackMode',
   'unusedSeedMode',
   'idleSlotCacheFloorMode',

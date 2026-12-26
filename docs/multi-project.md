@@ -233,6 +233,53 @@ logins through `auth.setUser` and `setGrants`, which put each record in its file
 (`server/user.ts` without `--projects`, `fffctl apikey issue --create-member` through server/memberKeys.ts:67) still
 make Final Factory logins, which is what they are for.
 
+**A connected computer still trusts the project, within these limits** (w11548; `machine/childRuns.ts`). A computer assigned to
+a project runs what that project's cell sends, and a remote cell runs code nobody here chose. So the limits are kept by
+the project's child daemon on the computer; the cell cannot turn one off.
+
+**Each limit only warns until its rule is turned on for the computer.** Two keys in the computer's own `daemon.json`, copied
+into every child's at its start: `childFenceMode` (a light child's fence, folders, launch values, messages and leftover runs)
+and `childGithubMode` (the computer's `gh` login). `warn`, the default, changes nothing for a run: the child's log says once per
+run what `on` would do (`... (warn only, w11548)`: which runs are outside the fence, which would be refused, which variables
+would go, which have no project token). `on` enforces it. To go live: read those lines on each connected computer, give the
+projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart. The
+computer's machine config file never moves either key; an update copies them into it. The first start with the fence rule `on`
+ends each agent still running from before once, and an agent from before the GitHub rule keeps the old logins in its guard until
+its next message, which starts it anew. The start-up line
+`project rules: ...` says which hold. The checks for a planted link before a light folder is made or deleted, and before an
+attachment is written, always hold. The table is what `on` gives:
+
+| | A light child (its own root, `ff-<id>`) | A full-profile child (Final Factory's, `sharedRoot`) |
+|---|---|---|
+| **Worker fence** | Every run, or it does not start. The fence of its OS is on whatever `daemon.json` or `worker_fence` says: Low integrity on Windows, seatbelt on macOS, Landlock on Linux | As its parent's settings say; standing agents run outside it |
+| **A run sent without a sandbox** (a standing agent) | Gets a folder of its own, `<root>/sandboxes/own-<name>`, and is fenced there. Its notes are copied over once from the child's own `agents/<id>`, and its conversation starts fresh | Runs in the folder it names, as on its parent |
+| **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
+| **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like), and no `FF_*` variable but the known ones: the daemon drops them. The sandbox root is always the child's own | As its parent |
+| **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
+| **What the daemon writes or deletes for a run** (its folder, attachments, seed files) | Refused when a link stands in the way, looked at right before. An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
+| **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
+| **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh`, and those of the guard in each agent's host, use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
+
+- **No project token means no GitHub.** `GH_CONFIG_DIR` is an empty folder in the child's root and `GH_TOKEN` is the word
+  `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
+  `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
+  Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
+- **Why a full-profile child is not forced into the fence.** It shares its parent's root and owns the computer's game
+  sandboxes, so there is no smaller root to fence it to, and its standing agents watch that machine from outside. Its cell
+  is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
+  profile to a project whose owner you would not trust with the computer.
+- **What this does not close.** Do not connect a computer to a project whose owner you would not trust with it until these are.
+  - *Reads.* The write fence stops writes. Unless the read fence is enforced on the computer
+    ([worker-root.md](worker-root.md)), a run can read what its user can: SSH keys, the OS keyring, and the `gh` login itself,
+    by clearing the two variables above and asking `gh`.
+  - *The daemon's own work in worker folders.* The child daemon runs outside the fence, and runs `git` in clones its workers
+    write. `server/safeGit.ts` puts aside the programs a clone's config names, but a worker that writes one between that look
+    and the call has it run outside the fence. The gap is short, but a hostile project can try again until it wins. The looks
+    for links have the same gap.
+  - *Linux before 7.1.* Landlock there cannot keep a run from the user's `systemd` socket, which starts programs outside it.
+- **Side effects.** A run inherits the emptied list of credential helpers, so a helper named in its repository's own config is
+  not asked either (one given with `git -c` is). The folder a run without a sandbox gets (`own-<name>`) stays after it ends.
+
 ### 3.3 What a cell is told
 
 The hub sends each cell, over the internal channel (§4.5):
@@ -251,7 +298,8 @@ The hub sends each cell, over the internal channel (§4.5):
   entry of kind `github` in that project's own vault: the cell's, or the hub's for Final Factory. `projects.json` never
   holds a token.
 - Today a run gets the GitHub token of the person its work is for, where `machines.githubFromVault` is on, else the
-  machine's `gh` login ([vault.md](vault.md) §13). §1 shows what each instance holds.
+  machine's `gh` login ([vault.md](vault.md) §13); in a project's child daemon, else none (§3.2). §1 shows what each
+  instance holds.
 - With `github` set, every run of the project, and the cell's own `gh` calls, use that token for the project's
   repositories instead of the person's. A GitHub App installation still wins for the repositories it covers
   ([github-apps.md](github-apps.md)). Without `github`, today's per-person rule holds.
@@ -585,6 +633,12 @@ the project archived at the hub.
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor
   (`scripts/supervise.ps1`) starts it again.
+- **An owner starts a stopped cell (w11544).** The down message says so in plain words: "Start the <id> project's portal." The
+  owner's orchestrator calls `ops_worker` `cell_start` ([ops-worker.md](ops-worker.md#starting-a-projects-stopped-portal-w11544)),
+  which ends in a `start` request here. `fff-cell start <id>` takes only a cell that exists, is recorded active and is failed or
+  stopped. It gives it the cap `memory-for` works out (or the one asked for, within what the VM can spare), clears systemd's
+  failed state and the watchdog's count, starts it and waits for `/api/health`. Port, name, config, key and data stay; nothing
+  is repaired. A start request older than 15 minutes is refused.
 - **Its agents (no fallback).** `create` makes the cell's agents' account `fff-<id>-agent` (nologin, its own group,
   never sharing a uid or group with `fff`, `fff-<id>` or `fff-agent`), its folder `/srv/fff-cell-agents/<id>` (the
   agents' working folder and home, 0700) and three units in `/etc/systemd/system`: `fff-<id>-agent.socket`
@@ -1134,6 +1188,13 @@ just one of the projects that we can work on."
   only, and the project chat's shows everything else (`server/agents.ts`). News of a request (any `toPeople` line whose
   first request id is a portal one) goes to the portal chat of a portal owner and to the project chat of anyone else;
   closing a card looks in both chats (`chatsOf`). Its brief is `portalChatBrief`.
+- **On a portal-only hub, the portal chat is the main one (w11559).** Once Final Factory runs in its own cell
+  (`isPortalOnlyHub`), the project chat a portal owner still has on the hub is from before the move. Every notice, timer,
+  wake, heartbeat, alert, FFBox line and remote client call goes to `homeFor(r)` (`homeOf(userId)` only finds it): the All
+  projects chat there, the project chat on a legacy hub and in a cell. News of a hub request goes there with or without its
+  `ledger` mark, since a portal-only hub's ledger holds portal requests only; a Final Factory request lives in its cell,
+  which tells its people in their chat there. **Without the portal grant** a person has no All projects chat: they keep the
+  one chat they have on the hub, no notice is dropped or sent to someone else, and none is refused.
 - **Its memory.** `orchestrator-memory/portal-person-<id>/`, seeded once from the person's own `person-<id>/`
   (`seedPortalMemory`, `server/orchestratorMemory.ts`), then its own. Deleting a login removes the portal chat and its
   memory too (`server/loginDelete.ts`).
@@ -1175,7 +1236,18 @@ are Final Factory's, and every portal right is a Final Factory grant. Each step 
 - **Flag & VM scripts (`server/config.ts`, `server/projects.ts`, `deploy/vm/guest/fff-cell`):** `hub.finalFactoryCell` enables `final-factory` as an ordinary cell in `projects.json`. `fff-cell create` accepts `--copy-vault-key`, `--memory-max <size>` (writes a per-cell `memory.conf` drop-in; w11540: without it the cap is measured from the data, §4.7, which replaced `final-factory`'s fixed 1.5G), and `--no-start`.
 - **Old-URL forwarding (`server/h4Forward.ts`, `server/cellIdentity.ts`, `server/cellProxy.ts`):** `matchCellPath` recognizes `/p/<id>/provider`; when `finalFactoryAsCell` is on, legacy root `/api/intake/*`, `/mcp`, and FF `/api/*` routes forward to `/p/final-factory/...` while enforcing `w8913` grant isolation (403/404 for logins without a `final-factory` grant).
 - **Full-profile child daemon (`machine/childDaemons.ts`, `machine/daemon.ts`, `server/projects.ts`):** Enforces at most one `profile: 'full'` project per machine, shares `<root>/repo`, `<root>/sandboxes`, and Unity in place via `sharedRoot` while keeping child `daemon.json`, `secrets/`, `temp/`, and `rpc/` isolated, toggles `gameOwner` on assign/unassign, and queues offline `pendingAssign` assignments for `onFullProfileHello`. **Refused until the shared root is safe (w11545):** the hub refuses `profile: 'full'` (`server/projectAssign.ts`, HTTP 409, nothing recorded or queued) unless the machine is online and its daemon's hello says `fullProfileShared`, which it says once it and the child know each other's workers in the temp folders, sandboxes and FFU slots they share. A queued assignment waits for the same flag. `final-factory` is refused the light profile.
-- **Migration & symmetric rollback (`server/h4FinalFactoryCell.ts`, `deploy/vm/guest/fff-migrate-h4`, `fffctl migrate-h4`):** `dry-run` snapshots live files to scratch, runs `--apply --on-copy`, checks `vaultCli verify` on both vaults, and verifies `--join` round-trip with zero writes to live data. That copy check (the dry run's, and the apply's while the portal still serves) writes from a systemd scope capped at `H4_COPY_WRITE_MBPS` (40 MB/s; `fffctl conf set`): uncapped, its ~17 GB snapshot and the split's copies on it froze the portal and got it restarted in the 2026-12-19 and 2026-12-21 dry runs, as ionice's idle class does not hold back the kernel's writeback. `apply` backs up hub files, provisions the cell, splits data, and verifies every count + byte-for-byte vault equality; `--join` merges post-cutover hub and cell state back into the hub. The cell's port is checked by `dry-run`, when `apply` is asked for, and again before the portal stops (`fff-cell check-port`). The new cell is then watched (w11540): 2 minutes before the portal starts again, where a restart, an out-of-memory kill, memory over 90% of its cap or a minute without an answer undoes everything; and 5 minutes with the portal up, where it is reported and nothing is put back (the hub has new data; the undo snapshot is kept, `fffctl migrate-h4 rollback` goes back). A failure before the split starts the portal and resumes the watchdog. A failure during or after the split puts the hub back from an undo snapshot and starts the portal; only when that undo fails is the portal left held (`/run/fff/portal.hold`, until a rollback or `fffctl start`), so it never runs on half-split data (w9964). The split also writes `data/migrate-h4.mutating` on /srv, which `fff-portal.service`'s ExecCondition turns back into the hold after a reboot, and `fffctl status` names it; `fff-migrate-h4.service`'s ExecStopPost (`after-stop`) does the exit trap's work when a SIGKILL skipped it (w9971). Live cut-over runs only after PRs 1–7 deploy, `fffctl migrate-h4 dry-run` passes on the portal VM, and Ben gives explicit go + answers `r440` Q2/Q3.
+- **Migration & symmetric rollback (`server/h4FinalFactoryCell.ts`, `deploy/vm/guest/fff-migrate-h4`, `fffctl migrate-h4`):** `dry-run` snapshots live files to scratch, runs `--apply --on-copy`, checks `vaultCli verify` on both vaults, and verifies `--join` round-trip with zero writes to live data. That copy check (the dry run's, and the apply's while the portal still serves) writes from a systemd scope capped at `H4_COPY_WRITE_MBPS` (40 MB/s; `fffctl conf set`): uncapped, its ~17 GB snapshot and the split's copies on it froze the portal and got it restarted in the 2026-12-19 and 2026-12-21 dry runs, as ionice's idle class does not hold back the kernel's writeback. `apply` backs up hub files, provisions the cell, splits data, and verifies every count + byte-for-byte vault equality; `--join` joins what both sides wrote since the split back into the hub (next item). The cell's port is checked by `dry-run`, when `apply` is asked for, and again before the portal stops (`fff-cell check-port`). The new cell is then watched (w11540): 2 minutes before the portal starts again, where a restart, an out-of-memory kill, memory over 90% of its cap or a minute without an answer undoes everything; and 5 minutes with the portal up, where it is reported and nothing is put back (the hub has new data; the undo snapshot is kept, `fffctl migrate-h4 rollback` goes back). A failure before the split starts the portal and resumes the watchdog. A failure during or after the split puts the hub back from an undo snapshot and starts the portal; only when that undo fails is the portal left held (`/run/fff/portal.hold`, until a rollback or `fffctl start`), so it never runs on half-split data (w9964). The split also writes `data/migrate-h4.mutating` on /srv, which `fff-portal.service`'s ExecCondition turns back into the hold after a reboot, and `fffctl status` names it; `fff-migrate-h4.service`'s ExecStopPost (`after-stop`) does the exit trap's work when a SIGKILL skipped it (w9971). Live cut-over runs only after PRs 1–7 deploy, `fffctl migrate-h4 dry-run` passes on the portal VM, and Ben gives explicit go + answers `r440` Q2/Q3.
+- **The way back (`server/h4Join.ts`, `server/h4Rejoin.ts`, w11547): a fallback, run only on Ben's word.** The first `--join` dropped data once both sides had grown (the older of two requests with one id, the cell's spend, reports and more).
+  - *What it keeps.* The split's own backup says what each side was given, so a change, a deletion and growth on both sides are told apart in every file. An id both sides gave out stays the hub's; the cell's request or report gets the next free number, in every file of the cell's that names it, and its log says which id it had. Spend is added up from what each side was given. Where both sides changed one value, the newer record's stands, the field is named, and the replaced file is kept in `/srv/fff/.h4-join-<time>/old`.
+  - *When it refuses, changing nothing:* a portal is running; the split's marker or its backup (`data/backups/h4-*`) is gone; a file is missing or unreadable; a computer is still assigned to the Final Factory project; an old id is in both ledgers; the joined `state.json` would not load.
+  - *A run cut off at any point* is taken back by the next one, which starts over. A rollback that fails puts config/ and data/ back from its snapshot, and the join's journal takes back what it wrote in `home/`, `agents/`, `review/` and `secrets/`.
+  - *Rehearse* (both portals keep running; nothing live is written; disk writes capped at `H4_COPY_WRITE_MBPS`): `sudo fffctl migrate-h4 rehearse-rollback`. It prints counts, `renumbered`, `conflicts`, `leftInCell` and PASS or FAIL, never contents. It does not copy attachments, `agents/`, `review/`, the Antigravity home or clean-up logs, so conflicts there show only in the real run.
+  - *The main portal's reports* (w11551): the split of 2026-12-25 sent every report to the cell. `sudo fffctl migrate-h4 check-reports` counts what would come back and writes nothing. `sudo fffctl migrate-h4 restore-reports --by <login>` (an owner's decision) copies back the reports from before the split whose request was the portal's (by title when the ledger no longer keeps the request), while both portals run; they show after the portal's next start. It never writes over a report the hub has, and the cell keeps its copies, which the join counts as the same report. Undo: delete the folders named in `/srv/fff/data/h4-reports-restored.json` from `/srv/fff/data/reports`.
+  - *Before:* unassign every computer from Final Factory on its project page (its agents there end), and let agents finish: a restart ends turns that run in the portal.
+  - *Roll back* (Ben): `sudo fffctl migrate-h4 rollback --no-wait --by ben`. It joins copies first and stops nothing if that refuses; then it stops both portals, joins, checks the vault and starts the portal. Follow it with `sudo fffctl migrate-h4 status`.
+  - *Check afterwards:* `sudo fffctl migrate-h4 status` says `"ok": true` and gives `downtimeSec`; `sudo fffctl status` is healthy; `sudo journalctl -u fff-migrate-h4.service --since today` has the counts, the renumbered ids and the conflicts. In the portal: a request from each side since the split, a renumbered one, the reports list, today's spend, the vault, and FFBox on.
+  - *What it cannot do:* branch names, transcripts and pull request texts keep the old number (`Request: w11540` in a merged PR now names the hub's request); a cell text that named the hub's request by a colliding id is read as the cell's own. Working folders and sign-ins of the cell stay in `/srv/fff/projects/final-factory`. That folder and `/srv/fff/.h4-join-*` are deleted by hand once nobody misses anything.
+  - *Never* `rollback --restore-backup` for this: it loses everything both sides wrote since the split.
 - **Safe retry after the failed cut-over (w9964):** the first live apply (w8946) stopped the portal for about 18 minutes and then died on a port another cell held, and its exit trap crashed on an unbound variable. Now:
   - The dry run runs every check the apply makes (`preflight_checks`, and `fff-cell check`, which mirrors `fff-cell create`: port, URL, memory, an existing cell config's port). It names a free port (`fff-cell free-port`), and an apply with no `--port` takes it.
   - The split runs on a copy while the portal still runs, so a split or verify failure costs no downtime.
