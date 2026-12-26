@@ -79,7 +79,7 @@ test('w3656: a clone with commits on no remote or a stash stays, listed; the res
   const p = await plan({ closed: [dir], scope: 'cargo-cap', unpushedWork: async (d) => d === clone });
   assert.ok(!p.items.some((i) => i.path === dir || i.path.startsWith(clone)), 'neither the folder nor the clone goes');
   assert.deepEqual(p.items.map((i) => i.path), [path.join(dir, 'leg.sh')]);
-  assert.ok(p.listed.some((l) => l.path === clone && /commits on no remote or a stash/.test(l.why)), 'the clone is listed for a person');
+  assert.ok(p.listed.some((l) => l.path === clone && /holds a git repo with work that may be nowhere else/.test(l.why)), 'the clone is listed for a person');
 });
 
 test('w3656: a closed worker\'s folder stays while it was written lately, a process names it, its session runs, the process list is unknown, or it is not closed', async (t) => {

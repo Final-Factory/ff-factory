@@ -21,8 +21,11 @@ const SKIP_NAMES = /^(?:vault\.json|machine-tokens\.json|vapid\.json|push-subscr
 const SKIP_DIRS = new Set(['attachments', 'uploads', 'secrets', '.git', 'node_modules']);
 /** What is text a store wrote: JSON lines, JSON, logs, text, Markdown; also a saved generation (`state.json.1`) or gzip of one. */
 const TEXT_FILE = /\.(?:jsonl|json|log|txt|md)(?:\.\d+)?(?:\.gz)?$/i;
-/** Larger files are left alone and named (read whole into memory). */
+/** Larger files are left alone and named (read whole into memory); the start-up scrub reads JSON lines of any size, a few at a time. */
 export const MAX_BYTES = 1024 * 1024 * 1024;
+
+/** Whether a file is JSON lines, masked line by line (a saved generation or a gzip of one too). */
+export const isJsonLines = (name: string) => /\.jsonl(?:\.\d+)?(?:\.gz)?$/i.test(name);
 
 const markers = (s: string) => s.split('[redacted').length - 1;
 
@@ -30,7 +33,7 @@ const markers = (s: string) => s.split('[redacted').length - 1;
 export function redactFileText(name: string, text: string): { text: string; n: number } {
   const base = name.replace(/\.gz$/i, '').replace(/\.\d+$/, '').toLowerCase();
   let out: string;
-  if (base.endsWith('.jsonl')) {
+  if (isJsonLines(name)) {
     out = text
       .split('\n')
       .map((line) => {
@@ -97,6 +100,8 @@ export interface ScrubReport {
   errors: { file: string; error: string }[];
   /** Files over the size limit, not read. */
   skipped: string[];
+  /** Files an earlier start of the start-up scrub finished before it was stopped (w11540); `total` counts theirs too. */
+  resumed?: number;
   /** The start-up scrub (w5613): its longest piece of work on the portal's own thread, in ms (starting the thread, a swap). */
   longestTurnMs?: number;
   /**
@@ -165,6 +170,7 @@ export function reportLines(r: ScrubReport, o: { dryRun?: boolean; remaining?: n
     ...r.files.map((f) => `${f.file}: ${verb} ${f.count}`),
     ...r.skipped.map((f) => `${f}: skipped (over 1 GB)`),
     ...r.errors.map((e) => `${e.file}: not scrubbed (${e.error})`),
+    ...(r.resumed ? [`${r.resumed} file(s) were scanned by an earlier start, which was stopped before its end`] : []),
     `scanned ${r.scanned} file(s); ${r.files.length} held secrets; ${verb} ${r.total}`,
     ...(o.remaining !== undefined ? [`remaining: ${o.remaining}`] : []),
   ];
@@ -178,6 +184,19 @@ export function reportLines(r: ScrubReport, o: { dryRun?: boolean; remaining?: n
 export const SCRUB_VERSION = 3;
 /** `<dataDir>/secret-scrub.json`: the scrub version this data folder was last scrubbed at, when, and how many were masked. */
 export const SCRUB_MARKER = 'secret-scrub.json';
+/**
+ * `<dataDir>/secret-scrub.progress` (w11540): the files a scrub under way has finished, one JSON line each, so one killed
+ * midway goes on where it stopped at the next start. Removed when the marker is written. (Not a TEXT_FILE: never scanned itself.)
+ */
+export const SCRUB_PROGRESS = 'secret-scrub.progress';
+
+/** What the start-up scrub found to do: files and bytes on disk, the largest one's bytes, and how many are done already. */
+export interface ScrubStart {
+  files: number;
+  bytes: number;
+  largest: number;
+  done: number;
+}
 
 /** A masked copy the scrub's thread wrote (`tmp`) of `file` as it read it: its inode, the bytes read, its mtime then. */
 export interface ScrubCommit {
@@ -238,7 +257,7 @@ export function commitScrubbed(c: ScrubCommit): ScrubReply {
  * The walk, the reads and the masking on a thread of their own (server/scrubThread.ts), each masked copy swapped in on this
  * thread by commitScrubbed. Rejects when the thread could not run.
  */
-function scrubOnThread(dataDir: string): Promise<ScrubReport> {
+function scrubOnThread(dataDir: string, fresh: boolean, started: (s: ScrubStart) => void): Promise<ScrubReport> {
   return new Promise((resolve, reject) => {
     let longest = 0;
     let longestCpu = 0;
@@ -253,9 +272,10 @@ function scrubOnThread(dataDir: string): Promise<ScrubReport> {
         longestCpu = Math.max(longestCpu, (c.user + c.system) / 1000);
       }
     };
-    const w = timed(() => new Worker(new URL('./scrubThread.ts', import.meta.url), { workerData: { dataDir, values: [...knownSecretValues()] } }));
+    const w = timed(() => new Worker(new URL('./scrubThread.ts', import.meta.url), { workerData: { dataDir, values: [...knownSecretValues()], fresh } }));
     let done = false;
-    w.on('message', (m: { commit?: ScrubCommit; done?: ScrubReport }) => {
+    w.on('message', (m: { start?: ScrubStart; commit?: ScrubCommit; done?: ScrubReport }) => {
+      if (m.start) started(m.start);
       if (m.commit) {
         const c = m.commit;
         // w11167: the portal's writes run on a thread of their own now, so the swap waits until none of this file's is under way;
@@ -279,6 +299,8 @@ function scrubOnThread(dataDir: string): Promise<ScrubReport> {
   });
 }
 
+const mb = (n: number) => (n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0);
+
 /**
  * The portal's own pass at start: once per SCRUB_VERSION, every file below its data folder. The reading and masking run on
  * a thread of their own so the portal keeps answering (w5613: on this thread, one big transcript held the event loop 10 s);
@@ -296,7 +318,10 @@ export async function scrubAtStart(dataDir: string, log: (line: string) => void,
   let report: ScrubReport;
   const started = performance.now();
   try {
-    report = await scrubOnThread(dataDir);
+    // Logged before the work too: a scan that is killed each time would otherwise leave no trace (w11540).
+    report = await scrubOnThread(dataDir, !!o.force, (s) =>
+      log(`scanning ${s.files} file(s), ${mb(s.bytes)} MB on disk, the largest ${mb(s.largest)} MB${s.done ? `; ${s.done} done by an earlier start` : ''}`),
+    );
   } catch (e) {
     log(`could not scrub the data folder (${(e as NodeJS.ErrnoException).code ?? (e as Error).name}): the next start scrubs again`);
     return undefined;
@@ -305,6 +330,7 @@ export async function scrubAtStart(dataDir: string, log: (line: string) => void,
   log(`scrubbed on its own thread in ${((performance.now() - started) / 1000).toFixed(1)} s; the longest piece on the portal's thread took ${report.longestTurnMs} ms`);
   try {
     await fileWrites.write(marker, JSON.stringify({ version: SCRUB_VERSION, at: new Date().toISOString(), redacted: report.total }) + '\n', { mode: 0o600, generations: 0 });
+    await fs.promises.rm(path.join(dataDir, SCRUB_PROGRESS), { force: true });
   } catch (e) {
     log(`could not record the scrub (${(e as NodeJS.ErrnoException).code ?? 'error'}): the next start scrubs again`);
   }

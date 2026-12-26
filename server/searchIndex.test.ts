@@ -126,25 +126,25 @@ function queries(r: () => number, ids: string[], pick: () => string) {
   return out;
 }
 
-function same(dir: string, index: TranscriptIndex, qs: ReturnType<typeof queries>, label: string) {
+async function same(dir: string, index: TranscriptIndex, qs: ReturnType<typeof queries>, label: string) {
   let matched = 0;
   for (const q of qs) {
     const want = plainScan(dir, q);
-    const got = index.search({ words: terms(q.q), sessionIds: q.sessionIds && [...q.sessionIds], since: q.since ?? -Infinity, until: q.until ?? Infinity, limit: q.limit });
+    const got = await index.search({ words: terms(q.q), sessionIds: q.sessionIds && [...q.sessionIds], since: q.since ?? -Infinity, until: q.until ?? Infinity, limit: q.limit });
     assert.deepEqual(got.hits, want, `${label}: ${JSON.stringify({ ...q, sessionIds: q.sessionIds && [...q.sessionIds] })}`);
     if (want.length) matched++;
   }
   return matched;
 }
 
-test('w5111: the index answers every query as the plain scan did, before and after appends, compression and rewrites', (t) => {
+test('w5111: the index answers every query as the plain scan did, before and after appends, compression and rewrites', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-searchindex-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const { r, ids, event, pick } = corpus(dir, 5111);
   assert.ok(fs.statSync(path.join(dir, 's0.jsonl')).size > 4 * (16 << 10), 'a transcript of several chunks');
   const qs = queries(r, ids, pick);
   const index = new TranscriptIndex(dir, 16 << 10);
-  const matched = same(dir, index, qs, 'fresh');
+  const matched = await same(dir, index, qs, 'fresh');
   assert.ok(matched > qs.length / 3, `most queries match something (${matched} of ${qs.length})`);
   // After each change a fifth of them and half of the limit-500 ones, so the test stays quick (the reference scan is slow).
   const few = qs.filter((q, i) => i % 5 === 0 || (q.limit === 500 && i % 2 === 0));
@@ -156,20 +156,20 @@ test('w5111: the index answers every query as the plain scan did, before and aft
   add('s4', 400);
   const half = JSON.stringify(event('s1'));
   fs.appendFileSync(path.join(dir, 's1.jsonl'), half.slice(0, 20));
-  same(dir, index, few, 'appended, one line half written');
+  await same(dir, index, few, 'appended, one line half written');
   fs.appendFileSync(path.join(dir, 's1.jsonl'), half.slice(20) + '\n');
   add('s1', 2);
-  same(dir, index, few, 'the half line finished');
+  await same(dir, index, few, 'the half line finished');
 
   // Compressed by the data guard, then unpacked again for a resumed session and appended to.
   const plain = path.join(dir, 's4.jsonl');
   fs.writeFileSync(`${plain}.gz`, zlib.gzipSync(fs.readFileSync(plain)));
   fs.rmSync(plain);
-  same(dir, index, few, 'compressed');
+  await same(dir, index, few, 'compressed');
   fs.writeFileSync(plain, zlib.gunzipSync(fs.readFileSync(`${plain}.gz`)));
   fs.rmSync(`${plain}.gz`);
   add('s4', 5);
-  same(dir, index, few, 'unpacked and appended');
+  await same(dir, index, few, 'unpacked and appended');
 
   // Rewritten whole by a rename (Store.amend): a line changed in the middle, and the same size with other words.
   const f5 = path.join(dir, 's5.jsonl');
@@ -177,35 +177,35 @@ test('w5111: the index answers every query as the plain scan did, before and aft
   ls[1] = JSON.stringify({ ...JSON.parse(ls[1]), kind: 'assistant', text: 'amended: the reactor shield answer' });
   fs.writeFileSync(`${f5}.tmp`, ls.join('\n'));
   fs.renameSync(`${f5}.tmp`, f5);
-  same(dir, index, [...few, { q: 'amended reactor', limit: 30 }], 'rewritten');
+  await same(dir, index, [...few, { q: 'amended reactor', limit: 30 }], 'rewritten');
   const f6 = path.join(dir, 's6.jsonl');
   const six = fs.readFileSync(f6, 'utf8');
   const swapped = six.replace(/belt/g, 'tleb');
   fs.writeFileSync(f6, swapped);
   fs.utimesSync(f6, new Date(), new Date(Date.now() + 5000));
-  same(dir, index, [...few, { q: 'tleb', limit: 500 }], 'rewritten in place, same size');
+  await same(dir, index, [...few, { q: 'tleb', limit: 500 }], 'rewritten in place, same size');
 
   // A transcript deleted, and a new one.
   fs.rmSync(path.join(dir, 's7.jsonl.gz'));
   add('s99', 50);
-  same(dir, index, few, 'one deleted, one new');
+  await same(dir, index, few, 'one deleted, one new');
 });
 
-test('w5111: a search reads only the chunks that can match, and stops at the newest `limit`', (t) => {
+test('w5111: a search reads only the chunks that can match, and stops at the newest `limit`', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-searchindex-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const { ids } = corpus(dir, 7);
   const index = new TranscriptIndex(dir, 16 << 10);
-  const total = index.search({ words: terms('belt'), since: -Infinity, until: Infinity, limit: 500 });
-  const few = index.search({ words: terms('belt'), since: -Infinity, until: Infinity, limit: 5 });
+  const total = await index.search({ words: terms('belt'), since: -Infinity, until: Infinity, limit: 500 });
+  const few = await index.search({ words: terms('belt'), since: -Infinity, until: Infinity, limit: 5 });
   assert.equal(few.hits.length, 5);
   assert.ok(few.chunksRead < total.chunksRead / 3, `limit 5 read ${few.chunksRead} chunk(s), limit 500 read ${total.chunksRead}`);
-  const none = index.search({ words: terms('qqqzzz'), since: -Infinity, until: Infinity, limit: 5 });
+  const none = await index.search({ words: terms('qqqzzz'), since: -Infinity, until: Infinity, limit: 5 });
   assert.equal(none.hits.length, 0);
   assert.ok(none.chunksRead <= 2, `a word no chunk holds reads (almost) nothing: ${none.chunksRead} chunk(s)`);
-  const one = index.search({ words: terms('belt'), sessionIds: [ids[3]], since: -Infinity, until: Infinity, limit: 500 });
+  const one = await index.search({ words: terms('belt'), sessionIds: [ids[3]], since: -Infinity, until: Infinity, limit: 500 });
   assert.ok(one.hits.every((h) => h.sessionId === ids[3]) && one.scanned === 1);
-  const window = index.search({ words: terms('belt'), since: Date.parse('2026-09-20T00:00:00Z'), until: Date.parse('2026-09-21T00:00:00Z'), limit: 500 });
+  const window = await index.search({ words: terms('belt'), since: Date.parse('2026-09-20T00:00:00Z'), until: Date.parse('2026-09-21T00:00:00Z'), limit: 500 });
   assert.ok(window.chunksRead < total.chunksRead, 'a time window skips the chunks outside it');
 });
 
