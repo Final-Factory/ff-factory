@@ -395,13 +395,12 @@ export function quotedCard(text: string, cards: readonly OpenCard[]): number | u
 
 /**
  * Which of several open cards a typed text answers (w11569), `front` being the place of the one shown (-1: none they had). The shown
- * one is what a reply is to, unless the text names another; `named` says it names the card, `sure` that no reading of it can differ,
- * `unsure` that it counts only when the orchestrator's note names the same card.
+ * one is what a reply is to, unless the text names another; `named` says it names the card, `sure` that no reading of it can differ.
  * A card only a person decides is never picked from behind on some words in common ("new players always start there" is no yes to
  * releasing the new version to players): only by its question quoted, its answer word for word, or a text that says three or more of
  * its words and nothing else, none of them the shown one's when that is not one only a person decides. Undefined: not clear, so it answers none.
  */
-export function whichAsked(text: string, cards: readonly OpenCard[], front: number): { at: number; named: boolean; sure?: boolean; unsure?: boolean } | undefined {
+export function whichAsked(text: string, cards: readonly OpenCard[], front: number): { at: number; named: boolean; sure?: boolean } | undefined {
   const quoted = quotedCard(text, cards);
   if (quoted !== undefined) return { at: quoted, named: true, sure: true };
   const shown = cards[front];
@@ -417,15 +416,13 @@ export function whichAsked(text: string, cards: readonly OpenCard[], front: numb
   // Those whose words it says and nothing else: "Yes, delete them", "The asteroid one".
   const all = cards.flatMap((_, i) => (shared[i] === mine.size ? [i] : []));
   if (shown?.kept) {
-    // One only a person decides takes more than some words in common, shown or not: what it asks to do ("delete", "release"), nothing
-    // but its words while no other card has any of them, or a no.
+    // One only a person decides takes a no, or a text of its words and nothing else ("Yes, delete them"): "put it in the release notes",
+    // "delete those lines" and "delete the old branch" each say a word of its own that this card does not have.
     const others = Math.max(0, ...shared.filter((_, i) => i !== front));
     const act = shown.asks.some((a) => mine.has([...telling(a.question)][0] ?? ''));
     const no = /^\W*(no|nope)\b/i.test(plain(text));
-    if (here > others && (act || no)) return { at: front, named: true };
+    if (here > others && (no || (act && here === mine.size))) return { at: front, named: true };
     if (!others && (no || here === mine.size)) return { at: front, named: here > 0 };
-    // A yes with words no card has: theirs only when the orchestrator reads it so too.
-    if (!others && startsAsReply(text)) return { at: front, named: false, unsure: true };
   }
   if (all.includes(front)) return shown!.kept ? undefined : all.length === 1 ? { at: front, named: true } : all.some((i) => cards[i]!.kept) ? undefined : { at: front, named: false };
   if (all.length) return all.length === 1 && (!cards[all[0]!]!.kept || (mine.size >= 3 && (!here || shown!.kept))) ? { at: all[0]!, named: true } : undefined;

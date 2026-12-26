@@ -1201,19 +1201,19 @@ test('w11569: which of several open questions words are about', () => {
     ['Go ahead', [fix, go], 0],
     // Shown, but about something else: a new version, old players, a second machine.
     ['Yes, new players always start there.', [release, start], undefined],
-    ['Yes, old players know that one.', [mac, start], 'note'],
+    ['Yes, old players know that one.', [mac, start], undefined],
     ['Yes, run that test on the second machine.', [gpu, map], undefined],
     ['No, I still need those', [mac, map], 0],
     ['No, too expensive', [gpu, map], 0],
     ['Yes, delete the old player saves.', [pc, mac], undefined],
-    // A yes with words of its own counts only when the note names the same card.
-    ['Yes, that will help us a lot this week.', [mac, map], 'note'],
-    ['Yes, but back them up first', [mac, map], 'note'],
-    ['Yes, the new version works for me.', [release, start], 'note'],
-  ] as const) {
-    const got = whichAsked(text, cards, 0);
-    assert.equal(got?.unsure ? 'note' : got?.at, want, text);
-  }
+    // A yes with words the card does not have may be about anything.
+    ['Yes, that will help us a lot this week.', [mac, map], undefined],
+    ['Yes, but back them up first', [mac, map], undefined],
+    ['Yes, the new version works for me.', [release, start], undefined],
+    ['Yes, put it in the release notes too.', [release, map], undefined],
+    ['Yes, delete those lines.', [mac, map], undefined],
+    ['And delete the old branch when you are done.', [mac], undefined],
+  ] as const) assert.equal(whichAsked(text, cards, 0)?.at, want, text);
 });
 
 test('w11569: a message answers one question: a second note on it leaves the other open', async (t) => {

@@ -1420,23 +1420,31 @@ export class Orchestrators {
     // One message answers one question, unless a sentence of it is given for each: a second note on "Yes, cover the map too" is no
     // answer to the question left over.
     const keyOf = (o: OpenFor) => o.r?.key ?? '';
-    const at = (m: { at: string }) => `${w.id} ${m.at}`;
+    const at = (m: { at: string }, id = w.id) => `${id} ${m.at}`;
     const before = msgs.flatMap((m) => this.answeredWith.get(at(m)) ?? []);
     const whole = msgs.map((m) => m.text).join('\n');
     const quote = quoted.length ? words! : before.length ? msgs.map((m) => m.text).find((x) => wholeSentences(note, x)) && note : undefined;
     // The sentences quoted say which, never the rest of the message: "Yes to the map. Keep the old saves." is two answers.
     const theirs = quote ? sentenceOf(quote, whole) : whole;
     const spent = (o: OpenFor) => () => {
-      for (const m of msgs) this.answeredWith.set(at(m), [...(this.answeredWith.get(at(m)) ?? []), { key: keyOf(o), said: flat(theirs) }]);
+      // A shared card is answered on every request that has it.
+      const holder = o.r?.sharedWith ? this.store.work.get(o.r.sharedWith) : w;
+      const also = o.r?.sharedWith ? (holder && openCards(holder).find((c) => c.also?.includes(w.id))?.also) : o.r?.also;
+      for (const id of new Set([w.id, ...(holder ? [holder.id] : []), ...(also ?? [])]))
+        for (const m of msgs) this.answeredWith.set(at(m, id), [...(this.answeredWith.get(at(m, id)) ?? []), { key: id === w.id ? keyOf(o) : 'shared', said: flat(theirs) }]);
       for (const k of [...this.answeredWith.keys()].slice(0, -500)) this.answeredWith.delete(k);
     };
     const pick = (o: OpenFor) => ({ on: o, spent: spent(o) });
+    const cards = seen.map((o) => ({ asks: o.asks, kept: gatedOn(o.r ? { ...w, needsYou: o.r } : w) }));
     // A card of several questions takes a note for each.
-    const partly = seen.find((o) => before.some((b) => b.key === keyOf(o)));
-    if (partly) return pick(partly);
+    const partly = seen.findIndex((o) => before.some((b) => b.key === keyOf(o)));
+    if (partly >= 0) {
+      const its = whichAsked(quote ? theirs : note, cards, partly);
+      if (its?.at === partly || (!its && !cards[partly]!.kept)) return pick(seen[partly]!);
+      if (its?.named && quote) return pick(seen[its.at]!);
+    }
     if (before.some((b) => b.said === flat(theirs) || !quote)) return { why: `${who}'s message answered another question on ${w.id} already, so this note does not answer the one left open (if another sentence of it does, quote that one in words)` };
     if (seen.length === 1 && !before.length) return pick(seen[0]!);
-    const cards = seen.map((o) => ({ asks: o.asks, kept: gatedOn(o.r ? { ...w, needsYou: o.r } : w) }));
     const front = seen.findIndex((o) => !o.r || o.r === w.needsYou);
     // A reply that quotes the card it is under says which by that quote.
     const under = quotedCard(msgs.map((m) => m.raw).join('\n'), cards);
@@ -1444,10 +1452,9 @@ export class Orchestrators {
     const named = whichAsked(theirs, cards, front);
     // The note is an orchestrator's reading: another card named there makes it unclear, and alone it never picks one only they decide.
     const read = whichAsked(note, cards, front);
-    const agreed = read?.named && read.at === named?.at;
-    if (named && (named.sure || agreed || (!read?.named && !named.unsure)) && (named.named || !before.length)) return pick(seen[named.at]!);
+    if (named && (named.sure || !read?.named || read.at === named.at) && (named.named || !before.length)) return pick(seen[named.at]!);
     if (!named && read?.named && !cards[read.at]!.kept && !before.length) return pick(seen[read.at]!);
-    return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none and no worker was told: if their words do answer one, give a note for each and quote in words the sentence that names it, else ask them which; anything else a worker should know goes with message_agent` };
+    return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none and no worker was told: if their words do answer one, give a note for each and quote in words the sentence that names it, else ask them which, or to answer on the card itself; anything else a worker should know goes with message_agent` };
   }
 
   /** The oldest card kept behind another takes the free slot. */

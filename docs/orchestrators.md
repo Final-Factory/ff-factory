@@ -3973,8 +3973,8 @@ clicks in a turn each is recorded on its own card, one note each. With several q
 (`whichAsked`), so "Yes", "Go ahead" and "Yes, delete them" do, unless they name another: they quote its question, are its answer word for
 word, or have more words in common with it. One behind the shown card that only a person decides is never picked on some words in common ("new
 players always start there" is no yes to a release for all players): beside a quote or its exact answer, only by a text that says three or more
-of its words and nothing else. Shown, it takes a plain reply, a no, what it asks to do ("delete them") or nothing but its words; a yes with other
-words counts only when the note names it too. A message answers one question: a second note on it answers another only with another sentence of
+of its words and nothing else. Shown, it takes a plain reply, a no, or a sentence of its words and nothing else ("Yes, delete them"); a longer yes
+("Yes, but back them up first") is asked about, or given on the card. A message answers one question: a second note on it answers another only with another sentence of
 it quoted, and a quote counts as its whole sentence. The orchestrator's note never moves a bare reply to another card, and never picks one only a person decides;
 for a message that answers two cards, `words` quotes the sentence for each. When it is not clear, they answer none, and `update_work` says
 which are open. An answer to a card leaves a design question or an escalated error that is still in review open.
