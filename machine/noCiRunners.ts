@@ -86,6 +86,7 @@ export const SET_ASIDE = '.no-ci-w8413';
 /** The registration files a runner connects with. */
 export { REGISTRATION_FILES } from './runnerMove.ts';
 import { REGISTRATION_FILES } from './runnerMove.ts';
+import { TASK_IS_HEADLESS } from './runnerStart.ts';
 /** How deep below <root>\\sandboxes the script looks for an ffu-runners folder (runnerAdopt.ts SEARCH_DEPTH's). */
 export const WALK_DEPTH = 4;
 /** The first look after the daemon starts, then the period. */
@@ -235,7 +236,7 @@ export function noCiScript(root: string, o: { filesOnly?: boolean; allow?: CiRun
           `  if ($mine) {`,
           `    $live = @($procs | Where-Object { $_.d -eq $mine -and -not $_.p.HasExited })`,
           `    if ($t.State -eq 'Disabled') { "start-failed\`t$mine\`ttask $($t.TaskPath)$($t.TaskName) is disabled" }`,
-          `    elseif (-not $live.Count -and $t.State -ne 'Running' -and (Test-Path -LiteralPath (Join-Path $mine '.runner'))) { try { Start-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -ErrorAction Stop; "started\`t$mine\`t$($t.TaskPath)$($t.TaskName)" } catch { "start-failed\`t$mine\`t$($_.Exception.Message)" } }`,
+          `    elseif (-not $live.Count -and $t.State -ne 'Running' -and (Test-Path -LiteralPath (Join-Path $mine '.runner'))) { try { if (${TASK_IS_HEADLESS} -or -not (Test-Path -LiteralPath (Join-Path $mine 'run.cmd'))) { Start-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -ErrorAction Stop } else { Start-Process -FilePath 'conhost.exe' -ArgumentList ('--headless cmd.exe /c "' + (Join-Path $mine 'run.cmd') + '"') -WorkingDirectory $mine -ErrorAction Stop }; "started\`t$mine\`t$($t.TaskPath)$($t.TaskName)" } catch { "start-failed\`t$mine\`t$($_.Exception.Message)" } }`,
           `    [void]$started.Add($mine); continue`,
           `  }`,
         ]
