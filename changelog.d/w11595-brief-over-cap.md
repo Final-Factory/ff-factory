@@ -1,1 +1,0 @@
-- The orchestrators' brief is back under its size limit: two merges together had put it over, which failed CI on every pull request. Wording only, no rule changed (w11595).
