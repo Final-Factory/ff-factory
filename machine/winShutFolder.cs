@@ -66,6 +66,8 @@ static class FfShutFolder
     const uint SHARE_ALL = 7;
     const uint FILE_DIRECTORY_FILE = 1;
     const int FileDispositionInformation = 13;
+    const int FileDispositionInformationEx = 64;
+    const byte DELETE_THIS_NAME = 0x13; // DELETE, POSIX_SEMANTICS, IGNORE_READONLY_ATTRIBUTE: the attribute is the other names' too (it asks for FILE_WRITE_ATTRIBUTES, measured)
     const uint OBJ_CASE_INSENSITIVE = 0x40;
     const uint OBJ_DONT_REPARSE = 0x1000;
 
@@ -109,7 +111,9 @@ static class FfShutFolder
     static string Hex(int status) { return "0x" + status.ToString("X8"); }
 
     // Every check and the change are on the one open handle, so nothing can be put in its place between them.
-    static string Let(string path, WindowsIdentity me, bool full)
+    // With `name`, a file with more names than one loses this one: its rights are given for the open alone and put back before the
+    // delete, since they and the content are the other names' too.
+    static string Let(string path, WindowsIdentity me, bool full, bool name)
     {
         IntPtr handle;
         int status;
@@ -132,7 +136,8 @@ static class FfShutFolder
             BY_HANDLE_FILE_INFORMATION info;
             if (!GetFileInformationByHandle(handle, out info)) return "error " + Marshal.GetLastWin32Error();
             bool folder = (info.Attributes & ATTRIBUTE_DIRECTORY) != 0;
-            if (!folder && info.Links != 1) return "linked";
+            if (name && (folder || info.Links < 2)) return "not-linked";
+            if (!folder && !name && info.Links != 1) return "linked";
             int size;
             GetKernelObjectSecurity(handle, OWNER | DACL, null, 0, out size);
             byte[] bytes = new byte[size];
@@ -142,7 +147,8 @@ static class FfShutFolder
             if (sd.Owner == null || !(sd.Owner.Equals(me.User) || sd.Owner.Equals(me.Owner))) return "not-owner";
             RawAcl acl = sd.DiscretionaryAcl;
             if (acl == null) return "no-list";
-            int mask = full ? FULL : folder ? READ_FOLDER : READ;
+            byte[] was = (byte[])bytes.Clone();
+            int mask = name ? (int)REMOVE_IT : full ? FULL : folder ? READ_FOLDER : READ;
             int at = acl.Count;
             for (int i = 0; i < acl.Count; i++)
             {
@@ -157,7 +163,38 @@ static class FfShutFolder
             if ((sd.ControlFlags & ControlFlags.DiscretionaryAclAutoInherited) != 0) sd.SetFlags(sd.ControlFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
             bytes = new byte[sd.BinaryLength];
             sd.GetBinaryForm(bytes, 0);
+            if (name) return Unlink(path, handle, info, bytes, was);
             return SetKernelObjectSecurity(handle, DACL, bytes) ? "granted" : "error " + Marshal.GetLastWin32Error();
+        }
+        finally { NtClose(handle); }
+    }
+
+    static string Unlink(string path, IntPtr file, BY_HANDLE_FILE_INFORMATION info, byte[] open, byte[] was)
+    {
+        RawSecurityDescriptor back = new RawSecurityDescriptor(was, 0);
+        if ((back.ControlFlags & ControlFlags.DiscretionaryAclAutoInherited) != 0) back.SetFlags(back.ControlFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
+        was = new byte[back.BinaryLength];
+        back.GetBinaryForm(was, 0);
+        IntPtr handle = IntPtr.Zero;
+        int status;
+        bool restored = false;
+        try
+        {
+            if (!SetKernelObjectSecurity(file, DACL, open)) return "error " + Marshal.GetLastWin32Error();
+            status = Open(path, REMOVE_IT, 0, out handle);
+        }
+        finally { restored = SetKernelObjectSecurity(file, DACL, was); }
+        if (status != 0) return Hex(status);
+        try
+        {
+            if (!restored) return "not-put-back";
+            BY_HANDLE_FILE_INFORMATION now;
+            if (!GetFileInformationByHandle(handle, out now)) return "error " + Marshal.GetLastWin32Error();
+            if (now.Volume != info.Volume || now.IndexHigh != info.IndexHigh || now.IndexLow != info.IndexLow || now.Links < 2) return "changed";
+            IO_STATUS_BLOCK io;
+            byte[] how = new byte[] { DELETE_THIS_NAME, 0, 0, 0 };
+            status = NtSetInformationFile(handle, out io, ref how[0], how.Length, FileDispositionInformationEx);
+            return status == 0 ? "gone" : Hex(status);
         }
         finally { NtClose(handle); }
     }
@@ -166,7 +203,8 @@ static class FfShutFolder
     {
         bool read = args.Length == 1 && args[0] == "read";
         bool full = args.Length == 1 && args[0] == "full";
-        if (args.Length != 0 && !read && !full) return 2;
+        bool name = args.Length == 1 && args[0] == "name";
+        if (args.Length != 0 && !read && !full && !name) return 2;
         WindowsIdentity me = WindowsIdentity.GetCurrent();
         TextReader input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         TextWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
@@ -175,7 +213,7 @@ static class FfShutFolder
         {
             if (line.Length < 4 || line[1] != ':' || line[2] != '\\') { output.WriteLine("not-a-full-path"); continue; }
             string said;
-            try { said = read || full ? Let(line, me, full) : Hex(Remove(line)); }
+            try { said = read || full || name ? Let(line, me, full, name) : Hex(Remove(line)); }
             catch (Exception e) { said = e.GetType().Name; }
             output.WriteLine(said);
         }
