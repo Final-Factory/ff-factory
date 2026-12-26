@@ -222,6 +222,19 @@ jobs:
           # green only when the root test ran (a skipped one passes unseen otherwise, w7106 B1)
           t='w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them'
           grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+      # w11147: the daemon ends git processes it proves abandoned. Proven with real git on Linux and macOS here (as this
+      # job already has both), on Windows in windows.yml.
+      - name: Real git, what is left of a cut-off fetch is found and ended
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec --test-name-pattern='with real git, off Windows' server/abandonedGit.test.ts 2>&1 | tee git-tests.txt
+          names=('w11147: with real git, off Windows: what is left of a cut-off fetch is found and ended')
+          if [ "$RUNNER_OS" = macOS ]; then names+=("w11147: with real git, off Windows: the same with Apple's git"); fi
+          for t in "${names[@]}"; do
+            grep -F "✔ $t" git-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+          done
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

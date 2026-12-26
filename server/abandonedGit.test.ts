@@ -7,12 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_SUMMARY_MS, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, FIRST_SUMMARY_MS, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
 import type { DaemonConfig } from '../machine/daemon.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
-import type { Proc } from '../machine/unity.ts';
+import { realDeps, type Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
 import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys, type AbandonedGitMode } from './gitTree.ts';
 import { isWindows, run, sleep } from './proc.ts';
@@ -89,7 +89,7 @@ test('w11147: which git programs only read', () => {
   assert.equal(sub('git fetch', 'evil.exe'), undefined);
 });
 
-function finder(mode: AbandonedGitMode) {
+function finder(mode: AbandonedGitMode, count?: LookCount) {
   const s = { procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
   const f = new AbandonedGitFinder({
     platform: 'win32',
@@ -97,6 +97,7 @@ function finder(mode: AbandonedGitMode) {
     self: 1000,
     mode: () => s.mode,
     filesMode: () => s.files,
+    ...(count ? { count } : {}),
     procs: async () => {
       s.reads++;
       if (s.fail) throw new Error('WMI did not answer');
@@ -143,6 +144,50 @@ test('w11147: the finder reads the parents\' environment too, so a clock set bac
   s.now += GRACE_MS;
   await f.tick();
   assert.deepEqual(s.ended, []);
+});
+
+test('w11147: by default a daemon only logs for its first day of looks, restarts included, and then ends', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-looks-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const count = () => lookCount({ root });
+  assert.equal(count().read(), 0);
+  const one = finder('end', count());
+  one.s.clones = [];
+  await one.f.tick();
+  one.s.now += GRACE_MS;
+  await one.f.tick();
+  assert.deepEqual(one.s.ended, []);
+  assert.match(one.s.lines[0]!, /would be ended/);
+  // A look that failed shows nothing, so it does not count.
+  one.s.fail = true;
+  await one.f.tick();
+  assert.equal(count().read(), 2);
+  // The daemon starts again a look before the day is full.
+  count().write(FIRST_DAY_LOOKS - 2);
+  const two = finder('end', count());
+  await two.f.tick();
+  two.s.now += GRACE_MS;
+  await two.f.tick();
+  assert.deepEqual(two.s.ended, []);
+  assert.match(two.s.lines.at(-1)!, /from the next one on the setting holds: end|would be ended/);
+  await two.f.tick();
+  assert.deepEqual(two.s.ended, [11, 12, 13]);
+  // Off and a file nobody can read: no look, and a day from the start.
+  const off = finder('off', count());
+  await off.f.tick();
+  assert.equal(off.s.reads, 0);
+  assert.equal(lookCount({ root, sharedRoot: true, project: 'p' }).read(), 0, 'a daemon that shares the root has a count of its own');
+  for (const text of ['', '{', 'null', '{"looks":"300"}', '{"looks":-1}']) {
+    fs.writeFileSync(path.join(root, 'tmp-daemon', 'abandoned-git-looks.json'), text);
+    assert.equal(count().read(), 0, text);
+  }
+});
+
+test('w11147: a count that cannot be kept is said once, and the looks of this run still count', async () => {
+  const { s, f } = finder('end', { read: () => 0, write: () => { throw new Error('EACCES'); } });
+  s.procs = [LEFT[0]!];
+  for (let i = 0; i < 3; i++) await f.tick();
+  assert.equal(s.lines.filter((l) => /could not keep the count/.test(l)).length, 1);
 });
 
 test('w11147: two daemons in one install folder have a mark each, and a mark has no space in it', () => {
@@ -454,6 +499,73 @@ test('w11147: with real git, Windows: a call whose git something else ended has 
   assert.notEqual(r.code, 0);
   assert.notEqual(r.timedOut, true);
 });
+
+/** The whole finder with its real reads: a living fetch stays, another daemon's stays, and what a killed git left is ended. */
+async function foundAndEnded(t: TestContext, git: string) {
+  const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
+  const { dir, url, alive } = await silent(t);
+  const mark = gitMark({ root: dir })!;
+  markDaemonGit(mark);
+  const lines: string[] = [];
+  let skew = 0;
+  const made = (root: string) =>
+    new AbandonedGitFinder({
+      platform,
+      root,
+      self: process.pid,
+      mode: () => 'end',
+      filesMode: () => 'log',
+      procs: () => realDeps(platform).procs(),
+      partial: async () => ({ read: true }),
+      inspect: (pids) => inspectProcs(platform, pids),
+      // This test may run in a worker's shell: only its session is left out.
+      envs: async (pids, unread) => new Map([...(await readEnvs(platform, pids, { git: true, unread }))].map(([pid, e]): [number, ProcEnv] => [pid, { git: e.git }])),
+      memory: (pids) => memoryOf(platform, pids),
+      end: (gits) => endGits(platform, gits),
+      clones: async () => [],
+      now: () => Date.now() + skew,
+      log: (l) => lines.push(l),
+    });
+  const twice = async (f: AbandonedGitFinder) => {
+    await f.tick();
+    skew += GRACE_MS;
+    await f.tick();
+  };
+  // A timeout first, as run() gives it. Here it is a SIGTERM, on which git may end its own helpers.
+  assert.equal((await run(git, ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 3_000 })).timedOut, true);
+  await sleep(1_000);
+  t.diagnostic(`left by a timeout: ${alive().length}`);
+  await twice(made(mark));
+  for (let i = 0; i < 40 && alive().length; i++) await sleep(250);
+  assert.deepEqual(alive(), [], lines.join('\n'));
+  // Then a git that gets no chance to: killed as by a crash or for want of memory.
+  const call = run(git, ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 120_000 });
+  const top = (): number[] => execFileSync('ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' }).split('\n').map((l) => l.trim().split(/\s+/)).filter((w) => Number(w[1]) === process.pid && w.some((x) => x === url)).map((w) => Number(w[0]));
+  for (let i = 0; i < 40 && alive().length < 2; i++) await sleep(250);
+  await sleep(500);
+  const all = alive();
+  assert.ok(all.length >= 2, `the fetch and its helper run: ${all.join(' ')}`);
+  lines.length = 0;
+  await twice(made(mark));
+  assert.deepEqual(alive(), all, `a fetch the daemon waits on is kept: ${lines.join('\n')}`);
+  assert.equal(top().length, 1);
+  process.kill(top()[0]!, 'SIGKILL');
+  await sleep(1_000);
+  const left = alive();
+  assert.ok(left.length >= 1, 'a killed git leaves its helpers');
+  await twice(made(`${mark}-other`));
+  assert.deepEqual(alive(), left, "another daemon's finder keeps them");
+  await twice(made(mark));
+  for (let i = 0; i < 40 && alive().length; i++) await sleep(250);
+  t.diagnostic(lines.join('\n'));
+  assert.deepEqual(alive(), [], `what is left is ended: ${lines.join('\n') || 'nothing was found'}`);
+  assert.ok(lines.some((l) => /abandoned git: asked to end: remote-http/.test(l)), lines.join('\n'));
+  assert.notEqual((await call).code, 0);
+}
+
+test('w11147: with real git, off Windows: what is left of a cut-off fetch is found and ended', { skip: isWindows }, (t) => foundAndEnded(t, 'git'));
+
+test("w11147: with real git, off Windows: the same with Apple's git", { skip: process.platform !== 'darwin' }, (t) => foundAndEnded(t, '/usr/bin/git'));
 
 test('w11147: run() marks the git it starts, and no other program, with the daemon\'s folder', async (t) => {
   t.after(() => markDaemonGit(undefined));

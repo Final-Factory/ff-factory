@@ -14,7 +14,10 @@
  *   for the helpers to let go of its output: that call has failed already, and ending them only lets it answer.
  * Anything that could not be read (command line, start time, environment, the parent's start time) keeps the process.
  * The end checks the start time on the open handle on Windows, so a pid used again is never hit; elsewhere it reads the
- * command line again right before the signal.
+ * command line and the start time again right before the signal.
+ *
+ * By default a daemon only logs for its first day of looks (FIRST_DAY_LOOKS), so that every computer shows what would be ended there
+ * before anything is. Looks are counted, not hours: a laptop that slept has shown nothing. The count outlives restarts.
  */
 import os from 'node:os';
 import { run } from '../server/proc.ts';
@@ -22,7 +25,8 @@ import { gitMark, LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts'
 import { leftFiles, removeLeft } from './gitLeftFiles.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
-import type { ProcFacts } from './unityReaper.ts';
+import { inspectProcs, type ProcFacts } from './unityReaper.ts';
+import { readDaemonState, writeDaemonState } from './daemonState.ts';
 import { splitArgs } from './unitySlots.ts';
 
 /** A guess with a margin: the longest a helper of an ended git was seen to take to exit by itself is a few seconds. */
@@ -32,6 +36,9 @@ export const LOOK_EVERY_MS = 5 * 60_000;
 export const SUMMARY_EVERY_MS = 6 * 60 * 60_000;
 /** The first one, this long after the first look: daemons start again every 1 to 3 hours on a busy day, and a line only every 6 hours never came. */
 export const FIRST_SUMMARY_MS = 15 * 60_000;
+
+/** A day of looks, LOOK_EVERY_MS apart. */
+export const FIRST_DAY_LOOKS = (24 * 60 * 60_000) / LOOK_EVERY_MS;
 
 const READS = new Set(['fetch', 'fetch-pack', 'remote-http', 'remote-https', 'index-pack', 'unpack-objects', 'ls-remote', 'rev-list']);
 /** Git's own options that take the next argument as their value. */
@@ -97,6 +104,29 @@ export function abandonedGitNotLooked(cfg: Parameters<typeof gitMark>[0]): strin
   return gitMark(cfg) ? undefined : 'this daemon has no install folder, so its git carries no mark';
 }
 
+/** How many looks this daemon has made, kept across its restarts. */
+export interface LookCount {
+  read(): number;
+  write(looks: number): void;
+}
+
+/** The count in the daemon's own state folder, which no worker writes; one of its own for a daemon that shares its root. Not readable: none made. */
+export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: string }): LookCount {
+  const name = `abandoned-git-looks${cfg.sharedRoot ? `-${(cfg.project ?? 'shared').replace(/[^\w-]/g, '_')}` : ''}.json`;
+  return {
+    read: () => {
+      try {
+        const { text, old } = readDaemonState(cfg.root, name);
+        const looks: unknown = old || !text ? 0 : (JSON.parse(text) as { looks?: unknown } | null)?.looks;
+        return typeof looks === 'number' && Number.isInteger(looks) && looks > 0 ? looks : 0;
+      } catch {
+        return 0;
+      }
+    },
+    write: (looks) => writeDaemonState(cfg.root, name, `${JSON.stringify({ looks })}\n`),
+  };
+}
+
 export interface AbandonedGitDeps {
   platform: UnityPlatform;
   /** This daemon's mark (gitMark). */
@@ -104,6 +134,8 @@ export interface AbandonedGitDeps {
   self: number;
   mode(): AbandonedGitMode;
   filesMode(): 'log' | 'delete';
+  /** Given: `end` only logs until this many looks are FIRST_DAY_LOOKS. Absent: `end` ends from the first look (somebody set it so). */
+  count?: LookCount;
   procs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
@@ -134,12 +166,33 @@ export class AbandonedGitFinder {
   private view?: { why?: string; read: boolean };
   private looks = 0;
   private found = 0;
+  /** Looks made for the first day, those of earlier runs included. */
+  private counted?: number;
+  private countFailed = false;
   private summaryAt?: number;
   private filesAt?: number;
   private filesSaid = 'left-over files not looked for yet';
 
   constructor(d: AbandonedGitDeps) {
     this.d = d;
+  }
+
+  private firstDay(): boolean {
+    if (!this.d.count) return false;
+    this.counted ??= this.d.count.read();
+    return this.counted < FIRST_DAY_LOOKS;
+  }
+
+  private countLook(): void {
+    if (!this.firstDay()) return;
+    this.counted!++;
+    try {
+      this.d.count!.write(this.counted!);
+    } catch (e) {
+      if (!this.countFailed) this.d.log(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
+      this.countFailed = true;
+    }
+    if (!this.firstDay()) this.d.log(`abandoned git: ${this.counted} looks made, a day of them: from the next one on the setting holds: ${this.d.mode()} (w11147)`);
   }
 
   private async pick(): Promise<AbandonedGit[]> {
@@ -157,8 +210,8 @@ export class AbandonedGitFinder {
 
   /** One look. A failed listing ends nothing and says so. */
   async tick(): Promise<void> {
-    const mode = this.d.mode();
-    if (mode === 'off' || this.busy) return;
+    const set = this.d.mode();
+    if (set === 'off' || this.busy) return;
     this.busy = true;
     try {
       if (!this.view?.read) {
@@ -168,8 +221,11 @@ export class AbandonedGitFinder {
       }
       if (this.view.why) return;
       const now = this.d.now();
+      const first = this.firstDay();
+      const mode = first ? 'log' : set;
       const all = await this.pick();
       this.looks++;
+      this.countLook();
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
@@ -180,7 +236,7 @@ export class AbandonedGitFinder {
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
-        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}, files ${this.d.filesMode()}, w11147)`);
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${first ? `, first day: ${this.counted} of ${FIRST_DAY_LOOKS} looks` : ''}, files ${this.d.filesMode()}, w11147)`);
         this.looks = this.found = 0;
         this.summaryAt = now;
       }
@@ -267,6 +323,12 @@ export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Pr
     const now = await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(g.pid))], { timeoutMs: 15_000 });
     if (words(now.stdout) !== words(g.cmd)) {
       out.set(g.pid, words(now.stdout) ? 'kept: another process has its pid now' : 'gone already, or not readable');
+      continue;
+    }
+    // ps counts whole seconds, one way or the other at each of the two reads.
+    const born = (await inspectProcs(platform, [g.pid]))[0]?.startedAt;
+    if (typeof born !== 'number' || Math.abs(born - g.startedAt) > 3_000) {
+      out.set(g.pid, 'kept: another process has its pid now, or its start could not be read');
       continue;
     }
     try {

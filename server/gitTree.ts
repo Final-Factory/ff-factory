@@ -7,7 +7,7 @@
  * be the launcher alone. Nothing is ended at the timeout itself: a caller gets its answer at once, as ever, and
  * machine/abandonedGit.ts finds what is left within about 15 minutes, by proof a moment after a kill cannot give.
  *
- * FF_ABANDONED_GIT (daemon.json "env"): end (the default) ends it; log only writes to the log what would be ended; off neither
+ * FF_ABANDONED_GIT (daemon.json "env"): end ends it; so does no setting, once the daemon has made a day of looks that only log; log only writes to the log what would be ended; off neither
  * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log (the
  * default) only names it, delete deletes it.
  */
