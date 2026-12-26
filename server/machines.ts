@@ -3,7 +3,7 @@ import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type DropFacts, type PlayerSeen } from './crashHolds.ts';
-import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type WorkSettingEntry } from '../shared/workSettings.ts';
+import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type ShellBars, type WorkSettingEntry } from '../shared/workSettings.ts';
 import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
@@ -1901,14 +1901,16 @@ export class MachineManager {
     if (sessions) this.post(id, this.benchPrioritiesMsg(id, sessions), false);
   }
 
-  /** The bench_priorities message for one machine: its workers' priorities, whether it hosts one worker, its timed-run refusal (w1861) and its active work settings (w9771). */
+  /** The bench_priorities message for one machine: its workers' priorities, whether it hosts one worker, its timed-run refusal (w1861), its active work settings (w9771) and its no-players hold (w11617). */
   benchPrioritiesMsg(id: string, sessions: Record<string, BenchPriority>): Extract<ToDaemon, { type: 'bench_priorities' }> {
     // w11267: noNewHeavyWork steers this portal's own starts only. The daemon writes this message to a file that the daemons of
     // other projects on that computer read too, so neither the setting nor a timed-run refusal it causes is sent.
     const no = this.noTimedRuns(id, true);
     const play = this.personPlayFor?.(id);
     const ask = this.timedAskFor?.(id);
-    const { noNewHeavyWork: _own, ...bars } = workBarsOf(id);
+    const { noNewHeavyWork: _own, ...settings } = workBarsOf(id);
+    const noPlayers = noPlayersOf(this.store.machines.get(id) ?? { id });
+    const bars: ShellBars = { ...settings, ...(noPlayers ? { noPlayers } : {}) };
     // ...but its daemon alone is told which of this portal's workers take no new build slot there (machine/heavyBar.ts).
     const heavy = this.heavyBarFor?.(id);
     return { type: 'bench_priorities', sessions, singleWorker: this.singleWorker(id), ...(no ? { noTimedRuns: no } : {}), ...(ask ? { timedAsk: ask } : {}), ...(play ? { personPlay: play } : {}), ...(Object.keys(bars).length ? { workBars: bars } : {}), ...(heavy ? { heavyBar: heavy } : {}) };

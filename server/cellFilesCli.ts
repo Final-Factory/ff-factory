@@ -87,7 +87,8 @@ export function findFile(root: string, name: string) {
   return { name, exists: true, bytes: st.size, modified: st.mtime.toISOString(), sha256: hash.digest('hex') };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+// Real paths: fff-cell starts it through app/current, a link to the release.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename)) {
   const [root, flag, name, ...more] = process.argv.slice(2);
   if (!root || more.length || (flag && flag !== '--deleted' && flag !== '--find') || (flag === '--find') !== !!name) {
     console.error('Usage: node server/cellFilesCli.ts <cellRoot> [--deleted | --find (review|uploads|transcripts|attachments)/<path>]');

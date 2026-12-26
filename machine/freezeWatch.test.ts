@@ -76,7 +76,7 @@ test('a freeze that goes on is said again every repeatMs; a loop that beats says
   const w = startFreezeWatch({ afterMs: 1500, repeatMs: 1200, fd, beatMs: 50, everyMs: 50 });
   try {
     await sleep(900); // beating (a loaded test machine's loop stalls up to about 1 s; the threshold is above it): nothing
-    assert.equal(fs.readFileSync(file, 'utf8'), '');
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /frozen/);
     const t0 = Date.now();
     holdTheLoopFor(4000);
     const held = Date.now() - t0;

@@ -135,6 +135,9 @@ function askStack() {
     });
   });
 }
+// w11614: a project daemon that hung as it started left no word of which of its threads ran. Said by this one, straight to the file.
+out('freeze watch: its thread runs');
+setTimeout(() => out('freeze watch: a minute on, the main loop last beat ' + Math.round((Date.now() - Number(Atomics.load(beat, 0))) / 1000) + ' s ago'), 60000).unref();
 let lookedAt = Date.now();
 setInterval(() => {
   const now = Date.now();
