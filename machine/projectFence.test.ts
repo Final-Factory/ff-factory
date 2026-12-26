@@ -55,7 +55,8 @@ process.stdout.write(JSON.stringify(out));`;
 /** Starts a program just as the worker's claude would start (server/launch.ts), and says what each write did. */
 async function tryWrites(launch: LaunchSpec, files: string[]): Promise<Record<string, string>> {
   const command = process.platform === 'win32' ? launch.claudeExecutable! : process.execPath;
-  const env = { ...process.env, ...launch.env } as Record<string, string>;
+  // The Linux lock leaves /tmp create-only: node would leave an empty coverage file there, which fails the whole shard.
+  const env = { ...process.env, ...launch.env, NODE_V8_COVERAGE: '' } as Record<string, string>;
   const o = { command, args: ['-e', TRY, JSON.stringify(files)], cwd: launch.cwd, env, signal: new AbortController().signal };
   const spawner = process.platform === 'darwin' ? fenceSpawner(launch.fence!) : process.platform === 'linux' ? writeLockSpawner(launch.writeLock!, {}) : launch.ownTemp ? ownTempSpawner(launch.ownTemp) : spawnPlain;
   const child = spawner(o as never) as unknown as import('node:child_process').ChildProcess;
