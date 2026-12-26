@@ -1,6 +1,7 @@
 // w11564: Final Factory's chats its own data guard deleted, back from the split's off-VM backup.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -221,6 +222,19 @@ describe('w11564: fffctl cell files', () => {
     const all = JSON.stringify(cellFiles(cell, true));
     for (const id of ['s-gz', 's-never', 's-old', 's-plain', 's-tail']) assert.ok(all.includes(`"${id}"`), id);
     assert.ok(!all.includes('PLANTED') && !all.includes('went on since'));
+  });
+
+  it('answers when it is started through a link, as fff-cell starts it (app/current)', () => {
+    put(cell, 'review/w1/a.png', 'PLANTED');
+    const current = path.join(base, 'current');
+    fs.symlinkSync(path.resolve(import.meta.dirname, '..'), current, 'junction');
+    const run = (...args: string[]) => spawnSync(process.execPath, [path.join(current, 'server', 'cellFilesCli.ts'), cell, ...args], { encoding: 'utf8' });
+    const all = run();
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(JSON.parse(all.stdout).folders.review.files, 1);
+    assert.equal(JSON.parse(run('--find', 'review/w1/a.png').stdout).exists, true);
+    assert.ok(Array.isArray(JSON.parse(run('--deleted').stdout).deleted));
+    assert.equal(run('--find', 'data/vault.json').status, 1);
   });
 
   it('finds one file, or says when the clean-up removed it', () => {

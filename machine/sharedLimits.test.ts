@@ -19,6 +19,9 @@ import { sharedBench, type BenchWord } from './sharedBench.ts';
 import { unityProcesses } from './unitySlots.ts';
 import type { Proc } from './unity.ts';
 import { tmpDir } from '../server/testTmp.ts';
+import { ALLOWED_UNDER_NO_PLAYERS, OPENED_PLAYERS, STARTED_PLAYERS, readScript } from '../server/noPlayersTestKit.ts';
+import { checkWorkBarsLaunch } from '../server/workBarsGuard.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
 
 SHARED_ROOT.READ_MS = 0;
@@ -29,6 +32,7 @@ const MIN = 60_000;
 
 /** What the tests reach of a daemon, named once. */
 interface Side {
+  cfg: DaemonConfig;
   slots: { dir: string; d: Record<string, unknown>; tick(): Promise<Assessment>; startRefusal(holder: string): Promise<string | undefined> };
   benchQuiet: { d: { holder(): QuietHolder | undefined } };
   loadGate: { stop(): void };
@@ -150,6 +154,25 @@ test("the two daemons' priorities stand in the one file both write, and a comput
   assert.deepEqual([after('m1'), after('p1')], ['low', 'urgent']);
   assert.equal(readWorkBars(pc.root), undefined);
 });
+
+for (const who of ['main', 'project'] as const)
+  test(`a no-players hold that only the ${who} portal sends stops a player started by hand by either daemon's worker (w11617)`, async (t) => {
+    const pc = computer(t);
+    const send = async (workBars?: ShellBars) => {
+      for (const side of ['main', 'project'] as const) pc[side].onMessage({ type: 'bench_priorities', sessions: {}, singleWorker: true, ...(side === who && workBars ? { workBars } : {}) } as unknown as ToDaemon);
+      for (const d of [pc.main, pc.project, pc.main]) await d.writePriorities();
+    };
+    // Each daemon hands its workers' guard its own root (server/launch.ts workerRoot).
+    const roots = (['main', 'project'] as const).map((side) => pc[side].cfg.root);
+    const judged = (root: string | undefined, cmd: string) => checkWorkBarsLaunch(cmd, { cwd: '/w', platform: 'darwin', readFile: readScript, workBars: () => readWorkBars(root) });
+    await send({ noPlayers: 'it crashed' });
+    for (const root of roots) {
+      for (const cmd of [...STARTED_PLAYERS, ...OPENED_PLAYERS]) assert.match(judged(root, cmd) ?? `allowed: ${cmd}`, /noPlayers hold ON \(it crashed\)/);
+      for (const cmd of ALLOWED_UNDER_NO_PLAYERS) assert.equal(judged(root, cmd), undefined, cmd);
+    }
+    await send();
+    for (const root of roots) assert.equal(judged(root, STARTED_PLAYERS[0]!), undefined, 'lifted');
+  });
 
 test("a computer setting that only one portal sends stands, and two workers' daemons are not a single worker's (w11584)", () => {
   const word = (sent: BenchWord['sent']): BenchWord => ({ sessions: {}, placed: {}, sent });

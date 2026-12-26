@@ -106,6 +106,11 @@ filesRefused tree --find
 filesRefused tree --find data/vault.json
 filesRefused tree --find review/../data/vault.json
 filesRefused tree --deleted extra
+echo '' >"$tmp/root/app/current/server/cellFilesCli.ts"
+filesRefused tree # it ran and said nothing: never a silent success
+grep -qF 'printed nothing' <<<"$out" || fail "files: no reason for an empty answer: $out"
+echo 'process.exit(3);' >"$tmp/root/app/current/server/cellFilesCli.ts"
+filesRefused tree
 echo "ok: cell files takes a known cell, --deleted or one name under a known folder"
 
 rm "$tmp/root/app/current/server/redactLogsCli.ts"

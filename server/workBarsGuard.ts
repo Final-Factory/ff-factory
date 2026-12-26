@@ -15,6 +15,8 @@
  *      bench harnesses (`world_bench.sh`, `p4.sh time`).
  *   3. Refused exclusive bench lock (without a currently held exclusive ticket): refuses game/FFU/uncapped/load runs so a
  *      worker cannot strip `bench_queue.py` and run unticketed after a refusal.
+ *   4. `noPlayers` hold (w11617): refuses every game player and FFU client that `noGpuWork` refuses, and nothing else: the
+ *      Unity editor (its project folder may be called FinalFactory), screen captures and headless FFU go on.
  *
  * w10789 (2026-12-23): a worker (84f1148a, beast/agent28) ran the FFU client uncapped on BEAST with noLoadTests ON. The hook
  * saw both commands and the setting was live, but this scan read them as nothing: it knew no PowerShell assignment
@@ -40,7 +42,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchRefusalMark } from '../machine/benchLock.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 import { splitCommands, withoutTextArgs } from './guard.ts';
 
 const LAUNCHERS = new Set(['env', 'nohup', 'time', 'nice', 'ionice', 'setsid', 'exec', 'command', 'builtin', 'sudo', 'start', 'call', 'cmd', 'cmd.exe', '&', 'winpty', 'xvfb-run', 'stdbuf', 'caffeinate', 'then', 'do', 'else', 'if', 'elif', 'while', 'until', '!']);
@@ -199,9 +201,55 @@ const STRESS_BINARIES = new Set(['stress', 'stress-ng', 'sysbench', 'prime95', '
 const BENCH_SCRIPTS = /(?:^|[\\/])(?:world_bench\.sh|p4\.sh)$/i;
 const HEADLESS_LOAD_WORDS = /\b(?:bench|--bench|stress|soak|load-test|saturation)\b/i;
 
+/** macOS `open`'s options that take a value: `-a`, `-b`, `-u` and `-s`, with letters before them in one word (`-na`), and the long ones. */
+const OPEN_VALUE = /^-([A-Za-z]*?)([abus])(.*)$/;
+const OPEN_LONG_VALUE = /^(?:-[io]|--(?:stdin|stdout|stderr|env|arch))$/;
+/** The game's bundle id (its ProjectSettings' applicationIdentifier). */
+const PLAYER_BUNDLE = /^com\.never-games\.finalfactory$/i;
+const STEAM_RUN = /^steam:\/\/(?:run|rungameid|launch)\//i;
+
+/**
+ * w11617: the game player or FFU client macOS `open` starts, given the words after it: by path, by app name (`-a`), by bundle id
+ * (`-b`) or through Steam. A checkout folder called FinalFactory opens in Finder, `-R` shows a file there, and what follows
+ * `--args` belongs to the app.
+ */
+function openedClient(words: string[], copied: (base: string) => boolean): string | undefined {
+  const isApp = (w: string) => isGameOrFfuExeArg(w) || isFfuClientBinary(w) || copied(baseOf(w).toLowerCase());
+  const files: string[] = [];
+  let hit: string | undefined;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--args') break;
+    if (OPEN_LONG_VALUE.test(w)) {
+      i++;
+      continue;
+    }
+    const m = OPEN_VALUE.exec(w);
+    if (m) {
+      const value = m[3] || (words[++i] ?? '');
+      if (m[2] === 'a' && isApp(value)) hit ??= value;
+      if (m[2] === 'b' && PLAYER_BUNDLE.test(value)) hit ??= value;
+      if (m[2] === 'u') files.push(value);
+    } else if (/^-[A-Za-z]*R/.test(w) || w === '--reveal') return undefined;
+    else if (!w.startsWith('-')) files.push(w);
+  }
+  return hit ?? files.find((f) => STEAM_RUN.test(f) || (isApp(f) && (/\.app[\\/]*$/i.test(f) || isClientExePath(f) || copied(baseOf(f).toLowerCase()))));
+}
+
+/** A Unity editor: the folders and build targets it is given are not programs it starts. */
+const UNITY_EDITOR = /^unity(?:\.exe)?$/i;
+/** `player_slots.py`'s commands that start no player: they list, end or clean up. */
+const SLOT_UPKEEP = /^(?:release|status|prune|root|fixed-root|paths|mine|guard|firewall)$/;
+/** The game repo's scripts that name the player's file and start none: a build in the Unity editor, a release's status, slot upkeep. */
+const startsNoPlayer = (base: string, args: string[]) => /^(?:build_player\.sh|release-status\.py)$/.test(base) || (base === 'player_slots.py' && SLOT_UPKEEP.test(args.find((w) => !w.startsWith('-')) ?? ''));
+/** A path that ends in a folder named like the game (`~/FinalFactory`): a checkout, not a player. */
+const isCheckoutPath = (w: string) => /[\\/]finalfactory[\\/]*$/i.test(w) && !isClientExePath(w);
+
 export interface DetectedWorkload {
   /** Present when the command/script launches a game player, FFU client, or screen capture. */
   gpuLaunch?: string;
+  /** The game player or FFU client among them (w11617): `gpuLaunch` may name a screen capture, or an editor's project folder. */
+  playerLaunch?: string;
   /** Present when the command/script runs an uncapped/frame-rate/timing/load/benchmark workload. */
   loadOrUncapped?: string;
   /** Present when the scan reached its bound: what lies past it was not read. */
@@ -771,13 +819,17 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
   const isLoad = (c: ScannedCommand) => (heldBy(c) ? envMarked || UNCAPPED_OR_TIMING_MARKER.test(unheld(c)) : uncapped || FRAMES_MARKER.test(c.own));
   // `ffu-bots` and `ffu-gateway` draw nothing: their `--seconds "$S"` bound a server scenario, so only a marker written out counts, as before.
   const written = UNCAPPED_OR_TIMING_MARKER.test(source.replace(/\$/g, '?'));
+  const player = (what: string) => {
+    out.gpuLaunch ??= what;
+    out.playerLaunch ??= what;
+  };
   const client = (exe: string, held: boolean, load: boolean) => {
     const bare = exe.replace(/[\\/]+$/, '');
     const base = baseOf(bare).toLowerCase();
     const game = PLAYER_BINARY.test(bare);
     const drawless = /^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base);
     if (!drawless) {
-      out.gpuLaunch ??= game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`;
+      player(game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`);
       if (!held) out.loose = true;
     }
     if (drawless ? written : load) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
@@ -874,7 +926,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     const inline = (code: string, vars = c.vars, cmd = false) => scanCode(code.replace(/\\(["$`])/g, '$1'), c, out, { cmd }, vars);
 
     if (PLAYER_SLOTS_LAUNCH.test(seg)) {
-      out.gpuLaunch ??= 'a game player launch (`player_slots.py launch`)';
+      player('a game player launch (`player_slots.py launch`)');
       out.loose = true;
       if (uncapped) out.loadOrUncapped ??= 'an uncapped/timing game player run (`player_slots.py launch`)';
     }
@@ -905,7 +957,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
           return ((prev === '-p' || prev === '--package' || prev === '--bin') && /^ffu(?:-client)?$/i.test(x)) || /^(?:-p|--package|--bin)=ffu(?:-client)?$/i.test(x) || (/^--manifest-path(?:=|$)/.test(x) && /ffu-client[\\/]Cargo\.toml$/i.test(x.includes('=') ? x : (rest[k + 1] ?? '')));
         }) || (/[\\/]ffu-client$/i.test(c.dirs[0] ?? '') && !rest.some((x) => /^(?:-p|--package|--bin|--example|--manifest-path)(?:=|$)/.test(x)));
         if (isClient) {
-          out.gpuLaunch ??= 'an FFU client launch (`cargo run` ffu-client)';
+          player('an FFU client launch (`cargo run` ffu-client)');
           if (!heldBy(c)) out.loose = true;
           if (isLoad(c)) out.loadOrUncapped ??= 'an uncapped/frame-rate FFU client run (`cargo run` ffu-client)';
         }
@@ -913,6 +965,16 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     }
     // 3. A program the scan cannot name (`& $found --vsync off`), or a renamed one, given flags only the FFU client has.
     else if (!runner && !SCRIPT_EXT.test(prog) && (prog.startsWith('$') || /\.exe$/i.test(prog) || (/[\\/]/.test(prog) && !/^\/(?:usr|bin)\//.test(prog))) && !PS_OPERATOR.test(rest[0] ?? '') && (CLIENT_ONLY_MARKER.test(own) || (prog.startsWith('$') && /--headless-window\b/.test(own) && FRAMES_MARKER.test(own)))) client(prog, heldBy(c), isLoad(c));
+    // w11617: macOS `open -a FinalFactory.app`, which starts a player as its binary does.
+    else if (progBase === 'open') {
+      const opened = openedClient(rest, (base) => o.clients.has(base));
+      if (opened) {
+        player(`a game player or FFU client launch (\`open\` of \`${STEAM_RUN.test(opened) ? opened : baseOf(opened)}\`)`);
+        if (!heldBy(c)) out.loose = true;
+        if (isLoad(c)) out.loadOrUncapped ??= 'an uncapped/timing game or FFU client run (`open`)';
+      }
+      return;
+    }
     // 4. `ffmpeg` screen capture
     else if (FFMPEG_BINARY.test(prog) && SCREEN_GRAB.test(seg)) out.gpuLaunch ??= 'a screen capture (`ffmpeg`)';
     // 5. `ffu-headless` load/bench/stress runs
@@ -1002,6 +1064,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
       const words = [...into.slice(start), ...said];
       const inner = start || (progBase !== 'for' && progBase !== 'find') ? words.findIndex((w, k) => {
         const base = baseOf(w).toLowerCase();
+        if (base === 'open' && (runs || start > 0 || progBase === 'ff-leftovers')) return true;
         if (/^cmd(?:\.exe)?$/.test(base) || (SCRIPT_RUNNER.test(base) && !/^(?:source|\.)$/.test(base))) return true;
         if ((runs || start > 0) && (SCRIPT_EXT.test(w) || /^\.?\.?[\\/].*[\\/]?[\w-]+$/.test(w) && findScript(w, c.dirs, o)?.text.startsWith('#!'))) return true;
         return isClientExePath(w) && (runs || start > 0 || CLIENT_ARGS.test(words.slice(k).join(' '))) && !script;
@@ -1013,6 +1076,9 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     const exeArg = scriptArgs.find((w) => isGameOrFfuExeArg(w));
     const exeBase = exeArg && baseOf(exeArg);
     if (exeArg) out.gpuLaunch ??= `a script launching \`${exeBase}\``;
+    const noPlayer = startsNoPlayer(baseOf(script).toLowerCase(), scriptArgs);
+    const playerArg = noPlayer || UNITY_EDITOR.test(progBase) ? undefined : scriptArgs.find((w) => isGameOrFfuExeArg(w) && !isCheckoutPath(w));
+    if (playerArg) out.playerLaunch ??= `a script launching \`${baseOf(playerArg)}\``;
     if (BENCH_SCRIPTS.test(script)) {
       out.loadOrUncapped ??= `a benchmark harness (\`${path.basename(script)}\`)`;
       return;
@@ -1028,7 +1094,9 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
       exeRun();
       // It cannot be read: what it is given says whether it runs a client. Refusing every such script would stop ordinary work.
       if ((exeArg && isClientExePath(exeArg)) || (runner && CLIENT_ARGS.test(own))) {
-        out.gpuLaunch ??= `a script given a client's flags (\`${base}\`)`;
+        const what = `a script given a client's flags (\`${base}\`)`;
+        out.gpuLaunch ??= what;
+        if (playerArg || (!noPlayer && CLIENT_ARGS.test(own))) out.playerLaunch ??= what;
         if (!heldBy(c)) {
           out.loose = true;
           out.loadOrUncapped ??= `a client run by a script the guard cannot read (\`${base}\`)`;
@@ -1045,6 +1113,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
       const child: Found = {};
       scanCode(hit.text, c, child, { file: hit.file, args: scriptArgs, cmd: /\.(?:cmd|bat)$/i.test(hit.file) });
       const via = ` (via ${baseOf(hit.file)})`;
+      if (child.playerLaunch && !noPlayer) out.playerLaunch ??= child.playerLaunch + via;
       if (child.loose) out.loose = true;
       if (child.gpuLaunch) {
         out.gpuLaunch ??= child.gpuLaunch + via;
@@ -1151,11 +1220,14 @@ export function detectWorkload(
 const SCALE_GUIDANCE =
   'Measure on a permitted computer instead (call mcp__machine__timed_place or hand back to your orchestrator to move the run) and scale the numbers for this machine, labeling scaled numbers as estimates.';
 
+const NO_PLAYERS_GUIDANCE =
+  'What still works here: the Unity editor (play mode included), `cargo build` and `cargo test`, headless FFU (`ffu-headless`, `ffu-server`), and stopping a player that already runs. Run the player on another computer: hand that step back to your orchestrator.';
+
 const HELD_GUIDANCE =
   'A run that is not a measurement is allowed when it is held to a rate: `--vsync off --frame-cap 60` (the cap does nothing without `--vsync off`), written out where the client is started. To film, connect to a server: `--connect <addr> --clip out.mp4 --seconds <n>` paces itself.';
 
 /**
- * w9771: PreToolUse shell check for `noGpuWork`, `noLoadTests`, and post-refusal unticketed runs.
+ * w9771: PreToolUse shell check for `noGpuWork`, `noLoadTests`, the `noPlayers` hold (w11617), and post-refusal unticketed runs.
  * Returns a refusal string, or undefined when the command is allowed.
  */
 export function checkWorkBarsLaunch(
@@ -1163,7 +1235,7 @@ export function checkWorkBarsLaunch(
   o: {
     cwd?: string;
     env?: Record<string, string | undefined>;
-    workBars?: () => WorkBars | undefined;
+    workBars?: () => ShellBars | undefined;
     benchRefusal?: () => BenchRefusalMark | undefined;
     ownHold?: () => string | undefined;
     readFile?: (p: string) => string | undefined;
@@ -1173,7 +1245,7 @@ export function checkWorkBarsLaunch(
 ): string | undefined {
   const bars = o.workBars?.();
   const refusal = o.benchRefusal?.();
-  if (!bars?.noGpuWork && !bars?.noLoadTests && !refusal) return undefined;
+  if (!bars?.noGpuWork && !bars?.noLoadTests && !bars?.noPlayers && !refusal) return undefined;
 
   let workload: DetectedWorkload;
   try {
@@ -1188,11 +1260,14 @@ export function checkWorkBarsLaunch(
   if (bars?.noGpuWork && workload.gpuLaunch) {
     return `Refused (w9771): this machine has noGpuWork ON (${bars.noGpuWork}). ${workload.gpuLaunch[0].toUpperCase()}${workload.gpuLaunch.slice(1)} cannot run here, even when the brief names this machine. ${SCALE_GUIDANCE}`;
   }
+  if (bars?.noPlayers && workload.playerLaunch) {
+    return `Refused (w11617): this machine has the noPlayers hold ON (${bars.noPlayers}). ${workload.playerLaunch[0].toUpperCase()}${workload.playerLaunch.slice(1)} cannot run here, even when the brief names this machine. ${NO_PLAYERS_GUIDANCE}`;
+  }
   if (bars?.noLoadTests && workload.loadOrUncapped) {
     return `Refused (w9771): this machine has noLoadTests ON (${bars.noLoadTests}). ${workload.loadOrUncapped[0].toUpperCase()}${workload.loadOrUncapped.slice(1)} cannot run here, even when the brief names this machine. ${SCALE_GUIDANCE} ${HELD_GUIDANCE}`;
   }
-  if (workload.tooLong && (bars?.noGpuWork || bars?.noLoadTests || !o.ownHold?.())) {
-    const why = bars?.noLoadTests ? 'noLoadTests ON' : bars?.noGpuWork ? 'noGpuWork ON' : "this session's exclusive bench lock refused";
+  if (workload.tooLong && (bars?.noGpuWork || bars?.noLoadTests || bars?.noPlayers || !o.ownHold?.())) {
+    const why = bars?.noLoadTests ? 'noLoadTests ON' : bars?.noGpuWork ? 'noGpuWork ON' : bars?.noPlayers ? 'the noPlayers hold ON' : "this session's exclusive bench lock refused";
     return `Refused (w11053): this machine has ${why}, and this command is too long to check for a client launch, so nothing past the first ${MAX_COMMANDS.toLocaleString('en-US')} commands or ${MAX_LOOKUPS.toLocaleString('en-US')} files was read. Nothing in it is known to be wrong: split it into smaller commands, or write its data to a file first, and run those.`;
   }
   if (refusal && !o.ownHold?.()) {

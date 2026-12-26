@@ -1403,7 +1403,7 @@ export class Daemon {
   private ciRunnerScale?: CiRunnerScale;
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
-  private compileEnv: () => [string, string][] = () => [];
+  private compileEnv: (() => [string, string][]) & { settled?: () => Promise<void> } = () => [];
   /** w7864: daemon.json compileCache.cargoEnv now (CI's CARGO_* variables the slots' builds export with the cache on). */
   private compileCargoEnv: () => Record<string, string> = () => ({});
   /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
@@ -2300,6 +2300,7 @@ export class Daemon {
         handoverHolders: () => this.handoverHolders(),
         onHandoverWait: () => this.reportSandboxes(),
         hostsRun: (appDir) => liveHosts(path.join(appDir, 'hosts')),
+        linked: () => this.linkedNow(),
         send: (msg) => this.send(msg),
         log: (line) => log(line),
       });
@@ -6314,11 +6315,18 @@ export class Daemon {
     log(fields.portalUrl === was ? `relocation settled: ${was} answered` : `relocation fell back: ${was} never answered, ${fields.portalUrl} did; it is the portal again`);
   }
 
+  /** The portal has welcomed this daemon and hears what it sends. */
+  linkedNow(): boolean {
+    return this.welcomed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
   private connect() {
     if (this.stopped) return;
     const base = dialUrl(this.cfg, this.dials++, Date.now(), RELOCATE_FALLBACK_MS.value);
     const url = base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/machine';
     this.linkBeat?.setUrl(base);
+    // w11614: the first try says it began, so a daemon that hung as it started shows whether it got here.
+    if (this.dials === 1 && !this.downSince) log(`connecting to ${url}`);
     const ws = new WebSocket(url, { headers: { authorization: `Bearer ${this.cfg.token}` }, handshakeTimeout: 8_000 });
     this.ws = ws;
     // w6792: a try that fails before its link opens, unanswered or with a 502, 503 or 504, says the portal cannot be reached.
@@ -6598,7 +6606,7 @@ export class Daemon {
     try {
       await this.lookAtPinnedTools();
       const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
-      this.addProjectTools(baseline);
+      await this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -9185,10 +9193,18 @@ export class Daemon {
     return looks;
   }
 
+  /** The looks once the sccache check's thread has answered: it has no pairs before that, which is not a missing sccache. */
+  private async settledToolLooks(): Promise<ProjectToolLooks | undefined> {
+    if (!this.cfg.parentAdmission) return undefined;
+    this.compileEnv();
+    await this.compileEnv.settled?.();
+    return this.projectToolLooks();
+  }
+
   private projectToolsSaid?: string;
   /** Puts the project's tools state in the baseline the portal reads, and logs it when it changed (w11595). */
-  private addProjectTools(baseline: MachineBaseline): MachineBaseline {
-    const looks = this.projectToolLooks();
+  private async addProjectTools(baseline: MachineBaseline): Promise<MachineBaseline> {
+    const looks = await this.settledToolLooks();
     if (!looks) return baseline;
     const flag = projectToolsFlag(looks);
     baseline.flags[PROJECT_TOOLS_FLAG] = flag;
@@ -9201,7 +9217,7 @@ export class Daemon {
   private async recheckProjectTools(): Promise<void> {
     if (!this.projectToolsSaid || this.projectToolsSaid === PROJECT_TOOLS_READY) return;
     await this.lookAtPinnedTools();
-    const looks = this.projectToolLooks();
+    const looks = await this.settledToolLooks();
     if (looks && projectToolsFlag(looks) !== this.projectToolsSaid) await this.resendBaseline();
   }
 
@@ -10619,7 +10635,7 @@ export class Daemon {
       if (stopped()) return;
       if (!labelled) throw new Error('not every read label could be set; Low workers may still read there (the daemon log says which)');
       // w5968: a file an elevated process made inside keeps its own High label, which the folder's NR does not override.
-      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) } });
+      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) }, low: this.cfg.workerIntegrityAllow });
       if (stopped()) return;
       if (!inside) throw new Error('not every explicitly labelled path inside the closed folders got No-Read-Up; Low workers may still read those (the daemon log says which)');
       log('worker integrity: the read fence is on: No-Read-Up labels set');
@@ -12812,6 +12828,17 @@ if (isMainModule(import.meta.filename)) {
   d.mediumCaches();
   void d.checkUserPath();
   log(`FF Factory daemon for machine ${cfg.id}, repo ${cfg.repoPath}, portal ${cfg.portalUrl}`);
+  // w11614: m5's project daemon hung just after the line above, and nothing told whether its loop still turned or only its log
+  // thread had stopped. These go straight to the log's file, past that thread.
+  const direct = (line: string) => {
+    try {
+      fs.writeSync(1, `${new Date().toISOString()} start: ${line}\n`);
+    } catch {
+      // a full pipe or disk: only a word for the log
+    }
+  };
+  setImmediate(() => direct('the main loop turns'));
+  for (const s of [10, 60]) setTimeout(() => direct(`the main loop turns ${s} s after the start; ${d.linkedNow() ? 'linked to' : 'no link to'} the portal`), s * 1000).unref();
   const quit = () => {
     log('shutting down: agents in agent hosts run on for the next daemon; any others stop');
     d.shutdown();

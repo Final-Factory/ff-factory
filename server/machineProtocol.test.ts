@@ -366,7 +366,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11600 (no bump): `by?` on `remove` and on `sandbox` delete, and `lose?`, `githubToken?`, `holdPush?` on that delete (portal to daemon,
 // all optional). An older daemon ignores them and deletes as before, with no log line; an older portal omits them: this daemon then says
 // "the portal" asked, and saves with the computer's own git login.
-const DECIDED = { protocol: 9, fingerprint: 'f6e5b9ab92b6d9a1' };
+// w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
+// daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '942d5339f754f456' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
