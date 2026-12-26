@@ -1626,6 +1626,11 @@ export interface MachineSandbox {
   createdAt: string;
   unity: MachineSandboxUnity;
   sessionIds: string[];
+  /**
+   * w11545: a light folder this portal made, so every worker it ever had is in this portal's books. Set and kept by the portal; without
+   * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
+   */
+  madeHere?: boolean;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free

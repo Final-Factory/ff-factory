@@ -1319,6 +1319,7 @@ export class Agents {
           del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose),
         }),
       daemonUpdating: (id) => this.rollout.updating(id),
+      split: (s) => !!store.split?.(s),
       lightSaving: () => this.folderSaves.standings(),
       lightUnsaved: (id, sb, why) => this.folderSaves.kept(id, sb, why),
       lightSweepLeft: () => this.cfg.lightSweepLeft,

@@ -174,6 +174,7 @@ import { useWinProcs, winProcs } from './winProcs.ts';
 import { listMacDialogs } from './macDialogs.ts';
 import { UnityReaper, inspectProcs, realReaperDeps, type ReaperDeps } from './unityReaper.ts';
 import { factsProblem, seedLibrary, type CleanupFacts } from '../server/cleanupFolders.ts';
+import { unknownWorkerWhy } from '../server/knownWorker.ts';
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
@@ -1386,6 +1387,8 @@ export class Daemon {
   private skippedNamed = new Set<string>();
   /** The sessions the portal's last welcome listed for this machine: a process of one of them is this machine's. */
   private portalSessions = new Set<string>();
+  /** w11545: workers some of whose requests are in another portal (the welcome's `partKnown`): what they left is not this portal's to judge. */
+  private partKnown = new Set<string>();
   /** The portal's welcome came since this daemon started: until then who is live or waited for is not known (w1196). */
   private welcomed = false;
   /** Where the `unity-slot` commands are, once written (first on agents' PATH). */
@@ -2960,7 +2963,8 @@ export class Daemon {
       root: cfg.root,
       tempRoot: () => agentTempRoot(cfg.tempDir),
       mediumTempRoot: () => this.mediumFolders().tempRoot,
-      ready: () => this.welcomed,
+      // w11545: stale output on dry-run: a stopped worker's folder stays, by this sweep too.
+      ready: () => this.welcomed && !this.workerTempsKept(),
       sessions: () => [...this.entries.values()].map((e) => ({ id: e.s.info.id, live: e.s.live, resumable: this.resumable.has(e.s.info.id) })),
       dirOf: (id) => this.sessionTemp(id),
       guard: () => this.cleanupGuard(),
@@ -3817,7 +3821,24 @@ export class Daemon {
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
+      workerTemps: { roots: this.agentTempRoots(), known: (id) => this.portalKnows(id), ...(this.workerTempsKept() ? { keepAll: true } : {}) },
     };
+  }
+
+  /**
+   * w11545: whether this daemon's own portal knows worker `id`: it was in the last welcome, or was started here since. A worker that
+   * moved to a project's own portal is in neither, and nothing of it is judged finished. (hostSessions is not asked: an agent host's
+   * folder can outlive such a move.)
+   */
+  private portalKnows(id: string): boolean {
+    const is = (ids: Iterable<string>) => [...ids].some((x) => x.toLowerCase() === id.toLowerCase());
+    if (is(this.partKnown)) return false;
+    return this.portalSessions.has(id) || this.entries.has(id) || is(this.portalSessions) || is(this.entries.keys());
+  }
+
+  /** w11545: stale output on dry-run keeps every worker's temp folder, from every pass and from the sweep of a stopped worker's. */
+  private workerTempsKept(): boolean {
+    return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'dry-run';
   }
 
   /**
@@ -3852,7 +3873,7 @@ export class Daemon {
     });
   }
 
-  /** w11194: those of closedSessionDirs that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
+  /** w11194: those of closedSessionDirs (so of workers this portal knows, w11545) that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
   private erasedSessionDirs(): string[] {
     if (!this.saidDone.size) return [];
     return this.closedSessionDirs().filter((d) => !this.notErasable(path.basename(d).replace(/^ffa-/i, '')));
@@ -3900,6 +3921,7 @@ export class Daemon {
         }
         const host = path.join(this.hostsRoot, id);
         const why = notClosedWhy({
+          ...(this.portalKnows(id) ? {} : { unknown: unknownWorkerWhy(id) }),
           used: !!owners[id] || !!this.entries.get(id)?.s.live,
           resumable: this.resumable.has(id),
           ...(this.hosted && fs.existsSync(host) ? { host: { look: hostLook(host), pid: hostPidOf(host) } } : {}),
@@ -3929,6 +3951,7 @@ export class Daemon {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
+    if (!this.portalKnows(id)) return unknownWorkerWhy(id);
     if (this.owners[id]) return 'it is on a request that is not closed';
     if (this.resumable.has(id)) return 'a request still waits for it';
     if (this.wakes.has(id)) return 'it has a check-in set';
@@ -3939,9 +3962,9 @@ export class Daemon {
     return undefined;
   }
 
-  /** Worker `id` is stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
+  /** Worker `id` is known to the portal (w11545), stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
-    return this.welcomed && !!this.owners && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.hostSessions.get(id)?.hostRunning;
+    return this.welcomed && !!this.owners && this.portalKnows(id) && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.hostSessions.get(id)?.hostRunning;
   }
 
   /**
@@ -3949,6 +3972,7 @@ export class Daemon {
    * server/gitBashPath.ts), outside the install folder; then the empty chain up to V:\v. Only that one path, Windows only.
    */
   private async sweepStrayTemp(dryRun?: boolean): Promise<void> {
+    dryRun ||= this.workerTempsKept();
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
@@ -4009,6 +4033,7 @@ export class Daemon {
 
   /** w11265: a closed worker's throwaway test repository with no remote is set aside, then goes (machine/testReposAside.ts has the rule). A move frees nothing, so the pass counts none. */
   private async sweepTestRepos(dryRun?: boolean): Promise<void> {
+    dryRun ||= this.workerTempsKept();
     const root = this.cfg.root;
     const mode = testReposMode(this.cfg.testReposAsideMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
@@ -4029,6 +4054,7 @@ export class Daemon {
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */
   private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
+    dryRun ||= this.workerTempsKept();
     const root = this.cfg.root;
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
@@ -4120,6 +4146,7 @@ export class Daemon {
     const mode = pausedClonesMode(this.cfg.pausedClonesMode);
     // A daemon restart in the middle of a worker's start leaves its clones without their files: whatever the mode, they come back.
     if (!dryRun) for (const id of [...this.entries.values()].filter((e) => e.s.live).map((e) => e.s.info.id)) for (const t of this.sessionTemps(id)) await this.restoreClonesOf(id, t).catch(() => 0);
+    dryRun ||= this.workerTempsKept();
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const ids = new Map([...this.resumable].flatMap((id) => this.sessionTemps(id).map((t) => [t, id] as const)));
     const still = (dir: string) => {
@@ -4297,6 +4324,8 @@ export class Daemon {
       resumable: [...this.resumable],
       ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
       ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
+      // w11545: only once the portal has said who it has; until then no worker is known, so none is judged finished.
+      ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => !this.partKnown.has(id)) } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -10131,6 +10160,7 @@ export class Daemon {
         }
         this.ffuQueued = msg.ffuQueued ?? [];
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
+        this.partKnown = new Set(msg.partKnown);
         this.welcomed = true;
         this.welcomedLink = this.ws;
         this.portalUnreachable = undefined;

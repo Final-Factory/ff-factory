@@ -347,7 +347,7 @@ export type ToDaemon =
    * doubles maxSessions for itself, so it is only laxer than the portal, which asks its own limit before every start.
    */
   /** `timedSent` (w11175): the timed runs whose results from this machine the portal holds. */
-  | { type: 'welcome'; machineId: string; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; ffuQueued?: number[]; lightLimit?: number }
+  | { type: 'welcome'; machineId: string; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up

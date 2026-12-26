@@ -1,0 +1,5 @@
+- **A computer's clean-up keeps what it cannot judge (w11545).** After Final Factory moved to its own portal, the main portal no longer
+  knew its workers, and the clean-up took them for finished and deleted their temp folders. Now a temp folder, FFU build slot or light
+  folder of a worker the portal does not know, or whose requests are partly in another portal, is kept by every rule, the low-space
+  passes included. `staleOutput` on dry-run now keeps every worker's temp folder. And a finished worker's clone with uncommitted or
+  untracked files, or one git cannot read, stays and is listed; until now only commits and stashes kept it.

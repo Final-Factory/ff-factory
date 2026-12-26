@@ -305,6 +305,8 @@ export class Store {
   readonly work: Map<string, WorkItem>;
   /** w11534: the other half of a split ledger (the hub's and the Final Factory cell's, H4); look requests up with findWork. */
   peer?: PeerLedger;
+  /** w11545: whether a worker also had requests that went to the other portal at the split (server/splitWorkers.ts); unset: never split. */
+  split?: (s: { id: string; createdAt?: string }) => boolean;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */

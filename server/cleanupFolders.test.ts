@@ -52,6 +52,7 @@ function world(t: { after: (fn: () => void) => void }, over: Partial<CleanupFact
     sandboxes: [{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1') }, { id: 'slot2', path: path.join(root, 'sandboxes', 'slot2') }],
     live: ['d2d2d2d2'],
     resumable: ['a735f37c', 'd2d2d2d2'],
+    known: ['0fed07fc', '31ffe8cc', '5a411a7b', '6a8d9300', '6b25d859', '9aad7b21', 'a735f37c', 'b0b0b0b0', 'c1c1c1c1', 'ca699788', 'd2d2d2d2', 'f1beecb0'],
     owners,
     open: ['w1332', 'w1400'],
     closed: ['w900', 'w77'],
@@ -815,7 +816,7 @@ test('w3217: check says whether a timed run plays or waits on this machine, for 
 // ffa-f1beecb0 on LothDesktop, 2026-11-08: a closed worker's folder held build-player-restore-* folders whose .git had loose
 // objects only (no HEAD, no refs). The daemon's pass judged it DELETE, `ff-leftovers check` KEEP ("its git state could not be
 // read"). check now judges a closed worker's folder as the pass does (w3707).
-test('w3707: ff-leftovers check frees a closed worker folder whose .git has no HEAD or refs, and still keeps unpushed commits', async (t) => {
+test('w3707, w11545: ff-leftovers check keeps a closed worker folder whose .git git cannot read, frees it without one, and keeps unpushed commits', async (t) => {
   const { root, tempRoot, facts } = world(t);
   const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
   const objects = path.join(closed, 'build-player-restore-1', '.git', 'objects', 'ab');
@@ -827,9 +828,11 @@ test('w3707: ff-leftovers check frees a closed worker folder whose .git has no H
   fs.writeFileSync(file, JSON.stringify(facts));
   const out: string[] = [];
   const env = { FF_CLEANUP_FACTS: file } as NodeJS.ProcessEnv;
-  assert.equal(await foldersMain('check', [closed], env, Date.now(), (s) => void out.push(s)), 0, out.join(''));
-  assert.match(out.join(''), /^DELETE .*ffa-b0b0b0b0/m);
-  assert.doesNotMatch(out.join(''), /could not be read/);
+  // A git that fails says nothing of what is in the clone (w11545): until then this was DELETE.
+  assert.equal(await foldersMain('check', [closed], env, Date.now(), (s) => void out.push(s)), 1, out.join(''));
+  assert.match(out.join(''), /^KEEP .*ffa-b0b0b0b0/m);
+  assert.equal((await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!.verdict, 'keep');
+  fs.rmSync(path.join(closed, 'build-player-restore-1', '.git'), { recursive: true });
   const row = (await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!;
   assert.equal(row.verdict, 'delete', 'the listing agrees');
 

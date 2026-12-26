@@ -525,7 +525,10 @@ export function limitOptions(opts: SandboxLimits, prev: SandboxLimits | undefine
  */
 export function mergeSandboxes(prev: MachineSandbox[] | undefined, list: DaemonSandbox[]): MachineSandbox[] {
   const old = new Map((prev ?? []).map((s) => [s.id, s]));
-  return list.map((d) => ({ ...d, purpose: d.id, sessionIds: old.get(d.id)?.sessionIds ?? [] }));
+  return list.map((d) => {
+    const was = old.get(d.id);
+    return { ...d, purpose: d.id, sessionIds: was?.sessionIds ?? [], ...(was?.madeHere && was.createdAt === d.createdAt ? { madeHere: true } : {}) };
+  });
 }
 
 /** "lothdesktop/sb1" as a machine sandbox reference, or undefined for a plain (host) sandbox id. */
@@ -3829,7 +3832,10 @@ export class MachineManager {
     const { ids: resumable, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
     const timedSent = this.timedSent?.(m.id);
-    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    // w11545: whichever computer they are recorded on, so one that is moved needs no new welcome.
+    const split = this.store.split;
+    const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
+    return { type: 'welcome' as const, machineId: m.id, ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -5045,6 +5051,9 @@ export class MachineManager {
           continue;
         }
         this.leaveLightFolder(m.id, sb);
+        sb.madeHere = true;
+        const now = this.store.machines.get(m.id);
+        if (now) this.store.putMachine(now);
         console.log(`light folder: ${m.id}/${id} made for ${why}`);
         return sb;
       } finally {
