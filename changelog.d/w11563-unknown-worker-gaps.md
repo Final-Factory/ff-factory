@@ -5,3 +5,5 @@
   is free as before. Files Unity makes again do not count.
   A program such a worker runs there also stops a delete. The bench turn, the search for stuck builds, the idle stop and a pause leave its
   builds, test runs, editors and players running. A worker that was removed, restored and then moved to another portal is not stopped.
+  A worker another daemon on the computer runs is seen by its note, so nothing in its sandbox is stopped or deleted. The clean-up passes
+  delete nothing in a kept sandbox, and where two portals share the worker root a closed request's number no longer marks folders as done.

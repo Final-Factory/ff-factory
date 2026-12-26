@@ -1905,10 +1905,21 @@ most one Unity editor. The folder name is also the Unity project name, so the ed
 and agents and shows what the daemon reports.
 
 **Whose work a sandbox holds (w11563):** two portals can use one computer, each knowing only its own workers. Beside each sandbox,
-`<sandbox_root>/.ff-workers/<name>.json` names the workers that ran there; every daemon on the computer reads and writes it. While it names
-a worker this daemon's portal does not know, or nobody has a record of who was there, the daemon looks at the files with git: an
-uncommitted, untracked or ignored file, or a commit on no branch, keeps the sandbox (`kept`, shown as "not free: ..."). It then refuses a new worker,
-a switch, a save, a rename and a delete there, and names what it found. To free it, commit and push that work or move it out of the sandbox.
+`<sandbox_root>/.ff-workers/<name>/` has one file per worker that ran there, `<worker id>.json`: when it was last seen running, and
+its agent host's folder. Every daemon on the computer writes its own workers' files and reads all of them. While one is of a worker this
+daemon's portal does not know, or nobody has a record of who was there:
+
+- While that worker runs (its host's process lives, or it was noted in the last 5 minutes), nobody starts there and nothing there is
+  switched, saved, renamed, deleted or stopped.
+- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an open Unity project,
+  an uncommitted, untracked or ignored file Unity does not make again, or a commit on no branch keeps the sandbox (`kept`, shown as
+  "not free: ..."); a delete also stops at a stash and at a commit on no remote. What cannot be read counts as unsaved.
+- With nothing left there, the sandbox is free and the unknown worker's file goes.
+
+To free a kept one, commit and push the work or move it out of the sandbox. The clean-up deletes nothing in a kept sandbox, its Library
+caches are not trimmed and its editor is not restarted. A computer pause leaves unknown workers' programs running. With a shared worker
+root (`sharedRoot`), a request number this portal has closed is no reason to delete a folder: the other portal may use the same number.
+A daemon that changes a sandbox holds `.ff-workers/<name>.claim` meanwhile, so another one starts nobody there.
 
 **Settings** (`add_machine`, kept on the record and in `daemon.json`, and sent to the daemon in every `welcome`, so a
 change applies on the next reconnect; omitted on a redeploy: kept):
