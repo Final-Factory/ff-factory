@@ -348,7 +348,8 @@ export type ToDaemon =
    */
   /** `removed` (w11545): sessions the portal removed here, some maybe while this computer was offline: any that still runs is stopped. */
   /** `timedSent` (w11175): the timed runs whose results from this machine the portal holds. */
-  | { type: 'welcome'; machineId: string; removed?: string[]; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
+  /** `placed` (w11563): the workers the portal placed in each game sandbox here, by sandbox: whose work one may hold. An older daemon ignores it. */
+  | { type: 'welcome'; machineId: string; removed?: string[]; placed?: Record<string, string[]>; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up

@@ -1,0 +1,318 @@
+/**
+ * w11563: the four ways left, after w11545, to stop, delete or reuse the work of a worker this portal does not know: one that was removed,
+ * restored and then moved to another portal; a delete of the sandbox its program runs in; the bench turn and the build reaper; and a
+ * sandbox it stopped in, which read as free though its untracked and ignored files were there.
+ */
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { Daemon } from '../machine/daemon.ts';
+import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
+import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
+import { unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
+import { MachineManager } from './machines.ts';
+import { lingeringLine } from './agents.ts';
+import { removeTree } from './renameAway.ts';
+import type { Machine } from '../shared/types.ts';
+
+const KNOWN = '04aee803';
+const OTHER = 'e3fcc507';
+const NO_CONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const git = (cwd: string, ...a: string[]) =>
+  execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'core.autocrlf=false', '-c', 'user.name=Dev', '-c', 'user.email=1+dev@users.noreply.github.com', ...a], {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+
+function folder(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-gaps-'));
+  t.after(() => removeTree(root));
+  return root;
+}
+
+/** A pushed checkout, as a sandbox has it, with the game's kind of .gitignore. */
+function checkout(root: string, id = 'slot1') {
+  const remote = path.join(root, `${id}.git`);
+  const dir = path.join(root, 'sandboxes', id);
+  fs.mkdirSync(dir, { recursive: true });
+  git(root, 'init', '-q', '--bare', '-b', 'master', remote);
+  git(dir, 'init', '-q', '-b', 'master');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'Library/\nTemp/\nBuilds/\n*.csproj\nnotes.local\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'first');
+  git(dir, 'remote', 'add', 'origin', remote);
+  git(dir, 'push', '-q', '-u', 'origin', 'master');
+  return dir;
+}
+
+interface Sent {
+  type: string;
+  id?: string;
+  ok?: boolean;
+  text?: string;
+  error?: string;
+  list?: { id: string; kept?: string }[];
+}
+interface Inner {
+  onMessage(m: unknown): void;
+  send(m: Sent): void;
+  pool: Record<string, unknown>;
+  welcomed: boolean;
+  portalSessions: Set<string>;
+  removedHere: Set<string>;
+  hostsRoot: string;
+  hosted: boolean;
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string): void; startRefusal(id: string, session: string): string | undefined };
+  hostStranger(id: string): string | undefined;
+  unknownWork(sandbox: string | undefined, session?: string): string | undefined;
+  sandboxActivity(id: string): { busy: boolean };
+  reportSandboxes(): void;
+}
+
+/** A real daemon with one sandbox at `dir`, told by its portal of KNOWN; what its pool is asked to do is only written down. */
+function daemon(t: TestContext, root: string, dir: string) {
+  const app = path.join(root, 'daemon');
+  fs.mkdirSync(app, { recursive: true });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11563-box', token: 't', repoPath: path.join(root, 'repo'), appDir: app, root, tempDir: path.join(root, 'tmp'), claude: 'definitely-not-a-claude' } as never, undefined, undefined, undefined, undefined, true as never);
+  t.after(() => d.shutdown());
+  const i = d as unknown as Inner;
+  const did: string[] = [];
+  const sent: Sent[] = [];
+  i.pool.list = () => [{ id: 'slot1', path: dir, status: 'ready', unity: { state: 'stopped' } }];
+  i.pool.remove = async () => (did.push('remove'), 'removed');
+  i.pool.switch = async () => (did.push('switch'), { from: 'a', to: 'b' });
+  i.pool.saveWork = async () => (did.push('save'), {});
+  i.pool.release = () => (did.push('release'), 'released');
+  i.pool.unity = async (_: string, action: string) => (did.push(`unity ${action}`), 'done');
+  i.send = (m) => void sent.push(m);
+  i.portalSessions = new Set([KNOWN]);
+  i.welcomed = true;
+  const ask = async (m: Record<string, unknown>) => {
+    const from = sent.length;
+    i.onMessage({ id: 'q', sandbox: 'slot1', ...m });
+    for (let n = 0; n < 1500; n++) {
+      const r = sent.slice(from).find((s) => s.id === 'q');
+      if (r) return r;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`no answer to ${JSON.stringify(m)}`);
+  };
+  return { i, did, sent, ask };
+}
+
+/** An agent host of `id` in the sandbox that this daemon could not take over: its folder says a live pid. */
+function strayHost(i: Inner, id: string) {
+  const dir = path.join(i.hostsRoot, id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({ hostProtocol: 0, pid: process.pid, startedAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(dir, 'place.json'), JSON.stringify({ sandbox: 'slot1' }));
+}
+
+test('w11563 case 1: a worker removed, restored and moved to another portal is not stopped: the daemon forgets the removal when the portal has it again', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const welcome = (sessions: string[], more: object = {}) =>
+    i.onMessage({ type: 'welcome', machineId: 'box', maxSessions: 1, sessions: sessions.map((id) => ({ id, lastSeq: 0 })), ...more });
+  welcome([KNOWN], { removed: [OTHER] });
+  assert.equal(i.hostStranger(OTHER), undefined, 'the control: a removed worker is this portal\'s to end');
+  welcome([KNOWN, OTHER]);
+  welcome([KNOWN]);
+  assert.match(i.hostStranger(OTHER) ?? '', /./, 'moved after it was restored: not this portal\'s any more');
+  welcome([KNOWN], { removed: [OTHER] });
+  welcome([KNOWN], { partKnown: [OTHER] });
+  welcome([KNOWN]);
+  assert.match(i.hostStranger(OTHER) ?? '', /./, 'the same for one whose requests are partly in another portal');
+});
+
+test('w11563 case 1: the portal does not name a restored worker as removed, not even after it left again', () => {
+  const m = { id: 'box', sessionIds: [KNOWN], sandboxes: [], removedSessions: [OTHER, 'a04b9811'] } as unknown as Machine;
+  const sessions = new Map<string, unknown>([[KNOWN, { id: KNOWN, machineId: 'box', machineSandbox: 'slot1' }], [OTHER, { id: OTHER }]]);
+  let split: ((s: { id: string }) => boolean) | undefined;
+  const store = { machines: new Map([['box', m]]), sessions, putMachine: () => undefined, lastSeq: () => 0, lastSeqNow: () => 0, work: new Map(), get split() { return split; } };
+  const mgr = Object.assign(Object.create(MachineManager.prototype) as object, {
+    store, liveRemoteIds: new Set(), sentResumable: new Map(), resumableNow: () => ({ ids: [], wakes: {}, owners: {}, mayReturn: [], saidDone: [], ffuQueued: [], key: '' }),
+  }) as unknown as { welcomeOf(m: Machine): { removed?: string[]; placed?: Record<string, string[]> } };
+  assert.deepEqual(mgr.welcomeOf(m).removed, ['a04b9811']);
+  sessions.delete(OTHER);
+  const said = mgr.welcomeOf(m);
+  assert.deepEqual(said.removed, ['a04b9811'], 'it moved: only the one that was really removed is named');
+  assert.deepEqual(said.placed, { slot1: [KNOWN] });
+  split = (s) => s.id === 'a04b9811';
+  assert.equal(mgr.welcomeOf(m).removed, undefined, 'nor one that has requests in the other portal');
+});
+
+test('w11563 case 2: a sandbox where an unknown worker\'s program runs that the daemon could not take over is not deleted, released or switched', async (t) => {
+  const root = folder(t);
+  const { i, did, ask } = daemon(t, root, checkout(root));
+  writeWorkers(path.join(root, 'sandboxes', 'slot1'), [KNOWN]);
+  strayHost(i, OTHER);
+  for (const m of [{ type: 'sandbox', op: 'delete' }, { type: 'sandbox', op: 'release' }, { type: 'switch', branch: 'b' }, { type: 'save_work', branch: 'b', message: 'm' }, { type: 'unity', action: 'stop', force: true }]) {
+    const r = await ask(m);
+    assert.equal(r.ok, false, JSON.stringify(m));
+    assert.match(r.text ?? r.error ?? '', new RegExp(`${OTHER}.*pid ${process.pid}`), JSON.stringify(m));
+  }
+  assert.deepEqual(did, []);
+  fs.rmSync(path.join(i.hostsRoot, OTHER), { recursive: true });
+  assert.equal((await ask({ type: 'sandbox', op: 'delete' })).ok, true, 'the control: with nobody there it goes');
+  assert.deepEqual(did, ['remove']);
+});
+
+function turn(over: Partial<BenchTurnDeps>) {
+  const did: string[] = [];
+  const said: string[] = [];
+  const bench = new BenchTurn({
+    holder: () => ({ ticket: 't1', session: KNOWN, sandbox: 'slot9', what: 'a timed run', until: Date.now() + 600_000, ownerPid: 1 }) as never,
+    editors: () => [{ id: 'slot1', running: true, pid: 11 }],
+    closed: () => [],
+    players: () => [{ pid: 12, session: OTHER, sandbox: 'slot1' }],
+    procs: async () => [11, 12, 13].map((pid) => ({ pid, ppid: 2, cmd: 'x' })) as never,
+    closeEditor: async (id) => (did.push(`editor ${id}`), { closed: true, text: 'closed' }),
+    reopenEditor: async () => '',
+    closePlayer: async (pid) => (did.push(`player ${pid}`), 'asked'),
+    builds: () => [{ pid: 13, sandbox: 'slot1', session: OTHER }],
+    stopBuild: async (pid) => (did.push(`build ${pid}`), 'stopped'),
+    writeClosed: () => undefined,
+    log: (l) => void said.push(l),
+    now: () => Date.now(),
+    ...over,
+  });
+  return { bench, did, said };
+}
+
+test('w11563 case 3: a bench turn leaves the test run, the editor and the player of an unknown worker running, and says so once', async () => {
+  const control = turn({});
+  await control.bench.tick();
+  assert.deepEqual(control.did.sort(), ['build 13', 'editor slot1', 'player 12'], 'the control: known workers\' programs are stopped');
+  const { bench, did, said } = turn({ unknownWork: () => 'not known here' });
+  await bench.tick();
+  await bench.tick();
+  assert.deepEqual(did, []);
+  assert.equal(said.filter((l) => /batch Unity pid 13 .*left running: not known here/.test(l)).length, 1);
+});
+
+test('w11563 case 3: the build reaper ends no build of an unknown worker, asked by a bench turn or by its own rounds', async () => {
+  const project = path.resolve('/sandboxes/slot1');
+  const killed: number[] = [];
+  const cmd = `/Applications/Unity/Hub/Editor/6000.0.1f1/Unity.app/Contents/MacOS/Unity -batchmode -projectPath ${project} -runTests`;
+  const deps: ReaperDeps = {
+    platform: 'darwin',
+    procs: async () => [{ pid: 13, ppid: 1, cmd }].filter((p) => !killed.includes(p.pid)) as never,
+    inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: 1_000, cpuMs: 0 })) as never,
+    places: () => [{ id: 'slot1', path: project }] as never,
+    mtime: () => undefined,
+    kill: (pid) => void killed.push(pid),
+    exists: () => false,
+    remove: () => undefined,
+    sleep: async () => undefined,
+    now: () => clock,
+    log: () => undefined,
+    onEvent: () => undefined,
+  };
+  let clock = 10 * 3600_000;
+  const rounds = async (r: UnityReaper) => {
+    for (let n = 0; n < 6; n++, clock += 3600_000) await r.look();
+  };
+  const r = new UnityReaper(deps);
+  r.unknownWork = () => 'not known here';
+  await rounds(r);
+  assert.match(await r.endBatch(13, 'a turn'), /left running: not known here/);
+  assert.deepEqual(killed, []);
+  await rounds(new UnityReaper(deps));
+  assert.deepEqual(killed, [13], 'the control: without the check the same build is ended');
+});
+
+test('w11563 case 3: whose a program is: by the session that started it, else by who was in its sandbox', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  assert.equal(i.unknownWork('slot1', KNOWN), undefined);
+  assert.match(i.unknownWork('slot1', OTHER) ?? '', /./);
+  assert.match(i.unknownWork('slot1') ?? '', /nobody has a record of/);
+  assert.match(i.unknownWork(undefined) ?? '', /nobody recorded/);
+  writeWorkers(dir, [KNOWN]);
+  assert.equal(i.unknownWork('slot1'), undefined);
+  assert.equal(i.sandboxActivity('slot1').busy, false);
+  writeWorkers(dir, [OTHER, KNOWN]);
+  assert.match(i.unknownWork('slot1') ?? '', new RegExp(OTHER));
+  assert.equal(i.sandboxActivity('slot1').busy, true, 'its editor is not closed as idle');
+});
+
+test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it holds an untracked, ignored or unpushed file, and nothing there is switched, saved or deleted', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, sent, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  const cases: [string, () => void, RegExp][] = [
+    ['untracked', () => fs.writeFileSync(path.join(dir, 'Notes.md'), 'x'), /Notes\.md/],
+    ['ignored', () => fs.writeFileSync(path.join(dir, 'notes.local'), 'x'), /notes\.local/],
+    ['an ignored folder', () => (fs.mkdirSync(path.join(dir, 'Builds')), fs.writeFileSync(path.join(dir, 'Builds', 'game.bin'), 'x')), /Builds/],
+    ['edited, and hidden from git', () => (git(dir, 'update-index', '--skip-worktree', '.gitignore'), fs.appendFileSync(path.join(dir, '.gitignore'), '# mine\n')), /\.gitignore/],
+    ['a commit on no branch', () => (git(dir, 'checkout', '-q', '--detach'), git(dir, 'commit', '-q', '--allow-empty', '-m', 'mine')), /on no branch/],
+  ];
+  for (const [what, make, names] of cases) {
+    make();
+    for (const m of [{ type: 'switch', branch: 'b' }, { type: 'save_work', branch: 'b', message: 'm' }, { type: 'sandbox', op: 'delete' }]) {
+      const r = await ask(m);
+      assert.equal(r.ok, false, `${what}: ${JSON.stringify(m)}`);
+      assert.match(r.error ?? r.text ?? '', names, what);
+    }
+    assert.match(i.workersOf.startRefusal('slot1', KNOWN) ?? '', names, what);
+    assert.equal(i.workersOf.startRefusal('slot1', OTHER), undefined, 'the worker itself may come back');
+    i.reportSandboxes();
+    const kept = sent.filter((s) => s.type === 'sandboxes').at(-1)!.list!.find((s) => s.id === 'slot1')!.kept;
+    assert.match(kept ?? '', names, what);
+    assert.match(lingeringLine({ kept }), /not free/);
+    git(dir, 'checkout', '-q', '-f', 'master');
+    git(dir, 'update-index', '--no-skip-worktree', '.gitignore');
+    git(dir, 'checkout', '-q', '--', '.');
+    git(dir, 'clean', '-q', '-fdx');
+  }
+  assert.deepEqual(did, []);
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true, 'the control: nothing unsaved, so it is free');
+  assert.equal(i.workersOf.kept('slot1'), undefined);
+  assert.deepEqual(did, ['switch']);
+});
+
+test('w11563 case 4: what Unity makes again is no one\'s work; a data file saved at the top of its folders is', async (t) => {
+  const dir = checkout(folder(t));
+  fs.mkdirSync(path.join(dir, 'Library', 'Bee'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Library', 'Bee', 'cache.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'Game.csproj'), 'x');
+  assert.deepEqual(await unsavedIn(dir), []);
+  fs.writeFileSync(path.join(dir, 'Library', 'my-save.zip'), 'x');
+  assert.deepEqual(await unsavedIn(dir), ['Library/my-save.zip']);
+  assert.match((await unsavedIn(dir, async () => ({ code: 128, stdout: '', stderr: 'no' }))).join(), /git could not say/);
+});
+
+test('w11563 case 4: a delete also keeps commits on no remote and stashes; a switch does not need to', async (t) => {
+  const dir = checkout(folder(t));
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'mine');
+  fs.appendFileSync(path.join(dir, '.gitignore'), 'x\n');
+  git(dir, 'stash', '-q');
+  assert.deepEqual(await unsavedIn(dir), []);
+  const gone = (await unsavedIn(dir, undefined, true)).join();
+  assert.match(gone, /on no remote/);
+  assert.match(gone, /stash/);
+});
+
+test('w11563 case 4: the note of who was there outlives the next worker while something is unsaved, and a sandbox nobody has a record of counts as unknown', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, ask } = daemon(t, root, dir);
+  fs.writeFileSync(path.join(dir, 'Notes.md'), 'x');
+  assert.match(i.workersOf.kept('slot1') ?? '', /not been looked at yet/);
+  i.workersOf.ran('slot1', KNOWN);
+  assert.deepEqual(workersNoted(dir)?.at(-1), KNOWN);
+  assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', /Notes\.md/);
+  await i.workersOf.look();
+  fs.rmSync(path.join(dir, 'Notes.md'));
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true);
+  i.workersOf.ran('slot1', 'b27e1b00');
+  i.portalSessions.add('b27e1b00');
+  assert.equal(i.workersOf.kept('slot1'), undefined);
+});

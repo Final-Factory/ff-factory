@@ -190,7 +190,8 @@ import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
+import { SandboxWorkers } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -1751,7 +1752,10 @@ export class Daemon {
         this.entries.get(id)?.s.stop();
       },
       editors: () => this.pool.list().filter((sb) => this.pool.editorUp(sb.id)).map((sb) => sb.id),
-      closeEditor: (id, _why, force) => this.pool.unity(id, 'stop', force),
+      closeEditor: async (id, _why, force) => {
+        const unknown = this.unknownWork(id);
+        return unknown ? `left open: ${unknown} (w11563)` : this.pool.unity(id, 'stop', force);
+      },
       endLeftovers: async () => (await this.leftovers.look()).map((e) => e.line),
       // w8242: built later, with the compile cache (it needs the port registry and the runners)
       endSccache: () => this.pauseSccache?.stopAll() ?? Promise.resolve([]),
@@ -2036,6 +2040,7 @@ export class Daemon {
             log: (line) => log(line),
           })
         : undefined;
+    this.reaper.unknownWork = (sandbox, session) => this.unknownWork(sandbox, session);
     this.benchTurn = new BenchTurn({
       // w1894: a timed run's turn first (it ends within its 30 minutes; no new one is granted while a person plays), then a
       // person's game
@@ -2065,6 +2070,7 @@ export class Daemon {
       exemptSandbox: (id, holder, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked, keepFrantic),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
+      unknownWork: (sandbox, session) => this.unknownWork(sandbox, session),
       lowerBuild: (pid, procs) => {
         const tree = treeOf(pid, procs);
         const n = tree.filter((p) => setPriorityOf(p, os.constants.priority.PRIORITY_LOW)).length;
@@ -3860,6 +3866,68 @@ export class Daemon {
     return this.portalKnows(id) ? undefined : unknownWorkerWhy(id);
   }
 
+  /** w11563: whose work each game sandbox and light folder may hold (machine/sandboxWorkers.ts). */
+  private readonly workersOf = new SandboxWorkers({
+    places: () => [...this.pool.list().map(({ id, path }) => ({ id, path })), ...this.light.list().map(({ id, path }) => ({ id, path, light: true }))],
+    stranger: (id) => this.hostStranger(id),
+    remembered: (sandbox) => this.rememberedIn(sandbox),
+    running: (sandbox) => this.strangerIn(sandbox),
+    changed: () => this.reportSandboxes(),
+    log: (line) => log(line),
+  });
+  /** w11563: the workers the portal placed in each sandbox here, its last welcome's (server/machines.ts welcomeOf). */
+  private placedThere: Record<string, string[]> = {};
+
+  /** w11563: the workers this daemon and its portal remember in a sandbox that has no note of them. */
+  private rememberedIn(sandbox: string): string[] {
+    const placed = readPlacements(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE));
+    return [
+      ...new Set([
+        ...Object.keys(placed).filter((s) => placed[s][sandbox] !== undefined),
+        ...(this.placedThere[sandbox] ?? []),
+        ...hostFolders(this.hostsRoot).filter((h) => hostPlace(h.dir)?.sandbox === sandbox).map((h) => h.sessionId),
+        ...[...this.entries].filter(([, e]) => e.spec?.sandbox === sandbox).map(([id]) => id),
+        ...Object.entries(this.owners ?? {}).filter(([, o]) => o.sandbox === sandbox).map(([id]) => id),
+      ]),
+    ];
+  }
+
+  private async createLight(id: string): Promise<string> {
+    const there = this.light.onDisk(id);
+    const text = await this.light.create(id);
+    const dir = there ? undefined : this.light.list().find((l) => l.id === id)?.path;
+    if (dir) this.workersOf.made(dir);
+    return text;
+  }
+
+  /** w11563: a worker this portal does not know whose program runs in the sandbox, in words. */
+  private strangerIn(sandbox: string): string | undefined {
+    const l = this.lingeringHosts().find((h) => h.sandbox === sandbox && this.hostStranger(h.sessionId));
+    return l && `agent ${l.sessionId}, which this computer's portal does not know, runs there (pid ${l.pid}); it is left running (w11563)`;
+  }
+
+  /**
+   * w11563: why a program in `sandbox` may be the work of a worker this portal does not know, or undefined when it is this portal's to
+   * stop. `session`: the worker that started it, where that is recorded. A known worker that works there now owns what has no name on it.
+   */
+  private unknownWork(sandbox: string | undefined, session?: string): string | undefined {
+    if (session) return this.hostStranger(session);
+    if (!sandbox) return 'nobody recorded which worker started it';
+    const running = this.strangerIn(sandbox);
+    if (running || this.liveIn(sandbox)) return running;
+    const who = this.workersOf.unknown(sandbox);
+    return who && `it may be the work of ${who}`;
+  }
+
+  /** w11563: `op` on a game sandbox, unless a worker this portal does not know runs there or left something unsaved. `idle`: no agent may run there either. */
+  private async unlessKept<T>(sandbox: string, op: () => Promise<T>, o: { gone?: boolean; idle?: boolean } = {}): Promise<T> {
+    const kept = await this.workersOf.check(sandbox, o.gone);
+    if (kept) throw new Error(`sandbox ${sandbox}: ${kept}`);
+    const live = o.idle ? this.liveIn(sandbox) : 0;
+    if (live) throw new Error(`${live} agent(s) still run in sandbox ${sandbox}; stop them first`);
+    return op();
+  }
+
   private unknownRuleSaid = '';
 
   /** w11545: one line in this computer's log, at each welcome that changes it, that shows the rule is in force here and what it keeps. */
@@ -4768,6 +4836,7 @@ export class Daemon {
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
     this.timers.push(setInterval(this.timerFn('pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
+    this.timers.push(setInterval(this.timerFn('sandboxWorkers', () => { if (this.welcomed && this.gameOwner()) void this.workersOf.look(); }), 30_000));
     // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
     this.timers.push(setInterval(this.timerFn('bootAnchor', () => void bootedAtMs()), 60_000));
     if (this.gameOwner() && !this.pauseTimerState().quiet) void this.pool.tick();
@@ -6462,7 +6531,8 @@ export class Daemon {
     const lingering = this.lingeringHosts();
     const list = this.pool.list().map((sb) => {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
-      return here.length ? { ...sb, lingering: here } : sb;
+      const kept = this.workersOf.kept(sb.id);
+      return { ...sb, ...(here.length ? { lingering: here } : {}), ...(kept ? { kept } : {}) };
     });
     // w5924: the light agent folders ride along, `kind: "light"`; a portal that predates them never asks for one, so finds none.
     const light = this.light.list().map((sb) => {
@@ -6502,7 +6572,7 @@ export class Daemon {
   private sandboxActivity(id: string): { busy: boolean; lastActivityMs: number } {
     const mine = [...this.entries.values()].filter((e) => e.spec?.sandbox === id);
     return {
-      busy: mine.some((e) => e.s.live && BUSY.has(e.s.info.status)),
+      busy: mine.some((e) => e.s.live && BUSY.has(e.s.info.status)) || !!this.unknownWork(id),
       // A knob moved in a live view counts too (w1398): someone is tuning in this editor. So does a view that runs (w1582):
       // the person opens it to steer the art, often hours after the agent's turn ended; the portal ends the view when the
       // agent's hold on its sandbox ends (server/placeAgain.ts LIVE_HOLD_MS), and the editor's idle clock starts then.
@@ -6662,6 +6732,8 @@ export class Daemon {
     const gate = `editor compile/tests ${id}`;
     if (queueTickets(benchLockDir(this.cfg.root), isAlive).some((t) => t.mode === 'shared' && !t.revoked && t.what === gate)) return { closed: false, text: "skipped: its worker's Unity MCP calls hold the editor's ticket (a compile or a test run, or one within 5 min)" };
     if (this.idleClosing.has(id)) return { closed: false, text: 'skipped: it is being closed already' };
+    const unknown = this.unknownWork(id);
+    if (unknown) return { closed: false, text: `skipped: ${unknown} (w11563)` };
     this.idleClosing.add(id);
     try {
       const res = await this.pool.benchClose(id, why, `slot:${p.for}`, `closed for ${why}; starts again when that run is done (w5324)`, () =>
@@ -9916,6 +9988,8 @@ export class Daemon {
     // An old agent host's tree still runs there (w799): the sandbox is not free until it is gone.
     const lingering = lingeringRefusal(spec.sandbox, sessionId, this.lingeringHosts());
     if (lingering) return lingering;
+    const kept = spec.sandbox && this.workersOf.startRefusal(spec.sandbox, sessionId);
+    if (kept) return kept;
     // This session's own earlier host, dropped by the portal, still closing: its folder is in use until it is gone.
     const old = this.hostSessions.get(sessionId);
     if (old?.followed && this.entries.get(sessionId)?.s !== old) return `its previous agent host (pid ${old.hostPid ?? '?'}) is still being stopped; send again in a minute`;
@@ -10238,6 +10312,9 @@ export class Daemon {
         this.ffuQueued = msg.ffuQueued ?? [];
         this.portalSessions = new Set(msg.sessions.map((s) => s.id));
         this.partKnown = new Set(msg.partKnown);
+        this.placedThere = msg.placed ?? {};
+        // w11563: restored since, so it is no longer this portal's to end once it moves to another
+        for (const id of [...this.portalSessions, ...this.partKnown]) this.removedHere.delete(id);
         // w11545: before anything below writes who this portal knows. One it does not name that still runs may belong to a project's own
         // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
         for (const id of msg.removed ?? []) if (!this.portalSessions.has(id)) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
@@ -10268,6 +10345,8 @@ export class Daemon {
           this.reportSandboxes();
         }
         this.pool.settle();
+        for (const [id, e] of this.entries) if (e.s.live && e.spec?.sandbox) this.workersOf.ran(e.spec.sandbox, id);
+        void this.workersOf.look();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         this.sayUnknownRule();
         const known = this.portalSessions;
@@ -10316,6 +10395,7 @@ export class Daemon {
             e.spec = msg.spec;
             // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
             notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);
+            if (msg.spec.sandbox) this.workersOf.ran(msg.spec.sandbox, id);
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
             // Whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
             this.learnSecrets(msg.spec.env, msg.spec.secretEnv);
@@ -10434,7 +10514,7 @@ export class Daemon {
           return;
         }
         // w3626: nor under a night or a batch build in that tree (machine/switchHolds.ts).
-        void this.switchHold(msg.sandbox!).then((held) => (held ? Promise.reject(new Error(held)) : this.pool.switch(msg.sandbox!, msg.branch, msg.createFrom, githubNetEnv(msg.githubToken), msg.holdPush))).then(
+        void this.switchHold(msg.sandbox!).then((held) => (held ? Promise.reject(new Error(held)) : this.unlessKept(msg.sandbox!, () => this.pool.switch(msg.sandbox!, msg.branch, msg.createFrom, githubNetEnv(msg.githubToken), msg.holdPush)))).then(
           (r) => this.send({ type: 'switch_result', id: msg.id, ok: true, ...r }),
           (err) => this.send({ type: 'switch_result', id: msg.id, ok: false, error: (err as Error).message }),
         );
@@ -10462,7 +10542,7 @@ export class Daemon {
           this.send({ type: 'save_result', id: msg.id, ok: false, error: `agent ${up.join(', ')} runs in sandbox ${msg.sandbox}` });
           return;
         }
-        void this.pool.saveWork(msg.sandbox, msg.branch, msg.message, githubNetEnv(msg.githubToken), msg.holdPush).then(
+        void this.unlessKept(msg.sandbox, () => this.pool.saveWork(msg.sandbox, msg.branch, msg.message, githubNetEnv(msg.githubToken), msg.holdPush), { idle: true }).then(
           (r) => this.send({ type: 'save_result', id: msg.id, ok: true, ...r }),
           (err) => this.send({ type: 'save_result', id: msg.id, ok: false, error: (err as Error).message }),
         );
@@ -10491,11 +10571,12 @@ export class Daemon {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
           if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if (msg.op === 'create') {
-            reply(this.dropLightCache(msg.sandbox).then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+            reply(this.dropLightCache(msg.sandbox).then(() => this.createLight(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
-            reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
+            const unknown = this.workersOf.unknown(msg.sandbox); // w11563: nobody may give up work of a worker this portal does not know
+            reply(this.light.remove(msg.sandbox, { force: msg.force === true && !unknown, retire: msg.retire === true, ...(!unknown && (msg.over === true || msg.over === 'warn') ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
             }));
@@ -10505,15 +10586,16 @@ export class Daemon {
           return;
         }
         if (msg.op === 'create') {
-          reply(this.pool.create({ id: msg.sandbox, branch: msg.branch, base: msg.base, seedLibrary: msg.seedLibrary, startUnity: msg.startUnity }).then((s) => `Creating sandbox ${s.id} on branch ${s.branch} from ${s.base} at ${s.path}.`));
+          reply(this.pool.create({ id: msg.sandbox, branch: msg.branch, base: msg.base, seedLibrary: msg.seedLibrary, startUnity: msg.startUnity }).then((s) => (this.workersOf.made(s.path), s)).then((s) => `Creating sandbox ${s.id} on branch ${s.branch} from ${s.base} at ${s.path}.`));
         } else if (msg.op === 'delete') {
           const live = this.liveIn(msg.sandbox);
-          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : this.pool.remove(msg.sandbox, msg.deleteBranch));
+          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : this.unlessKept(msg.sandbox, () => this.pool.remove(msg.sandbox, msg.deleteBranch), { gone: true, idle: true }));
         } else if (msg.op === 'log') reply(Promise.resolve().then(() => this.pool.log(msg.sandbox, msg.lines)));
         else if (msg.op === 'adopt') reply(this.pool.adopt({ id: msg.sandbox, path: msg.path, branch: msg.branch, base: msg.base, createdAt: msg.createdAt, logPath: msg.logPath }));
         else if (msg.op === 'release') {
           const live = this.liveIn(msg.sandbox);
-          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : Promise.resolve().then(() => this.pool.release(msg.sandbox)));
+          const stranger = this.strangerIn(msg.sandbox);
+          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : stranger ? Promise.reject(new Error(`sandbox ${msg.sandbox}: ${stranger}`)) : Promise.resolve().then(() => this.pool.release(msg.sandbox)));
         } else if (msg.op === 'rename') {
           if (isLightId(msg.sandbox) || isLightId(msg.to)) {
             reply(Promise.reject(new Error(`only game sandboxes can be renamed (${msg.sandbox} -> ${msg.to})`)));
@@ -10526,7 +10608,8 @@ export class Daemon {
           }
           this.renaming.add(msg.sandbox);
           reply(
-            this.pool.rename(msg.sandbox, msg.to).then((r) => {
+            this.unlessKept(msg.sandbox, () => this.pool.rename(msg.sandbox, msg.to), { idle: true }).then((r) => {
+              this.workersOf.moved(r.oldPath, r.newPath);
               const side = moveSandboxSidecars({
                 fromId: r.from,
                 toId: r.to,
@@ -10562,6 +10645,11 @@ export class Daemon {
             (text) => this.send({ type: 'unity_result', id: msg.id, ok: true, text }),
             (err) => this.send({ type: 'unity_result', id: msg.id, ok: false, text: `could not look for stuck batch builds: ${(err as Error).message}` }),
           );
+          return;
+        }
+        const unknown = msg.action === 'stop' || msg.action === 'restart' ? this.unknownWork(msg.sandbox) : undefined;
+        if (unknown) {
+          this.send({ type: 'unity_result', id: msg.id, ok: false, text: `the editor of sandbox ${msg.sandbox} is left as it is: ${unknown} (w11563)` });
           return;
         }
         void this.pool.unity(msg.sandbox, msg.action, msg.force).then(

@@ -130,7 +130,7 @@ const noRewrites = (git: GitRun): GitRun =>
     ...(git.relied ? { relied: git.relied } : {}),
     ...(git.until !== undefined ? { until: git.until } : {}),
   });
-const realGit: GitRun = Object.assign(
+export const realGit: GitRun = Object.assign(
   (cwd: string, args: string[], env?: Record<string, string>) => run('git', ['-C', cwd, ...args], { timeoutMs: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES, ...env } }),
   { github: githubAsker() },
 );
@@ -517,7 +517,7 @@ export const TOOL_HOMES = new Set(['.cargo', '.rustup']);
 /** What cargo and rustup keep in their homes and make again: their own clones, downloads, programs and state. */
 const TOOL_OWN = /^(registry|git|bin|toolchains|downloads|update-hashes|advisory-dbs?|env(\..+)?|settings\.toml|\.crates2?\.(toml|json)|\.(package|global)-cache.*)$/;
 const handMade = (name: string): boolean => /^\.env|\.(md|patch|diff|pem|key)$/i.test(name);
-const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save|sh|ps1|py)$/i.test(name));
+export const dataFile = (name: string): boolean => handMade(name) || (!name.startsWith('.') && /\.(json|jsonl|csv|tsv|txt|log|zip|gz|7z|db|sqlite|sav|save|sh|ps1|py)$/i.test(name));
 /** What `prepareInbox` writes: an attachment's copy (fetched again by its id) and the folder's .gitignore. */
 const inboxCopy = (name: string): boolean => name === '.gitignore' || (name[16] === '-' && ATTACHMENT_ID.test(name.slice(0, 16)));
 

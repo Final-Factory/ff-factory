@@ -1,0 +1,7 @@
+- **A sandbox an unknown worker used is not free while its files are there (w11563).** Two portals can share a computer, each knowing
+  only its own workers. Each sandbox now has a note beside it (`.ff-workers`) of the workers that ran there. While one of them is unknown
+  to this portal, or nobody has a record of who was there, the sandbox is not given to a new worker, switched, saved, renamed or deleted
+  as long as it holds an uncommitted, untracked or ignored file or a commit on no branch; the refusal names them. With nothing unsaved it
+  is free as before. Files Unity makes again do not count.
+  A program such a worker runs there also stops a delete. The bench turn, the search for stuck builds, the idle stop and a pause leave its
+  builds, test runs, editors and players running. A worker that was removed, restored and then moved to another portal is not stopped.
