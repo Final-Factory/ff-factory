@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CHILDREN, ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenFile, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenCopy, childrenFile, type ChildProc } from './childDaemons.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { peerView, sharedRootFactsFile, writeSharedRootFacts, type SharedRootFacts } from './sharedRoot.ts';
 
@@ -213,7 +213,7 @@ describe('w11545: a full-profile project is disconnected', () => {
     const look = CHILDREN.HANDOVER_LOOK_MS;
     CHILDREN.HANDOVER_LOOK_MS = 10;
     const sent: { type: string; ok?: boolean }[] = [];
-    const o = { block: undefined as string | undefined, holders: undefined as string[] | undefined, waits: 0, lock: async () => {} };
+    const o = { block: undefined as string | undefined, holders: undefined as string[] | undefined, waits: 0, lock: async () => {}, hosts: false, seen: [] as string[], spawnFails: 0 };
     const make = () =>
       new ChildDaemons({
         cfg: { portalUrl: 'http://127.0.0.1:8787', id: 'biscuit', token: 'p', root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 4, maxAgentsPerSandbox: 2, maxAgents: 6, maxUnity: 2 } } as DaemonConfig,
@@ -225,13 +225,19 @@ describe('w11545: a full-profile project is disconnected', () => {
         handoverBlock: () => o.block,
         handoverHolders: () => o.holders,
         onHandoverWait: () => void o.waits++,
+        hostsRun: () => o.hosts,
+        onFullProfileChange: (on) => void o.seen.push(on ? 'parent yields' : 'parent takes back'),
         send: (m) => sent.push(m as never),
         log: () => {},
         lockSecrets: async (dir) => {
           fs.mkdirSync(dir, { recursive: true });
           await o.lock();
         },
-        spawn: () => fakeProc(),
+        spawn: () => {
+          if (o.spawnFails-- > 0) throw new Error('no more processes');
+          o.seen.push('child starts');
+          return fakeProc();
+        },
       });
     const children = make();
     t.after(async () => {
@@ -250,7 +256,11 @@ describe('w11545: a full-profile project is disconnected', () => {
       children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
       await until(() => !children.hasFullProfile());
     };
-    return { appDir, childApp, children, make, assign, gone, until, sent, o };
+    // The list of children cannot be written (a full disk, a lock) until `ok`.
+    const blocked = `${childrenCopy(childrenFile(appDir))}.tmp`;
+    const disk = { full: () => fs.mkdirSync(blocked), ok: () => fs.rmdirSync(blocked) };
+    const waits = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+    return { appDir, childApp, children, make, assign, gone, until, sent, o, disk, waits };
   };
   const facts = (o: object) => ({ at: new Date().toISOString(), project: 'final-factory', pid: 1, connected: true, live: [], sessions: [], folders: [], resumable: [], wakes: [], ...o }) as SharedRootFacts;
 
@@ -314,5 +324,119 @@ describe('w11545: a full-profile project is disconnected', () => {
     r.o.block = undefined;
     await r.until(() => r.children.sandboxOwner() === 'final-factory');
     assert.equal(readChildren(childrenFile(r.appDir))[0].holders, undefined);
+  });
+
+  it('a disk that cannot take the hand-over: the child does not start, then the parent yields before it does', async (t) => {
+    const r = rig(t);
+    r.o.block = 'a worker holds one';
+    await r.assign();
+    r.disk.full();
+    r.o.block = undefined;
+    await r.waits();
+    assert.deepEqual(r.o.seen, []);
+    assert.equal(r.children.sandboxOwner(), undefined);
+    r.disk.ok();
+    await r.until(() => r.children.sandboxOwner() === 'final-factory');
+    assert.deepEqual(r.o.seen, ['parent yields', 'child starts']);
+  });
+
+  it('a disk that cannot take who holds them: the wait goes on', async (t) => {
+    const r = rig(t);
+    r.o.block = 'a worker holds one';
+    await r.assign();
+    r.disk.full();
+    r.o.holders = ['aaaaaaaa alpha'];
+    await r.waits();
+    assert.equal(r.children.handoverHolders(), undefined, 'unknown: every worker counts');
+    r.disk.ok();
+    await r.until(() => !!r.children.handoverHolders());
+    r.o.block = undefined;
+    await r.until(() => r.children.sandboxOwner() === 'final-factory');
+  });
+
+  it('a disk that cannot take the give-back: still being unassigned, and the parent has them once it can', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    await r.children.unassign('final-factory');
+    r.disk.full();
+    r.children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+    await r.waits(150);
+    assert.equal(r.children.hasFullProfile(), true);
+    assert.equal(r.sent.some((m) => m.type === 'project_unassigned'), false);
+    r.disk.ok();
+    await r.until(() => r.sent.some((m) => m.type === 'project_unassigned'));
+    assert.equal(r.o.seen.at(-1), 'parent takes back');
+    assert.equal(r.o.seen.filter((x) => x === 'child starts').length, 1);
+    assert.deepEqual(readChildren(childrenFile(r.appDir)), []);
+  });
+
+  it('a disk that cannot take the unassign: asked again, unless it is assigned again first', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    r.disk.full();
+    await r.children.unassign('final-factory');
+    assert.equal(r.children.leaving('final-factory'), false);
+    r.disk.ok();
+    await r.until(() => r.children.leaving('final-factory'));
+    await r.assign();
+    r.disk.full();
+    await r.children.unassign('final-factory');
+    r.disk.ok();
+    await r.assign();
+    await r.waits();
+    assert.equal(r.children.leaving('final-factory'), false);
+  });
+
+  it('a worker of it runs after its last word: the sandboxes stay with it until that one has ended', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    await r.children.unassign('final-factory');
+    r.o.hosts = true;
+    r.children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+    await r.until(() => r.o.seen.filter((x) => x === 'child starts').length === 2);
+    assert.equal(r.children.hasFullProfile(), true);
+    r.o.hosts = false;
+    r.children.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+    await r.until(() => !r.children.hasFullProfile());
+  });
+
+  it('its daemon cannot be started: the sandboxes are its, and the start is tried again', async (t) => {
+    const r = rig(t);
+    const ms = CHILDREN.BACKOFF_MS;
+    CHILDREN.BACKOFF_MS = 10;
+    t.after(() => (CHILDREN.BACKOFF_MS = ms));
+    r.o.spawnFails = 3;
+    await r.assign();
+    await r.until(() => r.o.seen.includes('child starts'));
+    assert.deepEqual(r.o.seen, ['parent yields', 'child starts']);
+  });
+
+  it('a damaged list of children: the copy is read; with neither, the sandboxes are left alone until it can be', async (t) => {
+    const r = rig(t);
+    await r.assign();
+    const file = childrenFile(r.appDir);
+    const good = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '');
+    assert.equal(readChildren(file)[0].handedOver, true);
+    fs.writeFileSync(childrenCopy(file), '');
+    r.o.seen.length = 0;
+    const next = r.make();
+    t.after(() => next.stopAll());
+    await next.start();
+    assert.deepEqual(r.o.seen, ['parent yields']);
+    assert.equal(next.hasFullProfile(), true);
+    assert.ok(peerView(next.sharedRootPeers()).silent);
+    await assert.rejects(next.unassign('final-factory'), /cannot be read/);
+    fs.writeFileSync(file, good);
+    await r.until(() => next.sandboxOwner() === 'final-factory');
+    assert.deepEqual(r.o.seen, ['parent yields', 'parent yields', 'child starts']);
+    fs.writeFileSync(file, '');
+    r.o.seen.length = 0;
+    const third = r.make();
+    t.after(() => third.stopAll());
+    await third.start();
+    fs.writeFileSync(file, '[]');
+    await r.until(() => !third.hasFullProfile());
+    assert.deepEqual(r.o.seen, ['parent yields', 'parent takes back']);
   });
 });

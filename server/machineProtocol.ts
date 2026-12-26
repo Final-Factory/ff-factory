@@ -776,7 +776,7 @@ export type FromDaemon =
   /** The daemon's own Unity watch: a hang or crash noticed, an automatic restart, the budget spent. */
   | { type: 'unity_event'; text: string; restarted: boolean; sandbox?: string }
   /** Every sandbox of the machine, whenever one changes (protocol 5): a full snapshot, at most maxSandboxes entries. */
-  | { type: 'sandboxes'; list: DaemonSandbox[]; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
+  | { type: 'sandboxes'; list: DaemonSandbox[]; /** w11545: the project whose daemon on this machine has its game sandboxes now, so none is listed. */ handedOver?: string; disk?: { level: 'ok' | 'warn' | 'critical'; freeBytes?: number }; /** w10895: what deleted light folders left that is still on disk, and why. */ leavings?: { path: string; why: string }[] }
   | { type: 'sandbox_result'; id: string; ok: boolean; text: string; /** w11377: loose files outside any repository in a refused finished-worker light-folder delete. An older portal ignores it. */ looseFiles?: LooseFileHash[]; /** w11377: true when those hashed loose files are the only reason the folder was kept. */ onlyLoose?: boolean }
   /** The sandbox pool did something the orchestrator should hear of (the disk guard, an idle editor stopped). */
   | { type: 'sandbox_event'; text: string; sandbox?: string; checkpoint?: boolean }

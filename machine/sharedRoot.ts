@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLightId } from './lightFolders.ts';
 import type { SessionOwner } from '../server/resumable.ts';
 import type { StaleContext } from '../server/staleOutput.ts';
 
@@ -162,6 +163,8 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
         v.resumable.add(id);
         v.mayReturn.add(id);
       }
+      // A light folder that one of them works in may be the parent's: nobody else is put beside its files.
+      for (const id of [...f.folders, ...Object.values(f.owners ?? {}).map((o) => o.sandbox)]) if (id && isLightId(id)) v.folders.add(id.toLowerCase());
       continue;
     }
     // What it held last still holds, however old: only "nothing else is held" needs fresh facts.

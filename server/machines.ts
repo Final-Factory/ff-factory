@@ -48,7 +48,7 @@ import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
-import { liveLostNote, movedNote, savedNote } from './placeAgain.ts';
+import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
@@ -4211,6 +4211,30 @@ export class MachineManager {
     this.pushResumable();
   }
 
+  /**
+   * w11545: this machine's game sandboxes are another project's now. A stopped worker of this portal that was to work in one
+   * (its start was refused while they changed hands) is placed on another computer when its message goes: left as it is, each
+   * delivery fails on a sandbox that is not listed, and the message is dropped after a day. One whose branch may not be
+   * whole on GitHub is left alone: a new sandbox would start that branch without its commits.
+   */
+  private sandboxesGone(m: Machine, list: DaemonSandbox[], project: string) {
+    const gone = new Map((m.sandboxes ?? []).filter((s) => !isLightId(s.id) && !list.some((x) => x.id === s.id)).map((s) => [s.id, s]));
+    if (!gone.size) return;
+    for (const s of this.store.sessions.values()) {
+      const sb = s.machineId === m.id && s.machineSandbox ? gone.get(s.machineSandbox) : undefined;
+      if (!sb || s.kind !== 'worker' || s.placeReleased || this.sessions.sessions.get(s.id)?.live) continue;
+      const branch = workerBranch(s, sb);
+      const g = sb.git;
+      const whole = neverRan(s) || (!!g && g.branch === branch && !g.dirty && !g.untracked && g.ahead === 0);
+      if (!branch || !whole) {
+        console.warn(`machine ${m.id}: worker ${s.id} was in ${sb.id}, which is project ${project}'s now; its branch ${branch ?? '(none)'} may not be whole on GitHub, so it is not placed elsewhere by itself (w11545)`);
+        continue;
+      }
+      s.placeReleased = { at: new Date().toISOString(), sandbox: sb.id, branch, why: `the game sandboxes of ${m.id} are project ${project}'s now` };
+      this.store.putSession(s);
+    }
+  }
+
   private handle(sessionId: string) {
     const s = this.sessions.sessions.get(sessionId);
     return s instanceof RemoteSession ? s : undefined;
@@ -4486,6 +4510,7 @@ export class MachineManager {
       }
       case 'sandboxes': {
         if (!Array.isArray(msg.list)) return;
+        if (typeof msg.handedOver === 'string') this.sandboxesGone(m, msg.list, msg.handedOver);
         m.sandboxes = mergeSandboxes(m.sandboxes, msg.list);
         if (msg.disk) this.disks.set(id, msg.disk);
         this.noteFfuTakes(id);

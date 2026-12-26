@@ -829,6 +829,9 @@ the page used to show a login form for it, a second sign-in that could not work.
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
   output goes to `<child root>/logs/daemon.log`. Past 50 MB, the log is moved aside at the child's next start. Its stdin is a pipe, and the child quits when
   the pipe closes, so it cannot outlive its parent.
+  - `children.json` is saved before anything acts on it, with a copy beside it (`children.json.last`) read when the first cannot be.
+    With neither readable the computer does not guess who owns its folders: it cleans up nothing, refuses to assign and unassign,
+    and reads again until one is.
   - A child that exits is restarted with backoff. A new credential restarts it at once.
   - The parent's own start (after an update, say) starts its children again on the new code.
   - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin
