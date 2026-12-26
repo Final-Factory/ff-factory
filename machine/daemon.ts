@@ -4294,9 +4294,7 @@ export class Daemon {
   /** w11147: why nothing git left in `clone`, in a light folder, may be deleted. A worker that is partly another portal's counts as unknown, running here or not. */
   private cloneStranger(clone: string): string | undefined {
     if (!this.welcomed) return "this computer's portal has not said which workers it has yet";
-    const held = this.light.list().find((l) => this.peerHoldsFolder(l.id) && pathIn(clone, l.path));
-    if (held) return `agent folder ${held.id} is, or may be, in use by another project's worker on this computer`;
-    return cloneStranger(clone, this.light.list(), (id) => this.ownPortalKnows(id));
+    return cloneStranger(clone, this.light.list(), (id) => this.ownPortalKnows(id), (id) => this.peerHoldsFolder(id));
   }
 
   /** w11563: why the clean-up leaves a game sandbox alone. One only the other daemon lists is judged by its own note of who was there. */
@@ -4381,7 +4379,7 @@ export class Daemon {
   private async createLight(id: string): Promise<string> {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
-    const dir = there !== false ? undefined : this.light.list().find((l) => l.id === id)?.path;
+    const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
     if (dir) this.workersOf.made(dir);
     return text;
   }

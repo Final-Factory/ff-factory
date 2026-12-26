@@ -22,7 +22,7 @@
 import os from 'node:os';
 import { run } from '../server/proc.ts';
 import { gitMark, LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
-import { deletable, leftFiles, removeLeft } from './gitLeftFiles.ts';
+import { deletable, leftFiles, removeLeft, isDownload, NO_DOWNLOAD } from './gitLeftFiles.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
@@ -325,7 +325,7 @@ export class AbandonedGitFinder {
         const why = left.length ? this.d.stranger(clone) : undefined;
         const did = left.length && remove ? await removeLeft(clone, left, { now, host: o.host, root: this.d.installRoot, hold: () => this.hold(clone) }) : undefined;
         for (const f of left) {
-          const what = did?.get(f.path) ?? (!deletable(clone, f) ? 'kept: only unfinished pack files are deleted' : why ? `kept: ${why}` : 'would be deleted');
+          const what = did?.get(f.path) ?? (!deletable(clone, f) ? 'kept: only unfinished pack files are deleted' : why ? `kept: ${why}` : (await isDownload(f.path).catch(() => false)) ? 'would be deleted' : NO_DOWNLOAD);
           if (what === 'deleted') gone++;
           if (what === `kept: ${GIT_RUNS}`) again = true;
           told.set(f.path, what);

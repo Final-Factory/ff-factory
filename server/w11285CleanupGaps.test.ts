@@ -139,7 +139,7 @@ test('w11285: a folder above a clone that became a link since leads the look now
   const away = path.join(root, 'away');
   for (const d of [mid, away]) {
     fs.mkdirSync(pack(d), { recursive: true });
-    fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), Buffer.from('PACK\0\0\0\x02\0\0\x01\0', 'latin1'));
+    fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
   }
   const o = { now: Date.now() + 2 * STALE_MS, host: 'h', alive: () => false };
   const [clone] = await lightClones(work);

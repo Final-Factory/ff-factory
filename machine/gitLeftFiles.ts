@@ -125,18 +125,24 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
 /** Whether removeLeft may take it: an unfinished pack file directly in the clone's own pack folder. */
 export const deletable = (clone: string, f: Pick<LeftFile, 'path'>): boolean => UNFINISHED.test(path.basename(f.path)) && path.dirname(f.path) === path.join(clone, '.git', 'objects', 'pack');
 
-/** A download or a repack writes its real object count into the header first; a cut-off add of a large file says 1 there, and a fast-import 0. An index is made from its pack. */
-async function isDownload(file: string): Promise<boolean> {
+/**
+ * A download or a repack writes its real object count into the header first, and nearly always a commit as its first object. A cut-off add
+ * of large files says 1 there, a fast-import 0, and both the real count while git finishes the pack, but they begin with a file's content.
+ * What cannot be told is no download. An index is made from its pack.
+ */
+export async function isDownload(file: string): Promise<boolean> {
   if (!path.basename(file).startsWith('tmp_pack_')) return true;
   const h = await fs.promises.open(file, 'r');
   try {
-    const b = Buffer.alloc(12);
-    const { bytesRead } = await h.read(b, 0, 12, 0);
-    return bytesRead === 12 && b.toString('latin1', 0, 4) === 'PACK' && b.readUInt32BE(8) > 1;
+    const b = Buffer.alloc(13);
+    const { bytesRead } = await h.read(b, 0, 13, 0);
+    return bytesRead === 13 && b.toString('latin1', 0, 4) === 'PACK' && b.readUInt32BE(8) > 1 && [1, 4].includes((b[12]! >> 4) & 7); // a commit or a tag
   } finally {
     await h.close();
   }
 }
+
+export const NO_DOWNLOAD = 'kept: not shown to be a download, so it may be the only copy of something';
 
 export interface RemoveOptions extends Omit<Parameters<typeof leftFiles>[1], 'alive'> {
   /** The worker install folder: nothing outside it is deleted. */
@@ -164,7 +170,7 @@ export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOpti
       continue;
     }
     if (!(await isDownload(f.path).catch(() => false))) {
-      out.set(f.path, 'kept: not shown to be a download, so it may be the only copy of something');
+      out.set(f.path, NO_DOWNLOAD);
       continue;
     }
     const why = await o.hold().catch((e: Error) => `could not check: ${e.message.slice(0, 120)}`);

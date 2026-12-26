@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { deletable, lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
+import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
@@ -378,7 +378,7 @@ function cutOff(t: TestContext) {
   write(`pack-${SHA}.pack`);
   write(`pack-${SHA}.idx`);
   write(`pack-${SHA}.keep`, `fetch-pack 73132 on ${os.hostname()}`);
-  write('tmp_pack_8goBLI', Buffer.from('PACK\0\0\0\x02\0\0\x01\0', 'latin1'));
+  write('tmp_pack_8goBLI', Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
   fs.chmodSync(path.join(pack, 'tmp_pack_8goBLI'), 0o444);
   const own = path.join(clone, '.git', 'objects', `${FETCH_DIR}abc123`);
   fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
@@ -509,8 +509,8 @@ test('w11147: files: a git that starts after the look began, or a list that may 
 });
 
 test('w11147: files: what a cut-off add of a large file or a fast-import wrote stays, and so does what cannot be told', async (t) => {
-  const head = (n: number) => Buffer.concat([Buffer.from('PACK\0\0\0\x02', 'latin1'), Buffer.from([0, 0, 0, n]), Buffer.from('data')]);
-  for (const [text, goes] of [[head(0), false], [head(1), false], [head(2), true], [Buffer.from('PACK'), false], [Buffer.alloc(0), false], [Buffer.alloc(64, 9), false]] as const) {
+  const head = (n: number, type = 1) => Buffer.concat([Buffer.from('PACK\0\0\0\x02', 'latin1'), Buffer.from([0, 0, 0, n, (type << 4) | 0x80]), Buffer.from('data')]);
+  for (const [text, goes] of [[head(0), false], [head(1), false], [head(2), true], [head(2, 4), true], [head(2, 3), false], [head(300 % 256, 2), false], [Buffer.from('PACK'), false], [Buffer.alloc(0), false], [Buffer.alloc(64, 9), false]] as const) {
     const c = cutOff(t);
     const p = path.join(c.pack, 'tmp_pack_abc123');
     fs.writeFileSync(p, text);
@@ -519,16 +519,22 @@ test('w11147: files: what a cut-off add of a large file or a fast-import wrote s
   }
 });
 
-test('w11147: files: git itself writes 1 into the pack of a large file it adds', async (t) => {
+test('w11147: files: git itself puts the large files it adds into a pack that counts 1 or begins with a file', async (t) => {
   const c = cutOff(t);
   const repo = path.join(c.root, 'big');
   execFileSync('git', ['init', '-q', repo]);
-  fs.writeFileSync(path.join(repo, 'a.bin'), Buffer.alloc(300_000, 7));
+  for (const [n, b] of [['a.bin', 7], ['b.bin', 8]] as const) fs.writeFileSync(path.join(repo, n), Buffer.alloc(300_000, b));
   // git 2.56 streams it into a pack only when no line endings are to be changed.
-  execFileSync('git', ['-c', 'core.bigFileThreshold=1k', '-c', 'core.autocrlf=false', 'add', 'a.bin'], { cwd: repo });
+  execFileSync('git', ['-c', 'core.bigFileThreshold=1k', '-c', 'core.autocrlf=false', 'add', '.'], { cwd: repo });
   const dir = path.join(repo, '.git', 'objects', 'pack');
-  const pack = fs.readdirSync(dir).find((n) => n.endsWith('.pack'))!;
-  assert.equal(fs.readFileSync(path.join(dir, pack)).readUInt32BE(8), 1);
+  const packs = fs.readdirSync(dir).filter((n) => n.endsWith('.pack'));
+  assert.ok(packs.length);
+  for (const n of packs) {
+    const as = path.join(dir, 'tmp_pack_abc123');
+    fs.copyFileSync(path.join(dir, n), as);
+    assert.equal(await isDownload(as), false);
+    fs.rmSync(as, { force: true });
+  }
 });
 
 test('w11147: files: one touched during the last check stays', async (t) => {
