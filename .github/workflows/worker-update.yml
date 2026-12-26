@@ -93,6 +93,10 @@ jobs:
       - name: ffu-slot --help and unknown flags on a real Mac (w6977)
         if: runner.os == 'macOS'
         run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/ffuSlotArgs.test.ts
+      # w11566: links a Mac follows itself (/var is one), in a real daemon's folders (Linux in ci.yml, Windows in windows.yml).
+      - name: No name a portal sends leaves its folder on a real Mac (w11566)
+        if: runner.os == 'macOS'
+        run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/portalValues.test.ts
       # w7001: a fresh install reads the machine config file on a real Mac, owner check included (Linux in ci.yml, Windows in windows.yml).
       - name: A fresh install reads the machine config file on a real Mac (w7001)
         if: runner.os == 'macOS'

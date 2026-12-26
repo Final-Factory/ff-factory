@@ -31,6 +31,7 @@ import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSl
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
+import { placeProblem } from './portalValues.ts';
 import type { BenchTicket } from './benchQueue.ts';
 import type { IdleCloseResult } from './liveIdle.ts';
 import { isPersonTicket } from './personPlay.ts';
@@ -1177,6 +1178,10 @@ export class SandboxPool {
     if (this.recs.size >= s.maxSandboxes) throw new Error(`already ${this.recs.size} sandboxes on this machine (max_sandboxes ${s.maxSandboxes})`);
     if (!deletable(req.path, id, s.root, this.o.repoPath)) throw new Error(`${req.path} is not a folder named ${id} directly in the sandbox root ${s.root}`);
     if (!fs.existsSync(req.path)) throw new Error(`${req.path} does not exist`);
+    // w11566: a link of that name would have the pool empty and delete the folder it leads to; its log is read out to the portal.
+    const led = placeProblem(req.path, s.root);
+    if (led) throw new Error(led);
+    if (req.logPath && placeProblem(req.logPath, req.path)) throw new Error(`the log ${req.logPath} is not in sandbox ${id}'s own folder`);
     const common = await this.d.git(['-C', req.path, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (common.code !== 0) throw new Error(`${req.path} is not a git worktree: ${tail(common.stderr || common.stdout)}`);
     // A slot repo (w5614) is its own repo: it must borrow this machine's clone's objects instead.

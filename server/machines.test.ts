@@ -125,7 +125,7 @@ async function setup() {
   const mm = new MachineManager(cfg, store, sessions);
   // Its workers are in sandbox "sb" (w536: none in the main clone). This daemon has no pool, so their spec names no
   // sandbox and it runs them in that folder as it would a standing agent's, under the machine's agent cap.
-  const agentDir = path.join(tmp, 'sb');
+  const agentDir = path.join(tmp, 'agents', 'sb');
   mm.hooks = {
     specFor: (info) => ({ cwd: agentDir, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: agentDir, protectedPaths: [], gameRepos: [] }, model: info.model }),
     handlersFor: (_info, m) => ({ set_label: async (a) => mm.setPurpose(m.id, String(a.purpose)).purpose, wake_me: async (a) => `waking you in ${a.minutes} min: ${a.note}` }),
