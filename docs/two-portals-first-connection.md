@@ -63,6 +63,7 @@ Look at once, then at about 2, 5 and 10 minutes:
 | FFU slots and sandboxes in each portal | the ones the other portal's workers hold show as in use |
 | Agents running, both portals together | at most the agent limit |
 | The folders | every one on the list still there, the counts of unsaved files no lower |
+| Each CI runner's `_work/.ff-compile-cache.env` | there, and still there five minutes later: only the main daemon writes it |
 | Both daemons' logs | no removed folder whose worker is the other portal's or unknown; no program ended that is the other's |
 
 Only the main portal's daemon cleans the disk. A clean-up asked of the second portal's is refused, which is right.
