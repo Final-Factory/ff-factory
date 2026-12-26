@@ -650,3 +650,59 @@ test("w11587: the main portal lists the project's light folders as the other por
   assert.deepEqual(dropped, ['agent1']);
   assert.ok(fs.existsSync(at('agent2')) && fs.existsSync(at('agent3')));
 });
+
+test("w11545: a stopped worker's folder number from before its project moved holds no new folder, and keeps no other worker out of its own", async (t) => {
+  for (const way of ['main', 'project'] as const) {
+    const { parent, child, at, tell, ask, listed } = lightPair(t);
+    const [mine, theirs] = way === 'main' ? [parent, child] : [child, parent];
+    const old = (...ids: string[]) => ({ owners: Object.fromEntries(ids.map((id, n) => [`old0000${n}`, { sandbox: id, requests: [] }])) });
+    type Notes = { workersOf: { ran(id: string, session: string): string | undefined } };
+
+    tell();
+
+    // Before the move: one folder that both a worker of this portal and one of the other's worked in.
+    assert.match(await ask(mine, { op: 'create', sandbox: 'agent1' }), /^true Made/);
+    for (const id of ['old00000', 'aaaaaaaa']) (mine as unknown as Notes).workersOf.ran('agent1', id);
+    fs.writeFileSync(path.join(at('agent1'), 'work.txt'), 'x');
+    Object.assign(theirs, old('agent1', 'agent2'));
+    tell();
+    assert.equal(mine.sharedStartRefusal('agent1', 'aaaaaaaa'), undefined, `${way}: its own worker goes on there`);
+    assert.match(mine.sharedStartRefusal('agent1', 'dddddddd') ?? '', /in use by another project's worker/, 'a new one is not put beside those files');
+    assert.match(await ask(mine, { op: 'delete', sandbox: 'agent1', force: true }), /^false /, 'nor are they deleted');
+    assert.ok(fs.existsSync(path.join(at('agent1'), 'work.txt')));
+
+    // The number of a folder that is gone: made anew, it is this portal's alone.
+    assert.match(await ask(mine, { op: 'create', sandbox: 'agent2' }), /^true Made/, way);
+    tell();
+    assert.equal(mine.sharedStartRefusal('agent2', 'dddddddd'), undefined);
+    assert.equal(listed(mine).agent2, false);
+    assert.match(theirs.sharedStartRefusal('agent2', 'old00001') ?? '', PEER_FOLDER_REFUSAL, 'the old worker gets a folder of its own');
+
+    // One without a whole record, as folders from before the notes have: who was there is not known.
+    fs.mkdirSync(at('agent3'));
+    Object.assign(theirs, old('agent3'));
+    tell();
+    assert.match(mine.sharedStartRefusal('agent3', 'dddddddd') ?? '', /another/);
+
+    // A daemon that says nothing lately still holds everything.
+    Object.assign(theirs, old('agent4'));
+    theirs.writeSharedRootFacts();
+    const file = (mine as unknown as { sharedRootPeers(): SharedRootPeer[] }).sharedRootPeers()[0]!.file;
+    edit(file, (x) => (x.at = new Date(Date.now() - SHARED_ROOT.MAX_AGE_MS - 1000).toISOString()));
+    mine.rootPeers.reread();
+    assert.match(mine.sharedStartRefusal('agent1', 'aaaaaaaa') ?? '', /or may be/);
+    assert.match(await ask(mine, { op: 'create', sandbox: 'agent4' }), /^false .*may be, in use/);
+  }
+});
+
+test('w11545: a light folder where a worker of the other portal runs or starts is refused, whoever worked there before', async (t) => {
+  const { parent, childFacts, tell, ask } = lightPair(t);
+  tell();
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent1' }), /^true Made/);
+  (parent as unknown as { workersOf: { ran(id: string, session: string): string | undefined } }).workersOf.ran('agent1', 'aaaaaaaa');
+  tell();
+  edit(childFacts, (x) => (x.folders = ['agent1', 'agent2']));
+  parent.rootPeers.reread();
+  assert.match(parent.sharedStartRefusal('agent1', 'aaaaaaaa') ?? '', /in use by another project's worker/);
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent2' }), /^false /);
+});

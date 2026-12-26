@@ -202,7 +202,7 @@ import { installEvalShim } from './evalCli.ts';
 import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
-import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
+import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -11179,8 +11179,34 @@ export class Daemon {
   /** w11545: another daemon on this root has a worker in light folder or sandbox `id`, or cannot be asked. */
   private peerWorksIn(id: string): boolean {
     const v = this.rootPeers.view();
+    return !!v && (!!v.silent || v.folders.has(id.toLowerCase()) || this.peerWorkerLeft(id));
+  }
+
+  /**
+   * w11545: whether a stopped worker of another portal may have files in `id`, by the folder its portal last recorded it in. A
+   * light folder's number is used again: a record of one that is gone, or of one made anew since (its notes name every worker
+   * it ever had, and not this one), holds nothing. Final Factory's workers kept their numbers from before it moved to its own
+   * portal, and on biscuit the main portal could neither resume a worker in its folder nor make a new one.
+   */
+  private peerWorkerLeft(id: string): boolean {
     const lower = id.toLowerCase();
-    return !!v && (!!v.silent || v.folders.has(lower) || Object.values(v.owners).some((o) => o.sandbox?.toLowerCase() === lower));
+    const theirs = Object.entries(this.rootPeers.view()?.owners ?? {}).flatMap(([sid, o]) => (o.sandbox?.toLowerCase() === lower ? [sid] : []));
+    if (!theirs.length || !isLightId(id)) return theirs.length > 0;
+    if (this.light.onDisk(id) === false) return false;
+    const dir = this.light.pathOf(id);
+    const all = dir && everyWorkerNoted(dir);
+    return !all || theirs.some((sid) => all.includes(sid));
+  }
+
+  /**
+   * w11545: `sessionId` worked in light folder `id` before, and all that another portal has there is a stopped worker's record:
+   * it goes on beside those files, as both did in one portal. That worker itself starts only in a folder its own daemon made.
+   */
+  private resumesBeside(id: string, sessionId: string): boolean {
+    const v = this.rootPeers.view();
+    if (!v || v.silent || !isLightId(id) || v.folders.has(id.toLowerCase()) || this.peerOwnsLight(id)) return false;
+    const dir = this.light.pathOf(id);
+    return !!dir && !!workersNoted(dir)?.includes(sessionId);
   }
 
   /** peerWorksIn, or the light folder is another portal's own (w11587). */
@@ -11370,7 +11396,7 @@ export class Daemon {
     // w11587: for good, unlike a daemon that is silent for now: the portal places the worker in another folder (PEER_FOLDER_REFUSAL).
     const unsure = this.rootPeers.view()?.silent ?? (isLightId(sandbox) ? this.rootPeers.view()?.madeUnknown : undefined);
     if (this.peerSaysItsLight(sandbox)) return `light folder ${sandbox} ${PEER_OWNS} ${ADMISSION_TAG}`;
-    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${unsure ? ` or may be: ${unsure}` : ''} ${ADMISSION_TAG}`;
+    if (this.peerHoldsFolder(sandbox) && !this.resumesBeside(sandbox, sessionId)) return `${sandbox} is in use by another project's worker on this machine${unsure ? ` or may be: ${unsure}` : ''} ${ADMISSION_TAG}`;
     if (isLightId(sandbox)) return undefined;
     const waiting = this.children?.waitingForSandboxes();
     // A worker whose request already keeps this sandbox goes on, so that it can finish and give it up.

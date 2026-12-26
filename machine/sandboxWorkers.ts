@@ -64,6 +64,12 @@ export function workersNoted(dir: string): string[] | undefined {
   }
 }
 
+/** Every worker `dir` ever had, or undefined: notes that were begun from a daemon's memory may lack a worker it has forgotten. */
+export function everyWorkerNoted(dir: string): string[] | undefined {
+  const noted = workersNoted(dir);
+  return noted && !noted.includes(UNRECORDED) && fs.existsSync(path.join(notesDir(dir), WHOLE)) ? noted : undefined;
+}
+
 /**
  * w11147: why nothing git left in `clone` may be deleted, or undefined when every worker noted in its light folder is one this portal
  * knows (`knows`). Stricter than a sandbox's reuse: a folder nobody is noted in, and a worker that left only commits, count too.
@@ -81,9 +87,8 @@ export function cloneStranger(clone: string, lights: { id: string; path: string 
   const home = at && lights.find((l) => ((r) => r !== undefined && pathIn(at, r))(real(l.path)));
   if (!home) return 'it is in no agent folder this computer lists';
   if (held(home.id)) return `agent folder ${home.id} is, or may be, in use by another project's worker on this computer`;
-  const noted = workersNoted(home.path);
-  // Notes that were begun from a daemon's memory may lack a worker it has forgotten.
-  if (!fs.existsSync(path.join(notesDir(home.path), WHOLE)) || !noted?.length || noted.includes(UNRECORDED)) return 'nobody recorded which worker it belongs to';
+  const noted = everyWorkerNoted(home.path);
+  if (!noted?.length) return 'nobody recorded which worker it belongs to';
   const strange = noted.filter((id) => !knows(id));
   return strange.length ? unknownWorkerWhy(strange.sort().join(', ')) : undefined;
 }
