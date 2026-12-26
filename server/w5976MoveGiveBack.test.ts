@@ -290,9 +290,14 @@ async function preemptLeg(t: Parameters<typeof setup>[0], mode: 'on' | 'warn', f
   const logs: string[] = [];
   const log = console.log;
   console.log = (...m: unknown[]) => void logs.push(m.join(' '));
+  // The leg then looks 40 times, 500 ms apart, for a free sandbox this fixture has not got; the moves are over by then, so
+  // those pauses (20 s a test) take no time here (w11543).
+  const wait = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...a: unknown[]) => wait(fn, ms === 500 ? 0 : ms, ...a)) as typeof setTimeout;
   try {
     await x.runTimedLegStart(leg, 'biscuit', 'w6100 needs biscuit', [{ session: '5449aaaa' }]).catch(() => undefined);
   } finally {
+    globalThis.setTimeout = wait;
     console.log = log;
   }
   return { ...s, logs };

@@ -157,8 +157,8 @@ const PROBES: Probes = {
 
 test('portal to machine: a message with attachments reaches the agent after its daemon fetched each into the Inbox; fetch_attachment fetches on demand', async (t) => {
   const root = tmp(t);
-  const clone = path.join(root, 'FinalFactory');
-  fs.mkdirSync(clone);
+  const clone = path.join(root, 'app', 'agents', 'FinalFactory');
+  fs.mkdirSync(clone, { recursive: true });
   const cfg = { dataDir: path.join(root, 'data'), limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' }, defaultBase: 'origin/develop' } as unknown as Config;
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   const store = new Store(cfg.dataDir);
@@ -257,8 +257,8 @@ test('fetchingDetail: how many files, how much, and which turn waits (w61)', () 
 
 test('portal to machine: while its daemon fetches a large attachment, the worker shows starting with what it fetches, not Stopped (w61)', async (t) => {
   const root = tmp(t);
-  const clone = path.join(root, 'FinalFactory');
-  fs.mkdirSync(clone);
+  const clone = path.join(root, 'app', 'agents', 'FinalFactory');
+  fs.mkdirSync(clone, { recursive: true });
   const cfg = { dataDir: path.join(root, 'data'), limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' }, defaultBase: 'origin/develop' } as unknown as Config;
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   const store = new Store(cfg.dataDir);
@@ -343,7 +343,7 @@ test('publish_attachment, end to end: a worker on a Mac publishes a save; a work
   const mm = new MachineManager(cfg, store, sessions);
   const files = new AttachmentStore(cfg.dataDir);
   mm.attachments = files;
-  const clones: Record<string, string> = { mac: path.join(root, 'mac', 'FinalFactory'), lothdesktop: path.join(root, 'ld', 'FinalFactory') };
+  const clones: Record<string, string> = { mac: path.join(root, 'mac', 'app', 'agents', 'FinalFactory'), lothdesktop: path.join(root, 'ld', 'app', 'agents', 'FinalFactory') };
   for (const c of Object.values(clones)) fs.mkdirSync(c, { recursive: true });
   mm.hooks = {
     specFor: (_info, m) => ({ cwd: clones[m.id], settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: clones[m.id], protectedPaths: [], gameRepos: [] } }),
@@ -373,12 +373,12 @@ test('publish_attachment, end to end: a worker on a Mac publishes a save; a work
   const tokens: Record<string, string> = {};
   for (const [id, clone] of Object.entries(clones)) {
     // Each worker is in sandbox "sb" at `clone` (w536: none in the main clone).
-    const main = path.join(path.dirname(clone), 'main');
+    const main = path.join(path.resolve(clone, '../../..'), 'main');
     fs.mkdirSync(main);
-    const { token } = mm.register({ id, host: id, purpose: 'unused', status: 'ready', repoPath: main, home: path.dirname(clone), portalUrl: url, sandboxes: [sandboxAt(clone)] });
+    const { token } = mm.register({ id, host: id, purpose: 'unused', status: 'ready', repoPath: main, home: path.resolve(clone, '../../..'), portalUrl: url, sandboxes: [sandboxAt(clone)] });
     tokens[id] = token;
     daemons[id] = new Daemon(
-      { portalUrl: url, id, token, repoPath: main, appDir: path.join(path.dirname(clone), 'app'), tempDir: path.join(path.dirname(clone), 'tmp'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null },
+      { portalUrl: url, id, token, repoPath: main, appDir: path.join(path.resolve(clone, '../../..'), 'app'), tempDir: path.join(path.resolve(clone, '../../..'), 'tmp'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null },
       (i, s, o, e) => new FakeAgent(i, s, o, e),
       PROBES,
     );
