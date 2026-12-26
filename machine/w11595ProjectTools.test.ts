@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Daemon, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
+import { compileCacheEnvSource, Daemon, withRootDefaults, type CompileCacheEnvSource, type DaemonConfig, type Probes } from './daemon.ts';
 import { childConfig, fullChildConfig } from './childDaemons.ts';
 import { childFenceFile } from './childFence.ts';
 import { RUNNER_RIG } from './ciRunnerOwner.ts';
@@ -143,7 +143,9 @@ test('the status names a missing tool, and only then; it is no drift and no gap 
 
 interface Side {
   slotEnv(spec: { cwd: string }): Record<string, string>;
-  addProjectTools(b: MachineBaseline): MachineBaseline;
+  cfg: DaemonConfig;
+  compileEnv: CompileCacheEnvSource;
+  addProjectTools(b: MachineBaseline): Promise<MachineBaseline>;
   loadGate: { stop(): void };
 }
 
@@ -180,15 +182,15 @@ const place = (file: string, text = '') => {
   fs.writeFileSync(file, text, { mode: 0o755 });
 };
 
-test('a real project daemon puts the main install\'s tools on its workers\' PATH and copies none; without Rust it says so', { skip: process.platform === 'win32' ? 'the Windows copies are stamped whole trees; the win32 test above covers their paths' : false }, (t) => {
+test('a real project daemon puts the main install\'s tools on its workers\' PATH and copies none; without Rust it says so', { skip: process.platform === 'win32' ? 'the Windows copies are stamped whole trees; the win32 test above covers their paths' : false }, async (t) => {
   const pc = computer(t);
   place(path.join(pc.appDir, DAEMON_NODE_FOLDER, 'bin', 'node'), `#!/bin/sh\necho ${AGENT_NODE.version}\n`);
   place(path.join(pc.appDir, AGENT_PYTHON_FOLDER, 'bin', 'python3'));
   place(path.join(pc.appDir, DAEMON_GIT_LFS_FOLDER, 'git-lfs'));
   place(path.join(pc.appDir, DAEMON_GIT_LFS_FOLDER, '.ff-pinned'));
-  const flagOf = (d: Side) => d.addProjectTools({ tools: {}, flags: {} }).flags[PROJECT_TOOLS_FLAG];
+  const flagOf = async (d: Side) => (await d.addProjectTools({ tools: {}, flags: {} })).flags[PROJECT_TOOLS_FLAG];
 
-  assert.match(flagOf(pc.project()), /^missing: rust, uv, gh/, 'found tools are not named');
+  assert.match(await flagOf(pc.project()), /^missing: rust, uv, gh/, 'found tools are not named');
 
   let rustc = '';
   pinnedRust(pc.root, pc.appDir, process.platform, { isFile: (p) => (p.endsWith('rustc') && (rustc = p), true) });
@@ -199,22 +201,35 @@ test('a real project daemon puts the main install\'s tools on its workers\' PATH
   const dirs = env.PATH.split(':');
   for (const d of [path.dirname(rustc), path.join(pc.appDir, DAEMON_NODE_FOLDER, 'bin'), path.join(pc.appDir, AGENT_PYTHON_FOLDER, 'bin'), path.join(pc.appDir, DAEMON_GIT_LFS_FOLDER)]) assert.ok(dirs.includes(d), d);
   assert.equal(env.FF_PINNED_RUST_BIN, path.dirname(rustc));
-  assert.doesNotMatch(flagOf(project), /rust|node|python|git-lfs/);
+  assert.doesNotMatch(await flagOf(project), /rust|node|python|git-lfs/);
   assert.deepEqual(fs.readdirSync(pc.childAppDir).filter((f) => PINNED_TOOL_FOLDERS.includes(f)), []);
 
   const main = pc.main();
   assert.equal(main.slotEnv({ cwd: pc.root }).FF_PINNED_RUST_BIN, path.dirname(rustc), 'the main daemon keeps its own');
-  assert.equal(flagOf(main), undefined, 'a main daemon reports no project state');
+  assert.equal(await flagOf(main), undefined, 'a main daemon reports no project state');
 });
 
-test("w11612: on Windows a light project daemon gives its workers the main install's Git, and says NOT READY without it", { skip: process.platform !== 'win32' && 'the agents have a Git of their own on Windows only' }, (t) => {
+test('the first look waits for the sccache check, so a placed sccache is not called missing at a daemon start', async (t) => {
+  const pc = computer(t);
+  const look = async (answer: { ok: boolean; why: string }) => {
+    const d = pc.project();
+    delete d.cfg.compileCache;
+    d.cfg.configFile = undefined;
+    d.compileEnv = compileCacheEnvSource(d.cfg, true, () => {}, Date.now, () => new Promise((done) => setTimeout(done, 20, answer)));
+    return (await d.addProjectTools({ tools: {}, flags: {} })).flags[PROJECT_TOOLS_FLAG];
+  };
+  assert.doesNotMatch(await look({ ok: true, why: '' }), /sccache/);
+  assert.match(await look({ ok: false, why: 'not placed' }), /sccache/);
+});
+
+test("w11612: on Windows a light project daemon gives its workers the main install's Git, and says NOT READY without it", { skip: process.platform !== 'win32' && 'the agents have a Git of their own on Windows only' }, async (t) => {
   const pc = computer(t);
   const light = pc.light() as Side & { agentGitDir(): string | undefined };
-  const flag = () => light.addProjectTools({ tools: {}, flags: {} }).flags[PROJECT_TOOLS_FLAG];
-  assert.match(flag(), /^missing: .*\bgit\b/);
+  const flag = async () => (await light.addProjectTools({ tools: {}, flags: {} })).flags[PROJECT_TOOLS_FLAG];
+  assert.match(await flag(), /^missing: .*\bgit\b/);
   const git = agentGitDir(pc.root);
   place(gitExePath(git));
   place(gitBashPath(git));
   assert.equal(light.agentGitDir(), git);
-  assert.doesNotMatch(flag(), /\bgit\b/);
+  assert.doesNotMatch(await flag(), /\bgit\b/);
 });
