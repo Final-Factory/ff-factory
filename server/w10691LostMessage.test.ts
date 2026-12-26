@@ -195,3 +195,13 @@ for (const refused of [
   w.sessions.drain(Date.now() + 2 * 60_000);
   await until('the check-in reached it', () => w.users().length === 2);
 });
+
+test('w11593: a message sent again while its process has it is not handed to it twice', async (t) => {
+  const w = await setup(t);
+  w.s.send(WAKE, 'system', 'uuid-1');
+  await until('the check-in reached it', () => w.users().length === 2 && w.s.info.status === 'idle');
+  w.s.send(WAKE, 'system', 'uuid-1');
+  w.s.send('later', 'system', 'uuid-2');
+  await until('the later message reached it', () => w.users().includes('later'));
+  assert.deepEqual(w.users(), ['first', WAKE, 'later']);
+});

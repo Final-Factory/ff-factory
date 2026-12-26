@@ -24,6 +24,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/.lock-line` | one ticket per contender for the lock (`<time>-<pid>`): the oldest whose process runs goes next (w7548) |
 | `ffu-sandboxes/.look-lock`, `.look-line` | the same pair for a take's look: its fetch and its judging of the slots, outside `.lock` (w10397) |
 | `ffu-sandboxes/.line-seen` | one small file per waiting session (`since=<ms> seen=<ms>`), stamped before and while its take waits for the lock, so a held lock costs nobody their place (w10397) |
+| `ffu-sandboxes/.set-aside` | one small file per worker a slot is set aside for (`since=<ms> at=<ms> by=<project>`), whichever portal on the computer resumed it (w11593) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
 shared by every slot and every worker's cargo:
@@ -258,6 +259,24 @@ the slot "set aside" for a sleeper that a more urgent worker may go before.
 - **One worker, one slot**: a worker waiting under several requests has one place and one slot set aside (dd82c030 waited under five,
   and counted as five ahead of those behind it).
 Test: `server/w11473SlotReserved.test.ts`.
+
+**What the resumed worker is told holds when it reads it** (w11593, lothsahn). On LothDesktop on 2026-12-26 85ba5146 was unblocked at
+14:51Z, waited 3 min at the computer's agent limit, was told twice that a slot was set aside for it for 10 minutes, and its two takes
+failed: four other workers had held every slot since 14:50 to 14:53Z.
+- **Two portals, one computer**: each daemon writes its own portal's set-asides to `ffu-sandboxes/.set-aside`, and every take and
+  the slot list read them all. Before, a daemon that could not hear the other one dropped both portals' set-asides. A file counts for
+  `SLOT_GRANT_MS` from its time, whatever else is down. The slot report lists them (`setAside`), so a portal gives no worker of its
+  own a slot the other one set aside (`slotsSetAsideElsewhere`).
+- **Judged again as the message goes out** (`Orchestrators.resumeNow`): the 10 minutes begin then. If they ran out on the way and a
+  slot is still the worker's to take, it gets a new set-aside. If not, the worker is not started: its request is Blocked on a slot
+  again with its place in line, and the rest of the message is kept for the next resume.
+- **Confirmed first**: the message waits until the computer's report lists the set-aside, for 3 min at most (`SLOT_CONFIRM_MS`). An
+  older daemon's report has no such list, and nothing waits for it.
+- **A worker that cannot start holds no slot for long**: when its computer refuses the start, the 10 minutes run from the moment its
+  gate cleared.
+- **Once**: a resume the worker's transcript shows, or that waits already, does not go again, and a daemon does not hand a running
+  process a message it handed it in the last 9 min.
+Test: `server/w11593SlotSetAside.test.ts`.
 
 A worker that holds a slot builds only in the slot's target (w4258, lothsahn: "A worker that holds an ffu slot builds in
 that slot's target and never in a private $TMPDIR/ffu-target"). The guard (`server/ffuTargetGuard.ts`) refuses a command

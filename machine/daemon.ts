@@ -196,6 +196,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
+import { keepSetAsides } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
@@ -1184,6 +1185,8 @@ interface Entry {
   s: SessionHandle;
   spec?: LaunchSpec;
   seq: number;
+  /** w11593: the messages its running process was handed (uuid, when). */
+  handed?: Map<string, number>;
 }
 
 const HOME = os.homedir();
@@ -1196,6 +1199,8 @@ const RE_MEM_AVAIL = /^MemAvailable:\s+(\d+)\s+kB/m;
 const RE_SWAP_TOTAL = /^SwapTotal:\s+(\d+)\s+kB/m;
 const RE_SWAP_FREE = /^SwapFree:\s+(\d+)\s+kB/m;
 const STATS_MS = 15_000;
+/** w11593: how long a message handed to a running process is not handed to it again: under the portal's UNREPORTED_MS (10 min). */
+const HANDED_MS = 9 * 60_000;
 /** w6595: how old a session's cached host start (hostSinceCached) may be before it is read again, off the loop. */
 const HOST_SINCE_MS = 20_000;
 /** w6675: a Unity MCP status refresh still running after this is left behind (logged), and a new one starts. */
@@ -1971,6 +1976,19 @@ export class Daemon {
       this.lastWordMemo = { ...(facts ? { facts } : {}) };
     }
     return this.lastWordMemo.facts;
+  }
+
+  /**
+   * w11593: the slots its portal set aside, on file beside the slots, where the takes of every daemon's workers here see them at
+   * once. A change is reported within a stats pass or two: the portal waits for it before it tells the worker.
+   */
+  private writeSetAsides(): void {
+    if (!this.cfg.root || !this.ownersOwn || fencesAll(this.cfg)) return;
+    try {
+      if (keepSetAsides(path.join(this.cfg.root, FFU_SLOTS_DIR), this.cfg.project ?? 'hub', this.ownersOwn, Date.now())) this.ffuReportAt = 0;
+    } catch (e) {
+      log(`ffu slots: could not keep the slots set aside on file: ${(e as Error).message}`);
+    }
   }
 
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
@@ -11618,6 +11636,7 @@ export class Daemon {
           this.ownersAt = new Date().toISOString();
         }
         this.ffuQueued = msg.ffuQueued ?? [];
+        this.writeSetAsides();
         this.writeSharedRootFacts();
         this.writeCleanupFacts();
         return;
@@ -11677,6 +11696,7 @@ export class Daemon {
         this.noteWorkers();
         this.resumeRevokesOnce();
         void this.workersOf.look();
+        this.writeSetAsides();
         this.writeSharedRootFacts();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         this.sayUnknownRule();
@@ -11732,6 +11752,14 @@ export class Daemon {
               throw new Error(`sandbox ${msg.spec.sandbox} is not free: ${taken}`);
             }
             const e = this.entry(msg.info, msg.lastSeq);
+            // w11593: sent again after a cut link, before the portal heard that this process has it. After HANDED_MS the portal
+            // judges it lost, and it goes in.
+            if (!e.s.live) e.handed = undefined;
+            const now = Date.now();
+            if (msg.uuid && now - (e.handed?.get(msg.uuid) ?? 0) < HANDED_MS) {
+              log(`message ${msg.uuid} to ${id} came twice: its process has it already`);
+              return;
+            }
             // w9491: the portal moved it to the other engine (the weekly Gemini cap), whose runtime cannot resume this
             // conversation: the new process starts a new one (the portal's message opens with a hand-off).
             // w11548: so does a run this child moved into a folder of its own, whose old conversation is the old folder's.
@@ -11759,6 +11787,7 @@ export class Daemon {
             const text = this.withLiveNotes(id, msg.text);
             const notes = [reopened, ...bench, leaseNote].filter(Boolean).join('\n\n');
             e.s.send(notes ? `${notes}\n\n${text}` : text, msg.from, msg.uuid, msg.images, msg.requestedBy, attachments);
+            if (msg.uuid) (e.handed ??= new Map()).set(msg.uuid, now);
           } catch (err) {
             this.out({ type: 'failed', sessionId: id, error: (err as Error).message });
           }

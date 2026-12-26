@@ -74,7 +74,7 @@ import { heavyBars } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -1305,6 +1305,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
+    setAside: reservedFor(d, st).map((w) => ({ session: w.session, at: new Date(grantedAt(d.facts, w.session)).toISOString() })),
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
     ...(measured > FFU_COLD_BUILD_GB ? { buildGB: measured } : {}),
     ...(released.length ? { released } : {}),
@@ -2773,7 +2774,9 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   const now = d.now();
   const known = new Set((st.waiters ?? []).map((w) => w.session));
-  const lost = Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait && !known.has(session) ? [{ session, since: o.slotWait, seen: o.slotWait }] : []));
+  const word = new Map(Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait ? [[session, o.slotWait] as const] : [])));
+  for (const [session, x] of Object.entries(d.facts?.setAside ?? {})) if (!word.has(session)) word.set(session, x.since); // w11593: the other portal's
+  const lost = [...word].flatMap(([session, since]) => (known.has(session) ? [] : [{ session, since, seen: since }]));
   const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
   return lineOf(d, all).filter((w) => !w.disk && !barredNow(d).has(w.session) && grantedSlot(d.facts, st, w.session, now));
 }
@@ -4023,7 +4026,10 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
-      return env.FF_CLEANUP_FACTS ? (JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts) : undefined;
+      if (!env.FF_CLEANUP_FACTS) return undefined;
+      const f = JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts;
+      const at = env.FF_WORKER_ROOT || f.root;
+      return at ? withSetAsides(f, slotsBase(at), Date.now()) : f;
     } catch {
       return undefined;
     }
