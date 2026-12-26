@@ -101,7 +101,7 @@ import { ownerDeviceApprovalAnswer } from './devices.ts';
 import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
-import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { gameSandboxes, isLight, lightFolders, lightUseText, ownLightFolders } from '../shared/sandboxKind.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
@@ -5993,7 +5993,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w10894: machine `id`'s folder limit read back beside its agent limit: the folders kept on disk, which stop no start. */
   folderLimitLine(id: string): string {
     const m = this.machines.require(placeId(id));
-    const folders = lightFolders(m.sandboxes).length;
+    const folders = ownLightFolders(m.sandboxes).length;
     if (!this.machines.offersLight(m.id) && this.machines.isOnline(m.id) && !folders) return 'folder limit: none, it makes no light agent folders';
     const c = lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m));
     const own = Object.entries(this.cfg.lightFolderCap?.machines ?? {}).some(([k, v]) => placeId(k) === m.id && typeof v === 'number');
@@ -10466,7 +10466,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => this.agentAtWork(s, true));
   }
 
+  /** lightUseText of a machine's light folders, another portal's apart (w11587). */
+  private lightUse(lights: MachineSandbox[], offers: boolean): string {
+    const own = lights.filter((x) => !x.otherPortal);
+    return lightUseText(own.map((x) => this.lightBusy(x)), offers, lights.length - own.length);
+  }
+
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
+    if (sb.otherPortal) return `- ${m.id}/${sb.id} (light folder of another portal on this computer: no worker of this portal starts in it, and this portal does not delete it): ${sb.path}`;
     const kept = this.placeAgain.lightKept(m.id, sb);
     return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
@@ -10695,7 +10702,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const legsHere = legs.filter((w) => w.legs!.some((l) => l.needs.includes(m.id.toLowerCase()))).map((w) => ({ id: w.id, since: w.legs!.find((l) => l.needs.includes(m.id.toLowerCase()))!.at }));
       // w5924: light agent folders are no game sandboxes; where its daemon makes them, agent work's seats are the agent cap.
       const sbs = gameSandboxes(m.sandboxes);
-      const lights = lightFolders(m.sandboxes);
+      const lights = ownLightFolders(m.sandboxes);
       const offersLight = this.machines.offersLight(m.id);
       const mine = placed.get(m.id) ?? [];
       const waiting = this.machines.queueWaiting(m.id);
@@ -11089,7 +11096,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       parts.push('', `## ${m.id} (${noun}, ${state}; ${this.agentsOf(m)}; ${limits}${diskPart}${ciPart})`, ...(sbs.length ? sbs.map((s) => this.describeMachineSandbox(m, s, detail)) : ['(none yet)']));
       // w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, made when it starts.
       const offers = this.machines.offersLight(m.id);
-      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${lightUseText(lights.map((x) => this.lightBusy(x)), offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
+      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${this.lightUse(lights, offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
       const left = this.machines.leavingsOf(m.id);
       if (left.length) parts.push(`Left by deleted light folders and still on disk (w10895; looked at again every 10 min): ${left.map((l) => `${l.path}: ${l.why}`).join('; ')}`);
       // Its ffu build slots (w5912), a set of their own beside the game sandboxes: who holds each, and which holds are stale.
@@ -12243,7 +12250,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const pool = poolSettingsOf(m);
     const sbs = gameSandboxes(m.sandboxes);
     const lights = lightFolders(m.sandboxes);
-    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${lightUseText(lights.map((x) => this.lightBusy(x)), this.machines.offersLight(m.id))}` : '';
+    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${this.lightUse(lights, this.machines.offersLight(m.id))}` : '';
     const sandboxes = pool
       ? `  sandboxes: ${sandboxUseText(sbs.filter((s) => !this.free(s, m.id)).length, pool.maxSandboxes, sbs.length)}${lightPart} in ${pool.root} (${pool.maxUnity} editors at once; disk guard ${pool.diskWarnGB}/${pool.diskCriticalGB} GB${pool.librarySeed ? `; Library seed ${pool.librarySeed}${pool.librarySeedCopy === 'clone' ? ' (block clone)' : ''}` : ''}${pool.belowNormal ? '; editors below normal priority' : ''}${pool.playerMaxFps ? `; timed legs' players capped at ${pool.playerMaxFps} fps (w7026)` : ''}${pool.playerRefusedArgs?.length ? `; players never started with ${pool.playerRefusedArgs.join(' ')} (w7026)` : ''}${pool.slotRepos ? `; slot repos (${pool.slotRepos})` : ''}${pool.commitCheck === 'off' ? '; commit check off' : ''}): ${sbs.map((s) => s.id).join(', ') || 'none yet'} (list_sandboxes for details)`
       : '  sandboxes: none (no sandbox_root)';

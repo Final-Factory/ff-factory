@@ -313,7 +313,7 @@ import { keepAncestorsIn } from './onGithub.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
 import { bringMovedNotes } from './movedNotes.ts';
-import { SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
+import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1826,7 +1826,7 @@ export class Daemon {
     this.writeSharedRootFacts();
     if (this.cleansRoot()) void this.clonesForPeers();
     // The portal places no worker in a light folder the other project's worker is in: told when that changes.
-    const now = [...this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => l.id), ...this.handingOver()].join(' ');
+    const now = [...this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => `${l.id}${this.peerOwnsLight(l.id) ? '*' : ''}`), ...this.handingOver()].join(' ');
     if (now === this.peerFolders) return;
     this.peerFolders = now;
     this.reportSandboxes();
@@ -1891,11 +1891,74 @@ export class Daemon {
 
   /**
    * w11545: the light folders this daemon made on a root it shares, kept in its facts file across restarts. A project's
-   * daemon deletes only these: any other is another portal's, idle or not, and its unsaved work is that portal's to judge.
+   * daemon starts workers in and deletes only these: any other is another portal's, idle or not, and its unsaved work is that
+   * portal's to judge. w11587: the main daemon's are all that no project made (ownLight).
    */
   private lightMadeIds?: Set<string>;
   private lightMade(): Set<string> {
     return (this.lightMadeIds ??= new Set(readSharedRootFacts(sharedRootFactsFile(appDirOfConfig(this.cfg)))?.made ?? []));
+  }
+  /** w11587: those said to be this daemon's before they are on disk (makeOwnLight). */
+  private readonly lightClaims = new Set<string>();
+
+  /**
+   * w11587: this daemon's own light folders, for its facts. Those on disk that no project's daemon says it made are the main
+   * daemon's. The disk is read before the projects' words, and a project says a folder is its own before it makes it, so one
+   * just made is never taken for the main daemon's. While a project does not say, the main daemon's are those it knew before.
+   */
+  private ownLight(): string[] {
+    const own = this.lightMade();
+    if (!this.cleansRoot()) return [...own];
+    const there = this.light.list().map((l) => l.id);
+    this.rootPeers.reread();
+    const v = this.rootPeers.view();
+    if (v && !v.madeUnknown) for (const id of there) if (v.made.has(id)) own.delete(id); else own.add(id);
+    for (const id of own) if (!this.lightClaims.has(id) && this.light.onDisk(id) === false) own.delete(id);
+    return [...own];
+  }
+
+  /**
+   * w11587: whether light folder `id` is another portal's, idle and empty or not: no worker of this one starts there, and it is
+   * neither made again nor cleaned up here. A project's daemon knows its own; the main daemon goes by what the projects say
+   * they made, and one that cannot say (older code, no facts) may have made each that is not known as the main daemon's.
+   */
+  private peerOwnsLight(id: string): boolean {
+    if (this.peerSaysItsLight(id)) return true;
+    const v = isLightId(id) ? this.rootPeers.view() : undefined;
+    return !!v?.madeUnknown && !this.lightMade().has(id) && this.light.onDisk(id) !== false;
+  }
+
+  /** peerOwnsLight, and not only for want of the other daemon's word: so for good. */
+  private peerSaysItsLight(id: string): boolean {
+    const v = isLightId(id) ? this.rootPeers.view() : undefined;
+    if (!v) return false;
+    return v.made.has(id) || (!this.cleansRoot() && !this.lightMade().has(id) && this.light.onDisk(id) !== false);
+  }
+
+  /**
+   * w11587: make light folder `id` as this daemon's own on a root it shares. It is said to be so first, then the others' words
+   * are read: of two daemons that make one number at the same moment, at least one sees the other and gives it up.
+   */
+  private async makeOwnLight(id: string): Promise<string> {
+    if (!this.rootPeers.view() || this.light.onDisk(id) !== false) return this.createLight(id);
+    const own = this.lightMade();
+    this.lightClaims.add(id);
+    own.add(id);
+    try {
+      this.writeSharedRootFacts();
+      this.rootPeers.reread();
+      if (this.rootPeers.view()?.made.has(id)) {
+        own.delete(id);
+        throw new Error(`light folder ${id} ${PEER_OWNS}; nothing was made`);
+      }
+      return await this.createLight(id);
+    } catch (e) {
+      if (this.light.onDisk(id) === false) own.delete(id);
+      throw e;
+    } finally {
+      this.lightClaims.delete(id);
+      this.writeSharedRootFacts();
+    }
   }
 
   /** w11545: this daemon's facts as its last run left them (read once, before the first write), or that it has none at all yet. */
@@ -1929,7 +1992,8 @@ export class Daemon {
         live,
         sessions,
         folders: [...new Set([...live.map((id) => this.entries.get(id)?.spec?.sandbox), ...starting, ...this.lingeringHosts().map((l) => l.sandbox)])].filter((x): x is string => !!x),
-        ...(this.cleansRoot() ? {} : { made: [...this.lightMade()], clones: [...this.clonesAsked] }),
+        made: this.ownLight(),
+        ...(this.cleansRoot() ? {} : { clones: [...this.clonesAsked] }),
         resumable: [...this.resumableOwn],
         pool: this.ownSandboxes(),
         ...(this.ownersOwn ? { owners: this.ownersOwn, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
@@ -7183,7 +7247,9 @@ export class Daemon {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
       // w11545: nor is a light folder where the other project's worker is
       if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
-      return here.length ? { ...sb, lingering: here } : sb;
+      // w11587: kept out of the portal's counts and clean-up, and named as the other portal's
+      const other = this.peerOwnsLight(sb.id) ? { otherPortal: true as const } : {};
+      return here.length ? { ...sb, lingering: here, ...other } : sb;
     });
     this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.children?.sandboxOwner?.() ? { handedOver: this.children.sandboxOwner() } : {}), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
   }
@@ -10794,10 +10860,15 @@ export class Daemon {
   }
 
   /** w11545: another daemon on this root has a worker in light folder or sandbox `id`, or cannot be asked. */
-  private peerHoldsFolder(id: string): boolean {
+  private peerWorksIn(id: string): boolean {
     const v = this.rootPeers.view();
     const lower = id.toLowerCase();
     return !!v && (!!v.silent || v.folders.has(lower) || Object.values(v.owners).some((o) => o.sandbox?.toLowerCase() === lower));
+  }
+
+  /** peerWorksIn, or the light folder is another portal's own (w11587). */
+  private peerHoldsFolder(id: string): boolean {
+    return this.peerWorksIn(id) || this.peerOwnsLight(id);
   }
 
   private hostOfUnknownFolder(): boolean {
@@ -10979,7 +11050,10 @@ export class Daemon {
 
   /** w11545: a folder where the other project's worker is, or a game sandbox that is about to be another project's. */
   private sharedStartRefusal(sandbox: string, sessionId: string): string | undefined {
-    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${this.rootPeers.view()?.silent ? ` or may be: ${this.rootPeers.view()!.silent}` : ''} ${ADMISSION_TAG}`;
+    // w11587: for good, unlike a daemon that is silent for now: the portal places the worker in another folder (PEER_FOLDER_REFUSAL).
+    const unsure = this.rootPeers.view()?.silent ?? (isLightId(sandbox) ? this.rootPeers.view()?.madeUnknown : undefined);
+    if (this.peerSaysItsLight(sandbox)) return `light folder ${sandbox} ${PEER_OWNS} ${ADMISSION_TAG}`;
+    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${unsure ? ` or may be: ${unsure}` : ''} ${ADMISSION_TAG}`;
     if (isLightId(sandbox)) return undefined;
     const waiting = this.children?.waitingForSandboxes();
     // A worker whose request already keeps this sandbox goes on, so that it can finish and give it up.
@@ -11804,16 +11878,12 @@ export class Daemon {
         // w5924: a light agent folder (an id agent1, agent2, ...): a plain folder, no worktree, no Library, no editor.
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
-          if (msg.op !== 'log' && this.peerHoldsFolder(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
+          if (msg.op === 'create' && this.peerSaysItsLight(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} ${PEER_OWNS}; nothing was made`)));
+          else if (msg.op !== 'log' && (msg.op === 'create' || this.cleansRoot() ? this.peerHoldsFolder(msg.sandbox) : this.peerWorksIn(msg.sandbox))) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
           else if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if ((msg.op === 'delete' || msg.op === 'release') && !this.cleansRoot() && !this.lightMade().has(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} was not made by this project: it is another portal's on this machine, and only that portal deletes it; nothing was deleted`)));
           else if (msg.op === 'create') {
-            const had = this.light.has(msg.sandbox);
-            reply(this.dropLightCache(msg.sandbox).then(() => this.createLight(msg.sandbox)).then((text) => {
-              if (!had && !this.cleansRoot()) this.lightMade().add(msg.sandbox);
-              this.writeSharedRootFacts();
-              return text;
-            }).then((text) => this.lightClones(msg.sandbox, text)));
+            reply(this.dropLightCache(msg.sandbox).then(() => this.makeOwnLight(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
@@ -11839,7 +11909,7 @@ export class Daemon {
               return this.light.remove(msg.sandbox, { ...given, busy: () => this.lightBusy(msg.sandbox, since) });
             }).then((text) => {
               void this.dropLightCache(msg.sandbox);
-              if (!this.cleansRoot() && this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
+              if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
               return text;
             }));
           }
