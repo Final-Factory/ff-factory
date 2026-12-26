@@ -2819,6 +2819,7 @@ export class Daemon {
     let watchedAt = 0;
     this.benchQuiet = new BenchQuiet({
       mode: !machineReal || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
+      workerRoot: cfg.root,
       holder: () => this.timedQuietHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
