@@ -212,6 +212,8 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
 }
 
 const PATH_KEY = /^path$/i;
+/** The computer's own GitHub login as gh reads it from the environment: never a project's (w11548). */
+const GITHUB_TOKEN_VAR = /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i;
 /** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
 const MACHINE_SWITCH = /^FF_ABANDONED_GIT$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
@@ -225,7 +227,7 @@ export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: 
   const out: Record<string, string> = {};
   if (sharedRoot) {
     for (const [k, v] of Object.entries(env)) {
-      if (typeof v !== 'string') continue;
+      if (typeof v !== 'string' || GITHUB_TOKEN_VAR.test(k)) continue;
       if (SHARED_ROOT_STRIP.test(k)) continue;
       out[k] = v;
     }
@@ -234,7 +236,7 @@ export function childEnv(env: NodeJS.ProcessEnv, parentRoot: string, childRoot: 
   const delim = platform === 'win32' ? ';' : ':';
   const inParent = (v: string) => v.length > 0 && (path.isAbsolute(v) || /^[A-Za-z]:[\\/]/.test(v)) && inside(v, parentRoot, platform);
   for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string') continue;
+    if (typeof v !== 'string' || GITHUB_TOKEN_VAR.test(k)) continue;
     if ((/^FF_/i.test(k) && !MACHINE_SWITCH.test(k)) || /^CLAUDE_CONFIG_DIR$/i.test(k)) continue;
     const parts = v.split(delim);
     if (PATH_KEY.test(k)) {

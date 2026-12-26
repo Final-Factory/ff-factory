@@ -188,6 +188,32 @@ logins through `auth.setUser` and `setGrants`, which put each record in its file
 (`server/user.ts` without `--projects`, `fffctl apikey issue --create-member` through server/memberKeys.ts:67) still
 make Final Factory logins, which is what they are for.
 
+**A connected computer trusts the project, within these limits** (w11548; `machine/childRuns.ts`). A computer assigned to
+a project runs what that project's cell sends, and a remote cell runs code nobody here chose. So the limits are kept by
+the project's child daemon on the computer; the cell cannot turn one off.
+
+| | A light child (its own root, `ff-<id>`) | A full-profile child (Final Factory's, `sharedRoot`) |
+|---|---|---|
+| **Worker fence** | Every run, or it does not start. The fence of its OS is on whatever `daemon.json` or `worker_fence` says: Low integrity on Windows, seatbelt on macOS, Landlock on Linux | As its parent's settings say; standing agents run outside it |
+| **A run sent without a sandbox** (a standing agent) | Gets a folder of its own, `<root>/sandboxes/own-<name>`, and is fenced there. Its notes are copied over once from the child's own `agents/<id>`, and its conversation starts fresh | Runs in the folder it names, as on its parent |
+| **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
+| **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like): the daemon drops them | As its parent |
+| **Messages that start a program outside the fence** (editor, timed run, Steam, lab fixture, save or switch a game sandbox) | Refused, each with an answer to its sender | As its parent |
+| **The computer's own `gh` login** | Never lent, never read | Never lent, never read |
+
+- **No project token means no GitHub.** `GH_CONFIG_DIR` is an empty folder in the child's root and `GH_TOKEN` is the word
+  `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
+  `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
+  Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
+- **Why a full-profile child is not forced into the fence.** It shares its parent's root and owns the computer's game
+  sandboxes, so there is no smaller root to fence it to, and its standing agents watch that machine from outside. Its cell
+  is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
+  profile to a project whose owner you would not trust with the computer.
+- **What this does not close.** The write fence stops writes, not reads: unless the read fence is enforced on the computer
+  ([worker-root.md](worker-root.md)), a run can still read files its user can, SSH keys and the OS keyring included.
+  A run that was live when its daemon was updated keeps what it was started with until it ends, but a light child stops one
+  that runs outside the fence.
+
 ### 3.3 What a cell is told
 
 The hub sends each cell, over the internal channel (§4.5):
@@ -206,7 +232,8 @@ The hub sends each cell, over the internal channel (§4.5):
   entry of kind `github` in that project's own vault: the cell's, or the hub's for Final Factory. `projects.json` never
   holds a token.
 - Today a run gets the GitHub token of the person its work is for, where `machines.githubFromVault` is on, else the
-  machine's `gh` login ([vault.md](vault.md) §13). §1 shows what each instance holds.
+  machine's `gh` login ([vault.md](vault.md) §13); in a project's child daemon, else none (§3.2). §1 shows what each
+  instance holds.
 - With `github` set, every run of the project, and the cell's own `gh` calls, use that token for the project's
   repositories instead of the person's. A GitHub App installation still wins for the repositories it covers
   ([github-apps.md](github-apps.md)). Without `github`, today's per-person rule holds.
