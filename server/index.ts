@@ -99,6 +99,7 @@ import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
+import { withOutsideText } from '../shared/outsideText.ts';
 import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
 import { NO_COMPUTERS_FILE, NoComputersAlert } from './noComputersAlert.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
@@ -638,10 +639,9 @@ let sendDispatcherNotice = (line: string) => {
   }
 };
 machines.unityEvent = (machineId, text, restarted, sandbox) => {
-  const line = `[unity] machine ${machineId}: ${text}`;
-  console.log(line);
+  console.log(`[unity] machine ${machineId}: ${text}`);
   notifier.host(`Unity on ${machineId}${sandbox ? `/${sandbox}` : ''}${restarted ? ' restarted' : ''}`, text);
-  sendDispatcherNotice(line);
+  sendDispatcherNotice(withOutsideText(`[unity] machine ${machineId}:`, { kind: 'computer', id: machineId }, text));
   if (!restarted) return;
   const recent = Date.now() - 30 * 60_000;
   for (const s of store.sessions.values()) {
@@ -649,20 +649,31 @@ machines.unityEvent = (machineId, text, restarted, sandbox) => {
     if (s.machineId !== machineId || s.kind === 'standing' || s.machineSandbox !== sandbox || s.stoppedOnPurpose) continue;
     if (!['running', 'starting', 'waiting_permission'].includes(s.status) && Date.parse(s.lastActivityAt) < recent) continue;
     try {
-      sessions.send(s.id, `Unity ${sandbox ? `of your sandbox (${sandbox})` : 'on this machine'} was restarted automatically at ${new Date().toLocaleTimeString()} (${text.split(';')[0]}). Re-pin it (mcpforunity://instances, then set_active_instance) once its bridge is up, and continue where you left off.`, 'system');
+      sessions.send(
+        s.id,
+        withOutsideText(
+          `Unity ${sandbox ? `of your sandbox (${sandbox})` : 'on this machine'} was restarted automatically at ${new Date().toLocaleTimeString()}. Re-pin it (mcpforunity://instances, then set_active_instance) once its bridge is up, and continue where you left off.`,
+          { kind: 'computer', id: machineId },
+          text.split(';')[0] ?? text,
+          500,
+        ),
+        'system',
+      );
     } catch {
       // offline or at its limit: it sees the editor state on its next Unity call
     }
   }
 };
 machines.sandboxEvent = (machineId, text, e) => {
-  const line = `[sandboxes] ${machineId}: ${text}`;
-  console.log(line);
+  console.log(`[sandboxes] ${machineId}: ${text}`);
   if (e.checkpoint) notifier.host(`Disk critical on ${machineId}`, text);
-  sendDispatcherNotice(line);
+  sendDispatcherNotice(withOutsideText(`[sandboxes] ${machineId}:`, { kind: 'computer', id: machineId }, text));
   if (!e.checkpoint) return;
   // The machine's disk guard: its sandbox agents mid-turn commit, push and stop (as the host's guard asks its own).
-  const notice = diskCriticalNotice(new Date(), /^disk space critical: ([^;]*)/.exec(text)?.[1]);
+  const reading = /^disk space critical: ([^;]*)/.exec(text)?.[1]?.trim();
+  const notice = reading
+    ? withOutsideText(diskCriticalNotice(new Date()), { kind: 'computer', id: machineId }, reading, 500)
+    : diskCriticalNotice(new Date());
   for (const s of store.sessions.values()) {
     if (s.machineId !== machineId || !s.machineSandbox || !['running', 'starting', 'waiting_permission'].includes(s.status)) continue;
     try {
@@ -809,7 +820,7 @@ machines.usageSample = (machineId, sample) => {
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
-  machines.report?.(`[machine ${machineId}] Clean-up cannot free enough disk space. ${text}`);
+  machines.report?.(withOutsideText(`[machine ${machineId}] Clean-up cannot free enough disk space.`, { kind: 'computer', id: machineId }, text));
 };
 // The outside watchdog (docs/self-recovery.md): a Mac watches this host and alerts the user's phone through ntfy.
 const outside = loadOutsideWatchState(cfg.dataDir);
@@ -1823,7 +1834,11 @@ machines.hostReport = (id, title, body) => {
   const orch = store.orchestratorId;
   if (orch) {
     try {
-      sessions.send(orch, `[host ${id}] ${title}. ${body}`, 'system');
+      sessions.send(
+        orch,
+        withOutsideText(`[host ${id}] Host guard report.`, { kind: 'computer', id }, [title, body].filter(Boolean).join('\n')),
+        'system',
+      );
     } catch {
       // the orchestrator is not there; the notification still went out
     }
