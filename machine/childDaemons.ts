@@ -117,6 +117,54 @@ export function readChildFence(appDir: string): ChildFence | undefined {
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
 const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
+/**
+ * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main
+ * daemon's folders, caches, sandboxes, players and FFU slots, so they need its locks, its fence's extras and its limits.
+ */
+const FULL_COPIED = [
+  'projectsWithoutWorkerFence', 'sharedLock', 'storeLock', 'transcriptLock', 'workerTranscriptLabels', 'editorFence', 'slotFence', 'writeLockExtra',
+  'workerIntegrityAllow', 'workerIsolation', 'readLog', 'workerSsh', 'slotClaudeHome', 'editorTmpdir', 'editorGitPackages', 'compileCache',
+  'slotCacheLinks', 'ffuSlotLease', 'ffuCacheShare', 'uvWarmGuard', 'unityMcpServer', 'unityMcpScopedHome', 'hostRestage', 'longRuns', 'evalRuns',
+  'sandboxIdleStopMinutes', 'sandboxCacheTrim', 'sessionSweep', 'freezeWatch', 'openConsoleMode', 'terminalWindowsMode',
+] as const;
+
+/** The main daemon's settings a full-profile child goes without, and why (a test keeps this and the lists above whole). */
+export const FULL_LEFT_OUT: Partial<Record<keyof DaemonConfig, string>> = {
+  ownRunners: 'CI runners are the main daemon\'s',
+  runnerOwnership: 'CI runners are the main daemon\'s',
+  runnerTempMode: 'CI runners are the main daemon\'s',
+  ffuSlotLowMode: 'only the main daemon frees the shared disk',
+  ffuFloorMode: 'only the main daemon frees the shared disk',
+  ffuNestedTargetMode: 'only the main daemon frees the shared disk',
+  ffuUntaggedTargetMode: 'only the main daemon frees the shared disk',
+  deadLeftoversMode: 'only the main daemon frees the shared disk',
+  oldToolsMode: 'only the main daemon frees the shared disk',
+  pausedClonesMode: 'only the main daemon frees the shared disk',
+  closedCloneRescueMode: 'only the main daemon frees the shared disk',
+  testReposAsideMode: 'only the main daemon frees the shared disk',
+  closedTempPackMode: 'only the main daemon frees the shared disk',
+  unusedSeedMode: 'only the main daemon frees the shared disk',
+  idleSlotCacheFloorMode: 'the main daemon keeps every worker\'s caches',
+  workerIntegrityLockGameData: 'only the main daemon labels folders',
+  toolsDiskLock: 'only the main daemon labels folders',
+  updateLock: 'only the main daemon updates the shared repository',
+  hostGuard: 'only the main daemon watches the computer',
+  voice: 'only the main daemon runs it',
+  daemonTmpdir: 'each daemon has its own temp folder',
+  maxSessions: 'its share is its cap',
+  maxEventsFile: 'its own, in its own folder',
+  env: 'inherited (childEnv)',
+  machineConfig: 'only the main daemon sets up the computer',
+  machineConfigWriters: 'only the main daemon sets up the computer',
+  machineStandard: 'only the main daemon sets up the computer',
+  machineStandardKeep: 'only the main daemon sets up the computer',
+  previousPortalUrl: 'the main daemon\'s own link',
+  relocatedAt: 'the main daemon\'s own link',
+  configFile: 'its own',
+  parentRoot: 'a light child\'s',
+  parentAppDir: 'a light child\'s; this one reads fence.json',
+};
+
 /** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
 const MACHINE_WIDE_OFF = {
   runnerPlace: 'off',
@@ -190,7 +238,7 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
 export function fullChildConfig(parent: DaemonConfig, project: string, cap: number, childDir: string): DaemonConfig {
   const f = childFiles(childDir);
   const copied: Record<string, unknown> = {};
-  for (const k of COPIED) if (parent[k] !== undefined) copied[k] = parent[k];
+  for (const k of [...COPIED, ...FULL_COPIED]) if (parent[k] !== undefined) copied[k] = parent[k];
   return {
     ...copied,
     ...MACHINE_WIDE_OFF,
@@ -344,6 +392,8 @@ export interface ChildDaemonsDeps {
   /** The parent's daemon version (a child on another one is not on the parent's commit). */
   version: string;
   holds(): MachineHolds;
+  /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
+  locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
   reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
   /** w11545: why the parent's game sandboxes cannot change hands yet (a worker holds one, one is being made), or undefined. */
@@ -986,7 +1036,7 @@ export class ChildDaemons {
   private writeConfig(c: Child) {
     const f = childFiles(c.root);
     fs.mkdirSync(f.appDir, { recursive: true });
-    const cfg = c.rec.profile === 'full' ? fullChildConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root) : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir));
+    const cfg = c.rec.profile === 'full' ? fullChildConfig({ ...this.d.cfg, ...this.d.locks?.() }, c.rec.project, c.rec.cap, c.root) : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir));
     fs.writeFileSync(f.config, JSON.stringify(cfg, null, 2), { mode: 0o600 });
   }
 

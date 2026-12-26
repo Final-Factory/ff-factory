@@ -265,9 +265,16 @@ attachment is written, always hold. The table is what `on` gives:
   `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
   `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
   Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
-- **Why a full-profile child is not forced into the fence.** It shares its parent's root and owns the computer's game
-  sandboxes, so there is no smaller root to fence it to, and its standing agents watch that machine from outside. Its cell
-  is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
+- **A full-profile child uses the main daemon's fence** (w11579). It shares its parent's root and owns the computer's game
+  sandboxes, so there is no smaller root to fence it to: its sandbox workers get the fence the main daemon's own get, with the
+  same locks on the main clone, the shared caches, `players`, `seed` and `tools`. It starts none until the main daemon has said,
+  within the last 90 seconds and from a process that runs, that its fence is on, and until its own check of that fence passed; it
+  waits while that one is still being set up, and otherwise refuses them with the reason. Only the main daemon labels the shared
+  folders and makes caches in them; the project's daemon asks it for those of a new light folder. Its standing agents run
+  outside the fence, as the main daemon's do: they watch that machine. A computer whose main daemon has no fence starts no worker
+  of such a project, unless `"projectsWithoutWorkerFence": true` stands in its own `daemon.json`; no portal and no project can set
+  that. Which settings the child takes over, and why each other one is left out, is in `machine/childDaemons.ts` (`FULL_COPIED`,
+  `FULL_LEFT_OUT`); a test fails for a new setting in neither. Its cell is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
   profile to a project whose owner you would not trust with the computer.
 - **What this does not close.** Do not connect a computer to a project whose owner you would not trust with it until these are.
   - *Reads.* The write fence stops writes. Unless the read fence is enforced on the computer

@@ -242,9 +242,9 @@ test('a real light child: its fence is on whatever its file says; an unfenceable
   assert.throws(() => c.x.runSpec({ id: 's-bare' }, specOf({ cwd: path.join(c.root, 'sandboxes') })), /was not started: a project's agents run only inside the worker fence/);
 });
 
-test('a real full child: no fence is forced, and an unsandboxed run still never gets the login', (t) => {
+test('a real full child waits for the main daemon\'s fence, and an unsandboxed run still never gets the login', (t) => {
   const c = childDaemon(t, { sharedRoot: true });
-  assert.equal(c.x.fence.state.state, 'off');
+  assert.equal(c.x.fence.state.state, 'setting_up');
   const s = c.x.runSpec({ id: 's-full' }, specOf({ cwd: c.root }));
   assert.equal(s.env?.GH_TOKEN, NO_GITHUB_TOKEN);
   assert.ok(s.env?.GH_CONFIG_DIR?.startsWith(c.root));

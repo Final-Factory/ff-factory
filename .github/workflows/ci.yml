@@ -278,6 +278,13 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/twoPortals.test.ts 2>&1 | tee two-portals.txt
           grep -E '✔ two portals on one computer' two-portals.txt >/dev/null || { echo '::error::the cases did not run'; exit 1; }
+      - name: A project's worker starts inside the main daemon's fence (w11579)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectFence.test.ts 2>&1 | tee project-fence.txt
+          grep -E '^ℹ skipped 0$' project-fence.txt >/dev/null || { echo '::error::a live fence case was skipped'; exit 1; }
       - name: The clean-up gaps two portals on one computer had (w11576)
         if: ${{ !cancelled() }}
         shell: bash
