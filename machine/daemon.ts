@@ -3337,7 +3337,7 @@ export class Daemon {
         procs,
         places: async () => seen,
         timedSent: this.timedSent,
-        timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+        timedBusy: this.children?.hasFullProfile() ? undefined : () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
       };
     });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
