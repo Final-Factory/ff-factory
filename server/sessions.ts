@@ -90,6 +90,8 @@ export interface QueuedSend {
   resumeOf?: { work: string; note: string };
   /** When its machine's daemon refused it at an agent cap (w3597, requeueRefused): held until a turn ends or CAP_REFUSED_HOLD_MS. */
   capRefusedAt?: string;
+  /** w11604: when its machine's daemon last refused it; kept when a turn's end clears capRefusedAt, since that turn may be on another computer. */
+  refusedAt?: string;
   /** It waits for its worker's process to restart on another person's Claude tokens (w1076, SessionManager.accountMove). */
   account?: boolean;
   /** It waits for its orchestrator's automatic compaction to finish (w1749, SessionManager.compactHold). */
@@ -2203,6 +2205,8 @@ export class SessionManager {
   poolWait?: (s: SessionHandle) => string | undefined;
   /** w3715: whether this worker's own work holds a bench ticket now (Agents.benchHeld): a drain takes its messages first. */
   benchHolder?: (s: SessionHandle) => boolean;
+  /** w11604: a reading of the ledger that answers how high a worker's open work ranks: a drain takes higher work's messages first. */
+  ranks?: () => (s: SessionHandle) => number;
   /**
    * Why a message to this orchestrator must wait for its automatic compaction (w1749: one runs, or a retry is owed), or
    * undefined. Set by AutoCompactor. Checked before anything else may start its process. `incoming`: a message sent now
@@ -2506,7 +2510,7 @@ export class SessionManager {
     if (this.queue.some((q) => q.uuid === m.uuid)) return m.uuid;
     const resumeOf = this.lastResumeOf.get(id);
     if (resumeOf) this.resumeRefused?.(resumeOf.work, id);
-    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString() };
+    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString(), refusedAt: new Date(now).toISOString() };
     for (const k of ['images', 'requestedBy', 'attachments'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
     // Ahead of any later message to it, so its messages keep their order.
     const at = this.queue.findIndex((x) => x.id === id);
@@ -2658,15 +2662,18 @@ export class SessionManager {
   /**
    * The queue in the order a drain takes it: a bench ticket's holder first (w3715: it finishes and lets its ticket go, not
    * behind workers its ticket holds back). It waits for a free slot like any other: no start goes over a limit (w10894).
+   * w11604: then by the priority of the worker's work, the oldest message first within one, so a place goes to the highest.
    */
   private holdersFirst() {
-    const holds = new Map<string, boolean>();
+    const rankOf = this.queue.length > 1 ? this.ranks?.() : undefined;
+    const rank = new Map<string, number>();
     for (const q of this.queue) {
-      if (holds.has(q.id)) continue;
+      if (rank.has(q.id)) continue;
       const s = this.sessions.get(q.id);
-      holds.set(q.id, !!s && !!this.benchHolder?.(s));
+      rank.set(q.id, s ? (this.benchHolder?.(s) ? Infinity : (rankOf?.(s) ?? 0)) : -Infinity);
     }
-    return [...this.queue.filter((q) => holds.get(q.id)), ...this.queue.filter((q) => !holds.get(q.id))];
+    const of = (q: QueuedSend) => rank.get(q.id)!;
+    return [...this.queue].sort((a, b) => (of(a) === of(b) ? 0 : of(b) - of(a)));
   }
 
   /** One round over the queue; it yields where a stretch ends (drainRun), and counts what went in drainPass.sent. */

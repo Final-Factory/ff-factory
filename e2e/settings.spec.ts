@@ -204,7 +204,8 @@ test('settings: after "Turn off" no notification is shown, by push or by the pag
   const resubscribed = page.waitForResponse((r) => r.url().endsWith('/api/push/subscribe') && r.ok());
   await page.getByRole('dialog').getByRole('button', { name: 'Turn on' }).click();
   await resubscribed;
-  expect(await page.evaluate(() => localStorage.getItem('ffsb.notify.off'))).toBeNull();
+  // The page clears the choice only after it has handled that response, so the response alone is too early to look.
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('ffsb.notify.off'))).toBeNull();
 });
 
 test('settings: a browser with no Web Push shows notices in the page until "Turn off" (w1660)', async ({ page, browserName }) => {

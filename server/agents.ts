@@ -1235,6 +1235,10 @@ export class Agents {
     sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
+    sessions.ranks = () => {
+      const by = workByWorker(this.store.openWork.values());
+      return (s) => rankOf(topPriority(this.openWorkOf(s.info, by).map((w) => w.priority ?? 'normal')) ?? 'normal');
+    };
     // The coordinators' routine turns on the routine model, a person's on their own (w1158, server/turnModel.ts).
     // w8628: a person's default model (Settings, "Claude pool") forces their orchestrator's every turn; the dispatcher stays on Auto.
     // w9100: a coordinator's turns follow its Chat (or the dispatcher's) list when that picks a Claude model off Auto.
@@ -1356,6 +1360,13 @@ export class Agents {
       },
       queued: (id) => sessions.hasQueued(id),
       agentsFull: (m, coming) => machines.capFull(m, true, coming),
+      waiting: () => sessions.queued().flatMap((q) => {
+        const info = sessions.sessions.get(q.id)?.info;
+        return info ? [{ info, ...(q.refusedAt ? { refusedAt: Date.parse(q.refusedAt) } : {}) }] : [];
+      }),
+      startPending: (id) => machines.startPending(id),
+      // A worker sent to clear that computer's disk is not held for the space it is to free.
+      disk: (info, id) => (this.openWorkOf(info).some((w) => w.diskCleanup) ? undefined : machines.diskRoom(id)),
       queuedSince: (id) => Date.parse(sessions.queued().find((q) => q.id === id)?.at ?? '') || undefined,
       stopLive: (id, why, folder) => {
         const h = sessions.sessions.get(id);
@@ -1433,7 +1444,10 @@ export class Agents {
     machines.workersLived = (id, sids) => void this.orchestrators.workersLived(id, sids);
     // w5942: a daemon's refusal at its agent cap keeps room moves off that computer a while (resumeMove.ts MoveGuard).
     machines.capRefused = (id, why) => this.moveGuard.noteRefusal(id, why, Date.now());
-    machines.capStarted = (id) => this.moveGuard.startedOn(id);
+    machines.capStarted = (id) => {
+      this.moveGuard.startedOn(id);
+      if (this.placeAgain.startTaken(id)) setImmediate(() => sessions.drainSliced());
+    };
     // w5950: config movedAwayWorkers "on": moved-away workers stopped or not resumed, when a started new worker holds their work.
     machines.enforceMovedAway = (id, sids, how) => this.enforceMovedAway(id, sids, how);
     // w2884: a worker whose agent host died mid-turn, resumed by Machines: said on its requests' logs.

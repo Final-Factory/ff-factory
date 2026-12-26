@@ -56,6 +56,11 @@ export const RELEASE_AFTER_MS = 30 * 60_000;
  */
 export const LIVE_HOLD_MS = 12 * 60 * 60_000;
 
+/** w11604: a new light folder's slot caches where the disk has no block clone (biscuit, 2026-12-26: 2.40 GB each), rounded up. */
+export const LIGHT_FOLDER_GB = 3;
+/** w11604: how long a refused start holds new light folders back: the queue sends it again each minute, so one older than this waits for something else. */
+export const REFUSED_START_MS = 3 * 60_000;
+
 /** A sandbox a placement failed in is not tried again for this long (another is tried first). */
 export const RETRY_FAILED_MS = 10 * 60_000;
 /** w11587: how long a worker refused its light folder waits after a new one could not be made. */
@@ -581,6 +586,12 @@ export interface PlaceAgainDeps {
   queuedSince?: (id: string) => number | undefined;
   /** w10897: why no agent may start a turn on the computer now (its agent limit), or undefined: no folder is made for one that could not start in it. */
   agentsFull?: (m: Machine, coming: number) => string | undefined;
+  /** w11604: the workers with a message in the send queue; `refusedAt`: when their computer's daemon last refused that start (ms). */
+  waiting?: () => Iterable<{ info: SessionInfo; refusedAt?: number }>;
+  /** w11604: whether a start sent to the computer has no report from its daemon yet. */
+  startPending?: (machineId: string) => boolean;
+  /** w11604: the computer's free disk and its warning line (Machines.diskRoom) for a new light folder of this worker's; undefined: not known, or not asked of it. */
+  disk?: (info: SessionInfo, machineId: string) => { freeBytes: number; warnGB: number } | undefined;
   /** w10659: delete the light folder of workers with open work; the daemon also refuses what a new clone would lack. Its answer lists what the folder held. */
   retireLight?: (machineId: string, id: string, loose?: { session: string; mode: 'warn' | 'on' }) => Promise<string>;
   /** Run the release pass again soon (a worker was just stopped to release its sandbox: w890 frees it within a minute of its turn's end). */
@@ -1972,9 +1983,8 @@ export class PlaceAgain {
       // w10897: made only once it can start in it; made before, it stood empty while the message waited for an agent place.
       // Those whose folder is being made take a place each. Not worded as capFull's own hold: that one (ROOM_WAIT) lets a worker
       // move to another computer, judged by its old sandbox's branch, and its work is in its own clones, not there.
-      const coming = [...this.placing.values()].filter((p) => p.machine === m.id && p.sandbox === NEW_LIGHT).length;
-      const full = this.d.agentsFull?.(m, coming);
-      if (full) return `waiting for an agent place before its light agent folder is made: ${full}`;
+      const full = this.noNewLight(info, m);
+      if (full) return full;
       // w11587: each try is an answer from its daemon, and the queue asks again as soon as one ends.
       if (r.refused && this.now() - (this.failed.get(`${info.id}/${NEW_LIGHT}`) ?? -Infinity) < REFUSED_RETRY_MS) return `no light agent folder could be made for it on ${m.id} just now (its own, ${r.sandbox}, was refused: ${r.why}); tried again within a minute or two`;
       void this.toLight(info, m);
@@ -2003,6 +2013,46 @@ export class PlaceAgain {
     this.d.report?.(`[machines] ${info.id} "${info.title}" resumes ${where}: it had released its sandbox (${r.why}).`);
     console.log(`place again: ${info.id} placed ${where}`);
     return undefined;
+  }
+
+  /**
+   * w11604: why no new light folder is made for `info` on `m` now, or undefined. The portal's own count is not enough: on
+   * 2026-12-26 a hold was lifted on biscuit, whose daemon refused each start at the limit of every project together, and since
+   * a refused worker is not mid-turn its place read as free again: 23 folders, 2.40 GB of caches each, for 5 places. So:
+   * - a worker that waits in a folder made for this resume takes a place, as one whose folder is being made does;
+   * - folders are made one at a time: the next once the daemon has taken the last start or refused it;
+   * - after a refusal, none until that worker is in (a project's portal does not count the others' agents, so only this tells it);
+   * - the folder must fit above the computer's disk warning line. A worker whose own folder stands is never asked.
+   */
+  private noNewLight(info: SessionInfo, m: Machine): string | undefined {
+    const wait = (why: string) => `waiting for an agent place before its light agent folder is made: ${why}`;
+    const making = [...this.placing.values()].filter((p) => p.machine === m.id && p.sandbox === NEW_LIGHT).length;
+    const unstarted = new Set<string>();
+    let refused: string | undefined;
+    for (const { info: s, refusedAt } of this.d.waiting?.() ?? []) {
+      // One released again needs a folder itself, so it holds none and must not hold another up.
+      if (s.id === info.id || s.machineId !== m.id || s.placeReleased || this.d.isLive(s.id)) continue;
+      if (s.lightMadeAtTurn === s.turns) unstarted.add(s.id);
+      if (refusedAt !== undefined && this.now() - refusedAt < REFUSED_START_MS) refused ??= s.id;
+    }
+    const full = this.d.agentsFull?.(m, making + unstarted.size);
+    if (full) return wait(full);
+    if (refused) return wait(`${m.id} refused to start ${refused} a moment ago, which goes first`);
+    if (making || this.d.startPending?.(m.id)) {
+      this.awaitStart.add(m.id);
+      return wait(`another agent is starting on ${m.id}, and folders are made one at a time`);
+    }
+    const disk = this.d.disk?.(info, m.id);
+    if (disk && disk.freeBytes < (disk.warnGB + LIGHT_FOLDER_GB) * 1024 ** 3)
+      return `waiting for disk space before its light agent folder is made: ${m.id} has ${(disk.freeBytes / 1024 ** 3).toFixed(1)} GB free, and a new folder needs ${LIGHT_FOLDER_GB} GB above its warning line of ${disk.warnGB} GB`;
+    return undefined;
+  }
+
+  /** w11604: computers where a new light folder waits for another agent's start to be reported (noNewLight). */
+  private readonly awaitStart = new Set<string>();
+  /** w11604: `machineId`'s daemon took a start: whether a worker waits for that, so the send queue is to be asked again. */
+  startTaken(machineId: string): boolean {
+    return this.awaitStart.delete(machineId);
   }
 
   /**
@@ -2043,6 +2093,7 @@ export class PlaceAgain {
       for (const x of fresh.sandboxes ?? []) x.sessionIds = x.id === sb.id ? [...x.sessionIds.filter((i) => i !== info.id), info.id] : x.sessionIds.filter((i) => i !== info.id);
       this.d.saveMachine(fresh);
       if (r.retired) info.lightRetiredAt = r.at;
+      info.lightMadeAtTurn = info.turns;
       delete info.placeReleased;
       backFrom(info, this.now());
       this.d.save(info);

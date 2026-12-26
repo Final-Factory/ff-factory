@@ -426,6 +426,68 @@ computer('the reserve', { limit: 3 }, async (r, sub) => {
   });
 });
 
+// ---------------------------------------------------------------- a lifted hold and light folders (w11604)
+
+const lightFolders = (r: Rig) => {
+  const dir = path.join(r.root, 'sandboxes', 'agent-work');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((d) => /^agent\d+$/.test(d)) : [];
+};
+/** `n` stopped workers of `side` that gave their light folders up, each with a message waiting for `side`'s held computer. */
+async function heldWorkers(r: Rig, side: Side, n: number): Promise<Worker[]> {
+  const p = r.portal(side);
+  const m = p.store.machines.get('mx')!;
+  p.store.putMachine({ ...m, drain: { words: 'hold it for agents', who: 'lothsahn', by: 'the test', at: new Date().toISOString(), resumes: 'running', scope: 'agents' } } as unknown as typeof m);
+  r.placeAgain(side);
+  const all: Worker[] = [];
+  for (let i = 0; i < n; i++) {
+    const w = await r.worker(side, { start: false });
+    Object.assign(r.info(w), { kind: 'worker', status: 'stopped', turns: 1, machineSandbox: `agent${50 + i}`, placeReleased: { at: new Date().toISOString(), sandbox: `agent${50 + i}`, branch: '', why: 'it waited' } });
+    p.sessions.send(w.id, 'long task', 'system');
+    all.push(w);
+  }
+  return all;
+}
+/** The hold's end, then the send queue's rounds until `n` of the workers run and three more rounds change nothing. */
+async function lift(r: Rig, side: Side, workers: Worker[], n: number): Promise<void> {
+  const p = r.portal(side);
+  const m = p.store.machines.get('mx')!;
+  p.store.putMachine({ ...m, drain: undefined } as typeof m);
+  const running = () => workers.filter((w) => r.info(w).status === 'running').length;
+  // Each round is past the hold a refused start has, as the queue's later passes are.
+  let round = 0;
+  const pass = () => p.sessions.drain(Date.now() + ++round * (CAP_REFUSED_HOLD_MS + 1000));
+  pass();
+  await until(`${n} of ${side}'s workers mid-turn`, () => {
+    if (running() < n) pass();
+    return running() >= n;
+  }, () => ` (${running()} run; ${workers.map((w) => r.queuedWhy(w) ?? 'sent').join(' | ')})${r.tail(side)}`);
+  for (let i = 0; i < 3; i++) {
+    pass();
+    // The daemon's own answer to a further message comes after its answers to the starts of this round.
+    await r.look(side);
+    await until('no folder being made and no start unanswered', () => !p.mm.startPending('mx') && !workers.some((w) => /^being placed/.test(r.queuedWhy(w) ?? '')));
+  }
+  assert.equal(running(), n);
+}
+computer('a lifted hold', { limit: 3 }, async (r, sub) => {
+  await sub('8 stopped workers of the main portal and 3 places: 3 folders, one for each that runs', async () => {
+    const all = await heldWorkers(r, 'hub', 8);
+    assert.deepEqual(lightFolders(r), [], 'none while it is held');
+    await lift(r, 'hub', all, 3);
+    assert.equal(lightFolders(r).length, 3);
+  });
+});
+computer('a lifted hold with the other portal\'s workers there', { limit: 3 }, async (r, sub) => {
+  await r.connect(3);
+  await sub("8 stopped workers of the second portal, 3 places and 2 of them the main portal's: no more folders than places", async () => {
+    for (let i = 0; i < 2; i++) await r.running(await r.worker('hub', { long: true }));
+    const all = await heldWorkers(r, 'cell', 8);
+    await lift(r, 'cell', all, 1);
+    // Its portal cannot see the main portal's two: it learns of them by one refused start, whose folder stays for that worker.
+    assert.ok(lightFolders(r).length <= 2, `${lightFolders(r).join(', ')}`);
+  });
+});
+
 // ---------------------------------------------------------------- holds and settings, from the first moment
 
 computer('a paused computer', { limit: 6 }, async (r, sub) => {
