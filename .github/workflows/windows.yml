@@ -99,6 +99,7 @@ on:
       - 'server/w10337PausedClones.test.ts'
       - 'machine/pausedClones.ts'
       - 'machine/moveRescue.ts'
+      - 'machine/ownPush.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'
       - 'server/copyTree.test.ts'

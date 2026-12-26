@@ -1345,7 +1345,8 @@ moves them, `warn` (or a value it does not know) only logs `clean-up: would set 
 **What is left of a closed worker's temp folder is packed, then goes (w11194).** The rules above push a clone's work to rescue branches
 and delete what is safe. What they cannot push stayed for good: a repository with no GitHub remote, submodules, a sparse checkout, a
 clone whose lender is gone (28 folders on LothDesktop on 2026-12-26). When nothing wrote to such an `ffa-*` folder for 48 hours (24 while
-the disk is low), a pass saves all of it as one archive, `<root>/backups/closed-temp/<folder>-<time>.tar.gz`, reads that back and compares
+the disk is low), a pass saves all of it as one archive, `<root>/backups/closed-temp/<folder>-<time>.tar.gz` (on a project's daemon with
+`childFenceMode` `on`: `<root>/tmp-daemon/closed-temp/`, which no run can read; docs/multi-project.md 3.2), reads that back and compares
 every file, looks at the folder again before and after its rename, and only then deletes it (`machine/closedTempPack.ts`, every OS).
 **To get it back:** `tar -xzf <archive> -C <folder>`, where `<folder>` is the one it was in (`<root>/tmp` for most; the log line of its removal names it).
 On Windows do it in Git Bash and write the archive as `/f/ffw/backups/...`, since tar takes `F:` for another computer. Not kept: file owners, access lists and extended attributes, hard links as such, Windows' extra streams, and where a junction to a folder that is gone led. A folder stays, with its reason in the log, when a process names it, its
