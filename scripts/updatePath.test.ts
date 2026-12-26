@@ -54,7 +54,7 @@ function cloneTarget(args: string[]): string | undefined {
 /**
  * w6141: the hosted runner sometimes cannot reach github.com at all (run 45864772073, macos-latest: "Failed to connect to
  * github.com port 443 after 10679 ms: Couldn't connect to server" on the first clone). These tests check the update path,
- * not the runner's network, so a leg that reaches GitHub is run again, up to twice after a short pause, when and only when
+ * not the runner's network, so a leg that reaches GitHub is run again after a pause (how often: pausesFor), when and only when
  * git says it never connected or GitHub stalled/dropped the transfer. Every other failure (a refusal, a missing ref, a
  * fence error, or a full command timeout) stays fatal on its first try.
  */
@@ -73,40 +73,72 @@ const connectFailure = (text: string) =>
   !/\(stopped after \d+ s\)/i.test(text) &&
   /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host|expected flush after ref listing|Operation too slow|early EOF|unexpected disconnect while reading sideband packet|RPC failed; curl (?:18|56|92)\b|the remote end hung up unexpectedly/i.test(text);
 const RETRY_PAUSES_MS = [5_000, 15_000];
+/**
+ * w11592: a hosted Mac lost its network for over 80 s (run 51994008795: "Couldn't connect to server" at 19:04:00Z, then
+ * "Could not resolve host" until 19:05:21Z; the next test cloned from github.com seconds later), longer than the two pauses
+ * above. A leg that never reached GitHub at all waits such an outage out; a stalled, dropped or refused transfer keeps two.
+ */
+const OUTAGE_PAUSES_MS = [5_000, 15_000, 30_000, 60_000];
+const neverConnected = (text: string) => /Failed to connect to|Couldn't connect to server|Could not connect to server|Could not resolve host/i.test(text);
+const pausesFor = (text: string) => (neverConnected(text) ? OUTAGE_PAUSES_MS : RETRY_PAUSES_MS);
+type Pauses = number[] | ((text: string) => number[]);
+const pausesOf = (p: Pauses, text: string) => (typeof p === 'function' ? p(text) : p);
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Run an exec-style leg ({ code, stderr }) again after a pause while it failed on a transient GitHub network error. */
 async function retryExec<R extends { code: number; stderr: string }>(
   run: () => Promise<R>,
-  pauses = RETRY_PAUSES_MS,
+  pauses: Pauses = pausesFor,
   onRetry?: () => void,
 ): Promise<R> {
   for (let i = 0; ; i++) {
     const r = await run();
-    if (r.code === 0 || i >= pauses.length || !connectFailure(r.stderr)) return r;
-    console.log(`w6141: git could not reach GitHub (${r.stderr.trim()}); trying again in ${pauses[i] / 1000} s`);
-    await pause(pauses[i]);
+    const waits = pausesOf(pauses, r.stderr);
+    if (r.code === 0 || i >= waits.length || !connectFailure(r.stderr)) return r;
+    console.log(`w6141: git could not reach GitHub (${r.stderr.trim()}); trying again in ${waits[i] / 1000} s`);
+    await pause(waits[i]);
     onRetry?.();
   }
 }
 
 /** Run a leg that throws (a sync or async call) again after a pause while it threw a transient GitHub network error. */
-async function retryThrow<T>(run: () => T | Promise<T>, pauses = RETRY_PAUSES_MS, onRetry?: () => void): Promise<T> {
+async function retryThrow<T>(run: () => T | Promise<T>, pauses: Pauses = pausesFor, onRetry?: () => void): Promise<T> {
   for (let i = 0; ; i++) {
     try {
       return await run();
     } catch (e) {
       const err = e as Error & { stderr?: unknown };
       const text = `${err?.message ?? e}\n${err?.stderr ?? ''}`;
-      if (i >= pauses.length || !connectFailure(text)) throw e;
-      console.log(`w6141: git could not reach GitHub (${text.trim()}); trying again in ${pauses[i] / 1000} s`);
-      await pause(pauses[i]);
+      const waits = pausesOf(pauses, text);
+      if (i >= waits.length || !connectFailure(text)) throw e;
+      console.log(`w6141: git could not reach GitHub (${text.trim()}); trying again in ${waits[i] / 1000} s`);
+      await pause(waits[i]);
       onRetry?.();
     }
   }
 }
 
-test('w6141: only a connect failure is retried, at most twice; every other failure is fatal on its first try', async () => {
+test('w11592: a leg that never reached GitHub waits out an outage of over 80 s; a stalled or refused transfer keeps two retries', async () => {
+  const lost = "fatal: unable to access 'https://github.com/x.git/': Could not resolve host: github.com";
+  const quick = (text: string) => pausesFor(text).map(() => 0);
+  const tries = async (text: string) => {
+    let n = 0;
+    const r = await retryExec(async () => (n++, { code: 128, stderr: text }), quick);
+    assert.equal(r.code, 128, 'a network that never comes back still fails the leg');
+    return n;
+  };
+  assert.equal(await tries(lost), 5);
+  assert.equal(await tries('fatal: early EOF'), 3);
+  assert.equal(await tries('fatal: expected flush after ref listing'), 3);
+  assert.equal(await tries('The requested URL returned error: 403'), 1);
+  assert.ok(pausesFor(lost).reduce((a, b) => a + b, 0) > 81_000, 'longer than the outage measured');
+
+  let n = 0;
+  const back = await retryThrow(() => { if (++n < 5) throw new Error(lost); return 'ok'; }, quick);
+  assert.equal(back, 'ok');
+});
+
+test('w6141: only a connect failure is retried, no more often than its pauses; every other failure is fatal on its first try', async () => {
   for (const t of [
     "fatal: unable to access 'https://github.com/Final-Factory/ff-factory.git/': Failed to connect to github.com port 443 after 10679 ms: Couldn't connect to server",
     "fatal: unable to access 'https://github.com/Final-Factory/ff-factory.git/': Could not resolve host: github.com",
@@ -245,7 +277,7 @@ test('w5573: the installer clones and fetches ff-factory, and the daemon self-up
     const clone = path.join(dir, 'ff-factory');
     const c = await retryExec(
       () => exec('git', [...anon, ...lowSpeed, 'clone', '--quiet', '--branch', 'main', FF, clone], { env, timeoutMs: 5 * 60_000 }),
-      RETRY_PAUSES_MS,
+      pausesFor,
       () => cleanDir(clone),
     );
     assert.equal(c.code, 0, `clone: ${c.stderr}`);
@@ -285,7 +317,7 @@ test('w5573: worker.ts tools clones, then fast-forwards, the tools checkout and 
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
         if (cmd === 'git') {
           const target = cloneTarget(args);
-          return retryExec(() => exec(cmd, args, o), RETRY_PAUSES_MS, target ? () => cleanDir(target) : undefined);
+          return retryExec(() => exec(cmd, args, o), pausesFor, target ? () => cleanDir(target) : undefined);
         }
         const cwd = o.cwd ?? '';
         runs.push({ cwd, script: fs.existsSync(path.join(cwd, 'registerAgents.sh')) });
@@ -342,7 +374,7 @@ test("w5597: an old-layout machine publishes from the new checkout; hooks and sc
     fs.mkdirSync(path.dirname(legacy), { recursive: true });
     await retryThrow(
       () => gitExecFileSync([...lowSpeed, 'clone', '--quiet', '--depth', '1', '--branch', BRANCH, AGENTS_REPO_URL, legacy], { env, windowsHide: true, stdio: 'pipe' }),
-      RETRY_PAUSES_MS,
+      pausesFor,
       () => cleanDir(legacy),
     );
     plant(path.join(legacy, '.git'));
@@ -355,7 +387,7 @@ test("w5597: an old-layout machine publishes from the new checkout; hooks and sc
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
         if (cmd === 'git') {
           const target = cloneTarget(args);
-          return retryExec(() => exec(cmd, args, o), RETRY_PAUSES_MS, target ? () => cleanDir(target) : undefined);
+          return retryExec(() => exec(cmd, args, o), pausesFor, target ? () => cleanDir(target) : undefined);
         }
         const cwd = o.cwd ?? '';
         runs.push(cwd);
