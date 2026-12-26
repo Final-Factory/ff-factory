@@ -201,10 +201,10 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
-    allowed: ['dry-run', 'rehearse-rollback', 'status', 'help'],
-    changes: ['apply', 'rollback'],
-    ops: ['apply', 'rollback'],
-    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'status', 'help'],
+    changes: ['apply', 'rollback', 'restore-reports'],
+    ops: ['apply', 'rollback', 'restore-reports'],
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },

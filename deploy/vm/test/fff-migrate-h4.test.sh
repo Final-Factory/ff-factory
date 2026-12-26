@@ -163,6 +163,10 @@ case "${1:-}" in
     mv "$hub/config/.config.json.tmp" "$hub/config/config.json"
     printf 'split\n' >"$hub/data/h4-final-factory-cell.md"
     ;;
+  server/h4Reports.ts)
+    [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
+    echo '{"toRestore": 3}'
+    ;;
   server/vaultCli.ts)
     file=${*: -1}
     [ -z "${FAKE_VERIFY_FAIL:-}" ] || { echo "fake vault verify failed" >&2; exit 1; }
@@ -394,6 +398,28 @@ matches -E -- "--join $W/srv/fff/.h4-dryrun\.[^ ]*/hub $W/srv/fff/.h4-dryrun\.[^
 if out=$(FAKE_JOIN_FAIL=copy h4 rehearse-rollback); then fail "rehearse-rollback passed though the join refused"; fi
 printf '%s\n' "$out" | matches -F "work.json cannot be read" || fail "rehearse-rollback does not say why: $out"
 echo "ok: rehearse-rollback joins copies, stops nothing, leaves nothing and says why when the join refuses"
+
+# check-reports and restore-reports (w11551): beside the running portals.
+: >"$W/sc.log"
+: >"$W/node.log"
+out=$(h4 check-reports) || fail "check-reports failed: $out"
+printf '%s\n' "$out" | matches -F '"toRestore": 3' || fail "check-reports prints no counts: $out"
+! matches -F -- --apply "$W/node.log" || fail "check-reports restored"
+for bad in 'check-reports x' 'restore-reports' 'restore-reports --by' 'restore-reports --by ben x'; do
+  # shellcheck disable=SC2086 # the words are the arguments
+  if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
+done
+for f in migrate-h4.mutating migrate-h4.request; do
+  touch "$W/srv/fff/data/$f"
+  if out=$(h4 restore-reports --by lothsahn); then fail "restore-reports ran beside $f"; fi
+  rm -f "$W/srv/fff/data/$f"
+done
+! matches -F -- --apply "$W/node.log" || fail "a refused restore-reports restored"
+out=$(h4 restore-reports --by lothsahn) || fail "restore-reports failed: $out"
+matches -F -- "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply" "$W/node.log" || fail "restore-reports did not restore: $(cat "$W/node.log")"
+printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-reports does not say who asked: $out"
+! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the reports commands touched a service: $(cat "$W/sc.log")"
+echo "ok: check-reports only counts; restore-reports needs a name, waits for no migration to be pending, and stops nothing"
 
 # A rollback whose join refuses on the copies stops nothing.
 h4 rollback --no-wait --by ben >/dev/null || fail "refused rollback: request failed"

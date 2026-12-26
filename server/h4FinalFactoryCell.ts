@@ -15,6 +15,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { namesPortal } from '../shared/portalWork.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
@@ -189,6 +190,24 @@ export function listDirs(dir: string): string[] {
     .filter((e) => e.isDirectory())
     .map((e) => e.name)
     .sort();
+}
+
+/** What decides a report's side, as server/reports.ts writes it to reports/r<N>/report.json. */
+export interface ReportFileRaw {
+  id?: string;
+  workId?: string;
+  workTitle?: string;
+  createdAt?: string;
+  history?: { n: number; at: string }[];
+}
+
+export const readReportFile = (reportDir: string) => readJson<ReportFileRaw>(path.join(reportDir, 'report.json'));
+
+/** A report goes with its request; when the ledger no longer keeps that one (server/work.ts pruneIds), its title decides. */
+export function reportSide(f: ReportFileRaw | undefined, hubWorkIds: ReadonlySet<string>, ffWorkIds: ReadonlySet<string>): 'hub' | 'ff' {
+  if (f?.workId && hubWorkIds.has(f.workId)) return 'hub';
+  if (!f?.workId || ffWorkIds.has(f.workId)) return 'ff';
+  return namesPortal(f.workTitle ?? '') ? 'hub' : 'ff';
 }
 
 /** Deterministic session ownership rule (r441 PR 7 table). */
@@ -433,14 +452,13 @@ export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
     else ffWakes[sid] = w;
   }
 
-  // Reports partition by workId in meta.json
+  // Reports go with their request
   const reportsDir = path.join(hubData, 'reports');
   const hubReportIds: string[] = [];
   const ffReportIds: string[] = [];
   for (const rId of listDirs(reportsDir)) {
     if (!/^r\d+$/.test(rId)) continue;
-    const meta = readJson<{ request?: string }>(path.join(reportsDir, rId, 'meta.json'));
-    if (meta?.request && hubWorkIds.has(meta.request)) hubReportIds.push(rId);
+    if (reportSide(readReportFile(path.join(reportsDir, rId)), hubWorkIds, ffWorkIds) === 'hub') hubReportIds.push(rId);
     else ffReportIds.push(rId);
   }
 

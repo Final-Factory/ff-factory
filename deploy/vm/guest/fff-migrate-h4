@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7; made safe to retry by w9964): root VM wrapper for the Final Factory ->
-# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|help> [options]`.
+# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 #                          [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
@@ -29,6 +29,11 @@
 #       Safe on a live portal (w11547): copies the hub's and the cell's data into a scratch folder (writes capped like the
 #       dry run's), runs the rollback's join there, verifies the joined vault, and prints the counts, the request and
 #       report ids both sides gave out with their new ids, and why it would refuse. Never contents. Removes the copies.
+#   fff-migrate-h4 check-reports
+#   fff-migrate-h4 restore-reports --by LOGIN
+#       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.
+#       check-reports counts them and writes nothing; restore-reports copies them back, never over a report the hub has,
+#       and leaves the cell's copies. The portal shows them after its next start.
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
@@ -755,6 +760,28 @@ measure_downtime() {
   rm -f "$snar0"
 }
 
+# cmd_reports check|restore (w11551): the main portal's own reports, which the split left in the cell.
+cmd_reports() {
+  local what=$1 by=""
+  shift
+  if [ "$what" = restore ]; then
+    [ $# -eq 2 ] && [ "$1" = --by ] && [[ $2 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "restore-reports --by LOGIN"
+    by=$2
+  else
+    [ $# -eq 0 ] || die "check-reports takes no options"
+  fi
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): restore the reports after it"
+  if [ "$what" = check ]; then
+    (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT")
+    log "check-reports: nothing was written"
+    return 0
+  fi
+  log "restore-reports: by $by"
+  (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
+  log "restore-reports: done; the portal shows them after its next start (every deploy starts it)"
+}
+
 cmd_status() {
   [ $# -eq 0 ] || die "status takes no options"
   echo "service: $(unit_get fff-migrate-h4.service ActiveState) (result=$(unit_get fff-migrate-h4.service Result))"
@@ -1266,6 +1293,8 @@ case "${1:-help}" in
   apply) shift; cmd_apply "$@" ;;
   rehearse-rollback) shift; cmd_rehearse_rollback "$@" ;;
   rollback) shift; cmd_rollback "$@" ;;
+  check-reports) shift; cmd_reports check "$@" ;;
+  restore-reports) shift; cmd_reports restore "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
   after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;

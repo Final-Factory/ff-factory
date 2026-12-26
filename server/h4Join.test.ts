@@ -246,6 +246,19 @@ describe('w11547: joining the hub and the Final Factory cell again', () => {
     for (const secret of ['cell new', 'hub new', 'cell-secret', 'hub-secret', 'steam-secret']) assert.ok(!said.includes(secret), 'the report never holds contents');
   });
 
+  it('a report copied back from the cell (w11551) stays one report', () => {
+    const r9 = { id: 'r9', workId: 'w90', title: 'back', createdAt: '2026-12-01T00:00:00Z', history: [{ n: 1, at: '2026-12-01T00:00:00Z' }] };
+    for (const root of [hub, cell]) {
+      put(root, 'data/reports/r9/report.json', r9);
+      put(root, 'data/reports/r9/rev-1.md', 'Text.\n');
+      put(root, 'data/reports/seq.json', { seq: 9 });
+    }
+    const r = joinH4Cell(hub, cell);
+    assert.deepEqual(r.renumbered.reports, []);
+    assert.deepEqual(fs.readdirSync(path.join(hub, 'data/reports')).sort(), ['r9', 'seq.json']);
+    assert.deepEqual(get(hub, 'data/reports/r9/report.json'), r9);
+  });
+
   it('two vault entries added under one name both stay, and a value both sides hold stays once', () => {
     vaultAt(hub).add({ name: 'tok', kind: 'env', env: 'A_TOKEN', value: 'value-one', owner: 'ben' });
     vaultAt(cell).add({ name: 'tok', kind: 'env', env: 'A_TOKEN', value: 'value-two', owner: 'ben' });
