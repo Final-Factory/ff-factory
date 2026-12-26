@@ -23,6 +23,8 @@ export const AGENT_GIT = {
 export const agentGitDir = (root: string) => path.join(root, 'tools', 'git');
 export const agentGitBash = (root: string) => path.join(agentGitDir(root), 'bin', 'bash.exe');
 const gitExe = (dir: string) => path.join(dir, 'cmd', 'git.exe');
+/** The git.exe of an agents' Git folder (agentGitPathDir). */
+export const gitExePath = gitExe;
 
 type Ran = { code: number | null; stdout: string; stderr: string };
 export interface AgentGitDeps {

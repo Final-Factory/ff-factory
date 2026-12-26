@@ -4,6 +4,7 @@
 // grant, its API key, or the machine-link rule), strips every header a client could forge an identity with, signs who the
 // request is for (server/cellIdentity.ts), and owns every header of the answer. `/internal` and `/provider` are never
 // passed on. With no cells in projects.json nothing here ever answers a request: every route the hub had answers as before.
+import { checkCellProvider, type CellProviderReport } from './cellProvider.ts';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -919,7 +920,7 @@ export class CellProxy {
   /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
   onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
-  private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
+  private readonly badges = new Map<string, { at: number; counts: Record<string, number>; provider?: CellProviderReport }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
   private readonly downs = new Map<string, number>();
   /** w11540: whether each cell answered its last badge poll (any answer but a 502 to 504 in front of it). */
@@ -1053,9 +1054,10 @@ export class CellProxy {
         this.badges.delete(cell.id);
         return `POST /internal/badge failed (${r.status || 'unreachable'})`;
       }
-      const counts = checkBadgeAnswer(parsed(r.body));
+      const answer = parsed(r.body);
+      const counts = checkBadgeAnswer(answer);
       if (typeof counts === 'string') return `POST /internal/badge: a bad answer: ${counts}`;
-      this.badges.set(cell.id, { at: this.now(), counts });
+      this.badges.set(cell.id, { at: this.now(), counts, provider: checkCellProvider((answer as { provider?: unknown }).provider) });
       return undefined;
     });
   }
@@ -1090,6 +1092,12 @@ export class CellProxy {
     const b = this.badges.get(id);
     if (!b || this.now() - b.at > BADGE_MAX_AGE_MS) return undefined;
     return b.counts[user.toLowerCase()] ?? 0;
+  }
+
+  /** w11558: FFBox as the cell `id` last said it; undefined when it has not said lately, or cannot (an older release). */
+  providerOf(id: string): CellProviderReport | undefined {
+    const b = this.badges.get(id);
+    return b && this.now() - b.at <= BADGE_MAX_AGE_MS ? b.provider : undefined;
   }
 
   /**

@@ -442,7 +442,8 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help | rehearse-rollback | check-reports)
+      status | help | rehearse-rollback | check-reports | check-files)
+        if [ "$2" = check-files ] && [ $# -eq 3 ] && [ "$3" = --missing ]; then exec "$FFFCTL" migrate-h4 check-files --missing; fi
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -488,7 +489,12 @@ case "${1:-help}" in
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 restore-reports --by ben|lothsahn"
         exec "$FFFCTL" migrate-h4 restore-reports --by "$4"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn" ;;
+      copy-files | undo-copy-files)
+        # w11564: adds Final Factory's chat pictures and attachments to its cell, or takes those copies back; stops nothing.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 "$2" --by "$4"
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

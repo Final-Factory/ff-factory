@@ -48,6 +48,9 @@ export interface AttachmentRecord extends AttachmentRef {
   lastUsedAt: string;
 }
 
+/** The worker session that published it: its own field, or what an older record's source says. */
+export const sourceSession = (r: Pick<AttachmentRecord, 'session' | 'source'>): string | undefined => r.session || r.source?.match(/^worker\b.*\(([^\s()]+)/)?.[1];
+
 /** An upload in progress: its file grows in partial/ until it has `size` bytes. */
 interface PartialMeta {
   uploadId: string;
@@ -98,7 +101,19 @@ const PARTIAL_MAX_AGE_MS = 24 * 60 * 60_000;
 /** A machine may fetch an attachment for this long after the portal handed it one. */
 const GRANT_MS = 6 * 60 * 60_000;
 const UPLOAD_ID = /^[a-f0-9]{32}$/;
-const SHA256 = /^[a-f0-9]{64}$/;
+export const SHA256 = /^[a-f0-9]{64}$/;
+
+/**
+ * w11564: attachments another process left for this store (server/h4Files.ts): import/<name>/ with the files under their
+ * SHA-256 and IMPORT_LIST. The folder appears whole; one that starts with a dot is still being made.
+ */
+export const IMPORT_DIR = 'import';
+export const IMPORT_LIST = 'records.json';
+export interface AttachmentImport {
+  records?: AttachmentRecord[];
+  /** Records an earlier import brought, to drop again. */
+  forget?: string[];
+}
 
 const checkIndex: Check = (v) => (isObject(v) && Array.isArray(v.records) && v.records.every((r) => isObject(r) && typeof r.id === 'string' && typeof r.sha256 === 'string') ? undefined : 'not an attachment index');
 
@@ -115,6 +130,8 @@ export class AttachmentStore {
   private readonly records = new Map<string, AttachmentRecord>();
   /** Uploads with a chunk being written: one writer per upload. */
   private readonly writing = new Set<string>();
+  /** Imports whose records are in memory while index.json is written. */
+  private readonly importing = new Set<string>();
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
   private readonly grants = new Map<string, Map<string, number>>();
   /** w11377: attachment ids temporarily pinned while an in-flight clean-up delete relies on them (prune skips them). */
@@ -137,6 +154,60 @@ export class AttachmentStore {
     fs.mkdirSync(this.partialDir, { recursive: true });
     const saved = readJsonDurable<{ records: AttachmentRecord[] }>(this.indexFile, { check: checkIndex });
     for (const r of saved?.records ?? []) this.records.set(r.id, r);
+    void this.takeImports();
+  }
+
+  /**
+   * w11564: take in what import/ holds. A record this store has stays as it is; one whose file is not there whole is left
+   * out. The records are in memory before anything waits, so a prune never sees a file without its record; the folder goes
+   * once index.json names them on disk.
+   */
+  async takeImports(): Promise<{ added: number; forgotten: number }> {
+    const dir = path.join(this.root, IMPORT_DIR);
+    const done: string[] = [];
+    let [added, forgotten] = [0, 0];
+    for (const name of safeList(dir).sort()) {
+      const from = path.join(dir, name);
+      if (name.startsWith('.') || this.importing.has(name) || isLink(from)) continue;
+      try {
+        const list = JSON.parse(fs.readFileSync(path.join(from, IMPORT_LIST), 'utf8')) as AttachmentImport;
+        for (const id of list.forget ?? []) if (this.records.delete(id)) forgotten++;
+        for (const r of list.records ?? []) {
+          if (!ATTACHMENT_ID.test(r.id) || !SHA256.test(r.sha256)) continue;
+          const whole = (f: string) => {
+            const st = fs.lstatSync(f, { throwIfNoEntry: false });
+            return !!st?.isFile() && st.size === r.size;
+          };
+          const blob = this.blobPath(r.sha256);
+          if (!whole(blob) && whole(path.join(from, r.sha256))) {
+            fs.mkdirSync(path.dirname(blob), { recursive: true });
+            fs.renameSync(path.join(from, r.sha256), blob);
+          }
+          if (this.records.has(r.id)) continue;
+          if (!whole(blob)) {
+            console.warn(`attachments: import ${name}: ${r.id} has no whole file; left out`);
+            continue;
+          }
+          this.records.set(r.id, r);
+          added++;
+        }
+        done.push(name);
+      } catch (e) {
+        console.warn(`attachments: import ${name} could not be taken in: ${(e as Error).message}`);
+      }
+    }
+    if (!done.length) return { added, forgotten };
+    for (const name of done) this.importing.add(name);
+    try {
+      await this.writeIndex();
+      for (const name of done) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
+      console.log(`attachments: import: ${added} record(s) added, ${forgotten} dropped`);
+    } catch (e) {
+      console.warn(`attachments: import: could not save index: ${(e as Error).message}`);
+    } finally {
+      for (const name of done) this.importing.delete(name);
+    }
+    return { added, forgotten };
   }
 
   get settings(): AttachmentSettings {
@@ -359,11 +430,7 @@ export class AttachmentStore {
   publishedBy(sessionIds: Iterable<string>): AttachmentRecord[] {
     const ids = new Set([...sessionIds].map((x) => String(x).trim()).filter(Boolean));
     if (!ids.size) return [];
-    const bySource = (src: string | undefined) => {
-      const m = src?.match(/^worker\b.*\(([^\s()]+)/);
-      return !!m && ids.has(m[1]);
-    };
-    return [...this.records.values()].filter((r) => (r.session ? ids.has(r.session) : bySource(r.source))).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return [...this.records.values()].filter((r) => ids.has(sourceSession(r) ?? '')).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   /**
@@ -566,8 +633,12 @@ export class AttachmentStore {
     return path.join(this.partialDir, `${uploadId}.json`);
   }
 
+  private writeIndex(): Promise<void> {
+    return fileWrites.writeJson(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+  }
+
   private save(): Promise<void> {
-    return fileWrites.writeJson(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 }).catch((e: Error) => {
+    return this.writeIndex().catch((e: Error) => {
       console.warn('attachments: could not save index:', e.message);
     });
   }
@@ -653,23 +724,31 @@ export function publicRef(r: AttachmentRef): AttachmentRef {
   return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType, ...(r.publishedPlayer === true ? { publishedPlayer: true as const } : {}) };
 }
 
+export const INBOX_IGNORE = '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n';
+
+/** Where `ref`'s copy goes below `folder`; nothing is made. */
+export function inboxPlace(folder: string, ref: { id: string; name: string }): string {
+  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
+  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
+  return path.join(folder, INBOX_DIR, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
+}
+
 /**
  * Make `<folder>/Inbox/` (with its .gitignore of "*") and return where `ref`'s copy goes. Shared with the machine
  * daemon, which writes its copies itself.
  */
 export async function prepareInbox(folder: string, ref: { id: string; name: string }): Promise<string> {
-  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
-  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
-  const dir = path.join(folder, INBOX_DIR);
+  const dest = inboxPlace(folder, ref);
+  const dir = path.dirname(dest);
   await fs.promises.mkdir(dir, { recursive: true });
   // The agent can write in its folder, and this process may write where the agent may not (w11548): never through a link.
   // isLink: lstat alone calls a junction a Low worker made a plain folder on Windows.
   if (isLink(dir) || !(await fs.promises.lstat(dir)).isDirectory()) throw new Error(`${dir} is a link, not a folder: nothing was written there`);
   const ignore = path.join(dir, '.gitignore');
-  await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n', { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
+  await fs.promises.writeFile(ignore, INBOX_IGNORE, { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
     if (e.code !== 'EEXIST') throw e;
   });
-  return path.join(dir, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
+  return dest;
 }
 
 /**

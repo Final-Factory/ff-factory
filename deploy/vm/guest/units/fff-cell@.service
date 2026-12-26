@@ -17,6 +17,9 @@ UMask=0077
 Environment=FFSB_SUPERVISOR=systemd
 Environment=FFSB_CONFIG=/srv/fff/projects/%i/config/config.json
 Environment=NODE_ENV=production
+# Big freed buffers go back to the system at once: glibc otherwise raises these limits as it runs and keeps them (w11540;
+# docs/multi-project.md "Its memory").
+Environment=MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144
 Environment=HOME=/srv/fff/projects/%i/home
 # Its agents start as its own agents' account fff-%i-agent through its own socket (w8913 S2c; fff-cell create makes both),
 # or not at all: never as fff-%i, never through the hub's (server/agentAccount.ts, "no fallback"). No FFF_AGENT_SWITCH:

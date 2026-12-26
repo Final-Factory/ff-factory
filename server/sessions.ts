@@ -1615,7 +1615,7 @@ export class AgentSession implements SessionHandle {
    */
   private async resumeState(sid: string, file: string | undefined): Promise<MeterState | undefined> {
     if (this.meter.started) return undefined;
-    const saved = this.store.meters?.load(sid);
+    const saved = await this.store.meters?.load(sid);
     if (saved && !saved.baseCarried && (saved.base ?? 0) >= MIN_BASE) return saved;
     return (await rebuildMeterAsync(file)) ?? saved;
   }
@@ -1659,7 +1659,7 @@ export class AgentSession implements SessionHandle {
         // w5563: a transcript changed outside its process since it was sealed is not resumed: a fresh conversation starts.
         const gen = this.sealGen;
         const seals = this.store.seals;
-        const seal = seals?.load(sid);
+        const seal = await seals?.load(sid);
         clock.bytes = file ? await fileBytes(file) : undefined;
         let check = !seals || !gen ? undefined : file ? await checkSeal(file, seal) : seal ? { ok: false as const, why: 'its transcript is gone' } : undefined;
         t.push(`seal ${lap()}${check?.ok ? ` (${mb(check.hasher.size)})` : ''}`);

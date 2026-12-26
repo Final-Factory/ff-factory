@@ -9,7 +9,7 @@ import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, ty
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { isExplicitMedium } from './lowIntegrity.ts';
-import { FF_LANDLOCK } from './writeLock.ts';
+import { FF_LANDLOCK, LOCK_PYTHON } from './writeLock.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
@@ -888,7 +888,7 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
     const [c, ...a] = fencedArgv({ ...w.fence, readOff: true, extraWritable: [...(w.fence.extraWritable ?? []), dir] }, cmd, argv);
     return { cmd: c, argv: a };
   }
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
   return { cmd, argv };
 }
 
@@ -903,7 +903,7 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
  */
 export function uvSharedOnArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence; linuxLock?: string[] }, root: string, cmd: string, argv: string[], dir: string): { cmd: string; argv: string[] } {
   if (platform === 'darwin' && w.fence) return uvWriterArgv(platform, { fence: { ...w.fence, sharedLocked: undefined, sharedLockParents: undefined } }, cmd, argv, dir);
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', sharedCacheDir(root), '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', sharedCacheDir(root), '--', cmd, ...argv] };
   return { cmd, argv };
 }
 

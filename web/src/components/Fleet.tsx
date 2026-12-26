@@ -11,7 +11,7 @@ import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
 import { heavyWorkLine } from '../../../shared/workSettings.ts';
-import { agentView, fmtBytes, fmtRelative, lsGet, lsSet, machineSandboxGlance, navigate, unityLabel, unityTone, useNow, type Glance, type Route, type Tone } from '../util';
+import { agentView, fmtBytes, fmtRelative, lsGet, lsSet, machineSandboxGlance, navigate, providerOffWord, unityLabel, unityTone, useNow, type Glance, type Route, type Tone } from '../util';
 import { PAUSED_STATE } from '../../../shared/availability.ts';
 import { AttentionButton, DrawerButton } from './ShellButtons';
 import { describe, gpuPct, level, ramLvl, ramPct, type Lvl } from './SystemMeters';
@@ -702,7 +702,7 @@ function ProviderGroup({ p, now, go }: { p: Provider; now: number; go: (r: Route
   const m = p.metrics;
   const stale = !!m && metricsStale(m, now);
   const tone: Tone = !p.online ? 'grey' : stale || !m ? 'amber' : 'green';
-  const marker = !m ? undefined : !p.online ? `offline · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : stale ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
+  const marker = !m ? undefined : !p.online ? `${providerOffWord(p)} · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : stale ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
   const cpu = m && cpuPct(m);
   const ram = m && memPct(m);
   const hasGpu = p.capacity?.classes.some((k) => k.gpu);
@@ -722,10 +722,10 @@ ${disksHint(m)}` }] : []),
     <div className="fl-group" data-testid={`fl-group-provider-${p.id}`}>
       <button className="fl-head" onClick={() => go({ view: 'provider', providerId: p.id })} title={`${p.name}: ${metricsLine(m, now)}`}>
         <span className="fl-title">
-          <Dot tone={tone} title={p.online ? (stale ? 'connected, metrics stale' : 'connected') : 'offline'} />
+          <Dot tone={tone} title={p.online ? (stale ? 'connected, metrics stale' : 'connected') : providerOffWord(p)} />
           <span className="fl-name">{p.name}</span>
           <span className="fl-os" data-testid="fl-os">
-            Linux · provider{m?.cpu ? ` · ${m.cpu.cores} cores` : ''}
+            Linux · provider{p.home ? ` in ${p.home.name}'s portal` : ''}{m?.cpu ? ` · ${m.cpu.cores} cores` : ''}
           </span>
           {marker && (
             <span className={`fl-stale-tag tone-${tone}`} data-testid="provider-metrics-stale">
@@ -735,7 +735,7 @@ ${disksHint(m)}` }] : []),
         </span>
         {!m ? (
           <span className="fl-meters fl-meters-off" data-testid="provider-metrics-off">
-            no metrics
+            {p.home && !p.online ? providerOffWord(p) : 'no metrics'}
           </span>
         ) : (
           <span className={`fl-pv-meters${marker ? ' fl-stale' : ''}`} data-testid="provider-meters">
