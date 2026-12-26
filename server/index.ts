@@ -9,11 +9,10 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
-import { migrateConfig, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { migrateConfig, readableConfigFiles, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { splitTime, splitWorkers } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
@@ -34,6 +33,7 @@ import { IntakeManager } from './intake.ts';
 import { BugThreadWatch } from './bugThreads.ts';
 import { FfboxBugThreads } from './ffboxBugThreads.ts';
 import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
+import { KEEP_POLL_MS, takeKeepRequest } from './h4KeepSettings.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { ClaudeSdkUpdater } from './claudeSdkUpdater.ts';
@@ -71,7 +71,8 @@ import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type CellTarget, type ProjectRecord } from './projects.ts';
 import { assignRefusal, fullAssignmentsLine } from './projectAssign.ts';
-import { CellRequests } from './cellRequests.ts';
+import { CellRequests, cellStartView } from './cellRequests.ts';
+import type { CellStartView } from '../shared/types.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { AGY_PAGE_PATH, agySignInPage } from './agySignInPage.ts';
 import { Identity, asRequester } from './identity.ts';
@@ -88,6 +89,7 @@ import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachmen
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
+import { rememberLinkedProjects } from './secretGuard.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
 import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './reports.ts';
 import { HostHealthMonitor } from './hostHealth.ts';
@@ -115,6 +117,7 @@ import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
+import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
@@ -141,7 +144,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
-import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
@@ -149,7 +152,7 @@ import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, stal
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
 import { UsageTracker, accountLines, agyPlanLines, buildAccounts, sessionSource } from './usage.ts';
-import { appVersion, formatVersion, portalCommit } from './version.ts';
+import { appVersion, formatVersion, portalCommit, warmVersion } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
@@ -171,6 +174,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { checkCellProvider } from './cellProvider.ts';
 import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
@@ -237,6 +241,11 @@ import { drainOf, runnerStopHold } from './machineDrain.ts';
 // process starts anything that could inherit it.
 const openedKey = takeOpenedKey();
 const WEB = path.join(ROOT, 'web', 'dist');
+
+/** This app's git HEAD as this process started, to tell the orchestrator what an update or restart changed. Read here, before the
+ * first use of appVersion and portalCommit, off the main thread (w11167). */
+const [bootHead] = await Promise.all([warmVersion(), rememberLinkedProjects(process.env.CLAUDE_CONFIG_DIR)]);
+readableConfigFiles(configPath()); // each orchestrator's start answers from this look
 
 /** The server's version plus the web UI build it serves now (server/webStatic.ts): an open page reloads when that changes. */
 const appNow = () => ({ ...appVersion(), web: webBuild(WEB) });
@@ -590,6 +599,10 @@ const pruneAttachments = async () => {
 };
 setTimeout(pruneAttachments, 60_000).unref();
 setInterval(pruneAttachments, 60 * 60_000).unref();
+// w11564: files `fffctl migrate-h4 copy-files` left for this store while it runs.
+setInterval(() => void attachments.takeImports(), 60_000).unref();
+// Its two settings, changed here so that they hold at once (server/h4KeepSettings.ts).
+if (!isDryRun) setInterval(() => takeKeepRequest(cfg.dataDir, (key, v) => void setAppConfig(configPath(), cfg, key, v)), KEEP_POLL_MS).unref();
 // FFBox, through the connector it runs (docs/ffbox-integration.md): read-only reports, off by default.
 const providers = new ProviderManager(cfg);
 // Max, the Discord bot agents post as (docs/max.md): their ffdiscord calls, the token's health, a read-only inbound.
@@ -770,7 +783,7 @@ machines.onActivitySet = (id, a) => {
 // The stale-output rules (w459) attribute build and run output to the ledger's requests: each daemon gets its facts
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
-machines.cleanupLog = (machineId, entry) => appendCleanupLog(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry });
+machines.cleanupLog = (machineId, entry) => appendCleanupLogOffLoop(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry }, (m) => console.warn(m), true);
 machines.processThrottle = (machineId, event) => {
   const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
   void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
@@ -1184,8 +1197,8 @@ if (cellRequests) {
  * (w8925) the All projects router, which names only the projects the caller holds. */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 /** w8944 (docs/multi-project.md §8.1 H2): the hub's routes a portal owner reaches without a Final Factory grant: Portal
- * settings' vault and devices, and their own notifications. Each route checks the portal grant itself. */
-const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access)$/;
+ * settings' vault and devices, their own notifications, and a stopped project's Start button (w11544). Each route checks the portal grant itself. */
+const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access|projects\/[^/]+\/start)$/;
 /** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
 const openWithoutProject = (username: string, path: string) =>
   OPEN_WITHOUT_PROJECT.test(path) || voiceOpenWithoutProject(path, !!cfg.cellMode) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
@@ -1650,8 +1663,9 @@ void afterResumes.then(() => warmSearchIndex(store.transcriptsDir)).catch((e) =>
 setTimeout(() => {
   if (!isDryRun) void backfillSpend(store, spend);
 }, 90_000).unref();
-setTimeout(() => {
-  if (!isDryRun) void repairSpend(store, spend);
+setTimeout(async () => {
+  // The rest after it: its backup is of the record before anything rewrites history (w11167).
+  if (!isDryRun) await repairSpend(store, spend).catch((e) => console.warn(`spend: the repairs failed: ${(e as Error).message}`));
   // w2653: past sessions' model and effort, once (docs/spend.md "The per-session record").
   if (!isDryRun) {
     const n = spend.backfillRuns();
@@ -1758,7 +1772,7 @@ const hostHealth = new HostHealthMonitor({
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
     stale: async () => (await staleUnityLibraries([cleanupEnv.home], cfg.hostGuard.cleanup.libraryReportDays)).filter((l) => !neverDelete(l.path, hostCleanupGuard())),
-    log: (e) => appendCleanupLog(cfg.dataDir, e),
+    log: (e) => appendCleanupLogOffLoop(cfg.dataDir, e, (m) => console.warn(m)),
     staleAt: staleAtFile(cfg.dataDir),
     // The disk is the volume(s) of the home folder and the data; the temp folder is shown apart (in the VM a tmpfs of half
     // the RAM, which as "the disk" read 1.9 GB free while the disk had 101 GB, w566).
@@ -2349,7 +2363,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('sessions');
   const delegations = [...store.delegations.values()];
   const app = appNow();
-  const provider = providers.summary();
+  const provider = providers.visibleTo(me.userId) ? providers.summary() : undefined;
   const maxSummary = max.summary();
   const hostNow = hostForUser({ ...host, drain: drainer.status }, me.userId);
   lap('summaries');
@@ -2374,7 +2388,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     standingAgents,
     delegations,
     machines: machineList,
-    providers: providers.enabled || provider.tokenSet ? [provider] : [],
+    providers: provider && (provider.enabled || provider.tokenSet) ? [provider] : [],
     ffbox: provider,
     max: maxSummary,
     system: lastSystem,
@@ -2797,6 +2811,26 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async
     detail = r.body;
   }
   return { ok: true, project: id, result: detail };
+});
+// w11544: the Start button on the page of a project that is not running. Only an owner's own click (as w10946's): an
+// orchestrator asks the ops worker instead, in its person's own turn. Root checks the rest and starts it as it is recorded.
+function stoppedCell(req: http.IncomingMessage, id: string): { requests: CellRequests; view: () => CellStartView } {
+  const refusal = auth.ownClickRefusal(req);
+  if (refusal) throw new HttpError(403, refusal);
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  const here = watchedCells().some((c) => c.id === id && !c.machine);
+  const requests = cellRequests;
+  return { requests, view: () => cellStartView(here, cellProxy.answering(id), requests.states()[id]) };
+}
+route('GET', '/api/projects/([a-z0-9][a-z0-9-]{1,31})/start', async (req, [id]) => stoppedCell(req, id).view());
+route('POST', '/api/projects/([a-z0-9][a-z0-9-]{1,31})/start', async (req, [id]) => {
+  const { requests, view } = stoppedCell(req, id);
+  const v = view();
+  if (!v.canStart) throw new HttpError(409, v.why ?? 'it cannot be started from here');
+  const by = auth.user(req)!;
+  if (!requests.start(id, by)) throw new HttpError(409, 'the server is still acting on another request for this project: try again in a minute');
+  console.log(`w11544: ${by} asked for a start of cell ${id} with the Start button`);
+  return view();
 });
 route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
   const by = adminOf(req);
@@ -4592,6 +4626,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         cellUpdate: (body) => cellUpdater!.trigger(body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
+        provider: () => checkCellProvider(providers.summary()),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
         logins: () => auth.preCellLogins(),
         // w8926, w10805: hub-authoritative pool entries; shared (`share: 'anyone'`) entries serve all projects,
@@ -5114,12 +5149,25 @@ auth.onSessionEnded = (key) => {
 /** A cell's live-view sockets with their person, so the hub taking a person away closes them (closeCellUser). Empty on the hub. */
 const liveUsers = new Map<WebSocket, string>();
 if (cellProxy) {
+  // w11558: FFBox links to Final Factory's own portal after the split; the main one shows what that says of it.
+  if (isPortalOnlyHub(cfg))
+    providers.home = {
+      project: HUB_PROJECT,
+      name: () => projects.list().find((p) => p.id === HUB_PROJECT)?.name ?? 'Final Factory',
+      report: () => cellProxy.providerOf(HUB_PROJECT),
+      sees: (user) => !!auth.roleIn(user, HUB_PROJECT),
+    };
+  const pollBadges = () =>
+    cellProxy.pollBadges().then(() => {
+      cellDown?.tick(watchedCells());
+      providers.homePolled();
+    });
   // Sockets whose grant went another way (a login deleted from the command line) close within 15 s; each cell hears its
   // people and settings when they change, and every ten minutes regardless (§4.5).
   setInterval(() => {
     cellProxy.sweep();
     void cellProxy.pushAll();
-    void cellProxy.pollBadges().then(() => cellDown?.tick(watchedCells()));
+    void pollBadges();
   }, 15_000).unref();
   setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
   // S2c (§4.9): each cell's notices reach the phones within a few seconds.
@@ -5465,6 +5513,11 @@ function toPages(e: ServerEvent) {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
     return;
   }
+  if (e.type === 'provider') {
+    const provider = JSON.stringify(e);
+    for (const [c, user] of clients) if (c.readyState === c.OPEN && providers.visibleTo(user)) sendToPage(c, provider);
+    return;
+  }
   const data = JSON.stringify(e.type === 'work' ? ({ ...e, item: pageWork(e.item) } satisfies ServerEvent) : e);
   // A notice for some people only reaches their pages (docs/orchestrators.md: no interruptions).
   const only = e.type === 'notify' && e.users ? new Set(e.users.map((u) => u.toLowerCase())) : undefined;
@@ -5540,21 +5593,13 @@ process.on('unhandledRejection', (e) => console.error('UNHANDLED REJECTION (kept
 
 if (cfg.hostWarning) console.warn(cfg.hostWarning);
 server.listen(cfg.port, cfg.host, () => {
+  logMemory((line) => console.log(line));
   // Port 0 (a test's, w1095): the one the OS gave, for this line, which the test reads, and every later use of cfg.port.
   cfg.port = (server.address() as { port: number }).port;
   console.log(`FF Factory ${formatVersion(appVersion())} on http://${cfg.host}:${cfg.port} — base clone ${cfg.repo.basePath}; sandboxes are the machines' (w510)`);
   // w8913 (§4.8): what a cell left to the hub, in one line (server/cellProxy.test.ts reads it).
   if (cfg.cellMode) console.log(`cell mode (${cfg.cellMode.project}): off: ${[...offInCell, 'logins, passwords, API keys and device approval'].join('; ')}`);
 });
-
-/** This app's git HEAD, to tell the orchestrator what an update or restart changed. */
-function appHead(): string | undefined {
-  try {
-    return gitExecFileSync(['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }).trim() || undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 let stopping = false;
 /**
@@ -5568,7 +5613,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   if (!isDryRun) deployNotice.stopping();
   console.log(`stopping (${req.reason}): stopping the portal's agent processes (the machines' agents and editors are their daemons')`);
   try {
-    const f = agents.resumeFile(req, drained, appHead());
+    const f = agents.resumeFile(req, drained, bootHead);
     writeResumeFile(cfg.dataDir, f);
     console.log(`recorded ${f.sessions.length} session(s) to resume: ${f.sessions.map((e) => `${e.id} (${e.why})`).join(', ') || 'none'}`);
   } catch (e) {
@@ -6139,8 +6184,8 @@ agents.usagePollChanged = () => {
 agents.machineStatusLines = () => machines.list().map((m) => machineLoadLine(m, machines.statsOf(m.id), machines.isOnline(m.id), machines.protocolOf(m.id)));
 /** Each machine's own gh login as the warnings read it (w5932). */
 const ghLoginMachines = () => machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), ...(m.gh ? { gh: m.gh } : {}) }));
-agents.extraStatusLines = () => {
-  const ffbox = providers.statusLine();
+agents.extraStatusLines = (user) => {
+  const ffbox = providers.visibleTo(user) ? providers.statusLine() : undefined;
   const idle = liveIdleStatusLine(cfg.live?.enabled === true, cfg.live?.idleCloseMinutes ?? LIVE_IDLE_DEFAULT_MINUTES, machines.list(), liveIdle.keptOpen());
   return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...ghLoginStatusLines(ghLoginMachines()), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
 };
@@ -7014,17 +7059,17 @@ setTimeout(() => {
     // w5887: the restart's done line, and its downtime as a sample for the next estimate.
     deployNotice.booted({ running: appVersion().sha, resumeAt: clean?.at, update: clean?.update });
     if (clean) {
-      agents.resumeAfterRestart(clean, cutOff, { head: appHead(), version: appVersion().version }, notes);
+      agents.resumeAfterRestart(clean, cutOff, { head: bootHead, version: appVersion().version }, notes);
       return;
     }
     const cause = describeUncleanStop({ lastAliveAt: lastAlive?.at, bootAt: Date.now() - os.uptime() * 1000, host: os.hostname() });
     if (!mayRecoverUnclean(cfg.dataDir)) {
       // A second unclean stop within 30 minutes: maybe a crash loop. Report only, as before.
       notes.push(`Cause: ${cause}. This is the second unclean stop within 30 minutes, so nothing was resumed or restarted automatically (crash-loop guard)${pending ? `, and the pending update (${pending.reason}) was not retried` : ''}.`);
-      agents.resumeAfterRestart(undefined, cutOff, { head: appHead(), version: appVersion().version }, notes);
+      agents.resumeAfterRestart(undefined, cutOff, { head: bootHead, version: appVersion().version }, notes);
       return;
     }
-    const f = agents.uncleanResumeFile(cutOff, cause, lastAlive?.at, appHead());
+    const f = agents.uncleanResumeFile(cutOff, cause, lastAlive?.at, bootHead);
     console.warn(`unclean stop: ${cause}; ${f.sessions.length} session(s) to bring back${pending ? `; retrying the pending update (${pending.reason})` : ''}`);
     if (pending && !host.elevated) {
       // Hand it to the supervisor as a clean update would, with everything to bring back in the resume file.
@@ -7040,7 +7085,7 @@ setTimeout(() => {
       fileWrites.settleSync();
       process.exit(0);
     }
-    agents.resumeAfterRestart(f, cutOff, { head: appHead(), version: appVersion().version }, notes);
+    agents.resumeAfterRestart(f, cutOff, { head: bootHead, version: appVersion().version }, notes);
   } catch (e) {
     console.error('resume after restart:', e);
   }

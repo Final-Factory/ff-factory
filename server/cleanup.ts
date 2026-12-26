@@ -381,7 +381,7 @@ const D = 24;
 export { LIBRARY_CACHES };
 
 /** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
@@ -3426,9 +3426,10 @@ export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof stal
   };
 }
 
-/** appendCleanupLog for the daemon, on the small-file thread, one entry after the other (w11127: one append took 7.6 s). */
-export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff): void {
-  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object).catch(unkept(log, "a pass's log entry"));
+/** appendCleanupLog on the small-file thread, one entry after the other (w11127: one append took 7.6 s). `make`: a missing folder is
+ * made (the portal's, one per machine); else nothing is written there (the daemon's own folder, gone). */
+export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff, make = false): void {
+  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object, make).catch(unkept(log, "a pass's log entry"));
 }
 
 /** A pass in flight as passMarkerFile keeps it: when and why it started, the step it is in, and the steps it has done. */

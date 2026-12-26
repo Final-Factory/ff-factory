@@ -11,7 +11,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { restoreBundle } from '../server/agyAccounts.ts';
 import { writePluginBridge } from '../server/agyQuery.ts';
-import { fencedCopy, fencedFiles, fencedFilesSync, fencedReadSync, safeRename, safeUnlink, type FencedOp } from '../server/fencedFiles.ts';
+import { fencedCopy, fencedFiles, fencedFilesSync, fencedRead, safeRename, safeUnlink, type FencedOp } from '../server/fencedFiles.ts';
 import { guardFiles } from '../server/fenceGuard.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { removeTree as removeAway, renameAway } from '../server/renameAway.ts';
@@ -191,12 +191,12 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   // Where the run may write, it is done.
   const good = path.join(inside, 'a', 'b.txt');
   assert.equal(fencedFilesSync([{ op: 'file', path: good, data: 'one' }, { op: 'file', path: good, data: 'two', keep: true }, { op: 'dir', path: path.join(inside, 'd') }]), true);
-  assert.equal(fencedReadSync(good), 'one', 'keep leaves what is there');
+  assert.equal(await fencedRead(good), 'one', 'keep leaves what is there');
   assert.equal(await fencedFiles([{ op: 'file', path: good, data: Buffer.from([0, 255]) }, { op: 'move', path: good, to: path.join(inside, 'd', 'c') }]), true);
   assert.deepEqual(fs.readFileSync(path.join(inside, 'd', 'c')), Buffer.from([0, 255]));
   assert.equal(await fencedCopy(src, path.join(inside, 'copy')), true);
   assert.equal(fs.readFileSync(path.join(inside, 'copy'), 'utf8'), 'copied');
-  assert.throws(() => fencedReadSync(path.join(inside, 'none')), { code: 'ENOENT' });
+  await assert.rejects(fencedRead(path.join(inside, 'none')), { code: 'ENOENT' });
 
   // Through the link, nothing.
   const bad: FencedOp[] = [
@@ -213,8 +213,8 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   }
   await assert.rejects(fencedCopy(src, path.join(link, 'copy')), /inside the worker fence failed/);
   const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from('{}').toString('base64') } });
-  assert.throws(() => restoreBundle(link, bundle));
-  assert.throws(() => writePluginBridge(link, [path.join(outside, 'p')]));
+  await assert.rejects(restoreBundle(link, bundle));
+  await assert.rejects(writePluginBridge(link, [path.join(outside, 'p')]));
   assert.deepEqual(fs.readdirSync(outside).sort(), ['keep', 'src']);
   assert.equal(fs.readFileSync(path.join(outside, 'keep'), 'utf8'), 'theirs');
 
@@ -222,7 +222,7 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   setGitLauncher(undefined);
   assert.equal(fencedFilesSync(bad), false);
   assert.equal(await fencedCopy(src, path.join(link, 'copy')), false);
-  restoreBundle(link, bundle);
+  await restoreBundle(link, bundle);
   assert.ok(fs.existsSync(path.join(outside, '.gemini')));
 });
 

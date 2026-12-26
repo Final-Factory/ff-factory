@@ -49,6 +49,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'server/twoPortalsRig.ts|process.execPath': "node running the two-portal test's daemons and its stand-in CI job, in the test's scratch folder (w11552; test-only)",
   'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
   'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
   'server/fencedFiles.ts|p.cmd': "node (process.execPath) inside a project's worker fence, doing the file work in a run's folder this file spells out (fencedFiles, fencedCopy, w11555)",

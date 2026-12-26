@@ -14,7 +14,7 @@
 // prints it, no model call) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
 // refreshed the sign-in during a check, the vault takes the new files. Every agy process gets a minimal environment of its own
 // (never the portal's), and everything it prints is masked before it is kept.
-import { fencedFilesSync, type FencedOp } from "./fencedFiles.ts";
+import { fencedFiles, type FencedOp } from "./fencedFiles.ts";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -245,7 +245,7 @@ export function collectBundle(home: string): string | undefined {
  * Write an entry's files into `home` (folders 700, files 600). In a fenced project's agent host a node inside the fence writes them
  * (fencedFiles.ts, w11555): the run's temp folder, `home` in it, is the run's to change, so a link may stand there at any moment.
  */
-export function restoreBundle(home: string, value: string): void {
+export async function restoreBundle(home: string, value: string): Promise<void> {
   if (agyBundleProblem(value))
     throw new Error("not an Antigravity CLI sign-in");
   const files = (JSON.parse(value) as { files: Record<string, string> }).files;
@@ -262,11 +262,11 @@ export function restoreBundle(home: string, value: string): void {
       dirMode: 0o700,
     });
   }
-  if (fencedFilesSync(ops)) return;
+  if (await fencedFiles(ops, 60_000)) return;
   for (const o of ops) {
     if (o.op !== "file") continue;
-    fs.mkdirSync(path.dirname(o.path), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(o.path, o.data, { mode: 0o600 });
+    await fs.promises.mkdir(path.dirname(o.path), { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(o.path, o.data, { mode: 0o600 });
   }
 }
 
@@ -706,7 +706,7 @@ export class AgyAccounts {
     let home: string | undefined;
     try {
       home = this.runner.home();
-      restoreBundle(home, value);
+      await restoreBundle(home, value);
       const u = await this.runner.run(["usage"], home);
       const lines = u.out
         .split("\n")

@@ -61,38 +61,37 @@ export function fencedFilesSync(ops: FencedOp[]): boolean {
   return true;
 }
 
-/** A text file of the run's, read inside the fence when there is a launcher: a link there shows only what the run may read. Throws as readFileSync does. */
-export function fencedReadSync(file: string): string {
-  const p = launchedProgram(process.execPath, ['-e', READ_WORK, '--', file]);
-  if (!p) return fs.readFileSync(file, 'utf8');
-  const r = spawnSync(p.cmd, p.args, { env: p.env, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
-  if (r.error || r.status !== 0) throw failed('a read', r.stderr ?? '', r.status, r.error);
-  return r.stdout;
-}
-
-function start(what: string, args: string[], stdin: 'pipe' | number, data?: string): Promise<boolean> {
-  const p = node(args);
-  if (!p) return Promise.resolve(false);
+/** What it printed, or undefined without a launcher. `timeout` (ms) ends one that hangs. */
+function run(what: string, p: ReturnType<typeof node>, stdin: 'pipe' | 'ignore' | number, data?: string, timeout?: number): Promise<string | undefined> {
+  if (!p) return Promise.resolve(undefined);
   return new Promise((resolve, reject) => {
-    const c = spawn(p.cmd, p.args, { env: p.env, stdio: [stdin, 'ignore', 'pipe'], windowsHide: true });
+    const c = spawn(p.cmd, p.args, { env: p.env, stdio: [stdin, 'pipe', 'pipe'], windowsHide: true, timeout });
+    let out = '';
     let err = '';
+    c.stdout!.setEncoding('utf8').on('data', (d: string) => (out += d));
     c.stderr!.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-4000)));
     c.on('error', (e) => reject(failed(what, '', null, e)));
-    c.on('close', (code) => (code === 0 ? resolve(true) : reject(failed(what, err, code))));
+    c.on('close', (code) => (code === 0 ? resolve(out) : reject(failed(what, err, code))));
     c.stdin?.on('error', () => undefined); // it ended early: its exit says why
     c.stdin?.end(data);
   });
 }
 
+/** A text file of the run's, read inside the fence when there is a launcher: a link there shows only what the run may read. Throws as readFile does. */
+export async function fencedRead(file: string): Promise<string> {
+  const p = launchedProgram(process.execPath, ['-e', READ_WORK, '--', file]);
+  return (await run('a read', p, 'ignore', undefined, 60_000)) ?? fs.promises.readFile(file, 'utf8');
+}
+
 /** fencedFilesSync off the event loop. */
-export const fencedFiles = async (ops: FencedOp[]): Promise<boolean> => start('file work', [], 'pipe', input(ops));
+export const fencedFiles = async (ops: FencedOp[], timeout?: number): Promise<boolean> => (await run('file work', node(), 'pipe', input(ops), timeout)) !== undefined;
 
 /** Copy `from`, which the fence may not let the run read, to a new file at `to`: this process opens it and the fenced one writes. */
 export async function fencedCopy(from: string, to: string): Promise<boolean> {
   if (!launchedProgram('', [])) return false;
   const h = await fs.promises.open(from, 'r');
   try {
-    return await start('a copy', [to], h.fd);
+    return (await run('a copy', node([to]), h.fd)) !== undefined;
   } finally {
     await h.close();
   }

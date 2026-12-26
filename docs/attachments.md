@@ -236,6 +236,8 @@ is 401 (no or a wrong token) or 404.
   index.json                 the records: id, name, size, sha256, kind, media type, who uploaded it, when, last used
   blobs/<sha[0..2]>/<sha256> one file per content, whatever its names (two uploads of one save share it)
   partial/<upload id>        uploads in progress, and <upload id>.json with their name and size
+  import/<name>/             attachments `fffctl migrate-h4 copy-files` left for the running portal, which takes them in
+                             at its start and every minute (w11564, docs/multi-project.md)
 ```
 
 An attachment's retention clock restarts whenever it is uploaded, sent with a message or handed to an agent. One unused

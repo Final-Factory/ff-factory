@@ -1,0 +1,303 @@
+// w11552: one daemon of the two-portal test (server/twoPortals.test.ts), run as a process of its own: the computer's own daemon
+// (the parent) or the project daemon the parent's real ChildDaemons starts. It is the real Daemon on the daemon.json it is
+// given, with three things made up: the agents (no Claude), the Unity editor, and the list of the computer's programs. The
+// test starts it with a home and temp folder inside its own scratch folder, so no clean-up rule can see this computer's files.
+// Test-only: no production code imports it.
+import './twoPortalsEnv.ts';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import type { EventEmitter } from 'node:events';
+import type { PermissionMode, SessionInfo } from '../shared/types.ts';
+import type { SessionHandle, SessionSink } from './sessions.ts';
+import type { FromDaemon, ToDaemon } from './machineProtocol.ts';
+import type { HelperResult } from './privileged.ts';
+import type { MachineGuardEffects } from '../machine/hostGuard.ts';
+import { cleanupFactsFile, Daemon, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
+import { CHILDREN } from '../machine/childDaemons.ts';
+import { liveFfuSlotMax, NoFreeSlot, readSlotState, slotFree, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { readCleanupFacts } from '../machine/leftovers.ts';
+import { gitSpawnSync } from './safeGit.ts';
+import { FAKE_PROBES, fakePoolDeps } from './testMachine.ts';
+
+/** A program the test says runs on the computer, with the worker it belongs to. Both daemons are given the same list. */
+export interface FakeProgram {
+  pid: number;
+  cmd: string;
+  /** Absent: no worker's, as a CI job's. */
+  session?: string;
+  /** The daemon that started its worker: `hub`, or the project. */
+  scope?: string;
+}
+
+/** An agent that answers a message at once, or stays mid-turn on one starting "long" until it is told "end". */
+class FakeAgent implements SessionHandle {
+  live = false;
+  lastFrom: 'human' | 'orchestrator' | 'system' = 'human';
+  info: SessionInfo;
+  private readonly sink: SessionSink;
+  private readonly events: EventEmitter;
+  constructor(info: SessionInfo, sink: SessionSink, events: EventEmitter) {
+    this.info = info;
+    this.sink = sink;
+    this.events = events;
+  }
+  send(text: string, from: 'human' | 'orchestrator' | 'system' = 'human', uuid = 'u') {
+    this.live = true;
+    this.sink.append(this.info.id, { kind: 'user', text, from, uuid, images: [] });
+    this.info.status = 'running';
+    this.info.turnOpenSince ??= new Date().toISOString();
+    this.sink.putSession(this.info);
+    if (!text.includes('long')) setImmediate(() => this.end());
+    return uuid;
+  }
+  end() {
+    if (!this.live || !this.info.turnOpenSince) return;
+    Object.assign(this.info, { status: 'idle', turnOpenSince: undefined, turns: this.info.turns + 1 });
+    this.sink.putSession(this.info);
+    this.events.emit('result', this, 'success');
+    this.events.emit('turnEnd', this, 'done');
+  }
+  async interrupt() {
+    this.end();
+  }
+  async setMode(m: PermissionMode) {
+    this.info.permissionMode = m;
+  }
+  stop(onPurpose = true) {
+    if (!this.live) return;
+    this.live = false;
+    this.info.status = 'stopped';
+    if (onPurpose) this.info.turnOpenSince = undefined;
+    this.sink.putSession(this.info);
+    this.events.emit('ended', this);
+  }
+  decide() {
+    return false;
+  }
+}
+
+/** What the test reads of a daemon and does to it that no portal message covers. Private fields, named once, here. */
+interface Inside {
+  onMessage(m: ToDaemon): unknown;
+  send(m: FromDaemon): unknown;
+  welcomed: boolean;
+  pause: { command(paused: boolean): void };
+  cfg: { parentAdmission?: unknown };
+  reportToParent(linked: boolean): void;
+  /** Only a daemon that shares its worker root with another says these (w11545). */
+  sharedRootTick?(): void;
+  entries: Map<string, { s: SessionHandle }>;
+  pool: { list(): { id: string; path: string; status: string }[]; tick?(): Promise<unknown> };
+  leftovers: { tick(): Promise<unknown> };
+  agentTempRoots(): string[];
+  sandboxRoot(): string | undefined;
+  machineHolds(): unknown;
+  owners?: Record<string, unknown>;
+  writeCleanupFacts(): void;
+  awake: () => void;
+  guard?: { tick(): Promise<void>; blockReason(kind: string): string | undefined };
+  ciRunnerScale?: unknown;
+  ffuReport?: { at: string };
+  ffuReportAt: number;
+  ffuReporting: boolean;
+  refreshFfuReport(): void;
+  reportStats(): Promise<void>;
+  children?: { d: { script: string; nodeArgs: string[] }; projects?(): unknown };
+}
+
+async function main() {
+  const file = process.argv[2];
+  const cfg: DaemonConfig = withRootDefaults({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as DaemonConfig), configFile: file });
+  cfg.token = readToken(cfg);
+  const appDir = cfg.appDir!;
+  const say = (line: string) => fs.appendFileSync(path.join(appDir, 'rig.log'), `${line}\n`);
+  for (const k of ['log', 'warn', 'error'] as const) console[k] = (...a: unknown[]) => say(a.map(String).join(' '));
+
+  // The waits between two daemons, shortened: what they decide does not depend on their length.
+  RECONNECT_MS.value = 100;
+  for (const [k, v] of Object.entries({ HANDOVER_LOOK_MS: 100 })) if (k in CHILDREN) (CHILDREN as Record<string, number>)[k] = v;
+  const shared = (await import(new URL('../machine/sharedRoot.ts', import.meta.url).href).catch(() => undefined)) as { SHARED_ROOT?: Record<string, number> } | undefined;
+  if (shared?.SHARED_ROOT) Object.assign(shared.SHARED_ROOT, { WRITE_MS: 250, READ_MS: 50 });
+
+  let programs: FakeProgram[] = [];
+  let ahead = 0;
+  const ended: number[] = [];
+  const now = () => Date.now() + ahead;
+  let free = 500 * 1024 ** 3;
+  const { d: poolDeps } = fakePoolDeps(cfg.repoPath, { free: () => free });
+  // The clean-up and the sandboxes read this list too, beside the made-up editors.
+  const editors = poolDeps.procs.bind(poolDeps);
+  poolDeps.procs = async () => [...(await editors()), ...programs.map((p) => ({ pid: p.pid, ppid: 1, cmd: p.cmd }))];
+  const started = Date.now() - 60 * 60_000;
+  // The host guard on a made-up disk: the real one ends this computer's CI runners for a Dev Drive's grow.
+  const guard: MachineGuardEffects = {
+    exists: (p) => fs.existsSync(p),
+    statfs: async () => ({ free, total: 1000 * 1024 ** 3 }),
+    mem: () => ({ free: 32 * 1024 ** 3, total: 64 * 1024 ** 3 }),
+    runHelper: async () => ({ ok: false, output: 'no helper in the test' }) as unknown as HelperResult,
+  };
+  const envs = (pids: number[]) => new Map(programs.filter((p) => p.session && pids.includes(p.pid)).map((p) => [p.pid, { session: p.session!, machine: cfg.id, root: cfg.root, scope: p.scope }]));
+  const d = new Daemon(cfg, (i, s, _o, e) => new FakeAgent(i, s, e), FAKE_PROBES, poolDeps, guard, undefined, undefined, {
+    procs: async () => programs.map((p) => ({ pid: p.pid, ppid: 1, cmd: p.cmd })),
+    envOf: async (pids) => envs(pids),
+    strictEnvOf: async (pids) => envs(pids),
+    inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: started })),
+    kill: async (pid) => {
+      ended.push(pid);
+      programs = programs.filter((p) => p.pid !== pid);
+      return undefined;
+    },
+    self: () => [process.pid, process.ppid],
+    sleep: async () => {},
+    now,
+  });
+  const me = d as unknown as Inside;
+  const slotDeps = (session: string, max: number): FfuSlotDeps => ({
+    root: cfg.root!,
+    session,
+    max,
+    facts: readCleanupFacts(cleanupFactsFile(appDir)),
+    now: () => Date.now(),
+    git: (args, cwd) => {
+      const r = gitSpawnSync(args, { cwd, encoding: 'utf8', windowsHide: true });
+      return { code: r.status ?? 1, out: String(r.stdout ?? ''), err: String(r.stderr ?? '') };
+    },
+    freeGB: () => 500,
+    write: () => {},
+    say: () => {},
+    sleep: () => {},
+    procs: () => [],
+  });
+  me.awake = () => undefined;
+  if (me.children) Object.assign(me.children.d, { script: import.meta.filename, nodeArgs: ['--no-warnings'] });
+
+  // A message's answer goes to whoever asked: the test when it handed the message in here, else the portal.
+  const asked = new Map<string, (m: FromDaemon) => void>();
+  const send = me.send.bind(d);
+  me.send = (m) => {
+    const id = (m as { id?: string }).id;
+    const to = id ? asked.get(id) : undefined;
+    if (!to || !/_result$/.test(m.type)) return send(m);
+    asked.delete(id!);
+    to(m);
+  };
+
+  const ops: Record<string, (a: never) => unknown> = {
+    deliver: ({ msg }: { msg: ToDaemon & { id?: string } }) =>
+      new Promise((resolve) => {
+        if (msg.id) asked.set(msg.id, resolve);
+        me.onMessage(msg);
+        if (!msg.id) resolve(null);
+      }),
+    look: () => ({
+      pid: process.pid,
+      welcomed: me.welcomed,
+      live: [...me.entries].filter(([, e]) => e.s.live).map(([id]) => id),
+      sandboxes: me.pool.list().map((s) => ({ id: s.id, path: s.path, status: s.status })),
+      tempRoot: me.agentTempRoots()[0],
+      sandboxRoot: me.sandboxRoot(),
+      holds: me.machineHolds(),
+      ended,
+      owned: Object.keys(me.owners ?? {}),
+      scalesRunners: !!me.ciRunnerScale,
+      watchesDisk: !!me.guard,
+    }),
+    /** The free space the computer's drive has from now on. */
+    free: async ({ gb }: { gb: number }) => {
+      free = gb * 1024 ** 3;
+      await me.guard?.tick();
+      await me.pool.tick?.();
+    },
+    endTurn: ({ session }: { session: string }) => (me.entries.get(session)?.s as FakeAgent | undefined)?.end(),
+    /** The computer's programs from now on. */
+    programs: ({ list }: { list: FakeProgram[] }) => void (programs = list),
+    /**
+     * Looks of the leftover reaper, the last two further from the first than any grace it gives a stopped worker's programs.
+     * Each is a minute on, as a look soon after the daemon's own is skipped; the first may only join one of those already going.
+     */
+    reap: async ({ list }: { list: FakeProgram[] }) => {
+      programs = list;
+      ended.length = 0;
+      for (const on of [60_000, 60_000, 3 * 60 * 60_000, 60_000]) {
+        ahead += on;
+        await me.leftovers.tick();
+      }
+      return ended;
+    },
+    /** Whether `session` would be given FFU slot `slot` now, judged on the facts this daemon wrote for its workers. */
+    slot: ({ slot, session }: { slot: string; session: string }) => {
+      me.writeCleanupFacts();
+      const s = readSlotState(cfg.root!).slots.find((x) => x.id === slot);
+      if (!s) throw new Error(`no slot ${slot}`);
+      const free: unknown = slotFree(slotDeps(session, 2), s);
+      // Newer code says why beside it.
+      return typeof free === 'object' && free ? (free as { free?: boolean }).free === true : free === true;
+    },
+    /** What `ffu-slot take` answers a worker of this daemon: the slot, or that none is free. */
+    take: ({ session }: { session: string }) => {
+      me.writeCleanupFacts();
+      const max = liveFfuSlotMax(cfg.root!);
+      try {
+        return { max, slot: takeSlot(slotDeps(session, max), { remote: path.join(cfg.root!, 'no-such-remote') }) };
+      } catch (e) {
+        return { max, full: e instanceof NoFreeSlot, why: (e as Error).message };
+      }
+    },
+    /** Read the FFU slots again and tell the portal; answers when they were judged. */
+    slotReport: async () => {
+      me.writeCleanupFacts();
+      while (me.ffuReporting) await new Promise((r) => setTimeout(r, 10));
+      me.ffuReportAt = 0;
+      me.refreshFfuReport();
+      while (me.ffuReporting) await new Promise((r) => setTimeout(r, 10));
+      await me.reportStats();
+      return me.ffuReport?.at;
+    },
+    /** What it tells the other daemon on a timer, told now. */
+    tick: () => {
+      me.sharedRootTick?.();
+      if (me.cfg.parentAdmission) me.reportToParent(true);
+    },
+    /** Its tray's pause, on or off. */
+    pause: ({ on }: { on: boolean }) => void me.pause.command(on),
+    quit: () => {
+      setImmediate(quit);
+      return null;
+    },
+  };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      void (async () => {
+        const { op, args } = JSON.parse(body) as { op: string; args: never };
+        return ops[op](args);
+      })().then(
+        (r) => res.end(JSON.stringify({ ok: r ?? null })),
+        (e: Error) => res.end(JSON.stringify({ error: e.stack ?? String(e) })),
+      );
+    });
+  });
+  const quit = () => {
+    server.close();
+    server.closeAllConnections();
+    d.shutdown();
+    void d.exitWhenWritten().then(() => process.exit(0));
+  };
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  process.on('SIGTERM', quit);
+  process.on('uncaughtException', (e) => say(`UNCAUGHT ${e.stack}`));
+  process.on('unhandledRejection', (e) => say(`UNHANDLED ${(e as Error)?.stack ?? String(e)}`));
+  // Both daemons go when what started them goes: the child with its parent, as in machine/daemon.ts, and the parent with the test.
+  process.stdin.on('end', quit);
+  process.stdin.on('close', quit);
+  process.stdin.resume();
+  d.start();
+  const at = path.join(appDir, 'rig.json');
+  fs.writeFileSync(`${at}.tmp`, JSON.stringify({ pid: process.pid, port: (server.address() as AddressInfo).port }));
+  fs.renameSync(`${at}.tmp`, at);
+}
+
+await main();

@@ -160,5 +160,6 @@ test('an owner\'s own click only (w10946): their signed-in page decides, portal_
   const acting = page();
   auth.actAs(acting, 'olive');
   assert.match(auth.ownClickRefusal(acting)!, /own click/);
+  assert.match(matchAction('POST', '/api/projects/shop/start', CONSTS).refused ?? '', /clicks Start themselves/, 'the Start button is not an orchestrator\'s (w11544)');
   for (const verdict of ['confirm', 'reject']) assert.match(matchAction('POST', `/api/machines/m3/ssh-key/${verdict}`, CONSTS).refused ?? '', /own click/);
 });
