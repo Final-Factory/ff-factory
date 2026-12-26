@@ -6,13 +6,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PROJECT_ID } from './auth.ts';
+import type { CellStartView } from '../shared/types.ts';
 
 export type CellAction = 'create' | 'archive' | 'start';
 
 /** What the hub asks root for: the contract with deploy/vm/guest/fffctl `cell apply`. */
 export interface CellRequest {
   v: 1;
-  /** A `start` is written by fff-ops-priv alone (w11544), never by the hub. */
+  /** A `start` (w11544) carries no name, port or address: root starts the cell as it is recorded. See `start`. */
   action: Exclude<CellAction, 'start'>;
   id: string;
   name: string;
@@ -43,6 +44,15 @@ export interface CellState {
   pending?: CellAction;
   /** Root's last answer since this hub started. */
   last?: CellResult;
+}
+
+/** What the Start button shows (w11544). `here`: the cell runs on this server; `answering`: its last poll, undefined before one. */
+export function cellStartView(here: boolean, answering: boolean | undefined, state: CellState | undefined): CellStartView {
+  if (!here) return { canStart: false, why: 'its portal does not run on this server' };
+  if (state?.pending) return { canStart: false, starting: state.pending !== 'archive', why: 'the server is still acting on another request for this project' };
+  if (answering) return { canStart: false, why: 'it is already running' };
+  const failed = state?.last && !state.last.ok ? (state.last.error ?? 'no reason given') : undefined;
+  return { canStart: true, ...(failed ? { failed } : {}) };
 }
 
 const MAX_RESULT_BYTES = 4096;
@@ -81,6 +91,28 @@ export class CellRequests {
     fs.renameSync(tmp, file);
     this.last.delete(r.id);
     return req;
+  }
+
+  /**
+   * w11544: ask root to start a cell that is stopped, as it is recorded (an owner's Start button). fff-ops-priv writes the same
+   * request for the ops worker. It never replaces a request root has not finished: false then, and nothing is written.
+   */
+  start(id: string, by: string, at = new Date()): boolean {
+    if (!PROJECT_ID.test(id)) throw new Error(`no cell "${id.slice(0, 40)}"`);
+    fs.mkdirSync(this.reqDir, { recursive: true, mode: 0o700 });
+    const tmp = path.join(this.reqDir, `.${id}.start.tmp`);
+    // Whole seconds: root's jq (fromdateiso8601) reads no fraction, and would call the request too old.
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, action: 'start', id, by, at: at.toISOString().replace(/\.\d+Z$/, 'Z') }) + '\n', { mode: 0o600 });
+    try {
+      fs.linkSync(tmp, path.join(this.reqDir, `${id}.json`));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw e;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+    this.last.delete(id);
+    return true;
   }
 
   /** Root's answers since the last call, each removed once read; a malformed one is logged and removed. */

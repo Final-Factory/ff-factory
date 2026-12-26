@@ -5054,3 +5054,14 @@ export interface VaultClaudeState {
   text: string;
   refused?: { at: string; why: string };
 }
+
+/** w11544: GET and POST /api/projects/<id>/start: whether an owner can start this project's stopped portal now. */
+export interface CellStartView {
+  canStart: boolean;
+  /** Why it cannot be started. */
+  why?: string;
+  /** The server is starting it. */
+  starting?: boolean;
+  /** Why the last start failed. */
+  failed?: string;
+}

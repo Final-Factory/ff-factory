@@ -1,6 +1,7 @@
 import { Activity, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { lazyPanel } from '../lazyPanel';
-import type { ProjectTab } from '../api';
+import { api, type ProjectTab } from '../api';
+import type { CellStartView } from '../../../shared/types';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
 import { DeviceRequests } from './DeviceRequests';
@@ -324,6 +325,54 @@ export function inPage(e: MouseEvent<HTMLAnchorElement>, path: string) {
   switchProject(path);
 }
 
+/** w11544: an owner starts the project's stopped portal from its own page; the page opens by itself once it answers. */
+function StartProject() {
+  const [view, setView] = useState<CellStartView>();
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let off = false;
+    const read = () =>
+      api.projectStart(PROJECT).then(
+        (v) => !off && setView(v),
+        () => {},
+      );
+    void read();
+    const t = setInterval(() => void read(), 5_000);
+    return () => {
+      off = true;
+      clearInterval(t);
+    };
+  }, []);
+  const start = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      setView(await api.startProject(PROJECT));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const failed = error ?? view?.failed;
+  if (!view || (!view.canStart && !view.starting && !failed)) return null;
+  return (
+    <>
+      <div className="project-down-actions">
+        <button type="button" className="btn btn-primary" data-testid="project-down-start" disabled={busy || !view.canStart} onClick={() => void start()}>
+          {busy || view.starting ? 'Starting…' : 'Start'}
+        </button>
+      </div>
+      {!busy && !view.starting && failed && (
+        <p className="small project-down-text" role="alert" data-testid="project-down-failed">
+          It did not start: {failed}
+        </p>
+      )}
+    </>
+  );
+}
+
 /** w8913: a cell's page whose project does not answer. The socket keeps trying; the project's first state opens the page. */
 export function ProjectDown() {
   const name = useStore((s) => s.tabs?.find((t) => t.id === PROJECT)?.name) ?? PROJECT;
@@ -360,10 +409,11 @@ export function ProjectDown() {
         {!opening && (
           <p className="small dim project-down-text" data-testid="project-down-why">
             {fix
-              ? `It restarts by itself after a crash. If it stays down, restart it on the computer that runs it: Portal settings, under Projects, names that computer and says why it is down.`
+              ? `It restarts by itself after a crash. If it stays down, Portal settings, under Projects, names the computer that runs it and says why it is down.`
               : `The portal's admin can start it.`}
           </p>
         )}
+        {portal && !opening && <StartProject />}
         <div className="project-down-actions">
           {all && (
             <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={openAll}>
