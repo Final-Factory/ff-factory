@@ -69,7 +69,7 @@ def text_of(c):
 PR_URL = re.compile(r'github\.com/(Final-Factory/[A-Za-z0-9_.-]+)/pull/(\d+)')
 CI_PR = re.compile(r'ci:(?:https://github\.com/)?(Final-Factory/[A-Za-z0-9_.-]+)(?:#|/pull/)(\d+)')
 DONE = re.compile(r'^DONE: (w\d+)', re.M)
-REOPEN = re.compile(r'\b(w\d{3,5})\b[^\n]{0,80}?\b(?:is|has been|was|been) reopened|\b(w\d{3,5})\b[^\n]{0,40}Reopened:|Reopened[^\n]{0,80}\b(w\d{3,5})\b')
+REOPEN = re.compile(r'\b(w\d{3,9})\b[^\n]{0,80}?\b(?:is|has been|was|been) reopened|\b(w\d{3,9})\b[^\n]{0,40}Reopened:|Reopened[^\n]{0,80}\b(w\d{3,9})\b')
 
 out = []
 for path in glob.glob(os.path.join(a.root, '*', '*.jsonl')):
@@ -142,7 +142,7 @@ for path in glob.glob(os.path.join(a.root, '*', '*.jsonl')):
                 t = text_of(content)
                 if not t.startswith('<') and not r.get('isMeta'):
                     if s['first_req'] is None:
-                        m = re.search(r'\bw(\d{3,5})\b', t)
+                        m = re.search(r'\bw(\d{3,9})\b', t)
                         s['first_req'] = m and 'w' + m.group(1)
                     for m in REOPEN.finditer(t):
                         s['reopens'].append((m.group(1) or m.group(2) or m.group(3), r.get('timestamp')))

@@ -124,22 +124,53 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
   return out;
 }
 
+/**
+ * w11593: the workers `machine` keeps a slot for by another portal's word: two portals can share a computer, and each knows only
+ * its own requests. `known`: this portal's own worker, whose request says better than the report whether its set-aside stands.
+ */
+export const slotsSetAsideElsewhere = (r: FfuSlotsReport | undefined, machine: string, now: number, known: (session: string) => boolean): SlotWait[] =>
+  (r?.setAside ?? [])
+    .filter((x) => !known(x.session) && now - (Date.parse(x.at) || 0) < SLOT_GRANT_MS)
+    .map((x) => ({ session: x.session, machine: machine.toLowerCase(), since: x.at, rank: Infinity, granted: true, grantedAt: x.at }));
+
 /** Those of `waits` on `machine` that hold no slot in its report: each will take one before a new FFU worker there does. */
 export const slotSleepers = (waits: readonly SlotWait[], machine: string, r: FfuSlotsReport | undefined): string[] =>
   [...new Set(waits.filter((w) => w.machine === machine.toLowerCase() && !r?.slots.some((s) => s.holder === w.session)).map((w) => w.session))];
+
+/** How a worker is told that its computer gives it none (w11267). */
+export const NO_SLOT_COMING = 'no slot is coming';
+
+/** What a worker resumed for a slot is told. */
+export const slotPromise = (machine: string): string =>
+  `a build slot on ${machine} is set aside for you for ${SLOT_GRANT_MS / 60_000} minutes: run \`eval "$(ffu-slot take --wait 9 --branch <your branch>)"\` first, then build, lint (clippy, tests included) and test before you push`;
+
+export const promisesSlot = (note: string, machine: string): boolean => note.includes(slotPromise(machine));
+
+/** The same resume, for a worker that could not start before its slot went to another: what else it says still holds. */
+export const withoutSlotPromise = (note: string, machine: string): string => note.replaceAll(slotPromise(machine), 'that slot went to another worker before you could start');
+
+/** w11593: how long a resume waits for its computer to confirm the set-aside; its report comes seconds after it hears of one. */
+export const SLOT_CONFIRM_MS = 3 * 60_000;
+
+/**
+ * w11593: whether `machine`'s report leaves open that the slot set aside for `session` at `at` is on file there. An older
+ * daemon's report never says, so nothing waits for it.
+ */
+export const slotUnconfirmed = (r: FfuSlotsReport | undefined, session: string, at: number, now: number): boolean =>
+  !!r?.setAside && now - at < SLOT_CONFIRM_MS && !r.slots.some((s) => s.holder === session) && !r.setAside.some((x) => x.session === session && Date.parse(x.at) >= at);
 
 /**
  * Whether a slot on `machine` is `session`'s to take now. The free slots go to those resumed for one that have not taken it
  * yet, then in the line's own order (priority, then who asked first), over the workers asleep in it and those still asking.
  * `rankOf`: the priority rank of a session that asks. A report from before the wait says nothing of it: the worker had just
- * been refused.
+ * been refused. `standing` (w11593): also for one resumed for a slot already: whether that slot is still its to take.
  */
-export function slotTurn(o: { machine: string; session: string; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): { ready: boolean; why: string } {
+export function slotTurn(o: { machine: string; session: string; standing?: boolean; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): { ready: boolean; why: string } {
   const { report: r, session } = o;
   const m = o.machine.toLowerCase();
   if (!r) return { ready: false, why: `${m} has not reported its ffu build slots yet` };
   const here = o.waits.filter((w) => w.machine === m);
-  const me = here.find((w) => w.session === session && !w.granted);
+  const me = here.find((w) => w.session === session && (o.standing || !w.granted));
   if (!me) return { ready: false, why: `${session} is not in line on ${m}` };
   if ((Date.parse(r.at) || 0) <= (Date.parse(me.since) || 0)) return { ready: false, why: `${m} has not reported its ffu build slots since the wait began` };
   const mine = r.slots.find((s) => s.holder === session);
@@ -149,11 +180,14 @@ export function slotTurn(o: { machine: string; session: string; waits: readonly 
   const first = (s: string, d: string) => Date.parse(r.waiters?.find((w) => w.session === s)?.since ?? d) || 0;
   // w11473: one place per worker, its grant's when it has one: resumed under one request, it may still wait under another.
   const granted = new Set(here.filter((w) => w.granted).map((w) => w.session));
+  // w11593: the computer hands its set-asides out in the order it reports them.
+  const nth = (s: string) => r.setAside?.findIndex((x) => x.session === s) ?? -1;
+  const placed = (s: string) => (nth(s) < 0 ? Number.MAX_SAFE_INTEGER : nth(s));
   const line = [
     ...here.filter((w) => !holds.has(w.session) && (w.granted || !granted.has(w.session))).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
     ...(r.waiters ?? []).filter((w) => !w.disk && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
-  ].sort((a, b) => (a.rank === b.rank ? 0 : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
+  ].sort((a, b) => (a.rank === b.rank ? (a.rank === Infinity ? placed(a.session) - placed(b.session) : 0) : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
   const ahead = line.findIndex((x) => x.session === session);
-  if (ffuSlotFreeOf(r, ahead, o.freeBytes, o.warnGB)) return { ready: true, why: `a build slot on ${m} is set aside for you for ${SLOT_GRANT_MS / 60_000} minutes: run \`eval "$(ffu-slot take --wait 9 --branch <your branch>)"\` first, then build, lint (clippy, tests included) and test before you push` };
+  if (ffuSlotFreeOf(r, ahead, o.freeBytes, o.warnGB)) return { ready: true, why: slotPromise(m) };
   return { ready: false, why: `no build slot on ${m} is free for it yet (${ahead ? `${ahead} ahead of it in line` : 'it is next in line'})` };
 }

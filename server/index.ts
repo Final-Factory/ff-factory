@@ -69,6 +69,7 @@ import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
+import { HubNumbers, takeCellNumbers } from './portalNumbers.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type CellTarget, type ProjectRecord } from './projects.ts';
 import { assignRefusal, fullAssignmentsLine } from './projectAssign.ts';
 import { CellRequests, cellStartView } from './cellRequests.ts';
@@ -878,7 +879,9 @@ if (!cfg.cellMode && auth.writeExplicitGrants()) console.log('w8913: wrote every
 // w8944 (§8.1 H2): every login's portal grant written out once, as it read before: Final Factory's owners own the portal.
 if (!cfg.cellMode && auth.writeExplicitPortal()) console.log('w8944: wrote every login\'s portal grant out in users.json');
 /** w8913: the project registry (docs/multi-project.md §3.1); the hub's own project is named by config.project. */
-const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name, { finalFactoryCell: isPortalOnlyHub(cfg) });
+const projects = new Projects(cfg.dataDir, () => projectOf(cfg).name, { finalFactoryCell: isPortalOnlyHub(cfg), hubSeq: () => store.workSeq });
+// w11590: each project's portal hands out request numbers of its own block, and this one leaves those alone.
+const requestNumbers = cfg.cellMode ? undefined : new HubNumbers(store, projects);
 /** w8926 (docs/vault.md §17): each owner's choice of the project cells their Claude entries are lent to. The hub's. */
 const claudeLending = new ClaudeLending(cfg.dataDir);
 /** w10805: count live sessions per Claude token key and Antigravity sign-in name on this portal. */
@@ -915,6 +918,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
       secretsDir: secretsDirOf(configPath()),
       machineLinkMode: () => machineLinkMode(cfg.machineLinkTailnet),
       publicUrl: () => cfg.publicUrl,
+      tookNumbers: (id, from, usedBefore) => requestNumbers?.took(id, from, usedBefore),
       send: (res, status, body) => send(res, status, body),
       // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
       // polls that call this start below, once the notifier exists.
@@ -4908,7 +4912,7 @@ function closeCellUser(user: string) {
 /** A cell: the hub's settings for it (§4.5 PUT /internal/project), kept in <dataDir>/cell-project.json and applied. */
 /** The settings on file, as this process read or last wrote them. */
 let cellSettingsKept: string | undefined;
-function applyCellSettings(s: CellSettings) {
+function applyCellSettings(s: CellSettings): number | undefined {
   const file = path.join(cfg.dataDir, CELL_SETTINGS_FILE);
   const text = `${JSON.stringify(s, null, 2)}\n`;
   if (cellSettingsKept !== text) {
@@ -4922,6 +4926,11 @@ function applyCellSettings(s: CellSettings) {
   }
   if (s.publicUrl) cfg.publicUrl = s.publicUrl;
   noteProjectLinks(s);
+  return applyCellNumbers(s);
+}
+/** w11590: this portal's requests get the numbers the hub gave the project. */
+function applyCellNumbers(s: CellSettings): number | undefined {
+  return s.requestNumbers && takeCellNumbers(store, s.requestNumbers, cfg.cellMode?.project === HUB_PROJECT);
 }
 /** w11545: each computer's record says where it stands with this project, so an unconnected one is not just "offline". */
 function noteProjectLinks(s: CellSettings) {
@@ -4938,6 +4947,7 @@ if (cellIdentity) {
   const s = kept === undefined ? undefined : checkCellSettings(cellIdentity.project, kept);
   if (s && typeof s !== 'string' && s.publicUrl) cfg.publicUrl = s.publicUrl;
   if (s && typeof s !== 'string') noteProjectLinks(s);
+  if (s && typeof s !== 'string') applyCellNumbers(s);
 }
 
 const server = http.createServer(async (req, res) => {

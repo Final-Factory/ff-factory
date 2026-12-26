@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Daemon, LEAVE_JOBS_MS, LEAVE_OUTBOX_MS } from './daemon.ts';
 import { peerView, readSharedRootFacts, SHARED_ROOT, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
-import { AGENT_CAP_REFUSAL } from '../server/machines.ts';
+import { AGENT_CAP_REFUSAL, MachineManager, PEER_FOLDER_REFUSAL } from '../server/machines.ts';
+import { Agents } from '../server/agents.ts';
+import { Identity } from '../server/identity.ts';
+import { SessionManager } from '../server/sessions.ts';
+import { Store } from '../server/store.ts';
+import type { Config } from '../server/config.ts';
+import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 /** The parts of the daemon these tests ask. */
@@ -351,18 +357,235 @@ test('w11545: neither daemon deletes a light folder the other made, with its wor
   }
   assert.deepEqual(removed, []);
   assert.ok(fs.existsSync(path.join(at('agent1'), 'work.txt')) && fs.existsSync(path.join(at('agent2'), 'work.txt')));
-  // w11591: its report says which folder is another portal's, so that the portal can say so; the parent says it of none.
-  const reported = (i: unknown) => {
-    const w = i as Wire & { reportSandboxes(): void };
-    const got: { type: string; list?: { id: string; otherPortals?: boolean }[] }[] = [];
-    w.send = (x) => void got.push(x as (typeof got)[0]);
-    Object.assign(w, { pool: { configured: true, list: () => [], diskState: () => undefined } });
-    w.reportSandboxes();
-    return got.find((x) => x.type === 'sandboxes')!.list!.filter((x) => x.id.startsWith('agent')).map((x) => [x.id, !!x.otherPortals]);
-  };
-  assert.deepEqual(reported(child), [['agent1', true], ['agent2', false]]);
-  assert.deepEqual(reported(parent), [['agent1', false], ['agent2', false]]);
-
   await ask(child, { sandbox: 'agent2', op: 'delete' });
   assert.deepEqual(removed, ['agent2'], 'the control: its own folder it may delete');
+});
+
+/** What the light folder tests ask of a daemon, its folders real. */
+interface LightInner extends Inner {
+  sandboxRoot(): string;
+  sharedStartRefusal(sandbox: string, session: string): string | undefined;
+  reportSandboxes(): void;
+  createLight(id: string): Promise<string>;
+  lightClones(id: string, text: string): Promise<string>;
+  pool: { configured: boolean };
+  rootPeers: { reread(): void };
+  send(m: unknown): void;
+  onMessage(m: unknown): void;
+}
+
+function lightPair(t: TestContext) {
+  const p = pair(t);
+  const [parent, child] = [p.parent, p.child] as unknown as LightInner[];
+  const at = (id: string) => path.join(p.root, 'agent-work', id);
+  for (const d of [parent!, child!]) {
+    d.sandboxRoot = () => p.root;
+    d.lightClones = async (_id, text) => text;
+    Object.defineProperty(d.pool, 'configured', { get: () => true });
+  }
+  /** Both say what they hold, the main one last, and each reads the other anew. */
+  const tell = () => {
+    child!.writeSharedRootFacts();
+    parent!.writeSharedRootFacts();
+    child!.rootPeers.reread();
+    parent!.rootPeers.reread();
+  };
+  /** One sandbox op; `seen` gets everything the daemon sends its portal meanwhile. */
+  const ask = async (d: LightInner, m: object, seen: (x: never) => void = () => undefined) => {
+    let got: { ok: boolean; text: string } | undefined;
+    d.send = (x) => {
+      const a = x as { type: string; id?: string; ok: boolean; text: string };
+      if (a.type === 'sandbox_result' && a.id === 'q') got = a;
+      else seen(x as never);
+    };
+    d.onMessage({ type: 'sandbox', id: 'q', ...m });
+    for (let n = 0; n < 6000 && !got; n++) await new Promise((r) => setTimeout(r, 10));
+    return `${got?.ok} ${got?.text}`;
+  };
+  /** The list of sandboxes it sends its portal. */
+  const reported = (d: LightInner) => {
+    let got: { list: MachineSandbox[] } = { list: [] };
+    d.send = (x) => void ((x as { type: string }).type === 'sandboxes' && (got = x as typeof got));
+    d.reportSandboxes();
+    return got;
+  };
+  const listed = (d: LightInner) => {
+    return Object.fromEntries(reported(d).list.filter((s) => s.kind === 'light').map((s) => [s.id, s.otherPortal === true]));
+  };
+  return { root: p.root, childFacts: p.childFacts, parent: parent!, child: child!, at, tell, ask, reported, listed };
+}
+
+test("w11587: each daemon starts workers in and makes only its own light folders; the other's idle, empty ones are refused both ways", async (t) => {
+  const { parent, child, at, tell, ask, listed } = lightPair(t);
+  tell();
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent1' }), /^true Made/);
+  assert.match(await ask(child, { op: 'create', sandbox: 'agent2' }), /^true Made/);
+  tell();
+  assert.deepEqual([fs.readdirSync(at('agent1')), fs.readdirSync(at('agent2'))], [[], []], 'idle and empty');
+  for (const [d, own, other] of [[parent, 'agent1', 'agent2'], [child, 'agent2', 'agent1']] as const) {
+    assert.equal(d.sharedStartRefusal(own, 'dddddddd'), undefined, `${own} is its own`);
+    const why = d.sharedStartRefusal(other, 'dddddddd') ?? '';
+    assert.match(why, /belongs to another portal/, `${other} is not`);
+    assert.match(why, PEER_FOLDER_REFUSAL);
+    assert.match(why, AGENT_CAP_REFUSAL, 'an older portal queues the message again');
+    assert.match(await ask(d, { op: 'create', sandbox: other }), /^false .*belongs to another portal/);
+    assert.match(await ask(d, { op: 'delete', sandbox: other, force: true }), /^false /);
+    assert.deepEqual(listed(d), { [own]: false, [other]: true });
+  }
+  assert.ok(fs.existsSync(at('agent1')) && fs.existsSync(at('agent2')));
+
+  assert.match(await ask(parent, { op: 'delete', sandbox: 'agent1', force: true }), /^true /);
+  tell();
+  assert.match(await ask(child, { op: 'create', sandbox: 'agent1' }), /^true Made/, 'a number the other gave up is free');
+});
+
+test('w11587: two daemons that make one number at one moment do not both get it', async (t) => {
+  const { parent, child, at, tell, ask } = lightPair(t);
+  tell();
+  let other = '';
+  const make = parent.createLight.bind(parent);
+  // The project's daemon is asked while the main one has said the number is its own and has not made the folder yet.
+  parent.createLight = async (id) => {
+    other = await ask(child, { op: 'create', sandbox: id });
+    return make(id);
+  };
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent1' }), /^true Made/);
+  assert.match(other, /^false .*belongs to another portal/);
+  assert.ok(fs.existsSync(at('agent1')));
+  tell();
+  assert.equal(parent.sharedStartRefusal('agent1', 'dddddddd'), undefined);
+  assert.match(child.sharedStartRefusal('agent1', 'dddddddd') ?? '', /belongs to another portal/);
+});
+
+test('w11587: a daemon that does not say which folders are its own may have made each one the other did not', async (t) => {
+  const { root, childFacts, parent, child, at, tell, ask, listed } = lightPair(t);
+  tell();
+  await ask(parent, { op: 'create', sandbox: 'agent1' });
+  await ask(child, { op: 'create', sandbox: 'agent2' });
+  tell();
+  // Older code: its facts name no folder. The main daemon knows its own from before, and cannot tell whose any other is.
+  edit(childFacts, (f) => delete f.made);
+  fs.mkdirSync(at('agent3'));
+  parent.writeSharedRootFacts();
+  parent.rootPeers.reread();
+  assert.equal(parent.sharedStartRefusal('agent1', 'dddddddd'), undefined);
+  for (const id of ['agent2', 'agent3']) {
+    const why = parent.sharedStartRefusal(id, 'dddddddd') ?? '';
+    assert.match(why, /or may be: .*older code/, id);
+    assert.doesNotMatch(why, PEER_FOLDER_REFUSAL, 'not for good: the worker waits, it is not moved');
+  }
+  assert.deepEqual(listed(parent), { agent1: false, agent2: true, agent3: true });
+  // The other way round: an older main daemon says nothing, and what the project did not make is the main one's.
+  const main = path.join(root, 'daemon', path.basename(childFacts));
+  edit(main, (f) => delete f.made);
+  child.rootPeers.reread();
+  assert.equal(child.sharedStartRefusal('agent2', 'dddddddd'), undefined);
+  assert.match(child.sharedStartRefusal('agent1', 'dddddddd') ?? '', /belongs to another portal/);
+  // No word at all: nobody starts anywhere, and nobody is moved for it.
+  fs.rmSync(childFacts);
+  parent.rootPeers.reread();
+  assert.doesNotMatch(parent.sharedStartRefusal('agent1', 'dddddddd') ?? '', PEER_FOLDER_REFUSAL);
+  assert.match(parent.sharedStartRefusal('agent1', 'dddddddd') ?? '', AGENT_CAP_REFUSAL);
+});
+
+/** A portal of its own, its data beside the root's folders. */
+function portalOn(t: TestContext, root: string) {
+  const dir = path.join(root, 'portal');
+  const cfg = { dataDir: dir, sandboxRoot: dir, standingRoot: path.join(dir, '_agents'), repo: { url: path.join(dir, 'base'), basePath: path.join(dir, 'base') }, defaultBase: 'origin/master', models: ['opus'], defaultModel: 'opus', protectedPaths: [], limits: { maxSessions: 6, maxUnity: 1 }, worker: { effort: 'high' } } as unknown as Config;
+  fs.mkdirSync(dir);
+  const store = new Store(dir);
+  const sessions = new SessionManager(cfg, store);
+  const machines = new MachineManager(cfg, store, sessions);
+  const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => []));
+  t.after(async () => {
+    agents.orchestrators.close();
+    clearInterval(agents.placeAgainTick);
+    agents.close();
+    sessions.stopAll();
+    await new Promise((r) => setTimeout(r, 60));
+    store.flush();
+  });
+  return { store, sessions, machines, agents };
+}
+
+test("w11587: a worker refused in the other portal's light folder goes on in a new one of its own portal's, both ways", async (t) => {
+  for (const way of ['project', 'main'] as const) {
+    const { root, parent, child, at, tell, ask, listed } = lightPair(t);
+    const [mine, theirs] = way === 'project' ? [child, parent] : [parent, child];
+    tell();
+    assert.match(await ask(theirs, { op: 'create', sandbox: 'agent1' }), /^true Made/);
+    tell();
+
+    const { store, sessions, machines, agents } = portalOn(t, root);
+    const now = new Date().toISOString();
+    store.putMachine({ id: 'box', name: 'box', platform: 'linux', createdAt: now, sessionIds: [], sandboxes: [], sandboxPool: { root, maxSandboxes: 0, maxUnity: 0 } } as unknown as Machine);
+    const m = machines as unknown as { onMessage(id: string, x: unknown): void; offersLight(id: string): boolean; isOnline(id: string): boolean; requireSandboxDaemon(id: string): Machine; sandboxCall(id: string, x: object): Promise<string>; starting: Map<string, unknown> };
+    m.isOnline = m.offersLight = () => true;
+    m.requireSandboxDaemon = (id) => store.machines.get(id)!;
+    const asked: string[] = [];
+    m.sandboxCall = async (_id, x) => {
+      asked.push((x as { sandbox: string }).sandbox);
+      const a = await ask(mine, x, (y: { type: string }) => y.type === 'sandboxes' && m.onMessage('box', y));
+      if (a.startsWith('true ')) return a.slice(5);
+      throw new Error(a.slice(6));
+    };
+    const place = agents.placeAgain as unknown as { d: { online(id: string): boolean; agentsFull?: unknown } };
+    place.d.online = () => true;
+    place.d.agentsFull = () => undefined;
+
+    const w = machines.createSession('box', { kind: 'worker', title: 'w1', permissionMode: 'default' } as never).info as SessionInfo;
+    Object.assign(w, { machineSandbox: 'agent1', turns: 3, status: 'running' });
+    m.starting.set(w.id, { at: Date.now(), text: 'go on', from: 'Ben', uuid: 'u1', images: [], attachments: [] });
+    m.onMessage('box', { type: 'failed', sessionId: w.id, error: mine.sharedStartRefusal('agent1', w.id) });
+    assert.notEqual(w.status, 'error', way);
+    assert.deepEqual((sessions as unknown as { queue: { text: string }[] }).queue.map((q) => q.text), ['go on'], 'its message waits');
+
+    // The portal has not been told of agent1: it asks for that number first, and takes another when it is refused.
+    for (let n = 0; n < 500 && w.machineSandbox === 'agent1'; n++) {
+      agents.placeAgain.answer(w);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.deepEqual([way, asked, w.machineSandbox, w.placeReleased], [way, ['agent1', 'agent2'], 'agent2', undefined]);
+    assert.equal(w.movedFrom?.refused, true);
+    assert.ok(fs.existsSync(at('agent1')) && fs.existsSync(at('agent2')));
+    tell();
+    assert.equal(mine.sharedStartRefusal('agent2', w.id), undefined, 'and it starts there');
+    assert.deepEqual(listed(mine), { agent1: true, agent2: false });
+  }
+});
+
+test("w11587: the main portal lists the project's light folders as the other portal's: none counted, none free, none deleted", async (t) => {
+  const { root, parent, child, at, tell, ask, reported } = lightPair(t);
+  tell();
+  // agent1 is the main portal's own; the project made agent2 and agent3, and nobody works in any of them.
+  await ask(parent, { op: 'create', sandbox: 'agent1' });
+  for (const sandbox of ['agent2', 'agent3']) assert.match(await ask(child, { op: 'create', sandbox }), /^true Made/);
+  tell();
+  const { store, machines, agents } = portalOn(t, root);
+  const m = machines as unknown as { onMessage(id: string, x: unknown): void; offersLight(id: string): boolean; isOnline(id: string): boolean };
+  m.isOnline = m.offersLight = () => true;
+  store.putMachine({ id: 'box', name: 'box', platform: 'linux', createdAt: new Date().toISOString(), sessionIds: [], sandboxes: [], sandboxPool: { root, maxSandboxes: 0, maxUnity: 0 } } as unknown as Machine);
+  m.onMessage('box', reported(parent));
+
+  const text = agents.describeAllSandboxes();
+  assert.match(text, /: 1 \(0 in use, 1 free\);.*; 2 more are another portal's on this computer/);
+  assert.match(text, /- box\/agent1 \(light folder, empty: deleted once no open request holds it\)/, 'the control: its own');
+  for (const id of ['agent2', 'agent3']) {
+    const line = text.split('\n').find((l) => l.startsWith(`- box/${id} `)) ?? '';
+    assert.match(line, /light folder of another portal on this computer: no worker of this portal starts in it, and this portal does not delete it/, id);
+    assert.doesNotMatch(line, /empty|deleted once/, id);
+  }
+  const box = store.machines.get('box')!;
+  assert.deepEqual(agents.sandboxesFree('box', box.sandboxes!).slice(1), [false, false], 'nor free on the page');
+
+  // Hours later, and even where this portal once had a finished worker under the same number: only its own is asked to go.
+  for (const sb of box.sandboxes!) Object.assign(sb, { createdAt: new Date(Date.now() - 86_400_000).toISOString(), madeHere: true });
+  const dropped: string[] = [];
+  const place = agents.placeAgain as unknown as { d: { online(id: string): boolean; dropLight(m: string, id: string): Promise<string> }; lightSweep(did: string[]): void };
+  place.d.online = () => true;
+  place.d.dropLight = async (_m, id) => (dropped.push(id), 'deleted');
+  place.lightSweep([]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(dropped, ['agent1']);
+  assert.ok(fs.existsSync(at('agent2')) && fs.existsSync(at('agent3')));
 });

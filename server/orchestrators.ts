@@ -132,7 +132,7 @@ import { mergeOwnerCheck, mergeOwnerRefusal, priorWorkerCiPrsFromLog, type Merge
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import { SLOT_GRANT_MS } from './ffuSlotWait.ts';
+import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
@@ -634,6 +634,8 @@ export interface OrchestratorsDeps {
   restoreWake?: (sessionId: string, note: string, resumeOf?: string) => boolean;
   /** w11473: a worker was just given an ffu build slot: its computer is told now, not at the next heartbeat (Machines.tellOwnersSoon). */
   slotGranted?: () => void;
+  /** w11593: whether the slot set aside for a resumed worker (or, that run out, a free one) is its to take now; 'unsure' until its computer has it on file. */
+  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure';
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
@@ -2826,6 +2828,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   // ---------------------------------------------------------------- the ledger
 
+  /** w11590: for a caller that looked `id` up and found nothing: which portal has it, when that is known. */
+  noSuchRequest(id: string): string {
+    return missingWork(this.store, id, `no request "${id}"; list_work shows them`);
+  }
+
   requireWork(id: string): WorkItem {
     const w = this.store.work.get(id.trim().toLowerCase());
     if (!w) throw new Error(missingWork(this.store, id, `no work request "${id}"; list_work shows them`));
@@ -3485,7 +3492,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         machine: (id) => machines.some((m) => same(m.id, id)),
       }, branches).filter((k) => !SUBJECT_KEY.test(k)),
     ]);
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     // What it needs of a computer is decided once, here (w1098), never guessed again when it is placed.
     const placed = resolveNeeds({ needs: input.needs, repo: input.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
     // The threads it is the work for are its scope: a dev request from one of them joins it (docs/ffbox.md, "Dev requests").
@@ -3687,7 +3694,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     ].join('\n');
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'normal',
@@ -3762,7 +3769,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const now = this.now();
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'normal',
@@ -5052,7 +5059,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (actions.length !== 1) throw new Error('when needs exactly one action: approve, decline, or close (done or cancelled)');
     const action = actions[0];
     const when = parseCondition(input.when!, w.id);
-    if (when.kind === 'request_done' && !findWork(this.store, when.ref) && !unreadWork(this.store, when.ref)) throw new Error(`no request "${when.ref}"; list_work shows them`);
+    if (when.kind === 'request_done' && !findWork(this.store, when.ref) && !unreadWork(this.store, when.ref)) throw new Error(missingWork(this.store, when.ref, `no request "${when.ref}"; list_work shows them`));
     const note = input.note?.trim() || undefined;
     // What it will do must be theirs to do now: the same rules as doing it at once.
     if (action === 'approve' || action === 'decline') {
@@ -6252,7 +6259,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const asked = input.blockers?.length ? input.blockers : input.blocker ? [input.blocker] : [];
       if (!asked.length && !kept.length) throw new Error('block needs blocker (or blockers, for several): what it waits for (kind, ref, what; until for a time). A person it waits on is ask; capacity is queue.');
       // w5167: with each machine's disk reading, so a disk blocker over its line is refused, never recorded and cleared at once.
-      const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
+      const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), whose: (id: string) => this.store.whose?.(id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
       for (const b of asked) {
         const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
@@ -6609,7 +6616,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.resumeOn = undefined;
       return [];
     }
-    this.noteResume(w, sid, note);
+    this.noteResume(w, sid, note, slot);
     // Folded in above: not handed back again when the rest clears (unblock's handBackCheckIns).
     if (held && still?.length) {
       const rest = w.heldCheckIns!.filter((h) => h !== held);
@@ -6683,9 +6690,80 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return refs.map((ref) => this.store.work.get(ref)).map((r) => (r ? this.d.publishedFiles?.(r) : '')).filter(Boolean).map((b) => ` ${b}`).join('');
   }
 
-  private noteResume(w: WorkItem, sid: string, note: string) {
-    const r: GateResume = { session: sid, at: this.now().toISOString(), mark: note.slice(0, 120), note, seq: this.store.lastSeq(sid), tries: 1 };
+  private noteResume(w: WorkItem, sid: string, note: string, slot?: WorkBlocker) {
+    const r: GateResume = { session: sid, at: this.now().toISOString(), mark: note.slice(0, 120), note, seq: this.store.lastSeq(sid), tries: 1, ...(slot && promisesSlot(note, slot.ref!) ? { slot: { machine: slot.ref!, since: slot.at } } : {}) };
+    this.setResumesTaken(w, (w.resumesTaken ?? []).filter((x) => x.session !== sid));
     w.gateResumes = [...(w.gateResumes ?? []).filter((x) => x.session !== sid), r];
+  }
+
+  private setResumesTaken(w: WorkItem, l: NonNullable<WorkItem['resumesTaken']>) {
+    w.resumesTaken = l.length ? l : undefined;
+  }
+
+  private noteTaken(w: WorkItem, r: { session: string; mark: string; seq: number }) {
+    this.setResumesTaken(w, [...(w.resumesTaken ?? []).filter((x) => x.session !== r.session), { session: r.session, mark: r.mark, seq: r.seq }]);
+  }
+
+  /**
+   * w11593: a gate's resume, as it is handed to its worker's computer. On 2026-12-26 85ba5146 (LothDesktop) was unblocked for a
+   * slot, waited minutes for the agent limit, was told twice that the slot was set aside for it for 10 minutes, and found all
+   * four held. So one its transcript shows already does not go again, and a slot's is judged again here: still its, and its
+   * SLOT_GRANT_MS begin now; its computer has not confirmed it yet, and it waits a moment; gone, and the worker goes back to its
+   * place in line, not started for nothing.
+   */
+  resumeNow(workId: string, sid: string, note: string): { hold: string } | { drop: string } | undefined {
+    const w = this.store.work.get(workId.toLowerCase());
+    if (!w) return undefined;
+    const mark = note.slice(0, 120);
+    const pending = w.gateResumes?.find((r) => r.session === sid && r.mark === mark);
+    const sent = pending ?? w.resumesTaken?.find((r) => r.session === sid && r.mark === mark);
+    if (sent && this.store.readTranscript(sid, 400).some((e) => e.seq > sent.seq && e.kind === 'user' && e.text.includes(mark))) {
+      if (pending) {
+        this.dropResume(w, sid);
+        this.noteTaken(w, pending);
+        this.store.putWork(w);
+      }
+      return { drop: `it has this resume of ${w.id} already` };
+    }
+    const slot = pending?.slot;
+    if (!slot || w.status !== 'active' || this.store.sessions.get(sid)?.machineId?.toLowerCase() !== slot.machine) return undefined;
+    const now = this.now();
+    const had = w.slotGrants?.find((g) => g.session === sid && g.machine === slot.machine);
+    const stands = this.d.slotStands?.(slot.machine, sid, { since: slot.since, at: had?.at ?? slot.since });
+    if (stands === undefined) return undefined;
+    if (stands === 'unsure') return { hold: `${slot.machine} has not confirmed yet that it keeps an ffu build slot for it` };
+    const others = (w.slotGrants ?? []).filter((g) => g !== had);
+    if (stands) {
+      w.slotGrants = [...others, { session: sid, machine: slot.machine, since: slot.since, at: now.toISOString(), first: had?.first ?? had?.at ?? slot.since }];
+      this.store.putWork(w);
+      this.d.slotGranted?.();
+      return undefined;
+    }
+    w.slotGrants = others.length ? others : undefined;
+    w.blocked = this.makeGate({ kind: 'ffuslot', ref: slot.machine, what: `an ffu build slot on ${slot.machine}` }, slot.since, `worker ${sid}`);
+    w.alsoBlocked = undefined;
+    w.status = 'blocked';
+    w.heldCheckIns = [...(w.heldCheckIns ?? []).filter((h) => h.session !== sid), { session: sid, at: now.toISOString(), note: withoutSlotPromise(note, slot.machine), resume: true }];
+    this.dropResume(w, sid);
+    this.stamp(w, `the ffu build slot on ${slot.machine} went to another worker before worker ${sid} could start: Blocked on one again, its place in line kept (w11593)`);
+    this.store.putWork(w);
+    this.d.slotGranted?.();
+    return { drop: `the ffu build slot on ${slot.machine} it was for went to another worker before it could start; ${w.id} waits for one again, its place in line kept` };
+  }
+
+  /** w11593: the resume resumeNow let go was refused by its computer: the set-aside runs from its first moment again, so no slot stays idle for a worker that cannot start. */
+  resumeRefused(workId: string, sid: string) {
+    const w = this.store.work.get(workId.toLowerCase());
+    const g = w?.slotGrants?.find((x) => x.session === sid && x.first);
+    if (!w || !g) return;
+    w.slotGrants = w.slotGrants!.map((x) => (x === g ? { session: g.session, machine: g.machine, since: g.since, at: g.first! } : x));
+    this.store.putWork(w);
+    this.d.slotGranted?.();
+  }
+
+  private dropResume(w: WorkItem, sid: string) {
+    const left = (w.gateResumes ?? []).filter((r) => r.session !== sid);
+    w.gateResumes = left.length ? left : undefined;
   }
 
   /**
@@ -6709,7 +6787,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const s = this.store.sessions.get(r.session);
         if (!s) continue;
         const delivered = this.store.readTranscript(r.session, 400).some((e) => e.seq > r.seq && e.kind === 'user' && e.text.includes(r.mark));
-        if (delivered) continue;
+        if (delivered) {
+          this.noteTaken(w, r);
+          continue;
+        }
         if (now - Date.parse(r.at) < RESUME_SWEEP_MS || this.d.pendingWake?.(r.session) || queued(r.session) || s.status === 'running' || s.status === 'starting') {
           left.push(r);
           continue;
@@ -7386,7 +7467,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const title = clip(f.title, 120);
     const placed = resolveNeeds({ repo: c.repo, title, brief: f.brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(f.brief, 8000),
       priority: f.priority,
@@ -7415,7 +7496,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   fileFolderSave(r: FolderSaveRequest): WorkItem {
     const now = this.now().toISOString();
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title: clip(r.title, 120),
       brief: clip(r.brief, 8000),
       priority: 'low',
@@ -8578,7 +8659,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     );
     const ffu = ffuTimedLeg(w, x);
     const leg: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief,
       ...(ffu && isCargoRepo(w.repo) ? { repo: w.repo } : {}),
@@ -8929,7 +9010,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       8000,
     );
     const p: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief,
       constraints: pairText(pair),
@@ -9176,7 +9257,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (!asked.length) throw new Error('name what it waits for: requests (ids), reports (ids of requests whose worker must report first), prs (owner/repo#123 or a github.com link), deploys ("portal" or a machine id) and/or disk (true: free disk space on your machine). A person is waiting_on_person; a time is wake_me');
     asked[0] = { ...asked[0], what: clip(what, 200) };
-    const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
+    const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), whose: (id: string) => this.store.whose?.(id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     for (const b of asked) {
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
@@ -10183,7 +10264,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (on) return on.id;
     const now = this.now();
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title: clip(s.title, 120),
       brief: clip(prompt, 8000),
       priority: 'normal',
@@ -11270,7 +11351,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (mine.filter((age) => age < 3_600_000).length >= lim.perHour) throw new Error(`standing agents' cap: ${lim.perHour} delegations filed an hour (config workLimits.standing)`);
       if (mine.filter((age) => age < 86_400_000).length >= lim.perDay) throw new Error(`standing agents' cap: ${lim.perDay} delegations filed a day (config workLimits.standing)`);
     }
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     const keys = [...new Set([...textKeys(`${title}\n${brief}`, this.knownBranches()), `delegation:${f.delegationId}`])];
     const requesters = [asRequester(f.owner), ...(f.approvedBy && !same(f.approvedBy.userId, f.owner.userId) ? [asRequester(f.approvedBy)] : [])];
     const how = f.approvedBy ? `approved by ${f.approvedBy.displayName}` : `auto-approved under its rules`;
@@ -11476,7 +11557,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     ].join('\n');
     const placed = resolveNeeds({ repo: p.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'frantic',
@@ -11736,7 +11817,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const asked = asWorkPriority(f.priority) ?? 'normal';
     const failure = intakeFailure(f);
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(f.brief, 8000),
       priority: failurePriority(asked, failure),
@@ -11790,7 +11871,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const inFlight = this.blockingOverlaps(w)[0];
     // Lothsahn's rule (2026-09-29): what is not an obvious bug, nor a reviewer's own request, waits for a reviewer.
-    // An ordinary bug's rule comes with allowed: false (intakeRules.ts stopsOnly, w11574).
+    // An ordinary bug's rule comes with allowed: false (intakeRules.ts byKind, w11574).
     const why = f.approved
       ? undefined
       : f.triage.class === 'needs-human'
@@ -12418,7 +12499,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       '~~~',
       ...(f.transcript?.trim() ? ['', 'The conversation so far, as FFBox recorded it (newest last):', quoteUntrusted(f.transcript, 2500)] : []),
     ].join('\n');
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     // Desyncs, crashes and hangs are urgent (w4810): a report key FFBox sent, else the operator's own title and text.
     const failure = requestFailure(title, f.brief, f.keys);
     const w: WorkItem = {

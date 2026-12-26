@@ -490,6 +490,8 @@ export function machineSandboxGlance(sb: MachineSandbox, sessions: SessionInfo[]
   if (sb.status === 'deleting') return { tone: 'blue', label: 'Deleting', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'cleanup') return { tone: 'blue', label: 'Cleanup', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'error') return { tone: 'red', label: 'Failed', detail: firstLine(sb.statusDetail), attention };
+  // w11587: a light folder another portal on that computer made.
+  if (sb.otherPortal && !sessions.length) return { tone: 'grey', label: "Another portal's", attention };
   // Free when nobody works there (w575: the label is the sandbox's name and says nothing about use).
   return agentsGlance(sb.id, sessions, attention, sb.unity, sessions.length === 0);
 }

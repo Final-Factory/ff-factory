@@ -63,6 +63,11 @@ export interface CleanupFacts {
   lastKnown?: { portal: string; ids: string[] };
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
   owners?: Record<string, SessionOwner>;
+  /**
+   * w11593: the build slots set aside for resumed workers by any portal of this computer (machine/ffuSlotPlaces.ts readSetAsides).
+   * Never in the file the daemon writes: a take adds them as it reads it.
+   */
+  setAside?: Record<string, { since: string; at: string }>;
   /** When the portal last sent `owners` (ISO): a session newer than it may be on a request it does not list yet (w9027). */
   ownersAt?: string;
   /** Request ids open and closed in the ledger, as the portal last said (server/staleOutput.ts StaleContext). */
