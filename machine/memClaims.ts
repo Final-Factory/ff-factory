@@ -44,12 +44,18 @@ const HELD_EVERY_MS = 15_000;
 export interface Claims {
   ciGB: number;
   workersGB: number;
+  /** w11584: what the other daemons on this root claim (`peers` of the read), in neither figure above. */
+  peersGB?: number;
 }
 
 const CLAIM_RE = /^claim-(\d+)$/;
 
-/** The live claims in `root`'s build gate, but for `own`'s; nothing there, or nothing readable, is no claim. */
-export function readClaims(root: string, o: { now: number; alive(pid: number): boolean; own?: number; pids?: Set<number> }): Claims {
+/**
+ * The live claims in `root`'s build gate, but for `own`'s; nothing there, or nothing readable, is no claim. The claims of
+ * `peers`, the other daemons on this root, are Unity's and not a CI step's: counted apart, and never among `pids`, since a
+ * worker's build that runs below such a daemon has no claim of its own.
+ */
+export function readClaims(root: string, o: { now: number; alive(pid: number): boolean; own?: number; pids?: Set<number>; peers?: readonly number[] }): Claims {
   const out: Claims = { ciGB: 0, workersGB: 0 };
   const names = (d: string): string[] => {
     try {
@@ -71,6 +77,10 @@ export function readClaims(root: string, o: { now: number; alive(pid: number): b
       }
       const [left, at] = text.trim().split(/\s+/).map(Number);
       if (left > 0 && Number.isFinite(left) && o.now - at * 1000 < CLAIM_STALE_MS && o.alive(pid)) {
+        if (o.peers?.includes(pid)) {
+          out.peersGB = (out.peersGB ?? 0) + left;
+          continue;
+        }
         gb += left;
         o.pids?.add(pid);
       }
@@ -176,11 +186,17 @@ export interface UnityMemoryDeps {
   ciJobs?: Pick<CiJobMemory, 'look'>;
   /** w11487: the processes a pause holds still now (machine/benchQuiet.ts): a build among them grows into nothing. */
   paused?(): ReadonlySet<number>;
+  /**
+   * w11584: the other daemons on this root, by pid. Both see every Unity on the computer, so only the main one claims what
+   * those still grow into; a project's claims its own promised starts. `main`: the main daemon's pid, in a project's, while
+   * its word is fresh; absent, this daemon claims it all.
+   */
+  peers?(): { pids: number[]; main?: number };
   /** Where the folder is written and read: here when absent, the daemon's on a thread (w10397: one mkdir held it 6.8 s). */
   files?: {
     write(root: string, pid: number, leftGB: number, now: number): Promise<boolean>;
-    read(root: string, now: number, own: number): Promise<Claims>;
-    readWithPids?(root: string, now: number, own: number): Promise<Claims & { pids: number[] }>;
+    read(root: string, now: number, own: number, peers?: number[]): Promise<Claims>;
+    readWithPids?(root: string, now: number, own: number, peers?: number[]): Promise<Claims & { pids: number[] }>;
   };
 }
 
@@ -206,6 +222,8 @@ export class UnityMemory {
   private heldAt = -Infinity;
   private heldKey = '';
   private last?: { gb: number; at: number };
+  /** What the Unity processes here still grew into at the last look, GB: the part the main daemon claims for both. */
+  private growsGB = 0;
   private warned = false;
 
   constructor(d: UnityMemoryDeps) {
@@ -215,7 +233,7 @@ export class UnityMemory {
   /** One look at the process list and the folder. Nothing thrown: a figure that cannot be read counts as before w10901. */
   async look(procs: Proc[], unity: UnityProcess[], waited = false): Promise<MemClaimed> {
     const now = this.d.now();
-    const { claims: c, claimPids } = await this.othersWithPids();
+    const { claims: read, claimPids } = await this.othersWithPids();
     const young = this.young(unity, now);
     const builds = slotBuilds(procs, claimPids);
     const activeBuilds = new Set(builds);
@@ -256,28 +274,38 @@ export class UnityMemory {
       if (t.unity) unityGB += left;
       else buildsGB += left;
     }
+    this.growsGB = unityGB;
+    const c = this.withPeers(read);
     const ci = await this.d.ciJobs?.look(procs, (pid) => treeOf(pid, children), waited);
     return { ciClaimGB: c.ciGB, buildsGB: buildsGB + c.workersGB, unityGB, ...(ci ? { ci } : {}), others: c };
   }
 
   /** What others claim now: read again after this daemon wrote its own, so of two starts at one moment one sees the other. */
   async others(): Promise<Claims> {
-    const off = await this.d.files?.read(this.d.root, this.d.now(), this.d.pid).catch(() => undefined);
-    return off ?? readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid });
+    const peers = this.d.peers?.().pids;
+    const off = await this.d.files?.read(this.d.root, this.d.now(), this.d.pid, peers).catch(() => undefined);
+    return this.withPeers(off ?? readClaims(this.d.root, { now: this.d.now(), alive: (pid) => this.d.alive(pid), own: this.d.pid, peers }));
+  }
+
+  /** The other daemons' claims beside the workers' steps: of the main one's, only what this daemon does not count itself. */
+  private withPeers({ peersGB, ...c }: Claims): Claims {
+    if (!peersGB) return c;
+    return { ...c, workersGB: c.workersGB + (this.d.peers?.().main !== undefined ? Math.max(0, peersGB - this.growsGB) : peersGB) };
   }
 
   private async othersWithPids(): Promise<{ claims: Claims; claimPids: Set<number> }> {
     const now = this.d.now();
-    const off = await this.d.files?.readWithPids?.(this.d.root, now, this.d.pid).catch(() => undefined);
-    if (off) return { claims: { ciGB: off.ciGB, workersGB: off.workersGB }, claimPids: new Set(off.pids) };
+    const peers = this.d.peers?.().pids;
+    const off = await this.d.files?.readWithPids?.(this.d.root, now, this.d.pid, peers).catch(() => undefined);
+    if (off) return { claims: { ciGB: off.ciGB, workersGB: off.workersGB, ...(off.peersGB ? { peersGB: off.peersGB } : {}) }, claimPids: new Set(off.pids) };
     const claimPids = new Set<number>();
-    const claims = readClaims(this.d.root, { now, alive: (pid) => this.d.alive(pid), own: this.d.pid, pids: claimPids });
+    const claims = readClaims(this.d.root, { now, alive: (pid) => this.d.alive(pid), own: this.d.pid, pids: claimPids, peers });
     return { claims, claimPids };
   }
 
-  /** Claim `gb` for the Unity here (0 removes it). */
+  /** Claim `gb` for the Unity here (0 removes it): in a project's daemon less what the main one claims already. */
   async claim(gb: number): Promise<void> {
-    this.last = { gb, at: this.d.now() };
+    this.last = { gb: this.d.peers?.().main !== undefined ? Math.max(0, gb - this.growsGB) : gb, at: this.d.now() };
     await this.write();
   }
 

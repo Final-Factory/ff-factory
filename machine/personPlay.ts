@@ -134,6 +134,8 @@ export class PersonPlay {
         this.s = undefined;
       }
     }
+    // w11584: off here, with nothing of its own to take back: the hold on file is the other daemon's on this root
+    if (!set.enabled && !this.writing && (this.written ?? '{}') === '{}') return;
     this.write();
   }
 

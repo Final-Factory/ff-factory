@@ -413,22 +413,35 @@ export async function cpuLoad(ms: number): Promise<number> {
 // ------------------------------------------------------------------ the ticket
 
 /** A live ticket of someone else's in the queue (a bench_queue.py holder), or undefined. */
-export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive)): string | undefined {
-  const t = queueTickets(benchLockDir(root), alive, boot).find((x) => x.pid !== process.pid);
+export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive), before?: string): string | undefined {
+  const t = queueTickets(benchLockDir(root), alive, boot).find((x) => x.pid !== process.pid && (!before || x.ticket < before));
   return t ? `${t.ticket} ${t.mode} "${t.what}"` : undefined;
 }
 
-/** Take the exclusive ticket in the queue's format, held by this daemon process; returns its name. */
-export function takeTicket(root: string, info: { what: string; session: string; requests: string[]; maxMin: number }, now = Date.now()): string {
+/** Take the exclusive ticket in the queue's format, held by this daemon process; its name, or undefined when someone else came first (w11584). */
+export function takeTicket(root: string, info: { what: string; session: string; requests: string[]; maxMin: number }, now = Date.now()): string | undefined {
   const lock = benchLockDir(root);
   const qdir = benchQueueDir(lock);
   fs.mkdirSync(qdir, { recursive: true });
-  const last = fs.readdirSync(qdir).filter((n) => /^t\d{8}$/.test(n)).map((n) => Number(n.slice(1))).reduce((a, b) => Math.max(a, b), 0);
-  const name = `t${String(last + 1).padStart(8, '0')}`;
+  let last = fs.readdirSync(qdir).filter((n) => /^t\d{8}$/.test(n)).map((n) => Number(n.slice(1))).reduce((a, b) => Math.max(a, b), 0);
+  let name = '';
+  // w11584: a number is one holder's: another daemon on this root, or bench_queue.py, may take the same one at once
+  for (; !name; last++) {
+    const next = `t${String(last + 1).padStart(8, '0')}`;
+    try {
+      fs.mkdirSync(path.join(qdir, next));
+      name = next;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
   const dir = path.join(qdir, name);
-  fs.mkdirSync(dir, { recursive: true });
   const at = new Date(now).toISOString();
   fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ pid: process.pid, owner_pid: process.pid, mode: 'exclusive', what: info.what, session: info.session, requests: info.requests, host: os.hostname(), created: at, max_min: info.maxMin, reason: 'timing', timed_run: true }));
+  if (foreignTicket(root, undefined, undefined, name)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return undefined;
+  }
   fs.writeFileSync(path.join(dir, 'granted'), JSON.stringify({ at, ts: Math.floor(now / 1000) }));
   fs.mkdirSync(lock, { recursive: true });
   fs.writeFileSync(path.join(lock, 'owner'), `${info.what} [${name}]\n`);
@@ -896,11 +909,11 @@ export class TimedRunner {
           try {
             for (let waited = 0; ; waited++) {
               const why = this.d.personBusy() ?? (foreignTicket(root) ? `another ticket is in this machine's bench queue (${foreignTicket(root)})` : undefined);
-              if (!why) break;
-              if (waited % 20 === 0) this.status(o.id, 'waiting', `turn ${turn}: waiting: ${why}`);
+              if (!why) ticket = takeTicket(root, { what: `timed run ${o.id}: ${o.what}`, session: o.session, requests: o.requests, maxMin: 30 });
+              if (ticket) break;
+              if (waited % 20 === 0) this.status(o.id, 'waiting', `turn ${turn}: waiting: ${why ?? "another ticket came first in this machine's bench queue"}`);
               await this.nap(o.id, poll);
             }
-            ticket = takeTicket(root, { what: `timed run ${o.id}: ${o.what}`, session: o.session, requests: o.requests, maxMin: 30 });
             this.status(o.id, 'running', `turn ${turn}: holds the exclusive bench ticket ${ticket}: ${order.length - next} legs left`);
             // 5. The legs.
             const start = Date.now();

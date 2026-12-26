@@ -121,7 +121,7 @@ import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { STORE_FETCH_MS } from './storeFetch.ts';
-import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
+import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, sharedTurn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
 import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, withPinnedUvx, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
@@ -313,6 +313,7 @@ import { keepAncestorsIn } from './onGithub.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
 import { bringMovedNotes } from './movedNotes.ts';
+import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
 import { SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -1440,7 +1441,7 @@ export class Daemon {
     });
   }
   /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
-  private benchSent?: { singleWorker?: boolean; noTimedRuns?: NoTimedRuns; timedAsk?: TimedAskMark; workBars?: WorkBars };
+  private benchSent?: BenchSent;
   private benchPassed?: Record<string, PassedMark>;
   private benchWritten = '';
   private benchRaised = '';
@@ -1919,6 +1920,8 @@ export class Daemon {
     const live = sessions.filter((id) => this.sessionLiveOwn(id));
     const starting = [...this.startingIn].filter(([, until]) => until > Date.now()).map(([id]) => id);
     const file = sharedRootFactsFile(appDirOfConfig(this.cfg));
+    const unity = this.slots.forPeers();
+    const bench = this.benchWord();
     try {
       const own: SharedRootFacts = {
         at: new Date().toISOString(),
@@ -1932,12 +1935,15 @@ export class Daemon {
         ...(this.cleansRoot() ? {} : { made: [...this.lightMade()], clones: [...this.clonesAsked] }),
         resumable: [...this.resumableOwn],
         pool: this.ownSandboxes(),
+        ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
         ...(this.ownersOwn ? { owners: this.ownersOwn, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
         wakes: [...this.wakesOwn],
         // A portal too old to say who may come back leaves this out, and the others then judge nothing finished.
         ...(this.mayReturnOwn ? { mayReturn: [...this.mayReturnOwn] } : {}),
         ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.ownPortalKnows(id)), partKnown: [...this.partKnown] } : {}),
         ...(this.staleCtxOwn ? { context: this.staleCtxOwn } : {}),
+        ...(unity ? { unity } : {}),
+        ...(bench ? { bench } : {}),
       };
       writeSharedRootFacts(file, withLastWord(own, this.lastWord(file)));
     } catch (e) {
@@ -2190,6 +2196,7 @@ export class Daemon {
         ? new UnityMemory({ root: cfg.root, pid: process.pid, stateFile: path.join(appDirOfConfig(cfg), 'unity-seen.json'), now: () => Date.now(), alive: isAlive, memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line),
             // w11487: of a CI job only what it may still grow by is reserved, and a paused build is not growing
             ciJobs: new CiJobMemory({ stateFile: path.join(appDirOfConfig(cfg), 'ci-job-memory.json'), now: () => Date.now(), memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line) }),
+            peers: () => this.peerDaemons(),
             paused: () => new Set(this.benchQuiet?.pausedNow().map((p) => p.pid)),
             files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
@@ -2211,6 +2218,7 @@ export class Daemon {
       alive: isAlive,
       now: () => Date.now(),
       limit: () => this.currentPool()?.maxUnity,
+      peerStarting: () => (this.rootPeers.view()?.unity ?? []).reduce((n, p) => n + p.unstarted, 0),
       // The sandboxes' editors; any other (a person's own) counts as outside the gate (w536: no main-clone place).
       // w5324: with each editor's own session (editor:<sandbox>), whose priority a higher waiter may take its slot over
       places: () => this.pool.list().map((sb) => ({ holder: `sandbox:${sb.id}`, path: sb.path, editorUp: this.pool.editorUp(sb.id), priority: this.pool.stoppedWithin(sb.id, 5 * 60_000), session: editorBenchSession(sb.id), benchQueued: this.pool.bootQueued(sb.id), waitSince: this.pool.memWaitSince(sb.id) })),
@@ -2498,8 +2506,8 @@ export class Daemon {
           return { pid: c.u.pid, sandbox: c.place.id, ...(run?.session ? { session: run.session } : {}), ...(run?.priority ? { startPriority: run.priority } : {}) };
         });
       },
-      exemptSandbox: (id, holder, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(this.benchMarks, this.placedIn(id), holder, buildSession, startPriority, ranked, keepFrantic),
-      outranksHolder: (sandbox, holder, session) => benchOutranks(this.benchMarks, [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
+      exemptSandbox: (id, holder, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(this.allBenchMarks(), this.placedIn(id), holder, buildSession, startPriority, ranked, keepFrantic),
+      outranksHolder: (sandbox, holder, session) => benchOutranks(this.allBenchMarks(), [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
       unknownWork: (sandbox, session) => this.unknownWork(sandbox, session),
       lowerBuild: (pid, procs) => {
@@ -2515,7 +2523,11 @@ export class Daemon {
       noteSandbox: (id, text) => {
         for (const [sid, e] of this.entries) if (e.spec?.sandbox === id) this.benchPlayerNotes.set(sid, [this.benchPlayerNotes.get(sid), text].filter(Boolean).join('\n\n'));
       },
-      writeClosed: (marks) => cfg.root && writeClosedFile(cfg.root, marks, log),
+      writeClosed: (marks) => {
+        const own = new Set(this.pool.list().map((s) => s.id));
+        const theirs = (this.rootPeers.view()?.pool ?? []).map((s) => s.id).filter((id) => !own.has(id));
+        if (cfg.root) writeClosedFile(cfg.root, marks, log, new Set(theirs));
+      },
       log: (line) => log(line),
       now: () => Date.now(),
     });
@@ -2624,7 +2636,8 @@ export class Daemon {
     });
     // w11487: a Unity start that waits long for memory: new builds wait behind it (CI runners never do)
     const editorTurn = new EditorTurn({
-      turn: () => (machineReal ? this.slots.memTurn() : undefined),
+      // w11584: a project's daemon on this root has its own queue, and its builds and this one's take the same memory
+      turn: () => (runnersMine ? sharedTurn(this.slots.memTurn(), this.rootPeers.view()?.unity ?? []) : undefined),
       availGB: () => this.memSnapshot()?.availGB,
       now: () => Date.now(),
       log: (line) => log(line),
@@ -5066,7 +5079,7 @@ export class Daemon {
       live: sessionIds,
       resumable: [...this.resumable],
       ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.olderOf(this.ownersAt, peer?.ownersAt) } : {}) } : {}),
-      ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
+      ...(this.ffuQueued.length || peer?.ffuQueued.length ? { ffuQueued: [...this.ffuQueued, ...(peer?.ffuQueued ?? [])] } : {}),
       // w11545: only once the portal has said who it has; until then no worker is known, so none is judged finished.
       known: this.welcomed ? [...new Set([...this.portalSessions, ...this.entries.keys(), ...(peer?.known ?? [])])].filter((id) => this.portalKnows(id)) : [],
       ...(this.lastKnown() ? { lastKnown: this.lastKnown() } : {}),
@@ -7010,20 +7023,46 @@ export class Daemon {
   private benchBusy = false;
   private benchDue = false;
 
+  /** This daemon's part of priorities.json, once its portal has sent its marks. */
+  private benchWord(): BenchWord | undefined {
+    if (!this.benchSent) return undefined;
+    const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
+    return {
+      sessions: { ...editorSessions(placed, this.benchMarks), ...this.benchMarks },
+      placed: Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!])),
+      sent: this.benchSent,
+    };
+  }
+
+  /** w11584: with the part of the other daemon on this root. */
+  private sharedBench(): BenchWord {
+    const own = this.benchWord();
+    const peer = this.rootPeers.view()?.bench[0];
+    return this.cfg.parentAdmission ? sharedBench(peer, own) : sharedBench(own, peer);
+  }
+
+  private allBenchMarks(): Record<string, BenchPriority> {
+    return { ...this.sharedBench().sessions, ...this.benchMarks };
+  }
+
+  /** w11584: the other daemons on this root, whose memory claims are Unity's (machine/memClaims.ts). */
+  private peerDaemons(): { pids: number[]; main?: number } {
+    const pids = (this.rootPeers.view()?.pids ?? []).filter((pid) => pid !== process.pid && isAlive(pid));
+    return { pids, ...(this.cfg.parentAdmission && pids.length ? { main: pids[0] } : {}) };
+  }
+
   private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
     if (!root || !this.benchSent) return;
     try {
       // Its own read: before the first ticketLook answer that one reads on the main loop.
       const tickets = await startCheck('notes', 'benchTickets', root);
-      const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
-      const base = { ...editorSessions(placed, this.benchMarks), ...this.benchMarks };
-      const where = Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!]));
+      const { sessions: base, placed: where, sent } = this.sharedBench();
       this.benchPassed = passedShared(tickets, this.benchPassed ?? (await startCheck('notes', 'readPassedMarks', root)), new Date(), base, where);
       const { sessions, raised } = raisedSessions(base, tickets, this.benchPassed);
-      const key = JSON.stringify([sessions, this.benchPassed, this.benchSent, where]);
+      const key = JSON.stringify([sessions, this.benchPassed, sent, where]);
       if (key === this.benchWritten) return;
-      if (await startCheck('notes', 'writeBenchPriorities', root, sessions, new Date(), this.benchSent.singleWorker, this.benchSent.noTimedRuns, this.benchSent.timedAsk, this.benchPassed, where, this.benchSent.workBars)) this.benchWritten = key;
+      if (await startCheck('notes', 'writeBenchPriorities', root, sessions, new Date(), sent.singleWorker, sent.noTimedRuns, sent.timedAsk, this.benchPassed, where, sent.workBars)) this.benchWritten = key;
       const now = raised.join(',');
       if (now !== this.benchRaised) {
         this.benchRaised = now;
@@ -7033,6 +7072,8 @@ export class Daemon {
       log(`bench queue: priorities: ${(e as Error).message}`);
     }
   }
+  /** What the shared-root facts last said of the Unity starts: a change is written at once. */
+  private unitySaid = '';
   private async slotTick() {
     let pending = false;
     try {
@@ -7045,6 +7086,12 @@ export class Daemon {
     if (!pending && Date.now() - this.lastSlotTick < 15_000) return;
     this.lastSlotTick = Date.now();
     await this.slots.tick().catch((e) => log(`unity slots: look failed: ${(e as Error).message}`));
+    const u = this.slots.forPeers();
+    const said = JSON.stringify([u?.head?.id, u?.head?.since, u?.unstarted ?? 0]);
+    if (said !== this.unitySaid) {
+      this.unitySaid = said;
+      this.writeSharedRootFacts();
+    }
   }
 
   /**
@@ -11370,6 +11417,7 @@ export class Daemon {
         // Each worker's request priority (w1628): the game repo's bench_queue.py orders tickets by it first.
         this.benchMarks = msg.sessions;
         this.benchSent = { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars };
+        this.writeSharedRootFacts();
         this.benchPriorities();
         this.keepHeavyBar(msg.heavyBar);
         // w1894: this machine's machines.personPlay, kept for a restart before the portal answers
