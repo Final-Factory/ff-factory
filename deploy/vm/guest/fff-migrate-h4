@@ -146,19 +146,29 @@ low_prio() {
 # at full speed anyway: in the 2026-12-19 and 2026-12-21 dry runs that flush filled the disk queue, the portal's own file
 # writes waited behind it (its event loop blocked 22 s, then 33 s), fff-health restarted it and the stop took two minutes
 # (w8946). So these run in a transient systemd scope whose writes to the disk of $FFF_ROOT are capped (cgroup v2 io.max,
-# which covers the kernel's writeback of the scope's dirty pages too). H4_COPY_WRITE_MBPS=0 turns the cap off.
+# which covers the kernel's writeback of the scope's dirty pages too). H4_COPY_WRITE_MBPS=0 turns that cap off.
+# The scope has a memory cap of its own too (w11564): a command the ops worker runs otherwise counts against that worker's
+# OPS_MEMORY_MAX, and on 2026-12-26 a check that outgrew it took the worker's whole process with it, twice.
 H4_COPY_WRITE_MBPS=${H4_COPY_WRITE_MBPS:-40}
 SYSTEMD_RUN=${FFF_SYSTEMD_RUN:-systemd-run}
-# capped CMD...: CMD at low_prio, its disk writes capped at H4_COPY_WRITE_MBPS MB/s when systemd runs the VM. Only the copy
-# check uses it, never a step while the portal is stopped (a cap there would only lengthen the downtime).
+# The files and reports commands: check-files took 337 MB on test data of the live size (1,200 histories, 7 GB unpacked).
+FILES_MEMORY_MAX=1G
+# The copy check's steps: the join holds both sides of one history whole.
+COPY_CHECK_MEMORY_MAX=3G
+# capped MEMORY CMD...: CMD at low_prio in a scope of its own when systemd runs the VM: at most MEMORY, and its disk writes
+# capped at H4_COPY_WRITE_MBPS MB/s. Only for work beside a running portal, never a step while the portal is stopped (a cap
+# there would only lengthen the downtime).
 capped() {
-  if [[ $H4_COPY_WRITE_MBPS =~ ^[1-9][0-9]*$ ]] && command -v "$SYSTEMD_RUN" >/dev/null 2>&1 &&
-    { [ -n "${FFF_SYSTEMD_RUN:-}" ] || [ -d /run/systemd/system ]; }; then
-    low_prio "$SYSTEMD_RUN" --scope --quiet --collect -p IOAccounting=yes -p MemoryAccounting=yes \
-      -p "IOWriteBandwidthMax=$FFF_ROOT ${H4_COPY_WRITE_MBPS}M" -- "$@"
-  else
-    low_prio "$@"
+  local mem=$1 rc=0 props=(-p IOAccounting=yes -p MemoryAccounting=yes)
+  shift
+  if command -v "$SYSTEMD_RUN" >/dev/null 2>&1 && { [ -n "${FFF_SYSTEMD_RUN:-}" ] || [ -d /run/systemd/system ]; }; then
+    props+=(-p "MemoryMax=$mem")
+    if [[ $H4_COPY_WRITE_MBPS =~ ^[1-9][0-9]*$ ]]; then props+=(-p "IOWriteBandwidthMax=$FFF_ROOT ${H4_COPY_WRITE_MBPS}M"); fi
+    low_prio "$SYSTEMD_RUN" --scope --quiet --collect "${props[@]}" -- "$@" || rc=$?
+    [ "$rc" -ne 137 ] || log "$1 was killed: most likely it needed more than its $mem of memory"
+    return "$rc"
   fi
+  low_prio "$@"
 }
 
 is_gnu_tar() { tar --version 2>/dev/null | grep -qi 'gnu tar'; }
@@ -451,7 +461,7 @@ snapshot_copy() {
   while IFS= read -r w; do [ -z "$w" ] || tar_warn+=("$w"); done < <(tar_gnu_warnings)
   set +o pipefail
   low_prio tar -C "$root" ${tar_warn[@]+"${tar_warn[@]}"} "${excludes[@]}" -cf - "${snap_parts[@]}" |
-    capped tar -C "$dest" -xf -
+    capped "$COPY_CHECK_MEMORY_MAX" tar -C "$dest" -xf -
   snap_rc=("${PIPESTATUS[@]}")
   set -o pipefail
   # GNU tar exits 1 when a live file changes or vanishes mid-snapshot; >= 2 or extract failure is fatal (w9538).
@@ -492,7 +502,7 @@ rollback_trial() {
   snapshot_copy "$FFF_ROOT" "$DRY_RUN_SCRATCH/hub" || return 0
   snapshot_copy "$FF_CELL_ROOT" "$DRY_RUN_SCRATCH/ff-cell" || return 0
   t0=$(now_epoch)
-  out=$(cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy 2>&1) || rc=$?
+  out=$(cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy 2>&1) || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -ne 0 ]; then check_fail "rollback trial: the join refused or failed on the copies (exit $rc): $(printf '%s\n' "$out" | tail -n 1)"; return 0; fi
   check_pass "rollback trial: both sides join on the copies ($(($(now_epoch) - t0))s, writes capped; the real one is not)"
@@ -520,7 +530,7 @@ copy_check() {
   snapshot_copy "$FFF_ROOT" "$DRY_RUN_SCRATCH/hub" || return 0
   t0=$(now_epoch)
   rc=0
-  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner" --computers "$computers") || rc=$?
+  (cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner" --computers "$computers") || rc=$?
   COPY_SPLIT_SEC=$(($(now_epoch) - t0))
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the split failed on the copy (exit $rc)"; return 0; fi
   check_pass "copy check: split on the copy (${COPY_SPLIT_SEC}s, writes capped)"
@@ -543,7 +553,7 @@ copy_check() {
     check_fail "disk: ${free_kb:-?} KB free under $FFF_ROOT; the cell takes $cell_kb KB (want twice that, $att_kb KB for attachments and 2 GB)"
   fi
   rc=0
-  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy) || rc=$?
+  (cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy) || rc=$?
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json low_prio node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json") || rc=$?
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the --join round trip failed"; return 0; fi
   check_pass "copy check: --join round trip"
@@ -816,12 +826,12 @@ cmd_reports() {
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
   [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): restore the reports after it"
   if [ "$what" = check ]; then
-    (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT")
+    (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT")
     log "check-reports: nothing was written"
     return 0
   fi
   log "restore-reports: by $by"
-  (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
   log "restore-reports: done; the portal shows them after its next start (every deploy starts it)"
 }
 
@@ -841,7 +851,7 @@ cmd_files() {
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
   [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run $name after it"
   [ "$what" = check ] || log "$name: by $by"
-  (cd "$CURRENT" && low_prio node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" ${flag[@]+"${flag[@]}"})
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" ${flag[@]+"${flag[@]}"})
   case "$what" in
     check) log "check-files: nothing was written" ;;
     *) log "$name: done; Final Factory's portal takes the attachments' part in within a minute" ;;

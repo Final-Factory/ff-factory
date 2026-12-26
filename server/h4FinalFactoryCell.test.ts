@@ -112,7 +112,7 @@ function makeFixture(hubRoot: string) {
 }
 
 describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --apply / --join)', () => {
-  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
+  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', async () => {
     const base = tmpDir('ff-w8946-mig-');
     const hubRoot = path.join(base, 'hub');
     const ffRoot = path.join(base, 'ff-cell');
@@ -143,12 +143,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false, 'dry run must not write H4 marker');
 
       // w11545: a split that does not say what happens to each computer changes nothing.
-      for (const computers of [undefined, 'm9=1/1']) assert.throws(() => applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers }), /computer/);
+      for (const computers of [undefined, 'm9=1/1']) await assert.rejects(() => applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers }), /computer/);
       assert.equal(fs.existsSync(ffRoot), false);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
 
       // 2. Apply split
-      const applied = applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers: 'beast=12/6' });
+      const applied = await applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers: 'beast=12/6' });
       if (process.platform !== 'win32') assert.equal(fs.readlinkSync(path.join(ffRoot, 'base', 'AGENTS.md')), 'CLAUDE.md');
       assert.deepEqual(applied.problems, []);
       const record = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'projects.json'), 'utf8')).projects.find((p: any) => p.id === 'final-factory');
@@ -248,12 +248,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
 });
 
 describe('w11551: the split and the reports', () => {
-  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', () => {
+  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', async () => {
     const base = tmpDir('ff-w11551-');
     const [hub, ff] = [path.join(base, 'hub'), path.join(base, 'ff-cell')];
     try {
       makeFixture(hub);
-      const r = applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+      const r = await applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
       assert.deepEqual(r.problems, []);
       const list = (root: string) => new ReportStore(path.join(root, 'data')).list().map((x) => `${x.id} ${x.workId}`).sort();
       assert.deepEqual(list(hub), ['r1 w8946', 'r3 w1']);

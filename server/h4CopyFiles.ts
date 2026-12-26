@@ -71,8 +71,8 @@ function cleanUpDays(root: string) {
   return { attachments: c?.attachments?.retentionDays ?? ATTACHMENT_DEFAULTS.retentionDays, pictures: c?.hostGuard?.cleanup?.mediaDays ?? DEFAULT_CLEANUP.mediaDays };
 }
 
-export function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
-  const { counts, missing } = planH4Files(hubRoot, cellRoot, { ownerOf: sessionSides(hubRoot, cellRoot) });
+export async function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
+  const { counts, missing } = await planH4Files(hubRoot, cellRoot, { ownerOf: sessionSides(hubRoot, cellRoot) });
   const { copied: _, damaged: __, ...found } = counts;
   return {
     counts: { ...found, reportMedia: reviewRemoved(hubRoot, cellRoot, splitTime(readMarker(hubRoot).dir)), cleanUpDays: { mainPortal: cleanUpDays(hubRoot), cell: cleanUpDays(cellRoot) } },
@@ -101,10 +101,10 @@ async function main(argv: string[]) {
   } else if (flags[0] === '--apply') {
     readMarker(hub);
     const settings = await keepCellFiles(cell, { asOwner: ownerOf(path.join(cell, 'data')) });
-    out = { action: 'copy-files', settings, ...applyH4CopyFiles(hub, cell) };
+    out = { action: 'copy-files', settings, ...(await applyH4CopyFiles(hub, cell)) };
   }
   else {
-    const { counts, missing } = checkH4CopyFiles(hub, cell);
+    const { counts, missing } = await checkH4CopyFiles(hub, cell);
     out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}) };
   }
   console.log(JSON.stringify({ ok: true, ...out }, null, 2));
