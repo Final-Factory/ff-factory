@@ -133,6 +133,8 @@ export interface CleanupGuard {
   borrowers?: Borrowers;
   /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
   unlock?: Unlock;
+  /** Gives this account the right to read what is locked in a closed worker's temp folder, so that it can be judged (w11194, machine/shutFolders.ts openShut); whether it may be worth another look. */
+  openWhole?: (dir: string) => Promise<boolean>;
 }
 
 export interface CleanupItem {

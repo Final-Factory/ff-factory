@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { shutHelper, unlockDoomed } from '../machine/shutFolders.ts';
+import { SHUT_MS, openShut, shutHelper, unlockDoomed } from '../machine/shutFolders.ts';
 import { runCleanup, touchedWhy, type CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
@@ -162,3 +162,87 @@ test('w11194: a folder a process stands in for a moment still goes', async (t) =
   assert.equal(fs.existsSync(path.join(w.dir, 'a')), false);
   await gone;
 });
+
+test('w11194: a locked file with a second name goes from the folder, and its other name keeps its rights and content', { skip: !win && 'mode bits have no such lock' }, async (t) => {
+  const w = world(t);
+  const outside = path.join(w.root, 'other');
+  fs.mkdirSync(outside);
+  const names = ['plain', 'inherits', 'on-purpose'].map((n) => ({ here: path.join(w.objects, n), there: path.join(outside, n) }));
+  for (const n of names) {
+    fs.writeFileSync(n.here, n.here);
+    fs.linkSync(n.here, n.there);
+    fs.chmodSync(n.here, 0o444); // read-only, as git's objects are
+  }
+  const [plain, inherits, onPurpose] = names as [(typeof names)[0], (typeof names)[0], (typeof names)[0]];
+  w.lock([[plain.here, w.read], [onPurpose.here, '(D;;0x10000;;;WD)'.concat(w.read)], [w.objects, '(A;OICI;0x1200a9;;;ME)']]);
+  execFileSync('icacls', [inherits.here, '/reset', '/Q'], { windowsHide: true });
+  // The owner, the list and its flags (P protected, AI inherited), byte for byte.
+  const rights = (p: string) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${p}').Sddl`], { windowsHide: true, encoding: 'utf8' });
+  const before = names.map((n) => rights(n.there));
+  const failed = await removeTree(w.priv, 'win32').then(() => false, () => true);
+  if (!failed) return t.skip('this account is refused nothing');
+  await assert.rejects(removeTree(w.priv, 'win32', w.unlock));
+  assert.deepEqual(names.map((n) => fs.existsSync(n.here)), [false, false, true], w.log.join('\n'));
+  assert.deepEqual(names.map((n) => rights(n.there)), before);
+  for (const n of names) assert.equal(fs.readFileSync(n.there, 'utf8'), n.here);
+  for (const n of names) assert.equal(fs.statSync(n.there).mode & 0o200, 0, 'still read-only');
+  assert.match(w.log.join('\n'), /deleted 2 locked files at .* by name alone/);
+});
+
+test('w11194: both names of a locked file in one folder go', { skip: !win && 'mode bits have no such lock' }, async (t) => {
+  const w = world(t);
+  const [a, b] = [path.join(w.objects, 'a'), path.join(w.objects, 'b')];
+  fs.writeFileSync(a, 'x');
+  fs.linkSync(a, b);
+  w.lock([[a, w.read], [w.objects, w.read]]);
+  await removeTree(w.priv, 'win32', w.unlock);
+  assert.equal(fs.existsSync(w.priv), false, w.log.join('\n'));
+});
+
+test('w11194: before the folder has its new name, a file with a second name is not touched', { skip: !win && 'mode bits have no such lock' }, async (t) => {
+  const w = world(t);
+  const [a, b] = [path.join(w.dir, 'a'), path.join(w.root, 'b')];
+  fs.writeFileSync(a, 'x');
+  fs.linkSync(a, b);
+  w.lock([[a, w.read], [w.dir, w.read]]);
+  await w.unlock!(a, true);
+  assert.equal(fs.existsSync(a), true);
+});
+
+/** A repository with a commit in it, whose objects and refs are locked. */
+const repoIn = (w: ReturnType<typeof world>, remote: boolean) => {
+  fs.rmSync(path.dirname(w.git), { recursive: true });
+  const repo = path.join(w.priv, 'made');
+  const bare = path.join(w.root, 'bare.git');
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { windowsHide: true, stdio: 'ignore' });
+  git('init', '-q', repo);
+  fs.writeFileSync(path.join(repo, 'f'), 'x');
+  git('-C', repo, 'add', 'f');
+  git('-C', repo, 'commit', '-qm', 'x');
+  if (remote) {
+    git('init', '-q', '--bare', bare);
+    git('-C', repo, 'remote', 'add', 'origin', bare);
+    git('-C', repo, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+    git('-C', repo, 'fetch', '-q', 'origin');
+  }
+  w.age();
+  const objects = path.join(repo, '.git', 'objects');
+  return [path.join(repo, '.git', 'refs'), ...fs.readdirSync(objects).map((n) => path.join(objects, n))];
+};
+
+for (const remote of [true, false])
+  test(`w11194: a closed worker's locked repository is opened and judged: ${remote ? 'its commits are on a remote, so it goes' : 'its commit is nowhere else, so it stays, with that reason'}`, async (t) => {
+    const w = world(t);
+    const them = repoIn(w, remote);
+    w.lock(them.map((p) => [p, '']));
+    if (!refused(them[0]!)) return t.skip('this user lists every folder');
+    const unread = await w.plan();
+    assert.ok(!unread.items.some((i) => them[0]!.startsWith(i.path)));
+    assert.match(JSON.stringify(unread.closedKept), /a folder in it could not be read/);
+    let asked = 0;
+    const openWhole = async (dir: string) => (asked++, (await openShut([dir], { ...w.deps, whole: true, guard: () => undefined, now: () => Date.now() + 2 * SHUT_MS })).length > 0);
+    const plan = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard: { ...w.guard, openWhole }, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [w.dir] });
+    assert.ok(asked);
+    assert.equal(plan.items.some((i) => them[0]!.startsWith(i.path)), remote, w.log.join('\n') + JSON.stringify(plan.closedKept));
+    if (!remote) assert.match(JSON.stringify(plan.closedKept), /commits on no remote or a stash/);
+  });

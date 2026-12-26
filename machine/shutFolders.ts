@@ -26,7 +26,7 @@ const REMOVED = '0x00000000';
 const NOT_EMPTY = '0xC0000101';
 
 /** Windows: the helper's answer for each path, in order (winShutFolder.cs). */
-export type ShutHelper = (paths: string[], mode?: 'read' | 'full') => Promise<string[]>;
+export type ShutHelper = (paths: string[], mode?: 'read' | 'full' | 'name') => Promise<string[]>;
 
 export interface ShutFoldersDeps {
   root: string;
@@ -40,6 +40,8 @@ export interface ShutFoldersDeps {
   asked?: Map<string, string>;
   /** Told of the folders openShut had no time for. */
   left?: (dirs: string[]) => void;
+  /** Also git's commits and branch names, and every file of git's: for a folder that is to be judged, not only looked through for lenders. */
+  whole?: boolean;
   now?: () => number;
 }
 
@@ -119,6 +121,7 @@ const WHY: Record<string, string> = {
   'not-owner': 'it belongs to another account',
   'locked-on-purpose': 'its rights deny somebody something, so it may be locked on purpose',
   linked: 'it is a file with a second name elsewhere',
+  'not-put-back': 'the rights of its other name could not be put back',
   'has-it': 'this account has the right to read it, and is refused all the same',
 };
 const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
@@ -281,8 +284,8 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
             const p = path.join(x.p, n.name);
             // Of git's own folders, those with nothing but commits and branch names in them tell nothing of a lender.
             if (n.isDirectory()) {
-              if ((!git || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p).then((s) => mine(p, s.dev), () => false)))) next.push({ p, git });
-            } else if (n.isFile() && (n.name === '.git' || (git && GIT_FILES.has(n.name))) && !(await readable(p))) files.push(p);
+              if ((!git || d.whole || (n.name !== 'refs' && (path.basename(x.p) !== 'objects' || n.name === 'info'))) && !guarded(p) && (process.platform === 'win32' || (await fs.promises.lstat(p).then((s) => mine(p, s.dev), () => false)))) next.push({ p, git });
+            } else if (n.isFile() && (n.name === '.git' || (git && (d.whole || GIT_FILES.has(n.name)))) && !(await readable(p))) files.push(p);
           }
         };
         for (const x of level) await list(x, false);
@@ -294,7 +297,7 @@ export async function openShut(dirs: readonly string[], d: ShutFoldersDeps): Pro
     } catch (e) {
       if (code(e) !== 'ENOENT') stays(top, `the right to read all of it could not be added (${reason(e)})`);
     } finally {
-      if (given) d.log(`gave this account the right to read ${given} locked folder${given === 1 ? '' : 's and git files'} at ${top}, so that clones in it can be looked for`);
+      if (given) d.log(`gave this account the right to read ${given} locked folder${given === 1 ? '' : 's and git files'} at ${top}, so that ${d.whole ? 'it can be judged' : 'clones in it can be looked for'}`);
     }
   }
   return opened;
@@ -314,15 +317,27 @@ export async function unlockDoomed(dir: string, d: Pick<ShutFoldersDeps, 'root' 
   const at = await realIn(dir, d.root);
   if (!at) return 0;
   let given = 0;
+  let names = 0;
   const no: string[] = [];
   let level = [at];
   try {
     while (level.length) {
-      const said = await d.helper(level, 'full');
+      const said = [...(await d.helper(level, 'full'))];
       if (said.length !== level.length) throw new Error(`its helper answered for ${said.length} of ${level.length}`);
+      // A file with a second name, as `git clone` of a folder makes its objects: the rights are the other name's too, so this name goes here.
+      const linked = top ? [] : level.flatMap((_, i) => (said[i] === 'linked' ? [i] : []));
+      if (linked.length) {
+        const did = await d.helper(linked.map((i) => level[i]!), 'name');
+        linked.forEach((i, n) => (said[i] = did[n] ?? 'no answer'));
+        // Its other names were in here too, and went first.
+        const last = linked.filter((i) => said[i] === 'not-linked');
+        const own = last.length ? await d.helper(last.map((i) => level[i]!), 'full') : [];
+        last.forEach((i, n) => (said[i] = own[n] ?? 'no answer'));
+      }
       const ours = level.filter((_, i) => said[i] === 'granted' || said[i] === 'has-it'); // no link: the helper refuses those
       said.forEach((s, i) => {
         if (s === 'granted') given++;
+        else if (s === 'gone') names++;
         else if (s !== 'has-it') no.push(`${level[i]}: ${WHY[s] ?? s}`);
       });
       if (top) break;
@@ -335,9 +350,10 @@ export async function unlockDoomed(dir: string, d: Pick<ShutFoldersDeps, 'root' 
   } finally {
     // Also when its helper failed half way: a right that was given stays, and is said.
     if (given) d.log(`gave this account full rights on ${given} locked folder${given === 1 ? '' : 's and files'} at ${dir}, so that it can be deleted`);
+    if (names) d.log(`deleted ${names} locked file${names === 1 ? '' : 's'} at ${dir} by name alone: the rights and the content of their other names are as they were`);
     if (no.length) d.log(`${no.length} of what is in ${dir} could not be opened for its delete: ${no.slice(0, 3).join('; ')}`);
   }
-  return given;
+  return given + names;
 }
 
 /** Removes the empty ones of `dirs`, answers those, and makes the others readable where that is allowed: they count as looked at only after another look. */

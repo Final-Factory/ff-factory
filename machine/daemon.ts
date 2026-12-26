@@ -99,7 +99,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
-import { ShutRounds, settleShut, shutHelper, unlockDoomed } from './shutFolders.ts';
+import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import type { Unlock } from '../server/renameAway.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
@@ -3806,6 +3806,7 @@ export class Daemon {
       home: HOME,
       borrowers: this.borrowers,
       ...(this.unlock ? { unlock: this.unlock } : {}),
+      openWhole: (dir) => this.openWhole(dir),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       resumable: this.welcomed ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
@@ -3977,8 +3978,24 @@ export class Daemon {
     const root = this.cfg.root;
     if (!dirs.length || !root || !this.welcomed || !this.owners) return [];
     return (this.shutRounds ??= new ShutRounds(async (some, left) => {
-      return await settleShut(some, { left, root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked }, this.borrowers);
+      return await settleShut(some, { left, ...this.shutDeps(root) }, this.borrowers);
     })).settle(dirs);
+  }
+
+  private shutDeps(root: string): ShutFoldersDeps {
+    return { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked };
+  }
+
+  /** The closed workers' temp folders opened whole for reading: once each, until the daemon restarts. */
+  private readonly openedWhole = new Set<string>();
+
+  /** A closed worker's temp folder with a locked folder in it could never be judged, so it stayed for good. A dry run changes no right. */
+  private async openWhole(dir: string): Promise<boolean> {
+    const root = this.cfg.root;
+    if (!root || this.dryPass || !this.welcomed || !this.owners || [...this.openedWhole].some((x) => pathIn(dir, x))) return false;
+    if (!(await openShut([dir], { ...this.shutDeps(root), whole: true })).length) return false;
+    this.openedWhole.add(dir);
+    return true;
   }
 
   private readonly testRepoSeen: TestRepoMemo = new Map();
