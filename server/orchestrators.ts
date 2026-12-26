@@ -11790,7 +11790,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const inFlight = this.blockingOverlaps(w)[0];
     // Lothsahn's rule (2026-09-29): what is not an obvious bug, nor a reviewer's own request, waits for a reviewer.
-    // An ordinary bug's rule comes with allowed: false (intakeRules.ts stopsOnly, w11574).
+    // An ordinary bug's rule comes with allowed: false (intakeRules.ts byKind, w11574).
     const why = f.approved
       ? undefined
       : f.triage.class === 'needs-human'

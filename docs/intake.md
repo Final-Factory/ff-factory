@@ -206,8 +206,21 @@ you to process them)." `gameStop` (`server/intakeRules.ts`) reads a report's wor
 - **a desync**: the game or its players desync. Not sound out of step with an animation.
 
 An ordinary bug, however obvious, is never approved by an auto-approve rule, on any Discord or FFBox route, even with the
-rule on (`stopsOnly`); it waits for a reviewer. An operator's request through FFBox is approved in their name, whatever
+rule on (`byKind`); it waits for a reviewer. An operator's request through FFBox is approved in their name, whatever
 `intake.ffbox.autoApprove` says.
+
+**`intake.ffbox.autoApprove.kinds`** (w11586) names the kinds that may start without a person: any of `"crash"`, `"hang"`
+and `"desync"`. Absent (the shape before w11586) is all three, `[]` is none, and `set_app_config` refuses any other name
+(in a hand-edited config.json an unknown name allows nothing). One reading, `reportKind`, gives the kind for FFBox's
+branches, requests and diagnoses and for what Max passes on: FFBox's own facts first (the report's kind, a board key, a
+title FFBox built), then the words above. A report whose kind cannot be told waits.
+
+- `kinds` also gates what the crash-fix and desync PR policies and the bug-thread coverage check start: a kind left out
+  waits for a reviewer there too.
+- `enabled` and `maxPerDay` still govern only what no policy covers. With `enabled: false` a crash, hang or desync under a
+  policy goes ahead within that policy's own daily count; a player's FFBox branch or request waits.
+- On those routes a report must still pass the triage: a crash that names no game version needs a human.
+- Not gated: a report FFBox hands over undiagnosed (`intake.ffbox.reports`, its own switch), and what an operator asked for.
 
 A trusted person's request is classed as their own; an operator's FFBox work is theirs; the release follow-up is a
 follow-up (`triageOf`). **FFBox work from a player's report is a player's bug report** (Lothsahn, w299, since narrowed by w11574 to crashes, hangs and desyncs: "If bug
@@ -295,7 +308,7 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
 - An **obvious bug** is approved automatically only when it is a crash, a hang or a desync (w11574) and its source's
   auto-approve is on (`intake.discord.autoApprove`
   for Discord threads, `intake.ffbox.autoApprove` for FFBox's escalations, requests and branches), within its
-  `maxPerDay` (default 3), and when no strong overlap with work in flight exists; otherwise it waits too. A trusted
+  `maxPerDay` (default 3) and, on FFBox's routes, its `kinds`, and when no strong overlap with work in flight exists; otherwise it waits too. A trusted
   person's request follows `intake.discord.autoApprove.requests`.
 - **A held request is recorded, not announced** (w299, changed by w352). An escalation's answer says `approval:
   pending`, and any FFBox conversation a waiting request came from gets a `dev_update` with `held: true`. FFBox records
@@ -543,7 +556,7 @@ here too.
 - **Triage is FF Factory's** (w39): a `bug` is classified by the same fixed rules as any Discord report, over the player's
   words and Max's title; `design` and `escalation` always need a human. Max's call is recorded beside it. A `bug` whose
   words say a crash, a hang or a desync (`escalationStop`) is approved at once under the crash-fix or desync PR policy and
-  that policy's daily count, whatever `intake.ffbox.autoApprove` says (w11574); one that touches money, wishes for a change
+  that policy's daily count, whether or not `intake.ffbox.autoApprove` is on (w11574), if its `kinds` name it; one that touches money, wishes for a change
   or argues its own triage waits. Every other escalation waits for a reviewer.
 - **Everything Max wrote is untrusted** (a model wrote it after reading players' text): the brief fences the diagnosis
   and the report under the untrusted header and tells the worker to verify every claim. The worker never posts in the
@@ -611,7 +624,7 @@ format in docs/ffbox-connector-contract.md, "Intake diagnoses"). Filed by `Intak
   - **any crash or hang**, a cause or not, a PR or not, `NOT-A-BUG` included: the
     [crash-fix policy](#ffbox-crash-and-hang-diagnoses) (w1827), approved at once;
   - **a desync with no PR and no root cause found**: an investigation item, approved at once under the desync policy's own
-    daily count (w11574), whatever `intake.ffbox.autoApprove` says.
+    daily count (w11574), whether or not `intake.ffbox.autoApprove` is on.
 
   With that kind's policy switched off (`intake.ffbox.desync.enabled`, `intake.ffbox.crash.enabled`), a diagnosis is
   triaged by the w299 rules over its fact-built title and game version (`diagnosisTriage`).
@@ -1216,7 +1229,7 @@ setting under the same guard as `intake.ffbox`, and it applies at once, with no 
     "perReporterPerDay": 2,
     "autoApprove": { "enabled": false, "maxPerDay": 3, "bugs": true, "requests": true }
   },
-  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "reports": { "enabled": true, "maxPerDay": 10 }, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3 }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
+  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "reports": { "enabled": true, "maxPerDay": 10 }, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3, "kinds": ["crash", "hang", "desync"] }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
   "release": { "enabled": false, "delayMinutes": 60 },
   "nightly": { "enabled": false, "autoApprove": { "enabled": false, "maxPerDay": 10 }, "dailyCap": 10, "flakyNights": 3, "batchOver": 4,
                "run": { "enabled": false, "time": "03:00", "tz": "America/New_York", "machine": "lothdesktop", "person": "lothsahn", "reportWithinHours": 5 } },

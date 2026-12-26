@@ -19,7 +19,7 @@ import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
-import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
+import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, escalationWords, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
 import { GAME_REPOS, handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
@@ -46,19 +46,20 @@ import {
   bugSource,
   bugTitle,
   bundleVersionOf,
+  byKind,
   capProblem,
   classifyBug,
   desyncTriage,
   ffboxDesyncSignal,
   ffboxCrashSignal,
   crashTriage,
-  stopsOnly,
   triageOf,
   cleanLine,
   ffboxReviewFrom,
   intakeSettings,
   parseBugThread,
   parseDevRequest,
+  reportKind,
   quoteUntrusted,
   cleanBlock,
   releaseDraft,
@@ -475,7 +476,7 @@ export class IntakeManager {
       source: bugSource(r),
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: stopsOnly({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, triage, r),
+      autoApprove: byKind({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, reportKind({ ...r, opener: 'player' })),
       kinds: DISCORD_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(items(), DISCORD_KINDS, s.discord.dailyCap, now) ?? reporterProblem(items(), r.reporterKey, s.discord.perReporterPerDay, now),
@@ -537,16 +538,17 @@ export class IntakeManager {
     const draft = ffboxReviewFrom(c, s);
     if (!draft) return;
     const now = this.now();
+    const facts = { key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass };
     const route =
-      this.desyncRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }) ??
-      this.crashRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
+      this.desyncRoute(facts) ??
+      this.crashRoute(facts, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
     const words = { title: c.title, text: '' };
     const triage = route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, words);
     const res = this.d.orchestrators.fileIntake({
       ...draft,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
+      autoApprove: this.ffboxRule(route, facts),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -624,6 +626,16 @@ export class IntakeManager {
     return why ? { triage: crashTriage(why, facts), autoApprove: { enabled: true, maxPerDay: c.maxPerDay } } : undefined;
   }
 
+  /**
+   * The auto-approve rule of a piece of FFBox's work: its policy's (desyncRoute, crashRoute) or intake.ffbox.autoApprove,
+   * either one only for the kinds intake.ffbox.autoApprove.kinds names (w11586). An operator's own work is not held by kind.
+   */
+  private ffboxRule(route: { autoApprove: { enabled: boolean; maxPerDay: number } } | undefined, x: Parameters<typeof reportKind>[0]) {
+    const auto = this.settings.ffbox.autoApprove;
+    const rule = route?.autoApprove ?? { enabled: auto.enabled, maxPerDay: auto.maxPerDay };
+    return x.opener === 'operator' ? rule : byKind(rule, reportKind(x), auto.kinds);
+  }
+
   /** FFBox filed a request (the connector's "request" message); undefined while that is off. */
   onRequest(m: ProviderRequestMessage): { workId?: string; status: string; repeat?: boolean; why?: string } | undefined {
     const s = this.settings.ffbox;
@@ -670,7 +682,7 @@ export class IntakeManager {
       requestedBy: operator ?? this.d.identity.systemPayer(),
       // An operator's request is the approval, whatever autoApprove says (w11574): "or when an operator tells you to".
       ...(operator ? { person: true, approved: true, approvedBy: operator } : {}),
-      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
+      autoApprove: this.ffboxRule(route, { key: m.key, title: m.title, text: m.brief, opener: m.opener }),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -809,7 +821,7 @@ export class IntakeManager {
       source,
       triage: route?.triage ?? diagnosisTriage(d),
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? s.ffbox.autoApprove,
+      autoApprove: this.ffboxRule(route, { reportKind: d.report.kind, title: d.title }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -931,7 +943,7 @@ export class IntakeManager {
       source,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: policy ? { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } : stopsOnly(s.ffbox.autoApprove, triage, { title: e.title, text: e.report ?? '' }),
+      autoApprove: this.ffboxRule(policy && { autoApprove: { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } }, { ...escalationWords(e), opener: 'player' }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),

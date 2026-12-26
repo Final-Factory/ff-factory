@@ -580,7 +580,7 @@ function IntakeTab({ app, intake: s, work, live, now }: { app: AppState; intake:
           <SourceState on={f.enabled}>FFBox {onOff(f.enabled)}</SourceState>
           <span className="small">{f.enabled ? 'Takes fixes and diagnoses from FFBox, the game’s build server.' : 'Takes nothing from FFBox, the game’s build server.'}</span>
           <SourceMore>
-            fix branches {onOff(f.branches)}, diagnoses {onOff(f.diagnoses)}, its own requests {onOff(f.requests)}, its ledger check {onOff(f.boardCheck)}, sending it work {onOff(f.sendWork)}; at most {f.dailyCap} a day; auto-approve {f.autoApprove.enabled ? `on, ${f.autoApprove.maxPerDay} a day` : 'off'}
+            fix branches {onOff(f.branches)}, diagnoses {onOff(f.diagnoses)}, its own requests {onOff(f.requests)}, its ledger check {onOff(f.boardCheck)}, sending it work {onOff(f.sendWork)}; at most {f.dailyCap} a day; auto-approve {f.autoApprove.enabled ? `on, ${f.autoApprove.maxPerDay} a day` : 'off'}{f.autoApprove.kinds ? `; only these start by themselves: ${f.autoApprove.kinds.join(', ') || 'none'}` : ''}
             {f.desync ? `; desync PRs ${f.desync.enabled ? `approved at once under the desync PR policy, ${f.desync.maxPerDay} a day` : 'off (the usual triage)'}` : ''}
           </SourceMore>
         </div>
