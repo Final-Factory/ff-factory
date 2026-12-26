@@ -267,11 +267,14 @@ attachment is written, always hold. The table is what `on` gives:
   `GH_TOKEN`. The agent's instructions, the daemon's log and the computer's GitHub line all say the project has no token.
   Add one to the project's vault to give its runs GitHub ([vault.md](vault.md) §13).
 - **A child runs the main install's pinned tools** (w11595), light or full, and places none of its own: Rust, node, the
-  agents' Python, uv, gh, agy, ShellCheck, gitleaks and git-lfs. On Windows they are under the main root's `tools`; on macOS and
+  agents' Python, uv, gh, agy, ShellCheck, gitleaks, git-lfs and, on Windows, the agents' Git. On Windows they are under the main root's `tools`; on macOS and
   Linux in the main daemon's folder, where the workers' read fence gives back `app`, `code` and exactly the pinned tool folders
   (`codeReadBack`, server/daemonReads.ts), read only. The child's log says `project tools (w11595): ready: ...` or `NOT READY: ...`,
-  and list_machines shows a NOT READY line while one is missing. The agents' Git on Windows is not shared with a light child: it
-  uses the computer's own.
+  and list_machines shows a NOT READY line while one is missing. A light child on Windows used the computer's own Git before
+  w11612: at Low its `git.exe` works, but Git Bash, hooks, shell aliases and local clones all fail (measured on BEAST: `sh` may
+  not open the msys objects a Medium Git made). Each session's own Git (`tools\git-session`) is now made in the child's root from
+  the main install's `tools\git`. The main install's Low workers can write that Git, so they can change what a light child's
+  workers run, at Low; the child's daemon runs it only as [worker-root.md](worker-root.md) says.
 - **A full-profile child uses the main daemon's fence** (w11579). It shares its parent's root and owns the computer's game
   sandboxes, so there is no smaller root to fence it to: its sandbox workers get the fence the main daemon's own get, with the
   same locks on the main clone, the shared caches, `players`, `seed` and `tools`. It starts none until the main daemon has said,
