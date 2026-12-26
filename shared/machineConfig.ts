@@ -390,6 +390,8 @@ export function writersWords(writers: string, how = ''): string {
  * off and hold every later update; only a person's machine_update flag moves a fence, and the write-back records it.
  */
 export const FENCE_DAEMON_KEYS: readonly string[] = ['workerIntegrity', 'workerFence', 'writeLock'];
+/** w11548: the rules for the projects connected to a computer, a fence too: a person sets them in daemon.json, and the write-back records them. */
+export const CHILD_RULE_KEYS: readonly string[] = ['childFenceMode', 'childGithubMode'];
 
 export function workerFenceOf(platform: NodeJS.Platform): { key: string; want: unknown } {
   if (platform === 'win32') return { key: 'workerIntegrity', want: 'low' };
@@ -466,6 +468,10 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
     if (flagValue(want) === flagValue(o.daemon[k])) continue;
     if (FENCE_DAEMON_KEYS.includes(k)) {
       kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a fence moves only by machine_update)`);
+      continue;
+    }
+    if (CHILD_RULE_KEYS.includes(k)) {
+      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a person changes it in daemon.json)`);
       continue;
     }
     changed.push(`${k}: ${shown(o.daemon[k])} -> ${shown(want)}`);

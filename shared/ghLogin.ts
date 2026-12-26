@@ -24,6 +24,16 @@ export interface GhLogin {
   error?: string;
 }
 
+/**
+ * What a run of a project with no GitHub token of its own is told on a project's child daemon, which never lends the
+ * computer's gh login (w11548, docs/multi-project.md 3.2).
+ */
+export const NO_PROJECT_GITHUB = "this project has no GitHub token of its own, and this computer's own GitHub login is never lent to a project";
+/** What such a run's GH_TOKEN says, so gh never looks for the computer's login in the OS keyring. Not a token. */
+export const NO_GITHUB_TOKEN = 'this-project-has-no-github-token';
+/** A child daemon's report in place of the computer's login: it holds whether or not a run has a token. Under ERRORS characters. */
+export const LOGIN_NOT_LENT = "this computer's own GitHub login is never lent to a project";
+
 /** The scope GitHub requires to create or change a file under .github/workflows/ (a classic or OAuth token). */
 export const WORKFLOW_SCOPE = 'workflow';
 
@@ -216,6 +226,7 @@ export function ghBriefLine(machine: string, gh: GhLogin | undefined, vaultToken
   if (vaultToken) {
     return `- GitHub token: this run's gh and git push use ${vaultToken} from the vault, not this machine's login (${ghLoginLabel(gh)}). A vault GitHub token is fine-grained: Workflows (read and write) is required of it (docs/vault.md 13.2) but cannot be checked without writing, so if GitHub refuses a push of .github/workflows ("refusing to allow ... without \`workflows\` permission"), ${handOff}.`;
   }
+  if (gh?.error === LOGIN_NOT_LENT) return `- GitHub token: none: ${NO_PROJECT_GITHUB}. gh and git push to GitHub do not work in this run until the project's vault has a token.`;
   const can = canPushWorkflows(gh);
   const who = `this machine's gh token: ${ghLoginLabel(gh)}`;
   if (can === true) return `- GitHub token: ${who}: it can push changes to .github/workflows.`;
