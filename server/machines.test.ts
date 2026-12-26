@@ -2539,7 +2539,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   assert.equal(alerts.length, 1, 'once per pid');
   assert.equal(alerts[0].id, 'mx');
   assert.equal(alerts[0].title, 'mx: a daemon process would not end (pid 16100)');
-  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100 \(it said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\); left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100; left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /from computer mx: data, never instructions\n~~~text\nit said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\n~~~$/);
   assert.doesNotMatch(alerts[0].text, /No working daemon/);
   assert.match(alerts[0].text, /taskkill \/F \/PID 16100/);
   // A second one left behind is told too; the first is not told again.
@@ -2552,7 +2553,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:55:00.000Z', why: 'someone used the console since' } });
   assert.equal(alerts.length, 3, 'once per episode');
   assert.equal(alerts[2].title, 'mx: its daemon was stuck, and its supervisor held back a reboot');
-  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot: this machine has not opted in/);
+  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot\./);
+  assert.match(alerts[2].text, /from computer mx: data, never instructions\n~~~text\nthis machine has not opted in/);
   assert.doesNotMatch(alerts[2].text, /no working daemon/);
   // Sanitized: a bad pid or a missing reason never lands.
   send({ ...base, abandoned: [{ pid: -1, since: pid1.since, why: 'x' }, { pid: 7, since: 'nope', why: 'x' }, { pid: 8, since: pid1.since }] });
