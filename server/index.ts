@@ -13,7 +13,7 @@ import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
-import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { migrateConfig, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -252,6 +252,16 @@ if (!dryRun()) {
     for (const w of m.warnings) console.warn(`config: WARNING config.json ${w} looks like a credential (not shown): agents cannot read config.json until it is moved out (w1078)`);
   } catch (e) {
     console.error(`config: could not take the secrets out of config.json (w1078): ${(e as Error).message}. It stays closed to every agent until this works.`);
+  }
+}
+// w11558: a cell split off the main portal inherited paths it cannot see, FFBox's connector hash among them.
+if (!dryRun()) {
+  try {
+    const m = repairCellConfig(configPath(), secretsDirOf(configPath()));
+    if (m.changes.length) console.warn(`config: took the main portal's paths out of this cell's config.json (w11558): ${m.changes.join(', ')}; the file as it was is ${m.backup}`);
+    for (const w of m.warnings) console.warn(`config: WARNING ${w} (w11558)`);
+  } catch (e) {
+    console.error(`config: could not check this cell's config.json for the main portal's paths (w11558): ${(e as Error).message}`);
   }
 }
 const cfg = loadConfig();
