@@ -139,7 +139,7 @@ test('w11285: a folder above a clone that became a link since leads the look now
   const away = path.join(root, 'away');
   for (const d of [mid, away]) {
     fs.mkdirSync(pack(d), { recursive: true });
-    fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), 'x');
+    fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
   }
   const o = { now: Date.now() + 2 * STALE_MS, host: 'h', alive: () => false };
   const [clone] = await lightClones(work);
@@ -148,7 +148,7 @@ test('w11285: a folder above a clone that became a link since leads the look now
   fs.renameSync(mid, `${mid}-x`);
   fs.symlinkSync(away, mid, 'junction');
   assert.deepEqual(await leftFiles(clone!, o), []);
-  assert.deepEqual([...(await removeLeft(clone!, left, o)).values()], ['kept: it changed']);
+  assert.deepEqual([...(await removeLeft(clone!, left, { ...o, root, hold: async () => undefined })).values()], ['kept: it changed']);
   assert.ok(fs.existsSync(path.join(pack(away), 'tmp_pack_abcdef')));
 });
 

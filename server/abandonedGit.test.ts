@@ -6,8 +6,8 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FIRST_SUMMARY_MS, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
 import type { DaemonConfig } from '../machine/daemon.ts';
@@ -89,20 +89,25 @@ test('w11147: which git programs only read', () => {
   assert.equal(sub('git fetch', 'evil.exe'), undefined);
 });
 
-function finder(mode: AbandonedGitMode, count: LookCount | 'set' = 'set') {
-  const s = { procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
+const state = (mode: AbandonedGitMode) => ({ procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined, filesCount: { read: () => FIRST_DAY_LOOKS, write: () => {} } as LookCount, installRoot: '', late: undefined as P[] | undefined, stranger: (_clone: string) => undefined as string | undefined });
+
+function finder(mode: AbandonedGitMode, count: LookCount | 'set' = 'set', s = state(mode)) {
   const f = new AbandonedGitFinder({
     platform: 'win32',
     root: ROOT,
     self: 1000,
     mode: () => s.mode,
     filesMode: () => s.files,
+    filesCount: s.filesCount,
+    get installRoot() { return s.installRoot; },
+    stranger: (c) => s.stranger(c),
     count,
     procs: async () => {
       s.reads++;
       if (s.fail) throw new Error('WMI did not answer');
       return s.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name }));
     },
+    freshProcs: async () => (s.late ?? s.procs).map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name })),
     inspect: async (pids) => s.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.at })),
     envs: async (pids) => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env && pids.includes(p.pid)).map((p) => [p.pid, p.env!]))),
     partial: async () => ({ why: s.blind, read: s.blindRead }),
@@ -120,9 +125,12 @@ test('w11147: end is the default, a value nobody knows ends nothing, and files a
   assert.equal(abandonedGitMode(''), 'end');
   assert.equal(abandonedGitMode('off'), 'off');
   assert.equal(abandonedGitMode('log'), 'log');
-  assert.equal(abandonedGitFilesMode(undefined), 'log');
-  assert.equal(abandonedGitFilesMode('end'), 'log');
-  assert.equal(abandonedGitFilesMode('delete'), 'delete');
+  assert.equal(abandonedGitFilesMode(undefined, 'end'), 'delete');
+  assert.equal(abandonedGitFilesMode('', 'end'), 'log', 'an empty value is no go');
+  assert.equal(abandonedGitFilesMode(undefined, 'log'), 'log', 'a computer set to only log deletes nothing');
+  assert.equal(abandonedGitFilesMode(undefined, 'off'), 'log');
+  for (const v of ['log', 'off', 'end', 'false', 'Delete']) assert.equal(abandonedGitFilesMode(v, 'end'), 'log', v);
+  assert.equal(abandonedGitFilesMode('delete', 'log'), 'delete');
 });
 
 test('w11147: a setting that is not text ends nothing, and a misspelt one is named', () => {
@@ -366,11 +374,11 @@ function cutOff(t: TestContext) {
   const clone = path.join(root, 'agent1', 'r');
   const pack = path.join(clone, '.git', 'objects', 'pack');
   fs.mkdirSync(pack, { recursive: true });
-  const write = (n: string, text = 'x') => fs.writeFileSync(path.join(pack, n), text);
+  const write = (n: string, text: string | Buffer = 'x') => fs.writeFileSync(path.join(pack, n), text);
   write(`pack-${SHA}.pack`);
   write(`pack-${SHA}.idx`);
   write(`pack-${SHA}.keep`, `fetch-pack 73132 on ${os.hostname()}`);
-  write('tmp_pack_8goBLI');
+  write('tmp_pack_8goBLI', Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
   fs.chmodSync(path.join(pack, 'tmp_pack_8goBLI'), 0o444);
   const own = path.join(clone, '.git', 'objects', `${FETCH_DIR}abc123`);
   fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
@@ -396,7 +404,7 @@ test('w11147: files: a folder that became a link after the look keeps what is be
   const away = `${c.clone}-away`;
   fs.renameSync(c.clone, away);
   fs.symlinkSync(away, c.clone, 'junction');
-  const did = await removeLeft(c.clone, left, c.o);
+  const did = await removeLeft(c.clone, left, { ...c.o, root: c.root, hold: async () => undefined });
   assert.ok(did.size === 3 && [...did.values()].every((v) => /^kept/.test(v)), JSON.stringify([...did]));
 });
 
@@ -429,22 +437,148 @@ test('w11147: files: log deletes nothing, ending processes included, delete dele
   const { s, f } = finder('log');
   s.files = 'delete';
   s.clones = [c.clone];
+  s.installRoot = c.root;
   s.now = c.o.now;
   // Somebody's own fetch, anywhere on the computer.
   s.procs = [{ pid: 5, ppid: 4, cmd: 'git fetch', name: 'git.exe', at: T }];
   await f.tick();
   assert.deepEqual(await c.found(), c.LEFT_FILES);
   assert.deepEqual(s.lines, []);
-  s.procs = [LEFT[0]!];
   const log = finder('end');
+  s.procs = [{ pid: 4, ppid: 1, cmd: 'node x', name: 'node.exe', at: T }];
   Object.assign(log.s, { clones: s.clones, now: s.now, procs: s.procs });
   await log.f.tick();
-  assert.equal(log.s.lines.filter((l) => /would be deleted: /.test(l)).length, 3);
+  assert.equal(log.s.lines.filter((l) => /would be deleted: /.test(l)).length, 1);
   assert.deepEqual(await c.found(), c.LEFT_FILES);
   await f.tick();
-  assert.equal(s.lines.filter((l) => /: deleted: /.test(l)).length, 3, s.lines.join('\n'));
-  assert.deepEqual(await c.found(), []);
-  assert.deepEqual(fs.readdirSync(c.pack).sort(), [`pack-${SHA}.idx`, `pack-${SHA}.pack`]);
+  assert.equal(s.lines.filter((l) => /: deleted: /.test(l)).length, 1, s.lines.join('\n'));
+  // Only the unfinished pack file went: the fetch's own folder, the .keep and the pack are never deleted.
+  assert.deepEqual(await c.found(), c.LEFT_FILES.filter((n) => !n.startsWith('tmp_pack_')));
+  assert.deepEqual(fs.readdirSync(c.pack).sort(), [`pack-${SHA}.idx`, `pack-${SHA}.keep`, `pack-${SHA}.pack`]);
+});
+
+/** A finder that may delete, on a clone with left-over files. */
+function deleting(t: TestContext) {
+  const c = cutOff(t);
+  const { s, f } = finder('end');
+  Object.assign(s, { files: 'delete', clones: [c.clone], installRoot: c.root, now: c.o.now, procs: [{ pid: 4, ppid: 1, cmd: 'node x', name: 'node.exe', at: T }] });
+  return { c, s, f, kept: async () => assert.deepEqual(await c.found(), c.LEFT_FILES, s.lines.join('\n')) };
+}
+
+test('w11147: files: a worker the portal does not know keeps its files, and so does a clone outside the install folder', async (t) => {
+  const a = deleting(t);
+  a.s.stranger = () => 'worker x is not known';
+  await a.f.tick();
+  await a.kept();
+  assert.ok(a.s.lines.some((l) => /kept: worker x is not known: .*tmp_pack_/.test(l)), a.s.lines.join('\n'));
+  for (const root of ['', path.join(a.c.root, 'elsewhere'), a.c.pack]) {
+    const b = deleting(t);
+    b.s.installRoot = root;
+    await b.f.tick();
+    await b.kept();
+  }
+});
+
+test('w11147: files: any git that runs, at the look or only right before the delete, keeps them, and it is tried again', async (t) => {
+  const { c, s, f, kept } = deleting(t);
+  const quiet = s.procs;
+  s.procs = [...quiet, { pid: 9, ppid: 4, cmd: 'git status', name: 'git.exe', at: T }];
+  await f.tick();
+  await kept();
+  s.now += FILES_AGAIN_MS;
+  s.procs = quiet;
+  await f.tick();
+  assert.ok(!(await c.found()).some((n) => n.startsWith('tmp_pack_')), s.lines.join('\n'));
+  // The list the look began with had none; the one read right before the delete does.
+  const late = cutOff(t);
+  const left = await leftFiles(late.clone, late.o);
+  const did = await removeLeft(late.clone, left, { ...late.o, root: late.root, hold: async () => 'a git runs' });
+  assert.ok([...did.values()].every((v) => /^kept/.test(v)));
+  const threw = await removeLeft(late.clone, left, { ...late.o, root: late.root, hold: async () => { throw new Error('no list'); } });
+  assert.ok([...threw.values()].every((v) => /^kept/.test(v)));
+  assert.deepEqual(await late.found(), late.LEFT_FILES);
+});
+
+test('w11147: files: a git that starts after the look began, or a list that may not be whole, keeps them', async (t) => {
+  for (const late of [[], [{ pid: 9, ppid: 4, cmd: 'git index-pack', name: 'git.exe', at: T }]]) {
+    const { s, f, kept } = deleting(t);
+    s.late = late;
+    await f.tick();
+    await kept();
+  }
+});
+
+test('w11147: files: what a cut-off add of a large file or a fast-import wrote stays, and so does what cannot be told', async (t) => {
+  const head = (n: number, type = 1) => Buffer.concat([Buffer.from('PACK\0\0\0\x02', 'latin1'), Buffer.from([0, 0, 0, n, (type << 4) | 0x80]), Buffer.from('data')]);
+  for (const [text, goes] of [[head(0), false], [head(1), false], [head(2), true], [head(2, 4), true], [head(2, 3), false], [head(300 % 256, 2), false], [Buffer.from('PACK'), false], [Buffer.alloc(0), false], [Buffer.alloc(64, 9), false]] as const) {
+    const c = cutOff(t);
+    const p = path.join(c.pack, 'tmp_pack_abc123');
+    fs.writeFileSync(p, text);
+    await removeLeft(c.clone, await leftFiles(c.clone, c.o), { ...c.o, root: c.root, hold: async () => undefined });
+    assert.equal(fs.existsSync(p), !goes, String(text.toString('hex')));
+  }
+});
+
+test('w11147: files: git itself puts the large files it adds into a pack that counts 1 or begins with a file', async (t) => {
+  const c = cutOff(t);
+  const repo = path.join(c.root, 'big');
+  execFileSync('git', ['init', '-q', repo]);
+  for (const [n, b] of [['a.bin', 7], ['b.bin', 8]] as const) fs.writeFileSync(path.join(repo, n), Buffer.alloc(300_000, b));
+  // git 2.56 streams it into a pack only when no line endings are to be changed.
+  execFileSync('git', ['-c', 'core.bigFileThreshold=1k', '-c', 'core.autocrlf=false', 'add', '.'], { cwd: repo });
+  const dir = path.join(repo, '.git', 'objects', 'pack');
+  const packs = fs.readdirSync(dir).filter((n) => n.endsWith('.pack'));
+  assert.ok(packs.length);
+  for (const n of packs) {
+    const as = path.join(dir, 'tmp_pack_abc123');
+    fs.copyFileSync(path.join(dir, n), as);
+    assert.equal(await isDownload(as), false);
+    fs.rmSync(as, { force: true });
+  }
+});
+
+test('w11147: files: one touched during the last check stays', async (t) => {
+  const c = cutOff(t);
+  const left = await leftFiles(c.clone, c.o);
+  const name = c.LEFT_FILES.find((n) => n.startsWith('tmp_pack_'))!;
+  fs.chmodSync(path.join(c.pack, name), 0o644);
+  const did = await removeLeft(c.clone, left, { ...c.o, root: c.root, hold: async () => void fs.appendFileSync(path.join(c.pack, name), 'more') });
+  assert.equal(did.get(path.join(c.pack, name)), 'kept: it changed');
+  assert.ok(fs.existsSync(path.join(c.pack, name)));
+});
+
+test('w11147: files: only git\'s own unfinished pack files in the pack folder may go', () => {
+  const at = (...n: string[]) => deletable('/c', { path: path.join('/c', '.git', 'objects', ...n) });
+  for (const n of ['tmp_pack_aB3xx9', 'tmp_idx_abc123', 'tmp_rev_abc123']) assert.ok(at('pack', n), n);
+  for (const n of [`pack-${SHA}.pack`, `pack-${SHA}.idx`, `pack-${SHA}.keep`, 'tmp_pack_', 'tmp_pack_abc123.pack', 'tmp_pack_abc1234', 'tmp_pack_ab_123', 'tmp_obj_abc123', 'tmp_pack_abc123.lock', 'x_tmp_pack_abc123', 'multi-pack-index']) assert.ok(!at('pack', n), n);
+  assert.ok(!at('tmp_pack_abc123') && !at('ab', 'tmp_obj_abc123') && !at('pack', 'sub', 'tmp_pack_abc123'));
+});
+
+test('w11147: files: the first day only logs, has a count of its own, and starts only once the files were looked at', async (t) => {
+  const { c, s, kept } = deleting(t);
+  const count = lookCount({ root: c.root }, '.files');
+  lookCount({ root: c.root }).write(FIRST_DAY_LOOKS);
+  assert.equal(count.read(), 0);
+  s.filesCount = count;
+  const { f } = finder('end', 'set', s);
+  const quiet = s.procs;
+  s.procs = [...quiet, { pid: 9, ppid: 4, cmd: 'git fetch', name: 'git.exe', at: T }];
+  await f.tick();
+  assert.equal(count.read(), 0);
+  s.procs = quiet;
+  count.write(FIRST_DAY_LOOKS - 1);
+  const next = finder('end', 'set', s).f;
+  await next.tick();
+  await kept();
+  assert.equal(count.read(), FIRST_DAY_LOOKS);
+  s.now += 6 * 60 * 60_000;
+  await next.tick();
+  assert.ok(!(await c.found()).some((n) => n.startsWith('tmp_pack_')), s.lines.join('\n'));
+});
+
+test('w11147: which programs count as a git', () => {
+  for (const p of [{ name: 'git.exe', cmd: '' }, { name: 'git-remote-https.exe', cmd: 'x' }, { cmd: 'git gc' }, { cmd: '/usr/libexec/git-core/git-index-pack --stdin' }, { cmd: '/bin/sh /usr/lib/git-core/git-repack -d' }, { cmd: '/Applications/My App.app/git fetch' }]) assert.ok(isGit(p), JSON.stringify(p));
+  for (const p of [{ name: 'GitHubDesktop.exe', cmd: 'git' }, { name: 'node.exe', cmd: 'node git' }, { cmd: 'node /x/github.js' }, { cmd: 'vim my-git' }]) assert.ok(!isGit(p), JSON.stringify(p));
 });
 
 // ---- with real programs
@@ -527,8 +661,12 @@ async function foundAndEnded(t: TestContext, git: string) {
       self: process.pid,
       mode: () => 'end',
       filesMode: () => 'log',
+      filesCount: { read: () => 0, write: () => {} },
+      installRoot: '',
+      stranger: () => undefined,
       count: 'set',
       procs: () => realDeps(platform).procs(),
+      freshProcs: () => realDeps(platform).procs(),
       partial: async () => ({ read: true }),
       inspect: (pids) => inspectProcs(platform, pids),
       // This test may run in a worker's shell: only its session is left out.

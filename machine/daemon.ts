@@ -54,7 +54,7 @@ import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, lookCount, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
 import { childExtraReadBack, ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
@@ -197,7 +197,7 @@ import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.t
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
-import { SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
+import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -2361,12 +2361,20 @@ export class Daemon {
         filesMode: () => abandonedGitFilesMode(),
         count: firstDayCount(cfg),
         procs: () => pd.procs(),
+        freshProcs: async () => {
+          let whole = true;
+          const now = await realUnityDeps(platform, () => void (whole = false)).procs();
+          return whole && now.some((p) => p.pid === process.pid) ? now : [];
+        },
         partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
         inspect: realInspect(platform),
         envs: (pids, unread) => readEnvs(platform, pids, { git: true, ci: true, unread }),
         memory: (pids) => memoryOf(platform, pids),
         end: (gits) => endGits(platform, gits),
         clones: async () => lightClones(this.light.dir() ?? ''),
+        filesCount: cfg.root ? lookCount({ ...cfg, root: cfg.root }, '.files') : { read: () => 0, write: () => {} },
+        installRoot: cfg.root ?? '',
+        stranger: (clone) => this.cloneStranger(clone),
         now: () => Date.now(),
         log: (line) => log(line),
       });
@@ -4352,6 +4360,12 @@ export class Daemon {
     log: (line) => log(line),
   });
 
+  /** w11147: why nothing git left in `clone`, in a light folder, may be deleted. A worker that is partly another portal's counts as unknown, running here or not. */
+  private cloneStranger(clone: string): string | undefined {
+    if (!this.welcomed) return "this computer's portal has not said which workers it has yet";
+    return cloneStranger(clone, this.light.list(), (id) => this.ownPortalKnows(id), (id) => this.peerHoldsFolder(id));
+  }
+
   /** w11563: why the clean-up leaves a game sandbox alone. One only the other daemon lists is judged by its own note of who was there. */
   private sandboxKept(sb: { id: string; path: string }): string | undefined {
     if (this.pool.list().some((s) => s.id === sb.id)) return this.workersOf.kept(sb.id);
@@ -4434,7 +4448,7 @@ export class Daemon {
   private async createLight(id: string): Promise<string> {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
-    const dir = there ? undefined : this.light.list().find((l) => l.id === id)?.path;
+    const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
     if (dir) this.workersOf.made(dir);
     return text;
   }

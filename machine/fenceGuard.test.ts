@@ -253,8 +253,8 @@ test('a leftover of git is deleted inside the fence, though its module was loade
   if ('skip' in f) return t.skip(f.skip);
   const pack = path.join(f.inside, 'repo', '.git', 'objects', 'pack');
   fs.mkdirSync(pack, { recursive: true });
-  fs.writeFileSync(path.join(pack, 'tmp_pack_abcdef'), 'x');
-  const o = { now: Date.now() + 3 * 86_400_000, host: 'h', alive: () => false };
+  fs.writeFileSync(path.join(pack, 'tmp_pack_abcdef'), Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
+  const o = { now: Date.now() + 3 * 86_400_000, host: 'h', alive: () => false, root: f.inside, hold: async () => undefined };
   const left = await leftFiles(path.join(f.inside, 'repo'), o);
   assert.equal(left.length, 1);
   const undo = guardFiles();

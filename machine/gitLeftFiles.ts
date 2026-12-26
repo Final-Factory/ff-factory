@@ -12,15 +12,21 @@
  * - no git that reads from a remote runs on this computer, whoever's (the caller asks: machine/abandonedGit.ts);
  * - it lies in the clone itself: `.git`, `objects` and `pack` are real folders, no link and no worktree's, and no folder above is a link.
  * A complete pack is never one.
+ *
+ * Of these only the temporary pack files are ever deleted (removeLeft). git writes a pack under such a name and renames it when it is whole,
+ * so one under that name is in no use once its git is gone. A download's is still on its remote, and a repack's in the packs it read; but
+ * `git add` of a file over core.bigFileThreshold and `git fast-import` write there too, and that may be the only copy of what they were
+ * given: isDownload keeps those. The rest is only logged.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLink } from '../server/fsLink.ts';
-import { removeTree } from '../server/proc.ts';
 
 export const STALE_MS = 24 * 60 * 60_000;
 /** `tmp_`: git's own prune clears an old one too, in a clone this does not look through. */
 export const FETCH_DIR = 'tmp_ff-fetch-';
+/** git's own names for a pack, index and reverse index it has not finished: the only files that are ever deleted. */
+const UNFINISHED = /^tmp_(pack|idx|rev)_[A-Za-z0-9]{6}$/;
 /** As mkdtemp names it. */
 const OWN_DIR = /^tmp_ff-fetch-[A-Za-z0-9]{6}$/;
 
@@ -83,7 +89,7 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
     for (const n of names) {
       const p = path.join(pack, n);
       const keep = /^pack-[0-9a-f]{40,64}\.keep$/.test(n);
-      if (!keep && !/^tmp_(pack|idx|rev)_\w{6}$/.test(n)) continue;
+      if (!keep && !UNFINISHED.test(n)) continue;
       const s = await lstat(p).catch(() => undefined);
       if (!s?.isFile()) continue;
       if (keep) {
@@ -116,28 +122,75 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
   return out;
 }
 
-async function tree(dir: string): Promise<void> {
-  const r = await removeTree(dir);
-  if (r.code !== 0) throw new Error(r.stderr.trim());
+/** Whether removeLeft may take it: an unfinished pack file directly in the clone's own pack folder. */
+export const deletable = (clone: string, f: Pick<LeftFile, 'path'>): boolean => UNFINISHED.test(path.basename(f.path)) && path.dirname(f.path) === path.join(clone, '.git', 'objects', 'pack');
+
+/**
+ * A download or a repack writes its real object count into the header first, and nearly always a commit as its first object. A cut-off add
+ * of large files says 1 there, a fast-import 0, and both the real count while git finishes the pack, but an add always begins with a file's content.
+ * Two rare ones do pass: a fast-import whose first commit changes no file, stopped between the real count and the pack's final name, and a
+ * cut-off "git bundle unbundle", which looks just like a download (docs/machines.md). What cannot be told is no download. An index is made
+ * from its pack.
+ */
+export async function isDownload(file: string): Promise<boolean> {
+  if (!path.basename(file).startsWith('tmp_pack_')) return true;
+  const h = await fs.promises.open(file, 'r');
+  try {
+    const b = Buffer.alloc(13);
+    const { bytesRead } = await h.read(b, 0, 13, 0);
+    return bytesRead === 13 && b.toString('latin1', 0, 4) === 'PACK' && b.readUInt32BE(8) > 1 && [1, 4].includes((b[12]! >> 4) & 7); // a commit or a tag
+  } finally {
+    await h.close();
+  }
 }
 
-/** Deletes what is still a leftover right now; what became of each. */
-export async function removeLeft(clone: string, files: LeftFile[], o: Parameters<typeof leftFiles>[1]): Promise<Map<string, string>> {
-  const still = new Map((await leftFiles(clone, o)).map((f) => [f.path, f]));
+export const NO_DOWNLOAD = 'kept: not shown to be a download, so it may be the only copy of something';
+
+export interface RemoveOptions extends Omit<Parameters<typeof leftFiles>[1], 'alive'> {
+  /** The worker install folder: nothing outside it is deleted. */
+  root: string;
+  /** Asked anew right before each delete: why nothing may go now (a git runs, or the clone's worker is not known), or undefined. */
+  hold(): Promise<string | undefined>;
+}
+
+const within = (root: string, p: string): boolean => {
+  const r = path.relative(root, p);
+  return r !== '' && r !== '..' && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
+};
+
+/** Deletes the unfinished pack files among `files` that are still leftovers right now; what became of each. */
+export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOptions): Promise<Map<string, string>> {
   const out = new Map<string, string>();
+  const root = o.root ? await realpath(o.root).catch(() => '') : '';
   for (const f of files) {
-    const s = still.get(f.path);
-    if (!s || s.at !== f.at || s.bytes !== f.bytes) {
+    if (!deletable(clone, f)) {
+      out.set(f.path, 'kept: only unfinished pack files are deleted');
+      continue;
+    }
+    if (!root || !within(root, f.real)) {
+      out.set(f.path, 'kept: not inside the worker install folder');
+      continue;
+    }
+    if (!(await isDownload(f.path).catch(() => false))) {
+      out.set(f.path, NO_DOWNLOAD);
+      continue;
+    }
+    const why = await o.hold().catch((e: Error) => `could not check: ${e.message.slice(0, 120)}`);
+    if (why) {
+      out.set(f.path, `kept: ${why}`);
+      continue;
+    }
+    // Read again after that check, and the last thing before the delete: the same file, and no folder above it a link since.
+    const s = (await leftFiles(clone, { now: o.now, host: o.host, alive: () => true }).catch(() => [])).find((x) => x.path === f.path);
+    if (!s || s.at !== f.at || s.bytes !== f.bytes || s.real !== f.real) {
       out.set(f.path, 'kept: it changed');
       continue;
     }
-    // The last thing before each delete: no folder above it became a link since.
-    if ((await realpath(path.dirname(f.path)).catch(() => '')) !== s.real || s.real !== f.real) {
+    if ((await realpath(path.dirname(f.path)).catch(() => '')) !== f.real) {
       out.set(f.path, 'kept: its folder moved');
       continue;
     }
-    const gone = path.basename(f.path).startsWith(FETCH_DIR) ? tree(f.path) : fs.promises.unlink(f.path);
-    out.set(f.path, await gone.then(() => 'deleted', (e: Error) => `not deleted: ${e.message.slice(0, 120)}`));
+    out.set(f.path, await fs.promises.unlink(f.path).then(() => 'deleted', (e: Error) => `not deleted: ${e.message.slice(0, 120)}`));
   }
   return out;
 }

@@ -96,8 +96,10 @@ interface Inner {
   removedHere: Set<string>;
   hostsRoot: string;
   hosted: boolean;
-  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined };
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined; made(dir: string): void };
   hostStranger(id: string): string | undefined;
+  cloneStranger(clone: string): string | undefined;
+  partKnown: Set<string>;
   unknownWork(sandbox: string | undefined, session?: string): string | undefined;
   sandboxActivity(id: string): { busy: boolean };
   reportSandboxes(): void;
@@ -844,4 +846,46 @@ test('w11563: a daemon tells the other one on its computer only of workers its o
   i.strangers.add(OTHER);
   i.writeSharedRootFacts();
   assert.deepEqual(readSharedRootFacts(sharedRootFactsFile(path.join(root, 'daemon')))?.known, [KNOWN]);
+});
+
+test('w11147: what git left in a light folder\'s clone is only this portal\'s to delete when it knows every worker noted there', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-clone-')));
+  t.after(() => removeTree(root));
+  const home = path.join(root, 'agent-work', 'agent5');
+  const clone = path.join(home, 'work', 'fff');
+  fs.mkdirSync(clone, { recursive: true });
+  const { i: d } = daemon(t, root, path.join(root, 'sandbox'));
+  d.light = { list: () => [{ id: 'agent5', path: home }], dir: () => path.dirname(home) };
+  const why = () => d.cloneStranger(clone) ?? 'known';
+  assert.match(why(), /nobody recorded/, 'no note at all');
+  writeWorkers(home, [KNOWN]);
+  assert.match(why(), /nobody recorded/, 'notes begun from memory may lack someone');
+  d.workersOf.made(home);
+  assert.match(why(), /nobody recorded/, 'a new folder nobody ran in');
+  assert.equal(d.workersOf.ran('agent5', KNOWN), undefined);
+  assert.equal(why(), 'known');
+  d.rootPeers = { view: () => ({ known: new Set(), partKnown: new Set(), folders: new Set(['agent5']), owners: {} }) as unknown as PeerView };
+  assert.match(why(), /another project/, 'the other daemon here holds the folder');
+  d.rootPeers = { view: () => undefined };
+  assert.match(d.cloneStranger(path.join(root, 'agent-work', 'agent6')) ?? '', /no agent folder/);
+  assert.match(d.cloneStranger(root) ?? '', /no agent folder/, 'a folder above it');
+  d.partKnown.add(KNOWN);
+  assert.match(why(), /not known/, 'a worker with requests in both portals');
+  d.partKnown.delete(KNOWN);
+  d.welcomed = false;
+  assert.match(why(), /has not said/);
+  d.welcomed = true;
+  writeWorkers(home, [OTHER], { at: 0, clean: true });
+  assert.match(why(), new RegExp(`${OTHER} is not known`), 'one that left only commits counts too');
+  // An emptied folder starts anew; one with files whose notes began from memory does not.
+  const old = path.join(root, 'agent-work', 'agent7');
+  fs.mkdirSync(old);
+  d.light = { list: () => [{ id: 'agent7', path: old }], dir: () => path.dirname(old) };
+  fs.writeFileSync(path.join(old, 'left.txt'), 'x');
+  d.workersOf.ran('agent7', KNOWN);
+  assert.match(d.cloneStranger(old) ?? '', /nobody recorded/);
+  fs.rmSync(path.join(old, 'left.txt'));
+  d.workersOf.ran('agent7', KNOWN);
+  fs.mkdirSync(path.join(old, 'r'));
+  assert.equal(d.cloneStranger(path.join(old, 'r')), undefined);
 });

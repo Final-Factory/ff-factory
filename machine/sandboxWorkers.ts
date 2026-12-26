@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dataFile, realGit, type GitRun } from './lightFolders.ts';
 import { projectOpen } from '../server/cacheTrim.ts';
+import { within as pathIn } from '../server/cleanup.ts';
+import { unknownWorkerWhy } from '../server/knownWorker.ts';
 
 /**
  * w11563: whose work a sandbox may hold. Two portals can use one computer, each knowing only its own workers, so a stopped worker of the
@@ -13,6 +15,8 @@ import { projectOpen } from '../server/cacheTrim.ts';
 const NOTES = '.ff-workers';
 /** Noted for the worker of a sandbox nobody had a record of. It is unknown to every portal. */
 export const UNRECORDED = 'unrecorded';
+/** Beside the notes of a folder that was new or empty when they began: they name everyone whose files can be there (w11147). */
+const WHOLE = 'whole';
 /** How long one look at the files is believed, for what the portal is told; a start, a switch, a save and a delete always look again. */
 const LOOK_MS = 10 * 60_000;
 /** Each daemon notes its running workers again every 30 s; one noted this lately may still run, or be about to start. */
@@ -59,6 +63,30 @@ export function workersNoted(dir: string): string[] | undefined {
   } catch (e) {
     return codeOf(e) === 'ENOENT' ? undefined : [UNRECORDED];
   }
+}
+
+/**
+ * w11147: why nothing git left in `clone` may be deleted, or undefined when every worker noted in its light folder is one this portal
+ * knows (`knows`). Stricter than a sandbox's reuse: a folder nobody is noted in, and a worker that left only commits, count too.
+ * `lights`: the light folders this daemon lists. `held`: another project's daemon has a worker in this one, or may have.
+ */
+export function cloneStranger(clone: string, lights: { id: string; path: string }[], knows: (id: string) => boolean, held: (id: string) => boolean): string | undefined {
+  const real = (p: string) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return undefined;
+    }
+  };
+  const at = real(clone);
+  const home = at && lights.find((l) => ((r) => r !== undefined && pathIn(at, r))(real(l.path)));
+  if (!home) return 'it is in no agent folder this computer lists';
+  if (held(home.id)) return `agent folder ${home.id} is, or may be, in use by another project's worker on this computer`;
+  const noted = workersNoted(home.path);
+  // Notes that were begun from a daemon's memory may lack a worker it has forgotten.
+  if (!fs.existsSync(path.join(notesDir(home.path), WHOLE)) || !noted?.length || noted.includes(UNRECORDED)) return 'nobody recorded which worker it belongs to';
+  const strange = noted.filter((id) => !knows(id));
+  return strange.length ? unknownWorkerWhy(strange.sort().join(', ')) : undefined;
 }
 
 interface Note {
@@ -351,10 +379,13 @@ export class SandboxWorkers {
     if (!p) return undefined;
     const host = this.d.hostDir(session);
     const before = readNote(p.path, session);
+    const had = fs.existsSync(noteFile(p.path, session));
     try {
       this.note(p);
       if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
+      const empty = p.light && isEmpty(p.path);
       writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
+      if (empty) this.whole(p.path);
       this.unwritten.delete(id);
     } catch (e) {
       const why = `it could not be noted that worker ${session} runs there (${(e as Error).message}), so another daemon on this computer could take it (w11563)`;
@@ -366,9 +397,18 @@ export class SandboxWorkers {
     if (why && starting) {
       // It did not start: its fresh note would refuse the other daemon's worker, and pass for the last one there.
       if (before) writeNote(noteFile(p.path, session), before);
-      else fs.rmSync(noteFile(p.path, session), { force: true });
+      else if (!had) fs.rmSync(noteFile(p.path, session), { force: true });
     }
     return why;
+  }
+
+  /** Without the mark the folder's files are only kept. */
+  private whole(dir: string): void {
+    try {
+      fs.writeFileSync(path.join(notesDir(dir), WHOLE), '');
+    } catch (e) {
+      this.d.log(`${dir}: could not mark its notes as whole: ${(e as Error).message}`);
+    }
   }
 
   private note(p: Place, clean?: boolean): void {
@@ -464,6 +504,7 @@ export class SandboxWorkers {
     try {
       fs.rmSync(notesDir(dir), { recursive: true, force: true });
       writeWorkers(dir, []);
+      this.whole(dir);
     } catch (e) {
       this.d.log(`${dir}: could not note that it is new: ${(e as Error).message}`);
     }
