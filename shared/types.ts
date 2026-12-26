@@ -4389,7 +4389,8 @@ export interface IntakeSummary {
     boardCheck: boolean;
     sendWork: boolean;
     dailyCap: number;
-    autoApprove: { enabled: boolean; maxPerDay: number };
+    /** `kinds`: which reports may start without a person, the policies below included (w11586). Optional for an older page. */
+    autoApprove: { enabled: boolean; maxPerDay: number; kinds?: readonly ('crash' | 'hang' | 'desync')[] };
     /** The FFBox desync PR policy (w358): such PRs are approved at once, at most maxPerDay a day. Optional for an older page. */
     desync?: { enabled: boolean; maxPerDay: number };
     /** The FFBox crash-fix policy (w1827): crash and hang diagnoses are approved at once, at most maxPerDay a day. Optional for an older page. */

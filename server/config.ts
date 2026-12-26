@@ -115,7 +115,13 @@ export interface IntakeConfig {
     /** The game repo as board answers name it to FFBox ("Final-Factory/FinalFactory"); default: from repo.url. */
     repo?: string;
     dailyCap?: number;
-    autoApprove?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * `kinds`: which player reports may start without a person (lothsahn, 2026-12-26, w11586), of "crash", "hang" and
+     * "desync"; default all three, [] none. It holds for `desync` and `crash` below and the bug threads' coverage check
+     * too; every other report, and one whose kind cannot be told, waits for a reviewer. `enabled` (default false) and
+     * `maxPerDay` (3) are for those that no policy below covers.
+     */
+    autoApprove?: { enabled?: boolean; maxPerDay?: number; kinds?: ('crash' | 'hang' | 'desync')[] };
     /**
      * FFBox desync PRs (Lothsahn, 2026-10-04; docs/intake.md, "FFBox desync PRs"): a desync diagnosis or its ffbox/* PR
      * is approved at once into a review-and-merge request whose worker follows the desync PR policy, at most maxPerDay a

@@ -690,7 +690,7 @@ export class BugThreadWatch {
         }
         const intake = intakeSettings(this.d.cfg);
         const ahead = onIt ? undefined : stopPolicy(r, 'found by the coverage check');
-        const policy = ahead && intake.ffbox[ahead.policy].enabled ? ahead : undefined;
+        const policy = ahead && intake.ffbox[ahead.policy].enabled && intake.ffbox.autoApprove.kinds.includes(ahead.kind) ? ahead : undefined;
         const why = onIt ? `FFBox conversation ${onIt.id} has worked on it, so look there first` : 'a person reads it first';
         const res = this.d.orchestrators.fileIntake({
           title: bugTitle(r),
