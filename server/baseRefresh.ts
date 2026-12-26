@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeFileDurable } from './durable.ts';
+import { writeFileDurableAsync } from './durable.ts';
 import { run, type RunResult } from './proc.ts';
 import { withBaseRepoLock } from './sandboxes.ts';
 import { fetchBaseClone } from './baseFetch.ts';
@@ -76,26 +76,27 @@ export class BaseFetchAlert {
     }
   }
 
-  private write(r: FetchRecord) {
+  /** Off the main thread: a busy disk must not hold the portal. */
+  private async write(r: FetchRecord) {
     try {
-      writeFileDurable(this.file, `${JSON.stringify(r)}\n`);
+      await writeFileDurableAsync(this.file, `${JSON.stringify(r)}\n`);
     } catch (e) {
       console.warn(`base clone: could not write ${this.file}: ${(e as Error).message}`);
     }
   }
 
-  fetched() {
+  async fetched() {
     const was = this.read();
-    this.write({ okAt: new Date(this.now()).toISOString() });
+    await this.write({ okAt: new Date(this.now()).toISOString() });
     if (was.toldAt) this.notice('The base clone fetches again', `A fetch worked after ${this.length(was)} without one. The orchestrators read current code again.`);
   }
 
-  failed(why: string) {
+  async failed(why: string) {
     const was = this.read();
     const from = Date.parse(was.okAt ?? was.since ?? '');
     if (Number.isNaN(from)) return this.write({ since: new Date(this.now()).toISOString() });
     if (was.toldAt || this.now() - from < this.afterMs) return;
-    this.write({ ...was, toldAt: new Date(this.now()).toISOString() });
+    await this.write({ ...was, toldAt: new Date(this.now()).toISOString() });
     this.notice('The base clone is not being fetched', `No fetch has worked for ${this.length(was)}, so the orchestrators read old code. The last try: ${why}`);
   }
 
@@ -119,7 +120,7 @@ export interface BaseRefreshConfig {
 }
 
 /** One timed refresh: the log line (undefined for nothing to say), with the alert told how the fetch went. */
-export async function refreshTick(cfg: BaseRefreshConfig, alert: Pick<BaseFetchAlert, 'fetched' | 'failed'> | undefined, refresh: () => Promise<string>): Promise<string | undefined> {
+export async function refreshTick(cfg: BaseRefreshConfig, alert: { fetched(): unknown; failed(why: string): unknown } | undefined, refresh: () => Promise<string>): Promise<string | undefined> {
   let line: string;
   try {
     line = await refresh();
@@ -129,9 +130,9 @@ export async function refreshTick(cfg: BaseRefreshConfig, alert: Pick<BaseFetchA
   if (/^no base clone at /.test(line)) {
     // A project with no repository has no clone to keep.
     if (!cfg.repo.url) return undefined;
-    alert?.failed(line);
-  } else if (/^(fetch|refresh) failed: /.test(line)) alert?.failed(line);
-  else alert?.fetched();
+    await alert?.failed(line);
+  } else if (/^(fetch|refresh) failed: /.test(line)) await alert?.failed(line);
+  else await alert?.fetched();
   return /^already at /.test(line) ? undefined : `base clone: ${line}`;
 }
 

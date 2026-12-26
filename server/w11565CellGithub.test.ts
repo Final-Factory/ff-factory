@@ -95,37 +95,37 @@ test('the base clone\'s fetch alone gets the token, in its environment and never
 
 // ---------------------------------------------------------------------------------------------- the hour's alert
 
-test('a base clone not fetched for an hour is said once, over a restart too, and so is its recovery', (t) => {
+test('a base clone not fetched for an hour is said once, over a restart too, and so is its recovery', async (t) => {
   const dataDir = tmp(t);
   let now = Date.parse('2026-12-26T04:00:00Z');
   const said: string[] = [];
   const start = () => new BaseFetchAlert({ dataDir, now: () => now, notice: (title, body) => said.push(`${title}: ${body}`) });
   let a = start();
-  a.fetched();
-  for (let i = 0; i < 3; i++) (now += 15 * 60_000), a.failed('fetch failed: no login');
+  await a.fetched();
+  for (let i = 0; i < 3; i++) (now += 15 * 60_000), await a.failed('fetch failed: no login');
   assert.deepEqual(said, [], '45 minutes');
   a = start(); // restarted
   now += 15 * 60_000;
-  a.failed('fetch failed: no login');
+  await a.failed('fetch failed: no login');
   assert.equal(said.length, 1);
   assert.match(said[0], /^The base clone is not being fetched: No fetch has worked for 60 minutes.*fetch failed: no login/);
   now += 15 * 60_000;
-  start().failed('fetch failed: no login');
+  await start().failed('fetch failed: no login');
   assert.equal(said.length, 1, 'once');
-  a.fetched();
+  await a.fetched();
   assert.match(said[1], /^The base clone fetches again/);
-  a.fetched();
+  await a.fetched();
   assert.equal(said.length, 2);
 });
 
-test('a clone that never fetched counts from its first failure', (t) => {
+test('a clone that never fetched counts from its first failure', async (t) => {
   let now = Date.parse('2026-12-26T04:00:00Z');
   const said: string[] = [];
   const a = new BaseFetchAlert({ dataDir: tmp(t), now: () => now, notice: (title) => said.push(title) });
-  a.failed('x');
+  await a.failed('x');
   assert.equal(said.length, 0);
   now += 60 * 60_000;
-  a.failed('x');
+  await a.failed('x');
   assert.deepEqual(said, ['The base clone is not being fetched']);
 });
 
