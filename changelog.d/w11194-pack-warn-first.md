@@ -1,1 +1,0 @@
-- **Packing a closed worker's temp folder only logs for now (w11194).** The portal no longer knows the workers that moved to Final Factory's own portal, so they read as closed and their folders could have been packed and removed. `closedTempPackMode` is `warn` by default until such workers are told apart (w11545); `on` in a computer's daemon.json turns it on.

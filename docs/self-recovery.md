@@ -1353,8 +1353,8 @@ worker was resumed, a clone outside borrows from it, it holds a worktree of a cl
 in it, something in it cannot be read, or it is over 1 GB. A pass cut off between the rename and the last look leaves `ff-pack-not-checked-yet` in the folder: the next pass gives it its name back
 instead of deleting it. A worker that said DONE after being told that its folder is erased gets no archive, and an agent's work folder is never packed.
 Archives have no age limit, for they may hold the only copy of something; at 5 GB together no more are made, folders stay and the log says so. daemon.json
-`closedTempPackMode`: `on` does this, `warn` (the default for now, or a value it does not know) only logs `would pack and remove …`, `off` does neither.
-It is `warn` until a worker that moved to a project's own portal no longer reads as closed (w11545).
+`closedTempPackMode`: `on` (the default) does this, `warn` (or a value it does not know) only logs `would pack and remove …`, `off` does neither.
+The folder of a worker this portal does not know is never packed, nor any while stale output is on dry-run (w11545).
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
