@@ -419,13 +419,15 @@ test('w11615 (Windows): a file with a Low label of its own inside a closed folde
     const say = (l: string) => void said.push(l);
     const o = { systemDrive: () => false, low: [file('box')] };
     const low = lowRunner(path.join(d, 'bin'));
+    // Not `type`: it lists the file's folder first, which is closed; a redirect opens the file by its path, as node does.
+    let out = '';
     const reads = (f: string) => {
-      const r = low(`type "${f}"`);
+      const r = low(`findstr planted < "${f}"`);
       assert.equal(r.launch, undefined, `the Low launcher ran: ${r.launch}`);
-      return r.out.includes('planted');
+      return (out = r.out).includes('planted');
     };
     assert.ok(await labelNoReadUp(t, exec, say, o), said.join('\n'));
-    assert.ok(reads(closed[0]), 'the folder label alone leaves a Low file readable: what the walk is for');
+    assert.ok(reads(closed[0]), `the folder label alone leaves a Low file readable: what the walk is for (${out})`);
     assert.ok(await relabelInside(t, 'close', exec, say, o), said.join('\n'));
     for (const f of closed) {
       assert.match(icacls(f), /Medium Mandatory Level:.*\bNR\b/, f);
