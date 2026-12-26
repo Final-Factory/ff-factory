@@ -270,12 +270,13 @@ export interface InstallLeftoverSettings {
   /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
   playerCacheUntouchedHours: number;
   /**
-   * w11176: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on': it alone decides, in
-   * place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the default for callers that say nothing): those two decide
-   * and the pass lists what the shared rule would take. 'off': those two alone (daemon.json `playerCacheMode`).
+   * w11176, w11366: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on' (the daemon
+   * default everywhere except m5): it alone decides, in place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the
+   * default for callers that say nothing and on m5 under Ben's hold): those two decide and the pass lists what the shared rule
+   * would take. 'off': those two alone (daemon.json `playerCacheMode`).
    */
   playerCacheMode: 'off' | 'warn' | 'on';
-  /** w11175: the small leavings (smallLeavings.ts). 'warn' (the default): listed, nothing goes; 'on': they go; 'off': not looked at (daemon.json `smallLeavingsMode`). */
+  /** w11175, w11366: the small leavings (smallLeavings.ts). 'on' (the daemon default everywhere except m5): they go; 'warn' (the default for callers that say nothing and on m5 under Ben's hold): listed, nothing goes; 'off': not looked at (daemon.json `smallLeavingsMode`). */
   smallLeavingsMode: 'off' | 'warn' | 'on';
 }
 
@@ -330,7 +331,10 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; ffuUntaggedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { id?: string; runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; ffuUntaggedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const defaultOnExceptM5 = (v: unknown): 'off' | 'warn' | 'on' =>
+    v === undefined ? (m5 ? 'warn' : 'on') : v === 'off' || v === 'warn' || v === 'on' ? v : 'warn';
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
@@ -347,10 +351,10 @@ export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSw
     // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
     runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
-    // w11176: warns until the warn passes were read and reviewed; a mistyped value warns too.
-    playerCacheMode: ['off', 'on'].includes(cfg.playerCacheMode as string) ? cfg.playerCacheMode : 'warn',
-    // w11175: the same.
-    smallLeavingsMode: ['off', 'on'].includes(cfg.smallLeavingsMode as string) ? cfg.smallLeavingsMode : 'warn',
+    // w11176, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
+    playerCacheMode: defaultOnExceptM5(cfg.playerCacheMode),
+    // w11175, w11366: the same.
+    smallLeavingsMode: defaultOnExceptM5(cfg.smallLeavingsMode),
   });
 }
 
@@ -365,19 +369,21 @@ export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: 
 /** What `ff-leftovers` is told of playerCacheMode: 'on' only while the stale step, which runs the rule, is on itself (as workerSceneArchives). */
 export const playerCacheModeSaid = (mode: InstallLeftoverSettings['playerCacheMode'], stale: 'off' | 'dry-run' | 'on'): InstallLeftoverSettings['playerCacheMode'] => (mode === 'on' && stale !== 'on' ? 'warn' : mode);
 
-/** The daemon's start line for playerCacheMode (w11176), so a person sees a daemon.json switch took. */
-export function playerCacheModeLine(cfg: { playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+/** The daemon's start line for playerCacheMode (w11176, w11366), so a person sees a daemon.json switch took. */
+export function playerCacheModeLine(cfg: { id?: string; playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
   const v = cfg.playerCacheMode;
   const mode = runnerFirstSettings(cfg, platform).playerCacheMode;
-  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
 }
 
-/** The daemon's start line for smallLeavingsMode (w11175), so a person sees a daemon.json switch took. */
-export function smallLeavingsModeLine(cfg: { smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+/** The daemon's start line for smallLeavingsMode (w11175, w11366), so a person sees a daemon.json switch took. */
+export function smallLeavingsModeLine(cfg: { id?: string; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
   const v = cfg.smallLeavingsMode;
   const mode = runnerFirstSettings(cfg, platform).smallLeavingsMode;
-  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `small leavings of gone sandboxes, tools and runs: ${mode}${said} (w11175)`;
 }
 

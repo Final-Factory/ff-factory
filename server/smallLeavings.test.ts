@@ -311,9 +311,18 @@ test("w11175: a light folder's player slot goes by the slots' own rule: listed u
   assert.deepEqual(fs.readdirSync(slots).sort(), ['agent1-0', 'agentx']);
 });
 
-test('w11175: smallLeavingsMode warns until daemon.json says on; a mistyped value warns, and the start line says so', () => {
-  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'warn');
+test('w11175, w11366: smallLeavingsMode defaults to on everywhere except m5 (warn); daemon.json overrides, mistyped warns, and the start line says so', () => {
+  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'lothdesktop' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'biscuit' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'm5' }).smallLeavingsMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'M5' }).smallLeavingsMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'm5', smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'warn' }).smallLeavingsMode, 'warn');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'off' }).smallLeavingsMode, 'off');
+  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'yes' }).smallLeavingsMode, 'warn');
+  assert.match(smallLeavingsModeLine({}), /: on \(the default\)/);
+  assert.match(smallLeavingsModeLine({ id: 'm5' }), /: warn \(the default on m5: Ben's hold\)/);
   assert.match(smallLeavingsModeLine({ smallLeavingsMode: 'yes' }), /: warn \(daemon\.json smallLeavingsMode "yes" is not/);
 });
