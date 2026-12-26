@@ -1544,6 +1544,11 @@ export class Agents {
       deploySha: (id) => (id ? (this.daemonSha?.(id) ?? this.lastDaemonSha?.(id)) : appVersion().sha),
       cancelWake: (id) => this.cancelWake(id),
       pendingWake: (id) => this.waker.pending(id),
+      wakeHeld: (id) => {
+        const i = store.sessions.get(id);
+        if (!i?.machineId || isMidTurn(i)) return undefined;
+        return this.machines.isOnline(i.machineId) ? this.machineHoldOf(i) : `${i.machineId} is offline`;
+      },
       timersOf: (id) =>
         this.timers.list(id).map((t) => ({
           id: t.id,
@@ -5944,7 +5949,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * lifted. Not mid-turn: that process already runs, and a message to it (a stop-and-save request) must reach it.
    */
   private machineHold(s: SessionHandle): string | undefined {
-    const i = s.info;
+    return this.machineHoldOf(s.info);
+  }
+
+  private machineHoldOf(i: SessionInfo): string | undefined {
     if (!i.machineId || isMidTurn(i)) return undefined;
     // w1863: a hold that names requests it lets through resumes their workers (lothsahn: "stop all work on LothDesktop
     // except w1785 until it's done"; at 15:15 the hold kept for w1785 queued a message to w1785's own worker).
