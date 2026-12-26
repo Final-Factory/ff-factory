@@ -10,10 +10,10 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { PACK_MARK, namedGitDir, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
+import { PACK_MARK, namedGitDir, packUnchecked, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
-import { isLink, presentAt, removeLink } from './fsLink.ts';
+import { isLink, removeLink } from './fsLink.ts';
 import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
@@ -2855,9 +2855,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       return;
     }
     // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
-    if (was && presentAt(path.join(it.path, PACK_MARK))) {
+    if (was && packUnchecked(it.path)) {
       const back = await putBackInto(was, it.path);
-      if (back) await fs.promises.rm(path.join(was, PACK_MARK), { force: true }).catch(() => {});
       out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
       return;
     }
@@ -2940,18 +2939,27 @@ const PUT_BACK_MS = 300;
 /**
  * w11194: `doomed` back under its name `p`. When its worker's start made that folder again, each entry goes back to its old place,
  * where the worker and the clones that borrow from it look for it; one whose place is taken goes into `before-clean-up-<n>` beside
- * it. What was done, or undefined when something is still under the renamed copy's name.
+ * it. What was done, or undefined when something is still under the renamed copy's name; PACK_MARK then stays with it, for nothing else
+ * keeps that copy from its delete.
  */
 export async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
   const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
   const move = (from: string, to: string) => fs.promises.rename(from, to).then(() => true, () => false);
   await fs.promises.rmdir(p).catch(() => {});
-  if (!(await there(p))) return (await move(doomed, p)) ? 'put back after its rename' : undefined;
-  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (!(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  const unmark = (dir: string) => fs.promises.rm(path.join(dir, PACK_MARK), { force: true }).catch(() => {});
+  if (!(await there(p))) {
+    if (!(await move(doomed, p))) return undefined;
+    await unmark(p);
+    return 'put back after its rename';
+  }
+  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (n !== PACK_MARK && !(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  if ((await fs.promises.readdir(doomed).catch(() => [''])).every((n) => n === PACK_MARK)) await unmark(doomed);
   await fs.promises.rmdir(doomed).catch(() => {});
   if (!(await there(doomed))) return 'its folder was made again, and what was in it is put back there';
   const into = path.join(p, `before-clean-up-${Date.now()}`);
-  return (await move(doomed, into)) ? `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken` : undefined;
+  if (!(await move(doomed, into))) return undefined;
+  await unmark(into);
+  return `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken`;
 }
 
 /**

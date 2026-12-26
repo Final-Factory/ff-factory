@@ -30,6 +30,9 @@ export const SAVED_MARK = 'ff-renamed-for-delete';
 /** At the top of a closed worker's temp folder while machine/closedTempPack.ts has it renamed and not yet looked at for the last time: its archive may lack something. */
 export const PACK_MARK = 'ff-pack-not-checked-yet';
 
+/** Whether `p` carries a clean-up suffix and that mark: no rule takes it, or a part of it, until it is back under its own name. */
+export const packUnchecked = (p: string) => hasCleanSuffix(p) && presentAt(path.join(p, PACK_MARK));
+
 /**
  * The git folder that holds the marks, the index and the HEAD of the checkout at `dir`: `<dir>/.git`, or for a linked worktree its
  * own `<repository>/.git/worktrees/<id>`, which its `.git` file names (w11194). Any other `.git` file is not followed.
@@ -53,7 +56,7 @@ export function namedGitDir(dir: string): string {
 
 /** Whether `p` was renamed for its delete and will not come back. */
 export function goesAway(p: string): boolean {
-  return hasCleanSuffix(p) && !fs.existsSync(path.join(gitDirOf(p), SAVED_MARK)) && !presentAt(path.join(p, PACK_MARK));
+  return hasCleanSuffix(p) && !fs.existsSync(path.join(gitDirOf(p), SAVED_MARK)) && !packUnchecked(p);
 }
 
 /** The name `p` is renamed to before its delete: one `.ffclean-<now>` suffix, never more. */

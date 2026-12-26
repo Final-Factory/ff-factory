@@ -235,6 +235,49 @@ test('a pass cut off after the rename: the next clean-up puts the folder back in
   assert.equal((await runCleanup([{ path: cut, why: 'left over', rule: 'leftover' }], guard)).removed.length, 1);
 });
 
+test('a put back that is cut short leaves the mark with what is not back yet, so nothing of it is deleted later', async (t) => {
+  const w = world(t);
+  const doomed = `${w.session}.ffclean-1`;
+  put(path.join(doomed, PACK_MARK), 'x');
+  put(path.join(doomed, 'zz', 'work'), 'in no archive');
+  put(path.join(w.session, 'new'));
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(w.root, 'home') };
+  const run = () => runCleanup([{ path: doomed, why: 'left over', rule: 'leftover' }], guard);
+  // As with a file in it held open: neither the entry nor the folder can be moved.
+  const rename = fs.promises.rename;
+  t.after(() => void (fs.promises.rename = rename));
+  fs.promises.rename = async (a, b) => {
+    if (String(a).startsWith(doomed)) throw Object.assign(new Error('held'), { code: 'EPERM' });
+    return rename(a, b);
+  };
+  for (let i = 0; i < 2; i++) {
+    const r = await run();
+    assert.deepEqual(r.removed, []);
+    assert.match(r.failed[0]!.why, /could not be put back yet/);
+    assert.ok(fs.existsSync(path.join(doomed, PACK_MARK)) && fs.existsSync(path.join(doomed, 'zz', 'work')));
+  }
+  fs.promises.rename = rename;
+  await run();
+  assert.deepEqual(all(w.session), { new: 'x', zz: 'dir', 'zz/work': 'in no archive' });
+  assert.deepEqual(fs.readdirSync(path.join(w.root, 'tmp')), ['ffa-0a1b2c3d']);
+});
+
+test('a file of the worker with the name of the mark keeps the folder, and no second name of a file outside is written through', async (t) => {
+  const w = world(t);
+  const mark = path.join(w.session, PACK_MARK);
+  put(mark, 'mine');
+  await w.stays(/a file of its own has the name of the clean-up's mark/);
+  fs.rmSync(mark);
+  const far = path.join(w.root, 'far');
+  put(far, 'FF Factory clean-up (w11194): theirs');
+  fs.linkSync(far, mark);
+  await w.stays(/a file of its own has the name of the clean-up's mark/);
+  assert.equal(fs.readFileSync(far, 'utf8'), 'FF Factory clean-up (w11194): theirs');
+  fs.rmSync(mark);
+  put(mark, 'FF Factory clean-up (w11194): from a pass cut off before its rename');
+  assert.equal((await w.pass()).length, 1, w.log.join('\n'));
+});
+
 test('a live mount in it keeps the folder', { skip: process.platform === 'win32' }, async (t) => {
   const w = world(t);
   put(path.join(w.session, 'm', 'f'));

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { hasCleanSuffix, withoutCleanSuffix } from './renameAway.ts';
+import { hasCleanSuffix, packUnchecked, withoutCleanSuffix } from './renameAway.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
@@ -2967,7 +2967,7 @@ export async function planInstallLeftovers(o: {
       for (const e of await children(t)) {
         if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
         const sessionDir = path.join(t, e.name);
-        if (!within(sessionDir, root)) continue;
+        if (!within(sessionDir, root) || packUnchecked(sessionDir)) continue;
         // w9569: run closedSession first so a closed/orphan session planned whole skips capLibraries & capCargo walks.
         await closedSession(sessionDir, t);
         if (items.has(sessionDir)) continue;
@@ -3290,6 +3290,7 @@ export async function planInstallLeftovers(o: {
     for (const e of await children(t)) {
       if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
       const dir = path.join(t, e.name);
+      if (packUnchecked(dir)) continue; // w11194: the clean-up puts it back first
       const big = await oversizeOutputs(dir, cap);
       await oldBuilds(dir, t);
       if (live(dir)) {

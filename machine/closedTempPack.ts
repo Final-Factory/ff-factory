@@ -119,6 +119,7 @@ export async function listAll(dir: string, max: { bytes: number; entries: number
       } catch (x) {
         throw shut(rel, x);
       }
+      if (e.link.includes('\uFFFD')) throw new Stays(`where a link in it leads cannot be written to an archive (${rel})`);
     } else if (st.isDirectory()) {
       // Its own times change with the clean-up's marks; what is in it is all listed.
       e.kind = 'dir';
@@ -135,7 +136,10 @@ export async function listAll(dir: string, max: { bytes: number; entries: number
     if (e.kind !== 'dir') return;
     const names = await fs.promises.readdir(p, { withFileTypes: true }).catch((x) => Promise.reject(shut(rel, x)));
     for (const n of names.sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      if (!rel && n.name === PACK_MARK) continue;
+      if (!rel && n.name === PACK_MARK) {
+        if (await ourMark(path.join(p, n.name))) continue;
+        throw new Stays(`a file of its own has the name of the clean-up's mark (${PACK_MARK})`);
+      }
       // A name that is no UTF-8 is not read back as it is on disk.
       if (n.name.includes('\uFFFD')) throw new Stays(`a file name in it cannot be written to an archive (${rel}/${n.name})`);
       await walk(rel ? `${rel}/${n.name}` : n.name, n.isSymbolicLink());
@@ -145,6 +149,14 @@ export async function listAll(dir: string, max: { bytes: number; entries: number
   return out;
 }
 const LOST_TARGET = 'target-that-is-gone';
+
+const MARK_TEXT = 'FF Factory clean-up (w11194): ';
+/** Whether the mark is one this rule wrote: a file of the worker's with that name is work like any other, and a second name of a file elsewhere is not ours to write to. */
+async function ourMark(p: string): Promise<boolean> {
+  const st = await fs.promises.lstat(p).catch(() => undefined);
+  // An empty one was cut off as it was written; it holds nothing.
+  return !!st?.isFile() && st.nlink === 1 && st.size < 4096 && (!st.size || (await fs.promises.readFile(p, 'utf8').catch(() => '')).startsWith(MARK_TEXT));
+}
 
 const outside = async (p: string, dir: string) => {
   const real = (x: string) => fs.promises.realpath(x).catch(() => x);
@@ -375,6 +387,13 @@ export interface PackDeps {
   during?: (step: 'packed' | 'renamed', dir: string) => void | Promise<void>;
 }
 
+/** The new name outlives a power cut (Windows opens no folder for this, and NTFS and ReFS log their renames). */
+const syncFolder = async (dir: string) => {
+  const fh = await fs.promises.open(dir, 'r').catch(() => undefined);
+  await fh?.sync().catch(() => {});
+  await fh?.close().catch(() => {});
+};
+
 const freeOn = async (dir: string) => {
   const s = await fs.promises.statfs(dir);
   return s.bavail * s.bsize;
@@ -465,10 +484,11 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
 
   const top = path.basename(dir);
   const archive = path.join(store, `${top}-${new Date(now()).toISOString().replace(/[-:]|\.\d+/g, '')}.tar.gz`);
-  if (fs.existsSync(archive)) return `its archive is there already (${archive})`;
+  if (fs.existsSync(archive) || fs.existsSync(`${archive}${PART}`)) return `its archive is there already (${archive})`;
   const part = `${archive}${PART}`;
   const drop = (p: string) => fs.promises.rm(p, { force: true }).catch(() => {});
   let keep = false;
+  let made: string | undefined; // the archive, once it is this call's
   try {
     const sums = new Map<number, string>();
     turn.packed = true;
@@ -478,6 +498,8 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     if (bad) return `its archive is not whole: ${bad}`;
     const size = (await fs.promises.lstat(part)).size;
     await fs.promises.rename(part, archive);
+    made = archive;
+    await syncFolder(store);
     await d.during?.('packed', dir);
 
     const lent = await d.borrowers.of(dir);
@@ -489,7 +511,8 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     const unmark = (p: string) => fs.promises.rm(mark(p), { force: true });
     let doomed: string;
     try {
-      await fs.promises.writeFile(mark(dir), `${archive}\n`, { flush: true });
+      await unmark(dir); // an old one of ours, or listAll had refused it
+      await fs.promises.writeFile(mark(dir), `${MARK_TEXT}${archive}\n`, { flag: 'wx', flush: true });
       doomed = await renameAway(dir, now(), d.unlock);
     } catch (e) {
       await unmark(dir).catch(() => {});
@@ -516,10 +539,11 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
         return `${back}; it could not be given its own name back yet and is ${doomed}`;
       }
       d.borrowers.moved(doomed, dir);
-      await unmark(dir).catch(() => {});
       return how === 'put back after its rename' ? back : `${back}; ${how}`;
     }
     keep = true;
+    const lost = l.entries.filter((e) => e.link === LOST_TARGET).map((e) => e.rel);
+    if (lost.length) d.log(`${lost.length} links in ${dir} lead to folders that are gone, and Windows does not say where (${lost.slice(0, 5).join(', ')}): the archive has their names only`);
     d.log(`removing ${what}; all of it is in ${archive} (${mb(size)}), checked, with no age limit; docs/self-recovery.md says how to unpack it`);
     try {
       await removeTree(doomed, process.platform, d.unlock);
@@ -530,6 +554,6 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     return '';
   } finally {
     await drop(part);
-    if (!keep) await drop(archive);
+    if (!keep && made) await drop(made);
   }
 }

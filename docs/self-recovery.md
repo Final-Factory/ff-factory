@@ -1347,7 +1347,7 @@ clone whose lender is gone (28 folders on LothDesktop on 2026-12-26). When nothi
 the disk is low), a pass saves all of it as one archive, `<root>/backups/closed-temp/<folder>-<time>.tar.gz`, reads that back and compares
 every file, looks at the folder again before and after its rename, and only then deletes it (`machine/closedTempPack.ts`, every OS).
 **To get it back:** `tar -xzf <archive> -C <folder>`, where `<folder>` is the one it was in (`<root>/tmp` for most; the log line of its removal names it).
-On Windows do it in Git Bash and write the archive as `/f/ffw/backups/...`, since tar takes `F:` for another computer. Not kept: file owners, hard links as such, and Windows' extra streams. A folder stays, with its reason in the log, when a process names it, its
+On Windows do it in Git Bash and write the archive as `/f/ffw/backups/...`, since tar takes `F:` for another computer. Not kept: file owners, access lists and extended attributes, hard links as such, Windows' extra streams, and where a junction to a folder that is gone led. A folder stays, with its reason in the log, when a process names it, its
 worker was resumed, a clone outside borrows from it, it holds a worktree of a clone outside it, a clone in it borrows objects from one outside that is still there (the archive would not hold them), a live mount is
 in it, something in it cannot be read, or it is over 1 GB. A pass cut off between the rename and the last look leaves `ff-pack-not-checked-yet` in the folder: the next pass gives it its name back
 instead of deleting it. A worker that said DONE after being told that its folder is erased gets no archive, and an agent's work folder is never packed.
