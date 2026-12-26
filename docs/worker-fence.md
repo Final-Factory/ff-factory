@@ -2071,6 +2071,50 @@ the worker root, the sandbox and the temp folder stay searchable.
   it started (it reads FF_WORKER_ISOLATION from its own environment), and a daemon update adopts running hosts: the
   launches they still make keep the old setting until those hosts end, so a revert reaches only agents started after it.
 
+## The sandboxes root (w11589, Windows)
+
+A Windows worker could make files and folders directly in `<root>\sandboxes` and in `sandboxes\agent-work`, beside the other
+workers' folders (seen on LothDesktop, 2026-12-26). It affects every fenced worker of every project, the main portal's too.
+
+**Why it was open.** The root carries the label `(OI)(CI)low` (`labelLow`). The `(OI)(CI)` part is needed: what the daemon makes
+there must be Low, or its worker could not write it. The same label also makes the root itself Low, which nothing needs.
+
+**What it allowed** (measured on beast with a worker's own token, in a scratch tree with the same label): making a file, a folder or
+a junction in the root, renaming a neighbour's folder, and deleting it. A worker could so take the name of the next light folder
+or slot, or put a junction there, before the daemon did.
+
+**The setting**: daemon.json `sandboxRootLock`, read when the daemon starts; `ops_worker machine_update sandbox_root_lock` sets it.
+It acts on Windows only: integrity labels exist nowhere else, and macOS and Linux fence by path.
+
+| value | what it does |
+|---|---|
+| `off` | the old label; no audit. The way back |
+| `warn` (default) | the old label; the audit below counts what `on` would refuse |
+| `on` | the label becomes inherit-only (`(OI)(CI)(IO)low`): the folder itself counts as Medium, so a worker makes and renames nothing in it, while what the daemon makes there is still Low |
+
+`on` changes the label of two folders and walks nothing inside them. The daemon then proves it with a Low program: refused in both
+folders, and still writing in a folder made in each. If either fails, the old label goes back, the log says `sandbox root lock:
+WARNING: NOT on`, and workers run as before: this lock never holds a worker. A project daemon that starts its own children at
+Low (`childFenceMode: on`) makes its folders at Low itself, so `on` acts as `warn` there and says so.
+
+**The audit** (`warn` and `on`) reads the names in the two folders each minute and deletes nothing. It counts names no daemon makes,
+and folders that changed with no new name left (something was made and gone between two looks). It cannot tell who made a name
+that looks like a slot or a light folder. A Unity test clone beside a sandbox (`<sandbox>_clone_<n>`) counts, since `on` would
+refuse it.
+
+**When to switch to `on`.** Read `portal_logs` with source `cleanup` for `sandbox root audit (w11589, warn)`; each Windows computer sends
+one at least every 6 hours, so a missing line is not a zero. Switch when, over 48 hours of ordinary work, every line of that
+computer says `0 new name(s) no daemon makes, 0 made and gone between two looks, 0 looks failed`, or each count is explained.
+Another daemon's start on the same computer makes and removes a probe folder, which counts once as made and gone. Switch one
+computer first and look for its `sandbox root lock: on: ... (checked at Low)` line.
+
+**What `on` does not close.** Windows allows a delete by the rights on the folder being deleted as well as by those on its parent,
+and a neighbour's folder is Low like the worker. So a worker can still delete a neighbour's folder and write inside it. Fencing
+workers from each other is the per-slot fence's job, which Windows does not have. `<root>\ffu-sandboxes` (the FFU slots) carries
+the old label and is not covered by this setting.
+
+Tests: `machine/sandboxRootLock.test.ts`; `machine/sandboxRootLockWin.test.ts` with real labels and a Low program, on the Windows runner.
+
 ## Known limits
 
 - **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches

@@ -151,6 +151,12 @@
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
   out: the install keeps what it has.
 
+.PARAMETER SandboxRootLock
+  With -Update (w11589): set daemon.json's sandboxRootLock, as ops_worker machine_update sandbox_root_lock does: whether a
+  worker may make files and folders right in <root>\sandboxes and its agent-work. warn (the default) changes no label and
+  counts what on would refuse; on refuses it, and puts the old label back if its own check fails; off is the way back.
+  Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
 .PARAMETER FfuTakeAdmission
   With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
   machine_update ffu_take_admission does. off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait
@@ -302,6 +308,7 @@ param(
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
     [ValidateSet('off', 'warn', 'on')][string]$OwnTemp,
+    [ValidateSet('off', 'warn', 'on')][string]$SandboxRootLock,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
     [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
@@ -612,6 +619,7 @@ if ($Update) {
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
     if ($OwnTemp) { $argv += @('--own-temp', $OwnTemp) }
+    if ($SandboxRootLock) { $argv += @('--sandbox-root-lock', $SandboxRootLock) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
     if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }
