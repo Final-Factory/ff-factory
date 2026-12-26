@@ -372,7 +372,7 @@ export interface SessionInfo {
    * as Needs you. Kept by the portal, never by the daemon; gone with its next message (a new turn: it declares again if
    * it still waits). `request` limits it to one request when the worker serves several.
    */
-  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string };
+  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string; /** w11569: its card is checked by the project's orchestrator before anyone sees it. */ review?: 'pending' };
   /**
    * A person's own orchestrator (w1868): its ask_person questions still open, each a card on its person's Waiting on input
    * tab with one-click answers (lothsahn: "make sure that all pending questions that you have show up on the intake portal so
@@ -2925,7 +2925,8 @@ export interface WorkItem {
   relatedIds?: string[];
   /** Its people's update_work notes, oldest first (w496: every worker started for it gets them with the brief). */
   /** `for`: w4238, an owner's answer given for the other owners it waited on (w3606); it settles their wait as their own would. */
-  notes?: { at: string; by: string; text: string; for?: string[] }[];
+  /** `own: false`: w11569, added outside that person's own turn (their orchestrator's words): it answers no open question. */
+  notes?: { at: string; by: string; text: string; for?: string[]; own?: boolean }[];
   /** What overlaps are matched on: "spec:098", "pr:412", "branch:098-belts", "session:ab12cd34". */
   keys: string[];
   /**
@@ -3603,7 +3604,7 @@ export interface WorkNeedsYou {
    * `outcome` (w2433): the request's Latest line when it was answered; while it is still that line, the Latest shows the
    * answer instead (shared/latestLine.ts), since the line is the question.
    */
-  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[] };
+  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[]; /** w11569: its project's orchestrator answered, returned or closed it (WorkItem.cardReviews says which and why), not a person. */ orchestrator?: boolean };
   /**
    * Of several questions, the ones a person's note answered so far, by index into `asks` (w1868, w1821: the frame look was
    * answered and the Station strip question still waited). The record is answered, and its worker resumes, once all are.

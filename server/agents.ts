@@ -182,6 +182,7 @@ import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shar
 import { isDecision, isMyMove, waitingItemOf } from '../shared/waiting.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
+import { cardReviewMode } from '../shared/cardReview.ts';
 import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, heavyBarredFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
@@ -1741,7 +1742,7 @@ export class Agents {
             // w640: a far check-in may release the sandbox; the worker hears what that needs before it stops.
             wake_me: async (a) => this.waker.schedule(info.id, Number(a.minutes), String(a.note ?? '')) + (Number(a.minutes) * 60_000 > RELEASE_AFTER_MS ? RELEASE_WAKE_NOTE : ''),
             waiting_on_person: async (a) => {
-              await this.refuseDecided(info, a);
+              if (!a.withdraw) await this.refuseDecided(info, a);
               return this.declareWaiting(info.id, a);
             },
             cancel_wake: async () => this.cancelWakeTool(info.id),
@@ -2588,6 +2589,18 @@ export class Agents {
 
   /** The waiting_on_person tool (w691): the worker declares that a person must act; it ends with its next message (RemoteSession.send). */
   private async declareWaiting(sessionId: string, a: Record<string, unknown>): Promise<string> {
+    const withdraw = typeof a.withdraw === 'string' ? a.withdraw.replace(/\s+/g, ' ').trim() : '';
+    if (withdraw) {
+      const on = typeof a.request === 'string' && /^w\d+$/i.test(a.request.trim()) ? a.request.trim().toLowerCase() : undefined;
+      const closed = this.orchestrators.withdrawCards(sessionId, withdraw, on);
+      const info = this.sessions.get(sessionId).info;
+      const declared = info.waitingOn && (!on || !info.waitingOn.request || info.waitingOn.request === on);
+      if (declared) {
+        delete info.waitingOn;
+        this.store.putSession(info);
+      }
+      return closed.length || declared ? `Withdrawn${closed.length ? `: your open question on ${[...new Set(closed)].join(', ')} is closed with that reason` : ''}. Carry on.` : 'You have no open question to withdraw.';
+    }
     const who = String(a.who ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
     const what = String(a.what ?? '').replace(/\s+/g, ' ').trim().slice(0, 400);
     if (!who || !what) throw new Error('say whose action you wait on (who) and what they must do (what)');
@@ -2692,7 +2705,7 @@ export class Agents {
     refuseInDryRun('waiting_on_person');
     const s = this.sessions.get(sessionId);
     const asks = checked?.asks;
-    s.info.waitingOn = { who, what, at: new Date().toISOString(), ...(request ? { request } : {}), ...(asks ? { asks } : {}), ...(about ? { about } : {}), ...(after ? { after } : {}) };
+    s.info.waitingOn = { who, what, at: new Date().toISOString(), ...(request ? { request } : {}), ...(asks ? { asks } : {}), ...(about ? { about } : {}), ...(after ? { after } : {}), ...(cardReviewMode(this.cfg.cardReview) === 'on' ? { review: 'pending' as const } : {}) };
     this.store.putSession(s.info);
     return withWarnings(`Recorded: ${request ?? 'your requests'} wait on ${who} (${what})${asks ? `, with ${asks.length} question${asks.length > 1 ? 's' : ''} as buttons on ${who}'s card` : ''}; the ledger shows Waiting on input. End your turn now with your report, naming ${who} and what they must do.`, checked && 'warnings' in checked ? checked.warnings : []);
   }
@@ -4353,6 +4366,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1378: a turn that ends waiting on a person sends its question to that person's orchestrator, once.
     // w1812: the same question on several of its requests goes once.
     this.orchestrators.needsYouAll(this.personWaits({ worker: s.info.id, report: text }));
+    // w11569: its open questions stay until answered; one this turn shows as answered or dropped closes with the reason.
+    if (!s.info.waitingOn) this.orchestrators.cardsAfterTurn(s.info.id, text, from, s.info.lastRequestedBy);
     // w2870: a turn that ends waiting on the orchestrator for a step only it can take tells the requester's orchestrator, once.
     this.orchestrators.orchestratorStep(s.info.id, text, stillOpenIn(text));
     // w1841 (d): a turn that ends waiting on the orchestrator for the worker's own work is told at once that it is its own.

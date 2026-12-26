@@ -108,7 +108,7 @@ export class CardReviews {
       else this.release(w, 'timed-out', 'another card came on the same request before its review');
     }
     const now = this.host.now();
-    const urgent = w.priority === 'urgent';
+    const urgent = w.priority === 'urgent' || w.priority === 'frantic';
     const reviewer = this.host.reviewerOf(w);
     const r: WorkCardReview = {
       key: card.key,
@@ -190,6 +190,11 @@ export class CardReviews {
     if (state === 'timed-out' && live && r.kind === 'needsYou') w.needsYou!.notReviewed = line(reason, 200);
     this.finish(w, state, reason);
     if (live) this.host.deliver(w, { ...r, state, reason: line(reason, 300) }, skip);
+  }
+
+  /** A card in review whose place on the request another takes: shown to its people first, unreviewed. */
+  letGo(w: WorkItem, why: string) {
+    if (w.cardReview?.state === 'held' && w.cardReview.kind === 'needsYou') this.release(w, 'timed-out', why);
   }
 
   /** Send what is not sent, pass on what is overdue, drop what ended meanwhile. */

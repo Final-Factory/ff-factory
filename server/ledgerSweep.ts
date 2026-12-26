@@ -263,6 +263,7 @@ export class LedgerSweep {
         // person to file or drop (w5577: never filed by FF Factory); a stalled one too (followUpStep never reaches it).
         if (full && !busy.length && handUpsPending(live)) {
           this.d.orchestrators.handUpStep(live);
+          this.d.orchestrators.standingStep(live);
           const after = this.d.store.work.get(live.id);
           if (!after || !(isOpen(after) || after.status === 'stalled')) continue;
         }
