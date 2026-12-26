@@ -175,7 +175,7 @@ import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
-import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
+import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, sandboxVersions, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
 import { hubEditorDirs, hubListedEditors, linuxEditorFenceFor, listWinDialogs, lowEditorFenceIn, macEditorFenceFor, macEditorStatusDir, realDeps as realUnityDeps, type EditorFence, type LandlockEditorFence, type LowEditorFence, type SeatbeltEditorFence } from './unity.ts';
 import { useWinProcs, winProcs } from './winProcs.ts';
 import { listMacDialogs } from './macDialogs.ts';
@@ -272,7 +272,7 @@ import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
 import { ensureOwnDir } from './ownDir.ts';
 import { ensureBuildGateFiles } from './buildGate.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
-import { TimedRunner, timedRunEnv } from './timedRunner.ts';
+import { TimedRunner, timedRunEnv, timingDirOf } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, gameDataOverride, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
 import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
@@ -2250,6 +2250,7 @@ export class Daemon {
     if (cfg.root) {
       this.timed = new TimedRunner({
         root: cfg.root,
+        timingDir: timingDirOf({ root: cfg.root, sharedRoot: cfg.sharedRoot, project: cfg.project }),
         portalUrl: cfg.portalUrl,
         token: cfg.token,
         send: (m) => this.send(m),
@@ -3911,7 +3912,8 @@ export class Daemon {
       const platform = process.platform;
       const read = (p: string) => fs.readFileSync(p, 'utf8');
       const sandboxes = this.rootSandboxes();
-      const peerIn = this.rootPeers.view()?.folders;
+      const peers = this.rootPeers.view();
+      const peerIn = peers?.folders;
       const live = new Set([...this.entries.values()].filter((e) => e.s.live && e.spec?.sandbox).map((e) => e.spec!.sandbox!));
       const up = machinePlatformOf(platform);
       // w1755: on Windows with the home folder off the install drive (C:), nothing there is read: not Unity Hub's lists, not a
@@ -3930,6 +3932,9 @@ export class Daemon {
         alive: isAlive,
         clones: [this.cfg.repoPath, ...(this.cfg.root ? [path.join(this.cfg.root, 'repo')] : [])],
         sandboxes: sandboxes.map((s) => s.path),
+        // w11576: the folders on disk too, listed by a daemon here or not: each one's Unity version is needed.
+        versionRoots: [...new Set([this.sandboxRoot(), this.cfg.root && path.join(this.cfg.root, 'sandboxes'), ...(peers?.places ?? []).map((p) => path.dirname(p))])].filter((x): x is string => !!x && onDrive(x)),
+        sandboxesUnknown: peers?.poolUnknown,
         busy: sandboxes.filter((s) => live.has(s.id) || peerIn?.has(s.id.toLowerCase())).map((s) => s.path),
         relax: [this.cfg.repoPath, this.sandboxRoot()].filter((x): x is string => !!x),
         editorDirs: [...(this.cfg.unityEditorRoot ? [this.cfg.unityEditorRoot] : []), ...(homeOk ? hubEditorDirs(up, process.env, HOME, read) : []), ...listed].filter(onDrive),
@@ -3943,7 +3948,7 @@ export class Daemon {
       plan: async () => planOwnLeftovers(await inputs()),
       run: async (plan: Awaited<ReturnType<typeof planOwnLeftovers>>) => {
         const i = await inputs();
-        return runOwnLeftovers(plan, ownRecheck({ guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, agentSlots: i.agentSlots, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
+        return runOwnLeftovers(plan, ownRecheck({ versions: () => sandboxVersions(i), sandboxesUnknown: i.sandboxesUnknown, guard: i.guard, busy: i.busy, host: i.host, alive: i.alive, low, agentSlots: i.agentSlots, procs: async () => (await this.procs()).map((p) => p.cmd) }), undefined, this.borrowers);
       },
     };
   }
@@ -10270,6 +10275,7 @@ export class Daemon {
         return sb ? this.pool.editorUp(sb) : undefined;
       },
       changed: () => this.awake(),
+      stranger: () => this.hostStranger(info.id),
       log: (line) => log(line),
       capsMode: () => capsModeOf(this.cfg.workerCaps),
       toolsCpu: (pid) => this.toolsCpu(pid),

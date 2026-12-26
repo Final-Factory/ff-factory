@@ -176,7 +176,8 @@ function copyIfExists(src: string, dst: string): boolean {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   const st = fs.statSync(src);
   if (st.isDirectory()) {
-    fs.cpSync(src, dst, { recursive: true, force: true });
+    // Links as they are: by default cpSync makes a relative one absolute, which git reads as a modified file (w11565).
+    fs.cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true });
   } else {
     fs.copyFileSync(src, dst);
   }
