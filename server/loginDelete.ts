@@ -30,6 +30,8 @@ export interface LoginDeleteDeps {
   personalOf(userId: string): { id: string; status: string } | undefined;
   /** w8945: their portal orchestrator, if they have one (Orchestrators.personalOf with portal). */
   portalOf?(userId: string): { id: string; status: string } | undefined;
+  /** w11546: forget which computers are recorded as theirs (Projects.forget); returns those. */
+  forgetComputers?(userId: string): string[];
   /** Remove a session: stops its process, drops it and its transcript (SessionManager.remove). */
   removeSession(id: string): void;
   /** The endpoints of the login's push subscriptions, and how to drop one (Notifier). */
@@ -109,10 +111,12 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
   const portalOrch = d.portalOf?.(r.user);
   if (portalOrch) d.removeSession(portalOrch.id);
   const { keys, sessions, devices } = d.auth.deleteUser(r.user);
+  // w11546: the computers recorded as theirs are nobody's, or a later login of the same id would have them.
+  const computers = d.forgetComputers?.(r.user) ?? [];
 
   const s = d.settings();
   const patch: Partial<AppSettings> = {};
-  const settings: string[] = [];
+  const settings: string[] = computers.length ? ['ownerMachines'] : [];
   const poolKey = Object.keys(s.pool ?? {}).find((k) => same(k, r.user));
   if (poolKey) patch.pool = Object.fromEntries(Object.entries(s.pool!).filter(([k]) => k !== poolKey));
   for (const name of ['heartbeat', 'dismissedEvents'] as const) {

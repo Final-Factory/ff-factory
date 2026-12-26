@@ -39,6 +39,7 @@ async function setup(t: TestContext) {
     settings: () => settings,
     putSettings: (p) => (settings = { ...settings, ...p }),
     personalOf: (u) => [...sessions.values()].find((s) => s.user.toLowerCase() === u.toLowerCase()),
+    forgetComputers: (u) => (u === 'w1021-test' ? ['pc'] : []),
     removeSession: (id) => {
       removed.push(id);
       sessions.delete(id);
@@ -81,7 +82,7 @@ test('delete: the login, its keys, sessions, pool entry, settings, push subscrip
   assert.equal(r.devices, 2);
   assert.deepEqual(auth.deviceList().map((d) => d.username), ['carol'], "its device records are gone, no other login's");
   assert.equal(r.pool, 'ben');
-  assert.deepEqual(r.settings, ['heartbeat', 'dismissedEvents']);
+  assert.deepEqual(r.settings, ['ownerMachines', 'heartbeat', 'dismissedEvents'], 'and the computers recorded as theirs (w11546)');
   assert.equal(r.pushSubscriptions, 1);
   assert.deepEqual(r.orchestrator, { id: 'o-test', status: 'idle' });
   assert.equal(r.memoryFiles, 2);

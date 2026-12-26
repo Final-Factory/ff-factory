@@ -8,6 +8,7 @@ import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
 import { PORTAL_ENTRY } from '../shared/masterRoute.ts';
 import { checkObject, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { fileKey } from './fileStamps.ts';
+import { readOwnerMachines, type OwnerMachinesSetting } from './ownerMachines.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -42,8 +43,13 @@ export interface ProjectRecord {
   cell?: CellPlace;
   /** The GitHub login its workers push as, and the name of a vault entry in the project's own vault (§3.4); never a token. */
   github?: { login: string; token?: string };
-  /** The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946). */
-  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean }>;
+  /**
+   * The computers that take its work, each with a cap, reserve, and optional full-profile / pending-assign flags (§5, §7, w8946).
+   * w11546: `lapsed` marks a share from before the project was archived (or the computer removed): an owner gets no claim from
+   * it. `renew` marks one whose credential ended without the computer getting a new one: it gets one at its next hello.
+   * An assignment made anew has neither.
+   */
+  machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean; lapsed?: boolean; renew?: boolean }>;
   /** w10805: optional admin pool restriction (default omitted = portal pool ON for this project). */
   pool?: ProjectPoolPolicy;
   createdBy?: string;
@@ -143,6 +149,7 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
       if (!/^[\w-]{1,64}$/.test(id) || !isObj(m) || !count(m.cap) || !count(m.reserve)) return `machines.${id.slice(0, 40)}: { cap, reserve }, each a whole number`;
       if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
       if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
+      for (const k of ['lapsed', 'renew'] as const) if (m[k] !== undefined && typeof m[k] !== 'boolean') return `machines.${id.slice(0, 40)}.${k} must be true or false`;
     }
   }
   if (p.pool !== undefined && p.pool !== null) {
@@ -273,6 +280,10 @@ export class Projects {
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
     const rec = { ...(records[i] as Record<string, unknown>) };
     if (patch.name !== undefined) rec.name = patch.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+    // Both ways: a project archived before the mark existed gets it when it comes back.
+    if (patch.archived !== undefined && (patch.archived || rec.archived)) {
+      if (isObj(rec.machines)) rec.machines = Object.fromEntries(Object.entries(rec.machines).map(([m, share]) => [m, isObj(share) ? { ...share, lapsed: true } : share]));
+    }
     if (patch.archived === true) rec.archived = true;
     else if (patch.archived === false) delete rec.archived;
     if (patch.importLogins === true) rec.importLogins = true;
@@ -344,10 +355,60 @@ export class Projects {
     const out: { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m?.pendingAssign) continue;
+      if (p.builtIn || p.archived || !m?.pendingAssign || m.lapsed) continue; // w11546: a lapsed one is assigned again by a person
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, profile: m.profile === 'full' ? 'full' : 'light' });
     }
     return out;
+  }
+
+  /** w11546: the projects whose share of `machine` needs a new credential (`renew`), as they stand now. */
+  renewalsFor(machine: string): string[] {
+    return this.list().filter((p) => !p.builtIn && !p.archived && p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].renew && !p.machines[machine].lapsed && !p.machines[machine].pendingAssign).map((p) => p.id);
+  }
+
+  /** w11546: `id`'s share of `machine` lost its credential: a new one is issued at the computer's next hello. `on` false takes the mark back. */
+  markRenew(id: string, machine: string, on = true): void {
+    const records = this.raw();
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    const rec = records[i] as Record<string, unknown> | undefined;
+    if (!rec || !isObj(rec.machines) || !Object.hasOwn(rec.machines, machine)) return;
+    const { renew: _, ...share } = rec.machines[machine] as Record<string, unknown>;
+    records[i] = { ...rec, machines: { ...rec.machines, [machine]: on ? { ...share, renew: true } : share } };
+    this.write(records);
+  }
+
+  /**
+   * w11546: a login or a computer is gone. Whose computer it was is forgotten, so a later one of the same name starts with
+   * nothing, and a gone computer's shares lapse. Returns the computers let go; writes nothing when there is nothing to do.
+   */
+  forget(gone: { login?: string; machine?: string }): string[] {
+    const s = this.ownerMachines();
+    const freed = Object.keys(s.owners).filter((m) => m === gone.machine || (gone.login !== undefined && s.owners[m] === gone.login));
+    if (freed.length) this.setOwnerMachines({ mode: s.mode, owners: Object.fromEntries(Object.entries(s.owners).filter(([m]) => !freed.includes(m))) });
+    const m = gone.machine;
+    if (m !== undefined) {
+      const records = this.raw();
+      let changed = false;
+      const next = records.map((r) => {
+        if (!isObj(r) || !isObj(r.machines) || !Object.hasOwn(r.machines, m) || !isObj(r.machines[m]) || r.machines[m].lapsed) return r;
+        changed = true;
+        return { ...r, machines: { ...r.machines, [m]: { ...r.machines[m], lapsed: true } } };
+      });
+      if (changed) this.write(next);
+    }
+    return freed;
+  }
+
+  /** w11546: whether project owners may connect computers, and whose each computer is (server/ownerMachines.ts). */
+  ownerMachines(): OwnerMachinesSetting {
+    return readOwnerMachines(readJsonCached<{ ownerMachines?: unknown }>(this.file, { check: checkObject })?.ownerMachines);
+  }
+
+  /** w11546: write that setting. Only the admin's route calls it. */
+  setOwnerMachines(s: OwnerMachinesSetting): OwnerMachinesSetting {
+    const raw = readJsonDurable<Record<string, unknown>>(this.file, { check: checkObject }) ?? {};
+    writeJsonDurable(this.file, { ...raw, ownerMachines: { mode: s.mode, owners: { ...s.owners } } }, { indent: 2, mode: 0o600 });
+    return this.ownerMachines();
   }
 
   /** S5a: the remote cells a machine runs (cell.machine), archived ones left out. */

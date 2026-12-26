@@ -172,6 +172,51 @@ S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") 
   `setGrants` refuses to leave no admin, or Final Factory without an owner.
 - **Grants are read on every request** from the files, so a change takes effect at once.
 
+**Owners connecting computers (w11546; built, off).** Only the admin connects computers to projects, unless the admin
+turns on a setting that lets a project's owner do it for their own project. It lives in the hub's `projects.json`
+(`ownerMachines: {mode, owners}`, server/ownerMachines.ts), is read on every request, and anything unreadable is off.
+
+- **`mode`:** `off` (the default: a login that is not the admin is refused as before; a project's owner who asks for its
+  computer list gets `on: false` and nothing else), `own` (an owner uses only
+  the computers recorded as theirs) or `all` (any enrolled computer).
+- **`owners`:** whose each computer is, `{<computer>: <login>}`. The portal recorded that nowhere before. A join code
+  keeps who made it, but any owner may make one for a computer that is already enrolled, so it proves nothing and is not
+  used. The admin fills this in; a computer not listed is nobody's. Deleting the login or the computer clears its entry.
+- **Who changes it:** the admin only, by `PUT /api/admin/owner-machines` with `mode`, `owners` or both (`owners` merges;
+  null clears one). `set_app_config` has no key for it. `portal_action` runs that route as its person, so it answers
+  anyone else 403 there too.
+- **What an owner may do:** connect, change and disconnect computers for a project they own, on the project's Settings
+  page or by `portal_action` (the routes of §5). A member, another project's owner and a portal owner may not.
+- **What an owner newly sees**, from `GET /api/admin/projects/<id>/machines` for their own project: the id, name and
+  online state of each computer they may use, why it cannot take the project now, its number of agent slots, and the
+  most their project may run and reserve there. Those two numbers show how much the other projects hold together, never
+  which projects. Also their own project's computers with cap and reserve. Not whose a computer is, nor any other
+  project's name, share or people. In mode `all` that is every enrolled computer.
+- **No taking.** An owner's cap fits in the slots the others have not reserved. An owner's reserve never pushes what
+  another project can reach under that project's cap; while the hub itself runs Final Factory (before H4) that project
+  reaches every slot, so an owner can reserve none. A computer another project holds whole (`full`) is refused as
+  `full`. Keeping or lowering the share the project has takes nothing, so these limits never refuse it (the full-assignment
+  check below still can). A share from before the project was archived (`lapsed`) is no such claim. Every check runs again
+  after the cell answers.
+- **A connected computer trusts the project.** Its workers run there as the computer's own user, and the project's cell
+  decides what they run and whether they are fenced; a project with no GitHub login of its own may use the computer's. So
+  a cell that is not on the hub (`cell.url`) gets its first share of a computer from the admin only. In mode `all` each
+  project owner can run code on every enrolled computer: choose it only if every owner is trusted with that.
+- **One change at a time** for a project on a computer, on the hub and in its daemon, in the order asked. An
+  owner's is refused while another one runs, so a row of them never holds off the admin's disconnect. A change that
+  fails after the cell made a new credential keeps the old share; `renew` marks one whose credential ended, and it gets a
+  new one at the computer's next hello.
+- **Not covered:** agents of the hub itself (All projects) hold no recorded share, so nothing here keeps slots for them.
+  The admin's own assignments are not held to these limits.
+- **Full assignments** (Final Factory's) pass the same readiness check as the admin's (`assignRefusal`, w11545): refused,
+  and never queued, unless the computer is online and its daemon says `fullProfileShared`. An owner also cannot
+  disconnect a full one while that is missing, since letting go cleans the folders both use; the admin still can.
+- **Before the admin turns it on:** w11545's fix is live on the hub and on the computers' daemons (without it an owner of
+  Final Factory is refused every computer), and Ben has said yes.
+- **The log** has a line for each change and each refusal of a share, with the login.
+- **Turning it off** stops further changes and leaves connected computers connected; the admin disconnects them on
+  Projects & People.
+
 **How S1 settles F4.** The hub's `Identity` is built from `auth.userInfos()`, which holds only the logins with a Final
 Factory grant, with their role there. So the app state's people list, the orchestrator set, `message_person` targets,
 the vault's people and device notices name only Final Factory people. `notifier.mayHear` drops a push to a login
@@ -707,7 +752,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   "issue" | "revoke", cap?}`. It is routed by `cellInternal` after `CellIdentity.verify`, so only the hub's signed channel
   reaches it. Issue makes the machine's record (no ssh, its cap as `agentLimit`) or replaces its credential. Revoke
   drops a live link. The record stays.
-- **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts, admin only), with a
+- **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts; the admin, and a
+  project's owner while §3.2's setting is on), with a
   machine picker on the Projects tab (web/src/components/Projects.tsx).
   - Assign refuses Final Factory, an archived project, and a machine whose daemon did not offer `childDaemons` in its
     hello.
@@ -825,7 +871,7 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   wrong function.) A dispatcher that guesses wrong from a census up to 15 s old gets the parent's refusal and places
   elsewhere.
 - **Fairness between projects** comes from a cap and a reserve per project and machine (defaults: cap 2, reserve 1),
-  which the admin sets. A queue that crosses projects, with weighted shares, is left for later.
+  which the admin sets (or the project's owner, within what the others leave: §3.2). A queue that crosses projects, with weighted shares, is left for later.
 
 ## 8. The UI
 
@@ -845,6 +891,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   - **Projects:** a name, a repo URL, the runtime (Claude, or agy and Gemini 4 Neon), the GitHub identity (§3.4), the
     machines with their caps and reserves, and who gets it. Archive a project.
   - **Machines** per project: tick or untick, and set the cap and reserve.
+- **An owner's Computers** (a project's Settings, w11546): the same choice for one project, shown to its owners only while
+  §3.2's setting is on. The setting itself, and whose each computer is, are on the admin's Projects tab.
 - **Branding.** In a cell the header reads "Ryding Factory" and the project's name; Final Factory keeps "FF Factory",
   as `config.project` does today.
 
