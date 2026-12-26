@@ -196,8 +196,8 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { keepSetAsides } from './ffuSlotPlaces.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -1988,6 +1988,23 @@ export class Daemon {
       if (keepSetAsides(path.join(this.cfg.root, FFU_SLOTS_DIR), this.cfg.project ?? 'hub', this.ownersOwn, Date.now())) this.ffuReportAt = 0;
     } catch (e) {
       log(`ffu slots: could not keep the slots set aside on file: ${(e as Error).message}`);
+    }
+    this.writeSleepers(this.cfg.root, this.ownersOwn);
+  }
+
+  /** w10397: its portal's workers asleep in the slot line, on file too (machine/ffuSlotPlaces.ts SLEEPERS_DIR), only while it is linked: a word it last heard before that ages. */
+  private writeSleepers(root: string, owners: Record<string, SessionOwner>): void {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
+    try {
+      let st: FfuSlotState | undefined;
+      const served = (session: string, since: number) => {
+        st ??= readSlotState(root);
+        const after = (iso?: string) => (Date.parse(iso ?? '') || 0) >= since;
+        return st.slots.some((s) => s.holder === session && after(s.takenAt)) || !!st.released?.some((r) => r.session === session && after(r.at));
+      };
+      keepSleepers(slotsBase(root), this.cfg.project ?? 'hub', owners, Date.now(), { rank: (id) => sessionPriority({ owners } as CleanupFacts, id), served });
+    } catch (e) {
+      log(`ffu slots: could not keep the sleeping workers' places on file: ${(e as Error).message}`);
     }
   }
 

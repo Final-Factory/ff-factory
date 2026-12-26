@@ -68,6 +68,11 @@ export interface CleanupFacts {
    * Never in the file the daemon writes: a take adds them as it reads it.
    */
   setAside?: Record<string, { since: string; at: string }>;
+  /**
+   * w10397: the workers that sleep in the slot line, or did lately, as the daemon of each one's own portal last put on file
+   * (machine/ffuSlotPlaces.ts readSleepers). Added by a take as it reads the facts, as `setAside` is.
+   */
+  asleep?: Record<string, { since: string; at: string; asleep: boolean; rank: number }>;
   /** When the portal last sent `owners` (ISO): a session newer than it may be on a request it does not list yet (w9027). */
   ownersAt?: string;
   /** Request ids open and closed in the ledger, as the portal last said (server/staleOutput.ts StaleContext). */

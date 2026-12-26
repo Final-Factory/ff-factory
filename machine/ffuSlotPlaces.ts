@@ -103,8 +103,103 @@ export function keepSetAsides(base: string, by: string, owners: NonNullable<Clea
   return changed;
 }
 
-/** The facts with the set-asides on file. */
-export const withSetAsides = (facts: CleanupFacts | undefined, base: string, now: number): CleanupFacts | undefined => (facts ? { ...facts, setAside: readSetAsides(base, now) } : facts);
+/**
+ * w10397: the workers asleep in the slot line, one file per worker, written by the daemon of the portal it is on. A sleeping
+ * worker stamps no place of its own, and what kept it was the portal's word in the clean-up facts: missing while the other
+ * daemon on this root is silent, between two portals during a move, and once a set-aside ran out before the worker could
+ * start. Its place then began again behind workers that asked later (LothDesktop, 2026-12-26). The file holds the place over those gaps.
+ */
+export const SLEEPERS_DIR = '.asleep';
+/** A sleeper's file is stamped again this often while its portal is linked. */
+const SLEEPER_STAMP_MS = 5 * 60_000;
+/** How long after its last sleep a worker's place waits for it: to be started, or to be known to its new portal. */
+export const SLEEPER_KEEP_MS = 30 * 60_000;
+
+export type Sleepers = NonNullable<CleanupFacts['asleep']>;
+interface SleeperFile {
+  since: number;
+  at: number;
+  asleep: boolean;
+  rank: number;
+  by: string;
+}
+
+function parseSleeper(text: string): SleeperFile | undefined {
+  const m = /^since=(\d+) at=(\d+) asleep=([01]) rank=(\d+) by=(\S*)\n/.exec(text);
+  return m ? { since: Number(m[1]), at: Number(m[2]), asleep: m[3] === '1', rank: Number(m[4]), by: m[5] } : undefined;
+}
+
+const sleeperText = (x: SleeperFile) => `since=${x.since} at=${x.at} asleep=${x.asleep ? 1 : 0} rank=${x.rank} by=${x.by}\n`;
+
+/** Whether a sleeper's file still says anything: asleep, for UNSURE_KEEP_MS after its daemon's last word; awake, for SLEEPER_KEEP_MS. */
+const sleeperStands = (x: SleeperFile, now: number) => now - x.at < (x.asleep ? UNSURE_KEEP_MS : SLEEPER_KEEP_MS) && x.at < now + SLEEPER_KEEP_MS;
+
+function sleeperFiles(base: string): Map<string, SleeperFile | undefined> {
+  const out = new Map<string, SleeperFile | undefined>();
+  let names: string[];
+  try {
+    names = fs.readdirSync(path.join(base, SLEEPERS_DIR));
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    if (name.endsWith('.tmp')) continue;
+    try {
+      out.set(name, parseSleeper(fs.readFileSync(path.join(base, SLEEPERS_DIR, name), 'utf8')));
+    } catch {
+      // removed since the folder was read
+    }
+  }
+  return out;
+}
+
+export function readSleepers(base: string, now: number): Sleepers {
+  const out: Sleepers = {};
+  for (const [session, x] of sleeperFiles(base)) {
+    if (x && sleeperStands(x, now)) out[session] = { since: new Date(x.since).toISOString(), at: new Date(x.at).toISOString(), asleep: x.asleep, rank: x.rank };
+  }
+  return out;
+}
+
+/**
+ * Put `by`'s portal's sleepers on file (`owners`: its own word, while it is linked). The oldest `since` on file stands, whichever
+ * daemon wrote it: a move to the other portal keeps the place. One that no longer sleeps is marked so and keeps its last stamp.
+ * `served`: it has a slot, or had one since it went to sleep, so it keeps no place.
+ */
+export function keepSleepers(base: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number, o: { rank: (session: string) => number; served: (session: string, since: number) => boolean }): void {
+  const dir = path.join(base, SLEEPERS_DIR);
+  const files = sleeperFiles(base);
+  const put = (session: string, x: SleeperFile) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `${session}.${process.pid}.tmp`);
+    fs.writeFileSync(tmp, sleeperText(x));
+    fs.renameSync(tmp, path.join(dir, session));
+  };
+  const drop = (session: string) => fs.rmSync(path.join(dir, session), { force: true });
+  for (const [session, own] of Object.entries(owners)) {
+    const slept = Date.parse(own.slotWait ?? '');
+    if (!slept || !/^[\w-]+$/.test(session)) continue;
+    const granted = Date.parse(own.slotGranted ?? '');
+    if (granted && now >= granted + SLOT_GRANT_MS) continue; // its set-aside ran out: marked awake below
+    const was = files.get(session);
+    files.delete(session);
+    if (o.served(session, slept)) {
+      if (was) drop(session);
+      continue;
+    }
+    const next: SleeperFile = { since: Math.min(slept, was && sleeperStands(was, now) ? was.since : Infinity), at: now, asleep: true, rank: o.rank(session), by };
+    if (was && was.asleep && was.by === by && was.since === next.since && was.rank === next.rank && now - was.at < SLEEPER_STAMP_MS && was.at <= now) continue;
+    put(session, next);
+  }
+  for (const [session, x] of files) {
+    if (!x || !sleeperStands(x, now)) drop(session);
+    else if (x.asleep && x.by === by) put(session, { ...x, asleep: false });
+  }
+}
+
+/** The facts with the set-asides and the sleepers on file. */
+export const withSetAsides = (facts: CleanupFacts | undefined, base: string, now: number): CleanupFacts | undefined =>
+  facts ? { ...facts, setAside: readSetAsides(base, now), asleep: readSleepers(base, now) } : facts;
 
 export interface RefusedLook {
   at: string;
@@ -145,10 +240,12 @@ export function keepPlace(base: string, session: string, now: number, keepMs: nu
 
 export function dropPlace(base: string, session: string): void {
   if (!session) return;
-  try {
-    fs.rmSync(placeFile(base, session), { force: true });
-  } catch {
-    // read by another take just now: it only ages out
+  for (const file of [placeFile(base, session), path.join(base, SLEEPERS_DIR, path.basename(placeFile(base, session)))]) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // read by another take just now: it only ages out
+    }
   }
 }
 
@@ -165,15 +262,30 @@ const SLEEP_FACTS_MS = 15 * 60_000;
 
 const sleepKnown = (facts: CleanupFacts | undefined, now: number): boolean => !!facts?.connected && now - (Date.parse(facts.at) || 0) <= SLEEP_FACTS_MS;
 
+const stranger = (facts: CleanupFacts | undefined, session: string): boolean => !!facts?.known && !knowsWorker(facts, session);
+
+/** Whether the facts cannot say if this session sleeps in line. */
+const noWord = (facts: CleanupFacts | undefined, session: string, now: number): boolean => !sleepKnown(facts, now) || !facts?.owners || (!facts.owners[session] && stranger(facts, session));
+
+/** w10397: whether it slept in line, or had a slot set aside, within SLEEPER_KEEP_MS: its place waits for it, though it asks for nothing. */
+export const sleptLately = (facts: CleanupFacts | undefined, session: string, now: number): boolean =>
+  now - Math.max(Date.parse(facts?.asleep?.[session]?.at ?? '') || 0, grantedAt(facts, session)) < SLEEPER_KEEP_MS;
+
 /**
  * w10898: whether the portal says this session sleeps in the slot line (SessionOwner.slotWait: its blocked_on for a slot, or its
  * resume for one a few minutes ago). It counts as asking: its place is kept, and the slot it is resumed for goes to nobody
  * behind it. Not on a lost link or old facts, so a slot is never held back for a worker nobody will resume. Nor once its resume
  * is SLOT_GRANT_MS old (w11473), by this computer's own clock, should the portal's word of the end come late.
+ * w10397: where the facts say nothing of it (the other daemon is silent, or it is between two portals), its own portal's daemon's
+ * last word on file stands for SLEEP_FACTS_MS.
  */
 export function sleepsInLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
   if (facts?.setAside?.[session] && now < grantEnds(facts, session)) return true;
-  const o = sleepKnown(facts, now) ? facts?.owners?.[session] : undefined;
+  if (noWord(facts, session, now)) {
+    const f = facts?.asleep?.[session];
+    return !!f?.asleep && now - Date.parse(f.at) <= SLEEP_FACTS_MS;
+  }
+  const o = facts?.owners?.[session];
   return !!o?.slotWait && !(o.slotGranted && now >= grantEnds(facts, session));
 }
 
@@ -191,15 +303,17 @@ export const grantedAt = (facts: CleanupFacts | undefined, session: string): num
  */
 export function leftSlotLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
   if (!facts || !sleepKnown(facts, now)) return false;
-  if (facts.known && !knowsWorker(facts, session)) return false; // another portal's worker: its place in line is that portal's (w11563)
+  if (stranger(facts, session)) return false; // another portal's worker: its place in line is that portal's (w11563)
   if (sleepsInLine(facts, session, now)) return false;
   if (!facts?.owners) return false;
   const o = facts.owners[session];
   const live = !!facts.live?.includes(session);
-  if (!o) return !live;
+  // w10397: not yet started for the slot it slept for, or on its way to another portal: gone only once that is SLEEPER_KEEP_MS ago
+  const lately = sleptLately(facts, session, now);
+  if (!o) return !live && !lately;
   const mine = o.requests.filter((r) => r.with);
-  if (mine.length > 0 && !mine.some((r) => r.status === 'active')) return true;
-  if (!live) return true;
+  if (mine.length > 0 && !mine.some((r) => r.status === 'active' || (lately && r.status === 'queued'))) return true;
+  if (!live) return !lately;
   return false;
 }
 
@@ -221,9 +335,10 @@ const UNSURE_KEEP_MS = 24 * 3_600_000;
  * w10337: the waiters to keep on file beside `line` while the link is lost or the facts are old: each may be asleep in line. Every
  * daemon restart wrote the line without them, so they came back behind workers that asked later (m3, 2026-12-25, 7b5541d5).
  * Only one the portal last said sleeps there, or while it has not said yet: a worker that left keeps no place.
+ * w10397: and one no portal here knows, however fresh the facts: it is moving from one to the other.
  */
 export const unsureWaiters = (facts: CleanupFacts | undefined, all: readonly FfuWaiter[], line: readonly FfuWaiter[], now: number): FfuWaiter[] =>
-  sleepKnown(facts, now) ? [] : all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && (!facts?.owners || !!facts.owners[w.session]?.slotWait) && !line.some((x) => x.session === w.session));
+  all.filter((w) => now - (Date.parse(w.seen) || 0) < UNSURE_KEEP_MS && (stranger(facts, w.session) || (!sleepKnown(facts, now) && (!facts?.owners || !!facts.owners[w.session]?.slotWait))) && !line.some((x) => x.session === w.session));
 
 /** What a refusal was judged on, but for what only time or a checkout changes: the slots, their holders' state, who is queued. */
 export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | undefined): string {
@@ -231,7 +346,7 @@ export function refusalKey(st: FfuSlotState, max: number, facts: CleanupFacts | 
     const o = s.holder ? facts?.owners?.[s.holder] : undefined;
     return [s.id, s.holder ?? '', s.branch ?? '', s.freedFrom ?? '', s.holder ? !!facts?.live?.includes(s.holder) : '', o?.requests.map((r) => `${r.id}:${r.status}:${r.with ? 1 : 0}:${r.priority ?? ''}`) ?? ''];
   });
-  const asleep = (st.waiters ?? []).filter((w) => facts?.owners?.[w.session]?.slotWait).map((w) => w.session);
+  const asleep = (st.waiters ?? []).filter((w) => facts?.owners?.[w.session]?.slotWait || facts?.asleep?.[w.session]?.asleep).map((w) => w.session);
   return JSON.stringify([max, !!facts?.connected, facts?.ffuQueued ?? [], holders, asleep, Object.keys(facts?.setAside ?? {}).sort()]);
 }
 
