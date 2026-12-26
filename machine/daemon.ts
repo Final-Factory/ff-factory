@@ -1083,9 +1083,29 @@ export const cleanupConfigFile = (appDir: string) => path.join(appDir, 'cleanup.
 const GROW_ASK_MS = 3 * 60_000;
 
 /** w11545: whether an agent host runs in `hostsRoot`; one that cannot be read counts as running. */
-function liveHosts(hostsRoot: string): boolean {
+export function liveHosts(hostsRoot: string): boolean {
+  // Not hostFolders: it takes what it cannot read for nothing there.
+  const orNone = <T>(read: () => T): T | undefined => {
+    try {
+      return read();
+    } catch (e) {
+      if (['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return undefined;
+      throw e;
+    }
+  };
   try {
-    return hostFolders(hostsRoot).some((h) => !!h.record?.pid && pidAlive(h.record.pid));
+    return (orNone(() => fs.readdirSync(hostsRoot)) ?? []).some((n) => {
+      const text = orNone(() => fs.readFileSync(path.join(hostsRoot, n, 'host.json'), 'utf8'));
+      if (text === undefined) return false;
+      let pid: number | undefined;
+      try {
+        pid = (JSON.parse(text) as { pid?: number }).pid;
+      } catch {
+        // Half written, or what a power cut left: its host runs if it wrote there lately (its heartbeat), and holds nothing for ever.
+        return ['host.json', 'beat'].some((f) => Date.now() - (orNone(() => fs.statSync(path.join(hostsRoot, n, f)).mtimeMs) ?? 0) < 5 * 60_000);
+      }
+      return !!pid && pidAlive(pid);
+    });
   } catch {
     return true;
   }
@@ -1815,6 +1835,8 @@ export class Daemon {
 
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
   private writeSharedRootFacts(): void {
+    // Its sandboxes are not known yet: the others go by its last word, and keep all once that is old.
+    if (this.pool?.listUnread) return;
     if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
     const hosted = this.hosted ? hostFolders(this.hostsRoot).map((h) => h.sessionId) : [];
     const sessions = [...new Set([...this.entries.keys(), ...hosted])];
@@ -5469,7 +5491,8 @@ export class Daemon {
       // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
       // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
       // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
-      this.timers.push(setInterval(this.timerFn('cleaner.tick', () => void this.cleaner.tick().catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+      // w11545: nor while the list of sandboxes could not be read: what is in use is not known.
+      this.timers.push(setInterval(this.timerFn('cleaner.tick', () => void (this.pool.listUnread ? Promise.resolve() : this.cleaner.tick()).catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
     }
     // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
     const diskUsageTick = this.timerFn('diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
@@ -6803,6 +6826,8 @@ export class Daemon {
 
   /** Every sandbox, whenever one changes (protocol 5). Only when the machine has sandboxes, or had some. */
   private reportSandboxes() {
+    // The portal drops what a list leaves out, and who is in it: none is sent before this daemon knows its own (w11545).
+    if (this.pool.listUnread) return;
     if (!this.pool.configured && !this.pool.list().length && !this.children?.sandboxOwner?.()) return;
     // A sandbox where an old agent host's tree still runs is not free (w799): the portal sees it in `lingering`.
     const lingering = this.lingeringHosts();
@@ -11077,6 +11102,11 @@ export class Daemon {
               this.send({ type: 'sandbox_result', id: msg.id, ok: false, text: e.message, ...(e.looseFiles?.length ? { looseFiles: e.looseFiles } : {}), ...(e.onlyLoose ? { onlyLoose: true } : {}) });
             },
           );
+        // w11545: this daemon stops at any moment now, and the sandboxes change hands: a change would be cut off halfway.
+        if (this.leavingRoot && msg.op !== 'log') {
+          reply(Promise.reject(new Error(`this project is being unassigned from this machine: sandbox ${msg.sandbox} stays as it is until then`)));
+          return;
+        }
         // w5924: a light agent folder (an id agent1, agent2, ...): a plain folder, no worktree, no Library, no editor.
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);

@@ -397,18 +397,8 @@ interface Child {
  * writes it (machine/sandboxes.ts save).
  */
 function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
-  let rows: unknown[] | undefined;
-  if (fs.existsSync(from)) {
-    // One that cannot be read now (a lock on Windows) throws here, and is tried again: only a damaged one falls back to an older.
-    const text = fs.readFileSync(from, 'utf8');
-    try {
-      const list: unknown = JSON.parse(text);
-      if (Array.isArray(list)) rows = list;
-    } catch {
-      // damaged: below
-    }
-  }
-  rows ??= readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true });
+  // One that cannot be read now (a lock on Windows) throws, and is tried again: only a damaged one falls back to an older.
+  const rows = readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true, strict: true });
   // What an earlier assignment left is as old as that: never what a damaged file falls back to.
   if (fresh) for (const file of [to, ...[1, 2, 3].map((k) => generationPath(to, k))]) fs.rmSync(file, { force: true });
   if (!rows) return false;
@@ -864,7 +854,13 @@ export class ChildDaemons {
       this.launchOrAgain(c);
       return this.again(c, () => this.drain(c));
     }
-    moveSandboxList(path.join(appDir, 'sandboxes.json'), path.join(this.d.appDir, 'sandboxes.json'), false);
+    const own = path.join(this.d.appDir, 'sandboxes.json');
+    if (!moveSandboxList(path.join(appDir, 'sandboxes.json'), own, false) && fs.existsSync(own)) {
+      // It was handed one, so every version of it is damaged or gone. No retry brings it back: the older list serves, and a person is told.
+      const why = `project ${project}'s list of game sandboxes is lost: the one from before it was assigned is used again. A sandbox made since is not in it; its folder and files stay on this computer`;
+      this.d.log(`child daemons: ${why}`);
+      this.d.send({ type: 'project_rollout', project, ok: false, why });
+    }
     this.retire(project, appDir);
     this.drop(c);
     this.d.log(`child daemons: unassigned from project ${project}; its folder ${c.root} stays, and the game sandboxes are the hub's again`);

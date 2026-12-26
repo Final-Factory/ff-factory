@@ -344,7 +344,10 @@ export const checkObject: Check = (v) => (isObject(v) ? undefined : 'not a JSON 
 export const checkArray: Check = (v) => (Array.isArray(v) ? undefined : 'not a JSON list');
 export const checkStringMap: Check = (v) => (isObject(v) && Object.values(v).every((x) => typeof x === 'string') ? undefined : 'not a map of strings');
 
-type Read = { ok: true; value: unknown; text: string; missing?: undefined } | { ok: false; problem: string; missing?: boolean };
+type Read = { ok: true; value: unknown; text: string; missing?: undefined } | { ok: false; problem: string; missing?: boolean; locked?: boolean };
+
+/** The file is there and could not be read now (a lock, its access): nothing says that it is damaged. */
+export class UnreadableNow extends Error {}
 
 function readCandidate(p: string, check: Check | undefined): Read {
   let buf: Buffer;
@@ -352,7 +355,7 @@ function readCandidate(p: string, check: Check | undefined): Read {
     buf = retrySync(() => fs.readFileSync(p), 4, 100);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})` };
+    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})`, locked: true };
   }
   if (!buf.length) return { ok: false, problem: 'empty (0 bytes)' };
   if (!buf.some((b) => b !== 0)) return { ok: false, problem: `all zero bytes (${buf.length} bytes)` };
@@ -394,8 +397,10 @@ const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date
  * is normal. Every recovery is logged loudly and kept in dataRecoveries for the restart summary.
  * Returns undefined when there is no file at all (a first start) or when nothing good is left (then it starts empty,
  * and the recovery says so).
+ * `strict` (w11545): one that is there and cannot be read now throws UnreadableNow and stays where it is, for the caller to
+ * try again: an older version is only for a damaged one.
  */
-export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean } = {}): T | undefined {
+export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean; strict?: boolean } = {}): T | undefined {
   // w11167: what this process asked to save is what it loads, on disk already or not.
   const asked = fileWrites.pending(file)?.whole;
   if (asked) {
@@ -405,6 +410,7 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   if (fileWrites.busy(file)) fileWrites.settleFileSync(file);
   const first = readCandidate(file, o.check);
   if (first.ok) return first.value as T;
+  if (o.strict && first.locked) throw new UnreadableNow(`${path.basename(file)} is ${first.problem}`);
   const candidates = [...Array.from({ length: o.generations ?? DEFAULT_GENERATIONS }, (_, i) => generationPath(file, i + 1)), ...(o.extra ?? [])];
   if (first.missing && !candidates.some((c) => fs.existsSync(c))) return undefined;
 
@@ -414,6 +420,7 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   for (const c of candidates) {
     const r = readCandidate(c, o.check);
     if (r.missing) continue;
+    if (!r.ok && o.strict && r.locked) throw new UnreadableNow(`${path.basename(c)} is ${r.problem}`);
     if (!r.ok) {
       const to = moveAside(c);
       skipped.push(`${path.basename(c)} ${r.problem}${to ? ` (kept as ${path.basename(to)})` : ''}`);
