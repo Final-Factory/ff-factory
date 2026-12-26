@@ -5589,7 +5589,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   /** Why `quoted`, found in no message of `n`'s that counts, is refused: written too long ago, or not found (w11623). */
   private missedWords(chat: SessionHandle, quoted: string, n: string): string {
     const old = this.olderWordsAt(chat.info.id, quoted);
-    return `words "${clip(quoted, 120)}" is ${old ? tooOld(n, old) : `not in any message of ${n}'s own in this chat in the last ${DECISION_WORDS_HOURS} hours, nor in an older one`}`;
+    return `words "${clip(quoted, 120)}" is ${old ? tooOld(n, old) : `not in any message of ${n}'s own in this chat in the last ${DECISION_WORDS_HOURS} hours, nor in an older one of the last ${OLDER_WORDS_DAYS} days`}`;
   }
 
   /**
@@ -5607,7 +5607,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   private requireRecentWords(chat: SessionHandle, words: string, n: string, after?: number) {
     if (this.recentMessage(chat.info.id, words, (text) => inPersonWords(words, [text]), after) !== undefined) return;
     const old = this.olderWordsAt(chat.info.id, words);
-    throw new Error(`words: "${clip(words, 120)}" is ${old ? tooOld(n, old) : `not in ${n}'s own recent messages here`}; quote them verbatim (at least a few words), never your summary`);
+    throw new Error(`words: "${clip(words, 120)}" is ${old ? tooOld(n, old) : `not in ${n}'s own recent messages here; quote them verbatim (at least a few words), never your summary`}`);
   }
 
   /**
