@@ -7,7 +7,7 @@ import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
-import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
+import { crashHoldLine, crashHoldNote, crashHoldOverNote, liveCrashHolds, openCrashHolds, restarted, type DropFacts } from './crashHolds.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
@@ -10296,7 +10296,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * Stalled or "Merged, follow-up pending" meanwhile. A worker that waits on a person is left as it is. Returns the workers
    * that got a gate (their resume is the gate's, so Machines does not resume them as well).
    */
-  workersCutOff(machineId: string, sessionIds: readonly string[], players: Record<string, string> = {}): string[] {
+  workersCutOff(machineId: string, sessionIds: readonly string[], players: Record<string, string> = {}, drop?: DropFacts): string[] {
     const m = machineId.trim().toLowerCase();
     const at = this.now().toISOString();
     const items = [...this.store.work.values()];
@@ -10304,15 +10304,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const sid of sessionIds) {
       const s = this.store.sessions.get(sid);
       // w3740: its game player or timed leg ran there in the last half hour: each open request it holds launches no player
-      // there again until a person says yes (server/crashHolds.ts), a waiting worker's too
+      // there again until a person says yes (server/crashHolds.ts), a waiting worker's too. w11611: unproven, so held and told
+      // to nobody, until the machine's boot time says whether it went down (settleCrashHolds).
       if (s && players[sid] && sid !== this.dispatcherId) {
         for (const id of holdsOf(sid, items).held) {
           const w = this.store.work.get(id);
-          if (!w || !isOpen(w) || liveCrashHolds(w, m).length) continue;
-          const h: CrashHold = { machine: m, at, worker: sid, why: players[sid] };
+          if (!w || !isOpen(w) || openCrashHolds(w, m).length) continue;
+          const h: CrashHold = { machine: m, at, worker: sid, why: players[sid], unproven: true, ...(drop ? { heardAt: new Date(drop.heardAt).toISOString(), ...(drop.bootedAt ? { bootBefore: drop.bootedAt } : {}) } : {}) };
           w.crashHolds = [...(w.crashHolds ?? []).slice(-9), h];
-          this.stamp(w, `crash hold on ${m} (w3740): ${crashHoldLine(w, h)}. Its worker launches no game player on ${m} until a person clears it with their own words (clear_crash_hold)`);
           this.store.putWork(w);
+          console.log(`crash check: ${m}'s link dropped under ${w.id}'s worker ${sid} (${h.why}); no crash hold unless its boot time shows it restarted (w11611)`);
         }
       }
       if (!s || s.waitingOn || sid === this.dispatcherId) continue;
@@ -10333,6 +10334,52 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (gated.size) console.log(`ledger: ${m} went offline under ${[...gated].join(', ')} mid-turn; their requests are Blocked on it (w2433)`);
     return [...gated];
+  }
+
+  /**
+   * w11611: a machine said hello, with the boot time its computer has now and the workers still running there. Each crash
+   * hold there that no boot time proved yet is settled: a restart since the drop makes it hold, as w3740 has it; the same
+   * boot, a worker that ran on, or a daemon that says no boot time ends an unproven one, silently. One that held already on
+   * a dropped link alone (from before w11611) ends too when the boot is the same, and its worker is told. True: a hold came
+   * or went.
+   */
+  settleCrashHolds(machineId: string, bootedAt: string | undefined, live: ReadonlySet<string>): boolean {
+    const m = machineId.trim().toLowerCase();
+    let changed = false;
+    for (const w of this.store.work.values()) {
+      for (const h of openCrashHolds(w, m)) {
+        if (h.booted) continue;
+        const down = live.has(h.worker) ? false : restarted(h, bootedAt);
+        if (down === undefined && !h.unproven) continue;
+        if (down) {
+          const announce = !!h.unproven;
+          delete h.unproven;
+          h.booted = new Date(Date.parse(bootedAt!)).toISOString();
+          if (announce) {
+            this.stamp(w, `crash hold on ${m} (w3740): ${crashHoldLine(w, h)}. Its worker launches no game player on ${m} until a person clears it with their own words (clear_crash_hold)`);
+            changed = true;
+          }
+          console.log(`crash check: ${m} restarted (booted ${h.booted}, last heard ${h.heardAt ?? h.at}): crash hold on ${w.id} (w11611)`);
+        } else {
+          const why = live.has(h.worker) ? `its worker ${h.worker} ran on through the drop` : down === false ? `${m} has been up since ${bootedAt!.slice(0, 16)}Z, before its link dropped` : `${m}'s daemon says no boot time`;
+          if (this.endCrashHold(w, h, why)) changed = true;
+        }
+        this.store.putWork(w);
+      }
+    }
+    return changed;
+  }
+
+  /** w11611: FF Factory ends a crash hold no restart backs; a worker that may have been told of it hears that. True when it held. */
+  private endCrashHold(w: WorkItem, h: CrashHold, why: string): boolean {
+    const held = !h.unproven;
+    h.cleared = this.now().toISOString();
+    h.clearedBy = `FF Factory: ${why}`;
+    console.log(`crash check: ${h.machine} did not crash, only its link dropped (${why}): ${held ? 'crash hold ended' : 'no crash hold'} for ${w.id} (w11611)`);
+    if (!held) return false;
+    this.stamp(w, `crash hold on ${h.machine} is over: ${why} (w11611)`);
+    if (isOpen(w)) this.wakeNow(h.worker, crashHoldOverNote(h.machine, w.id, why));
+    return true;
   }
 
   /**
@@ -10370,10 +10417,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const rest = gates.filter((g) => !(g.kind === 'machine' && g.by === by && !g.pause));
       if (rest.length === gates.length) continue;
       // w3740: its process lived through the drop, so the machine did not go down: no crash to hold the request for
-      for (const h of liveCrashHolds(w)) {
-        if (h.worker !== sid || !gates.some((g) => g.kind === 'machine' && g.by === by && g.ref === h.machine)) continue;
-        h.cleared = this.now().toISOString();
-        h.clearedBy = `FF Factory: its worker ${sid} ran on through the drop`;
+      for (const h of openCrashHolds(w)) {
+        if (h.booted || h.worker !== sid || !gates.some((g) => g.kind === 'machine' && g.by === by && g.ref === h.machine)) continue;
+        this.endCrashHold(w, h, `its worker ${sid} ran on through the drop`);
       }
       w.blocked = rest[0];
       w.alsoBlocked = rest.length > 1 ? rest.slice(1) : undefined;

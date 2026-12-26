@@ -1439,7 +1439,8 @@ export class Agents {
       if (takes()) this.orchestrators.capacityMayHaveFreed(`${id} has a free ffu build slot`, takes);
     };
     // w2433: a worker its machine's going offline stopped mid-turn: its requests are Blocked on that machine.
-    machines.workersCutOff = (id, sids, players) => this.orchestrators.workersCutOff(id, sids, players);
+    machines.workersCutOff = (id, sids, players, drop) => this.orchestrators.workersCutOff(id, sids, players, drop);
+    machines.crashEvidence = (id, bootedAt, live) => this.orchestrators.settleCrashHolds(id, bootedAt, live);
     // w2474: ...and one whose process ran on through the drop is not Blocked on it once its daemon says so.
     machines.workersLived = (id, sids) => void this.orchestrators.workersLived(id, sids);
     // w5942: a daemon's refusal at its agent cap keeps room moves off that computer a while (resumeMove.ts MoveGuard).
