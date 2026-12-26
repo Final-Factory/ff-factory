@@ -633,7 +633,7 @@ if out=$(cell check final-factory --port 7420); then fail "check accepted a port
 printf '%s\n' "$out" | matches -F "has port 7430" || fail "config port: $out"
 # memory-for: 1 GB and 96 MB per 1,000 sessions, never more than the VM has beside the hub and cell legal (MemoryMax 1G).
 sessions() { jq -n --argjson n "$1" '{sessions: [range($n)]}' >"$W/srv/fff/data/state.json"; }
-for want in "0 1024M" "2000 1216M" "15000 2464M" "40000 2692M"; do
+for want in "0 1024M" "2000 1216M" "14000 2368M" "40000 2436M"; do
   sessions "${want% *}"
   [ "$(cell memory-for final-factory --from-hub)" = "${want#* }" ] || fail "memory-for ${want% *} sessions: $(cell memory-for final-factory --from-hub), want ${want#* }"
 done

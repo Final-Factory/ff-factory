@@ -91,10 +91,11 @@ id_problem() {
 # The cap of a cell's portal (w11540). Measured 2026-12-25 on made data (docs/multi-project.md section 4.7): a cell peaks at
 # 317 MB empty, 817 MB with 8,872 sessions and 762-957 MB with 17,745; Final Factory's live one was killed at 1.5G. So 1G,
 # and CELL_MEM_PER_1000_MB for every 1,000 sessions on top: about three times the measured peak (the margin is a guess).
-# It never takes what the hub needs: CELL_HUB_RESERVE_MB is the hub's own peak (3.6-4.0 GB, from the VM's records).
+# It never takes what the hub needs: CELL_HUB_RESERVE_MB is a little over the hub's highest recorded peak (4.1G, systemd's line of
+# 2026-12-26 00:36Z, which counts file cache too).
 CELL_MEM_BASE_MB=1024 CELL_MEM_MAX_MB=3072
 CELL_MEM_PER_1000_MB=${CELL_MEM_PER_1000_MB:-96}
-CELL_HUB_RESERVE_MB=${CELL_HUB_RESERVE_MB:-4096}
+CELL_HUB_RESERVE_MB=${CELL_HUB_RESERVE_MB:-4352}
 
 # memory_room ID: the MB ID's cap may take: the VM's memory less the hub's reserve and every other active cell's cap.
 memory_room() {

@@ -510,9 +510,9 @@ the project archived at the hub.
   *Measured* on biscuit, 2026-12-25, single short runs on made data with no chat running: a cell peaks at 317 MB empty,
   817 MB with 8,872 agent sessions, 762-957 MB with 17,745. What took the live one past 1.5G is not known. Caps:
   - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 96 MB per 1,000 sessions, at most 3 GB (*a guess*: about three
-    times the measured peak), and never more than the VM's memory less 4 GB for the hub (`CELL_HUB_RESERVE_MB`; its peak is
-    3.6-4.0 GB) and the other cells' caps, though never under 1 GB. `create` uses it, `create --memory-max` over that room is
-    refused, and each deploy raises a running cell's cap when its data has grown (it never lowers one).
+    times the measured peak), and never more than the VM's memory less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
+    highest recorded peak is 4.1 GB, file cache included) and the other cells' caps, though never under 1 GB. `create`
+    uses it, `create --memory-max` over that room is refused, and each deploy raises a running cell's cap when its data has grown (it never lowers one).
   - When the VM itself runs short the kernel ends an agent first, then a cell, the hub last (`OOMScoreAdjust` 500, 300,
     -500). An agent has a cap of its own (`MemoryMax=3G`) outside the cell's.
   - A chat whose Claude Code transcript is over 128 MB is cut to its last two compactions before it resumes
