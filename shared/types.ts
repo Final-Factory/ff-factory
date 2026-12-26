@@ -1567,7 +1567,8 @@ export interface Machine {
   noTimedRuns?: string;
   /**
    * Why it runs no game players (w4621, add_machine no_players; server/machines.ts noPlayersOf): placement sends no timed leg
-   * and no pair-run leg there (both run built players or FFU clients); its Unity editor, play mode included, still takes work.
+   * and no pair-run leg there (both run built players or FFU clients), and the guard refuses a worker's own start of one (w11617,
+   * server/workBarsGuard.ts); its Unity editor, play mode included, still takes work.
    * Unset: the default (NO_PLAYERS: m3, Ben's w3740 hold); "" clears it.
    */
   noPlayers?: string;

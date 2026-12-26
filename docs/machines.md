@@ -2749,6 +2749,18 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
+The hold also stops a player started by hand (w11617). The portal sends it to the computer's daemon with the work bars
+(`MachineManager.benchPrioritiesMsg`; a change arrives with the next minute's push), the daemon writes it in
+`bench.queue/priorities.json`, and every worker's guard there reads it (`server/workBarsGuard.ts`). It refuses the shell
+commands that start a built player or an FFU client: the player's own binary, `player_slots.py launch` and `acquire`,
+`cargo run -p ffu-client`, `ffu` (offscreen too), a script that launches one, and macOS `open` of the game (its path, `-a`, `-b`
+or a `steam://` link; `noGpuWork` refuses these too since w11617). The refusal names the hold and its reason. Still allowed:
+the Unity editor and its builds, `cargo build` and `cargo test`, headless FFU (`ffu-headless`, `ffu-server`), and stopping a
+player that runs. A computer that the main portal and a project's portal share has one such file (`machine/sharedBench.ts`),
+so a hold set in either portal stands for the workers of both. It takes both sides' code: a portal from before w11617 does
+not send the hold, and a daemon from before it does not enforce it. Not caught: a target the command does not name
+(`find ... -exec open {}`) and AppleScript's `activate`.
+
 **A computer's work settings: noBuildWork, noLoadTests, noGpuWork** (w8509; lothsahn, 2026-12-05: "lothLaptop can do
 build and test work. It just can't run load tests or stuff on its integrated GPU", then "We should have a no build work
 setting per worker, and you should be able to control all 3 settings you just mentioned, so you can adjust load on
