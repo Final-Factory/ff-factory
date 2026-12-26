@@ -501,7 +501,7 @@ test("w11176: ff-leftovers says KEEP, with the pass's reason, for what the pass 
   const w = place(t);
   const plain = path.join(w.install, 'tmp', 'ffa-1b2c3d4e');
   fs.mkdirSync(plain);
-  const facts = (over: Partial<CleanupFacts>): CleanupFacts => ({ at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.install, tempRoot: path.join(w.install, 'tmp'), sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], ...over });
+  const facts = (over: Partial<CleanupFacts>): CleanupFacts => ({ at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.install, tempRoot: path.join(w.install, 'tmp'), sandboxes: [], live: [], resumable: [], known: ['1b2c3d4e', path.basename(w.session).slice(4)], owners: {}, open: [], closed: [], ...over });
   const ctx = { host: 'x', alive: () => false, procs: [] as string[] };
   const ask = (p: string, borrowed?: CleanupFacts['borrowed']) => judgeWithGit(p, facts({ borrowed }), Date.now(), ctx);
   assert.equal((await ask(w.session)).verdict, 'delete', 'before the first look since the daemon started: as before');

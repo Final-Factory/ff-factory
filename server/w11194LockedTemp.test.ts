@@ -55,16 +55,17 @@ const refused = (p: string) => {
   }
 };
 
-test('w11194: what an earlier removal left of a closed worker, locked, goes on the next pass', async (t) => {
+test('w11545: what an earlier removal left of a closed worker, locked, stays while it holds a repository git cannot read, and is reported', async (t) => {
   const w = world(t);
   w.age();
   w.lock([[w.objects, ''], [path.join(w.priv, 'note'), ''], [w.git, w.read], [w.priv, w.read]]);
   if (!refused(w.objects)) return t.skip('this account is refused nothing');
   if (win) await assert.rejects(removeTree(w.priv), /EPERM|EACCES/, 'this account may not delete in it');
   const p = await w.plan();
-  assert.deepEqual(p.items.map((i) => i.path), [w.dir], JSON.stringify(p.closedKept));
-  const ran = await runCleanup(p.items, w.guard);
-  assert.deepEqual([ran.failed, fs.readdirSync(w.temp)], [[], []], w.log.join('\n'));
+  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.priv, 'note')], JSON.stringify(p.closedKept));
+  assert.match(JSON.stringify(p.listed), /its git state could not be read/, 'and it is reported');
+  await runCleanup(p.items, w.guard);
+  assert.deepEqual([fs.readdirSync(w.temp), fs.existsSync(w.git)], [[path.basename(w.dir)], true], w.log.join('\n'));
 });
 
 test('w11194: objects that cannot be read keep a folder while its repository still names a commit', async (t) => {

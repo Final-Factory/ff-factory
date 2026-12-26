@@ -305,6 +305,8 @@ export class Store {
   readonly work: Map<string, WorkItem>;
   /** w11534: the other half of a split ledger (the hub's and the Final Factory cell's, H4); look requests up with findWork. */
   peer?: PeerLedger;
+  /** w11545: whether a worker also had requests that went to the other portal at the split (server/splitWorkers.ts); unset: never split. */
+  split?: (s: { id: string; createdAt?: string }) => boolean;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
@@ -331,7 +333,14 @@ export class Store {
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(dataDir: string) {
+  /**
+   * w11560: whether every request here is the portal's (isPortalOnlyHub): each is marked so as it is saved or loaded, whatever
+   * filed it. Elsewhere an unmarked request is the project's.
+   */
+  private readonly portalOnly: boolean;
+
+  constructor(dataDir: string, opts: { portalOnly?: boolean } = {}) {
+    this.portalOnly = !!opts.portalOnly;
     this.sessions = new IndexedMap<string, SessionInfo>(
       (id, s) => {
         this.sessionBufCache.delete(id);
@@ -460,6 +469,7 @@ export class Store {
           item.constraints = pairText(item.pair);
           item.log = [...(item.log ?? []), `${new Date().toISOString().slice(11, 16)} FF Factory: no longer avoids ${transient.join(' or ')}: a person's game, a pause or an offline spell keeps a computer out only while it lasts (w4468)`].slice(-40);
         }
+        if (this.portalOnly) item.ledger = 'portal';
         this.work.set(item.id, item);
       }
       // An older version restored after a crash may not know the last few numbers handed out: skip past them.
@@ -533,6 +543,7 @@ export class Store {
 
   /** Save a work item (data/work.json, its own file: state.json is rewritten on every session update). */
   putWork(w: WorkItem) {
+    if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
     // w11163: an owner's load-test yes ends with its request, so a reopen needs a new one.

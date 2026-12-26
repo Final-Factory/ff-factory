@@ -452,6 +452,8 @@ test('w11377: PlaceAgain clears dropRefused when looseAttachments mode changes l
     status: 'ready',
     purpose: '',
     sessionIds: [],
+    // w11545: only a folder this portal asked for itself is judged with no worker in it.
+    madeHere: true,
     unity: { state: 'stopped' },
   };
   const m: Machine = { id: 'beast', name: 'beast', sandboxes: [sb] } as Machine;

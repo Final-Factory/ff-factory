@@ -14,6 +14,7 @@ import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { splitTime, splitWorkers } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -356,10 +357,12 @@ const loopWatch = new LoopWatch().start();
 // A stall names the functions that held the loop, from V8's sampling profiler in this process (w2026, server/stallProfile.ts).
 const stallProfiler = isDryRun ? undefined : new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
 
-const store = new Store(cfg.dataDir);
+const store = new Store(cfg.dataDir, { portalOnly: isPortalOnlyHub(cfg) });
 // w11534: since H4 the portal's requests are here on the hub and Final Factory's in its cell; each looks up the other's by id.
 if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger');
 else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
+// w11545: a worker of both sides is never judged finished here: its Final Factory requests are not in this portal's books.
+if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.work.has(id));
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -1462,6 +1465,7 @@ agents.reports = reports;
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
+attachments.keepBefore = splitTime(cfg.dataDir);
 attachments.keep = () => [...reports.attachmentIds(), ...pairPlayerIds(store.work.values(), isOpen)];
 
 /**
@@ -1748,7 +1752,8 @@ const hostHealth = new HostHealthMonitor({
       // The pictures and videos of idle conversations (w2268, server/mediaRetention.ts): only inside data/uploads and the
       // review folder, which the guard above keeps whole, so they get a pass of their own, logged with this one. A dry-run
       // portal can share the real review folder: it removes nothing there.
-      const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun });
+      const splitAt = splitTime(cfg.dataDir);
+      const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun, split: splitAt === undefined ? undefined : { at: splitAt, part: (s) => store.split?.(s) ?? false } });
       return withMedia(r, media, opts.dryRun);
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
@@ -5384,11 +5389,12 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  if (!m.sandboxes?.length) return { ...m, sessionIds: agentsAtWork(m).machine };
+  const { removedSessions: _, ...shown } = m;
+  if (!m.sandboxes?.length) return { ...shown, sessionIds: agentsAtWork(m).machine };
   // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
   const free = agents.sandboxesFree(m.id, m.sandboxes);
   const at = agentsAtWork(m);
-  return { ...m, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
+  return { ...shown, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
 }
 /**
  * w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each
