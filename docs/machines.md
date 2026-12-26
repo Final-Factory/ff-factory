@@ -2554,6 +2554,16 @@ takes such work".
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
     a stop then lost the message.
+  - **After a lifted hold, a connect or a portal restart (w11604)** every waiting message is asked at once. On 2026-12-26 biscuit's
+    hold was lifted and 23 folders were made for 5 places, 2.40 GB of slot caches each: its daemon refused the starts at the limit
+    of every project together, and a refused worker is not mid-turn, so its place read as free for the next one. A project's
+    portal cannot count the other portal's agents at all. So (`PlaceAgain.noNewLight`): a worker that waits in a folder made for
+    this resume takes a place; folders are made one at a time, the next once the daemon took the last start; after a refusal
+    none is made until that worker is in (3 minutes at most, renewed by each refusal); and the free disk must hold a folder
+    (`LIGHT_FOLDER_GB`, 3) above the computer's `disk_warn_gb`. The others stay in the send queue with the reason and no
+    folder. A worker whose own folder stands resumes in it and is asked none of this. The queue goes by the priority of the
+    worker's work, the oldest message first within one; a bench ticket's holder still goes first. Tests:
+    `server/w11604LiftHold.test.ts`, and "a lifted hold" in `server/twoPortals.test.ts` with real daemons on every OS.
 - **Not while the daemon is updated (w11250).** A deploy restarts the portal, whose first sweep came seconds after the rollout
   had begun to update lothdesktop's daemon. The daemon restarted minutes later, the check was lost with it, and agent9 was
   "kept: did not answer in 10 minutes" after six deploys in a row on 2026-12-25. The sweep now passes over a computer whose

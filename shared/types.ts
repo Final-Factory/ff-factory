@@ -517,6 +517,8 @@ export interface SessionInfo {
   movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string; /** w11587: its daemon refused to start it in that folder. */ refused?: true };
   /** w10895: when it last lost its light folder while it waited (placeAgain.ts lightRetire), so the next one is left to it for a while. */
   lightRetiredAt?: string;
+  /** w11604: its `turns` when its light folder was made for a resume; while they are equal it has not worked in it yet (placeAgain.ts noNewLight). */
+  lightMadeAtTurn?: number;
   /**
    * Its Live view ended because its sandbox was released while it waited (w1582, server/placeAgain.ts liveLostNote): its
    * next message asks it to stage the view again with these settings, then this goes.

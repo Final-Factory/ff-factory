@@ -2718,6 +2718,15 @@ export class MachineManager {
     return !!st && Date.now() - st.at < START_COUNT_MS;
   }
 
+  /** w11604: whether a turn sent to `id` has no report from its daemon yet: it may still refuse it. */
+  startPending(id: string): boolean {
+    for (const sid of this.starting.keys()) {
+      const s = this.sessions.sessions.get(sid);
+      if (s?.info.machineId === id && this.isStarting(s)) return true;
+    }
+    return false;
+  }
+
   /**
    * w10898: whether `s` is mid-turn or its turn is on its way: sent and not yet reported by its daemon, or a new worker's first
    * message held in the send queue. Its status alone says "stopped" until that report. On 2026-12-24 from 16:12:42 to 16:13:18Z
