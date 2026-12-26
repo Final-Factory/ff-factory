@@ -13,7 +13,9 @@ import type { Config } from './config.ts';
 import type { FromDaemon, ToDaemon } from './machineProtocol.ts';
 import type { FakeProgram } from './twoPortalsDaemon.ts';
 import { machineCredential } from './cellMachines.ts';
+import { drainHold, drainOf } from './machineDrain.ts';
 import { issueMachineToken, MachineManager, revokeMachineToken } from './machines.ts';
+import { PlaceAgain } from './placeAgain.ts';
 import { gitSpawnSync } from './safeGit.ts';
 import { SessionManager } from './sessions.ts';
 import { staleContextOf } from './staleOutput.ts';
@@ -388,6 +390,49 @@ export class Rig {
   /** What the portal says of its workers, told to its daemon now rather than at the next heartbeat. */
   tellWork(side: Side): void {
     (this.portal(side).mm as unknown as { pushResumable(): void }).pushResumable();
+  }
+
+  /** `side`'s portal places its stopped workers in light folders its daemon makes, as Agents wires it (w11604). */
+  placeAgain(side: Side): void {
+    const p = this.portal(side);
+    const { mm, sessions, store } = p;
+    const again = new PlaceAgain({
+      sessions: () => store.sessions.values(),
+      machine: (id) => store.machines.get(id),
+      machines: () => [...store.machines.values()],
+      isLive: (id) => !!sessions.get(id)?.live,
+      online: (id) => mm.isOnline(id),
+      unityHolders: () => [],
+      workOver: () => undefined,
+      keepLive: () => undefined,
+      queued: (id) => sessions.hasQueued(id),
+      stopLive: () => undefined,
+      stopEditor: async () => undefined,
+      switchBranch: async () => ({ notes: [] }),
+      save: (info) => {
+        if (info.machineSandbox && !info.placeReleased) p.places.set(info.id, { cwd: path.join(this.root, 'sandboxes', 'agent-work', info.machineSandbox), sandbox: info.machineSandbox });
+        store.putSession(info);
+      },
+      saveMachine: (m) => store.putMachine(m),
+      note: () => undefined,
+      drain: () => sessions.drainSliced(),
+      agentOnly: () => true,
+      seats: () => 2,
+      light: () => true,
+      makeLight: (id, why) => mm.createLightFolder(id, why),
+      agentsFull: (m, coming) => mm.capFull(m, true, coming),
+      waiting: () => sessions.queued().flatMap((q) => {
+        const info = sessions.get(q.id)?.info;
+        return info ? [{ info, ...(q.refusedAt ? { refusedAt: Date.parse(q.refusedAt) } : {}) }] : [];
+      }),
+      startPending: (id) => mm.startPending(id),
+    });
+    sessions.machineHold = (s) => {
+      const d = drainOf(store.machines.get(s.info.machineId!));
+      return d && drainHold(d);
+    };
+    mm.placeAgain = (info) => again.answer(info);
+    mm.capStarted = (id) => void (again.startTaken(id) && setImmediate(() => sessions.drainSliced()));
   }
 
   // --- files

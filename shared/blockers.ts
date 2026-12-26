@@ -249,8 +249,14 @@ export function blockerName(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on' | 'until'
   }
 }
 
-/** The worker that set a gate with its blocked_on tool ("worker <id>"), or undefined (the dispatcher, the ledger cleanup). */
-export const gateSetter = (g: Pick<WorkBlocker, 'by'>): string | undefined => /^worker (\S+)$/.exec(g.by)?.[1];
+/**
+ * The worker that set a gate with its blocked_on tool ("worker <id>"), or whose own wait the blocker watch turned into this
+ * merge wait (setBy, w11607); undefined for the dispatcher's and the ledger cleanup's.
+ */
+export const gateSetter = (g: Pick<WorkBlocker, 'by' | 'setBy'>): string | undefined => /^worker (\S+)$/.exec(g.by)?.[1] ?? g.setBy;
+
+/** w11607: a merge wait the blocker watch set in place of a CI or merge wait, its pull request being another request's to act on (w5845). */
+export const isHandedGate = (g: WorkBlocker): boolean => g.kind === 'pr' && g.by === 'blocker watch' && !!gateWaitsOn(g);
 
 /**
  * The gates on `w` that another of its workers set for its own part (w2153), apart from `actor`'s: the setter is still on
@@ -714,7 +720,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // but its own worker: it clears, so a compound gate whose other parts cleared resumes that worker (gatesCleared).
       // w8065: leg B of a fan-out waiting on leg A's pull request is a real wait: by the setter's leg, not the request.
       const ww = waiter ? f.work(waiter) : undefined;
-      const setter = gateSetter(b);
+      const setter = b.setBy ? undefined : gateSetter(b);
       if (h?.state === 'open' && ownPrMergeBy(ww, b.ref, h, ww && b.ref ? f.prLeg?.(ww, setter, b.ref, h) : undefined))
         return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
@@ -745,7 +751,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
 
 /**
  * The worker of `w` that these gates' end resumes (w1094, Orchestrators.gateOwner): the worker that set one, when it still
- * exists; else, for a CI, deploy or usage gate or one a worker set, its newest that exists, with `gone` naming the setter it
+ * exists; else, for a CI, deploy or usage gate, a merge wait that replaced one (w11607) or one a worker set, its newest that exists, with `gone` naming the setter it
  * stands in for. Undefined: the dispatcher starts the request.
  */
 export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (sid: string) => boolean): { sid: string; gone?: string } | undefined {
@@ -755,7 +761,7 @@ export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (si
   if (setter) return { sid: setter };
   // w1126: a usage hold stopped a worker that has work in hand (w1116..w1124 waited two hours for someone to message them):
   // its end resumes that worker as CI's and a deploy's do; with none, the dispatcher starts the request.
-  if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage')) return undefined;
+  if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage' || isHandedGate(g))) return undefined;
   const sid = newestFirst(w).find(exists);
   return sid ? { sid, ...(setters.length ? { gone: setters[0] } : {}) } : undefined;
 }

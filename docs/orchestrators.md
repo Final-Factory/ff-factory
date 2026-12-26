@@ -1116,6 +1116,15 @@ without one means it is off or failing, worth a person's look.
   (c37a6ec0) waited from 06:13Z and went at 07:33Z the same way. A gate's resume carries its request (`resumeOf`, through
   the wake and the send queue); when it is due and the request is Blocked again, `Orchestrators.staleResume` keeps it on the
   request (`heldCheckIns`, `resume: true`) and the new gates' clearing hands it back. A closed request drops it.
+- **A cleared wait wakes the worker that registered it** (w11607). w10955 on 2026-12-26: 8fa88960 waited on the CI of ffu#3577,
+  #3688 and #3330; #3330 failed, #3577 passed, and #3688 was w11459's, so that wait became a wait for its merge (w5845),
+  which named no worker. The request was then unblocked by handing a kept resume to the older 6a91a5b2, stopped on the
+  offline m5; 8fa88960 was never woken and the request read Stalled. Such a merge wait now keeps its worker (`setBy`, read by
+  `gateSetter`), so it is that worker's wait in every rule. **Several CI waits, one failed**: the worker is still woken once,
+  when all its own waits have cleared (w754), told of the failure (`failedBeside`). A merge wait handed to it this way never
+  holds that back: when only such waits are left and another of its waits has cleared (`clearedBeside`), they end, and it is
+  woken at once with every result and told whose the other pull request is (`Orchestrators.handPrGate`, `gatesCleared`).
+  Tests: `server/w11607ClearedWait.test.ts`.
 - **A resume obeys the account pool and the machine hold (w1375, w1376).** Every resume (a limit or restart resume, the ledger
   cleanup's revival, a CI or blocker unblock, a dispatch follow-up, `message_agent`, a check-in) goes through one
   `SessionManager.send`. A worker whose Claude token is retired or used up restarts on its person's usable account first (Ben's
@@ -1525,7 +1534,12 @@ without one means it is off or failing, worth a person's look.
      into its resume instead (w1094). A worker that is gone, or a check-in that cannot be armed, falls back to the
      dispatcher. A gate a worker set cancels that worker's check-in only, not those of the request's other workers
      (w1094). Any other end of the block while the request stays open (a start, a message, a stall, a question) hands the
-     held check-ins back too (`Orchestrators.stamp`, w1094); a close drops them.
+     held check-ins back too (`Orchestrators.stamp`, w1094); a close drops them. **A hand-back counts only when it can be
+     delivered** (w11607): one whose worker's computer is offline, paused or on hold (`Agents` `wakeHeld`) stays in
+     `heldCheckIns` (`kept`, logged) and never makes the request `active`; with nobody else to resume, the dispatcher is
+     told. Each blocker watch look (`Orchestrators.sweepKeptCheckIns`) hands it back once the computer takes work, or drops it
+     with a log line once outdated: its worker left the request, is done with its part or had a turn since, a new worker
+     took the request, or the request closed.
 - **How the portal learns that CI finished** (w1094). It polls; no GitHub event reaches it.
   1. *Reading.* The blocker watch (`server/blockerWatch.ts`) looks every minute, and at once when a gate is set. It reads
      each `ci` gate's pull request at most every 2 minutes (`CI_EVERY_MS`), on the GitHub token of the person the first
@@ -1758,7 +1772,7 @@ While a hold is in place:
   that an earlier hold gave back is caught the same way by a new one.
 - A worker whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
   held: the failure wakes it as ever. So is one whose other CI wait cleared earlier with any other real result (passed,
-  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining CI gates (`failedBeside`, the
+  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining gates (`failedBeside`, the
   failure's reason), so a later cancel wakes it as a failure that names the earlier one, never as "cancelled, do not
   re-run".
 - Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose

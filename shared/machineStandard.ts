@@ -50,6 +50,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ciHookRefresh: '"enforce"',
   ciHookInstall: '"enforce"',
   ciHookRestart: '"enforce"',
+  runnerCpuEqual: '"enforce"',
   licenseClientHeal: '"enforce"',
   runnerEnvHeal: '"warn"',
   runnerListenerHeal: '"warn"',
@@ -134,6 +135,7 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
   transcriptLock: ['linux'],
   editorTmpdir: ['darwin', 'linux'],
   ciHookRestart: ['darwin', 'linux'],
+  runnerCpuEqual: ['linux'],
   // macOS only logs a stale licensing client; Linux ends it (licenseHeal.ts).
   licenseClientHeal: ['linux'],
   pathFence: ['darwin', 'linux'],
