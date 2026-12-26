@@ -378,7 +378,7 @@ export interface PackDeps {
   /** Why the clean-up may never delete a folder (cleanup.ts neverDelete), or undefined. */
   guard: (dir: string) => string | undefined;
   borrowers: Borrowers;
-  /** Where the archives go. Unset: packStore(root), which every run on this computer can read (w11561). */
+  /** Where the archives go. Unset: packStore(root), which every run on this computer can read (w11561). In tmp-daemon its name is in cleanup.ts DAEMON_TEMP_KEEP. */
   store?: string;
   /** Opens the locked folders in it for reading (Windows); false when it opened none. */
   open?: (dir: string) => Promise<boolean>;

@@ -7,6 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { Borrowers } from '../server/borrowers.ts';
+import { DEFAULT_CLEANUP, cleanupRules, planCleanup } from '../server/cleanup.ts';
 import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
 import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, gitPipe, setGitLauncher } from '../server/safeGit.ts';
@@ -15,9 +16,9 @@ import { tmpDir } from '../server/testTmp.ts';
 import { READ_DENIED_IN_ROOT } from '../server/workerFence.ts';
 import { PACK_IDLE_MS, closedPackStore, packClosedTemp, type PackDeps } from './closedTempPack.ts';
 import { fenced } from './fencedTestKit.ts';
-import { type GitRan, rescueCheckout } from './moveRescue.ts';
+import { type GitRan, copyChecked, rescueCheckout } from './moveRescue.ts';
 import { hasLfs, lfsOid } from './moveRescueTestKit.ts';
-import { ownGit } from './ownPush.ts';
+import { ownGit, pushesTo } from './ownPush.ts';
 import { readLockArgs } from './writeLock.ts';
 
 const SECRET = 'the secret of the computer\n';
@@ -33,11 +34,13 @@ const codeOf = async (fn: () => unknown): Promise<string> => {
     return (e as { code?: string }).code ?? String(e);
   }
 };
+/** The daemon's own, taken before guardFiles(): Windows lets no Low process make a junction. */
+const { symlinkSync: linkPlain, renameSync: renamePlain, rmSync: rmPlain } = fs;
 const REFUSED = /^(?:EPERM|EACCES)$/;
 
 /** The kit's root with its reads closed, `secrets/key.txt` in it, and the daemon's fs and git wrapped as a project's daemon has them. */
-function world(t: TestContext) {
-  const f = fenced(t, true);
+function world(t: TestContext, shell = false) {
+  const f = fenced(t, true, shell);
   if ('skip' in f) return f;
   const root = path.dirname(f.inside);
   put(path.join(root, 'secrets', 'key.txt'), SECRET);
@@ -58,7 +61,7 @@ test('w11561: in readFenced() every way to read a path goes with the rights of a
   const at = (...p: string[]) => path.join(w.inside, ...p);
   put(at('dir', 'a.txt'), 'héllo');
   put(at('dir', 'sub', 'b.bin'), Buffer.alloc(3_000_000, 7));
-  fs.symlinkSync(w.secrets, at('lead'), 'junction');
+  linkPlain(w.secrets, at('lead'), 'junction');
   const key = at('lead', 'key.txt');
   const own = path.join(w.root, DAEMON_TMP_CHILD, 'own');
   put(path.join(own, 'mine.txt'), 'mine');
@@ -155,13 +158,13 @@ test('w11561: a folder swapped for a link while it is packed brings nothing of t
   let swaps = 0;
   const swap = async () => {
     if (swaps++) return undefined;
-    fs.renameSync(sub, `${p.session}-sub`);
-    fs.symlinkSync(w.secrets, sub, 'junction');
+    renamePlain(sub, `${p.session}-sub`);
+    linkPlain(w.secrets, sub, 'junction');
     return undefined;
   };
   const back = () => {
-    fs.rmSync(sub, { force: true });
-    fs.renameSync(`${p.session}-sub`, sub);
+    rmPlain(sub, { force: true });
+    renamePlain(`${p.session}-sub`, sub);
     swaps = 0;
   };
 
@@ -190,7 +193,7 @@ test("w11561: the archive of a closed worker's folder is whole, and no run reads
   const p = packing(w);
   put(path.join(p.session, 'notes', 'a.txt'), HARMLESS);
   put(path.join(p.session, 'big.bin'), Buffer.alloc(2_500_000, 'b'));
-  fs.symlinkSync(w.secrets, path.join(p.session, 'lead'), 'junction');
+  linkPlain(w.secrets, path.join(p.session, 'lead'), 'junction');
   const done = await p.pass();
   assert.equal(done.length, 1, p.log.join('\n'));
   assert.equal(fs.existsSync(p.session), false);
@@ -246,7 +249,7 @@ function clone(w: { inside: string; outside: string; root: string }) {
   const scratch = path.join(w.inside, 'scratch');
   const outsideCalls: { args: string[]; cwd: string; err: string; env?: NodeJS.ProcessEnv }[] = [];
   const fencedCalls: { args: string[]; env?: NodeJS.ProcessEnv }[] = [];
-  const rescue = async () => {
+  const rescue = async (mayPush = true) => {
     for (const p of [own, scratch]) {
       fs.rmSync(p, { recursive: true, force: true });
       fs.mkdirSync(p, { recursive: true });
@@ -260,7 +263,7 @@ function clone(w: { inside: string; outside: string; root: string }) {
           save: true,
           targets: [],
           scratch,
-          own: { dir: own, git: async (args, cwd, e) => {
+          own: { dir: own, mayPush: (url) => mayPush && url.includes('remote.git'), git: async (args, cwd, e) => {
             const r = await run(args, cwd, { GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1', ...(args.includes('push') ? { GIT_TRACE: '1' } : {}), ...e });
             outsideCalls.push({ args, cwd, err: r.err, ...(e ? { env: e } : {}) });
             return r;
@@ -284,7 +287,7 @@ function clone(w: { inside: string; outside: string; root: string }) {
 }
 
 test("w11561: a clone's work is pushed from a repository no run can write, and only there is the token", { timeout: 200_000 }, async (t) => {
-  const w = world(t);
+  const w = world(t, true);
   if ('skip' in w) return t.skip(w.skip);
   const c = clone(w);
   // Origin moved on since the clone last looked, and has branches that end where nothing of the clone's hangs.
@@ -323,7 +326,7 @@ test("w11561: a clone's work is pushed from a repository no run can write, and o
 });
 
 test('w11561: a clone made with --depth is pushed too', { timeout: 200_000 }, async (t) => {
-  const w = world(t);
+  const w = world(t, true);
   if ('skip' in w) return t.skip(w.skip);
   const c = clone(w);
   fs.rmSync(c.dir, { recursive: true, force: true });
@@ -338,8 +341,43 @@ test('w11561: a clone made with --depth is pushed too', { timeout: 200_000 }, as
   assert.equal(fs.existsSync(path.join(c.remote, 'shallow')), false);
 });
 
+test("w11561: a clone's work goes only to a repository the computer's owner named", { timeout: 200_000 }, async (t) => {
+  const may = pushesTo(['Some-Org/game', 7]);
+  for (const u of ['https://github.com/some-org/Game.git', 'https://github.com/Some-Org/game', 'https://github.com/Some-Org/game/']) assert.equal(may(u), true, u);
+  for (const u of ['https://github.com/some-org/other', 'https://github.com/other/game', 'https://example.com/some-org/game', 'https://github.com/some-org/game/x']) assert.equal(may(u), false, u);
+  assert.equal(pushesTo(undefined)('https://github.com/some-org/game'), false);
+  const w = world(t, true);
+  if ('skip' in w) return t.skip(w.skip);
+  const c = clone(w);
+  const r = await c.rescue(false);
+  assert.match(r.rescue?.error ?? '', /closedCloneRepos/);
+  assert.deepEqual([r.rescue?.pushed, c.outsideCalls, c.branches()], [false, [], []]);
+});
+
+test('w11561: all LFS files of one rescue share the room there is', async (t) => {
+  const dir = tmpDir('w11561-', t);
+  put(path.join(dir, 'a'), 'four');
+  const room = { left: 7 };
+  const copy = (to: string) => copyChecked(path.join(dir, 'a'), path.join(dir, to), lfsOid('four'), room);
+  assert.deepEqual([await copy('one'), await copy('two')], [true, false]);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['a', 'one']);
+});
+
+test("w11561: the archives never age out of the daemon's folder", async (t) => {
+  const root = tmpDir('w11561-', t);
+  const store = closedPackStore(root);
+  const old = new Date(Date.now() - 90 * 86_400_000);
+  const daemonTemp = path.join(root, DAEMON_TMP_CHILD);
+  const files = [path.join(store, 'ffa-1.tar.gz'), path.join(daemonTemp, 'stray', 'x')];
+  files.forEach((p) => put(p));
+  for (const p of files) for (const q of [p, path.dirname(p)]) fs.utimesSync(q, old, old);
+  const rules = cleanupRules({ platform: 'linux', home: root, tmp: path.join(root, 'none'), daemonTemp }, DEFAULT_CLEANUP).filter((r) => r.dir === daemonTemp);
+  const plan = JSON.stringify(await planCleanup({ rules, guard: { keep: [], inUse: [], home: path.join(root, 'home') } }));
+  assert.ok(plan.includes('stray') && !plan.includes('closed-temp'), plan);
+});
+
 test('w11561: commits said to be on origin that are not there make the push fail, and nothing lands', { timeout: 200_000 }, async (t) => {
-  const w = world(t);
+  const w = world(t, true);
   if ('skip' in w) return t.skip(w.skip);
   const c = clone(w);
   put(path.join(c.dir, 'only.txt'), 'only here\n');
@@ -372,6 +410,8 @@ test("w11561: a pipe between two gits answers the failure of either, and ends in
   assert.ok(noSuch.code !== 0 && /1111|bad (?:object|revision)/.test(noSuch.stderr), noSuch.stderr);
   const small = await gitPipe(pack, { ...index, args: [...index.args, '--max-input-size=20'] }, 30_000);
   assert.ok(small.code !== 0 && /maximum allowed size/.test(small.stderr), small.stderr);
+  const tight = await gitPipe(pack, { ...index, env: { ...process.env, GIT_ALLOC_LIMIT: '1' } }, 30_000);
+  assert.ok(tight.code !== 0 && /alloc/i.test(tight.stderr), tight.stderr);
   const none = await gitPipe(pack, { ...index, cwd: path.join(dir, 'none') }, 30_000);
   assert.notEqual(none.code, 0);
   const slow = await gitPipe(pack, index, 1);

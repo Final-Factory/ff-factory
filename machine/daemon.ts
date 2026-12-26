@@ -107,7 +107,7 @@ import { CloneLedger } from './cloneLedger.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import type { Unlock } from '../server/renameAway.ts';
 import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
-import { ownGit } from './ownPush.ts';
+import { ownGit, pushesTo } from './ownPush.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -754,6 +754,12 @@ export interface DaemonConfig {
    * push that work to rescue branches on its private GitHub repository, then remove it; off: neither. Takes effect at the next start.
    */
   closedCloneRescueMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11561: daemon.json `closedCloneRepos`, a project's daemon with `childFenceMode` `on`: the repositories ("owner/name") its rescue of
+   * closed clones may push to. A clone's own config says where its origin is, so a run could name any the computer's login can write.
+   * None (the default): nothing is pushed there, and the folder is packed instead (closedTempPackMode). A project takes its parent's.
+   */
+  closedCloneRepos?: string[];
   /** w11317: daemon.json `openConsoleMode`, Windows: 'end' (default, reap proven orphans), 'log' (log-only dry run), or 'off'. */
   openConsoleMode?: 'off' | 'log' | 'end';
   /**
@@ -4225,7 +4231,7 @@ export class Daemon {
               save: true,
               targets: [],
               scratch,
-              ...(fenced ? { own: { dir: own, git: ownGit(() => time.git(false)) } } : {}),
+              ...(fenced ? { own: { dir: own, git: ownGit(() => time.git(false)), mayPush: pushesTo(this.cfg.closedCloneRepos) } } : {}),
               deadline,
               stillOurs: () => (this.sessionClosed(id) ? undefined : 'its worker was resumed'),
               git: (args, cwd, env) =>

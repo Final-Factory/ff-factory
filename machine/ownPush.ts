@@ -22,11 +22,28 @@ export interface OwnPush {
   dir: string;
   /** git outside the fence, for the repository in `dir` only. */
   git: (args: string[], cwd: string, env?: NodeJS.ProcessEnv) => Promise<GitRan>;
+  /** Whether the work may go to this repository. The clone's config names it, so a run chose it, and the push has the computer's login. */
+  mayPush: (url: string) => boolean;
 }
+
+/** `mayPush` of daemon.json `closedCloneRepos` ("owner/name"). */
+export function pushesTo(repos: unknown): OwnPush['mayPush'] {
+  const ok = new Set((Array.isArray(repos) ? repos : []).filter((r): r is string => typeof r === 'string').map((r) => r.toLowerCase()));
+  return (url) => {
+    const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url);
+    return !!m && ok.has(m[1]!.toLowerCase());
+  };
+}
+
+/**
+ * The most memory git outside the fence takes for one object: a pack of 16 KB can name one of any size (measured: 2 GB), and GitHub
+ * takes no file over 100 MB.
+ */
+const ALLOC_LIMIT = { GIT_ALLOC_LIMIT: '512m' };
 
 /** OwnPush `git`, each call ended after `timeoutMs()`. */
 export const ownGit = (timeoutMs: () => number): OwnPush['git'] => async (args, cwd, env) => {
-  const r = await gitOffThread(args, { cwd, env: { ...process.env, ...env }, timeoutMs: timeoutMs(), daemonOnly: true });
+  const r = await gitOffThread(args, { cwd, env: { ...process.env, ...ALLOC_LIMIT, ...env }, timeoutMs: timeoutMs(), daemonOnly: true });
   return { code: r.code, out: r.stdout, err: r.stderr };
 };
 
@@ -78,7 +95,7 @@ export async function ownRepo(own: OwnPush, git: OwnPush['git'], scratch: string
   if (fs.existsSync(path.join(repo, 'reftable'))) throw new Error('git init made a repository without loose refs, which the rescue writes');
   const env = { ...NO_GIT_REWRITES, GIT_DIR: repo };
   const take = async (args: string[], input: string) => {
-    const r = await gitPipe({ args: [...config, 'pack-objects', '--stdout', '-q', ...args], cwd: scratch, env: { ...process.env, ...inScratch }, input }, { args: ['index-pack', '--stdin', `--max-input-size=${PACK_MAX}`], cwd: repo, env: { ...process.env, ...env } }, left());
+    const r = await gitPipe({ args: [...config, 'pack-objects', '--stdout', '-q', ...args], cwd: scratch, env: { ...process.env, ...inScratch }, input }, { args: ['index-pack', '--stdin', '--threads=1', `--max-input-size=${PACK_MAX}`], cwd: repo, env: { ...process.env, ...ALLOC_LIMIT, ...env } }, left());
     ran('the copy of its commits', { code: r.code, err: r.stderr });
   };
   const kept = new Set(lacks);

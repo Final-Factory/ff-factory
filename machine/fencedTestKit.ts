@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { GitLaunch } from '../server/safeGit.ts';
+import { type GitLaunch, gitExecFileSync } from '../server/safeGit.ts';
+import { mirror, realSessionGitFs, removeSessionGit } from '../server/sessionGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
 import { childGitLaunch, type ChildGitFence } from './childGit.ts';
@@ -23,10 +24,22 @@ export const ELEVATED = 'this elevated token passes integrity labels';
 export const win = process.platform === 'win32';
 const CLOSED = ['secrets', 'tmp-daemon'];
 /**
+ * Windows: a Git whose shell starts at Low, as a computer's `<root>\tools\git` is: msys tells its installs apart by where they are, and
+ * the machine's own is in use at Medium. Its programs are copied, for the person of the test may not link to the machine's.
+ */
+function lowGit(t: { after(fn: () => void): void }, dir: string): string {
+  const own = path.resolve(gitExecFileSync(['--exec-path'], { encoding: 'utf8', windowsHide: true }).trim(), '..', '..', '..');
+  const copy = path.join(dir, 'git');
+  t.after(() => assert.deepEqual(removeSessionGit(copy), []));
+  mirror(own, copy, '', { ...realSessionGitFs, link: (from, to) => fs.copyFileSync(from, to) });
+  return copy;
+}
+/**
  * A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here.
  * `closed`: with the read rules too, so that no fenced process reads the root's `secrets` and `tmp-daemon`.
+ * `shell`: for a git that starts one (an LFS filter).
  */
-export function fenced(t: { after(fn: () => void): void }, closed = false): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
+export function fenced(t: { after(fn: () => void): void }, closed = false, shell = false): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
   const dir = fs.realpathSync.native(win ? tmpDir('w11555-') : tmpDir('w11555-', t));
   const root = path.join(dir, 'root');
   const inside = path.join(root, 'sandboxes');
@@ -41,6 +54,7 @@ export function fenced(t: { after(fn: () => void): void }, closed = false): { sk
     f.mac = { ...F, root, home: os.homedir(), darwinTemp: path.join(root, 'no-t'), darwinCache: path.join(root, 'no-c') };
   } else if (win) {
     const said: string[] = [];
+    if (shell) f.lowGitDir = lowGit(t, dir);
     f.lowNode = new LowCopies(root, (l) => void said.push(l)).make(process.execPath);
     if (!f.lowNode) return { skip: `no Low node could be made: ${said.join(' ')}` };
     for (const d of [inside, path.join(root, 'tmp')]) {

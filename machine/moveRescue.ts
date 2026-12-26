@@ -680,6 +680,11 @@ export function pinnedConfig(lfs?: string): string[] {
  */
 async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: string, shas: string[], lfs: string, sources: string[], env: NodeJS.ProcessEnv): Promise<void> {
   // Of origin's branches (the eighth review, L-2), for every tip the rescue saves (M-2).
+  const room = { left: Infinity };
+  if (d.own) {
+    const disk = await fs.promises.statfs(d.own.dir);
+    room.left = Math.min(LFS_TOTAL_MAX, (disk.bavail * disk.bsize) / 2);
+  }
   const log = await git(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-m', ...shas, '--not', '--remotes=origin', '--', ':(attr:filter=lfs)'], dir, { ...READ_ONLY_GIT, ...env });
   if (log.code !== 0) return;
   const blobs = [...new Set([...log.out.matchAll(/^:\d+ \d+ [0-9a-f]+ ([0-9a-f]{40,64}) [AMT]/gm)].map((m) => m[1]!).filter((b) => !/^0+$/.test(b)))];
@@ -696,7 +701,7 @@ async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: strin
         if (!fs.existsSync(from)) continue;
         if (d.deadline && Date.now() > d.deadline) return;
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        if (await copyChecked(from, to, oid!, d.own && d.deadline)) break;
+        if (await copyChecked(from, to, oid!, room, d.own && d.deadline)) break;
       }
     }
   }
@@ -704,13 +709,15 @@ async function seedLfs(d: MoveRescueDeps, git: MoveRescueDeps['git'], dir: strin
 
 /** The largest LFS file GitHub takes on any plan. */
 const LFS_FILE_MAX = 5 * 1024 * 1024 * 1024;
+/** All of one rescue's, where the clone is not trusted. What is left out makes the push fail, and the clone stays. */
+const LFS_TOTAL_MAX = 10 * 1024 * 1024 * 1024;
 
-/** Copy `from` to `to` (a new file) only if its content's SHA-256 is `oid`; answer whether it was. `until`: ends then, or at a size no origin takes. */
-async function copyChecked(from: string, to: string, oid: string, until?: number): Promise<boolean> {
+/** Copy `from` to `to` (a new file) only if its content's SHA-256 is `oid`; answer whether it was. `room`: the bytes all copies may take. `until`: ends then, or at a size no origin takes. */
+export async function copyChecked(from: string, to: string, oid: string, room: { left: number }, until?: number): Promise<boolean> {
   const part = `${to}.part-${Math.random().toString(36).slice(2, 8)}`;
   const h = createHash('sha256');
   let n = 0;
-  const over = (c: Buffer) => until !== undefined && ((n += c.length) > LFS_FILE_MAX || Date.now() > until);
+  const over = (c: Buffer) => (room.left -= c.length) < 0 || (until !== undefined && ((n += c.length) > LFS_FILE_MAX || Date.now() > until));
   try {
     await pipeline(fs.createReadStream(from), new Transform({ transform: (c: Buffer, _e, cb) => (over(c) ? cb(new Error('too large or too late')) : (h.update(c), cb(null, c))) }), fs.createWriteStream(part, { flags: 'wx' }));
     if (h.digest('hex') !== oid) return false;
@@ -887,7 +894,10 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
       .map(([h, n]) => `${h} refs/remotes/${n}`);
     fs.writeFileSync(path.join(repo, 'packed-refs'), copied.length ? copied.sort((a, b) => (a.slice(a.indexOf(' ')) < b.slice(b.indexOf(' ')) ? -1 : 1)).join('\n') + '\n' : '', { flag: 'wx' });
     const found = await remoteFor(dp, t.dir);
-    const remote = 'url' in found ? await privateOnly(d, found) : found;
+    const remote =
+      !('url' in found) ? found
+      : d.own && !d.own.mayPush(found.url) ? { error: `not pushed: its origin ${short(found.url).slice(0, 120)} is not in closedCloneRepos of this computer's daemon.json, the repositories a rescue may push to where runs are fenced` }
+      : await privateOnly(d, found);
     // The LFS objects of every tip origin lacks, for the push's pre-push and, if it goes to a bundle, for its archive (M-1).
     const lfsSources = [path.join(pin.commonDir, 'lfs', 'objects'), ...(t.stores ?? d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))];
     const ownGit = d.own && 'url' in remote ? await ownRepo(d.own, d.git, repo, pin.commonDir, [...new Set(tips.map((x) => x.sha))], pinnedConfig(), d.deadline ?? Date.now() + RESCUE_BUDGET_MS) : undefined;
@@ -901,7 +911,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // All at once, or each by itself (ownPush.ts: git cannot always settle with origin what it has for several branches). One that
     // lands before another fails is pushed again by the next pass, under the same name.
     const pushOwn = async (r: { url: string; args: string[] }): Promise<GitRan> => {
-      const run = (args: string[]) => d.own!.git([...pinnedConfig(fromLfs), '-c', 'push.negotiate=true', '-c', 'push.recurseSubmodules=no', ...r.args, '-c', `remote.origin.url=${r.url}`, ...args], from, { ...NO_GIT_REWRITES, ...NO_PROMPT, ...d.pushEnv, GIT_DIR: from });
+      const run = (args: string[]) => d.own!.git([...pinnedConfig(fromLfs), '-c', 'push.negotiate=true', '-c', 'push.recurseSubmodules=no', '-c', 'pack.threads=1', ...r.args, '-c', `remote.origin.url=${r.url}`, ...args], from, { ...NO_GIT_REWRITES, ...NO_PROMPT, ...d.pushEnv, GIT_DIR: from });
       let ran = await run(pushArgs);
       if (ran.code === 0 || tips.length === 1 || permanentRefusal(ran.err)) return ran;
       for (const x of tips) {
