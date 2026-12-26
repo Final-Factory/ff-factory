@@ -379,7 +379,7 @@ export type ToDaemon =
   | { type: 'fs'; id: string; op: 'list'; dirs?: string[] }
   | { type: 'stop'; sessionId: string }
   /** `split` (w11563, no bump): some of its requests are in another portal, so what it left there is not ended. */
-  | { type: 'remove'; sessionId: string; split?: boolean }
+  | { type: 'remove'; sessionId: string; split?: boolean; /** Who asked, in words, for the daemon's log (w11600, no bump). */ by?: string }
   /** Interrupt an agent's turn; with an id, answered by interrupt_result (w3673: a daemon before it answers nothing). */
   | { type: 'interrupt'; sessionId: string; id?: string }
   /**
@@ -402,7 +402,7 @@ export type ToDaemon =
    * comes in `sandboxes` snapshots), delete (returns when it is gone), log (the tail of its editor log).
    */
   | { type: 'sandbox'; id: string; op: 'create'; sandbox: string; branch: string; base: string; seedLibrary: boolean; startUnity: boolean }
-  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string; /** w10897: with `retire`, files outside every repository are copied to the temp folder of this one waiting worker ("warn": the refusal says so). An older daemon ignores both and refuses. */ looseFor?: string; loose?: 'warn' | 'on'; /** w11377: with `over`, loose files whose bytes are already in the portal's AttachmentStore; the daemon re-hashes before deleting and skips only exact matches. An older daemon ignores it and keeps the folder. */ savedLoose?: SavedLooseFile[] }
+  | { type: 'sandbox'; id: string; op: 'delete'; sandbox: string; deleteBranch?: boolean; /** Who asked, in words, for the daemon's log (w11600, no bump). */ by?: string; /** w11600, a game sandbox: a person said to delete it and lose what is unsaved in it. An older daemon ignores it, and looks at nothing. */ lose?: boolean; /** w11600: for the push of what is saved before the delete, as on save_work. */ githubToken?: string; holdPush?: string; force?: boolean; /** w10659: a light folder whose worker still has open work (hello.lightRetire). */ retire?: boolean; /** w10896: its workers are finished: refuse everything unsaved in it, with its state mark (shared/folderState.ts). */ over?: true | 'warn'; /** w10896: the mark of the state a worker cleared. */ saved?: string; /** w10897: with `retire`, files outside every repository are copied to the temp folder of this one waiting worker ("warn": the refusal says so). An older daemon ignores both and refuses. */ looseFor?: string; loose?: 'warn' | 'on'; /** w11377: with `over`, loose files whose bytes are already in the portal's AttachmentStore; the daemon re-hashes before deleting and skips only exact matches. An older daemon ignores it and keeps the folder. */ savedLoose?: SavedLooseFile[] }
   | { type: 'sandbox'; id: string; op: 'log'; sandbox: string; lines: number }
   /**
    * Protocol 6: take a worktree that already exists into the pool as it is (the host migration): nothing on disk is

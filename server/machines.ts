@@ -673,9 +673,9 @@ export class RemoteSession implements SessionHandle {
     return true;
   }
 
-  dispose() {
+  dispose(by?: string) {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(by ? { by } : {}), ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -5248,11 +5248,14 @@ export class MachineManager {
     return text;
   }
 
-  /** Delete a machine sandbox (its editor, Library, worktree; the branch stays unless deleteBranch). Returns when it is gone. */
-  async deleteSandbox(machineId: string, sandbox: string, deleteBranch = false): Promise<string> {
+  /**
+   * Delete a machine sandbox (its editor, Library, worktree; the branch stays unless deleteBranch). Returns when it is gone. Its daemon
+   * saves unsaved work in it first, or refuses (w11600); `lose`: a person said to delete it with what it holds.
+   */
+  async deleteSandbox(machineId: string, sandbox: string, deleteBranch = false, o: { lose?: boolean; by?: string; githubToken?: string; holdPush?: string } = {}): Promise<string> {
     const m = this.requireSandboxDaemon(machineId);
     const sb = this.requireSandbox(m.id, sandbox);
-    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, deleteBranch }, 60 * 60_000);
+    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, deleteBranch, ...o, ...(o.lose && sb.kind === 'light' ? { force: true } : {}) }, 60 * 60_000);
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id);
     this.store.putMachine(m);
     return text;

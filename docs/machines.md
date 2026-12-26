@@ -1995,8 +1995,9 @@ sandbox agents in all), `max_unity: 2`.
   (tracking origin); never master, main or develop (retired, w1137).
 - A sandbox's label is its name (slot1..N on a worker root) and never changes (w575): there is no `set_sandbox_label`,
   and `create_sandbox` takes no label.
-- `delete_sandbox {sandbox: "lothdesktop/sb1", user_asked}`
-  (stops its agents and editor, removes the Library, the worktree and the folder; the branch stays),
+- `delete_sandbox {sandbox: "lothdesktop/sb1", user_asked, work_id?, lose_words?}`
+  (stops its agents and editor, removes the Library, the worktree and the folder; the branch stays; unsaved work is
+  saved first or nothing is deleted, see "Unsaved work and the log of deletes" below),
   `unity {sandbox: "lothdesktop/sb1", action}` (status, start, stop, restart, log), `start_agent {sandbox:
   "lothdesktop/sb1", prompt, ...}`, `switch_branch {sandbox: "lothdesktop/sb1", branch}` (refused while its editor
   runs: stop it first, or Unity stops on "The open scene(s) have been modified externally"; and while another agent
@@ -2280,6 +2281,34 @@ writable to every worker.
 on `switch` and `unity`, and the daemon's `sandboxes` snapshots, `sandbox_result` and `sandbox_event` (the disk guard,
 an idle editor stopped). A protocol-4 daemon would ignore the `sandbox` field and act on the main clone, so the
 portal never sends it one: it says the daemon is being redeployed.
+
+### Unsaved work and the log of deletes (w11600)
+
+No delete of a sandbox, a light agent folder or a worker's temp folder takes work that is saved nowhere else. When a look
+fails, times out or cannot run, the folder stays. A project's own daemon runs the same code as the main portal's.
+
+- **A game sandbox** (`SandboxPool.remove`): uncommitted and new files are committed to its branch and pushed by the save
+  that every release uses (`server/saveWork.ts`), then it is looked at again. Branches and stashes stay in the main clone.
+  Files git ignores and nothing makes again (screenshots, captures, attachments; three used sandboxes on m5 had 99 to 131
+  entries each) go into no commit: they are moved to `<root>/backups/sandbox-files/<sandbox>-<time>/`
+  (`<root>/tmp-daemon/sandbox-files/` where runs are fenced). Nothing deletes that folder by itself.
+  The delete is refused, naming what is left, when the save or the move fails, the sandbox is on no branch, a git
+  repository inside it is not ignored, or a look fails.
+- **Delete it anyway**: `lose_words` on `delete_sandbox` takes a person's own words, quoted, from a message they wrote in
+  the last 72 hours to the dispatcher or (with `work_id`) to their own orchestrator: "delete slot5 and lose these files".
+  They must name the sandbox. An agent alone cannot use it, and a question or a "don't" does not pass
+  (`Orchestrators.loseWordsProblem`). What a worker unknown to the portal left (w11563) is kept even then.
+- **A light agent folder** (`LightFolders.remove`): refused for uncommitted, new or unpushed work, stashes, and files outside
+  a repository, with `folderSaves` on or off.
+- **A removed worker's temp folder**: kept while a repository in it holds unsaved work, a program runs in it or stale output
+  is on dry-run. A worker that said DONE itself, with its requests closed, is still erased unchecked (w11194).
+
+Each says so once in the computer's `logs/daemon.log`; a folder that stays says it once for each reason:
+
+```
+folder deleted: <path>; whose: <worker or sandbox>; asked by: <who>; checked: <what was found>; last commit: <sha> on <branch>, held by <remote branch> (w11600)
+folder kept: <path>; whose: <worker or sandbox>; asked by: <who>; why: <reason> (w11600)
+```
 
 ### Slot repos (w5614)
 
