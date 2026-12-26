@@ -25,6 +25,8 @@ export interface PauseTimerState {
 export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   // ---- Keep while paused: portal link, tray, pause/unpause, supervisor health, self-update ----
   parentReport: 'keep',
+  // What the other daemon on this root keeps its hands off; once it is old, that one stops judging at all (w11545).
+  writeSharedRootFacts: 'keep',
   trayState: 'keep',
   bootAnchor: 'keep',
   offerSelfUpdate: 'keep',

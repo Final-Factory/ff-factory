@@ -67,7 +67,7 @@ import {
   type PoolEntry,
   type TextRead,
 } from './work.ts';
-import { autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
+import { POLICY_KINDS, autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
 import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
@@ -6370,7 +6370,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // ffintake builds every crash or hang diagnosis's title from its kind, version and platform alone ("Crash report
       // (1.0.0.9, WindowsPlayer)"), so for the crash-fix policy a similar title says nothing: only a shared key (the same
       // report, PR or branch) holds it (w1827); crashPeers puts the look-alikes' findings before the dispatcher instead.
-      if (w.triage?.class === 'ffbox-crash' && titleOnly(o)) return false;
+      // A crash Max passed on from a thread (w11574) has a title in words, which does say something.
+      if (w.triage?.class === 'ffbox-crash' && !w.source?.threadId && titleOnly(o)) return false;
       if (o.kind === 'work') {
         const other = this.store.work.get(o.ref);
         const live = other?.status === 'merged' && other.mergedInto ? this.store.work.get(other.mergedInto) : other;
@@ -6942,6 +6943,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * the trunk's own runs while it merges. Merging itself is never held or slowed.
    */
   private startMassMerge(input: { repo?: string; prs?: number[]; request?: string; why?: string }, who: string, all: { h: CiHold; w?: WorkItem }[]): string {
+    if (this.ciElsewhere) throw new Error(`a mass merge starts where the repository's CI is looked after: ${this.ciElsewhere}`);
     const c = repoCi(input.repo);
     if (!c) throw new Error(`repo: a mass merge needs a repo whose CI FF Factory knows (${['Final-Factory/ffu', 'Final-Factory/FinalFactory'].join(', ')})${input.repo ? `; not "${input.repo}"` : ''}`);
     if (!input.why?.trim()) throw new Error("why: the operator's words that called for the mass merge");
@@ -7041,6 +7043,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const refs = w ? gatesOf(w).filter((g) => (g.kind === 'ci' || g.kind === 'pr') && !g.ciHold && repoOfRef(g.ref) === h.repo.toLowerCase()).map((g) => numOfRef(g.ref!)) : [];
     return [...new Set([...h.prs, ...refs.filter((n): n is number => n !== undefined)])];
   }
+
+  /** w11565: why this portal looks after no repository's CI (another portal does), so a mass merge here would never end; undefined where it does. */
+  ciElsewhere?: string;
 
   /** w9702: the CI queue's listing for ci_hold (set by the portal once its queue watch exists). */
   ciQueueListing?: () => string;
@@ -9877,6 +9882,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
   }
 
+  /**
+   * w11565: FF Factory is about to merge this gate's pull request: recorded on the gate, and on disk before this resolves,
+   * so a portal killed before it reads GitHub's answer knows the merge as its own (ffu#3585, 2026-12-26: merged at 03:59:03Z
+   * as the cell was killed for memory; its next start said "FF Factory did not merge it" and dropped the worker's report).
+   * False: the gate is gone or its head moved, and the merge must not go on.
+   */
+  async mergeBegun(id: string, gate: WorkBlocker): Promise<boolean> {
+    const live = () => {
+      const w = this.store.work.get(id);
+      const m = w?.status === 'blocked' ? gatesOf(w).find((x) => sameGate(x, gate) && x.mergeOnGreen)?.mergeOnGreen : undefined;
+      return w && m && m.head === head ? { w, m } : undefined;
+    };
+    const head = gate.mergeOnGreen?.head;
+    const l = head ? live() : undefined;
+    if (!l || !head) return false;
+    if (l.m.merging?.head === head) return true;
+    l.m.merging = { head, at: this.now().toISOString() };
+    this.store.putWork(l.w);
+    // A disk that does not answer holds no merge up: what is lost is only the record of an interrupted one.
+    if (!(await this.store.workSaved())) console.warn(`ledger: ${id}: the record that ${gate.ref} is being merged is not on disk yet; merging all the same (w11565)`);
+    return !!live();
+  }
+
   mergedOnGreen(id: string, why: string, only?: WorkBlocker) {
     const w = this.store.work.get(id);
     if (!w || w.status !== 'blocked' || !w.blocked) return;
@@ -11762,6 +11790,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const inFlight = this.blockingOverlaps(w)[0];
     // Lothsahn's rule (2026-09-29): what is not an obvious bug, nor a reviewer's own request, waits for a reviewer.
+    // An ordinary bug's rule comes with allowed: false (intakeRules.ts stopsOnly, w11574).
     const why = f.approved
       ? undefined
       : f.triage.class === 'needs-human'
@@ -11769,11 +11798,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         : autoApproveProblem(
             this.store.work.values(),
             f.autoApprove,
-            f.kinds,
+            ownApprovalCount(f.triage.class) ? POLICY_KINDS : f.kinds,
             now.getTime(),
             inFlight ? `${inFlight.ref} "${clip(inFlight.title, 60)}"` : undefined,
             // The desync PR policy's and the crash-fix policy's daily counts are their own, apart from the source's
-            // auto-approve and each other's (w358, w1827).
+            // auto-approve and each other's (w358, w1827), and one count whichever source they came from (w11574).
             (x) => ownApprovalCount(x.triage?.class) === ownApprovalCount(f.triage.class),
           );
     w.approval = why ? { state: 'pending', why } : { state: 'approved', by: f.approved && f.approvedBy ? asRequester(f.approvedBy) : 'auto', at: now.toISOString() };

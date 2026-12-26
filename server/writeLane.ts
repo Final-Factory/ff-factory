@@ -479,3 +479,8 @@ export function linesNow(file: string): string | undefined {
 export function readTextNow(file: string): string {
   return fileWrites.pending(file)?.whole ?? fs.readFileSync(file, 'utf8');
 }
+
+/** readTextNow, a file read off the main thread (w11167). */
+export async function readTextLater(file: string): Promise<string> {
+  return fileWrites.pending(file)?.whole ?? (await fs.promises.readFile(file, 'utf8'));
+}

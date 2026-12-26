@@ -80,6 +80,9 @@ const { internals } = await import('../../../server/index.ts');
 
 http
   .createServer((req, res) => {
+    // One connection a request: a reused one that this server closes as idle (5 s) under the next request, as when the
+    // portal in this process held the event loop past it, reset link-e2e's POST (run 51921316611; server/httpKeepAlive.ts).
+    res.setHeader('connection', 'close');
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', async () => {

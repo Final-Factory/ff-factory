@@ -61,6 +61,7 @@ export const FEATURE_KEYS = [
   'testReposAsideMode',
   'childFenceMode',
   'childGithubMode',
+  'projectsWithoutSocketFence',
   'closedTempPackMode',
   'unusedSeedMode',
   'idleSlotCacheFloorMode',

@@ -507,12 +507,20 @@ export function machineGlance(m: Machine, sessions: SessionInfo[], now: number, 
   return g.label === 'Idle' || g.label === 'No agents' ? { ...g, tone: 'green', label: 'Online' } : g;
 }
 
+/** What to say while FFBox is not online: "not known" when the project's portal it is linked to does not say (w11558). */
+export const providerOffWord = (p: Provider): string => (p.home?.state === 'unknown' ? 'not known' : 'offline');
+
 /**
  * FFBox at a glance: switched off, waiting for its connector, offline, updates failing (a checkout its self-updater
  * cannot update, or an updater that has stopped running: shared/updaterHealth.ts), or online with its free slots.
  */
 export function providerGlance(p: Provider, now: number): Glance {
-  if (p.movedTo) return { tone: 'grey', label: `Moved to ${p.movedTo}`, attention: 0 };
+  if (p.home) {
+    const where = `in ${p.home.name}'s portal`;
+    if (p.home.state === 'unknown') return { tone: 'grey', label: 'Not known', detail: `${p.home.name}'s portal does not say`, attention: 0 };
+    const seen = p.lastSeen ? `seen ${fmtRelative(p.lastSeen, now)}` : 'never connected';
+    return { tone: p.home.state === 'online' ? 'green' : 'red', label: p.home.state === 'online' ? 'Online' : 'Offline', detail: `${where}, ${seen}`, attention: 0 };
+  }
   if (!p.enabled) return { tone: 'grey', label: 'Switched off', attention: 0 };
   if (!p.tokenSet) return { tone: 'amber', label: 'No connector token', detail: p.tokenProblem, attention: 0 };
   if (!p.online) return { tone: p.lastSeen ? 'red' : 'grey', label: p.lastSeen ? 'Connector offline' : 'Waiting for the connector', detail: p.lastSeen ? `seen ${fmtRelative(p.lastSeen, now)}` : undefined, attention: 0 };

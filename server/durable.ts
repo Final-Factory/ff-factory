@@ -344,7 +344,13 @@ export const checkObject: Check = (v) => (isObject(v) ? undefined : 'not a JSON 
 export const checkArray: Check = (v) => (Array.isArray(v) ? undefined : 'not a JSON list');
 export const checkStringMap: Check = (v) => (isObject(v) && Object.values(v).every((x) => typeof x === 'string') ? undefined : 'not a map of strings');
 
-type Read = { ok: true; value: unknown; text: string; missing?: undefined } | { ok: false; problem: string; missing?: boolean };
+type Read = { ok: true; value: unknown; text: string; missing?: undefined } | { ok: false; problem: string; missing?: boolean; locked?: boolean };
+
+/** Errors of a file held by another program, or of a computer short of something; any other (EIO: a bad sector) is damage. */
+const HELD = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM']);
+
+/** The file is there and could not be read now (a lock, its access): nothing says that it is damaged. */
+export class UnreadableNow extends Error {}
 
 function readCandidate(p: string, check: Check | undefined): Read {
   let buf: Buffer;
@@ -352,7 +358,7 @@ function readCandidate(p: string, check: Check | undefined): Read {
     buf = retrySync(() => fs.readFileSync(p), 4, 100);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})` };
+    return code === 'ENOENT' ? { ok: false, problem: 'missing', missing: true } : { ok: false, problem: `unreadable (${code ?? (e as Error).message})`, locked: HELD.has(code ?? '') };
   }
   if (!buf.length) return { ok: false, problem: 'empty (0 bytes)' };
   if (!buf.some((b) => b !== 0)) return { ok: false, problem: `all zero bytes (${buf.length} bytes)` };
@@ -394,8 +400,10 @@ const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date
  * is normal. Every recovery is logged loudly and kept in dataRecoveries for the restart summary.
  * Returns undefined when there is no file at all (a first start) or when nothing good is left (then it starts empty,
  * and the recovery says so).
+ * `strict` (w11545): one that is there and cannot be read now throws UnreadableNow and stays where it is, for the caller to
+ * try again: an older version is only for a damaged one.
  */
-export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean } = {}): T | undefined {
+export function readJsonDurable<T>(file: string, o: { check?: Check; generations?: number; extra?: string[]; mode?: number; inPlace?: boolean; strict?: boolean } = {}): T | undefined {
   // w11167: what this process asked to save is what it loads, on disk already or not.
   const asked = fileWrites.pending(file)?.whole;
   if (asked) {
@@ -405,6 +413,7 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   if (fileWrites.busy(file)) fileWrites.settleFileSync(file);
   const first = readCandidate(file, o.check);
   if (first.ok) return first.value as T;
+  if (o.strict && first.locked) throw new UnreadableNow(`${path.basename(file)} is ${first.problem}`);
   const candidates = [...Array.from({ length: o.generations ?? DEFAULT_GENERATIONS }, (_, i) => generationPath(file, i + 1)), ...(o.extra ?? [])];
   if (first.missing && !candidates.some((c) => fs.existsSync(c))) return undefined;
 
@@ -414,6 +423,7 @@ export function readJsonDurable<T>(file: string, o: { check?: Check; generations
   for (const c of candidates) {
     const r = readCandidate(c, o.check);
     if (r.missing) continue;
+    if (!r.ok && o.strict && r.locked) throw new UnreadableNow(`${path.basename(c)} is ${r.problem}`);
     if (!r.ok) {
       const to = moveAside(c);
       skipped.push(`${path.basename(c)} ${r.problem}${to ? ` (kept as ${path.basename(to)})` : ''}`);
@@ -599,6 +609,8 @@ export class SnapshotFile {
   private failures = 0;
   /** changedNow: the next write starts without waiting (w2044). */
   private urgent = false;
+  /** savedNow's callers, woken after each write. */
+  private waiting: (() => void)[] = [];
   /** The last background write, for tests and shutdown. */
   private inFlight: Promise<void> = Promise.resolve();
   readonly file: string;
@@ -635,6 +647,26 @@ export class SnapshotFile {
     this.schedule();
   }
 
+  /**
+   * changedNow, and resolves once the snapshot as it is now is on disk: true, or false when that write failed (it is retried in
+   * the background). For a caller whose next step must not come before the save, off the main thread (w11167).
+   */
+  async savedNow(): Promise<boolean> {
+    const before = this.version;
+    this.changedNow();
+    while (this.committed <= before) {
+      if (!this.dirty && !this.writing) return false; // its folder is gone
+      if (this.version > before && !this.writing) return false;
+      this.timer?.ref();
+      await new Promise<void>((r) => this.waiting.push(r));
+    }
+    return true;
+  }
+
+  private wake() {
+    for (const r of this.waiting.splice(0)) r();
+  }
+
   get pending() {
     return this.dirty || this.writing;
   }
@@ -668,6 +700,7 @@ export class SnapshotFile {
     } finally {
       this.writing = false;
       this.schedule();
+      this.wake();
     }
   }
 
@@ -696,6 +729,7 @@ export class SnapshotFile {
       this.failed(e, !fs.existsSync(path.dirname(this.file)));
       this.schedule();
     }
+    this.wake();
   }
 
   /** Resolves once no background write is running or due (tests). */

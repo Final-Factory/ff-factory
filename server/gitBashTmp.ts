@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { bareEnv } from '../machine/maxEventsFence.ts';
 import { run, type RunResult } from './proc.ts';
 
 export interface GitBashTmpDeps {
@@ -30,7 +31,7 @@ export const realGitBashTmpDeps = (): GitBashTmpDeps => ({
   env: process.env,
   exists: (p) => fs.existsSync(p),
   mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
-  run: (cmd, args) => run(cmd, args, { timeoutMs: 15_000 }),
+  run: (cmd, args) => run(cmd, args, { timeoutMs: 15_000, env: bareEnv() }), // w11555: a Git the workers write gets no token
 });
 
 /** Where Git for Windows' cygpath.exe may be: the Git that Claude Code uses, every Git on PATH, the default install. */
