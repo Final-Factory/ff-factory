@@ -97,7 +97,9 @@ import { editorOfNoProject } from '../server/staleLock.ts';
 import { TRIM_DEFAULTS, projectOpen, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
-import { isLightId, LightFolders } from './lightFolders.ts';
+import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
+import { DeleteLog, lastCommits } from './deleteLog.ts';
+import { splitFolderState } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
@@ -3485,6 +3487,8 @@ export class Daemon {
         liveAgents: (id) => this.liveIn(id),
         // w5614: while the store lock holds, a new sandbox is a slot repo whatever slot_repos says (a worktree's git data is in the store).
         storeLocked: () => this.storeLockMemo?.locked === true,
+        // w11600: where runs are fenced, no run reads another's files there (w11561).
+        ...(cfg.root ? { keepFiles: () => path.join(path.dirname(fencesAll(cfg) ? closedPackStore(cfg.root!) : packStore(cfg.root!)), 'sandbox-files') } : {}),
         // w7744: slot repos' fetches no longer move the store's refs: the store fetches origin itself and warns when it cannot.
         storeFetchMs: STORE_FETCH_MS,
         checkoutPin: () => this.checkoutPinMode(),
@@ -4454,6 +4458,7 @@ export class Daemon {
       ],
       home: HOME,
       borrowers: this.borrowers,
+      deleting: (it) => this.passDeletes(it),
       ...(this.unlock ? { unlock: this.unlock } : {}),
       openWhole: (dir) => this.openWhole(dir),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
@@ -4466,6 +4471,15 @@ export class Daemon {
         return why ? [{ path: s.path, why }] : [];
       }),
     };
+  }
+
+  /** w11600: the log line of a worker's whole temp folder that a clean-up pass deletes; what to call once it is gone. */
+  private async passDeletes(it: CleanupItem): Promise<(() => void) | undefined> {
+    const of = workerFolderOf(it.path, this.agentTempRoots());
+    if (!of || of.rest || it.members) return undefined;
+    const last = await lastCommits(it.path);
+    const checked = it.saidDone ? 'nothing: its worker said DONE itself and its requests are closed (w11194)' : `the clean-up's checks for a worker's folder: ${it.why}`;
+    return () => this.deleteLog.deleted({ path: of.dir, whose: of.id, by: `the clean-up pass (${it.rule})`, checked, last });
   }
 
   /**
@@ -4630,6 +4644,62 @@ export class Daemon {
     if (running || this.liveIn(sandbox)) return running;
     const who = this.workersOf.unknown(sandbox);
     return who && `it may be the work of ${who}`;
+  }
+
+  private readonly deleteLog = new DeleteLog((line) => log(line));
+
+  /** w11600: a sandbox's or a light folder's place, whose it is and who asked for its delete, for the log: read before the delete, since the notes of who was there go with it. */
+  private deleteFacts(msg: Extract<ToDaemon, { type: 'sandbox'; op: 'delete' }>): { path: string; whose?: string; by: string } {
+    const light = isLightId(msg.sandbox);
+    const dir = (light ? this.light.pathOf(msg.sandbox) : this.pool.list().find((s) => s.id === msg.sandbox)?.path) ?? msg.sandbox;
+    const by = msg.by ?? (!light ? 'the portal' : msg.force === true ? 'a person, through the portal' : msg.retire === true ? "the portal, for this machine's light folder limit" : "the portal's clean-up of finished workers' folders");
+    return { path: dir, whose: workersNoted(dir)?.join(', '), by };
+  }
+
+  /**
+   * w11600: the temp folder of a worker the portal removed: erased unlooked at only when its worker said DONE itself and its requests
+   * closed (w11194, `erase`), else kept while a repository in it holds work saved nowhere else, while that could not be looked
+   * at, or while a program works in one. Files outside repositories do not hold it, as for every closed worker (w11545): the line counts them.
+   */
+  /** What reads the repositories in a removed worker's temp folder; a test names another. */
+  private tempGit: GitRun | undefined;
+
+  private async removeSessionTemp(id: string, temp: string, erase: boolean, by: string): Promise<void> {
+    const f = { path: temp, whose: id, by };
+    const kept = (why: string) => this.deleteLog.kept({ ...f, why });
+    try {
+      if (!fs.existsSync(temp)) return;
+      if (this.workerTempsKept()) return kept('the clean-up of stale output is on dry-run, which keeps every worker\'s temp folder');
+      const last = await lastCommits(temp, this.tempGit);
+      let checked = 'nothing: its worker said DONE itself and its requests are closed (w11194)';
+      if (!erase) {
+        const scan = scanRepos(temp);
+        if (scan.repos.length || scan.unsure.length) {
+          // The worker was stopped a moment ago: what it started gets some seconds to end.
+          let user = await this.folderUser(temp);
+          for (let n = 0; user && n < 5; n++) {
+            await new Promise((r) => setTimeout(r, 2000));
+            user = await this.folderUser(temp);
+          }
+          if (user) return kept(`a program works in it: ${user}`);
+        }
+        const { loose, hidden, unread } = await looseFiles(temp, scan.repos, 1000);
+        const inner = hidden.map((h) => path.join(temp, h));
+        const unsaved = [...(await unsavedWork(temp, this.tempGit)), ...(inner.length ? await unsavedWork(temp, this.tempGit, undefined, false, undefined, inner) : [])];
+        if (hidden.length >= 1000) unsaved.push('more repositories inside others than one look reads');
+        if (unread) unsaved.push('part of it could not be read');
+        if (unsaved.length) return kept(`it holds work saved nowhere else (${unsaved.join('; ')})`);
+        checked = `nothing unsaved in its ${scan.repos.length + inner.length} git repositories; files outside them, which do not hold a removed worker's temp folder: ${loose.length ? `${loose.slice(0, 5).join(', ')}${loose.length > 5 ? ` and ${loose.length - 5} more` : ''}` : 'none'}`;
+      }
+      // Its place is looked at again: the checks took time (w11566).
+      const out = linkedProblem(temp, path.dirname(temp));
+      if (out) return kept(out);
+      await (workersReach(temp) ? removeTree(temp) : fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 2 }));
+      if (fs.existsSync(temp)) return kept(`its delete left part of it (${checked})`);
+      this.deleteLog.deleted({ ...f, checked, last });
+    } catch (e) {
+      kept(`it could not be checked or deleted: ${(e as Error).message}`);
+    }
   }
 
   /** w11563: `op` on a game sandbox, unless a worker this portal does not know runs there or left something unsaved. `idle`: no agent may run there either. */
@@ -12035,10 +12105,13 @@ export class Daemon {
         // An older portal's ask for the main clone's git status: none is sent (w536).
         return;
       case 'sandbox': {
+        const facts = msg.op === 'delete' ? this.deleteFacts(msg) : undefined;
+        const report = (r: { checked: string; last: string }) => void (facts && this.deleteLog.deleted({ ...facts, ...r }));
         const reply = (p: Promise<string>) =>
           void p.then(
             (text) => this.send({ type: 'sandbox_result', id: msg.id, ok: true, text }),
             (err) => {
+              if (facts && fs.existsSync(facts.path)) this.deleteLog.kept({ ...facts, why: splitFolderState((err as Error).message).why });
               const e = err as Error & { looseFiles?: import('../server/machineProtocol.ts').LooseFileHash[]; onlyLoose?: boolean };
               this.send({ type: 'sandbox_result', id: msg.id, ok: false, text: e.message, ...(e.looseFiles?.length ? { looseFiles: e.looseFiles } : {}), ...(e.onlyLoose ? { onlyLoose: true } : {}) });
             },
@@ -12076,10 +12149,20 @@ export class Daemon {
                   ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}),
                   ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}),
                 };
+            const checked = 'force' in given && given.force
+              ? 'nothing: a forced delete'
+              : 'saved' in given && !given.retire
+                ? 'nothing unsaved in it, or it was still in the state its worker cleared as saved or not needed'
+                : `nothing unsaved in it: its repositories and the files outside them${given.retire ? ', its worker waiting' : ''}`;
             reply(this.workersOf.alone(msg.sandbox, async () => {
               const runs = this.workersOf.running(msg.sandbox);
               if (runs) throw new Error(`light folder ${msg.sandbox}: ${runs}`);
-              return this.light.remove(msg.sandbox, { ...given, busy: () => this.lightBusy(msg.sandbox, since) });
+              const at = this.light.pathOf(msg.sandbox);
+              const there = !!at && fs.existsSync(at);
+              const last = there ? await lastCommits(at) : '';
+              const text = await this.light.remove(msg.sandbox, { ...given, busy: () => this.lightBusy(msg.sandbox, since) });
+              if (there && !fs.existsSync(at)) report({ checked, last });
+              return text;
             }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
@@ -12099,7 +12182,7 @@ export class Daemon {
           reply(this.pool.create({ id: msg.sandbox, branch: msg.branch, base: msg.base, seedLibrary: msg.seedLibrary, startUnity: msg.startUnity }).then((s) => (this.workersOf.made(s.path), s)).then((s) => `Creating sandbox ${s.id} on branch ${s.branch} from ${s.base} at ${s.path}.`));
         } else if (msg.op === 'delete') {
           const live = this.liveIn(msg.sandbox);
-          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : this.unlessKept(msg.sandbox, () => this.pool.remove(msg.sandbox, msg.deleteBranch), { gone: true, idle: true }));
+          reply(live ? Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)) : this.unlessKept(msg.sandbox, () => this.pool.remove(msg.sandbox, msg.deleteBranch, { lose: msg.lose === true, env: this.netEnv(msg.githubToken), holdPush: msg.holdPush, report }), { gone: true, idle: true }));
         } else if (msg.op === 'log') reply(Promise.resolve().then(() => this.pool.log(msg.sandbox, msg.lines)));
         else if (msg.op === 'adopt') reply(this.pool.adopt({ id: msg.sandbox, path: msg.path, branch: msg.branch, base: msg.base, createdAt: msg.createdAt, logPath: msg.logPath }));
         else if (msg.op === 'release') {
@@ -12195,6 +12278,7 @@ export class Daemon {
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
         if (msg.split) this.partKnown.add(msg.sessionId);
+        const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         this.strangers.delete(msg.sessionId);
         if (!this.partKnown.has(msg.sessionId)) this.removedHere.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
@@ -12205,7 +12289,12 @@ export class Daemon {
         // Its own GitHub App tokens file goes too (w5547).
         const own = sessionTokensDir(ghAppPaths(appDirOfConfig(this.cfg)).sessions, msg.sessionId);
         if (own) fs.rmSync(own, { recursive: true, force: true });
-        if (!known) return;
+        const by = msg.by ?? 'the portal, which removed the worker';
+        if (!known) {
+          const at = this.sessionTemp(msg.sessionId);
+          if (fs.existsSync(at)) this.deleteLog.kept({ path: at, whose: msg.sessionId, by, why: 'its worker is not known to this portal, or has requests in another one (w11545)' });
+          return;
+        }
         // Its own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene"), unless it became Git Bash's /tmp (w603).
         // /tmp is looked up again first: it moves to the first bash's TMP whenever the user's MSYS processes all ended, and a
         // value up to 5 minutes old removed a folder that had just become /tmp (w3559: every bash on LothDesktop, ffu's CI
@@ -12213,15 +12302,13 @@ export class Daemon {
         const temp = this.sessionTemp(msg.sessionId);
         const out = linkedProblem(temp, path.dirname(temp));
         if (out) {
-          log(`the temp folder of ${msg.sessionId} was not deleted: ${out} (w11566)`);
+          this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: `${out} (w11566)` });
           return;
         }
         const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
         void this.ensureBashTmp()
           .catch(() => undefined)
-          .then(() => {
-            if (!this.bashTmp || !same(this.bashTmp, temp)) return workersReach(temp) ? removeTree(temp).then(() => undefined) : fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 2 });
-          })
+          .then(() => (this.bashTmp && same(this.bashTmp, temp) ? this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" }) : this.removeSessionTemp(msg.sessionId, temp, erase, by)))
           .catch(() => undefined);
         return;
       }

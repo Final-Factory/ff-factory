@@ -4173,7 +4173,7 @@ route('DELETE', '/api/sessions/([\\w-]+)', async (req, [id]) => {
   if (s.info.kind === 'standing') throw new HttpError(400, "this is a standing agent's conversation; delete the agent instead");
   if (s.info.kind === 'ops') throw new HttpError(400, 'the orchestration worker is fixed: stop it instead (its conversation stays)');
   mayAct(req, s.info);
-  sessions.remove(id);
+  sessions.remove(id, `${requesterOf(req).displayName}, from the dashboard`);
   return {};
 });
 

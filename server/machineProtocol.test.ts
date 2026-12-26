@@ -360,7 +360,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a daemon that fences its runs adopts no such host.
 // w11579 (no bump): `rootFence`, optional, in LaunchSpec (daemon to its own agent host only). A daemon drops one a portal sends
 // (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a project's daemon then stops that host and starts it anew.
-const DECIDED = { protocol: 9, fingerprint: 'fe7ee2c64730e098' };
+// w11600 (no bump): `by?` on `remove` and on `sandbox` delete, and `lose?`, `githubToken?`, `holdPush?` on that delete (portal to daemon,
+// all optional). An older daemon ignores them and deletes as before, with no log line; an older portal omits them: this daemon then says
+// "the portal" asked, and saves with the computer's own git login.
+const DECIDED = { protocol: 9, fingerprint: 'f6e5b9ab92b6d9a1' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
