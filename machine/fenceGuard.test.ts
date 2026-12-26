@@ -146,6 +146,7 @@ test('with no fence to be had nothing is changed where the runs write; without a
 test('a file opened for writing in a run folder is held open inside the fence', async (t) => {
   const f = fenced(t);
   if ('skip' in f) return t.skip(f.skip);
+  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction'); // Windows lets no Low process make one
   const undo = guardFiles();
   t.after(() => (setGitLauncher(undefined), undo()));
   setGitLauncher(() => f.launch);
@@ -172,7 +173,6 @@ test('a file opened for writing in a run folder is held open inside the fence', 
   // Through a link a run put there: nothing outside is opened or made.
   const mine = path.join(f.outside, 'mine');
   fs.writeFileSync(mine, 'mine');
-  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction');
   for (const [name, flags] of [['mine', 'r+'], ['mine', 'w'], ['new', 'w'], ['new', 'a']] as const) assert.match(await later(fs.promises.open(path.join(f.inside, 'way', name), flags)), /^E(PERM|ACCES)$/);
   assert.equal(fs.readFileSync(mine, 'utf8'), 'mine');
   assert.ok(!lies(path.join(f.outside, 'new')));
@@ -181,6 +181,7 @@ test('a file opened for writing in a run folder is held open inside the fence', 
 test('masking a transcript, cutting one and the pinned writes change the run file and nothing through its link', async (t) => {
   const f = fenced(t);
   if ('skip' in f) return t.skip(f.skip);
+  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction'); // Windows lets no Low process make one
   const undo = guardFiles();
   t.after(() => (setGitLauncher(undefined), undo()));
   setGitLauncher(() => f.launch);
@@ -192,7 +193,6 @@ test('masking a transcript, cutting one and the pinned writes change the run fil
   for (const p of [said, theirs]) fs.writeFileSync(p, line + line);
   assert.equal((await scrubInPlace(said, m)).count, 2);
   assert.equal(fs.readFileSync(said, 'utf8'), (line + line).replaceAll(secret, inPlaceMask(secret.length).toString()));
-  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction');
   assert.match(await later(scrubInPlace(path.join(f.inside, 'way', 'theirs.jsonl'), m)), /^E(PERM|ACCES)$/);
   assert.equal(fs.readFileSync(theirs, 'utf8'), line + line);
 

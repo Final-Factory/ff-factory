@@ -19,10 +19,11 @@ export const launchOf = (f: ChildGitFence): GitLaunch => {
 };
 export const F: WorkerFence = { kind: 'seatbelt', root: '/r', home: '/h', darwinTemp: '/t', darwinCache: '/c' };
 
+export const ELEVATED = 'this elevated token passes integrity labels';
 export const win = process.platform === 'win32';
 /** A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here. */
 export function fenced(t: { after(fn: () => void): void }): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
-  const dir = fs.realpathSync.native(tmpDir('w11555-', t));
+  const dir = fs.realpathSync.native(win ? tmpDir('w11555-') : tmpDir('w11555-', t));
   const root = path.join(dir, 'root');
   const inside = path.join(root, 'sandboxes');
   const outside = path.join(dir, 'outside');
@@ -43,5 +44,13 @@ export function fenced(t: { after(fn: () => void): void }): { skip: string } | {
       if (r.status !== 0) return { skip: `icacls: ${r.stderr}` };
     }
   } else return { skip: `${process.platform} has no fence` };
-  return { inside, outside, launch: launchOf(f) };
+  const launch = launchOf(f);
+  if (win) {
+    // A GitHub runner's elevated token holds SeRestorePrivilege, with which node's file calls pass every label
+    // (server/lowRunTest.ts). childFenceWin.test.ts runs these tests there again as a signed-in person's daemon runs.
+    const probe = path.join(outside, 'probe');
+    spawnSync(launch.cmd, [...launch.pre, process.execPath, '-e', 'fs.writeFileSync(process.argv[1], "x")', probe], { env: { ...process.env, ...launch.env }, windowsHide: true });
+    if (fs.existsSync(probe)) return { skip: ELEVATED };
+  }
+  return { inside, outside, launch };
 }

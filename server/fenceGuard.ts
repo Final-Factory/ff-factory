@@ -220,7 +220,10 @@ function settle(fn: string, at: string, a: Answer): unknown {
     return undefined;
   }
   if (fn === 'mkdtemp' && a.v.startsWith(at) && !/[\\/]/.test(a.v.slice(at.length)) && a.v.length > at.length) return a.v;
-  if (fn === 'mkdir') return path.resolve(at) === path.resolve(a.v) || path.resolve(at).startsWith(path.resolve(a.v) + path.sep) ? a.v : undefined;
+  if (fn === 'mkdir') {
+    const first = a.v.replace(/^\\\\\?\\(?!UNC\\)/i, ''); // Windows' long form of the path, as node there answers it
+    return path.resolve(at) === path.resolve(first) || path.resolve(at).startsWith(path.resolve(first) + path.sep) ? first : undefined;
+  }
   throw eperm(fn, at, 'the worker fence answered with another path');
 }
 
@@ -546,6 +549,8 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
   return (undo = () => {
     for (const [on, name, plain] of was) on[name] = plain;
     syncBuiltinESMExports();
+    if (lane && !lane.gone) retire(lane);
+    lane = undefined;
     undo = undefined;
   });
 }

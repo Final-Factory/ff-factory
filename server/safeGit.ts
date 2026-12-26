@@ -1109,6 +1109,9 @@ const SECRET_NAME = /^FF_DAEMON_(?:TOKEN|RPC)$|(?:^|_)(?:pass|passwd|password|pa
 const PLAIN_ENV = /^(?:PATH|PATHEXT|HOME|USER|LOGNAME|USERNAME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|OS|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|SHELL|LANG|LANGUAGE|LC_.*|TZ|TMPDIR|TMP|TEMP)$/i;
 const plainEnv = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([k]) => PLAIN_ENV.test(k)));
 
+/** Node hands NODE_V8_COVERAGE to every child whose environment lacks it; inside the fence its folder cannot be written. */
+const NO_COVERAGE = (): Env => (process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: '' } : {});
+
 /** The program and arguments that start a fenced call: `args` when the runner changed them, `bin` when it has its own git. */
 export function gitStart(f: Pick<Fenced, 'args' | 'launch'>, args: string[] = f.args, bin?: string): { cmd: string; args: string[] } {
   const l = f.launch;
@@ -1124,7 +1127,7 @@ export function launchedProgram(cmd: string, args: string[], env: Env = process.
   const l = gitLauncher?.();
   if (!l) return undefined;
   if ('refuse' in l) throw new Error(l.refuse);
-  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...l.env } };
+  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...NO_COVERAGE(), ...l.env } };
 }
 
 /** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */
@@ -1132,7 +1135,7 @@ function launchOf(env: Env): { launch?: GitLaunch; env: Env } | Fenced {
   const l = gitLauncher?.();
   if (!l) return { env };
   if ('refuse' in l) return { args: [`--${l.refuse.replace(/\s+/g, '-')}`], env: withConfigFirst(env, FIXED_GIT_CONFIG), refused: l.refuse };
-  return { launch: l, env: { ...withoutCredentials(env), ...l.env } };
+  return { launch: l, env: { ...withoutCredentials(env), ...NO_COVERAGE(), ...l.env } };
 }
 
 function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {

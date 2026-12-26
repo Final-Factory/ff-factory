@@ -57,6 +57,7 @@ const NOT_GIT: Record<string, string> = {
   'server/fsLink.ts|p.cmd': "node (process.execPath) running PINNED_CHILD, this file's own script, inside the worker fence when a project's runs write the folder (pinnedOps, w11555)",
   'machine/fencedTestKit.ts|LOCK_PYTHON': 'tests only: python3 asking the kernel for its Landlock version (ff-landlock.py --abi, w11555)',
   'machine/fencedTestKit.ts|SANDBOX_EXEC': 'tests only: sandbox-exec running /usr/bin/true, to see whether it can (w11555)',
+  'machine/fencedTestKit.ts|launch.cmd': 'tests only: node inside the worker fence, to see whether this token passes integrity labels on Windows (w11555)',
   'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
   'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
   'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",

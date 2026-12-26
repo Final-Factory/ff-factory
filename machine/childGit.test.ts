@@ -60,7 +60,7 @@ test('Linux before 7.1 starts no fenced project run, unless this computer accept
   assert.equal(at(0, undefined, 'win32'), undefined);
 });
 
-const env = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' });
+const env = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_CONFIG_GLOBAL: path.join(os.tmpdir(), 'no-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' });
 /** Every way this repo starts git, each answering its exit code and what it printed. */
 const WAYS: Record<string, (args: string[], cwd: string) => Promise<{ code: number | null; out: string }>> = {
   gitExecFileSync: async (args, cwd) => {
@@ -188,10 +188,6 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   fs.writeFileSync(src, 'copied');
   t.after(() => setGitLauncher(undefined));
   setGitLauncher(() => launch);
-  if (win && fencedTry(() => fencedFilesSync([{ op: 'file', path: path.join(link, 'probe'), data: 'x' }]))) {
-    // A GitHub runner's elevated token holds SeRestorePrivilege, with which node's file calls pass every label (server/lowRunTest.ts).
-    return t.skip('this elevated token passes integrity labels');
-  }
   // Where the run may write, it is done.
   const good = path.join(inside, 'a', 'b.txt');
   assert.equal(fencedFilesSync([{ op: 'file', path: good, data: 'one' }, { op: 'file', path: good, data: 'two', keep: true }, { op: 'dir', path: path.join(inside, 'd') }]), true);
@@ -236,7 +232,6 @@ test("live: the daemon's deletes and renames stay inside the fence, whatever lin
   const { inside, outside, launch } = f;
   t.after(() => setGitLauncher(undefined));
   setGitLauncher(() => launch);
-  if (win && fencedTry(() => fencedFilesSync([{ op: 'file', path: path.join(outside, 'probe'), data: 'x' }]))) return t.skip('this elevated token passes integrity labels');
   const tree = (name: string) => {
     const d = path.join(inside, name);
     fs.mkdirSync(path.join(d, 'a', 'b'), { recursive: true });
@@ -334,12 +329,3 @@ test("a fenced program gets none of the daemon's credentials, and git keeps its 
   assert.ok(Object.values(git).includes('me'));
   for (let i = 0; i < Number(git.GIT_CONFIG_COUNT); i++) assert.ok(`GIT_CONFIG_KEY_${i}` in git && `GIT_CONFIG_VALUE_${i}` in git, String(i));
 });
-
-function fencedTry(fn: () => unknown): boolean {
-  try {
-    fn();
-    return true;
-  } catch {
-    return false;
-  }
-}
