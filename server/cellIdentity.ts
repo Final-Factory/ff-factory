@@ -12,6 +12,8 @@ import fs from 'node:fs';
 import { fileKey } from './fileStamps.ts';
 import type http from 'node:http';
 import { NOT_FROM_HUB } from './machineProtocol.ts';
+import { MACHINE_ID } from './machineTokens.ts';
+import type { ProjectLink } from '../shared/projectLink.ts';
 
 /** The hub-cell channel's version (§4.5): both sides accept this one and the one before. */
 export const CELL_CHANNEL = 1;
@@ -231,6 +233,8 @@ export interface CellSettings {
   basePath: string;
   publicUrl?: string;
   github: { login: string; token?: string } | null;
+  /** w11545: the computers with a share for this project; absent from a hub that does not say. */
+  machines?: Record<string, Exclude<ProjectLink, 'none'>>;
 }
 
 export const CELL_SETTINGS_FILE = 'cell-project.json';
@@ -256,7 +260,16 @@ export function checkCellSettings(project: string, b: unknown): CellSettings | s
     if (g.token !== undefined && (typeof g.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(g.token))) return 'github.token names a vault entry';
     github = { login: g.login, ...(g.token ? { token: g.token as string } : {}) };
   }
-  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github };
+  let machines: CellSettings['machines'];
+  if (o.machines !== undefined) {
+    if (!o.machines || typeof o.machines !== 'object' || Array.isArray(o.machines)) return 'machines is an object';
+    machines = {};
+    for (const [id, link] of Object.entries(o.machines)) {
+      if (!MACHINE_ID.test(id) || (link !== 'connected' && link !== 'queued' && link !== 'leaving')) return 'machines names machine ids, each connected, queued or leaving';
+      machines[id] = link;
+    }
+  }
+  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github, ...(machines ? { machines } : {}) };
 }
 
 /** Why a PUT /internal/people body is refused, or the people in it. */
