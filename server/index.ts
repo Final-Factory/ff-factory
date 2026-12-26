@@ -202,7 +202,7 @@ import { PeerLedger } from './peerLedger.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
-import { checkRouteBody, routeFollowUpTo, routeReplyBody, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkRouteBody, routeFollowUpTo, routeReplyRead } from '../shared/projectRoute.ts';
 import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
@@ -2808,6 +2808,8 @@ route('POST', '/api/admin/projects', async (req) => {
 // once its cell answers (every minute while the project is marked importLogins), or at once on the admin's ask.
 const loginImports = new Set<string>();
 const loginImportSaid = new Map<string, string>();
+/** w11599: routed messages no longer in the part of a chat that is searched for them (routeReplyRead). */
+const routesGone = new Set<string>();
 async function importCellLoginsOf(id: string): Promise<LoginImport | string> {
   const cell = projects.cellOf(id);
   if (!cell || !cellProxy) return 'its cell is not reachable from here';
@@ -4809,7 +4811,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           const mine = me && agents.orchestrators.personalOf(me.userId, false);
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
-          return { status: 200, body: routeReplyBody(store.readTranscript(mine.info.id, CHAT_TAIL), b) };
+          return { status: 200, body: routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, b, routesGone) };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
         personAsks: (body) => {
@@ -6120,13 +6122,13 @@ if (cellProxy) {
       const me = auth.userInfo(a.person);
       const mine = me && agents.orchestrators.personalOf(me.userId, false);
       if (!mine) return { done: false, text: '', missing: true };
-      return routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+      return routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, { id: a.id }, routesGone);
     },
     localReplySeq: (a) => {
       const me = auth.userInfo(a.person);
       const mine = me && agents.orchestrators.personalOf(me.userId, false);
       if (!mine) return undefined;
-      return routeReplySeq(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+      return routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, { id: a.id }, routesGone).seq;
     },
     localFollowUp: (a) => {
       const me = auth.userInfo(a.person);

@@ -482,6 +482,13 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
     `project-routes.json`, so a copy found later or after a restart is skipped. Any different text still arrives.
   - A follow-up that is empty or only a dash is not sent. A thread closes 30 minutes after its first reply, or after 5
     follow-ups sent under its own id; one it is only named in does not count.
+  - **A late reply still arrives (w11599).** After 15 minutes without a first reply the chat is told "no reply yet", once.
+    The hub goes on looking once a minute for 12 hours (`ROUTE_LATE_MS`), across restarts, and the message no longer counts
+    toward the 6 in flight. At the limit it stops without another line.
+  - A closed thread is looked at every 5 minutes for 12 hours, the newest 20 per chat and project. It gets only a reply
+    whose own text names it and that answers no open thread, up to 20 follow-ups in all.
+  - The cell reads its orchestrator's last 600 transcript lines. When a long turn pushed the routed message out of them, it
+    looks through the last 5,000 once a turn has ended (`routeReplyRead`).
 - **A project with a cell is reached at its cell only (w11553, `server/keptSends.ts`).** The hub serves a project itself
   only when its own record says `builtIn` (a legacy hub's Final Factory). The project's id decides nothing: after Final
   Factory moved to a cell, a fallback on its id kept sending its messages to the hub's old chat.
