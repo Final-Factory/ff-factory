@@ -48,6 +48,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
+  sandboxRootAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
   'runnerUnits.tick': 'skip-when-paused',

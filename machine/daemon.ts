@@ -64,6 +64,7 @@ import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } fr
 import { isOwnTempCommand, isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
 import { ownTempHelper, type OwnTempFence } from './ownTempWin.ts';
 import { TEMP_AUDIT_MS, auditPlaces, tempAudit } from './tempAudit.ts';
+import { ROOT_AUDIT_MS, SandboxRootAudit, applySandboxRootLock, inMadeFolders, sandboxRootMode, type SandboxRootMode } from './sandboxRootLock.ts';
 import { installMktempShim } from './mktempShim.ts';
 import { OWN_TEMP_VAR } from '../server/tmpWriteFence.ts';
 import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
@@ -710,6 +711,13 @@ export interface DaemonConfig {
    * once per daemon process; set remotely by `ops_worker machine_update own_temp`.
    */
   ownTemp?: 'off' | 'warn' | 'on';
+  /**
+   * w11589, Windows: whether a worker may make things right in the sandboxes root and its agent-work, beside the other
+   * workers' folders (machine/sandboxRootLock.ts, docs/worker-fence.md "The sandboxes root"): "warn", also when unset, counts
+   * what "on" would refuse and changes no label; "on" lets only the daemon; "off" is the way back. Decided once per daemon
+   * process; set remotely by `ops_worker machine_update sandbox_root_lock`.
+   */
+  sandboxRootLock?: 'off' | 'warn' | 'on';
   /**
    * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, every
    * OS. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent in its
@@ -5393,6 +5401,7 @@ export class Daemon {
     this.startGuard();
     this.startSlotFence();
     this.startOwnTemp();
+    this.startSandboxRootAudit();
     this.startWorkerIsolation();
     this.connect();
     // Claude Code writes every tool result to its transcript before anything of ours sees it (w1688): masked in place as it
@@ -8560,6 +8569,47 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('tempAudit', look), TEMP_AUDIT_MS));
   }
 
+  /** w11589: sandboxRootLock as this daemon runs it. A light child's own git works at Low and makes folders there itself. */
+  private sandboxRootMode(): SandboxRootMode {
+    const m = sandboxRootMode(this.cfg.sandboxRootLock);
+    return m === 'on' && fencesAll(this.cfg) ? 'warn' : m;
+  }
+  /** Whether a Low program is refused in each `closed` folder and may write in each `open` one (LOW_REACH). */
+  private async lowReach(node: string, w: { closed: string[]; open: string[] }, what: string): Promise<{ ok: boolean; why?: string }> {
+    const r = await this.bareProbeAsync([node, '-e', LOW_REACH, JSON.stringify(w)], what);
+    return r.ok ? { ok: true } : { ok: false, why: r.why };
+  }
+  /** w11589: the sandboxes root's own label, once the workers' folders are labelled; no worker waits for it. */
+  private async lockSandboxRoot(): Promise<void> {
+    const dir = this.sandboxRoot() ?? (this.cfg.root ? path.join(this.cfg.root, 'sandboxes') : undefined);
+    if (!this.low || !dir) return;
+    const mode = this.sandboxRootMode();
+    if (mode === 'warn' && this.cfg.sandboxRootLock === 'on') log("sandbox root lock: on is set, but this project's own git makes its folders at Low, so it stays warn here");
+    const node = mode === 'on' ? await this.lowMakeAsync(process.execPath) : undefined;
+    await applySandboxRootLock({
+      mode,
+      sandboxRoot: dir,
+      exec: (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }),
+      reach: async (w) => (node ? this.lowReach(node, w, 'the check of the sandboxes root') : { ok: false, why: 'no Low node copy' }),
+      log,
+    });
+  }
+  private startSandboxRootAudit(): void {
+    if (process.platform !== 'win32' || !this.realRun || !this.cleansRoot() || this.cfg.workerIntegrity !== 'low' || this.sandboxRootMode() === 'off') return;
+    const audit = new SandboxRootAudit({
+      mode: () => this.sandboxRootMode(),
+      sandboxRoot: () => this.sandboxRoot(),
+      known: () => this.pool.list().map((s) => s.id),
+      log,
+      send: (text) => {
+        const entry = { at: new Date().toISOString(), trigger: 'sandbox root audit', cutOff: true, removed: 0, freedBytes: 0, text };
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), entry, log);
+        this.out({ type: 'cleanup_log', entry });
+      },
+    });
+    this.timers.push(setInterval(this.timerFn('sandboxRootAudit', () => audit.look()), ROOT_AUDIT_MS));
+  }
+
   /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */
   private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined, cwd?: string): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
     const mode = sandbox ? ownTempMode(this.cfg.ownTemp) : 'off';
@@ -9227,7 +9277,10 @@ export class Daemon {
       // copies and junctions under <root>/tools, once per daemon run: all of it is the daemon's write.
       // w8946, w11579: on a shared root only the main daemon labels folders; a project's daemon uses what is there (lowJoin).
       if (process.platform === 'win32') {
-        if (this.cleansRoot()) await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+        if (this.cleansRoot()) {
+          await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
+          void this.lockSandboxRoot().catch((e: Error) => log(`sandbox root lock: WARNING: ${e.message}`));
+        }
         else if (this.fence.state.state === 'setting_up') await this.lowJoin();
       }
       // w5630: a fenced editor that ran through this daemon's restart writes its bridge status only under <root>/home; read
@@ -9709,7 +9762,8 @@ export class Daemon {
       const node = await this.lowMakeAsync(process.execPath);
       if (!node) return this.lowFail('no Low node copy');
       const closed = [path.join(root, 'tools'), ...(this.sharedLock === 'on' ? sharedLockedFolders(root) : []), ...(this.storeLock.gitDir && this.storeLock.locked ? [this.storeLock.gitDir] : []), appDirOfConfig(this.cfg)].filter((d) => fs.existsSync(d));
-      const reach = await this.bareProbeAsync([node, '-e', LOW_REACH, JSON.stringify({ closed, open: [this.sandboxRoot() ?? path.join(root, 'sandboxes')] })], 'the check of the shared folders');
+      // w11589: tried in a folder made as a worker's is: under sandboxRootLock "on" the root itself refuses a Low program.
+      const reach = await inMadeFolders([this.sandboxRoot() ?? path.join(root, 'sandboxes')], (made) => this.lowReach(node, { closed, open: made }, 'the check of the shared folders'));
       if (!reach.ok) return this.lowFail(`the shared folders are not labelled as the main daemon says (${reach.why})`);
       try {
         const appDir = appDirOfConfig(this.cfg);

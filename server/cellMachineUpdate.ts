@@ -66,6 +66,7 @@ const ALLOWED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'editorGitPackages',
   'slotFence',
   'ownTemp',
+  'sandboxRootLock',
   'slotClaudeHome',
   'ffuSlotLease',
   'ffuCacheShare',

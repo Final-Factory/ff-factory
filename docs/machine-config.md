@@ -460,6 +460,8 @@ The read also found:
 - w11505 (lothsahn asked for enforcement on every computer) moved two standards past this read: slotFence is `on` on macOS
   and Linux, and editorTmpdir is `on` wherever it acts (macOS and Linux). ownTemp (every OS) has the standard `warn`; its
   default is `off`.
+- w11589: sandboxRootLock (acts on Windows) has the default `warn`, and no standard until its warn period has been read
+  (docs/worker-fence.md "The sandboxes root").
 
 ### The standard value
 
