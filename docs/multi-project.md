@@ -242,7 +242,10 @@ into every child's at its start: `childFenceMode` (a light child's fence, folder
 and `childGithubMode` (the computer's `gh` login). `warn`, the default, changes nothing for a run: the child's log says once per
 run what `on` would do (`... (warn only, w11548)`: which runs are outside the fence, which would be refused, which variables
 would go, which have no project token). `on` enforces it. To go live: read those lines on each connected computer, give the
-projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart. The start-up line
+projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart. The
+computer's machine config file never moves either key; an update copies them into it. The first start with the fence rule `on`
+ends each agent still running from before once, and an agent from before the GitHub rule keeps the old logins in its guard until
+its next message, which starts it anew. The start-up line
 `project rules: ...` says which hold. The checks for a planted link before a light folder is made or deleted, and before an
 attachment is written, always hold. The table is what `on` gives:
 
