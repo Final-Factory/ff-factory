@@ -34,14 +34,12 @@
 #       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.
 #       check-reports counts them and writes nothing; restore-reports copies them back, never over a report the hub has,
 #       and leaves the cell's copies. The portal shows them after its next start.
-#   fff-migrate-h4 check-files [--missing | --removed [--archive-list <NAMES]]
+#   fff-migrate-h4 check-files [--missing]
 #   fff-migrate-h4 copy-files --by LOGIN
 #   fff-migrate-h4 undo-copy-files --by LOGIN
 #       All on a live portal (w11564, server/h4CopyFiles.ts): the split of 2026-12-25 left Final Factory's chat pictures and
 #       attachments in the main portal (later splits copy them). check-files counts what Final Factory's chats, requests
-#       and reports name by where it is, and writes nothing (--missing names what is nowhere; --removed also names
-#       what the main portal's clean-up removed since the split, and --archive-list says which of the pictures among them an
-#       archive has, from its list of names on standard input); copy-files copies them into
+#       and reports name by where it is, and writes nothing (--missing names what is nowhere); copy-files copies them into
 #       the cell, each checked by its SHA-256, never over a file there, and leaves the main portal's; the cell takes the
 #       attachments in within a minute. It has the cell's running portal stop its clean-up of them first, or copies nothing.
 #       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
@@ -811,7 +809,7 @@ cmd_files() {
   shift
   [ "$what" != undo ] || name=undo-copy-files
   if [ "$what" = check ]; then
-    case "$*" in '' | --missing | --removed | '--removed --archive-list') ;; *) die "check-files [--missing | --removed [--archive-list <NAMES]]" ;; esac
+    [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --missing ]; } || die "check-files [--missing]"
     flag=("$@")
   else
     [ $# -eq 2 ] && [ "$1" = --by ] && [[ $2 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$name --by LOGIN"

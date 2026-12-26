@@ -2,9 +2,6 @@
 //
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot>              counts only; writes nothing
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --missing    the same, with the names of what is nowhere
-//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --removed [--archive-list]
-//                                                    also names what the main portal's clean-up removed since the split;
-//                                                    --archive-list: compared with the names on standard input
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --apply      copies them into the cell, whose clean-up it stops first
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --undo       takes the copies back, and puts the clean-up back
 //
@@ -52,31 +49,20 @@ export function sessionSides(hubRoot: string, cellRoot: string): (session: strin
   return (sid) => map.get(sid) ?? (cell.has(sid) ? (hub.has(sid) ? 'both' : 'ff') : hub.has(sid) ? 'hub' : 'unknown');
 }
 
-/** A file the main portal's clean-up removed after the split, and does not have again. */
-interface Removed {
-  /** Its path below uploads/ or review/. */
-  file: string;
-  at: string;
-  inCell: boolean;
-}
-
-function removedBelow(hubDir: string, cellDir: string, splitAt: number): Removed[] {
-  const out: Removed[] = [];
+/** Report media the main portal's clean-up removed after the split, and how many of those the cell has. */
+function reviewRemoved(hubRoot: string, cellRoot: string, splitAt: number) {
+  const n = { removedSinceSplit: 0, inCell: 0 };
   const walk = (rel: string) => {
-    const dir = path.join(hubDir, rel);
+    const dir = path.join(hubRoot, 'review', rel);
     for (const [name, t] of Object.entries(readTombstone(dir))) {
       if (!(Date.parse(t.at) >= splitAt) || fs.existsSync(path.join(dir, name))) continue;
-      out.push({ file: path.posix.join(rel, name), at: t.at, inCell: fs.existsSync(path.join(cellDir, rel, name)) });
+      n.removedSinceSplit++;
+      if (fs.existsSync(path.join(cellRoot, 'review', rel, name))) n.inCell++;
     }
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) walk(path.posix.join(rel, e.name));
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) walk(path.join(rel, e.name));
   };
-  if (fs.existsSync(hubDir)) walk('');
-  return out.sort((a, b) => a.file.localeCompare(b.file));
-}
-
-/** The pictures an archive's list of names holds, as `<session>/<file>`, whatever folder the archive was made from. */
-function archivedPictures(list: string): Set<string> {
-  return new Set([...list.matchAll(/(?:^|\/)uploads\/([^/\r\n]+\/[^/\r\n]+?)\r?$/gm)].map((m) => m[1]));
+  if (fs.existsSync(path.join(hubRoot, 'review'))) walk('');
+  return n;
 }
 
 /** After how many days each portal deletes attachments nobody used and pictures (0: never). */
@@ -85,38 +71,12 @@ function cleanUpDays(root: string) {
   return { attachments: c?.attachments?.retentionDays ?? ATTACHMENT_DEFAULTS.retentionDays, pictures: c?.hostGuard?.cleanup?.mediaDays ?? DEFAULT_CLEANUP.mediaDays };
 }
 
-/**
- * `archiveList`: the names in a backup's archives, one per line. `removed`: what the main portal's clean-up removed since
- * the split; a chat picture with whose it is, whether Final Factory's data shows it and whether that list has it.
- */
-export function checkH4CopyFiles(hubRoot: string, cellRoot: string, archiveList?: string) {
-  const sideOf = sessionSides(hubRoot, cellRoot);
-  const { counts, missing, isNamed } = planH4Files(hubRoot, cellRoot, { ownerOf: sideOf });
+export function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
+  const { counts, missing } = planH4Files(hubRoot, cellRoot, { ownerOf: sessionSides(hubRoot, cellRoot) });
   const { copied: _, damaged: __, ...found } = counts;
-  const splitAt = splitTime(readMarker(hubRoot).dir);
-  const gone = (what: string) => removedBelow(path.join(hubRoot, what), path.join(cellRoot, what), splitAt);
-  const archived = archiveList === undefined ? undefined : archivedPictures(archiveList);
-  const pictures = gone('data/uploads').map((r) => ({
-    ...r,
-    owner: sideOf(r.file.split('/')[0]),
-    named: isNamed(r.file.replace(/\.[^./]+$/, '')),
-    ...(archived ? { inArchive: archived.has(r.file) } : {}),
-  }));
-  const reportMedia = gone('review');
-  const tally = (list: typeof pictures) => ({
-    removed: list.length,
-    inCell: list.filter((r) => r.inCell).length,
-    ...(archived ? { inArchive: list.filter((r) => r.inArchive).length, nowhere: list.filter((r) => !r.inCell && !r.inArchive).length } : {}),
-  });
-  const removedSinceSplit = {
-    ...(archived ? { archiveNames: archived.size } : {}),
-    pictures: { ...tally(pictures), finalFactorys: tally(pictures.filter((r) => r.owner === 'ff' || r.owner === 'both')), named: tally(pictures.filter((r) => r.named)) },
-    reportMedia: { removed: reportMedia.length, inCell: reportMedia.filter((r) => r.inCell).length },
-  };
   return {
-    counts: { ...found, removedSinceSplit, cleanUpDays: { mainPortal: cleanUpDays(hubRoot), cell: cleanUpDays(cellRoot) } },
+    counts: { ...found, reportMedia: reviewRemoved(hubRoot, cellRoot, splitTime(readMarker(hubRoot).dir)), cleanUpDays: { mainPortal: cleanUpDays(hubRoot), cell: cleanUpDays(cellRoot) } },
     missing,
-    removed: { pictures, reportMedia },
   };
 }
 
@@ -125,8 +85,8 @@ export const applyH4CopyFiles = (hubRoot: string, cellRoot: string, o: Omit<H4Fi
 async function main(argv: string[]) {
   const flags = argv.filter((a) => a.startsWith('-'));
   const pos = argv.filter((a) => !a.startsWith('-'));
-  if (pos.length !== 2 || !['', '--missing', '--removed', '--removed --archive-list', '--apply', '--undo'].includes(flags.join(' '))) {
-    console.error('Usage: node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> [--missing | --removed [--archive-list] | --apply | --undo]');
+  if (pos.length !== 2 || flags.length > 1 || (flags[0] && !['--apply', '--undo', '--missing'].includes(flags[0]))) {
+    console.error('Usage: node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> [--missing | --apply | --undo]');
     process.exit(2);
   }
   const [hub, cell] = pos.map((p) => path.resolve(p));
@@ -144,12 +104,8 @@ async function main(argv: string[]) {
     out = { action: 'copy-files', settings, ...applyH4CopyFiles(hub, cell) };
   }
   else {
-    const list = flags[1] ? fs.readFileSync(0, 'utf8') : undefined;
-    const { counts, missing, removed } = checkH4CopyFiles(hub, cell, list);
-    if (list !== undefined && !counts.removedSinceSplit.archiveNames) throw new Error('the list on standard input names no file below uploads/');
-    // The names go to a file as a rule: the counts are then still seen.
-    if (flags[0] === '--removed') console.error(JSON.stringify(counts, null, 2));
-    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}), ...(flags[0] === '--removed' ? { removed } : {}) };
+    const { counts, missing } = checkH4CopyFiles(hub, cell);
+    out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}) };
   }
   console.log(JSON.stringify({ ok: true, ...out }, null, 2));
 }

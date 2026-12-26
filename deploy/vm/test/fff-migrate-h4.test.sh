@@ -166,7 +166,6 @@ case "${1:-}" in
   server/h4Reports.ts | server/h4CopyFiles.ts)
     [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
     echo '{"toRestore": 3}'
-    case "$*" in *--archive-list) echo "names: $(wc -l | tr -d ' ')" ;; esac
     ;;
   server/vaultCli.ts)
     file=${*: -1}
@@ -429,9 +428,7 @@ files_js="server/h4CopyFiles.ts $W/srv/fff $W/srv/fff/projects/final-factory"
 out=$(h4 check-files) || fail "check-files failed: $out"
 h4 check-files --missing >/dev/null || fail "check-files --missing failed"
 matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
-h4 check-files --removed >/dev/null || fail "check-files --removed failed"
-printf 'data/uploads/s/a.png\n' | h4 check-files --removed --archive-list | matches -F 'names: 1' || fail "check-files --archive-list did not get the list on standard input"
-for bad in 'check-files x' 'check-files --archive-list' 'check-files --removed x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing'; do
+for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
 done

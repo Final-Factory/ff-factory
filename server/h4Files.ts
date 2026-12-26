@@ -14,6 +14,7 @@ import zlib from 'node:zlib';
 import { ATTACHMENT_ID, playerAttachmentOf } from '../shared/attachments.ts';
 import { IMPORT_DIR, IMPORT_LIST, SHA256, sourceSession, type AttachmentImport, type AttachmentRecord } from './attachments.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
+import type { SessionInfo, WorkItem, WorkStatus } from '../shared/types.ts';
 
 /** Files from a backup or a snapshot that the main portal no longer has, laid out as data/ is: read after the hub's own. */
 export const RECOVERED_DIR = 'h4-recovered';
@@ -22,6 +23,8 @@ export const COPIED_FILE = 'h4-files-copied.json';
 const STAGE_PREFIX = '.h4-files-';
 /** Disk space that must stay free after the copy. */
 const KEEP_FREE_BYTES = 2 * 1024 ** 3;
+/** What a message named longer ago may be gone: clean-up deletes old files in any case. */
+const RECENT_DAYS = 30;
 
 export type FileSide = 'hub' | 'ff' | 'both' | 'unknown';
 export type AsOwner = <T>(fn: () => T) => T;
@@ -65,6 +68,8 @@ export interface H4FilesCounts {
     filesRecovered: number;
     bytes: number;
   };
+  /** Of referenced: named by an open request, a waiting card or a message of the last 30 days; and of those, nowhere. */
+  recent: { pictures: number; picturesMissing: number; attachments: number; attachmentsMissing: number };
   bytes: number;
   freeBytes: number;
   copied: { pictures: number; attachments: number };
@@ -77,6 +82,8 @@ export interface H4FilesCounts {
 export interface H4FilesMissing {
   pictures: string[];
   attachments: string[];
+  /** Of both: the recent ones. */
+  recent: string[];
   /** Named by Final Factory's data, but the main portal's own. */
   portalOwned: string[];
 }
@@ -114,7 +121,14 @@ const LINE = 10;
 /** Text is looked at in pieces of whole lines, so a long transcript never makes one string too long for V8. */
 const PIECE = 64 * 1024 * 1024;
 
-function scan(buf: Buffer, sid: string | undefined, pictures: Set<string>, attachments: Set<string>) {
+interface Named {
+  pictures: Set<string>;
+  attachments: Set<string>;
+  recent: Set<string>;
+}
+
+/** `since`: a transcript's events from then on (`"t"`, their time) name recent files. */
+function scan(buf: Buffer, sid: string | undefined, named: Named, since: string) {
   for (let at = 0; at < buf.length; ) {
     let end = Math.min(buf.length, at + PIECE);
     if (end < buf.length) {
@@ -123,8 +137,15 @@ function scan(buf: Buffer, sid: string | undefined, pictures: Set<string>, attac
     }
     const text = buf.toString('latin1', at, end);
     at = end;
-    for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) attachments.add(m[0]);
-    for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) pictures.add(`${m[1]}/${m[2]}`);
+    const add = (to: Set<string>, ref: string, i: number) => {
+      to.add(ref);
+      if (!sid || named.recent.has(ref)) return;
+      const line = text.lastIndexOf('\n', i) + 1;
+      const t = /^\{"seq":\d+,"t":"([^"]+)"/.exec(text.slice(line, line + 80))?.[1];
+      if (t && t >= since) named.recent.add(ref);
+    };
+    for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) add(named.attachments, m[0], m.index);
+    for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) add(named.pictures, `${m[1]}/${m[2]}`, m.index);
     if (!sid) continue;
     // A transcript event's pictures: "images":[{ id, mediaType }]. Inside a text it would be written \"images\".
     for (let i = text.indexOf('"images":['); i >= 0; ) {
@@ -133,7 +154,7 @@ function scan(buf: Buffer, sid: string | undefined, pictures: Set<string>, attac
       const to = nl < 0 ? text.length : nl;
       try {
         const ev = JSON.parse(text.slice(from, to)) as { images?: { id?: unknown }[] };
-        for (const img of Array.isArray(ev.images) ? ev.images : []) if (typeof img?.id === 'string' && /^[\w-]+$/.test(img.id)) pictures.add(`${sid}/${img.id}`);
+        for (const img of Array.isArray(ev.images) ? ev.images : []) if (typeof img?.id === 'string' && /^[\w-]+$/.test(img.id)) add(named.pictures, `${sid}/${img.id}`, i);
       } catch {
         // A line cut off while the portal writes it.
       }
@@ -142,10 +163,12 @@ function scan(buf: Buffer, sid: string | undefined, pictures: Set<string>, attac
   }
 }
 
+const CLOSED: readonly WorkStatus[] = ['merged', 'done', 'rejected', 'cancelled'];
+
 /** Every picture (`<session>/<id>`) and attachment id the cell's chats, requests and reports name. */
-function references(cellData: string) {
-  const pictures = new Set<string>();
-  const attachments = new Set<string>();
+function references(cellData: string, now: Date) {
+  const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
+  const since = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString();
   let unreadable = 0;
   const read = (file: string, sid?: string) => {
     if (plainSize(file) === undefined) return;
@@ -156,7 +179,7 @@ function references(cellData: string) {
       unreadable++;
       return;
     }
-    scan(raw, sid, pictures, attachments);
+    scan(raw, sid, named, since);
   };
   const transcripts = path.join(cellData, 'transcripts');
   for (const f of entries(transcripts, 'files')) {
@@ -166,7 +189,13 @@ function references(cellData: string) {
   for (const f of entries(cellData, 'files')) if (f.endsWith('.json') && f !== COPIED_FILE) read(path.join(cellData, f));
   const reports = path.join(cellData, 'reports');
   for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) read(path.join(reports, r, f));
-  return { pictures, attachments, unreadable };
+  // Open requests and waiting cards name recent files, however old the name is.
+  const json = (f: string) => (lstat(path.join(cellData, f)) ? JSON.parse(fs.readFileSync(path.join(cellData, f), 'utf8')) : {}) as { items?: WorkItem[]; sessions?: SessionInfo[] };
+  const live = [(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)), (json('state.json').sessions ?? []).map((s) => s.waitingOn)];
+  const open: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
+  scan(Buffer.from(JSON.stringify(live)), undefined, open, since);
+  for (const ref of [...open.pictures, ...open.attachments]) named.recent.add(ref);
+  return { ...named, unreadable };
 }
 
 // ---------------------------------------------------------------- the plan
@@ -205,13 +234,13 @@ function waitingIds(cellData: string): Set<string> {
   return ids;
 }
 
-function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing; isNamed: (picture: string) => boolean } {
+function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing } {
   const hubData = path.join(hubRoot, 'data');
   const cellData = path.join(cellRoot, 'data');
   if (!lstat(cellData)?.isDirectory()) throw new Error('the cell has no data folder');
   const recovered = path.join(hubData, RECOVERED_DIR);
   const sources = [hubData, recovered];
-  const named = references(cellData);
+  const named = references(cellData, o.now ?? new Date());
   const namedSessions = new Set([...named.pictures].map((p) => p.split('/')[0]));
   // A session no side knows any more is Final Factory's when Final Factory's data shows its pictures.
   const sideOf = (sid: string): FileSide => {
@@ -221,8 +250,9 @@ function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Tod
   const disk = fs.statfsSync(cellData);
   const pictures = { referenced: named.pictures.size, inCell: 0, toCopy: 0, portalOwned: 0, missing: 0, missingRemoved: 0, files: 0, filesRecovered: 0, filesInCell: 0, nameTaken: 0, unknownOwner: 0, bytes: 0 };
   const attachments = { referenced: named.attachments.size, inCell: 0, waiting: 0, toCopy: 0, portalOwned: 0, gamePlayers: 0, missing: 0, files: 0, filesRecovered: 0, bytes: 0 };
-  const counts: H4FilesCounts = { pictures, attachments, bytes: 0, freeBytes: disk.bavail * disk.bsize, copied: { pictures: 0, attachments: 0 }, damaged: 0, unreadableHistories: named.unreadable };
-  const missing: H4FilesMissing = { pictures: [], attachments: [], portalOwned: [] };
+  const recent = { pictures: 0, picturesMissing: 0, attachments: 0, attachmentsMissing: 0 };
+  const counts: H4FilesCounts = { pictures, attachments, recent, bytes: 0, freeBytes: disk.bavail * disk.bsize, copied: { pictures: 0, attachments: 0 }, damaged: 0, unreadableHistories: named.unreadable };
+  const missing: H4FilesMissing = { pictures: [], attachments: [], recent: [], portalOwned: [] };
   const todo: Todo = { pictures: [], attachments: [] };
 
   // ---- pictures
@@ -323,16 +353,25 @@ function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Tod
       missing.attachments.push(id);
     }
   }
+  const gone = { pictures: new Set(missing.pictures), attachments: new Set(missing.attachments) };
+  for (const kind of ['pictures', 'attachments'] as const) {
+    for (const ref of named.recent) {
+      if (!named[kind].has(ref)) continue;
+      recent[kind]++;
+      if (!gone[kind].has(ref)) continue;
+      recent[`${kind}Missing`]++;
+      missing.recent.push(ref);
+    }
+  }
   counts.bytes = pictures.bytes + attachments.bytes;
   for (const l of Object.values(missing) as string[][]) l.sort();
-  return { todo, counts, missing, isNamed: (picture) => named.pictures.has(picture) };
+  return { todo, counts, missing };
 }
 
 /** Counts what Final Factory's data names, who has it and what a copy would do; writes nothing. */
-/** `isNamed`: whether Final Factory's data shows a picture (`<session>/<image id>`). */
-export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): Omit<ReturnType<typeof plan>, 'todo'> {
-  const { todo: _, ...found } = plan(hubRoot, cellRoot, o);
-  return found;
+export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): { counts: H4FilesCounts; missing: H4FilesMissing } {
+  const { counts, missing } = plan(hubRoot, cellRoot, o);
+  return { counts, missing };
 }
 
 // ---------------------------------------------------------------- the copy
