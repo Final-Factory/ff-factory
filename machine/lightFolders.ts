@@ -1058,6 +1058,32 @@ export async function onlyHere(
   return [...found, ...(await lackedBy(dir, repos, git, over, placed?.stores ?? new Map(), placed))];
 }
 
+/**
+ * w11600: what a delete with no options (folderSaves off) would lose beside unsavedWork's findings: files outside every
+ * repository, files a repository ignores and nothing builds again, and unsaved work of repositories inside others or in build output.
+ */
+async function unseenHere(dir: string, git: GitRun): Promise<string[]> {
+  const { repos } = scanRepos(dir);
+  // The walk stops at this many repositories inside others, so what comes after them was not looked at.
+  const max = 1000;
+  const { loose, hidden, unread } = await looseFiles(dir, repos, max);
+  if (hidden.length >= max) return ['more repositories inside others than one look reads'];
+  const found = [...(loose.length ? [outside(loose)] : []), ...(unread && !loose.length ? ['its files outside every repository could not be read to the end'] : [])];
+  const inner = hidden.map((h) => path.join(dir, h));
+  if (inner.length) found.push(...(await unsavedWork(dir, git, undefined, false, undefined, inner)));
+  for (const repo of [...repos, ...inner]) {
+    const at = path.relative(dir, repo) || '.';
+    const ignored = await git(repo, ['status', '--porcelain', '--ignored', '--untracked-files=normal', '-z']);
+    if (ignored.code !== 0) {
+      found.push(`${at}: its ignored files could not be read`);
+      continue;
+    }
+    const kept = await ignoredKept(repo, ignored.stdout);
+    if (kept.length) found.push(`${at}: ignored file(s) nothing builds again: ${kept.slice(0, 5).join(', ')}`);
+  }
+  return found;
+}
+
 /** What `onlyHere` says of each of `repos`, checkouts in `dir`. */
 async function lackedBy(dir: string, repos: string[], git: GitRun, over: Unsaved | undefined, stores: Stores, placed?: Placed): Promise<string[]> {
   const found: string[] = [];
@@ -1501,7 +1527,7 @@ export class LightFolders {
     };
     const unchanged = async () => {
       // Without a mark nobody can tell whether something was written meanwhile.
-      if (!mark && (over || o.retire)) throw new Error(`delete refused: light folder ${id} could not be read to the end; ${UNCHECKED}`);
+      if (!mark && !o.force) throw new Error(`delete refused: light folder ${id} could not be read to the end; ${UNCHECKED}`);
       if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted`);
     };
     /** w11491: what a refusal adds when only where repositories are keeps the folder. It decides nothing: the folder stays either way. */
@@ -1558,7 +1584,8 @@ export class LightFolders {
     }
     const lack = (what: string[]) => new Error(`delete refused: light folder ${id} holds what a new clone would lack (${what.join('; ')}); nothing was deleted`);
     const loose: string[] = [];
-    const only = o.retire ? await onlyHere(p, git, undefined, o.loose ? loose : undefined, undefined, placed) : [];
+    // w11600: a delete with no options looks at the files outside every repository too: they were deleted unseen while folderSaves was off.
+    const only = o.retire ? await onlyHere(p, git, undefined, o.loose ? loose : undefined, undefined, placed) : o.force || over ? [] : await unseenHere(p, git);
     if (only.length) {
       const e = lack(loose.length ? [outside(loose), ...only] : only);
       if (!loose.length) e.message += await verdict(only, placed);
@@ -1574,7 +1601,7 @@ export class LightFolders {
     await stillListed();
     await unchanged();
     const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
-    if (!places && (o.retire || over)) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
+    if (!places) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);
     if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);

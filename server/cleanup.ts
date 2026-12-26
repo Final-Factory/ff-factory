@@ -121,6 +121,8 @@ export interface CleanupRule {
 
 /** What never goes: known paths (and whatever holds them), paths agents use now, and the home folder itself. */
 export interface CleanupGuard {
+  /** w11600: told of each item right before its delete; what it answers is called once the item is gone. */
+  deleting?: (it: CleanupItem) => Promise<(() => void) | undefined>;
   keep: string[];
   inUse: string[];
   home: string;
@@ -384,7 +386,7 @@ const D = 24;
 export { LIBRARY_CACHES };
 
 /** w7241, w8348, w11561 (closed-temp: the archives of closed workers' folders, each the only copy): what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated', 'closed-temp'];
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated', 'closed-temp', 'sandbox-files'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
@@ -2950,7 +2952,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     }
     // w11194: asked again once it is renamed, when no new clone can borrow from it under its name any more; the size walk took time.
     const ask: BusyNow | undefined = !it.saidDone ? busyNow : async (x) => (x.movedTo ? (await guard.borrowers?.of(x.movedTo, x.path))?.why : undefined) ?? (await busyNow?.(x));
-    await removeRenamed(it, out, failedLeftovers, ask, guard.unlock);
+    const gone = await guard.deleting?.(it).catch(() => undefined);
+    if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock)) gone?.();
   });
   failedLeftovers?.save();
   return out;
