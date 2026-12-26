@@ -38,6 +38,14 @@ export interface FileTime {
   lastTestAt?: number;
   /** From then to its process's end; absent for a file that completed no test. */
   lingerMs?: number;
+  /** When its process's end reached the reporter, in ms since the run started. */
+  endMs?: number;
+}
+
+/** What $FF_TEST_FILE_TIMES holds: each file, and when the run itself was over (its last file, then the coverage merge). */
+export interface RunTimes {
+  files: FileTime[];
+  endMs: number;
 }
 
 interface CompleteEvent {
@@ -56,6 +64,7 @@ export function addEvent(files: Map<string, FileTime>, d: CompleteEvent, cwd = p
   const ms = d.details?.duration_ms ?? 0;
   if (path.resolve(cwd, d.name) === key) {
     row.wallMs = ms;
+    row.endMs = now;
     if (row.lastTestAt !== undefined) row.lingerMs = now - row.lastTestAt;
   } else {
     row.testsMs += ms;
@@ -105,8 +114,16 @@ export default async function* fileTimesReporter(source: AsyncIterable<{ type: s
   const out = process.env.FF_TEST_FILE_TIMES;
   const files = new Map<string, FileTime>();
   for await (const e of source) if (out && e.type === 'test:complete' && e.data) addEvent(files, e.data as CompleteEvent);
-  if (out) fs.writeFileSync(out, JSON.stringify([...files.values()]));
+  // The source ends once node has merged the coverage, which it does after the last file (w11543).
+  if (out) fs.writeFileSync(out, JSON.stringify({ files: [...files.values()], endMs: performance.now() } satisfies RunTimes));
   yield '';
+}
+
+/** Where the run's time went (w11543): its files, and what node did after the last one ended (the coverage merge). */
+export function runLine({ files, endMs }: RunTimes): string {
+  const last = Math.max(0, ...files.map((f) => f.endMs ?? 0));
+  const work = files.reduce((n, f) => n + f.wallMs, 0);
+  return `The run: ${(endMs / 1000).toFixed(0)} s, its last file ended at ${(last / 1000).toFixed(0)} s, then ${((endMs - last) / 1000).toFixed(1)} s to its end (the coverage merge); ${(work / 1000).toFixed(0)} s of files.`;
 }
 
 function main(argv: string[]): number {
@@ -121,10 +138,11 @@ function main(argv: string[]): number {
     console.log(`No test file times: ${argv[at + 1]} was not written (the test run did not finish).`);
     return 0;
   }
-  const rows = JSON.parse(fs.readFileSync(argv[at + 1], 'utf8')) as FileTime[];
+  const run = JSON.parse(fs.readFileSync(argv[at + 1], 'utf8')) as RunTimes;
+  const rows = run.files;
   const maxWall = opt('--max-wall', Infinity);
   const { text, over, long, near } = check(rows, opt('--max-linger', 45), opt('--top', 15), maxWall);
-  console.log(text);
+  console.log(`${runLine(run)}\n${text}`);
   for (const f of over) console.log(`::error file=${f.file}::its process lived ${lingerS(f).toFixed(0)} s past its tests: a handle left open (w5619)`);
   for (const f of long) console.log(`::error file=${f.file}::${(f.wallMs / 1000).toFixed(0)} s in all: split it, one long file sets its shard's time (w7031)`);
   for (const f of near) console.log(`::warning file=${f.file}::${nearSays(f, maxWall)}`);
