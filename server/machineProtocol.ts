@@ -684,6 +684,8 @@ export type FromDaemon =
       childManaged?: boolean;
       /** w8946: it supports a full-profile child daemon taking over game sandboxes & Unity in place (`profile: 'full'`). */
       fullProfileChild?: boolean;
+      /** w11545: this daemon and a full-profile child know each other's workers on the root they share. The hub assigns a full profile only to a daemon that says so. */
+      fullProfileShared?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
       cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
