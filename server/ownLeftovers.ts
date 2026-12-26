@@ -405,7 +405,7 @@ export async function planWorktrees(o: {
       if (relaxed.length && !CLAUDE_WORKTREE.test(norm(rp))) continue;
       // The guard in real paths too; the kept clone or sandbox root holding it no longer covers it (the shape rule above did).
       const guard = { home: await realOf(o.guard.home), inUse: await allReal(o.guard.inUse.filter(Boolean)), keep: (await allReal(o.guard.keep.filter(Boolean))).filter((k) => !relaxed.some((r) => norm(r) === norm(k))) };
-      const no = neverDelete(rp, guard, { claudeWorktrees: true });
+      const no = neverDelete(rp, guard, { claudeWorktrees: true }) ?? workerWhy(p, rp, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a worktree of ${clone}, kept: ${no}` });
         continue;
@@ -601,6 +601,13 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
   return out;
 }
 
+/** w11545: why a worktree in a worker's temp folder stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
+function workerWhy(p: string, rp: string, g: CleanupGuard): string | undefined {
+  const { resumable, workerTemps } = g;
+  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}) };
+  return neverDelete(p, own, { claudeWorktrees: true }) ?? neverDelete(rp, own, { claudeWorktrees: true });
+}
+
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
 export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low' | 'agentSlots'> & { procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
@@ -618,6 +625,8 @@ export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' 
     const rp = await realAsync(it.path);
     if ((await Promise.all(i.busy.map(realAsync))).some((b) => within(rp, b))) return 'an agent works in its sandbox now';
     if ((await procNaming(procs, it.path)) !== undefined) return 'a process runs from it';
+    const worker = workerWhy(it.path, rp, i.guard);
+    if (worker) return worker;
     if (now - (await worktreeLastUsed(it.path)) < OWN_LEFTOVER_DEFAULTS.worktreeUnusedDays * DAY) return 'used since it was planned';
     return undefined;
   };

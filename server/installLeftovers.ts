@@ -3276,14 +3276,21 @@ export async function planInstallLeftovers(o: {
     }
   }
 
-  // ---- stale scratch: named after an open request it stays; the rest goes by age
+  // ---- stale scratch: named after a request it goes by age only once the portal said that one closed (w11545: an id it does not
+  // know may be another portal's open request); the rest goes by age
+  const closedHere = new Set(ctx?.closed ?? []);
   const scratch = path.join(root, 'scratch');
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
     // w11545: nor while the ledger's word is missing, as when another daemon on this root has not given its portal's
     if (ids.some((id) => open.has(id) || !ctx)) continue;
-    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} not open` : ''}`, s.scratchDays * DAY);
+    const unsure = ids.filter((id) => !closedHere.has(id));
+    if (unsure.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);
   }
 
   // ---- sessions' temp folders: stopped ones go; an oversize task output goes with the process still writing it

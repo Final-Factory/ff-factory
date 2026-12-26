@@ -1586,6 +1586,8 @@ export interface Machine {
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];
+  /** w11545: the newest sessions the portal removed here, told to its daemon at each welcome: a `remove` reaches only a computer that is online. Not sent to the page. */
+  removedSessions?: string[];
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
   info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport; terminalWindows?: number };

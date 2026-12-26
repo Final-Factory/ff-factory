@@ -5,3 +5,5 @@
   untracked files, or one git cannot read, stays and is listed; until now only commits and stashes kept it.
   Programs such a worker left running are left alone as well. At each connection a computer's log says that the rule is in force and
   which temp folders it keeps; the portal's log says the light sweep's mode.
+The same now holds for an agent that still runs on a computer whose portal does not list it: it is left running, its folder, sandbox and FFU slot stay its own. After the split, the main portal's age rules also keep the attachments, chat pictures and review pictures that may belong to what moved.
+An agent the portal removed while its computer was offline is stopped when that computer connects again: the portal remembers whom it removed.

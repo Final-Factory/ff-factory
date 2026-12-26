@@ -57,6 +57,18 @@ export function splitWorkers(dataDir: string, has: (workId: string) => boolean, 
   }
 }
 
+/**
+ * When this portal's data was split (ms), or undefined when it never was. The split left every attachment, upload and review picture
+ * here, also those of what moved, so this portal's age rules must not judge what is from before it. Unreadable: everything is.
+ */
+export function splitTime(dataDir: string): number | undefined {
+  try {
+    return fs.statSync(path.join(dataDir, H4_REPORT)).mtimeMs;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : Infinity;
+  }
+}
+
 function isIn(ids: string[]) {
   const set = new Set(ids);
   return (s: SplitWorker) => set.has(s.id);

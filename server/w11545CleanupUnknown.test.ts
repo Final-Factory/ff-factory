@@ -14,9 +14,13 @@ import { slotFree, takeSlot, readSlotState, slotCheckout } from '../machine/ffuS
 import { closedWorkWhy, neverDelete, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { judgeSession, judgeWithGit, type CleanupFacts } from './cleanupFolders.ts';
 import { at, own, world as slotWorld, NOW } from './ffuSlotsTestKit.ts';
+import { HostWatch, type HostWatchDeps } from '../machine/hostWatch.ts';
+import { MachineManager } from './machines.ts';
+import type { Machine } from '../shared/types.ts';
+import { planWorktrees } from './ownLeftovers.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
-import { splitWorkers } from './splitWorkers.ts';
+import { splitTime, splitWorkers } from './splitWorkers.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
 
 /** m5 on 2026-12-26, by its rescue worker's table: the main portal's workers, and those that went to Final Factory's portal. */
@@ -119,7 +123,7 @@ test('w11545: before the welcome no worker is known, and the facts say so', (t) 
   const d = daemon(t, w.root, ['b27e1b00'], 'on');
   assert.ok(d.cleanupFacts().known?.includes('b27e1b00'));
   d.welcomed = false;
-  assert.equal(d.cleanupFacts().known, undefined);
+  assert.deepEqual(d.cleanupFacts().known, []);
   assert.deepEqual(d.closedSessionDirs(), []);
   d.portalSessions = new Set();
   assert.match(neverDelete(path.join(w.temp, 'ffa-b27e1b00'), d.cleanupGuard()) ?? '', /./);
@@ -272,4 +276,168 @@ test("w11545: who had requests on both sides is read from the split's backup, on
   assert.deepEqual(of(split), ['238732e7', 'early']);
   fs.rmSync(backup, { recursive: true });
   assert.deepEqual(of(read()!), ['238732e7', 'early'], 'kept after the backup went');
+});
+
+/** An agent as the daemon holds one: `live` while its process runs; `stopped` counts the times it was told to end. */
+function agent(d: Inner, id: string, live: boolean, sandbox?: string) {
+  const a = { stopped: 0 };
+  const s = { info: { id, status: 'running' }, live, stop: () => void a.stopped++, dispose: () => undefined };
+  (d as unknown as { entries: Map<string, unknown> }).entries.set(id, { s, seq: 0, ...(sandbox ? { spec: { sandbox } } : {}) });
+  return a;
+}
+const welcome = (d: Inner, known: string[]) =>
+  (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'welcome', machineId: 'w11545-box', maxSessions: 4, sessions: known.map((id) => ({ id })), resumable: [], saidDone: [], owners: {} });
+const agents = (d: Inner) => (d as unknown as { entries: Map<string, unknown> }).entries;
+
+test('w11545: a welcome that does not name a running agent leaves it running, unknown, and its folder kept', (t) => {
+  const w = place(t);
+  const dir = w.folder('e3fcc507');
+  const d = daemon(t, w.root, [], 'on');
+  const moved = agent(d, 'e3fcc507', true);
+  const ended = agent(d, 'a04b9811', false);
+  const mine = agent(d, '04aee803', true);
+  welcome(d, ['04aee803']);
+  assert.deepEqual([moved.stopped, mine.stopped, ended.stopped], [0, 0, 1]);
+  assert.deepEqual([...agents(d).keys()].sort(), ['04aee803', 'e3fcc507'], 'the one that runs is still held, the ended one is let go');
+  assert.deepEqual(d.cleanupFacts().known, ['04aee803'], 'running here does not make it this portal\'s');
+  assert.ok(d.cleanupFacts().live.includes('e3fcc507'));
+  assert.equal(d.sessionClosed('e3fcc507'), false);
+  assert.match(neverDelete(dir, { ...d.cleanupGuard(), inUse: [] }) ?? '', /not known to this computer's portal/);
+  // The portal names it again: its own worker once more.
+  welcome(d, ['04aee803', 'e3fcc507']);
+  assert.equal(moved.stopped, 0);
+  assert.ok(d.cleanupFacts().known?.includes('e3fcc507'));
+});
+
+test('w11545: the host watch ends only the hosts of workers its portal has or had removed; before the welcome, none', async (t) => {
+  const w = place(t);
+  const d = daemon(t, w.root, ['04aee803'], 'on');
+  const why = (id: string) => (d as unknown as { hostStranger(id: string): string | undefined }).hostStranger(id);
+  assert.equal(why('04aee803'), undefined);
+  assert.match(why('e3fcc507') ?? '', /not known/);
+  (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'remove', sessionId: 'e3fcc507' });
+  assert.equal(why('e3fcc507'), undefined, 'the portal had it removed here, so a host that hangs is ended');
+  d.welcomed = false;
+  assert.match(why('04aee803') ?? '', /has not said/);
+
+  const did: string[] = [];
+  const said: string[] = [];
+  const folders = ['04aee803', 'a04b9811'].map((sessionId) => ({ sessionId, dir: path.join(w.root, 'hosts', sessionId) }));
+  const deps: HostWatchDeps = {
+    procs: { alive: () => { throw new Error('a stranger is not even looked up'); } } as unknown as HostWatchDeps['procs'],
+    folders: () => [...folders, { sessionId: '19c49f41', dir: 'x', record: { hostProtocol: 1, pid: process.pid, startedAt: new Date().toISOString() } }],
+    protocol: 1,
+    followed: () => false,
+    stranger: (id) => (id === '04aee803' ? undefined : 'not known'),
+    sandboxOf: () => undefined,
+    lastWrite: () => 0,
+    removeDir: async (dir) => void did.push(path.basename(dir)),
+    lingering: () => undefined,
+    log: (l) => void said.push(l),
+    event: () => undefined,
+    now: () => Date.now(),
+  };
+  const watch = new HostWatch(deps);
+  for (let i = 0; i < 3; i++) await watch.tick();
+  assert.deepEqual([...new Set(did)], ['04aee803'], 'only the folder of the known worker goes');
+  assert.equal(said.filter((l) => l.includes('left alone')).length, 2, 'each stranger is named once');
+});
+
+test('w11545: scratch named after a request goes only once this portal said the request closed', async (t) => {
+  const w = place(t);
+  const scratch = path.join(w.root, 'scratch');
+  for (const n of ['w100-closed', 'w200-open', 'w300-unknown', 'w100-w300-both']) {
+    fs.mkdirSync(path.join(scratch, n), { recursive: true });
+    fs.writeFileSync(path.join(scratch, n, 'a.txt'), 'x');
+  }
+  w.age(scratch, 60 * 24 * 60);
+  const base = { root: w.root, settings: installLeftoverSettings({}), guard: { keep: [], inUse: [], home: path.join(w.root, 'home') }, sandboxes: [], tempRoots: [] };
+  const names = (l: { path: string }[]) => l.filter((x) => x.path.startsWith(scratch)).map((x) => path.basename(x.path)).sort();
+  const p = await planInstallLeftovers({ ...base, ctx: { at: new Date().toISOString(), open: ['w200'], closed: ['w100'] } } as unknown as Parameters<typeof planInstallLeftovers>[0]);
+  assert.deepEqual(names(p.items), ['w100-closed']);
+  assert.deepEqual(names(p.listed), ['w100-w300-both', 'w300-unknown']);
+  const none = await planInstallLeftovers(base as unknown as Parameters<typeof planInstallLeftovers>[0]);
+  assert.deepEqual(names(none.items), [], 'with no word from the portal, none goes');
+});
+
+test('w11545: an agent that runs or waits here for another portal keeps its FFU slot, however long it idles', (t) => {
+  const { root, remote } = slotWorld(t);
+  assert.equal(takeSlot(at(root, 'a04b9811', NOW), { branch: 'feat', remote }), 'slot1');
+  const later = at(root, 'bbbb2222', NOW + 5 * 24 * 3600_000, { max: 1, live: ['bbbb2222', 'a04b9811'], owners: { bbbb2222: own('active') } });
+  Object.assign(later.facts!, { known: ['bbbb2222'] });
+  assert.match(slotFree(later, readSlotState(root).slots[0]!).why, /not known to this computer's portal/, 'it runs here, unlisted');
+  Object.assign(later.facts!, { live: ['bbbb2222'], resumable: ['a04b9811'] });
+  assert.match(slotFree(later, readSlotState(root).slots[0]!).why, /not known to this computer's portal/, 'it has requests in both portals');
+  Object.assign(later.facts!, { known: ['bbbb2222', 'a04b9811'], live: ['bbbb2222', 'a04b9811'] });
+  assert.doesNotMatch(slotFree(later, readSlotState(root).slots[0]!).why, /not known/, 'the control: this portal\'s own is judged by the idle limits');
+});
+
+test("w11545: a worktree in the temp folder of a worker this portal does not know stays; a known one's goes", async (t) => {
+  const w = place(t);
+  const main = clone(w, '04aee803', 'clean').clone;
+  const trees = ['9f5a37ab', 'e3fcc507'].map((id) => {
+    const p = path.join(w.folder(id), 'wt');
+    git(main, 'worktree', 'add', '-q', '--detach', p);
+    return p;
+  });
+  const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(w.root, 'home'), workerTemps: { roots: [w.temp], known: (id) => id !== 'e3fcc507' } };
+  const p = await planWorktrees({ clones: [main], sandboxes: [], busy: [], relax: [], guard, procs: [], now: Date.now() + 90 * 24 * 60 * MIN });
+  assert.deepEqual(p.items.map((i) => fs.realpathSync(i.path)), [fs.realpathSync(trees[0]!)]);
+  assert.ok(p.listed.some((l) => /e3fcc507 is not known/.test(l.why)));
+});
+
+test('w11545: the time of the split is its report\'s; a portal never split has none', (t) => {
+  const w = place(t);
+  assert.equal(splitTime(w.root), undefined);
+  fs.writeFileSync(path.join(w.root, H4_REPORT), 'x');
+  assert.equal(splitTime(w.root), fs.statSync(path.join(w.root, H4_REPORT)).mtimeMs);
+});
+
+test('w11545: an agent its portal removed while this computer was offline is stopped at the next welcome, also after a restart here', (t) => {
+  const w = place(t);
+  w.folder('e3fcc507');
+  const d = daemon(t, w.root, [], 'on');
+  const gone = agent(d, 'e3fcc507', true);
+  const moved = agent(d, 'a04b9811', true);
+  (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'welcome', machineId: 'w11545-box', maxSessions: 4, sessions: [], resumable: [], owners: {}, removed: ['e3fcc507'] });
+  assert.deepEqual([gone.stopped, moved.stopped], [1, 0], 'only the one the portal says it removed');
+  assert.equal((d as unknown as { hostStranger(id: string): string | undefined }).hostStranger('e3fcc507'), undefined, 'a host that hangs is ended too');
+  assert.deepEqual(d.cleanupFacts().known, [], 'and what it left is still not judged finished');
+});
+
+test("w11545: removing a worker whose requests are partly in another portal keeps its temp folder; a known one's goes", async (t) => {
+  const w = place(t);
+  const part = w.folder('e3fcc507');
+  const mine = w.folder('04aee803');
+  const d = daemon(t, w.root, ['e3fcc507', '04aee803'], 'on');
+  d.partKnown = new Set(['e3fcc507']);
+  (d as unknown as { ensureBashTmp(): Promise<void> }).ensureBashTmp = async () => undefined;
+  for (const sessionId of ['e3fcc507', '04aee803']) (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'remove', sessionId });
+  for (let i = 0; i < 100 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual([fs.existsSync(part), fs.existsSync(mine)], [true, false]);
+});
+
+test('w11545: a host of an unknown worker that this daemon could not take over holds its sandbox', (t) => {
+  const w = place(t);
+  const d = daemon(t, w.root, ['04aee803'], 'on') as unknown as { hostsRoot: string; lingeringHosts(): { sessionId: string; sandbox?: string }[] };
+  for (const [id, pid] of [['e3fcc507', process.pid], ['04aee803', process.pid], ['a04b9811', 2 ** 30]] as const) {
+    const dir = path.join(d.hostsRoot, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({ hostProtocol: 0, pid, startedAt: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dir, 'place.json'), JSON.stringify({ sandbox: 'agent3' }));
+  }
+  assert.deepEqual(d.lingeringHosts().map((h) => [h.sessionId, h.sandbox]), [['e3fcc507', 'agent3']], 'not a known one (the watch ends it), nor one that is gone');
+});
+
+test('w11545: the portal remembers whom it removed on a computer and says so at each welcome', () => {
+  const m = { id: 'box', sessionIds: ['04aee803', 'e3fcc507'], sandboxes: [], removedSessions: ['a04b9811'] } as unknown as Machine;
+  const store = { machines: new Map([['box', m]]), sessions: new Map([['04aee803', { id: '04aee803' }]]), putMachine: () => undefined, lastSeq: () => 0, work: new Map() };
+  const mgr = Object.assign(Object.create(MachineManager.prototype) as object, {
+    store, liveRemoteIds: new Set(), sentResumable: new Map(), resumableNow: () => ({ ids: [], wakes: {}, owners: {}, mayReturn: [], saidDone: [], ffuQueued: [], key: '' }),
+  }) as unknown as { forget(s: unknown): void; welcomeOf(m: Machine): { removed?: string[]; sessions: { id: string }[] } };
+  mgr.forget({ info: { id: 'e3fcc507', machineId: 'box' } });
+  assert.deepEqual(m.sessionIds, ['04aee803']);
+  const said = mgr.welcomeOf(m);
+  assert.deepEqual(said.removed, ['a04b9811', 'e3fcc507']);
+  assert.deepEqual(said.sessions.map((s) => s.id), ['04aee803']);
 });

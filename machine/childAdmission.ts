@@ -305,6 +305,7 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
     ...(typeof j.why === 'string' ? { why: j.why } : {}),
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),
+    ...(j.leaving === true ? { leaving: true } : {}),
     ...(Array.isArray(j.hubSessions) ? { hubSessions: j.hubSessions.filter((s): s is string => typeof s === 'string') } : {}),
   };
 }

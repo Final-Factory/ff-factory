@@ -56,7 +56,7 @@ export interface CleanupFacts {
   live: string[];
   /** Sessions a request still waits for (server/resumable.ts resumableSessions). */
   resumable: string[];
-  /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; absent (an older daemon, before the welcome): none is known, so none is judged finished. */
+  /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; empty before the welcome, absent from an older daemon: none is known, so none is judged finished. */
   known?: string[];
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
   owners?: Record<string, SessionOwner>;
@@ -1158,7 +1158,7 @@ async function unlessBorrowed(r: FolderRow, f: CleanupFacts): Promise<FolderRow>
 }
 
 /** Worker `sid` finished (w2223): stopped, no request that has not closed is on it, and only a pending check-in keeps its folder (the 7-day reopen hold went in w3656). */
-export const finishedSession = (sid: string, f: CleanupFacts) => !f.live.includes(sid) && !f.owners?.[sid] && f.resumable.includes(sid);
+export const finishedSession = (sid: string, f: CleanupFacts) => knowsWorker(f, sid) && !f.live.includes(sid) && !f.owners?.[sid] && f.resumable.includes(sid);
 
 /**
  * The DELETE and KEEP rows inside a finished worker's folder (w2223, installLeftovers.ts finishedBulkIn): its clones with
