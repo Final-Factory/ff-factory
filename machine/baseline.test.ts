@@ -310,7 +310,7 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   const uses = src.split('\n').filter((l) => /this\.cfg\.claude\b/.test(l));
   assert.equal(uses.length, 2, `only agentClaude() reads daemon.json claude: ${uses.join(' | ')}`);
   assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
-  assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
+  assert.ok(src.includes('return this.agentClaude() ?? '), 'the Low copy');
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
   assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');

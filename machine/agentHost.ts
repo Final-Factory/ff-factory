@@ -895,8 +895,7 @@ export class HostedSession implements SessionHandle {
     const closing = (this.tail?.closing ?? 0) > 0;
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
-    const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+    const place = placeText(spec);
     this.creds = credsOf(spec.env, ownGitEnvNow());
     this.restaged = undefined;
     this.n = 0;
@@ -1741,6 +1740,12 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
   }
 }
 
+/** What the daemon writes into a host folder's place file (hostPlace) as it starts the host. */
+export function placeText(spec: LaunchSpec): string {
+  const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
+  return JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.rootFence ? { rootFence: spec.rootFence } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+}
+
 /**
  * A host folder's place (its folder and sandbox), for the agent limits and the attachments' Inbox. `transcriptsHeld`
  * (w5702), set for a locked run: whether its lock lets it write in `<root>/transcripts` (the whole folder, or its own
@@ -1748,7 +1753,7 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
  * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence; `gitFenced` (w11555): and gave it a launcher for its own git.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.

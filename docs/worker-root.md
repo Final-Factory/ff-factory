@@ -1742,7 +1742,7 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
       program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
       linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
-    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+    - **Never under `sharedLock` `"on"`**, nor in a run where a new sandbox holds an asked "on" to "warn" (w11579). Its fence (lockIn.ts) requires the seed's files to have one link each, since a
       link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
       clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
       everywhere (default on; Linux only).
