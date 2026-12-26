@@ -13,7 +13,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
 import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
-import { readChildFence } from './childDaemons.ts';
+import { readChildFence } from './childFence.ts';
 import { rpcAvailable, rpcCall, type RpcHandler } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
 

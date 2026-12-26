@@ -47,6 +47,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'ghLogin.tick': 'skip-when-paused',
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
+  recheckProjectTools: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
