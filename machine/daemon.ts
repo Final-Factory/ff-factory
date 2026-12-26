@@ -53,7 +53,7 @@ import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, lookCount, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
 import { warmScopeProbes } from './linuxScope.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, makeOpenRootChildren, readLockArgs, writeLockArgs } from './writeLock.ts';
 import { childExtraReadBack, ensureDaemonOnlyDirs, ensureReadBackDirs, judgeReadProbe, READ_PROBE_SCRIPT, readFenceMode, readFenceModeFile, readFenceOnHeld, readFenceProbeTargets, readRulesForNewRun, ownerSocketsAfterProbe, OWNER_SOCKET_PROBE_TIMEOUT_MS, sayOwnerSocketProbe, sayReadProbe, secretsDirs, loginFenceFiles, LOGIN_LABEL_ON_SYSTEM_DRIVE, SOCKET_PROBE_SCRIPT, writeReadFenceMode, type ReadFenceMode } from './readFence.ts';
@@ -1962,6 +1962,10 @@ export class Daemon {
         memory: (pids) => memoryOf(platform, pids),
         end: (gits) => endGits(platform, gits),
         clones: async () => lightClones(this.light.dir() ?? ''),
+        filesCount: cfg.root ? lookCount({ ...cfg, root: cfg.root }, '.files') : { read: () => 0, write: () => {} },
+        installRoot: cfg.root ?? '',
+        // TODO w11563: the clone's worker, by that change's rule. Until then nobody's is known, so every file is kept.
+        stranger: () => 'its worker is not known',
         now: () => Date.now(),
         log: (line) => log(line),
       });

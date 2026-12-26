@@ -8,8 +8,8 @@
  * machine/abandonedGit.ts finds what is left within about 15 minutes, by proof a moment after a kill cannot give.
  *
  * FF_ABANDONED_GIT (daemon.json "env"): end ends it; so does no setting, once the daemon has made a day of looks that only log; log only writes to the log what would be ended; off neither
- * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log (the
- * default) only names it, delete deletes it.
+ * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log only names
+ * it; delete, or no setting where abandoned git is ended, deletes the unfinished pack files after a first day of its own that only logs.
  */
 export type AbandonedGitMode = 'off' | 'log' | 'end';
 
@@ -17,8 +17,9 @@ export const ABANDONED_GIT_DEFAULT: AbandonedGitMode = 'end';
 
 export const abandonedGitMode = (v: string | undefined = process.env.FF_ABANDONED_GIT): AbandonedGitMode => (v === undefined || v === '' ? ABANDONED_GIT_DEFAULT : v === 'off' || v === 'end' ? v : 'log');
 
-/** Apart from the setting that ends processes: a yes to ending them is none to deleting files. */
-export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABANDONED_GIT_FILES): 'log' | 'delete' => (v === 'delete' ? 'delete' : 'log');
+/** Unset: files are deleted where abandoned processes are ended, so a computer set to `log` or `off` for those deletes nothing either. */
+export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABANDONED_GIT_FILES, processes: AbandonedGitMode = abandonedGitMode()): 'log' | 'delete' =>
+  v === 'delete' || ((v === undefined || v === '') && processes === 'end') ? 'delete' : 'log';
 
 /** daemon.json's `env` as it reaches the process: text only, but `FF_ABANDONED_GIT: false` must not be dropped, since unset means end. */
 export const daemonJsonEnv = (env: Record<string, unknown> | undefined): [string, string][] =>

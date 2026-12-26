@@ -148,7 +148,7 @@ test('w11285: a folder above a clone that became a link since leads the look now
   fs.renameSync(mid, `${mid}-x`);
   fs.symlinkSync(away, mid, 'junction');
   assert.deepEqual(await leftFiles(clone!, o), []);
-  assert.deepEqual([...(await removeLeft(clone!, left, o)).values()], ['kept: it changed']);
+  assert.deepEqual([...(await removeLeft(clone!, left, { ...o, root, hold: async () => undefined })).values()], ['kept: it changed']);
   assert.ok(fs.existsSync(path.join(pack(away), 'tmp_pack_abcdef')));
 });
 
