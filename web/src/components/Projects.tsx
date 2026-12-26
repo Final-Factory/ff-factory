@@ -163,17 +163,20 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
 /**
  * w8913 S3 (docs/multi-project.md §5, §7): the machines a project's work runs on, each with its cap (its most agents at once
  * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
- * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
+ * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder. w11545: Final Factory itself needs the
+ * full profile (its game sandboxes and Unity editors); the server refuses it a light one.
  */
 function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
   const [reserve, setReserve] = useState(1);
-  const act = async (what: () => Promise<{ warning?: string }>, said: string) => {
+  const full = p.id === 'final-factory';
+  const act = async <T extends { warning?: string }>(what: () => Promise<T>, saying: string | ((r: T) => string)) => {
     setBusy(true);
     try {
       const r = await what();
+      const said = typeof saying === 'string' ? saying : saying(r);
       toast(r.warning ? `${said}. ${r.warning}` : said);
       await reload();
     } catch (e) {
@@ -200,6 +203,8 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+                {s.pendingAssign ? ' · waits for the computer to come online' : ''}
+                {s.leaving ? ' · leaving: its workers there finish first' : ''}
                 {s.lapsed ? ' · not connected any more: assign it again or remove it' : ''}
               </small>{' '}
               <button
@@ -207,7 +212,8 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
                 className="btn btn-xs btn-ghost danger-hover"
                 disabled={busy}
                 onClick={() => {
-                  if (confirm(`Unassign ${m} from ${p.name}? Its daemon for ${p.name} stops there; its folder stays.`)) void act(() => api.unassignMachine(p.id, m), `Unassigned ${m} from ${p.name}`);
+                  const what = s.profile === 'full' ? `Its workers there finish first, then its daemon for ${p.name} stops.` : `Its daemon for ${p.name} stops there; its folder stays.`;
+                  if (confirm(`Unassign ${m} from ${p.name}? ${what}`)) void act(() => api.unassignMachine(p.id, m), (r) => (r.leaving ? `${m} leaves ${p.name} once its workers there have finished` : `Unassigned ${m} from ${p.name}`));
                 }}
               >
                 Unassign
@@ -222,7 +228,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
         className="project-machine-new"
         onSubmit={(e) => {
           e.preventDefault();
-          void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
+          void act(() => api.assignMachine(p.id, id, { cap, reserve, ...(full ? { profile: 'full' as const } : {}) }), (r) => (r.pendingAssign ? `${id} joins ${p.name} when it comes online` : `Assigned ${id} to ${p.name}: its daemon there starts`));
         }}
       >
         {/* w8986: a picker of the enrolled computers (one that cannot take it says why); free text only where none is listed. */}
