@@ -45,7 +45,7 @@ const discovered: Record<string, string[]> = {
   'machine-credential': [...file('server/vaultCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   apikey: [...file('server/memberKeyCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   user: [...file('server/userCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
-  cell: labels(file('deploy/vm/guest/fff-cell'), /^case "\$\{1:-help\}" in\n/m, '  ').filter((x) => /^[a-z]/.test(x)),
+  cell: labels(file('deploy/vm/guest/fff-cell'), /^case "\$\{1:-help\}" in\n/m, '  ').filter((x) => /^[a-z]/.test(x) || x === '--help'),
   migrate: [...file('scripts/fff-migrate.ts').matchAll(/'(--[a-z-]+)': '[a-z-]+'/g)].map((m) => m[1]).concat(file('scripts/fff-migrate.ts').includes("case '--help'") ? ['--help'] : []),
 };
 

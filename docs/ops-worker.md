@@ -63,6 +63,7 @@ scp m5:/tmp/install.log ./                      # a log back into its scratch
 sftp -b cmds m5                                 # sftp with a batch of put/get lines (no terminal)
 fffctl status                                   # the portal: release, health, Tailscale, backups
 fffctl logs 300                                 # the portal's journal, redacted as read (server/redactLogsCli.ts, w5525)
+fffctl cell logs ID --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500  # a project cell's journal, redacted, then the kernel's OOM kills in it; --oom: those alone (w11542)
 fffctl config --check                           # config.json and its saved versions hold no secret; FFBox's hash file (w1078)
 fffctl fence-check                              # as fff: the vault key and the portal's environ, mem, fd refused (w5506)
 fffctl disk-usage            # where the VM's disk went: sizes, counts, dates and paths only (w2267)

@@ -4,6 +4,7 @@ import { describeCleanup } from './cleanup.ts';
 import { describeMedia } from './mediaRetention.ts';
 import { contextCyclesSliced, contextReport, portalCyclesSliced } from './contextGrowth.ts';
 import { run } from './proc.ts';
+import { cellOomKills, oomKillLines, unattributedNote } from './cellOom.ts';
 import { redactLogText, stillLooksSecret } from './logRedact.ts';
 import type { CleanupSummary, TranscriptEvent } from '../shared/types.ts';
 import { HOUR_MS, type BenchHourRow } from '../shared/benchHours.ts';
@@ -52,12 +53,15 @@ export const JOURNAL_BUDGET_MS = 50_000;
 const DEFAULT_LIMIT = 200;
 const LIMIT_MAX = 2000;
 const WINDOW_DEFAULT_MS = 60 * 60_000;
+/** cell_oom's: kills are rare, and one is looked for days after it. */
+const OOM_WINDOW_DEFAULT_MS = 7 * 24 * HOUR_MS;
 
 /** The portal's systemd units whose journal is read: what `fffctl logs` shows (deploy/vm/guest/fffctl). */
 export const JOURNAL_UNITS = { portal: 'fff-portal.service', updater: 'fff-update.service', health: 'fff-health.service' } as const;
 
 type SourceDef =
   | { kind: 'journal'; units: string[]; what: string }
+  | { kind: 'cell_oom'; what: string }
   | { kind: 'cleanup'; what: string }
   | { kind: 'doc'; file: string; what: string }
   | { kind: 'context'; what: string }
@@ -76,6 +80,9 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   tailscaled: { kind: 'journal', units: ['tailscaled.service'], what: "the portal VM's Tailscale daemon (tailscaled.service): its control connection (PollNetMap, dial plan), link changes, DERP, Funnel hand-offs (peerapi, ingress) and the packet filter's Drop lines" },
   // w9538: H4 cut-over migration service journal, so any worker or ops-worker can diagnose backup or split failures.
   migrate_h4: { kind: 'journal', units: ['fff-migrate-h4.service'], what: 'the H4 migration service (fff-migrate-h4.service): off-VM backup, split, verification and rollback' },
+  // w11542: the kernel's lines are parsed (server/cellOom.ts) and nothing else of them is shown. A cell's own journal is not
+  // offered: this tool asks no session which project it works for, and a project's log is not another project's to read.
+  cell_oom: { kind: 'cell_oom', what: "the kernel's out-of-memory kills in the project cells' cgroups (fff-cell@<id>.service), and no other kernel line: time (UTC), process, pid, anon-rss, total-vm, the cgroup that hit its limit, the largest processes. A cell's own log is the ops worker's: fffctl cell logs ID" },
   cleanup: { kind: 'cleanup', what: "a computer's clean-up passes as the portal keeps them (data/cleanup/<machine>/cleanup-log.jsonl; no machine: this host's own), one line per pass, per item removed, kept or planned" },
   update_result: { kind: 'doc', file: 'update.result.json', what: "data/update.result.json: how the last portal update ended (ok or the error, the commit before and after)" },
   update_verified: { kind: 'doc', file: 'update.verified.json', what: 'data/update.verified.json: the last update the VM verified healthy (its commit); the machines are updated after it' },
@@ -110,7 +117,8 @@ export interface PortalLogsInput {
 }
 
 /** The journal read, as a function so a test (or a host without systemd) swaps it. */
-export type JournalReader = (q: { units: string[]; sinceMs: number; untilMs: number; max: number }) => Promise<{ lines: string[]; note?: string }>;
+/** `kernel`: the kernel's lines of every boot, not a unit's. */
+export type JournalReader = (q: { units: string[]; kernel?: true; sinceMs: number; untilMs: number; max: number }) => Promise<{ lines: string[]; note?: string }>;
 
 export interface PortalLogsDeps {
   /** The portal's data folder: the only place files are read from. */
@@ -208,6 +216,22 @@ async function readJournal(d: PortalLogsDeps, p: Parsed & { def: Extract<SourceD
   const sinceMs = p.sinceMs ?? untilMs - WINDOW_DEFAULT_MS;
   const r = await d.journal({ units: p.def.units, sinceMs, untilMs, max: JOURNAL_SCAN_MAX });
   return { lines: r.lines, capped: r.lines.length >= JOURNAL_SCAN_MAX, note: r.note, window: `${isoOf(sinceMs)} to ${isoOf(untilMs)}${p.sinceMs === undefined ? ' (the default: the last hour; give since for more)' : ''}`, order: 'newest first', label: `${p.name} (${p.def.units.join(', ')})` };
+}
+
+async function readCellOom(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
+  const untilMs = p.untilMs ?? d.now();
+  const sinceMs = p.sinceMs ?? untilMs - OOM_WINDOW_DEFAULT_MS;
+  const r = await d.journal({ units: [], kernel: true, sinceMs, untilMs, max: JOURNAL_SCAN_MAX });
+  const { kills, unattributed } = cellOomKills([...r.lines].reverse());
+  const notes = [`${kills.length} kill(s) in ${r.lines.length} kernel line(s)`, ...(unattributed ? [unattributedNote(unattributed)] : []), ...(r.note ? [r.note] : [])];
+  return {
+    lines: kills.reverse().flatMap(oomKillLines),
+    capped: r.lines.length >= JOURNAL_SCAN_MAX,
+    note: notes.join('; '),
+    window: `${isoOf(sinceMs)} to ${isoOf(untilMs)}${p.sinceMs === undefined ? ' (the default: 7 days; give since for more)' : ''}`,
+    order: 'newest first',
+    label: "cell_oom (the kernel's out-of-memory kills in the project cells)",
+  };
 }
 
 /** The tail of a file below the data folder, read-only, never through a link. */
@@ -623,6 +647,8 @@ ${await journalHealth(d)}`;
   const raw =
     p.def.kind === 'journal'
       ? await readJournal(d, p as never)
+      : p.def.kind === 'cell_oom'
+      ? await readCellOom(d, p)
       : p.def.kind === 'cleanup'
         ? readCleanup(d, p)
         : p.def.kind === 'context'
@@ -746,9 +772,9 @@ export function journalFailure(r: { code: number; stderr: string; signal?: strin
 
 /** The journal reader for `platform` (a test passes linux, a fake journalctl on PATH and short limits). */
 export function journalReader(platform: NodeJS.Platform = process.platform, timeoutMs = JOURNAL_TIMEOUT_MS, budgetMs = JOURNAL_BUDGET_MS): JournalReader {
-  return async ({ units, sinceMs, untilMs, max }) => {
+  return async ({ units, kernel, sinceMs, untilMs, max }) => {
   if (platform !== 'linux') return { lines: [], note: "this portal does not run under systemd, so it has no journal (its console log is not kept in a file)" };
-  const args = ['--no-pager', '-r', '-o', 'short-iso', '-n', String(max), ...units.flatMap((u) => ['-u', u]), '--since', journalTime(sinceMs), '--until', journalTime(untilMs)];
+  const args = ['--no-pager', '-r', '-o', 'short-iso', '-n', String(max), ...units.flatMap((u) => ['-u', u]), ...(kernel ? ['_TRANSPORT=kernel'] : []), '--since', journalTime(sinceMs), '--until', journalTime(untilMs)];
   const started = Date.now();
   const failed: string[] = [];
   for (let attempt = 1; ; attempt++) {
@@ -763,7 +789,7 @@ export function journalReader(platform: NodeJS.Platform = process.platform, time
     if (r.code === 0) return before ? { lines, note: `read on try ${attempt}${before}` } : { lines };
     const why = journalFailure(r, Date.now() - t0, limitMs);
     // Every failed read goes in the portal's own journal too, so fffctl logs and a later portal_logs show it (w5072).
-    console.warn(`portal_logs: ${why} (${units.join(', ')}, try ${attempt})`);
+    console.warn(`portal_logs: ${why} (${kernel ? 'the kernel' : units.join(', ')}, try ${attempt})`);
     if (lines.length) return { lines, note: `the read was cut short, so the window may hold older lines than these: ${why}${before}` };
     failed.push(why);
     // A killed read (code -1: the limit or a signal) is tried once more within the budget; an exit status would repeat.

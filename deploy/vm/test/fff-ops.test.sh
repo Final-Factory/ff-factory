@@ -261,6 +261,19 @@ EOF
   rc=0; out=$(upriv units '') || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: units with an empty word was not refused (exit $rc): $out"
   echo "ok: fff-ops-priv units and units --check reach fffctl (and its exit status comes back); every other word, the watchdog included, is refused"
+  # cell logs (w11542): a cell's id, UTC times, a count and --oom reach fffctl; no other word does.
+  [ "$(upriv cell logs final-factory)" = "FFFCTL [cell] [logs] [final-factory]" ] || fail "priv: cell logs: $(upriv cell logs final-factory)"
+  [ "$(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)" = "FFFCTL [cell] [logs] [tree] [--since] [2026-12-25T22:40Z] [-n] [50] [--oom]" ] || fail "priv: cell logs with options: $(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)"
+  [ "$(upriv cell --help)" = "FFFCTL [cell] [--help]" ] || fail "priv: cell --help: $(upriv cell --help)"
+  for bad in 'cell logs' 'cell logs ../etc' 'cell logs -u' 'cell logs tree -u fff-portal' 'cell logs tree --since yesterday' 'cell logs tree _TRANSPORT=kernel' 'cell logs tree -k' \
+    'cell logs tree --file=/etc/shadow' 'cell logs tree;id' 'cell logs tree -n 99999' 'cell --help extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv cell logs takes an id, UTC times, a count and --oom only"
   # disk-usage (w2267): sizes and paths, read only, and no option at all.
   [ "$(upriv disk-usage)" = "FFFCTL [disk-usage]" ] || fail "priv: disk-usage: $(upriv disk-usage)"
   for bad in 'disk-usage /srv/fff/data' 'disk-usage --path /etc' 'disk-usage -- /' 'disk-usage extra' 'disk-usage;id' 'diskusage'; do

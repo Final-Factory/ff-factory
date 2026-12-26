@@ -169,7 +169,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
-  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for'] },
+  cell: { allowed: ['list', 'status', 'logs', 'help', '--help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for'] },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
   logs: { allowed: ['', 'N', 'migrate-h4 [N]'], changes: ['-f'] },
@@ -335,7 +335,8 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
       const why = copyProblem(name, words.slice(i + 1), read, rules);
       if (why) return why;
     }
-    if (name === 'fffctl' && words[i + 1] !== undefined && !OPS_FFFCTL.includes(words[i + 1])) return `fffctl ${words[i + 1]} is a person's (rollbacks, settings, the vault, migrations): you have fffctl ${OPS_FFFCTL.join(', ')}`;
+    // `fffctl --help` prints what `fffctl help` does (w11542).
+    if (name === 'fffctl' && words[i + 1] !== undefined && !['--help', '-h'].includes(words[i + 1]) && !OPS_FFFCTL.includes(words[i + 1])) return `fffctl ${words[i + 1]} is a person's (rollbacks, settings, the vault, migrations): you have fffctl ${OPS_FFFCTL.join(', ')}`;
     if (name === 'fffctl' && words[i + 1] === 'conf' && words[i + 2] === 'set') {
       const why = confSetProblem(words[i + 3], words[i + 4]);
       if (why) return why;
