@@ -72,14 +72,20 @@ static class OwnTemp {
 
   // Windows gives packaged apps a way through a folder by an entry for a capability (S-1-15-3-...), on the worker root's folders
   // too. Such an entry that only reads or passes through is kept; one that writes is not, and no worker's token holds one.
+  // 16 at most, and none from a list that cannot be read: a worker may write the list of a shared folder, and an error here
+  // would start the next worker without the fence.
   static string Capabilities(string dir) {
-    StringBuilder kept = new StringBuilder();
-    foreach (FileSystemAccessRule r in new DirectoryInfo(dir).GetAccessControl(AccessControlSections.Access).GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+    StringBuilder kept = new StringBuilder(); int n = 0;
+    AuthorizationRuleCollection rules;
+    try { rules = new DirectoryInfo(dir).GetAccessControl(AccessControlSections.Access).GetAccessRules(true, false, typeof(SecurityIdentifier)); }
+    catch (Exception) { return ""; }
+    foreach (FileSystemAccessRule r in rules) {
+      if (n == 16) break;
       string who = r.IdentityReference.Value; int may = (int)r.FileSystemRights;
       if (r.AccessControlType != AccessControlType.Allow || !who.StartsWith("S-1-15-3-", StringComparison.Ordinal) || (may & ~0x1200a9) != 0) continue;
       string flags = ((r.InheritanceFlags & InheritanceFlags.ObjectInherit) != 0 ? "OI" : "") + ((r.InheritanceFlags & InheritanceFlags.ContainerInherit) != 0 ? "CI" : "")
         + ((r.PropagationFlags & PropagationFlags.NoPropagateInherit) != 0 ? "NP" : "") + ((r.PropagationFlags & PropagationFlags.InheritOnly) != 0 ? "IO" : "");
-      kept.Append("(A;" + flags + ";0x" + may.ToString("x") + ";;;" + who + ")");
+      kept.Append("(A;" + flags + ";0x" + may.ToString("x") + ";;;" + who + ")"); n++;
     }
     return kept.ToString();
   }

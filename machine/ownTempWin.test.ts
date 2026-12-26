@@ -41,10 +41,16 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   sh('icacls', [tmp, '/grant', `*${PASS}:(S,X)`, `*${WRITES}:(M)`]);
   const seeded = sh('icacls', [tmp]).out;
   assert.ok(seeded.includes(PASS) && seeded.includes(WRITES), seeded);
+  // More of them than are kept, on a shared folder, whose list a worker may write.
+  const crowd = path.join(tmp, 'unity');
+  fs.mkdirSync(crowd, { recursive: true });
+  sh('icacls', [crowd, '/grant', ...Array.from({ length: 40 }, (_, i) => `*S-1-15-3-1024-9-9-9-9-9-9-9-${i + 1}:(S,X)`)]);
+  assert.equal(sh('icacls', [crowd]).out.split('S-1-15-3-').length - 1, 40);
   for (const o of [OWN, SIB, MATE]) assert.ok(ownTempHolds(fenceOf(o), (l) => rows.push(l)), rows.join('\n'));
   const guarded = sh('icacls', [tmp]).out;
   assert.equal(guarded.split(`${PASS}:(S,X)`).length, 2, `the entry that passes through stays, once after three starts: ${guarded}`);
   assert.ok(!guarded.includes(WRITES), `the entry that writes goes: ${guarded}`);
+  assert.equal(sh('icacls', [crowd]).out.split('S-1-15-3-').length - 1, 16, 'a crowd of entries is cut to 16');
   assert.ok(ownTempHolds(fenceOf(OWN, false), (l) => rows.push(l)), `with the Low fence off: ${rows.join('\n')}`);
   // A folder made after the launcher guarded the temp root, that nobody granted (another worker's own folder would be granted: its SID comes from its path).
   const noBox = path.join(tmp, 'nobox');
