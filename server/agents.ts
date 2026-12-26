@@ -131,7 +131,7 @@ import { activityLine, describeBusy, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker } from './machineDrain.ts';
+import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker, sameExcept } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -1485,7 +1485,7 @@ export class Agents {
       workLive: () => this.workLive(),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
-      spendHoldAsk: (workId) => this.spendHoldAskIfInForce(workId),
+      holdAskState: (a) => this.holdAskState(a),
       autoDispatch: this.autoDispatch,
       autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
       autoAssess: (w, trigger) => this.assessAutoDispatch(w, trigger),
@@ -6319,7 +6319,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   markHoldAsksSet(machine: string, action: 'hold' | 'lift', by: string, workId?: string): void {
     const at = (this.orchestrators?.now() ?? new Date()).toISOString();
     for (const w of this.store.work.values()) {
-      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine) || !this.holdAskInForce(machine, action, w.holdAsk.scope)) continue;
+      if (!isOpen(w) || !w.holdAsk || w.holdAsk.set || w.holdAsk.action !== action || placeId(w.holdAsk.machine) !== placeId(machine) || !this.holdAskInForce(w.holdAsk)) continue;
       w.holdAsk = { ...w.holdAsk, set: { at, by: workId && w.id !== workId.trim().toLowerCase() ? `${by} (through ${workId})` : by } };
       this.store.putWork(w);
     }
@@ -6348,12 +6348,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * work off); a lift once neither the person's drain nor a config hold holds it. One test for marking an ask set and for the
    * NOT SET line, so they never disagree (w5969's review at d4df9ff1).
    */
-  holdAskInForce(machine: string, action: 'hold' | 'lift', scope?: HoldScope): boolean {
+  holdAskInForce({ machine, action, scope, except }: Pick<NonNullable<WorkItem['holdAsk']>, 'machine' | 'action' | 'scope' | 'except'>): boolean {
     if (action === 'lift') {
       const p = this.personHeld(machine);
       return !p.drain && !p.config;
     }
     if (scope && this.personScope(machine) !== scope) return false;
+    if (except && !sameExcept(except, this.personExcept(machine))) return false;
     return Object.keys(this.placement().hold ?? {}).some((k) => placeId(k) === placeId(machine));
   }
 
@@ -6364,33 +6365,37 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return d && scopeOf(d);
   }
 
+  /** w11585: the requests a person's hold of `machine` lets through now: config placement.hold's list while it holds, else the drain's. */
+  private personExcept(machine: string): string[] {
+    if (this.personHeld(machine).config) return exceptOf(this.cfg.placement ?? {}, placeId(machine));
+    return drainOf(this.store.machines.get(placeId(machine)), this.orchestrators?.now().getTime() ?? Date.now())?.except ?? [];
+  }
+
   /**
-   * w5895: an ask already in force when it is recorded (a lift while nothing of a person's holds the machine, a hold while
-   * a person's drain or config hold is on) is spent at once, else it stays unset and the dispatcher's guard opens for it
-   * later against someone else's new drain (w5978's review at ff84e75d, probe P3). A pause, a build or a person playing does
-   * not count for a hold: they end by themselves, and the person's hold would go with them.
+   * w5895, w11585: a hold or lift ask against the person's holds in force. `same`: it changes nothing, so it is not
+   * recorded: kept unset, it would open the dispatcher's guard later against someone else's new drain (w5978's review at
+   * ff84e75d, probe P3). `except`: it changes what a hold in force lets through. `open`: there is something to set. A pause,
+   * a build or a person playing does not count for a hold: they end by themselves, and the person's hold would go with them.
    */
-  spendHoldAskIfInForce(workId: string): boolean {
-    const w = this.store.work.get(workId.trim().toLowerCase());
-    const h = w?.holdAsk;
-    if (!w || !h || h.set) return false;
-    const p = this.personHeld(h.machine);
-    if (h.action === 'lift' ? p.drain || p.config : (!p.drain && !p.config) || (h.scope && this.personScope(h.machine) !== h.scope)) return false;
-    w.holdAsk = { ...h, set: { at: (this.orchestrators?.now() ?? new Date()).toISOString(), by: 'already in force when asked' } };
-    this.store.putWork(w);
-    return true;
+  holdAskState(a: { machine: string; action: 'hold' | 'lift'; except?: string[]; scope?: HoldScope }): 'same' | 'except' | 'open' {
+    const p = this.personHeld(a.machine);
+    const held = p.drain || p.config;
+    if (a.action === 'lift') return held ? 'open' : 'same';
+    if (!held) return 'open';
+    if (a.except && !sameExcept(a.except, this.personExcept(a.machine))) return 'except';
+    return a.scope && this.personScope(a.machine) !== a.scope ? 'open' : 'same';
   }
 
   unsetHoldAsks(machine?: string): string[] {
     return [...this.store.work.values()]
       .filter((w) => isOpen(w) && w.holdAsk && !w.holdAsk.set && (!machine || placeId(w.holdAsk.machine) === placeId(machine)))
-      .filter((w) => !this.holdAskInForce(w.holdAsk!.machine, w.holdAsk!.action, w.holdAsk!.scope))
+      .filter((w) => !this.holdAskInForce(w.holdAsk!))
       .map((w) => {
         const h = w.holdAsk!;
         // A lift of a hold set in config is a set_app_config placement.hold change, not hold_machine (w5969, B4).
         const how = h.action === 'lift' && this.personHeld(h.machine).config
           ? `${h.who}'s orchestrator sets it in ${h.who}'s own turn with set_app_config placement.hold without ${h.machine} (the dispatcher's guard opens only hold_machine)${this.personHeld(h.machine).drain ? `, and the dispatcher lifts the drain with hold_machine machine=${h.machine} action=lift work_id=${w.id}` : ''}`
-          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action}${h.scope ? ` scope=${h.scope}` : ''} work_id=${w.id}`;
+          : `the dispatcher sets it with hold_machine machine=${h.machine} action=${h.action}${h.scope ? ` scope=${h.scope}` : ''}${h.except?.length ? ` except=${h.except.join(',')}` : ''} work_id=${w.id}`;
         return `${h.action === 'hold' ? 'HOLD' : 'LIFT'} ASKED, NOT SET: ${w.id}: ${h.who} asked at ${h.at.slice(11, 16)}Z to ${h.action} ${h.machine}${h.scope ? ` (scope ${h.scope})` : ''} ("${h.words.slice(0, 120)}"); ${how} (w5895).`;
       });
   }
@@ -13121,7 +13126,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w11510: and only the scope they asked for.
       if (w.holdAsk.action === 'hold' && args.scope !== w.holdAsk.scope) {
         if (!w.humanAsked) return `${w.id}'s hold ask of ${w.holdAsk.machine} ${w.holdAsk.scope ? `is for scope ${w.holdAsk.scope}: pass scope=${w.holdAsk.scope}` : 'names no scope: leave scope out'}`;
-      } else if (!(w.holdAsk.action === 'lift' && drain && drain.at > w.holdAsk.at)) return undefined;
+      } else if (w.holdAsk.action === 'hold' && !sameExcept(args.except as string[] | undefined, w.holdAsk.except)) {
+        // w11585: and only the exceptions they asked for.
+        if (!w.humanAsked) return `${w.id}'s hold ask of ${w.holdAsk.machine} ${w.holdAsk.except?.length ? `lets through ${w.holdAsk.except.join(', ')}: pass except=${w.holdAsk.except.join(',')}` : 'names no exception: leave except out'}`;
+      } else if (w.holdAsk.action === 'hold' ? this.holdAskState(w.holdAsk) !== 'except' : !(drain && drain.at > w.holdAsk.at)) return undefined;
     }
     const n = w.requestedBy.displayName;
     // w5896: what would pass, said exactly.

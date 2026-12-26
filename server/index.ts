@@ -201,12 +201,12 @@ import { PeerLedger } from './peerLedger.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
-import { checkRouteBody, routeFollowUpTo, routeLine, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkRouteBody, routeFollowUpTo, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
 import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
-import { ProjectRoutes } from './projectRoute.ts';
+import { ProjectRoutes, routeWordsVerified } from './projectRoute.ts';
 import { MasterInbox, MasterOutbox, signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
@@ -4786,28 +4786,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           if (typeof b === 'string') return { status: 400, body: { error: b } };
           const me = auth.userInfo(b.person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
-          const secret = readCellModeSecret(cfg.cellMode?.secretFile);
-          const personWordsVerified = !!(
-            secret &&
-            cfg.cellMode &&
-            b.personWords?.trim() &&
-            b.personWordsProof &&
-            verifyPersonWordsProof(secret, {
-              project: cfg.cellMode.project,
-              id: b.id,
-              person: b.person,
-              personWords: b.personWords,
-              proof: b.personWordsProof,
-            })
-          );
-          const mine = agents.orchestrators.personalFor(me, false);
-          sessions.send(
-            mine.info.id,
-            routeLine({ id: b.id, displayName: me.displayName, message: b.message, personWords: b.personWords, personWordsVerified }),
-            'system',
-            undefined,
-            { requestedBy: me },
-          );
+          const verified = routeWordsVerified(readCellModeSecret(cfg.cellMode?.secretFile), cfg.cellMode?.project, b);
+          const mine = agents.orchestrators.deliverRouted(me, b, verified);
           console.log(`w9008: routed ${b.id} from ${me.userId}'s master orchestrator at the hub, to their orchestrator ${mine.info.id}`);
           return { status: 200, body: { ok: true } };
         },
@@ -6121,14 +6101,7 @@ if (cellProxy) {
     localRoute: (a) => {
       const me = auth.userInfo(a.person);
       if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
-      const mine = agents.orchestrators.personalFor(me, false);
-      sessions.send(
-        mine.info.id,
-        routeLine({ id: a.id, displayName: me.displayName, message: a.message, personWords: a.personWords, personWordsVerified: a.personWordsVerified }),
-        'system',
-        undefined,
-        { requestedBy: me },
-      );
+      agents.orchestrators.deliverRouted(me, a, !!a.personWordsVerified);
       return { status: 200, body: { ok: true } };
     },
     localReply: (a) => {
