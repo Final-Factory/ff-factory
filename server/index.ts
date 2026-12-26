@@ -2682,8 +2682,16 @@ function portalOwner(username: string | undefined): boolean {
 }
 function adminOf(req: http.IncomingMessage): string {
   const username = auth.user(req);
-  if (!auth.isAdmin(username)) throw new HttpError(403, 'only the admin manages projects and people');
+  if (!auth.isAdmin(username)) throw new HttpError(403, notAdminText(username));
   return username!;
+}
+/** w11591: a portal owner is also told who the admin is and what is left to them; anyone else reads as before. */
+function notAdminText(username: string | undefined): string {
+  const short = 'only the admin manages projects and people';
+  if (!portalOwner(username)) return short;
+  const names = auth.admins().map((a) => auth.userInfo(a)?.displayName ?? a).join(' or ');
+  if (!names) return short;
+  return `only the admin (${names}) manages projects and people: ask ${names} to make this change. As a portal owner you still manage the Portal settings, devices and the vault yourself`;
 }
 /** A one-time set-password link for a login, as its person opens it. */
 function passwordLinkFor(username: string): { link: string; expires: number } {

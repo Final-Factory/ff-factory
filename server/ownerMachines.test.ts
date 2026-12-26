@@ -234,11 +234,15 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
 
   // Off: as before this change. Only the admin.
   const NOT_ADMIN = 'only the admin manages projects and people';
+  // w11591: a portal owner is told who the admin is and what is left to them.
+  const NOT_ADMIN_OWNER = 'only the admin (ada) manages projects and people: ask ada to make this change. As a portal owner you still manage the Portal settings, devices and the vault yourself';
+  assert.equal((await ask('pat', 'GET', '/api/admin/people')).json.error, NOT_ADMIN_OWNER);
+  assert.equal((await ask('sam', 'GET', '/api/admin/people')).json.error, NOT_ADMIN);
   for (const who of ['sam', 'kim', 'max', 'pat']) {
     for (const [method, body] of [['PUT', { cap: 1, reserve: 0 }], ['DELETE', undefined]] as const) {
       const r = await ask(who, method, M(method === 'PUT' ? 'pc' : 'shared'), body);
       assert.equal(r.status, 403, `${who} ${method} while off`);
-      assert.equal(r.json.error, NOT_ADMIN);
+      assert.equal(r.json.error, who === 'pat' ? NOT_ADMIN_OWNER : NOT_ADMIN);
     }
   }
   assert.deepEqual((await ask('sam', 'GET', LIST)).json, { on: false, machines: [] });
