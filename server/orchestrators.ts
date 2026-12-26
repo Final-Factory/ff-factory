@@ -5553,12 +5553,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   private earlierPersonWords(chat: SessionHandle, quoted: string): { at?: string; text?: string; short?: boolean } | undefined {
     const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
-    const mine = this.store
-      .readTranscript(chat.info.id, 4000)
-      .filter((e): e is Extract<typeof e, { kind: 'user' }> => e.kind === 'user' && e.from === 'human' && Date.parse(e.t) >= since);
-    const hit = mine.findLast((e) => inPersonWords(quoted, [e.text]));
-    if (!hit) return undefined;
-    return wordCount(quoted) >= DECISION_WORDS_MIN ? { at: hit.t, text: hit.text } : { short: true };
+    for (const e of this.store.personMessagesBack(chat.info.id, since)) {
+      if (inPersonWords(quoted, [e.text])) return wordCount(quoted) >= DECISION_WORDS_MIN ? { at: e.t, text: e.text } : { short: true };
+    }
+    return undefined;
   }
 
   /**
@@ -5658,8 +5656,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     };
     const mine = events.filter((e): e is PersonEvent => e.kind === 'user' && e.from === 'human');
     const q = quoted?.trim();
-    const holding = q ? mine.filter((e) => Date.parse(e.t) >= since && inPersonWords(q, [e.text])).map(read) : [];
-    const found = holding.findLast((m) => m.typed) ?? holding.at(-1);
+    let found: ActsOn | undefined;
+    for (const e of q ? this.store.personMessagesBack(chatId, since) : []) {
+      if (!inPersonWords(q!, [e.text])) continue;
+      const m = read(e);
+      if (m.typed || !found) found = m;
+      if (m.typed) break;
+    }
     const start = chat.turnId ? events.findIndex((e) => e.kind === 'user' && e.uuid === chat.turnId) : -1;
     const last = (chat.turnFrom ?? chat.lastFrom) === 'human' ? mine.findLast((e) => start < 0 || e.seq >= events[start].seq) : undefined;
     return { acts: found ?? (last && read(last)), quoted: found };
