@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
-import { answeredForYou, cardHeld, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS, holding } from '../shared/cardReview.ts';
+import { answeredForYou, cardHeld, openCards, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS, holding } from '../shared/cardReview.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { answerMessage } from '../shared/questionCard.ts';
 import { decisionsOn, waitingItems } from '../shared/waiting.ts';
@@ -994,4 +994,157 @@ test('w11569: sent back, the wrong part may be pointed at only in the card\'s ow
   assert.equal(r.isError, false, r.text);
   await x.woken();
   await until('the worker has it', () => /The part meant, in your own words: "Items on the right wait/.test(x.back()));
+});
+
+const MAP = card('Should the belt test cover the asteroid map too?', 'Yes', 'No, the flat map is enough');
+const SAVES = card('Delete the 40 old player saves on the Mac?', 'Yes', 'No');
+/** Two cards of one worker, both before Ben, the second in front; `slow` keeps each turn of Ben's chat open a while. */
+async function both(t: T, slow: boolean, ...asks: [Record<string, unknown>, Record<string, unknown>]) {
+  const x = await asked(t);
+  await x.ask(asks[0]);
+  await decide(x, { outcome: 'pass' });
+  const clicks = [...x.w().needsYou!.asks![0]!.options.map((o) => answerMessage(x.w(), o.label))];
+  await x.ask(asks[1]);
+  await decide(x, { outcome: 'pass' });
+  assert.equal(cardsOf(x).length, 2);
+  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  // A click quotes the title: the turn it opens lasts a while. Not before: the worker's own turns would too.
+  await until('the worker is idle', () => x.info.status === 'idle');
+  if (slow) x.w().title = 'Belts #slow';
+  const send = (text: string) => x.sessions.send(x.ben.id, text, 'human', undefined, { requestedBy: BEN });
+  const note = (note: string, more: object = {}) => x.call(x.ben, 'update_work', { id: 'w1', note, ...more });
+  return { x, clicks, send, note, open: () => cardsOf(x).map((c) => /saves|asteroid|lane/.exec(c.question)?.[0]).sort() };
+}
+
+test('w11569: two clicks in one turn each answer their own card, whatever order they are recorded in', async (t) => {
+  const { x, clicks, send, note, open } = await both(t, true, SAVES, MAP);
+  send(clicks[1]!); // No, on the saves
+  send(answerMessage(x.w(), 'Yes')); // on the map
+  await until('both are in the turn', () => x.store.readTranscript(x.ben.id).filter((e) => e.kind === 'user' && /^Answer on w1/.test(e.text)).length === 2);
+  // Read wrongly by the orchestrator: neither card gets words nobody clicked.
+  const r = await note('Yes, delete all 40');
+  assert.match(r.text, /also clicked "No" on "Delete the 40/);
+  assert.deepEqual(open(), ['saves']);
+  const s = await note('Yes');
+  assert.match(s.text, /note: No;/, 'the click is the answer');
+  await until('the worker has both', () => {
+    if (x.agents.waker.pending(x.id)) x.agents.waker.fireEarly(x.id, 'test');
+    return /words: No\s[\s\S]*Delete the 40/.test(x.back()) && /words: Yes\s[\s\S]*asteroid/.test(x.back());
+  });
+  assert.doesNotMatch(x.back(), /delete all 40/i);
+});
+
+test('w11569: a click beside typed words is the answer to its card, and the words are not', async (t) => {
+  const { x, clicks, send, note, open } = await both(t, true, SAVES, MAP);
+  send(clicks[1]!);
+  send('And tell me how the belts look.');
+  await until('both are in the turn', () => x.store.readTranscript(x.ben.id).some((e) => e.kind === 'user' && /how the belts look/.test(e.text)));
+  assert.match((await note('Wants to know how the belts look')).text, /record that first/);
+  assert.deepEqual(open(), ['asteroid', 'saves']);
+  assert.match((await note('No')).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['asteroid']);
+});
+
+test('w11569: typed words go to the open card they are about; when that is not clear, to none', async (t) => {
+  const { x, note, open } = await both(t, false, SAVES, MAP);
+  const says = sayer(x);
+  await says('I would rather not, sorry about that one.');
+  assert.match((await note('Ben would rather not')).text, /2 open questions/);
+  assert.deepEqual(open(), ['asteroid', 'saves']);
+  const words = 'No, keep all of the old player saves please.';
+  await says(words);
+  assert.match((await note(words)).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['asteroid']);
+});
+
+test('w11569: words typed before a card came do not answer it, in the same turn too, nor words from while it was in review', async (t) => {
+  for (const mode of ['log', 'on'] as const) {
+    const x = await asked(t, mode);
+    await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+    x.sessions.send(x.ben.id, 'Yes, go ahead with that. #slow', 'human', undefined, { requestedBy: BEN });
+    await new Promise((r) => setTimeout(r, 30));
+    await x.ask(SAVES);
+    if (mode === 'on') await decide(x, { outcome: 'pass' });
+    const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Yes' });
+    assert.match(r.text, /came after their message/, mode);
+    assert.equal(cardsOf(x).length, 1);
+    assert.equal(x.w().notes!.at(-1)!.own, true, 'kept as theirs');
+  }
+});
+
+test('w11569: a card asked again with other meanings behind its answers is reviewed again', async (t) => {
+  const x = await asked(t);
+  const q = (d: string) => ({ ...ARCHIVE, questions: [{ ...ARCHIVE.questions[0]!, options: ARCHIVE.questions[0]!.options.map((o, i) => (i ? o : { ...o, description: d })) }] });
+  await x.ask(q('They move to the archive drive'));
+  await decide(x, { outcome: 'pass' });
+  await x.ask(q('All 40 copies go for good, with the saves in them'));
+  assert.equal(cardHeld(x.w()), true);
+  await decide(x, { outcome: 'pass' });
+  await x.ask(q('All 40 copies go for good, with the saves in them'));
+  assert.equal(cardHeld(x.w()), false, 'the very same is not');
+});
+
+test('w11569: a card asked again while it waits behind another is one card, not two', async (t) => {
+  const { x, open } = await both(t, false, SAVES, MAP);
+  await x.ask(SAVES);
+  assert.deepEqual(open(), ['asteroid', 'saves']);
+  assert.equal(cardHeld(x.w()), false, 'its person has it already');
+  // With a third in review, the one asked again neither shows nor drops it.
+  await x.ask(card('Which lane should the note name?', 'Lane A', 'Lane B'));
+  await x.ask(MAP);
+  assert.deepEqual(open(), ['asteroid', 'lane', 'saves']);
+  assert.equal(x.w().cardReview!.state, 'held');
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: a card shared with another request is answered, withdrawn and handed on there too, also while it waits in line', async (t) => {
+  const shared = async () => {
+    const b = await both(t, false, SAVES, MAP);
+    const copy = (c: WorkNeedsYou) => ({ ...structuredClone(c), also: undefined, sharedWith: 'w1' });
+    const [front, back] = [b.x.w().needsYou!, b.x.w().needsYouMore![0]!];
+    b.x.store.putWork({ ...structuredClone(b.x.w()), id: 'w2', title: 'The other', cardReview: undefined, cardReviews: undefined, needsYou: copy(back), needsYouMore: [copy(front)] } as WorkItem);
+    const w2 = () => b.x.store.work.get('w2')!;
+    return { ...b, w2, left: () => openCards(w2()).map((c) => /saves|asteroid/.exec(c.question)?.[0]) };
+  };
+  const a = await shared();
+  await sayer(a.x)('No, keep all of the old player saves please.');
+  await a.note('No, keep all of the old player saves please.');
+  assert.deepEqual(a.open(), ['asteroid']);
+  assert.deepEqual(a.left(), ['asteroid']);
+
+  const b = await shared();
+  await b.x.hooks().waiting_on_person!({ who: 'Ben', what: SAVES.what, withdraw: 'the saves are gone already' });
+  assert.deepEqual(b.open(), ['asteroid']);
+  assert.deepEqual(b.left(), ['asteroid']);
+
+  const c = await shared();
+  c.x.w().status = 'done';
+  c.x.o.standingStep(c.w2());
+  assert.deepEqual(c.left(), ['saves', 'asteroid']);
+  assert.ok(openCards(c.w2()).every((r) => !r.sharedWith && r.standing && !r.held));
+});
+
+test('w11569: a shared card its person has stays shown while a newer one is in review', async (t) => {
+  const x = await asked(t);
+  await x.ask(SAVES);
+  await decide(x, { outcome: 'pass' });
+  x.w().needsYou!.also = ['w2'];
+  x.store.putWork({ ...structuredClone(x.w()), id: 'w2', title: 'The other', cardReview: undefined, cardReviews: undefined, needsYou: { ...structuredClone(x.w().needsYou!), also: undefined, sharedWith: 'w1' } } as WorkItem);
+  await x.ask(MAP);
+  assert.match(x.w().needsYou!.question, /saves/);
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: an answer that fails midway leaves the card in review, on no tab', async (t) => {
+  const x = await asked(t);
+  await x.ask(FACT);
+  const o = x.o as unknown as { answerNeedsYou: (...a: unknown[]) => unknown };
+  const real = o.answerNeedsYou;
+  o.answerNeedsYou = () => { throw new Error('disk full'); };
+  const input = { outcome: 'answer', basis: 'facts', reason: 'the other one needs it', answer: 'BeltTest' };
+  assert.equal((await decide(x, input)).isError, true);
+  assert.equal(cardHeld(x.w()), true);
+  assert.equal(x.tab(), 0);
+  o.answerNeedsYou = real;
+  assert.equal((await decide(x, input)).isError, false);
 });

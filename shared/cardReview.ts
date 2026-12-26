@@ -3,6 +3,7 @@
 // own orchestrator reviews its project's cards. The pure parts the server and the page share; the review itself is
 // server/cardReview.ts, what only a person may decide is server/cardGates.ts; docs/orchestrators.md, "Every card is reviewed first".
 import type { WorkCardReview, WorkItem, WorkNeedsYou } from './types.ts';
+import { questionShareKey } from './workState.ts';
 
 export type CardReviewMode = 'off' | 'log' | 'on';
 /** What a project with no `cardReview` setting does, a new one included. */
@@ -36,6 +37,25 @@ type Carded = Pick<WorkItem, 'needsYou' | 'cardReview' | 'question' | 'flag' | '
 
 /** The review that holds a card of `w` back from its people now, if one does. */
 export const holding = (w: Pick<WorkItem, 'cardReview'>): WorkCardReview | undefined => (w.cardReview?.state === 'held' && w.cardReview.mode === 'on' ? w.cardReview : undefined);
+
+/** Every card on a request: the one shown and those that wait behind it, answered or not. */
+export const allCards = (w: Pick<WorkItem, 'needsYou' | 'needsYouMore'>): WorkNeedsYou[] => [...(w.needsYou ? [w.needsYou] : []), ...(w.needsYouMore ?? [])];
+/** Those nobody answered yet, the one shown first. */
+export const openCards = (w: Pick<WorkItem, 'needsYou' | 'needsYouMore'>): WorkNeedsYou[] => allCards(w).filter((r) => !r.answered);
+/** Whether two cards ask one question of one worker (w1812): the same wait, or the same one said on another request. */
+export const sameWait = (a: WorkNeedsYou, b: WorkNeedsYou): boolean => a.key === b.key || (a.worker === b.worker && questionShareKey(a.key) !== undefined && questionShareKey(a.key) === questionShareKey(b.key));
+/**
+ * The copies of `w`'s card `r` on other requests, shown there or waiting in line. A copy of a card that a newer one replaced
+ * goes with the card `w` shows. `all`: those already answered too.
+ */
+export function copiesOf(items: Iterable<WorkItem>, w: WorkItem, r: WorkNeedsYou, all = false): { x: WorkItem; c: WorkNeedsYou }[] {
+  const own = allCards(w);
+  return [...items].filter((x) => x !== w).flatMap((x) =>
+    (all ? allCards(x) : openCards(x))
+      .filter((c) => c.sharedWith === w.id && (sameWait(c, r) || (!c.answered && r === w.needsYou && !own.some((o) => sameWait(o, c)))))
+      .map((c) => ({ x, c })),
+  );
+}
 
 const needsHeld = (w: Pick<WorkItem, 'needsYou'>) => !!w.needsYou?.held && !w.needsYou.answered;
 

@@ -368,6 +368,12 @@ export function sameSubject(quote: string, asks: readonly { question: string; op
   });
 }
 
+/** Whether what a person said has a content word of the question: enough to tell two open ones apart, not to say it answers. */
+export function sharesWord(text: string, question: string): boolean {
+  const q = settleStems(question);
+  return [...settleStems(text)].some((x) => q.has(x));
+}
+
 /** Small words a bare reply is made of: which one, yes or no, as you say. It names nothing, so it can only be about what was asked. */
 const REPLY = new Set("yes yeah yep no nope ok okay sure please thanks thank you the a it that this is as your my first second third fourth last former latter one option answer choice go with for i i'd i'll take pick choose recommend recommended recommendation agree agreed fine good fairer better best sounds do keep leave way they are both neither none and".split(' '));
 /** Whether a message is only such a reply: "Yes please, do that for the trailer" is about a trailer. */
@@ -422,9 +428,10 @@ export function askedAgain(a: { question: string; options?: readonly { label: st
   const [x, y] = [tokens(a.question), tokens(b.question)];
   return x.size > 0 && y.size > 0 && ([...x].every((s) => y.has(s)) || [...y].every((s) => x.has(s)));
 }
-/** Whether two cards say the very same: every question and every answer. */
-export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks'>, b: Pick<WorkNeedsYou, 'question' | 'asks'>): boolean {
-  const text = (r: Pick<WorkNeedsYou, 'question' | 'asks'>) => [r.question, ...(r.asks ?? []).flatMap((q) => [q.question, labelsOf(q)])].map(same).join('\n');
+/** Whether two cards say the very same: every question, every answer with what it means, and what stands beside them. */
+export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after'>, b: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after'>): boolean {
+  const text = (r: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after'>) =>
+    [r.question, r.about ?? '', r.after ?? '', ...(r.asks ?? []).flatMap((q) => [q.question, q.about ?? '', ...q.options.map((o) => `${o.label}: ${o.description ?? ''}`).sort()])].map(same).join('\n');
   return text(a) === text(b);
 }
 

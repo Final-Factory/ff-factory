@@ -226,13 +226,17 @@ export function clicked(message: string): { id: string; asked: string; answer: s
   return answer ? { id, asked: m.slice(start + head.length, from), answer } : undefined;
 }
 
+/** Whether a click quoting `asked` quotes this question. */
+export function quotes(asked: string, question: string): boolean {
+  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+  return flat(splitMedia(question).text.slice(0, 300)) === flat(asked);
+}
+
 /** Whether a click quoting `asked` was on the card `w` shows: all its questions, or one of them that is a card of its own. */
 export function clickedOn(asked: string, w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>): boolean {
   const { asks, text } = cardQuestions(w);
   const each = asks.map((a) => splitMedia(a.question).text);
-  const list = [...(w.needsYou?.asks ?? w.question?.asks ?? [])].map((a) => splitMedia(a.question).text);
-  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
-  return [each.length ? each.join(' / ') : text, ...list].some((q) => flat(q.slice(0, 300)) === flat(asked));
+  return [each.length ? each.join(' / ') : text, ...(w.needsYou?.asks ?? w.question?.asks ?? []).map((a) => a.question)].some((q) => quotes(asked, q));
 }
 
 /** The stills and clips a card previews: the question's own media first, then the review files the wait names. */

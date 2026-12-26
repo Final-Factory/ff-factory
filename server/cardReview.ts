@@ -12,7 +12,7 @@
 // setting turned off, another card in its place) it goes on to its person, marked "not reviewed". The review's own limit
 // only ever does that: it never answers and never closes. The state is on the request (WorkItem.cardReview), so a restart
 // keeps it. Pure parts: shared/cardReview.ts; what only a person may decide: server/cardGates.ts.
-import { holding, CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
+import { copiesOf, holding, openCards, sameWait, CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import type { CardReviewState, Requester, WorkCardReview, WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, pickedAnswer, QUOTE_MAX, quotedNote, sameQuestionAs, sameSubject, wholeSentences, WRONG, type Wrong } from './cardGates.ts';
@@ -179,15 +179,20 @@ export class CardReviews {
     this.sharers(w);
   }
 
-  /** The requests that share the card `w` shows are held as it is. */
+  /** The requests that share a card of `w` are held as it is. */
   private sharers(w: WorkItem) {
-    const on = !!w.needsYou?.held && !w.needsYou.answered;
-    // Every request that says it shares this one's card, not only those the card names: a newer card in its place names others.
+    // Every request that says it shares one of this one's cards, not only those the card names: a newer card in its place names others.
     for (const x of this.host.items()) {
-      if (x === w || x.needsYou?.sharedWith !== w.id || !!x.needsYou.held === on) continue;
-      if (on) x.needsYou.held = true;
-      else delete x.needsYou.held;
-      this.host.put(x);
+      let changed = false;
+      for (const c of openCards(x)) {
+        if (x === w || c.sharedWith !== w.id) continue;
+        const on = !!(openCards(w).find((r) => sameWait(r, c)) ?? openCards(w)[0])?.held;
+        if (!!c.held === on) continue;
+        if (on) c.held = true;
+        else delete c.held;
+        changed = true;
+      }
+      if (changed) this.host.put(x);
     }
   }
 
@@ -225,6 +230,11 @@ export class CardReviews {
     const live = r.mode === 'on' && this.stands(w, r);
     if (state === 'timed-out' && live && r.kind === 'needsYou') w.needsYou!.notReviewed = line(reason, 200);
     this.finish(w, state, reason);
+    // From now on its person has it: only what they say later can be about it.
+    if (live && r.kind === 'needsYou') {
+      w.needsYou!.since = w.cardReview!.doneAt;
+      this.host.put(w);
+    }
     if (live) this.host.deliver(w, { ...r, state, reason: line(reason, 300) }, skip);
   }
 
@@ -240,14 +250,14 @@ export class CardReviews {
 
   /**
    * A card its person has already keeps its place, and can be answered, while a newer one on the same request is in review:
-   * the newer one waits behind it, and comes in front when its review ends (unpark). Not the dispatcher's own question, nor
-   * one other requests share: those are read together with the request itself.
+   * the newer one waits behind it, and comes in front when its review ends (unpark). Not the dispatcher's own question: it is
+   * read together with the request itself.
    */
   park(w: WorkItem) {
     const r = holding(w);
     const n = w.needsYou;
-    if (!r || r.kind !== 'needsYou' || !n?.held || n.key !== r.key || n.answered || n.kind === 'question' || n.also?.length) return;
-    const back = w.needsYouMore?.filter((x) => !x.held).at(-1);
+    if (!r || r.kind !== 'needsYou' || !n?.held || n.key !== r.key || n.answered || n.kind === 'question') return;
+    const back = w.needsYouMore?.filter((x) => !x.held && !x.sharedWith).at(-1);
     if (!back) return;
     w.needsYou = back;
     w.needsYouMore = [...w.needsYouMore!.filter((x) => x !== back), n];
@@ -481,7 +491,7 @@ export class CardReviews {
       if (log) return recorded();
       const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${[...wrong, ...(fixed ? [] : [(input.text ?? '').trim().slice(0, 2000) || reason])].join(' ')}${at}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
       const snapshot = { ...held };
-      const problem = this.host.sendBack(w, held, text);
+      const problem = this.whole(w, held, () => this.host.sendBack(w, held, text));
       if (problem) throw new Error(`it cannot be sent back: ${problem}. Pass it, correct it or answer it`);
       w.cardReview = snapshot;
       this.finish(w, 'returned', reason);
@@ -537,7 +547,7 @@ export class CardReviews {
       const snapshot = { ...held, ...(w.needsYou?.key === held.key ? { card: structuredClone({ ...w.needsYou, held: undefined }) } : {}) };
       this.hold(w, false);
       const said = input.basis === 'their_words' ? `What ${names(others.length ? others : held.to)} wrote earlier: "${input.quote!.trim()}"${rest.length ? `\n\nAll they wrote there: ${rest.map((x) => `"${x}"`).join(' ')}` : ''}\n\nThe orchestrator holds that this decides your question. If it does not, ask again and say why.` : answer;
-      const done = this.host.answer(w, held, `${said}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller);
+      const done = this.whole(w, held, () => this.host.answer(w, held, `${said}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller));
       if ('problem' in done) {
         w.cardReview = held;
         this.hold(w, true);
@@ -555,11 +565,25 @@ export class CardReviews {
     if (log) return recorded();
     const snapshot = { ...held };
     this.hold(w, false);
-    const done = this.host.close(w, this.mootText(w, held.question, held.to));
+    const done = this.whole(w, held, () => this.host.close(w, this.mootText(w, held.question, held.to)));
     w.cardReview = snapshot;
     this.finish(w, 'moot', reason);
     this.host.promote(w);
     return `${w.id}'s card is closed: ${reason}. ${done}`;
+  }
+
+  /** `act` ends the card in review; when it fails midway the card is in review as before, never half ended. */
+  private whole<T>(w: WorkItem, held: WorkCardReview, act: () => T): T {
+    const n = this.cardOf(w, held);
+    const before = n && structuredClone({ ...n, held: held.mode === 'on' ? true : undefined });
+    try {
+      return act();
+    } catch (e) {
+      w.cardReview = held;
+      if (n && before && w.needsYou === n) w.needsYou = before;
+      this.sharers(w);
+      throw e;
+    }
   }
 
   /**
@@ -594,9 +618,11 @@ export class CardReviews {
       const added = `The project's orchestrator adds: ${text}`;
       if (r.kind !== 'flag') {
         return () => {
-          for (const x of [w, ...(w.needsYou!.also ?? []).map((id) => this.host.get(id)).filter((y): y is WorkItem => y?.needsYou?.sharedWith === w.id)]) {
-            x.needsYou!.added = text;
-            if (x !== w) this.host.put(x);
+          const copies = copiesOf(this.host.items(), w, w.needsYou!);
+          w.needsYou!.added = text;
+          for (const { x, c } of copies) {
+            c.added = text;
+            this.host.put(x);
           }
           this.host.stamp(w, `added under the question by the project's orchestrator: "${line(text, 300)}" (w11569)`);
         };
@@ -626,15 +652,14 @@ export class CardReviews {
         if (ask) n.asks = structuredClone(ask);
         n.question = text || ask!.map((a) => a.question).join('\n\n');
       };
+      const copies = copiesOf(this.host.items(), w, w.needsYou!);
       put(w.needsYou!);
       if (w.question && r.key === `question:${w.question.at}`) {
         w.question.text = w.needsYou!.question;
         if (ask) w.question.asks = structuredClone(ask);
       }
-      for (const id of w.needsYou!.also ?? []) {
-        const x = this.host.get(id);
-        if (x?.needsYou?.sharedWith !== w.id) continue;
-        put(x.needsYou);
+      for (const { x, c } of copies) {
+        put(c);
         this.host.put(x);
       }
     };

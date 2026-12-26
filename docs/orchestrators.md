@@ -3967,10 +3967,13 @@ go for deleting, spending, publishing, releasing or changing settings, computers
 **A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
 person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
 it open, and so does a note that asks back or puts it off ("which reports?", "ask me tomorrow"); on what only a person decides the note must name
-the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted.
+the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
+the same goes for a card that came after the message, in one turn too. A click is the answer, whatever the note says: of two
+clicks in a turn each is recorded on its own card, one note each. With several questions open, typed words go to the one they
+are about (a bare "yes" to the one shown); when that is not clear they answer none, and `update_work` says which are open.
 
 **One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
-same answers and every word of one in the other (`askedAgain`); reworded, it is reviewed again. Any other stays open beside it: while
+same answers and every word of one in the other (`askedAgain`); reworded, or with other meanings behind the same answers, it is reviewed again. Any other stays open beside it: while
 the new one is in review it waits behind the one the person has, and a click answers the card it was made on, also when another has come to the front since; `withdraw` closes only the one
 whose words it gives, also when it is the only one. The dispatcher's second question on a request must carry its first, still open one. Asked
 again while it is being checked, a card keeps its first time limit.
@@ -3989,7 +3992,7 @@ sends that worker says it is not the person's answer. No timer closes one, answe
 default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
 (`waiting_on_person` with `withdraw`), or the request closed. When its person writes in the worker's own chat, or the worker's
 next report no longer waits on it, the worker is asked once whether it still needs the answer: these rules hold in every mode of the setting, `off` too. A question two requests share
-(w1812) is asked by the other when the first closes. A request reported done over an open question says so.
+(w1812) is asked by the other when the first closes, and is answered or withdrawn on both, also where it waits in line. A request reported done over an open question says so.
 
 **Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
 list in its own turn), a question a person handed to another, and a hand-up card.
