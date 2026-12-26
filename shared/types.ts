@@ -1636,6 +1636,11 @@ export interface MachineSandbox {
    * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
    */
   madeHere?: boolean;
+  /**
+   * w11591: a light folder this computer's daemon would refuse to delete for this portal: another portal on the computer made
+   * it (machine/daemon.ts, "was not made by this project"). Only for what is said of the folder. Sent by daemons from w11591 on.
+   */
+  otherPortals?: boolean;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free

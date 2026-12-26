@@ -7230,7 +7230,9 @@ export class Daemon {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
       // w11545: nor is a light folder where the other project's worker is
       if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
-      return here.length ? { ...sb, lingering: here } : sb;
+      // w11591: the portal says whose a folder is that this daemon would refuse to delete for it
+      const theirs = !this.cleansRoot() && !this.lightMade().has(sb.id);
+      return { ...sb, ...(here.length ? { lingering: here } : {}), ...(theirs ? { otherPortals: true } : {}) };
     });
     this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.children?.sandboxOwner?.() ? { handedOver: this.children.sandboxOwner() } : {}), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
   }

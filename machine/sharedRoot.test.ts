@@ -351,6 +351,18 @@ test('w11545: neither daemon deletes a light folder the other made, with its wor
   }
   assert.deepEqual(removed, []);
   assert.ok(fs.existsSync(path.join(at('agent1'), 'work.txt')) && fs.existsSync(path.join(at('agent2'), 'work.txt')));
+  // w11591: its report says which folder is another portal's, so that the portal can say so; the parent says it of none.
+  const reported = (i: unknown) => {
+    const w = i as Wire & { reportSandboxes(): void };
+    const got: { type: string; list?: { id: string; otherPortals?: boolean }[] }[] = [];
+    w.send = (x) => void got.push(x as (typeof got)[0]);
+    Object.assign(w, { pool: { configured: true, list: () => [], diskState: () => undefined } });
+    w.reportSandboxes();
+    return got.find((x) => x.type === 'sandboxes')!.list!.filter((x) => x.id.startsWith('agent')).map((x) => [x.id, !!x.otherPortals]);
+  };
+  assert.deepEqual(reported(child), [['agent1', true], ['agent2', false]]);
+  assert.deepEqual(reported(parent), [['agent1', false], ['agent2', false]]);
+
   await ask(child, { sandbox: 'agent2', op: 'delete' });
   assert.deepEqual(removed, ['agent2'], 'the control: its own folder it may delete');
 });

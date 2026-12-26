@@ -10468,7 +10468,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
     const kept = this.placeAgain.lightKept(m.id, sb);
-    return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
+    const whose = sb.otherPortals ? ', belongs to another portal on this computer: only that portal deletes it' : this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it';
+    return [`- ${m.id}/${sb.id} (light folder${whose}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
 
   /**

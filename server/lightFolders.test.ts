@@ -29,7 +29,7 @@ import { MachineManager } from './machines.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { until, repos, deps, FakeAgent, PROBES } from './machineSandboxesTestKit.ts';
 import type { Config } from './config.ts';
-import { noLightFolderRefusal } from './agents.ts';
+import { Agents, noLightFolderRefusal } from './agents.ts';
 
 const NOW = Date.parse('2026-11-26T12:00:00Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -1681,4 +1681,14 @@ test('w11172: only a downloading git gets the limits, ahead of what its caller s
     assert.deepEqual(a.slice(-4), ['-c', 'pack.threads=1', c, 'origin']);
     assert.ok(a.indexOf('pack.threads=2') > 0 && a.indexOf('pack.threads=2') < a.indexOf('pack.threads=1'));
   }
+});
+
+test("w11591: another portal's light folder is not said to be deleted by this one", () => {
+  const said = (over: Partial<MachineSandbox>) => {
+    const self = { placeAgain: { lightKept: () => undefined }, lightBusy: () => false, agentsPart: () => '' };
+    const sb = { id: 'agent1', path: '/r/agent1', status: 'ready', ...over } as MachineSandbox;
+    return (Agents.prototype as unknown as { describeLightFolder(m: Machine, sb: MachineSandbox): string }).describeLightFolder.call(self, { id: 'pc' } as Machine, sb).trim();
+  };
+  assert.equal(said({}), '- pc/agent1 (light folder, empty: deleted once no open request holds it): ready; /r/agent1');
+  assert.equal(said({ otherPortals: true }), '- pc/agent1 (light folder, belongs to another portal on this computer: only that portal deletes it): ready; /r/agent1');
 });
