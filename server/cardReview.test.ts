@@ -9,7 +9,7 @@ import { answerMessage } from '../shared/questionCard.ts';
 import { decisionsOn, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import type { SessionHandle } from './sessions.ts';
-import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, noAnswer, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, noAnswer, PERSON_GATES, quotedNote, sameSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
 import { BEN, LOTH, firstTurn, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
 type T = Parameters<typeof setupOnMachine>[0];
@@ -1147,4 +1147,97 @@ test('w11569: an answer that fails midway leaves the card in review, on no tab',
   assert.equal(x.tab(), 0);
   o.answerNeedsYou = real;
   assert.equal((await decide(x, input)).isError, false);
+});
+
+test('w11569: which of several open questions words are about', () => {
+  const q = (question: string, ...labels: string[]) => [{ question, options: labels.map((label) => ({ label })) }];
+  const lane = q('Which lane goes first where two belts merge?', 'The left lane first, as today', 'Both lanes in turn');
+  const mac = q('Delete the old player saves on the Mac?', 'Yes', 'No');
+  const pc = q('Delete the old player saves on the PC?', 'Yes', 'No');
+  const fix = q('Which one do I fix first?', 'The save menu', 'The belt tool');
+  for (const [text, cards, want] of [
+    // One word in common names nothing.
+    ['Yes, that will save us time.', [lane, mac], undefined],
+    ['Yes, I tried it on my Mac and it looks right.', [lane, mac], undefined],
+    ['Please also write the changelog entry in French.', [lane, mac], undefined],
+    ['The save menu', [fix, mac], 0],
+    ['The left lane, please', [mac, lane], 1],
+    ['No, keep all of the old player saves please.', [lane, mac], 1],
+    ['Yes, delete the old player saves on the PC.', [pc, mac], 0],
+    ['The PC ones can go.', [pc, mac], 0],
+    ['Yes, delete the old player saves.', [pc, mac], undefined],
+    ['> Delete the old player saves on the Mac?\n\nYes', [pc, mac], 1],
+    ['Yes', [lane, mac], undefined],
+  ] as const) assert.equal(whichAsked(text, cards), want, text);
+});
+
+test("w11569: a bare yes is to the card shown, and the orchestrator's note never moves it to one only a person decides", async (t) => {
+  const { x, note, open } = await both(t, false, SAVES, MAP);
+  const says = sayer(x);
+  await says('Yes');
+  assert.match((await note('Yes, the old player saves can be deleted')).text, /2 open questions/);
+  await says('Both would be nice to have, I suppose.');
+  assert.match((await note('Yes, delete the old player saves')).text, /2 open questions/);
+  assert.deepEqual(open(), ['asteroid', 'saves']);
+  await says('Yes, that will save us time.');
+  assert.match((await note('Yes, that will save us time.')).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['saves']);
+});
+
+test('w11569: a longer yes that names nothing does not answer a shown card only a person decides', async (t) => {
+  const { x, note, open } = await both(t, false, MAP, SAVES);
+  const says = sayer(x);
+  await says('Yes, that will help us a lot this week.');
+  assert.match((await note('Yes, that will help us a lot this week.')).text, /2 open questions/);
+  assert.deepEqual(open(), ['saves', 'asteroid']);
+  await says('Yes please');
+  assert.match((await note('Yes please')).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['asteroid']);
+});
+
+test('w11569: an answer to a card leaves a design question in review open', async (t) => {
+  const x = await asked(t);
+  await x.ask(MAP);
+  await decide(x, { outcome: 'pass' });
+  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  const w = x.w();
+  const to = [{ userId: 'ben', displayName: 'Ben' }];
+  w.flag = { kind: 'design', text: 'Should belts be free to build in the demo?', at: new Date().toISOString(), for: to };
+  w.status = 'question';
+  (x.o as unknown as { raiseCard(w: WorkItem, c: object): void }).raiseCard(w, { kind: 'flag', to, worker: x.id, question: w.flag.text, message: 'a design question' });
+  assert.equal(w.cardReview!.state, 'held');
+  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  await sayer(x)('Yes, cover the asteroid map too.');
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Yes, cover the asteroid map too.' });
+  assert.match(r.text, /design question is still being checked/);
+  assert.equal(cardsOf(x).length, 0);
+  assert.ok(x.w().flag);
+  assert.equal(x.w().status, 'question');
+  assert.equal(x.w().cardReview!.state, 'held');
+});
+
+test('w11569: a copy on another request stays held with its card, is new when that is, and comes back when an answer fails', async (t) => {
+  const start = async (q: Record<string, unknown>) => {
+    const x = await asked(t);
+    await x.ask(q);
+    x.w().needsYou!.also = ['w2'];
+    x.store.putWork({ ...structuredClone(x.w()), id: 'w2', title: 'The other', cardReview: undefined, cardReviews: undefined, needsYou: { ...structuredClone(x.w().needsYou!), also: undefined, sharedWith: 'w1' } } as WorkItem);
+    return { x, w2: () => x.store.work.get('w2')! };
+  };
+  const copyOf = (w: WorkItem) => openCards(w).find((c) => c.sharedWith === 'w1');
+  const a = await start(SAVES);
+  (a.x.o as unknown as { needsYou(w: WorkItem, r: object): void }).needsYou(a.w2(), { kind: 'declared', key: 'declared:zz:1', question: 'Should the belt test cover the asteroid map too?', names: ['Ben'], asks: MAP.questions, worker: a.x.id });
+  assert.equal(copyOf(a.w2())!.held, true, 'another card there does not show it');
+  await decide(a.x, { outcome: 'pass' });
+  assert.equal(copyOf(a.w2())!.held, undefined);
+  assert.equal(copyOf(a.w2())!.since, a.x.w().needsYou!.since, 'words from before count on neither');
+
+  const b = await start(FACT);
+  const o = b.x.o as unknown as { answerNeedsYou: (...x: unknown[]) => unknown };
+  const real = o.answerNeedsYou.bind(b.x.o);
+  o.answerNeedsYou = (...x) => { real(...x); throw new Error('disk full'); };
+  assert.equal((await decide(b.x, { outcome: 'answer', basis: 'facts', reason: 'the other one needs it', answer: 'BeltTest' })).isError, true);
+  assert.equal(b.w2().needsYou!.answered, undefined);
+  assert.equal(b.w2().needsYou!.held, true);
+  assert.equal(cardHeld(b.x.w()), true);
 });

@@ -234,6 +234,10 @@ export class CardReviews {
     if (live && r.kind === 'needsYou') {
       w.needsYou!.since = w.cardReview!.doneAt;
       this.host.put(w);
+      for (const { x, c } of copiesOf(this.host.items(), w, w.needsYou!)) {
+        c.since = w.cardReview!.doneAt;
+        this.host.put(x);
+      }
     }
     if (live) this.host.deliver(w, { ...r, state, reason: line(reason, 300) }, skip);
   }
@@ -576,11 +580,17 @@ export class CardReviews {
   private whole<T>(w: WorkItem, held: WorkCardReview, act: () => T): T {
     const n = this.cardOf(w, held);
     const before = n && structuredClone({ ...n, held: held.mode === 'on' ? true : undefined });
+    const copies = n ? copiesOf(this.host.items(), w, n).map(({ x, c }) => ({ x, c, was: structuredClone(c) })) : [];
     try {
       return act();
     } catch (e) {
       w.cardReview = held;
       if (n && before && w.needsYou === n) w.needsYou = before;
+      for (const { x, c, was } of copies) {
+        for (const k of Object.keys(c)) delete (c as unknown as Record<string, unknown>)[k];
+        Object.assign(c, was);
+        this.host.put(x);
+      }
       this.sharers(w);
       throw e;
     }

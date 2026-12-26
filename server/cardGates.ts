@@ -368,11 +368,42 @@ export function sameSubject(quote: string, asks: readonly { question: string; op
   });
 }
 
-/** Whether what a person said has a content word of the question: enough to tell two open ones apart, not to say it answers. */
-export function sharesWord(text: string, question: string): boolean {
-  const q = settleStems(question);
-  return [...settleStems(text)].some((x) => q.has(x));
+type Asked = { question: string; options?: readonly { label: string }[] };
+const bare = (s: string) => (plain(s).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
+const holds = (text: string, part: string) => ` ${text} `.includes(` ${part} `);
+/** Words that tell no question from another. */
+const SMALL = new Set("the a an and or but if so than then of to in on at by for from with as is are was were be been it its this that these those there here he she they them we us you your my our me i im ill id will would can could should may might must do does did has have had not no yes yeah ok okay please just too also all any some which what who when where why how one ones now".split(' '));
+const telling = (s: string) => new Set(bare(s).split(' ').filter((x) => x.length > 1 && !SMALL.has(x)).map((x) => (x.length > 3 ? x.replace(/s$/, '') : x)));
+
+/**
+ * Which of several open questions a text is about, by its place in `cards`, each card's own questions (w11569). In this order: the
+ * question it quotes, the answer it is word for word, the one it shares at least two words with. One shared word names nothing: "that
+ * will save us time" is not about deleting saves. Two alike ("... on the PC?", "... on the Mac?") are told apart by the words only
+ * one of them has. Undefined: none, or not clear which.
+ */
+export function whichAsked(text: string, cards: readonly (readonly Asked[])[]): number | undefined {
+  const only = (hit: (c: readonly Asked[], i: number) => boolean) => {
+    const at = cards.flatMap((c, i) => (hit(c, i) ? [i] : []));
+    return at.length === 1 ? at[0] : undefined;
+  };
+  const said = bare(text);
+  const quoted = cards.map((c) => c.some((a) => bare(a.question).split(' ').length > 2 && holds(said, bare(a.question.slice(0, 300)))));
+  if (quoted.some(Boolean)) return only((_, i) => quoted[i]!);
+  const picked = only((c) => c.some((a) => a.options?.some((o) => !plainReply(o.label) && bare(o.label) === said)));
+  if (picked !== undefined) return picked;
+  const mine = telling(text);
+  const words = cards.map((c) => telling(c.flatMap((a) => [a.question, ...(a.options ?? []).map((o) => o.label)]).join('\n')));
+  const shared = words.map((q) => [...mine].filter((x) => q.has(x)));
+  const near = shared.map((s, i) => s.length >= Math.max(1, Math.min(2, words[i]!.size)));
+  if (near.filter(Boolean).length === 1) return near.indexOf(true);
+  // Of two that ask nearly the same, or that it is near to both: the one with a word of its own in it, when no other has one.
+  const alike = words.every((q, i) => words.every((p, j) => i === j || [...q].filter((x) => p.has(x)).length * 2 >= Math.min(p.size, q.size)));
+  if (!near.some(Boolean) && !alike) return undefined;
+  return only((_, i) => (near[i] || !near.some(Boolean)) && shared[i]!.some((x) => words.every((q, j) => j === i || !q.has(x))));
 }
+
+/** Whether a message begins as an answer to what was just shown: yes, no, or as you say. */
+export const startsAsReply = (text: string): boolean => /^\W*(yes|yeah|yep|no|nope|ok|okay|sure|agreed|go ahead|do it|fine)\b/i.test(plain(text));
 
 /** Small words a bare reply is made of: which one, yes or no, as you say. It names nothing, so it can only be about what was asked. */
 const REPLY = new Set("yes yeah yep no nope ok okay sure please thanks thank you the a it that this is as your my first second third fourth last former latter one option answer choice go with for i i'd i'll take pick choose recommend recommended recommendation agree agreed fine good fairer better best sounds do keep leave way they are both neither none and".split(' '));

@@ -118,8 +118,8 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, sameCardText, sameSubject, sharesSubject, sharesWord, verbatimParts, wholeSentences } from './cardGates.ts';
-import { allCards, approvalKey, cardReviewMode, copiesOf, flagKey, holding, openCards, questionKey, sameWait, standingCard } from '../shared/cardReview.ts';
+import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, sameCardText, sameSubject, sharesSubject, startsAsReply, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
+import { allCards, approvalKey, cardReviewMode, copiesOf, flagHeld, flagKey, holding, openCards, questionKey, sameWait, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
@@ -1349,7 +1349,8 @@ export class Orchestrators {
     // That may have put another one in front.
     r = w.needsYou ?? r;
     const kept = { ...r };
-    delete kept.held;
+    // A copy of another request's card stays held as long as that one is in review.
+    if (!kept.sharedWith) delete kept.held;
     w.needsYouMore = [...(w.needsYouMore ?? []).filter((x) => x.key !== r.key), kept];
     this.stamp(w, `[needs you] of ${r.worker ? `worker ${r.worker}` : 'the dispatcher'} kept open behind a newer one: it comes back when that is answered (w11569)`);
   }
@@ -1414,21 +1415,22 @@ export class Orchestrators {
     const seen = open.filter((o) => msgs.some((m) => had(o, m.at)));
     if (!seen.length) return { stale: true };
     if (seen.length === 1) return { on: seen[0]! };
-    const lower = (s: string) => s.replace(/\s+/g, ' ').toLowerCase();
-    const about = (text: string): OpenFor | undefined => {
-      // The question's own words tell first: "keep the old saves" shares "keep" with half the answers there are.
-      const own = seen.filter((o) => o.asks.some((a) => sharesWord(text, a.question)));
-      const by = own.length === 1 ? own : seen.filter((o) => o.asks.some((a) => sameSubject(text, [a])));
-      const list = by.length ? by : seen.filter((o) => o.asks.some((a) => a.options?.some((x) => x.label.length > 3 && lower(text).includes(lower(x.label)))));
-      return list.length === 1 ? list[0] : undefined;
-    };
+    const about = (text: string): OpenFor | undefined => seen[whichAsked(text, seen.map((o) => o.asks)) ?? -1];
     // A reply that quotes the card it is under says which by that quote.
     const theirs = [...(quoted.length ? [words!] : []), msgs.map((m) => m.text).join('\n')];
     const raw = heard.filter((m) => !clicked(personPart(m.text))).map((m) => m.text).join('\n');
     const front = seen.find((o) => !o.r || o.r === w.needsYou);
-    const on = theirs.map(about).find(Boolean) ?? about(raw) ?? about(note) ?? (plainReply(theirs.at(-1)!) ? front : undefined);
+    const kept = (o: OpenFor) => gatedOn(o.r ? { ...w, needsYou: o.r } : w);
+    const on = theirs.map(about).find(Boolean) ?? about(raw);
     if (on) return { on };
-    return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none: give one note for each, naming what it is about` };
+    // Their words name none. A bare "yes" is to the one they were shown; a longer one too, unless only they decide that. The note is
+    // an orchestrator's reading: it may point at a question, never at one only a person decides, and never move a bare reply.
+    const read = about(note);
+    const bare = plainReply(theirs.at(-1)!);
+    const shown = front && (bare || (startsAsReply(theirs.at(-1)!) && !kept(front))) ? front : undefined;
+    if (shown && (!read || read === shown)) return { on: shown };
+    if (read && !bare && !kept(read)) return { on: read };
+    return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none and no worker was told: if their words do answer one, give a note for each and quote in words the sentence that names it, else ask them which; anything else a worker should know goes with message_agent` };
   }
 
   /** The oldest card kept behind another takes the free slot. */
@@ -4637,6 +4639,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // itself, and its answer or an earlier message's words are the answer, never this note's account of them. A note that
     // answers nothing is kept as theirs all the same.
     let unseen = false;
+    // A design question still in review was not before them: an answer to a card leaves it open.
+    let flagWaits = false;
     const heard = !note || !mine.own ? [] : mine.earlier ? [{ text: mine.message!, at: mine.at! }] : this.turnPersonEvents(chat);
     const refuse = (why: string) => {
       unseen = !mine.earlier;
@@ -4646,6 +4650,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (note && mine.own && this.openFor(w).length) {
       const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier) : { stale: askedSince(w) === Infinity };
       this.bring(w, to.on?.r);
+      flagWaits = !!to.on?.r && flagHeld(w);
       if (to.answer) {
         note = to.answer;
         if (to.question) input.answers_question = to.question;
@@ -4716,7 +4721,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (held) {
         if (w.question) what.push(`the question stays open: a note outside ${owner.displayName}'s own turn answers nothing, it waits on their answer`);
       } else if (!partOnly) {
-        if (w.status === 'question' && !keeps) w.status = 'new';
+        if (w.status === 'question' && !keeps && !flagWaits) w.status = 'new';
         // w3615: answered by someone it was not asked of (another requester): the asked people's cards about it go too.
         const settled = !keeps && w.humanAsked ? this.settleQuestion(w, owner.displayName, { except: owner, keepRecord: true }) : undefined;
         if (settled?.asked.length) {
@@ -4733,6 +4738,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       // w11569: a design question waits for a person's own words too: their orchestrator's note adds to it.
       if (w.flag && !w.humanAsked) what.push(`the ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} stays open: a note outside ${owner.displayName}'s own turn answers nothing`);
+      else if (w.flag && flagWaits) what.push('its design question is still being checked and stays open');
       else if (w.flag) {
         what.push(`answers the ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} "${clip(w.flag.text, 120)}"`);
         w.flag = undefined;

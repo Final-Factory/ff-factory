@@ -3970,7 +3970,11 @@ it open, and so does a note that asks back or puts it off ("which reports?", "as
 the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
 the same goes for a card that came after the message, in one turn too. A click is the answer, whatever the note says: of two
 clicks in a turn each is recorded on its own card, one note each. With several questions open, typed words go to the one they
-are about (a bare "yes" to the one shown); when that is not clear they answer none, and `update_work` says which are open.
+are about (`whichAsked`: the question they quote, the answer they are word for word, or at least two words in common; two alike are told
+apart by the words only one has). Words that name none go to the one shown when they are a bare "yes" or begin as one, a longer one only when
+that question is not one only a person decides. The orchestrator's note never moves a bare reply to another card, and never picks one only a
+person decides. When it is not clear, they answer none, and `update_work` says which are open. An answer to a card leaves a design
+question that is still in review open.
 
 **One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
 same answers and every word of one in the other (`askedAgain`); reworded, or with other meanings behind the same answers, it is reviewed again. Any other stays open beside it: while
