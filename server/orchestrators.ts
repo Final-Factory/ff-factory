@@ -85,7 +85,7 @@ import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { HEAVY_WORK_CARRY_ON, heavyPauseOf, slotPausedText, slotWaitWhat, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
-import { findLoadTestYes, findNeedsYouLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
+import { findLoadTestYes, findNeedsYouLoadTestYes, YES_HOURS, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
@@ -1050,9 +1050,13 @@ export class PermissionAnswerRefused extends Error {
 export const DECISION_WORDS_HOURS = 72;
 type PersonEvent = Extract<TranscriptEvent, { kind: 'user' }>;
 export const DECISION_WORDS_MIN = 4;
+/** w11623: where a refused quote was found, too long ago to pass. */
+const tooOld = (n: string, at: string) => `in a message of ${n}'s own of ${at.slice(0, 16).replace('T', ' ')} UTC, older than the ${DECISION_WORDS_HOURS} hours one counts for (found, but too old: ask them again)`;
 const wordCount = (quoted: string) => quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '').split(/\s+/).filter(Boolean).length;
-/** w11585: how many verified routed messages' words a chat keeps. */
-const ROUTED_WORDS_KEPT = 20;
+/** w11623: how far back a refusal looks for a quote older than DECISION_WORDS_HOURS, to say so. It never passes a gate. */
+const OLDER_WORDS_DAYS = 30;
+/** w11585: how many characters of verified routed messages' words a chat keeps, the newest first; their age is what ends them. */
+const ROUTED_WORDS_CHARS = 400_000;
 
 /** w10866: Orchestrators.trunkFixFacts. */
 interface TrunkFixFacts {
@@ -1306,7 +1310,13 @@ export class Orchestrators {
         howTo: (w, person) => (w.needsYou && !w.needsYou.answered ? howToAnswer(w, w.needsYou, person) : w.cardReview?.kind === 'needsYou' ? undefined : `Tell ${person} in a line that it waits on their Waiting tab; their answer goes back with update_work on ${w.id} (an approval is a click there).`),
         block: (w, r) => (r.kind === 'needsYou' && cardIn(w, r.key) ? needsYouBlock(w, cardIn(w, r.key)!, { report: true, titles: this.titlesFor(r.reviewer) }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
         related: (w, reviewer) => this.readableRelated(w, carriersOf(w), [reviewer.userId]),
-        said: (p, words) => this.chatsOf(p.userId).flatMap((c) => this.personMessages(c.info.id)).map((m) => personPart(m).trim()).findLast((m) => wholeSentences(words, m)),
+        said: (p, words) => {
+          for (const c of this.chatsOf(p.userId).reverse()) {
+            const m = this.recentMessage(c.info.id, words, (text) => wholeSentences(words, personPart(text).trim()));
+            if (m !== undefined) return personPart(m).trim();
+          }
+          return undefined;
+        },
         sendBack: (w, r, text) => {
           const problem = tell(w, r.worker, text);
           if (problem) return problem;
@@ -5512,7 +5522,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!q) return { own: false, hint: `; ${why}, so what passes is ${pass}` };
     const miss = earlier?.short
       ? `"${clip(q, 120)}" is in a message of ${n}'s but before this turn, and a decision from an earlier message needs at least ${DECISION_WORDS_MIN} words of it`
-      : `words "${clip(q, 120)}" is not in ${o.thisTurn ? `${n}'s own message in this turn` : `any message of ${n}'s own in this chat in the last ${DECISION_WORDS_HOURS} hours`}`;
+      : o.thisTurn
+        ? `words "${clip(q, 120)}" is not in ${n}'s own message in this turn`
+        : this.missedWords(chat, q, n);
     return { own: false, hint: `; ${why}, and ${miss}: what passes is ${pass}, never your summary, a note's paraphrase or a relayed message's text` };
   }
 
@@ -5543,6 +5555,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const wrote = chats.map((c) => (c ? this.earlierPersonWords(c, q)?.text : undefined)).filter((x) => x !== undefined);
     if (wrote.some(orders)) return undefined;
     if (wrote.length) return `lose_words "${clip(q, 120)}" are from a message that asks about it or says not to: what passes is ${pass}`;
+    const old = chats.map((c) => c && this.olderWordsAt(c.info.id, q)).find((x) => x);
+    if (old) return `lose_words "${clip(q, 120)}" are ${tooOld('a person', old)}: what passes is ${pass}`;
     return `lose_words "${clip(q, 120)}" are in no message a person wrote there: what passes is ${pass}`;
   }
 
@@ -5552,11 +5566,48 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * says it was found but has fewer than DECISION_WORDS_MIN words, too short to stand for a decision out of its turn.
    */
   private earlierPersonWords(chat: SessionHandle, quoted: string): { at?: string; text?: string; short?: boolean } | undefined {
-    const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
-    for (const e of this.store.personMessagesBack(chat.info.id, since)) {
+    for (const e of this.store.personMessagesBack(chat.info.id, this.wordsSince())) {
       if (inPersonWords(quoted, [e.text])) return wordCount(quoted) >= DECISION_WORDS_MIN ? { at: e.t, text: e.text } : { short: true };
     }
     return undefined;
+  }
+
+  /** When the window opens in which a person's own message may still decide something (ms). */
+  private wordsSince(): number {
+    return this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
+  }
+
+  /** w11623: the time of the newest message of the person's own that holds `quoted` but is too old to pass, for the refusal alone. */
+  private olderWordsAt(chatId: string, quoted: string): string | undefined {
+    const until = this.wordsSince();
+    for (const e of this.store.personMessagesBack(chatId, this.now().getTime() - OLDER_WORDS_DAYS * 86_400_000)) {
+      if (Date.parse(e.t) < until && inPersonWords(quoted, [e.text])) return e.t;
+    }
+    return undefined;
+  }
+
+  /** Why `quoted`, found in no message of `n`'s that counts, is refused: written too long ago, or not found (w11623). */
+  private missedWords(chat: SessionHandle, quoted: string, n: string): string {
+    const old = this.olderWordsAt(chat.info.id, quoted);
+    return `words "${clip(quoted, 120)}" is ${old ? tooOld(n, old) : `not in any message of ${n}'s own in this chat in the last ${DECISION_WORDS_HOURS} hours, nor in an older one`}`;
+  }
+
+  /**
+   * The person's own message that `matches`: one of their latest here, or, when `words` has DECISION_WORDS_MIN words, any since
+   * `after` (ms) in the last DECISION_WORDS_HOURS (w11623).
+   */
+  private recentMessage(chatId: string, words: string, matches: (text: string) => boolean, after = 0): string | undefined {
+    const near = this.personMessages(chatId).findLast(matches);
+    if (near !== undefined || wordCount(words) < DECISION_WORDS_MIN) return near;
+    for (const e of this.store.personMessagesBack(chatId, Math.max(this.wordsSince(), after))) if (matches(e.text)) return e.text;
+    return undefined;
+  }
+
+  /** Refuses `words` that are not in a recent message of the person's own here (recentMessage). */
+  private requireRecentWords(chat: SessionHandle, words: string, n: string, after?: number) {
+    if (this.recentMessage(chat.info.id, words, (text) => inPersonWords(words, [text]), after) !== undefined) return;
+    const old = this.olderWordsAt(chat.info.id, words);
+    throw new Error(`words: "${clip(words, 120)}" is ${old ? tooOld(n, old) : `not in ${n}'s own recent messages here`}; quote them verbatim (at least a few words), never your summary`);
   }
 
   /**
@@ -5568,7 +5619,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.sessions.send(mine.info.id, routeLine({ id: a.id, message: a.message, personWords: a.personWords, displayName: me.displayName, personWordsVerified: verified }), 'system', undefined, { requestedBy: me });
     if (verified && a.personWords?.trim()) {
       const kept = this.routedWordsOf(mine).filter((r) => r.id !== a.id);
-      mine.info.routedWords = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords }].slice(-ROUTED_WORDS_KEPT);
+      const all = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords }];
+      let chars = 0;
+      const from = all.findLastIndex((r) => (chars += r.words.length) > ROUTED_WORDS_CHARS);
+      mine.info.routedWords = all.slice(from + 1);
       this.store.putSession(mine.info);
     }
     return mine;
@@ -5576,7 +5630,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /** The verified routed words of this chat still young enough to stand for a decision. */
   private routedWordsOf(chat: SessionHandle) {
-    const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
+    const since = this.wordsSince();
     return (chat.info.routedWords ?? []).filter((r) => Date.parse(r.at) >= since);
   }
 
@@ -5591,7 +5645,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   /** Whether a message routed from All projects opened this turn. */
   private turnIsRouted(chat: SessionHandle): boolean {
     if (!chat.turnId) return false;
-    const e = this.store.readTranscript(chat.info.id, 400).find((x) => x.kind === 'user' && x.uuid === chat.turnId);
+    const { events, start } = this.turnEvents(chat);
+    const e = events[start];
     return e?.kind === 'user' && e.from === 'system' && e.text.startsWith(ROUTED_TAG);
   }
 
@@ -5624,9 +5679,27 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return this.turnPersonEvents(chat).map((e) => e.text);
   }
 
+  /**
+   * The chat's latest events, back to the message that opened this turn (at `start`), however long the turn is (w11623); the last
+   * `n` with `start` -1 when no such message is found.
+   */
+  private turnEvents(chat: SessionHandle, n = 400): { events: TranscriptEvent[]; start: number } {
+    const read = (limit: number) => {
+      const events = this.store.readTranscript(chat.info.id, limit);
+      return { events, start: chat.turnId ? events.findIndex((e) => e.kind === 'user' && e.uuid === chat.turnId) : -1 };
+    };
+    const last = read(n);
+    if (last.start >= 0 || !chat.turnId || last.events.length < n) return last;
+    for (const more of [n * 10, n * 100]) {
+      const r = read(more);
+      if (r.start >= 0) return r;
+      if (r.events.length < more) break;
+    }
+    return last;
+  }
+
   private turnPersonEvents(chat: SessionHandle): { text: string; at: string }[] {
-    const events = this.store.readTranscript(chat.info.id, 400);
-    const start = chat.turnId ? events.findIndex((e) => e.kind === 'user' && e.uuid === chat.turnId) : -1;
+    const { events, start } = this.turnEvents(chat);
     return events
       .slice(Math.max(start, 0))
       .filter((e): e is Extract<typeof e, { kind: 'user' }> => e.kind === 'user' && e.from === 'human')
@@ -5642,8 +5715,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   settingAsk(chatId: string, quoted?: string): { acts?: ActsOn; quoted?: ActsOn } {
     const chat = this.sessions.sessions.get(chatId);
     if (!chat) return {};
-    const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
-    const events = this.store.readTranscript(chatId, 4000);
+    const { events, start } = this.turnEvents(chat, 4000);
     const at = (seq: number) => events.find((e) => e.seq === seq) ?? this.store.readTranscriptFrom(chatId, seq).find((e) => e.seq === seq);
     const read = (e: PersonEvent): ActsOn => {
       const reaction = parseReaction(e.text);
@@ -5657,13 +5729,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const mine = events.filter((e): e is PersonEvent => e.kind === 'user' && e.from === 'human');
     const q = quoted?.trim();
     let found: ActsOn | undefined;
-    for (const e of q ? this.store.personMessagesBack(chatId, since) : []) {
+    for (const e of q ? this.store.personMessagesBack(chatId, this.wordsSince()) : []) {
       if (!inPersonWords(q!, [e.text])) continue;
       const m = read(e);
       if (m.typed || !found) found = m;
       if (m.typed) break;
     }
-    const start = chat.turnId ? events.findIndex((e) => e.kind === 'user' && e.uuid === chat.turnId) : -1;
     const last = (chat.turnFrom ?? chat.lastFrom) === 'human' ? mine.findLast((e) => start < 0 || e.seq >= events[start].seq) : undefined;
     return { acts: found ?? (last && read(last)), quoted: found };
   }
@@ -5741,11 +5812,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return `${asks}${forYou}`;
   }
 
-  /** The person's own recent messages in this chat, newest last: where a conditional decision's words must be found. */
+  /** The person's own latest messages in this chat, newest last, none older than DECISION_WORDS_HOURS: here a short quote counts too (recentMessage). */
   private personMessages(sessionId: string): string[] {
+    const since = this.wordsSince();
     return this.store
       .readTranscript(sessionId, 400)
-      .filter((e): e is Extract<typeof e, { kind: 'user' }> => e.kind === 'user' && e.from === 'human')
+      .filter((e): e is PersonEvent => e.kind === 'user' && e.from === 'human' && Date.parse(e.t) >= since)
       .slice(-20)
       .map((e) => e.text);
   }
@@ -5796,7 +5868,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // A click's words are FF Factory's record of it, never the orchestrator's: whatever `words` says is ignored.
     const words = click?.words ?? input.words?.trim();
     if (!words) throw new Error(`words: ${n}'s own words for this decision, verbatim from their message ("close w811 as a duplicate once 1314 is merged")`);
-    if (!click && !inPersonWords(words, this.personMessages(chat.info.id))) throw new Error(`words: "${clip(words, 120)}" is not in ${n}'s own recent messages here; quote them verbatim (at least a few words), never your summary`);
+    if (!click) this.requireRecentWords(chat, words, n);
     const days = input.expires_days ?? CONDITIONAL_DAYS;
     if (!Number.isInteger(days) || days < 1 || days > CONDITIONAL_MAX_DAYS) throw new Error(`expires_days: 1 to ${CONDITIONAL_MAX_DAYS}`);
     // The same decision again replaces the one before (its words and note may have changed).
@@ -5876,7 +5948,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (problem) throw new Error(problem);
     const words = input.words?.trim();
     if (!words) throw new Error(`words: ${n}'s own words for this approval, verbatim from their message ("Give each overload run a one-off 60-minute exclusive turn on biscuit")`);
-    if (!inPersonWords(words, this.personMessages(chat.info.id))) throw new Error(`words: "${clip(words, 120)}" is not in ${n}'s own recent messages here; quote them verbatim (at least a few words), never your summary`);
+    this.requireRecentWords(chat, words, n);
     // The same request and machine again replaces the grant before (its turns, minutes or words may have changed).
     const before = (w.benchGrants ?? []).find((g) => !g.ended && g.machine === machine);
     if (before) {
@@ -5935,7 +6007,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!isFor(w, owner.userId) && !this.isOwnerRole(owner.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request, not ${n}'s; only an owner clears a crash hold on another person's request`);
     const words = input.words?.trim();
     if (!words) throw new Error(`words: ${n}'s own yes for more runs on ${held[0].machine}, verbatim from their message ("ok, one more run on the m3")`);
-    if (!inPersonWords(words, this.personMessages(chat.info.id))) throw new Error(`words: "${clip(words, 120)}" is not in ${n}'s own recent messages here; quote them verbatim (at least a few words), never your summary`);
+    // A yes from further back than their latest messages counts only when they wrote it after the crash.
+    this.requireRecentWords(chat, words, n, Math.max(...held.map((h) => Date.parse(h.at))));
     const at = this.now().toISOString();
     for (const h of held) Object.assign(h, { cleared: at, clearedBy: n, words: clip(words, 500) });
     this.noteWork(w, `${n}: crash hold on ${held[0].machine} cleared in their own turn: "${clip(words, 500)}" (w3740)`);
@@ -6266,7 +6339,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return `${w.id}: its workers on ${id} may now work in that machine's main clone: quit the editor open there, back up, git fetch and checkout, reopen Unity, and nothing else. A worker already running gets it with its next message.`;
   }
 
-  /** w11335: an owner's own human messages across all of their chats (project and portal), oldest first. */
+  /** w11335: an owner's own human messages of the last YES_HOURS across all of their chats (project and portal), oldest first. */
   private ownerMessages(owner: Requester, chat?: SessionHandle): { at: string; text: string }[] {
     const seen = new Set<string>();
     const chats = [...(chat ? [chat] : []), ...this.chatsOf(owner.userId)].filter((c) => {
@@ -6276,9 +6349,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     });
     return chats
       .flatMap((c) =>
-        this.store
-          .readTranscript(c.info.id, 4000)
-          .flatMap((e) => (e.kind === 'user' && e.from === 'human' && e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : [])),
+        [...this.store.personMessagesBack(c.info.id, this.now().getTime() - YES_HOURS * 3_600_000)]
+          .reverse()
+          .flatMap((e) => (e.requestedBy && same(e.requestedBy.userId, owner.userId) ? [{ at: e.t, text: e.text }] : [])),
       )
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
@@ -6341,7 +6414,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const messages = this.ownerMessages(owner, chat);
     const since = Math.max(Date.parse(w.reopenedAt ?? '') || 0, Date.parse(w[k.ended] ?? '') || 0);
     const machines = this.d.places().machines.map((m) => m.id);
-    const found = findLoadTestYes({ kind, request: w.id, machine: id, machines, quoted: words ?? '', messages, now: this.now().getTime(), ...(since ? { since } : {}) });
+    const found = findLoadTestYes({ kind, request: w.id, machine: id, machines, quoted: words ?? '', messages, olderAt: (q) => this.olderWordsAt(chat.info.id, q), now: this.now().getTime(), ...(since ? { since } : {}) });
     if ('refused' in found) throw new Error(`${k.field} is not recorded on ${w.id}: ${found.refused}. ${yesNeeds(w.id, id, n, kind)}`);
     const yes = { request: w.id, machine: id, by: n, userId: owner.userId, at: this.now().toISOString(), saidAt: found.at, words: clip(found.words, 300) };
     if (was && was.machine === id && was.saidAt === yes.saidAt) return `${w.id} already has ${loadTestYesText(was)} for its ${k.what} on ${id}.`;
