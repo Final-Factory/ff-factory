@@ -762,7 +762,7 @@ machines.onActivitySet = (id, a) => {
 // The stale-output rules (w459) attribute build and run output to the ledger's requests: each daemon gets its facts
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
-machines.cleanupLog = (machineId, entry) => appendCleanupLogOffLoop(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry }, (m) => console.warn(m));
+machines.cleanupLog = (machineId, entry) => appendCleanupLogOffLoop(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry }, (m) => console.warn(m), true);
 machines.processThrottle = (machineId, event) => {
   const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
   void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
@@ -1641,8 +1641,9 @@ void afterResumes.then(() => warmSearchIndex(store.transcriptsDir)).catch((e) =>
 setTimeout(() => {
   if (!isDryRun) void backfillSpend(store, spend);
 }, 90_000).unref();
-setTimeout(() => {
-  if (!isDryRun) void repairSpend(store, spend);
+setTimeout(async () => {
+  // The rest after it: its backup is of the record before anything rewrites history (w11167).
+  if (!isDryRun) await repairSpend(store, spend).catch((e) => console.warn(`spend: the repairs failed: ${(e as Error).message}`));
   // w2653: past sessions' model and effort, once (docs/spend.md "The per-session record").
   if (!isDryRun) {
     const n = spend.backfillRuns();

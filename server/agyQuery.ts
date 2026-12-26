@@ -833,18 +833,19 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const cleanup = (): Promise<void> => {
       mcpClose(); // again at the end: one made while the first clean-up ran
       if (cleaning) return cleaning;
-      const before = cleanups.get(home)?.done;
+      const before = cleanups.get(home);
       const mine = {
         done: (async () => {
           if (proc) await killTree(proc);
           await restoring?.catch(() => {});
-          await before;
+          await before?.done;
           // a busy file on Windows: the temp sweep takes it
           for (const f of leftovers()) await fs.promises.rm(f, rmOpts).catch(() => {});
         })().finally(() => {
           if (cleanups.get(home) === mine) cleanups.delete(home);
         }),
         now: () => {
+          before?.now(); // its process may still run
           if (proc) killTreeNow(proc);
           for (const f of leftovers()) {
             try {
@@ -858,7 +859,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       cleanups.set(home, mine);
       if (!exitHooked) {
         exitHooked = true;
-        process.on('exit', () => {
+        // First, as when it ran at the abort: the last saves (settleSync) may wait minutes for a slow disk.
+        process.prependListener('exit', () => {
           for (const c of cleanups.values()) c.now();
         });
       }

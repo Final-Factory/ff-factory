@@ -188,8 +188,14 @@ export class UpdateBundles {
     // This commit's bundles stay (its full one and each machine's incremental one, which a rollout may still hand out), and
     // the newest one before it; a rollback's too (w11146), and making one deletes nothing: the rollout's others may be in use.
     const names = this.rollbacks.has(head) ? [] : (await fs.promises.readdir(this.dir)).filter((n) => n.endsWith('.bundle') && !n.startsWith(head) && ![...this.rollbacks].some((r) => n.startsWith(r)));
-    const old = await Promise.all(names.map(async (n) => ({ f: path.join(this.dir, n), at: (await fs.promises.stat(path.join(this.dir, n))).mtimeMs })));
-    for (const { f } of old.sort((a, b) => b.at - a.at).slice(1)) {
+    const old = await Promise.all(
+      names.map(async (n) => {
+        const f = path.join(this.dir, n);
+        // Gone meanwhile: another make deleted it.
+        return { f, at: (await fs.promises.stat(f).catch(() => undefined))?.mtimeMs };
+      }),
+    );
+    for (const { f } of old.filter((o): o is { f: string; at: number } => o.at !== undefined).sort((a, b) => b.at - a.at).slice(1)) {
       // A rollback asked for while the disk was slow keeps its own.
       if ([...this.rollbacks].some((r) => path.basename(f).startsWith(r))) continue;
       try {

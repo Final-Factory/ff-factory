@@ -639,13 +639,13 @@ test("w11167: a coordinator's next session in its home waits for the last one's 
   const a = run({ env });
   await a.until((m) => m.type === 'system');
   a.q.close();
-  assert.equal(agyCleanups.size, 1, 'the clean-up runs beside the event loop');
+  assert.ok(agyCleanups.has(home), 'the clean-up runs beside the event loop');
   const b = run({ env });
   await b.until((m) => m.type === 'system');
   assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')), 'its own sign-in is there');
   b.q.close();
   await cleaned();
-  assert.equal(agyCleanups.size, 0);
+  assert.ok(!agyCleanups.has(home));
   assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
 });
 
@@ -657,5 +657,22 @@ test('w11167: a process that ends before a clean-up does removes the sign-in on 
   r.q.close();
   for (const c of agyCleanups.values()) c.now(); // what the exit handler calls
   assert.equal(token().length, 0);
+  await cleaned();
+});
+
+test("w11167: at the portal's exit a session stopped before its start does not hide the last one in its home, still being ended", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const env = { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' };
+  const a = run({ env });
+  await a.until((m) => m.type === 'system');
+  a.q.close();
+  const first = agyCleanups.get(home)!;
+  let ended = 0;
+  const now = first.now;
+  first.now = () => (ended++, now());
+  run({ env }).q.close(); // waits for the first one's clean-up: no process yet
+  assert.notEqual(agyCleanups.get(home), first);
+  agyCleanups.get(home)!.now();
+  assert.equal(ended, 1);
   await cleaned();
 });

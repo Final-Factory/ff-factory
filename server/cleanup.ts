@@ -3364,9 +3364,10 @@ export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof stal
   };
 }
 
-/** appendCleanupLog for the daemon, on the small-file thread, one entry after the other (w11127: one append took 7.6 s). */
-export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff): void {
-  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object).catch(unkept(log, "a pass's log entry"));
+/** appendCleanupLog on the small-file thread, one entry after the other (w11127: one append took 7.6 s). `make`: a missing folder is
+ * made (the portal's, one per machine); else nothing is written there (the daemon's own folder, gone). */
+export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff, make = false): void {
+  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object, make).catch(unkept(log, "a pass's log entry"));
 }
 
 /** A pass in flight as passMarkerFile keeps it: when and why it started, the step it is in, and the steps it has done. */
