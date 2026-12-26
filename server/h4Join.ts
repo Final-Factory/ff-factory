@@ -16,7 +16,7 @@ import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
-import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
+import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
 import { checkState } from './store.ts';
 
@@ -289,7 +289,7 @@ interface Baseline {
 }
 
 /** What the split's marker says: its backup is the state both sides started from. */
-function readMarker(hubRoot: string): Baseline {
+export function readMarker(hubRoot: string): Baseline {
   const file = path.join(hubRoot, MARKER);
   if (!fs.existsSync(file)) throw new H4JoinRefusal(`${H4_REPORT} is not in the hub's data: no split to take back here`);
   const text = fs.readFileSync(file, 'utf8');
@@ -298,6 +298,13 @@ function readMarker(hubRoot: string): Baseline {
   const dir = [recorded, recorded && path.join(hubRoot, 'data', 'backups', path.basename(recorded))].find((d) => d && fs.existsSync(path.join(d, 'data', 'work.json')));
   if (!agy || !dir) throw new H4JoinRefusal(`the split's own backup (${recorded ?? 'not named in the marker'}) is not there: without it, changes and deletions since the split cannot be told apart`);
   return { agyOwner: agy, dir };
+}
+
+/** Whether the cell's report is the one the hub has under that number (h4Reports.ts copied it back), with nothing added. */
+export function sameReport(hubDir: string, cellDir: string): boolean {
+  const [h, c] = [readReportFile(hubDir), readReportFile(cellDir)];
+  if (!h?.workId || !h.createdAt || !c || h.workId !== c.workId || h.createdAt !== c.createdAt) return false;
+  return (c.history ?? []).every((r, i) => h.history?.[i]?.n === r.n && h.history[i].at === r.at);
 }
 
 const numberOf = (id: string) => Number(/^[a-z](\d+)$/.exec(id)?.[1] ?? 0);
@@ -374,7 +381,9 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   const before = requests.filter((r) => split.hubWorkIds.has(r.from) || split.ffWorkIds.has(r.from));
   if (before.length) throw new H4JoinRefusal(`requests from before the split are in both ledgers: ${before.map((r) => r.from).join(', ')}`);
   const reportIds = (dir: string) => listDirs(path.join(dir, 'reports')).filter((d) => /^r\d+$/.test(d));
-  const [hubReports, cellReports] = [reportIds(hubData), reportIds(cellData)];
+  const hubReports = reportIds(hubData);
+  const inHub = new Set(hubReports);
+  const cellReports = reportIds(cellData).filter((id) => !inHub.has(id) || !sameReport(path.join(hubData, 'reports', id), path.join(cellData, 'reports', id)));
   const [hubReportSeq, cellReportSeq] = [hubJson<{ seq?: number }>('reports/seq.json')?.seq ?? 0, cellRaw<{ seq?: number }>('reports/seq.json')?.seq ?? 0];
   const reports = renumber(hubReports, cellReports, [hubReportSeq, cellReportSeq]);
 

@@ -412,7 +412,7 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help | rehearse-rollback)
+      status | help | rehearse-rollback | check-reports)
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -453,7 +453,12 @@ case "${1:-help}" in
         [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
         exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
+      restore-reports)
+        # w11551: adds the main portal's own reports from the cell; stops nothing, replaces nothing.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 restore-reports --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 restore-reports --by "$4"
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
