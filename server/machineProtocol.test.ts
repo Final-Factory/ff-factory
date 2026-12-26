@@ -346,7 +346,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
 // w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
 // drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
-const DECIDED = { protocol: 9, fingerprint: 'ea66a728ff0df4ff' };
+// w11563 (no bump): `split?` on `remove` (portal to daemon, optional): the worker has requests in another portal too, so what it left stays.
+// An older daemon ignores it and removes as before; an older portal omits it, and `partKnown` of the welcome still names such a worker.
+const DECIDED = { protocol: 9, fingerprint: '4bdca00a183918b9' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

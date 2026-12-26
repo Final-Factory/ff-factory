@@ -172,6 +172,8 @@ export interface PoolOptions {
   trimmer?: typeof trimLibraryCaches;
   /** w11563: why the sandbox may hold work of a worker this portal does not know: its caches are not trimmed, nor its editor restarted. */
   keptFor?(id: string): string | undefined;
+  /** w11563: run `op` on the sandbox while no other daemon on this computer changes it or has a worker there; rejects otherwise. */
+  alone?<T>(id: string, op: () => Promise<T>): Promise<T>;
   /**
    * What else leaves with the Library trim when a sandbox is released (w913): the build and capture output its last worker made
    * (server/installLeftovers.ts RELEASE_SETTINGS). Runs in the same 'cleanup' state, under the same timeout, only while no agent
@@ -1053,6 +1055,10 @@ export class SandboxPool {
     }
   }
 
+  private alone<T>(id: string, op: () => Promise<T>): Promise<T> {
+    return this.o.alone ? this.o.alone(id, op) : op();
+  }
+
   /**
    * A free sandbox whose folder is gone while the sandbox root and the main clone are there: its worktree is made again, on its
    * branch, as a create makes it (w1918: LothLaptop's V: was reset to an empty drive; the pool's records stayed on D:, the update
@@ -1082,7 +1088,11 @@ export class SandboxPool {
       const abort = new AbortController();
       this.provisioning.set(r.id, abort);
       this.busy.add(r.id);
-      void this.provision(r, true, false, abort.signal, true).finally(() => {
+      const make = this.alone(r.id, () => this.provision(r, true, false, abort.signal, true)).catch((e: Error) => {
+        this.remade.delete(r.id);
+        this.changed(r, { status: 'ready', statusDetail: `its folder was not made again: ${e.message}` });
+      });
+      void make.finally(() => {
         this.provisioning.delete(r.id);
         this.busy.delete(r.id);
       });
@@ -1328,7 +1338,7 @@ export class SandboxPool {
       let res: TrimResult;
       try {
         res = await Promise.race([
-          (async () => {
+          this.alone(id, async () => {
             // A warm sandbox keeps its caches (w1668); its LFS dedup and build-output sweep still run.
             let t: TrimResult = this.o.warm?.includes(id) || this.o.keptFor?.(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
             if (t.skipped || t.stopped || ac.signal.aborted) return t;
@@ -1341,7 +1351,7 @@ export class SandboxPool {
               return undefined;
             });
             return swept ? { ...t, swept } : t;
-          })(),
+          }),
           timedOut,
         ]);
       } catch (e) {
@@ -1426,7 +1436,7 @@ export class SandboxPool {
         this.convertSkip.delete(r.id);
         continue;
       }
-      const why = this.convertBlocker(r) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
+      const why = this.convertBlocker(r) ?? this.o.keptFor?.(r.id) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
       if (why) {
         // Why a worktree is passed by (w5614: BEAST's slot3 never converted and its log never said why).
         if (this.convertSkip.get(r.id) !== why) this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${why}; it converts when it is free, or when a worker is placed there`);
@@ -1434,7 +1444,7 @@ export class SandboxPool {
         continue;
       }
       this.convertSkip.delete(r.id);
-      await this.convert(r);
+      await this.alone(r.id, () => this.convert(r)).catch((e: Error) => this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${e.message}`));
       return;
     }
   }
@@ -1550,14 +1560,16 @@ export class SandboxPool {
       if ((this.o.liveAgents?.(r.id) ?? 0) > 0) continue;
       // The urgent release lane builds there (w1668, `warm`): its Library keeps the shaders every target compiled, which
       // the seed's does not (1.0.0.3: a Library that never built Mac and Linux cost about an hour more), however long it lies idle.
-      if (this.o.warm?.includes(r.id)) continue;
+      if (this.o.warm?.includes(r.id) || this.o.keptFor?.(r.id)) continue;
       const a = this.o.activity(r.id);
       if (a.busy || now - a.lastActivityMs < days * 86_400_000) continue;
       const stale = await staleUnityLibraries([r.path], days, now, 0);
       if (!stale.length) continue;
       if (this.seedTrimming) return; // w8391: the daemon began trimming the seed during the look above
       this.reseeding = true;
-      void this.reseed(r, s.librarySeed, s.librarySeedCopy, stale[0].days).finally(() => (this.reseeding = false));
+      const { librarySeed, librarySeedCopy } = s;
+      const reseeded = this.alone(r.id, () => this.reseed(r, librarySeed, librarySeedCopy, stale[0]!.days)).catch((e: Error) => this.o.log?.(`its Library was not cloned from the seed again: ${e.message}`));
+      void reseeded.finally(() => (this.reseeding = false));
       return;
     }
   }
@@ -1912,7 +1924,7 @@ export class SandboxPool {
     // A hang is cut at convertAtPlacementMs and anything thrown is caught: a placement never fails on the conversion.
     // After a failed one, placements there skip it for CONVERT_BACKOFF_MS, so a worker is not held up at every placement.
     const failedAt = this.convertFailedAt.get(r.id);
-    if (this.settings?.slotRepos === 'all' && isWorktree(r.path) && !this.converting && !this.convertBlocker(r) && !(failedAt !== undefined && Date.now() - failedAt < CONVERT_BACKOFF_MS)) await this.convert(r, this.convertAtPlacementMs).catch(() => false);
+    if (this.settings?.slotRepos === 'all' && isWorktree(r.path) && !this.converting && !this.convertBlocker(r) && !(failedAt !== undefined && Date.now() - failedAt < CONVERT_BACKOFF_MS)) await this.alone(r.id, () => this.convert(r, this.convertAtPlacementMs)).catch(() => false);
     const slot = isSlotRepo(r.path);
     const took = slot ? await withBaseRepoLock(() => takeStoreBranch(this.d.git, r.path, branch)) : undefined;
     const res = await switchBranch({

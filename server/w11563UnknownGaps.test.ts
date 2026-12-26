@@ -14,7 +14,7 @@ import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
 import { onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
 import { neverDelete, type CleanupGuard } from './cleanup.ts';
-import { judgeSandbox, type CleanupFacts } from './cleanupFolders.ts';
+import { judgeFfuSlotPath, judgeParrelClonePath, judgeSandbox, judgeSandboxCicdPath, type CleanupFacts } from './cleanupFolders.ts';
 import { MachineManager } from './machines.ts';
 import { lingeringLine } from './agents.ts';
 import { readSlotsOrNone } from '../machine/ffuSlots.ts';
@@ -457,7 +457,7 @@ test('w11563: a delete of a light folder an unknown worker was in is never force
   writeWorkers(at, [OTHER]);
   await ask(every);
   await ask({ ...every, retire: true });
-  assert.deepEqual(asked.slice(1), [{ over: true }, { retire: true }]);
+  assert.deepEqual(asked.slice(1), [{ over: 'warn' }, { retire: true }]);
   writeWorkers(at, [OTHER], { at: Date.now() });
   assert.match((await ask(every)).text ?? '', /runs there/);
   assert.equal(asked.length, 3);
@@ -609,4 +609,63 @@ test('w11563: an ffu slot is an unknown worker\'s by its holder; a slot list tha
   fs.writeFileSync(file, '{"slots": [{"id": "sl');
   assert.equal(i.slotStranger(root), true);
   assert.throws(() => readSlotsOrNone(root), /could not be read/);
+});
+
+test('w11563: of two daemons that start a worker in one sandbox at the same moment, the later one sees the other\'s note and does not start', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  writeWorkers(dir, []);
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  writeWorkers(dir, [OTHER], { at: Date.now() });
+  assert.match(i.workersOf.ran('slot1', KNOWN) ?? '', new RegExp(`${OTHER}.*runs there`));
+});
+
+test('w11563: a sandbox found clean is looked at again once its unknown worker was back', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  fs.writeFileSync(path.join(dir, 'new.cs'), 'x');
+  writeWorkers(dir, [OTHER], { at: Date.now() - 60 * 60_000 });
+  await i.workersOf.look();
+  assert.match(i.workersOf.kept('slot1') ?? '', /new\.cs/, 'the control: the last look stands');
+  writeWorkers(dir, [OTHER], { at: Date.now() - 6 * 60_000 });
+  (i.workersOf as unknown as { looks: Map<string, { at: number }> }).looks.get('slot1')!.at = Date.now() - 30 * 60_000;
+  assert.match(i.workersOf.kept('slot1') ?? '', /has not been looked at yet/);
+});
+
+test('w11563: the pool\'s own work on a sandbox holds its claim, and does not begin where an unknown worker runs', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  const alone = (i.pool.o as { alone<T>(id: string, op: () => Promise<T>): Promise<T> }).alone;
+  const claim = path.join(root, 'sandboxes', '.ff-workers', 'slot1.claim');
+  writeWorkers(dir, [KNOWN]);
+  assert.equal(await alone('slot1', async () => fs.existsSync(claim)), true);
+  assert.equal(fs.existsSync(claim), false);
+  writeWorkers(dir, [OTHER], { at: Date.now() });
+  await assert.rejects(alone('slot1', async () => assert.fail('it ran')), /runs there/);
+});
+
+test('w11563: ff-leftovers keeps the build output of an unknown worker: its ffu slot, a kept sandbox\'s release output and paired clone', async (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const sb = path.join(root, 'sandboxes', 'slot1');
+  const slot = path.join(root, 'ffu-sandboxes', 'slot2');
+  const build = path.join(sb, 'cicd', 'builds', 'b1');
+  const clone = `${sb}_clone_0`;
+  const incremental = path.join(slot, 'target', 'debug', 'incremental');
+  for (const d of [build, incremental, path.join(clone, 'Library')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(slot, 'target', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
+  fs.writeFileSync(path.join(clone, '.clone'), '');
+  const later = Date.now() + 60 * 86_400_000;
+  const facts = { ...i.cleanupFacts(), at: new Date(later).toISOString(), connected: true, owners: {}, root };
+  const ctx = { host: 'box', alive: () => false, procs: [] as string[] };
+  const verdicts = async (holder: string, kept?: string) => {
+    fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', holder }] }));
+    const f = { ...facts, sandboxes: [{ id: 'slot1', path: sb, ...(kept ? { kept } : {}) }] } as CleanupFacts;
+    return [await judgeFfuSlotPath(incremental, f, later, ctx), await judgeSandboxCicdPath(build, f, later, ctx), await judgeParrelClonePath(path.join(clone, 'Library'), f, later, ctx)].map((r) => r?.verdict);
+  };
+  assert.deepEqual(await verdicts(KNOWN), ['delete', 'delete', 'delete'], 'the control');
+  assert.deepEqual(await verdicts(OTHER, 'an unknown worker left files'), ['keep', 'keep', 'keep']);
 });

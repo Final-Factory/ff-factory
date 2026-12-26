@@ -2926,6 +2926,12 @@ export class Daemon {
         warm: DEFAULT_BUILD.includes(cfg.id.toLowerCase()) ? [RELEASE_SANDBOX] : [],
         releaseSweep: (sandboxPath) => this.releaseSweep(sandboxPath),
         keptFor: (id) => this.unknownWork(id) ?? this.workersOf.kept(id),
+        alone: (id, op) =>
+          this.workersOf.alone(id, async () => {
+            const runs = this.workersOf.running(id);
+            if (runs) throw new Error(`sandbox ${id}: ${runs}`);
+            return op();
+          }),
         liveRun: (id, sandboxPath) => this.liveRunIn(id, sandboxPath),
         // w6902: an orphaned licensing client would leave the editor unlicensed (machine/licenseHeal.ts)
         beforeLaunch: async (id) => void (await this.licenseHeal?.preflight(`an editor start in sandbox ${id}`)),
@@ -8262,7 +8268,7 @@ export class Daemon {
                 idleForRefresh(
                   [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting')],
                   () => this.slots.holds(),
-                  (sb, holds) => this.liveIn(sb.id) === 0 && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
+                  (sb, holds) => this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 ),
               copy: this.workerCopy(),
               // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
@@ -9927,8 +9933,7 @@ export class Daemon {
     for (const [sid, e] of this.entries) {
       if (e.spec?.sandbox?.toLowerCase() === lower && (this.sessionLive(sid) || this.resumable.has(sid))) return true;
     }
-    if (this.hostOfUnknownFolder()) return true;
-    return false;
+    return this.hostOfUnknownFolder() || !!this.unknownWork(id);
   }
 
   /**
@@ -10849,7 +10854,7 @@ export class Daemon {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
             // w11563: nobody may give up, or pack, work of a worker this portal does not know: only a delete whose checks find nothing unsaved.
             const given = this.workersOf.unknown(msg.sandbox)
-              ? msg.retire === true ? { retire: true } : { over: true as const }
+              ? msg.retire === true ? { retire: true } : { over: 'warn' as const }
               : {
                   force: msg.force === true,
                   retire: msg.retire === true,

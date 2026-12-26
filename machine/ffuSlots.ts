@@ -1150,7 +1150,7 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
       const used = Math.max(slotLastUsed(d, s), editedAt(d, s.id));
       const freedAt = Date.parse(s.freedAt ?? '') || 0;
       if (used > freedAt && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} ${when}, but written to ${mins(d.now() - used)} ago since, so kept for it` };
-      const recent = !!d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS;
+      const recent = !!d.facts && (d.facts.live.includes(s.freedFrom) || !knowsWorker(d.facts, s.freedFrom)) && d.now() - used < FFU_SLOT_IDLE_MS;
       const u = slotInUse(d, s, (o.procs ?? d.procs)?.());
       if (u && u !== 'unknown' && (recent || d.now() - used < FFU_SLOT_IDLE_MS)) return { free: false, why: `freed from ${s.freedFrom} ${when}, but ${u}` };
       // fourth review: an unreadable list proves nothing unused, as for a held slot

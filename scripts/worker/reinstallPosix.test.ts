@@ -8,7 +8,7 @@ import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER } from '../../server/uvGhPin.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { ancestorsRun, reinstallProblems, type Manifest } from './worker.ts';
+import { ancestorsRun, otherPortals, reinstallProblems, type Manifest } from './worker.ts';
 
 function oldInstall(): string {
   const root = tmpDir('ffreinst-');
@@ -137,5 +137,16 @@ test('reinstallProblems on a Mac or Linux PC: no elevated session or Dev Drive a
   assert.match(reinstallProblems({ ...base, underDaemon: true }).problems.join(), /runs under the install's own daemon/);
   assert.match(reinstallProblems({ ...base, leftover: ['/Users/u/ffw/.reinstall/old-1'] }).problems.join(), /old-1 holds an earlier reinstall's old install/);
   assert.match(reinstallProblems({ ...base, manifest: undefined }).problems.join(), /no root\.json/);
+  assert.match(reinstallProblems({ ...base, others: ['final-factory'] }).problems.join(), /another portal's workers share this install \(final-factory\)/);
   assert.match(reinstallProblems({ ...base, windows: true }).problems.join(), /elevated session/, 'Windows still needs one');
+});
+
+test('w11563: an install that another portal shares says which project it is, and an unreadable list counts as one', (t) => {
+  const dir = tmpDir('ff-others-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.deepEqual(otherPortals(dir), []);
+  fs.writeFileSync(path.join(dir, 'children.json'), JSON.stringify([{ project: 'final-factory', cap: 4, reserve: 0, profile: 'full' }]));
+  assert.deepEqual(otherPortals(dir), ['final-factory']);
+  fs.writeFileSync(path.join(dir, 'children.json'), '[{"proj');
+  assert.match(otherPortals(dir)[0] ?? '', /could not be read/);
 });

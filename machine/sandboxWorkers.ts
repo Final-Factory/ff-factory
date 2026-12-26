@@ -245,7 +245,8 @@ export class SandboxWorkers {
     const running = this.running(id);
     if (running) return running;
     const last = this.looks.get(id);
-    return last?.who === who ? last.why : `it may hold work of ${who}, and has not been looked at yet`;
+    const back = last && workersNoted(this.place(id)!.path)?.some((w) => this.strange(w) && (readNote(this.place(id)!.path, w)?.at ?? 0) > last.at);
+    return last?.who === who && !back ? last.why : `it may hold work of ${who}, and has not been looked at yet`;
   }
 
   /** kept(), from a look at the processes and the files now. `gone`: the sandbox's folder is to be deleted. */
@@ -357,7 +358,7 @@ export class SandboxWorkers {
       this.unwritten.add(id);
       return why;
     }
-    return this.claimedBy(p.path);
+    return this.claimedBy(p.path) ?? this.running(id, session);
   }
 
   private note(p: Place, clean?: boolean): void {

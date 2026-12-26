@@ -9,3 +9,6 @@
   delete nothing in a kept sandbox, and where two portals share the worker root a closed request's number no longer marks folders as done.
   Nor does anything else end or take over its work: the stop of a build that fills the disk, taking back an idle worker's bench turn,
   stopping compile cache servers for a pause, or the slot line. A slot list that cannot be read no longer reads as "all slots free".
+  The pool's own work on a sandbox (repair, reset, trimming its caches) waits until no unknown worker is there. `ff-leftovers` keeps an
+  unknown worker's slot output and what lies in a kept sandbox. A reinstall or uninstall of an install that another portal's daemon
+  shares refuses and names that portal (`--force` uninstalls anyway).

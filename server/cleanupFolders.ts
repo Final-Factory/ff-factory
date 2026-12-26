@@ -449,6 +449,7 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   if (!isCargoTarget(target) && !own && !(stray && strayCargoOutput(slot))) return row('keep', `${what} has no CACHEDIR.TAG written by cargo: not provably build output`);
   const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
   const is = (list: string[]) => !!holder && list.some((s) => s.toLowerCase() === holder.toLowerCase());
+  if (holder && !knowsWorker(f, holder)) return row('keep', `${what}: ${unknownWorkerWhy(holder)}`);
   const up = is([...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx?.hosts ?? []), ...(ctx?.self ? [ctx.self] : [])]);
   // w5240: a holder that is stopped but has a request not closed keeps its warm target, but not the debug/incremental cache of it:
   // the daemon's sweep trims that over the slot cap (installLeftovers.ts; a rebuild is 22 s longer, w3426), and without this row
@@ -559,6 +560,7 @@ export async function judgeParrelClonePath(p: string, f: CleanupFacts, now: numb
     const rel = m[2] ? m[2].split('/') : [];
     const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'parrel-clone', verdict, why });
     const what = `ParrelSync clone ${path.basename(clone)} of sandbox ${sb.id}`;
+    if (sb.kept) return row('keep', `the ${what}: ${sb.kept}`);
     if (!fs.existsSync(path.join(clone, '.clone'))) return row('keep', `${path.basename(clone)} has no ParrelSync .clone marker: not provably a clone of ${sb.id}`);
     if (rel.length && rel[0] !== 'library') return row('keep', `the ${what}'s own files: only the clone whole or its Library is a candidate`);
     const idleMs = PARREL_CLONE_IDLE_DAYS * 86_400_000;
@@ -606,6 +608,7 @@ export async function judgeSandboxCicdPath(p: string, f: CleanupFacts, now: numb
     const top = path.join(sb.path, ...path.relative(sb.path, p).split(/[\\/]/).slice(0, build ? 3 : 2));
     const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'sandbox-output', verdict, why });
     const what = `${sb.id}'s local release lane output (cicd/${build ? `builds/${path.basename(top)}` : path.basename(top)})`;
+    if (sb.kept) return row('keep', `${what}: ${sb.kept}`);
     if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing uploads from it`);
     const user = ctx.procs.find((c) => mentions(c, top));
     if (user) return row('keep', `${what}: a running process names it (${user.slice(0, 160)})`);

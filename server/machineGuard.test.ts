@@ -17,6 +17,7 @@ import { Daemon, type Probes } from '../machine/daemon.ts';
 import type { DeployOptions } from './machineDeploy.ts';
 import type { Config } from './config.ts';
 import type { HelperResult } from './privileged.ts';
+import { writeWorkers } from '../machine/sandboxWorkers.ts';
 import { diskAboveLine } from '../shared/blockers.ts';
 import type { Machine, MachineGuardSettings, Sandbox, SessionInfo } from '../shared/types.ts';
 
@@ -577,6 +578,7 @@ test("w3328: below the critical line a disk clean-up request's worker starts on 
     };
     d.guard = guard;
     d.pool.list = () => [{ id: 'slot3', status: 'ready', path: sbPath }];
+    writeWorkers(sbPath, []);
     const ordinary = { cwd: sbPath, sandbox: 'slot3' };
     const cleanup = { ...ordinary, diskCleanup: true };
 
