@@ -158,9 +158,25 @@ export interface QuietLook {
   running: { who: string; image: string; why?: string }[];
   /** The sessions whose builds stand still for the turn. */
   paused: string[];
+  /** Deployed servers of no session (standingServer), by program: no build, and beside every turn here alike. */
+  standing?: string[];
 }
 
 export const OUTSIDE = 'someone outside FF Factory';
+
+/**
+ * w11514: the program of an installed FFU server (biscuit's ffu-world services run <world>/bin/ffu-server all day), else
+ * undefined. BUILD_TOOL_RE takes every ffu* image, so on 2026-12-26 a turn there (t00000801) was called NOT QUIET for a
+ * server that ran beside every turn before it. One from a cargo target or inside a worker install is somebody's test run.
+ */
+export function standingServer(p: Pick<Proc, 'cmd' | 'name'>, workerRoot?: string, exists?: (p: string) => boolean): string | undefined {
+  if (!/^ffu-server(-\w+)?$/.test(imageOf(p, exists))) return undefined;
+  const flat = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '');
+  const prog = flat(programOf(p.cmd, exists));
+  if (!/\/bin\/[^/]+$/.test(prog) || /\/target\//.test(prog)) return undefined;
+  if (workerRoot && prog.toLowerCase().startsWith(`${flat(workerRoot).toLowerCase()}/`)) return undefined;
+  return prog;
+}
 
 /** One session's compile tools (w10898): what they hold in memory, and whether a compiler or linker runs (not cargo alone). */
 export interface QuietBuild {
@@ -473,6 +489,8 @@ export interface BenchQuietDeps {
   /** The granted exclusive timing ticket here, if any (daemon.timedHolderHere: a person's play hold is no timing). */
   holder(): QuietHolder | undefined;
   procs(): Promise<Proc[]>;
+  /** The worker install folder: a server run from inside it is no standing one (standingServer). */
+  workerRoot?: string;
   /** An uncached listing, taken right before a suspend: a pid whose command line changed since procs() is not paused. */
   freshProcs?(): Promise<Proc[]>;
   /** FF_SESSION_ID and the other FF variables of these pids, with the CI flag (leftovers.ts readEnvs). */
@@ -825,13 +843,16 @@ export class BenchQuiet {
         return { who: `session ${p.session.slice(0, 8)}`, image: p.image, ...(why ? { why } : {}) };
       });
     // a person's build, or one whose environment cannot be read, is never paused, and still loads the machine
+    const standing = new Set<string>();
     for (const p of cands) {
       const e = envs.get(p.pid);
       if (e && (e.ci || e.run || e.mcp || (e.session && !e.person))) continue;
-      running.push({ who: OUTSIDE, image: imageOf(p), why: e ? "a person's work is never paused" : 'whose it is could not be read' });
+      const server = e ? undefined : standingServer(p, this.d.workerRoot);
+      if (server) standing.add(server);
+      else running.push({ who: OUTSIDE, image: imageOf(p), why: e ? "a person's work is never paused" : 'no FF Factory session could be read for it' });
     }
     try {
-      await this.d.onLook({ holder: h, procs, running, paused: [...new Set([...this.paused.values()].map((p) => p.session))] });
+      await this.d.onLook({ holder: h, procs, running, paused: [...new Set([...this.paused.values()].map((p) => p.session))], standing: [...standing] });
     } catch (e) {
       this.d.log(`bench quiet: ${h.ticket}: the look was not recorded: ${(e as Error).message}`);
     }

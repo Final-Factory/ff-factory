@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { AGENT_GIT_REFUSED, agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
+import { agentPythonDir, agentPythonStamp, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
@@ -168,6 +170,30 @@ test('w6899: with the daemon\'s folder, the baseline probes the python the daemo
   assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === 'C:\\Python310\\python.exe' })).tools.python, '3.10.11');
   assert.equal((await probeBaseline({ ...o, env: { PATH: 'C:\\Python310' }, exists: (p) => p === own || p === 'C:\\Python310\\python.exe' })).tools.python, '3.13.17');
   assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
+});
+
+test("w11610: the baseline asks for the agents' python only where `exists` finds it, though the root really holds a stamped one", async () => {
+  // BEAST's worker root is F:\ffw, the made-up root of the w6899 test above: its real, stamped python was run there.
+  const root = tmpDir('baseline-w11610-');
+  try {
+    const python = path.join(agentPythonDir(root), 'python.exe');
+    fs.mkdirSync(path.dirname(python), { recursive: true });
+    fs.writeFileSync(python, 'python');
+    fs.writeFileSync(agentPythonStamp(root), JSON.stringify({ version: DAEMON_PYTHON.version, tree: true, files: { 'python.exe': crypto.createHash('sha256').update('python').digest('hex') } }));
+    assert.deepEqual(pinnedAgentPythonReady(root), { ok: true, why: 'stamped' });
+    const ran: string[] = [];
+    const run = async (cmd: string) => {
+      ran.push(cmd);
+      return { code: 0, stdout: 'Python 3.13.17', stderr: '' };
+    };
+    const o = { run, cfg: {}, root, appDir: path.join(root, 'daemon'), claude: 'claude', platform: 'win32' as NodeJS.Platform, env: { PATH: '' } };
+    await probeBaseline({ ...o, exists: () => false });
+    assert.deepEqual(ran.filter((c) => /python/i.test(c)), []);
+    await probeBaseline({ ...o, exists: (p) => p === python });
+    assert.deepEqual(ran.filter((c) => /python/i.test(c)), [path.win32.join(agentPythonDir(root), 'python.exe')]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("w7004/w10137: every pinned tool matches the repo's source, and claude is unpinned (tracks the Agent SDK) while staying in ROOT_TOOLS", () => {
@@ -407,7 +433,7 @@ test("w7004: the baseline's rustc and cargo lines use the daemon's decision, nev
   assert.equal(src.split('rust: this.pinnedRustDecision() ?? null').length - 1, 2, 'both daemon probes pass it');
 });
 
-test("w11555: the agents' own bash is asked for its version without this daemon's tokens", async () => {
+test("w11555, w11612: the agents' own git and bash are asked for their versions without this daemon's tokens", async () => {
   const kept = process.env.GH_TOKEN;
   process.env.GH_TOKEN = 'secret';
   try {
@@ -416,11 +442,22 @@ test("w11555: the agents' own bash is asked for its version without this daemon'
       run: async (cmd: string, _a: string[], o: { env?: NodeJS.ProcessEnv }) => (seen.push({ cmd, env: o.env }), { code: 0, stdout: '1.2.3', stderr: '' }),
       cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true,
     } as never);
-    const bash = seen.find((s) => /bash\.exe$/.test(s.cmd));
-    assert.ok(bash?.env, seen.map((s) => s.cmd).join());
-    assert.equal(bash.env.GH_TOKEN, undefined);
+    for (const exe of [/git\.exe$/, /bash\.exe$/]) {
+      const at = seen.find((s) => exe.test(s.cmd));
+      assert.ok(at?.env, `${exe}: ${seen.map((s) => s.cmd).join()}`);
+      assert.equal(at.env.GH_TOKEN, undefined, at.cmd);
+    }
   } finally {
     if (kept === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = kept;
   }
+});
+
+test("w11612: the agents' Git with a problem is not run, only named; a light project daemon probes the main install's", () => {
+  const at = (o: Parameters<typeof toolCommands>[0]) => toolCommands({ platform: 'win32', env: {}, ...o });
+  const refused = at({ root: 'F:/ffw', exists: () => true, gitProblem: () => 'a link' });
+  for (const n of ['git', 'bash']) assert.deepEqual(refused[n], ['', [AGENT_GIT_REFUSED]]);
+  const light = at({ root: 'F:/ff-x', parentRoot: 'F:/ffw', exists: (p) => path.resolve(p).startsWith(path.resolve('F:/ffw') + path.sep) });
+  assert.match(light.git[0], /ffw[\\/]tools[\\/]git[\\/]cmd[\\/]git\.exe$/);
+  assert.match(light.bash[0], /ffw[\\/]tools[\\/]git[\\/]bin[\\/]bash\.exe$/);
 });

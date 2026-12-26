@@ -5,14 +5,14 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
+import { agentGitPathDir, agentGitProblem, gitBashPath, gitExePath } from '../server/agentGit.ts';
 import { agentNodePathDir } from '../server/agentNode.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { startCheck } from '../server/startChecks.ts';
-import { pinnedAgentPython } from '../server/agentPython.ts';
+import { agentPythonDir, pinnedAgentPython, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers, type EditorWhere } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
@@ -166,6 +166,9 @@ export function isMusl(opts?: {
   return musl;
 }
 
+/** The baseline's git and bash when the agents' own Git is not the one installed there (w11612, server/agentGit.ts agentGitProblem). */
+export const AGENT_GIT_REFUSED = 'refused (not the installed one)';
+
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
 export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
 
@@ -175,20 +178,23 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: PinnedToolParents & { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: PinnedToolParents & { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; gitProblem?: (dir: string) => string | undefined }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
   const parents = parentsOf(o);
   const nodeDir = agentNodePathDir(o.root, platform, exists, o.parentRoot);
   const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined;
-  const gitDir = agentGitPathDir(o.root, platform, exists);
+  const gitDir = agentGitPathDir(o.root, platform, exists, o.parentRoot);
+  // A test's `exists` names files that are not there to be read.
+  const gitProblem = o.gitProblem ?? (o.exists ? () => undefined : agentGitProblem);
+  const agentGit = (exe: (dir: string) => string, name: string): [string, string[]] => (!gitDir ? [name, ['--version']] : gitProblem(gitDir) ? ['', [AGENT_GIT_REFUSED]] : [exe(gitDir), ['--version']]);
   return {
     // w7004: on Mac and Linux, the installer's pinned node once the daemon found it (o.node, its decision: the file, or null
     // for none; pinnedPosixNode), the one it puts first on the agents' PATH; else PATH's, as before.
     agentNode: [nodeDir ? path.join(nodeDir, 'node.exe') : (platform !== 'win32' && o.node) || 'node', ['--version']],
     claude: [agentClaude(o.claude, platform), ['--version']],
-    git: [gitDir && o.root ? path.join(agentGitDir(o.root), 'cmd', 'git.exe') : 'git', ['--version']],
-    bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
+    git: agentGit(gitExePath, 'git'),
+    bash: agentGit(gitBashPath, 'bash'),
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
     gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     // w8014: the pinned Antigravity CLI agents run, once it is placed (sharedCaches.ts pinnedAgy), else PATH's.
@@ -223,7 +229,9 @@ export function probeTools(o: ToolsAsked): { cmds: Record<string, [string, strin
 }
 
 function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null, parents: PinnedToolParents = {}): [string, string[]] {
-  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined;
+  // w11610: Windows' stamp check reads the real disk, so it is asked only for a python `exists` reports, as the rest of this probe.
+  const ready = (r: string) => (exists(path.join(agentPythonDir(r), 'python.exe')) ? pinnedAgentPythonReady(r) : { ok: false, why: 'none there' });
+  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { ...parents, ready, isFile: (p) => exists(p) }) : undefined;
   if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
   const found = resolveTool(pythonExe(env, platform), env, platform, exists);
   if (!found) return ['', ['missing']];
@@ -358,8 +366,8 @@ export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; cfg:
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).
       if (!cmd) return [name, args[0] ?? 'missing'] as const;
-      // w11555: the agents' own Git is theirs to write, so its bash gets none of this daemon's tokens.
-      const bare = name === 'bash' && path.win32.isAbsolute(cmd) ? { env: bareEnv() } : {};
+      // w11555, w11612: the agents' own Git is theirs to write, so its git and bash get none of this daemon's tokens.
+      const bare = (name === 'git' || name === 'bash') && path.win32.isAbsolute(cmd) ? { env: bareEnv() } : {};
       const r = await o.run(cmd, args, { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
       if (r.code === 0) return [name, versionOf(`${r.stdout}\n${r.stderr}`)] as const;
       const why = `${r.stderr || r.stdout}`.trim().split(/\r?\n/)[0] ?? '';

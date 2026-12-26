@@ -19,7 +19,7 @@ import { REPORT_ID } from './reports.ts';
 export const RESTORED_FILE = 'h4-reports-restored.json';
 const STAGE_PREFIX = '.restore-';
 /** Disk space that must stay free after the copy. */
-const KEEP_FREE_BYTES = 2 * 1024 ** 3;
+export const KEEP_FREE_BYTES = 2 * 1024 ** 3;
 
 export interface H4ReportsCounts {
   hubNow: number;
@@ -138,7 +138,7 @@ export function ownerOf(dir: string): <T>(fn: () => T) => T {
   };
 }
 
-function copyFile(src: string, dst: string, asOwner: <T>(fn: () => T) => T) {
+export function copyFile(src: string, dst: string, asOwner: <T>(fn: () => T) => T) {
   const from = fs.openSync(src, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const st = fs.fstatSync(from);

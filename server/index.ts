@@ -224,6 +224,7 @@ import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, guardLine, guardPause, gzipRatioCached, runDataGuard } from './dataGuard.ts';
 import { MoveHolds } from './moveHold.ts';
+import { markReturnedChats } from './returnedChats.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { PAGE_BACKLOG_BYTES, guardSocket } from './socketGuard.ts';
@@ -1685,6 +1686,7 @@ const guardData = async () => {
   if (isDryRun) return;
   try {
     spend.syncWork();
+    markReturnedChats(store.transcriptsDir, spend);
     const guard = dataGuardSettings(cfg);
     const move = moveHolds.now(guard.movePauseDays);
     const run = await runDataGuard({ dir: store.transcriptsDir, uploads: store.uploadsDir, spend, store, config: guard, move });

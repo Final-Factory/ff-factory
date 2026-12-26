@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AGENT_GIT, agentGitDir, agentGitPathDir, agentGitStamp, ensureAgentGit, type AgentGitDeps } from './agentGit.ts';
+import { AGENT_GIT, agentGitDir, agentGitPathDir, agentGitProblem, agentGitStamp, gitBashPath, gitExePath, ensureAgentGit, type AgentGitDeps } from './agentGit.ts';
 import { tmpDir } from './testTmp.ts';
 
 /**
@@ -111,4 +111,42 @@ test('skips off Windows, and agentGitPathDir answers only on Windows', async () 
   assert.equal(await ensureAgentGit(root, d), 'skipped');
   assert.equal(agentGitPathDir(root, 'linux', () => true), undefined);
   assert.equal(agentGitPathDir(undefined, 'win32', () => true), undefined);
+});
+
+test("w11612: a light project's root without its own Git uses the main install's", () => {
+  const has = (...roots: string[]) => (p: string) => roots.some((r) => p.startsWith(agentGitDir(r) + path.sep));
+  const [own, main] = [path.resolve('/ff-x'), path.resolve('/ffw')];
+  assert.equal(agentGitPathDir(own, 'win32', has(main), main), agentGitDir(main));
+  assert.equal(agentGitPathDir(own, 'win32', has(own, main), main), agentGitDir(own));
+  assert.equal(agentGitPathDir(own, 'win32', has(), main), undefined);
+  assert.equal(agentGitPathDir(own, 'linux', has(main), main), undefined);
+});
+
+test("w11612: agentGitProblem names a link in the way, a program that is not the stamped one, and a missing one", () => {
+  const whole = () => {
+    const root = tmp();
+    const git = agentGitDir(root);
+    for (const exe of [gitExePath(git), gitBashPath(git)]) {
+      fs.mkdirSync(path.dirname(exe), { recursive: true });
+      fs.writeFileSync(exe, 'exe');
+    }
+    const h = crypto.createHash('sha256').update('exe').digest('hex');
+    fs.writeFileSync(agentGitStamp(root), JSON.stringify({ version: '1', git: h, bash: h }));
+    assert.equal(agentGitProblem(git), undefined);
+    return git;
+  };
+  for (const part of ['cmd', 'bin', '.']) {
+    const git = whole();
+    const at = path.join(git, part);
+    // The same bytes, so that only the link is at fault.
+    fs.renameSync(at, `${path.resolve(at)}.old`);
+    fs.symlinkSync(`${path.resolve(at)}.old`, path.resolve(at), 'junction');
+    assert.match(agentGitProblem(git) ?? '', /through a link/, part);
+  }
+  const changed = whole();
+  fs.writeFileSync(gitBashPath(changed), 'planted');
+  assert.ok(agentGitProblem(changed));
+  const gone = whole();
+  fs.rmSync(gitExePath(gone));
+  assert.match(agentGitProblem(gone) ?? '', /could not be followed/);
 });

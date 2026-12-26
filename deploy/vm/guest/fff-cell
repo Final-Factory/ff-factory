@@ -48,6 +48,11 @@
 #                           kernel's out-of-memory kills in its cgroup and no other kernel line (the 7 days before
 #                           --until without --since); --oom: the kills alone. T is UTC, 2026-12-25T22:40Z. Redacted with
 #                           the cell's and the hub's vault values; nothing is printed when the release has no redactor.
+#   fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]
+#                           read-only (w11564, server/cellFilesCli.ts, as the cell's account): how many files and bytes the
+#                           cell keeps in those folders, the settings that delete, the disk, and the chats its data guard
+#                           deleted (--deleted: every one's id and time). --find: one file's size, date and SHA-256, or when
+#                           the clean-up removed it. Never a file's contents.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
 #                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
 #   fff-cell restart-running
@@ -1104,6 +1109,23 @@ cmd_logs() {
   journalctl _TRANSPORT=kernel --no-pager -o short-iso --utc "${ksince[@]}" "${range[@]}" | (cd "$CURRENT" && node server/cellOomCli.ts "$id") | cell_redact
 }
 
+cmd_files() {
+  local id=${1:-} p use="fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
+  [ $# -ge 1 ] || die "$use"
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  shift
+  case $# in
+    0) ;;
+    1) [ "$1" = --deleted ] || die "$use" ;;
+    2) [ "$1" = --find ] && [[ $2 =~ ^(review|uploads|transcripts|attachments)(/[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{0,199}){1,6}$ ]] || die "$use" ;;
+    *) die "$use" ;;
+  esac
+  [ -f "$CURRENT/server/cellFilesCli.ts" ] || die "the portal's release has no server/cellFilesCli.ts"
+  as_cell "$id" node "$CURRENT/server/cellFilesCli.ts" "$PROJECTS/$id" "$@"
+}
+
 case "${1:-help}" in
   create) shift; cmd_create "$@" ;;
   check-port) shift; cmd_check_port "$@" ;;
@@ -1129,6 +1151,7 @@ case "${1:-help}" in
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
   logs) shift; cmd_logs "$@" ;;
+  files) shift; cmd_files "$@" ;;
   apply) cmd_apply ;;
   start) shift; cmd_start "$@" ;;
   restart-running) cmd_restart_running ;;

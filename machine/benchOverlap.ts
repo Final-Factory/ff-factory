@@ -38,6 +38,8 @@ export interface OverlapRecord {
   last: number;
   items: OverlapItem[];
   gaps: { from: number; to: number }[];
+  /** Deployed servers that ran beside it (benchQuiet.ts standingServer): named in the result, and no reason to call it not quiet. */
+  standing?: string[];
 }
 
 export interface BenchOverlapDeps {
@@ -96,6 +98,12 @@ export class BenchOverlap {
       for (const i of this.open.values()) i.to = rec.last;
       this.open.clear();
       this.once.clear();
+      changed = true;
+    }
+
+    for (const s of l.standing ?? []) {
+      if (rec.standing?.includes(s)) continue;
+      (rec.standing ??= []).push(s);
       changed = true;
     }
 
@@ -215,7 +223,8 @@ export function readOverlap(root: string, ticket: string): OverlapRecord | undef
     const r = JSON.parse(fs.readFileSync(path.join(queueDir(root), ticket, OVERLAP_FILE), 'utf8')) as Partial<OverlapRecord>;
     if (typeof r.first !== 'number' || typeof r.last !== 'number') return undefined;
     const items = (Array.isArray(r.items) ? r.items : []).filter((i) => i && typeof i.from === 'number' && typeof i.what === 'string');
-    return { v: 1, first: r.first, last: r.last, items, gaps: Array.isArray(r.gaps) ? r.gaps : [] };
+    const standing = (Array.isArray(r.standing) ? r.standing : []).filter((s) => typeof s === 'string');
+    return { v: 1, first: r.first, last: r.last, items, gaps: Array.isArray(r.gaps) ? r.gaps : [], ...(standing.length ? { standing } : {}) };
   } catch {
     return undefined;
   }
@@ -247,11 +256,13 @@ export function overlapLines(r: OverlapRecord | undefined, now: number): string[
   if (!r) return ['NOT RECORDED whether other work ran beside this turn: do not call its numbers quiet (w11514)'];
   const gaps = [...r.gaps, ...(now - r.last * 1000 > OVERLAP_GAP_MS ? [{ from: r.last, to: secs(now) }] : [])];
   const unseen = gaps.length ? [`NOT WATCHED ${gaps.map((g) => `${hms(g.from)} to ${hms(g.to)}`).join(', ')}, so work there is not listed (w11514)`] : [];
-  if (!r.items.length) return unseen.length ? unseen : [`quiet to its end: no other worker's build and no CI job ran beside this turn (watched ${hms(r.first)} to ${hms(r.last)}, w11514)`];
+  const standing = r.standing?.length ? [`standing server beside it, as beside every turn here: ${r.standing.join(', ')} (w11514)`] : [];
+  if (!r.items.length) return [...(unseen.length ? unseen : [`quiet to its end: no other worker's build and no CI job ran beside this turn (watched ${hms(r.first)} to ${hms(r.last)}, w11514)`]), ...standing];
   return [
     ...r.items.map(
       (i) => `NOT QUIET: ${i.kind === 'ci' ? 'CI job' : 'build'} ${i.what}${i.who ? ` of ${i.who}` : ''} ${hms(i.from)} to ${i.to === undefined ? 'the end' : hms(i.to)}${i.why ? ` (${i.why})` : ''} (w11514)`,
     ),
     ...unseen,
+    ...standing,
   ];
 }
