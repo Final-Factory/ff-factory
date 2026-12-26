@@ -71,7 +71,7 @@ const CHECKS = {
   savePassMarker: (dir: string, m: PassMarker) => void (fs.existsSync(dir) && passMarkerFile(dir).save(m)),
   clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
   saveStaleAt: (dir: string, at: number) => void (fs.existsSync(dir) && staleAtFile(dir).save(at)),
-  appendCleanupLog: (dir: string, entry: object) => void (fs.existsSync(dir) && appendCleanupLog(dir, entry)),
+  appendCleanupLog: (dir: string, entry: object, make: boolean) => void ((make || fs.existsSync(dir)) && appendCleanupLog(dir, entry)),
   madeSlotCacheDir,
   slotCacheNames,
   hasSlotMarker,

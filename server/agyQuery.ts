@@ -24,6 +24,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { restoreBundle } from './agyAccounts.ts';
+import { execFileOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
 import { OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
 
@@ -462,11 +463,26 @@ async function preToolUse(options: Options | undefined, name: string, input: Rec
   return {};
 }
 
-function killTree(p: ChildProcess) {
+/** Ends a process and its children, off the main thread (w11167: taskkill's start held one portal for up to 48 s). */
+async function killTree(p: ChildProcess): Promise<void> {
+  if (p.exitCode !== null || p.pid === undefined) return;
+  if (process.platform !== 'win32') return void p.kill('SIGKILL');
+  await new Promise<void>((r) => execFileOffThread('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true }, () => r()));
+}
+
+/** The same on the main thread, for the process's exit. */
+function killTreeNow(p: ChildProcess) {
   if (p.exitCode !== null || p.pid === undefined) return;
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   else p.kill('SIGKILL');
 }
+
+/** Sessions' clean-ups begun and not finished, by home: the next session in a kept home waits for its last one's, and the process's
+ * exit (the portal's stop aborts its sessions and exits at once) does what is left. */
+const cleanups = new Map<string, { done: Promise<void>; now: () => void }>();
+let exitHooked = false;
+/** Tests: the clean-ups not finished yet. */
+export const agyCleanups = cleanups;
 
 export interface AgyQueryDeps {
   /** Tests: start this instead of the agy the env names. */
@@ -481,36 +497,38 @@ export interface AgyQueryDeps {
  * w8912: the Claude Code plugin marketplaces this run has (`<CLAUDE_CONFIG_DIR or HOME/.claude>/plugins/marketplaces/<name>`)
  * that also ship an Antigravity plugin list (`.agents/plugins.json`, e.g. bryding/wingman-agents). Reads only.
  */
-export function marketplacePluginLists(env: Record<string, string | undefined>): string[] {
+export async function marketplacePluginLists(env: Record<string, string | undefined>): Promise<string[]> {
   const claudeDir = env.CLAUDE_CONFIG_DIR || (env.HOME || env.USERPROFILE ? path.join((env.HOME || env.USERPROFILE)!, '.claude') : '');
   if (!claudeDir) return [];
   const dir = path.join(claudeDir, 'plugins', 'marketplaces');
   let names: string[];
   try {
-    names = fs.readdirSync(dir).sort();
+    names = (await fs.promises.readdir(dir)).sort();
   } catch {
     return [];
   }
-  return names.map((n) => path.join(dir, n, '.agents', 'plugins.json')).filter((f) => fs.existsSync(f));
+  const files = names.map((n) => path.join(dir, n, '.agents', 'plugins.json'));
+  const there = await Promise.all(files.map((f) => fs.promises.access(f).then(() => true, () => false)));
+  return files.filter((_, i) => there[i]);
 }
 
 /**
  * w8912: agy's global plugin list in the session's own --gemini-dir (`<gemini-dir>/config/plugins.json`) inherits every
  * marketplace's list, so the skills a person's Claude plugins carry reach the session on agy too. Paths use forward slashes.
  */
-export function writePluginBridge(geminiDir: string, lists: string[]): string | undefined {
+export async function writePluginBridge(geminiDir: string, lists: string[]): Promise<string | undefined> {
   if (!lists.length) return undefined;
   const file = path.join(geminiDir, 'config', 'plugins.json');
   let cur: { inherits?: { path: string }[]; entries?: unknown[] } = {};
   try {
-    cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cur = JSON.parse(await fs.promises.readFile(file, 'utf8'));
   } catch {
     /* none yet */
   }
   const have = new Set((cur.inherits ?? []).map((i) => i.path));
   const inherits = [...(cur.inherits ?? []), ...lists.map((l) => l.replace(/\\/g, '/')).filter((l) => !have.has(l)).map((l) => ({ path: l }))];
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ ...cur, inherits }, null, 2), { mode: 0o600 });
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  await fs.promises.writeFile(file, JSON.stringify({ ...cur, inherits }, null, 2), { mode: 0o600 });
   return file;
 }
 
@@ -806,21 +824,49 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         source: 'estimated',
       };
     };
-    const cleanup = () => {
-      mcpClose();
-      if (proc) killTree(proc);
-      if (kept) {
-        // w8996: the coordinator's conversations stay for its next process; the sign-in's own files do not (each start restores them)
-        for (const rel of bundleFiles(bundle)) fs.rmSync(path.join(home, ...rel.split('/')), { force: true });
-        return;
+    // w8996: the coordinator's conversations stay for its next process; the sign-in's own files do not (each start restores them)
+    const leftovers = kept ? () => bundleFiles(bundle).map((rel) => path.join(home, ...rel.split('/'))) : () => [home];
+    const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+    /** The sign-in being written into the home: removed only once it is whole, so nothing of it is written after. */
+    let restoring: Promise<void> | undefined;
+    let cleaning: Promise<void> | undefined;
+    const cleanup = (): Promise<void> => {
+      mcpClose(); // again at the end: one made while the first clean-up ran
+      if (cleaning) return cleaning;
+      const before = cleanups.get(home);
+      const mine = {
+        done: (async () => {
+          if (proc) await killTree(proc);
+          await restoring?.catch(() => {});
+          await before?.done;
+          // a busy file on Windows: the temp sweep takes it
+          for (const f of leftovers()) await fs.promises.rm(f, rmOpts).catch(() => {});
+        })().finally(() => {
+          if (cleanups.get(home) === mine) cleanups.delete(home);
+        }),
+        now: () => {
+          before?.now(); // its process may still run
+          if (proc) killTreeNow(proc);
+          for (const f of leftovers()) {
+            try {
+              fs.rmSync(f, rmOpts);
+            } catch {
+              /* as above */
+            }
+          }
+        },
+      };
+      cleanups.set(home, mine);
+      if (!exitHooked) {
+        exitHooked = true;
+        // First, as when it ran at the abort: the last saves (settleSync) may wait minutes for a slow disk.
+        process.prependListener('exit', () => {
+          for (const c of cleanups.values()) c.now();
+        });
       }
-      try {
-        fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      } catch {
-        /* a busy file on Windows; the temp sweep takes it */
-      }
+      return (cleaning = mine.done);
     };
-    abort.signal.addEventListener('abort', cleanup, { once: true });
+    abort.signal.addEventListener('abort', () => void cleanup(), { once: true });
 
     // What the stream yields, in order: SDK messages, then the end of the current turn (or the process's).
     type Item = { msg: SDKMessage } | { end: Json } | { error: Error };
@@ -955,8 +1001,17 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
 
     async function start(): Promise<void> {
       if (!bundle) throw new Error('no Antigravity sign-in for this session (the vault holds none for it)');
-      restoreBundle(home, bundle);
-      writePluginBridge(path.join(home, '.gemini'), marketplacePluginLists(env));
+      const stopped = () => {
+        if (abort.signal.aborted) throw new Error('it was stopped');
+      };
+      // A kept home's last session may still be removing its sign-in.
+      await cleanups.get(home)?.done;
+      stopped();
+      await (restoring = (async () => {
+        await restoreBundle(home, bundle);
+        await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env));
+      })());
+      stopped(); // nothing is awaited from here to the spawn: a stop finds the process, or there is none
       const agy = env[AGY_PATH_ENV] || 'agy';
       const runEnv = agyRunEnv(env, home);
       const args = agyArgs(home);
@@ -1179,7 +1234,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           turn = undefined;
         }
       } finally {
-        cleanup();
+        await cleanup();
       }
     }
 

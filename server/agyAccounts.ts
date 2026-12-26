@@ -241,7 +241,7 @@ export function collectBundle(home: string): string | undefined {
 }
 
 /** Write an entry's files into `home` (folders 700, files 600). */
-export function restoreBundle(home: string, value: string): void {
+export async function restoreBundle(home: string, value: string): Promise<void> {
   if (agyBundleProblem(value))
     throw new Error("not an Antigravity CLI sign-in");
   const files = (JSON.parse(value) as { files: Record<string, string> }).files;
@@ -249,8 +249,8 @@ export function restoreBundle(home: string, value: string): void {
     const full = path.join(home, ...rel.split("/"));
     if (!full.startsWith(home + path.sep))
       throw new Error("a sign-in file outside its home");
-    fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(full, Buffer.from(b64, "base64"), { mode: 0o600 });
+    await fs.promises.mkdir(path.dirname(full), { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(full, Buffer.from(b64, "base64"), { mode: 0o600 });
   }
 }
 
@@ -690,7 +690,7 @@ export class AgyAccounts {
     let home: string | undefined;
     try {
       home = this.runner.home();
-      restoreBundle(home, value);
+      await restoreBundle(home, value);
       const u = await this.runner.run(["usage"], home);
       const lines = u.out
         .split("\n")

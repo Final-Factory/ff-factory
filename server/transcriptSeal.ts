@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileWrites, readTextNow } from './writeLane.ts';
+import { fileWrites, readTextLater } from './writeLane.ts';
 import { HASH_CHECKPOINT_BYTES, feedHash } from './transcriptHash.ts';
 import { ThreadGone, askThread, freeInThread, threadOff } from './transcriptThreadClient.ts';
 
@@ -36,7 +36,7 @@ export interface TranscriptSeal {
 }
 
 export interface SealStore {
-  load(conversation: string): TranscriptSeal | undefined;
+  load(conversation: string): Promise<TranscriptSeal | undefined>;
   /** Resolves once the seal is on disk (true), or could not be written (false); it never rejects. */
   save(conversation: string, seal: TranscriptSeal): Promise<boolean>;
 }
@@ -54,12 +54,12 @@ const isSeal = (s: unknown): s is TranscriptSeal => {
 export function sealStore(dir: string, now: () => number = Date.now): SealStore {
   let pruned = false;
   const file = (c: string) => path.join(dir, `${c}.json`);
-  const prune = () => {
+  const prune = async () => {
     pruned = true;
     const old = now() - SEAL_DAYS * 86_400_000;
     let names: string[] = [];
     try {
-      names = fs.readdirSync(dir);
+      names = await fs.promises.readdir(dir);
     } catch {
       return;
     }
@@ -67,17 +67,17 @@ export function sealStore(dir: string, now: () => number = Date.now): SealStore 
       if (!n.endsWith('.json') && !n.endsWith('.tmp')) continue;
       try {
         const p = path.join(dir, n);
-        if (fs.statSync(p).mtimeMs < old) fs.rmSync(p, { force: true });
+        if ((await fs.promises.stat(p)).mtimeMs < old) await fs.promises.rm(p, { force: true });
       } catch {
         // another process removed or is writing it
       }
     }
   };
   return {
-    load(c) {
+    async load(c) {
       if (!SAFE.test(c)) return undefined;
       try {
-        const s: unknown = JSON.parse(readTextNow(file(c)));
+        const s: unknown = JSON.parse(await readTextLater(file(c)));
         return isSeal(s) ? s : undefined;
       } catch {
         return undefined;
@@ -90,7 +90,7 @@ export function sealStore(dir: string, now: () => number = Date.now): SealStore 
         () => true,
         () => false,
       );
-      if (!pruned) prune();
+      if (!pruned) void prune();
       return saved;
     },
   };

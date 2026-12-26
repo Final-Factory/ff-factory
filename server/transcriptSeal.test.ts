@@ -26,25 +26,28 @@ import type { SessionInfo, TranscriptEvent } from '../shared/types.ts';
 const tmp = (_t: unknown, name: string) => tmpDir(`ffsb-seal-${name}-`);
 const line = (n: number) => `${JSON.stringify({ type: 'user', uuid: `u${n}`, message: { role: 'user', content: `message ${n}` } })}\n`;
 
-test('w5563: sealStore keeps one seal per conversation, refuses ids that are no file name, junk and old seals', (t) => {
+test('w5563: sealStore keeps one seal per conversation, refuses ids that are no file name, junk and old seals', async (t) => {
   const dir = tmp(t, 'store');
   let now = Date.parse('2026-11-25T00:00:00Z');
   const store = sealStore(dir, () => now);
   const seal = { v: 1 as const, size: 10, sha256: 'a'.repeat(64), at: '2026-11-25T00:00:00Z', final: true };
   store.save('conv-1', seal);
-  assert.deepEqual(store.load('conv-1'), seal);
+  assert.deepEqual(await store.load('conv-1'), seal);
   store.save('../escape', seal);
   assert.equal(fs.existsSync(path.join(dir, '..', 'escape.json')), false);
-  assert.equal(store.load('../escape'), undefined);
+  assert.equal(await store.load('../escape'), undefined);
   fs.writeFileSync(path.join(dir, 'junk.json'), JSON.stringify({ ...seal, sha256: 'nothex' }));
-  assert.equal(store.load('junk'), undefined, 'not a seal');
+  assert.equal(await store.load('junk'), undefined, 'not a seal');
   fs.writeFileSync(path.join(dir, 'half.json'), '{"v":1,');
-  assert.equal(store.load('half'), undefined);
+  assert.equal(await store.load('half'), undefined);
   // a seal untouched for SEAL_DAYS goes at the next save of a new store
   const old = new Date(now - (SEAL_DAYS + 1) * 86_400_000);
   fs.utimesSync(path.join(dir, 'conv-1.json'), old, old);
   now += 1;
-  sealStore(dir, () => now).save('conv-2', seal);
+  const later = sealStore(dir, () => now);
+  later.save('conv-2', seal);
+  await later.load('conv-2');
+  for (let i = 0; i < 200 && fs.existsSync(path.join(dir, 'conv-1.json')); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(fs.existsSync(path.join(dir, 'conv-1.json')), false);
 });
 
@@ -150,9 +153,9 @@ test('w5563: AgentSession seals a new conversation, resumes it while sealed, and
   t.after(() => setQueryForTesting(fakeQuery() as never));
   const store = new Store(path.join(dir, 'data'));
   t.after(() => store.flush());
-  const until = async (f: () => boolean, what: string) => {
-    for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10));
-    assert.ok(f(), what);
+  const until = async (f: () => boolean | Promise<boolean>, what: string) => {
+    for (let i = 0; i < 200 && !(await f()); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(await f(), what);
   };
   const info: SessionInfo = { id: 'sess-5563', kind: 'worker', title: 't', status: 'idle', permissionMode: 'bypassPermissions', createdAt: 'x', lastActivityAt: 'x', turns: 0, costUsd: 0, pendingPermissions: [] };
   store.putSession(info);
@@ -166,15 +169,15 @@ test('w5563: AgentSession seals a new conversation, resumes it while sealed, and
   assert.match(sid, /^[0-9a-f-]{36}$/);
   assert.equal(runs[0].resume, undefined);
   const file = path.join(home, 'projects', projectSlug(cwd), `${sid}.jsonl`);
-  await until(() => store.seals.load(sid)?.final === true, 'sealed final');
-  assert.equal(store.seals.load(sid)!.size, fs.statSync(file).size);
+  await until(async () => (await store.seals.load(sid))?.final === true, 'sealed final');
+  assert.equal((await store.seals.load(sid))!.size, fs.statSync(file).size);
 
   // untouched: it resumes
   const two = new AgentSession({ ...info, sdkSessionId: sid }, store, opts, new EventEmitter());
   two.send('second');
   await until(() => !two.live && runs.length === 2, 'the second process ended');
   assert.equal(runs[1].resume, sid, 'resumed');
-  await until(() => store.seals.load(sid)?.size === fs.statSync(file).size, 'sealed again with its new line');
+  await until(async () => (await store.seals.load(sid))?.size === fs.statSync(file).size, 'sealed again with its new line');
 
   // a worker edits an earlier line: not resumed; a fresh conversation, told why, and the ledger's transcript says so
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('message 1', 'message Z'));
