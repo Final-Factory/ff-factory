@@ -763,8 +763,13 @@ Final Factory's cell, or the one portal of an install that has no such cell (`ow
 portal beside that cell, another project's cell and another project's own portal do not poll them. Polling was not harmless:
 the trunk watch acts on what it reads, so two portals would each have filed a red trunk's fix.
 
-**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good fetch for an hour,
-and once when it fetches again (`BaseFetchAlert`, server/baseRefresh.ts; kept in `<dataDir>/base-fetch.json`).
+**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good refresh for an hour
+(the fetch failed, or HEAD could not move), and once when it works again (`BaseFetchAlert`, server/baseRefresh.ts; kept in
+`<dataDir>/base-fetch.json`). A cell whose clone is its own (`base/` beside its `data/`) does not stop at modified files:
+it keeps them, staged and not, as a commit under `refs/ff-saved/<time>-<commit>` in that clone, logs the ref, puts them
+back and moves HEAD. `git -C <base> show <ref>` reads one; nothing deletes them. Anywhere else modified files hold HEAD, since
+a person may be working there. Final Factory's cell needed it: the move copied the clone with `fs.cpSync`, which makes
+relative links absolute, so git read `AGENTS.md` as modified and HEAD never moved. The move now copies links as they are.
 
 One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
 that none of the "off" rows runs.
