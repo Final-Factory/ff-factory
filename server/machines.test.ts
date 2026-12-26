@@ -154,7 +154,8 @@ async function setup() {
     // The link closed after the last session/machine update it carried; their saves land before the folder goes.
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // A daemon that just shut down may still finish a write there (ENOTEMPTY, seen on CI).
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   return { store, sessions, mm, daemon, token, cleanup, tmp, upgrades: () => upgrades };
 }
