@@ -65,11 +65,13 @@ exit [LowRun]::Run([IO.File]::ReadAllText($CmdFile), $OutFile, $Dir)
 `;
 
 /** LOWRUN at Medium: as a signed-in person's daemon runs, where a GitHub runner's own token passes every integrity label. */
-const DAEMON_RUN = LOWRUN.replace('S-1-16-4096', 'S-1-16-8192').replace('120000', '270000');
+const DAEMON_RUN = LOWRUN.replace('S-1-16-4096', 'S-1-16-8192').replace('120000', '270000')
+  // `powershell -File` exits 0 after an exception, which read as an inner run that passed and printed nothing (w11579).
+  .replace(/^exit (.*)$/m, 'try { exit $1 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 97 }');
 
 /** Runs test files with that token, scripts and output in `dir`. */
 export function testsAsDaemon(dir: string, files: string[], flags: string[] = [], more: NodeJS.ProcessEnv = {}): { status: number | null; out: string; err: string } {
-  assert.ok(DAEMON_RUN.includes('S-1-16-8192') && DAEMON_RUN.includes('270000') && !DAEMON_RUN.includes('S-1-16-4096'));
+  assert.ok(DAEMON_RUN.includes('S-1-16-8192') && DAEMON_RUN.includes('270000') && !DAEMON_RUN.includes('S-1-16-4096') && DAEMON_RUN.includes('exit 97'));
   const at = (n: string) => path.join(dir, n);
   fs.writeFileSync(at('run.ps1'), DAEMON_RUN);
   const args = ['--import', './scripts/testEnv.ts', '--test', '--test-reporter=spec', '--test-timeout=240000', ...flags, ...files.map((f) => `"${f}"`)];
