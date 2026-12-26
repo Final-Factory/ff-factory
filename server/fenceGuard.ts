@@ -8,7 +8,8 @@
  * (safeGit.ts workersReach) is made, with the same arguments and the same answer, by a small node inside the fence. A file that
  * `fs.promises.open` opens for writing is held open there, and its handle's calls are passed on one by one; every other way to
  * open one for writing (openSync, createWriteStream) is refused with EPERM. Paths elsewhere, and every process without a
- * launcher, are untouched. Worker threads have an `fs` of their own, and other programs none: neither is covered here.
+ * launcher, are untouched. A worker thread has an `fs` of its own: the check threads (checkLane.ts) are handed the fence with each
+ * ask and wrap theirs too (fenceThread); any other thread, and any other program, is not covered here.
  *
  * One node serves the calls of a minute and more; a worker thread holds its pipes, so that a *Sync call can wait for the answer.
  */
@@ -18,7 +19,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from 'node:worker_threads';
-import { launchedProgram, workersReach } from './safeGit.ts';
+import { laneFence } from './checkLane.ts';
+import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher, workersReach } from './safeGit.ts';
 
 /** The calls that change something by path, and which of their arguments name what they change. */
 const CHANGES: Record<string, number[]> = {
@@ -31,6 +33,8 @@ const REFUSED = ['mkdtempDisposable'];
 
 const IDLE_MS = 60_000;
 const SYNC_MS = 120_000;
+/** A call nothing waits on in place: long enough for a big tree, and still an end to one that hangs. */
+const ASYNC_MS = 30 * 60_000;
 const LINE_MAX = 1024 * 1024;
 /** What one read of an open file brings at most (base64 in one answer line), and one write takes. */
 const READ_MAX = 512 * 1024;
@@ -276,7 +280,7 @@ function copyInSync(c: Passed): void {
   const fd = fs.openSync(c.from!, 'r');
   try {
     const p = copier(c, fd);
-    const r = spawnSync(p.cmd, p.args, { env: p.env, stdio: [fd, 'ignore', 'pipe'], encoding: 'utf8', windowsHide: true });
+    const r = spawnSync(p.cmd, p.args, { env: p.env, stdio: [fd, 'ignore', 'pipe'], encoding: 'utf8', windowsHide: true, timeout: SYNC_MS, killSignal: 'SIGKILL' });
     if (r.error) throw r.error;
     copied(c, r.status, r.stderr);
   } finally {
@@ -288,7 +292,7 @@ async function copyIn(c: Passed): Promise<void> {
   const fd = fs.openSync(c.from!, 'r');
   try {
     const p = copier(c, fd);
-    const child = spawn(p.cmd, p.args, { env: p.env, stdio: [fd, 'ignore', 'pipe'], windowsHide: true });
+    const child = spawn(p.cmd, p.args, { env: p.env, stdio: [fd, 'ignore', 'pipe'], windowsHide: true, timeout: ASYNC_MS, killSignal: 'SIGKILL' });
     let err = '';
     child.stderr!.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-4000)));
     const code = await new Promise<number | null>((resolve, reject) => child.on('error', reject).on('close', resolve));
@@ -339,7 +343,13 @@ async function ask(l: Lane, c: Passed): Promise<Answer> {
   const m = lineOf(c, false);
   if (l.ended) return { i: m.i, e: { code: 'EIO', message: 'the node inside the worker fence ended' } };
   const a = await new Promise<Answer>((resolve) => {
-    l.waiting.set(m.i, resolve);
+    // Nothing more is asked of a helper that hangs; what else waits on it is told it ended.
+    const late = setTimeout(() => {
+      l.gone = true;
+      l.worker.postMessage('kill');
+    }, ASYNC_MS);
+    late.unref();
+    l.waiting.set(m.i, (got) => (clearTimeout(late), resolve(got)));
     clearTimeout(l.idle);
     l.worker.ref();
     l.worker.postMessage(m);
@@ -546,11 +556,19 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
   });
   for (const fn of REFUSED) for (const [on, name] of [[sync, `${fn}Sync`], [later, fn]] as const) wrap(on, name, (plain) => (...args) => (refuse(fn, args[0]), plain(...args)));
   syncBuiltinESMExports();
+  laneFence(gitLauncherNow);
   return (undo = () => {
+    laneFence(undefined);
     for (const [on, name, plain] of was) on[name] = plain;
     syncBuiltinESMExports();
     if (lane && !lane.gone) retire(lane);
     lane = undefined;
     undo = undefined;
   });
+}
+
+/** A check thread's side (checkLane.ts serveChecks): its own file calls and its git go through the fence its asker has now. */
+export function fenceThread(fence: GitLaunch | GitRefusal): void {
+  setGitLauncher(() => fence);
+  guardFiles();
 }

@@ -4,12 +4,14 @@ import fs, { writeFileSync as named } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { guardFiles } from '../server/fenceGuard.ts';
+import { offLoop, quickLook } from '../server/fsChecks.ts';
 import { pinnedOps } from '../server/fsLink.ts';
 import { setGitLauncher } from '../server/safeGit.ts';
 import { inPlaceMask, scrubInPlace } from '../server/scrubInPlace.ts';
 import { trimTranscript } from '../server/transcriptTrim.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { base, fenced, launchOf } from './fencedTestKit.ts';
+import { leftFiles, removeLeft } from './gitLeftFiles.ts';
 
 const code = (fn: () => unknown): string => {
   try {
@@ -205,4 +207,49 @@ test('masking a transcript, cutting one and the pinned writes change the run fil
 
   await pinnedOps(f.inside, path.join(f.inside, 'notes'), { make: true, timeoutMs: 60_000 }, [{ op: 'write', name: 'n', text: 'kept' }]);
   assert.equal(fs.readFileSync(path.join(f.inside, 'notes', 'n'), 'utf8'), 'kept');
+});
+
+test("a check thread's file calls go into the fence as well (w10397, w11127)", async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const out = path.join(f.outside, 'out');
+  fs.mkdirSync(out);
+  fs.mkdirSync(path.join(f.inside, 'evil', 'ffu-sandboxes'), { recursive: true });
+  fs.mkdirSync(path.join(f.inside, 'good', 'ffu-sandboxes', 'build-gate'), { recursive: true });
+  // What a run could plant between the thread's look and its write.
+  fs.symlinkSync(out, path.join(f.inside, 'evil', 'ffu-sandboxes', 'build-gate'), 'junction');
+  fs.symlinkSync(out, path.join(f.inside, 'way'), 'junction');
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  assert.equal(await quickLook('writeClaim', path.join(f.inside, 'good'), 7, 12, Date.now()), true);
+  assert.deepEqual(fs.readdirSync(path.join(f.inside, 'good', 'ffu-sandboxes', 'build-gate')), ['claim-7']);
+  assert.equal(await quickLook('writeClaim', path.join(f.inside, 'evil'), 7, 12, Date.now()), false);
+  await offLoop('ensureOwnDir', path.join(f.inside, 'own'));
+  assert.ok(fs.statSync(path.join(f.inside, 'own')).isDirectory());
+  assert.notEqual(await later(offLoop('ensureOwnDir', path.join(f.inside, 'way', 'made'))), 'done');
+  assert.deepEqual(fs.readdirSync(out), [], 'nothing came out of the fence');
+  // Each ask is made with the fence as it is then.
+  setGitLauncher(() => ({ refuse: 'no fence now' }));
+  assert.notEqual(await later(offLoop('ensureOwnDir', path.join(f.inside, 'own2'))), 'done');
+  assert.equal(lies(path.join(f.inside, 'own2')), false);
+  setGitLauncher(() => f.launch); // the folder's own clean-up comes first
+});
+
+test('a leftover of git is deleted inside the fence, though its module was loaded before the guard', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const pack = path.join(f.inside, 'repo', '.git', 'objects', 'pack');
+  fs.mkdirSync(pack, { recursive: true });
+  fs.writeFileSync(path.join(pack, 'tmp_pack_abcdef'), 'x');
+  const o = { now: Date.now() + 3 * 86_400_000, host: 'h', alive: () => false };
+  const left = await leftFiles(path.join(f.inside, 'repo'), o);
+  assert.equal(left.length, 1);
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => ({ refuse: 'no fence now' }));
+  assert.match([...(await removeLeft(path.join(f.inside, 'repo'), left, o)).values()].join(), /^not deleted: no fence now/);
+  setGitLauncher(() => f.launch);
+  assert.deepEqual([...(await removeLeft(path.join(f.inside, 'repo'), left, o)).values()], ['deleted']);
+  assert.deepEqual(fs.readdirSync(pack), []);
 });

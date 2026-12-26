@@ -256,7 +256,7 @@ attachment is written, always hold. The table is what `on` gives:
 | **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
 | **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like), and no `FF_*` variable but the known ones: the daemon drops them. The sandbox root is always the child's own | As its parent |
 | **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
-| **The daemon's own `git`**, and that of the guard in each agent's host (w11555) | Starts inside the fence, the look at a clone's config too, or does not start | Outside the fence, as its parent's |
+| **The daemon's own `git`**, and the `git` and `gh` of the guard in each agent's host (w11555) | Starts inside the fence, the look at a clone's config too, or does not start. So does a `git` asked for while the daemon is still making the fence at its start | Outside the fence, as its parent's |
 | **What the daemon and an agent's host change in folders the runs can write** (made, written, renamed, deleted) | Every such call is made by a small program inside the fence, or refused (w11555). An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
 | **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
 | **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh`, and those of the guard in each agent's host, use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
@@ -278,9 +278,10 @@ attachment is written, always hold. The table is what `on` gives:
     the daemon.
   - *What the daemon reads in a run's folder* goes through no fence. A link can show the daemon another file of the computer's
     user. What it changes there is fenced.
-  - *Programs and worker threads.* The guard below covers the daemon's and the agent hosts' own file calls. A program they start,
-    or a worker thread of theirs, that writes in a run's folder is outside it. The known ones are fenced, or off in a light
-    child; a new one has to be started through `launchedProgram`.
+  - *Programs and worker threads.* The guard below covers the daemon's and the agent hosts' own file calls, and those of their
+    two check threads, which get the fence with each piece of work. A program they start, or another thread of theirs, that
+    writes in a run's folder is outside it. The known ones are fenced, or off in a light child. A new program has to be
+    started through `launchedProgram`, and a new thread has to pass `fenceThread` to `serveChecks`, or it refuses the work.
   - *Another run of the same project.* Its folders are open to the project's other runs on Windows, where they share one level,
     and an agent host's `git` there reaches them too.
   - *Modes, owners and times on Linux.* Landlock has no rule for `chmod`, `chown` and `utimes`: through a link they change a

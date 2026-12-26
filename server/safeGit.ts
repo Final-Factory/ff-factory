@@ -1077,6 +1077,9 @@ export function setGitLauncher(launcher: typeof gitLauncher): void {
   gitLauncher = launcher;
 }
 
+/** The launcher's answer now, to hand to a thread of this process (checkLane.ts laneFence). */
+export const gitLauncherNow = (): GitLaunch | GitRefusal | undefined => gitLauncher?.();
+
 /** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. */
 export function workersReach(p: string): boolean {
   const l = gitLauncher?.();

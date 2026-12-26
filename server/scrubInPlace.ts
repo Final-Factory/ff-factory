@@ -54,7 +54,10 @@ export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number
     }
     return { count, size, id };
   } finally {
-    await out?.close();
-    await fh.close();
+    try {
+      await out?.close();
+    } finally {
+      await fh.close();
+    }
   }
 }

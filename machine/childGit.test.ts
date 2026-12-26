@@ -18,7 +18,7 @@ import { removeTree as removeAway, renameAway } from '../server/renameAway.ts';
 import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, launchedProgram, setGitLauncher, workersReach, type GitLaunch } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
-import { childGitHomeDir, childGitLaunch, LOW_GIT_SCRIPT, socketFenceProblem, SOCKET_FENCE_ABI, type ChildGitFence } from './childGit.ts';
+import { childGitHomeDir, childGitLaunch, LOW_GIT_SCRIPT, runPlaces, socketFenceProblem, SOCKET_FENCE_ABI, type ChildGitFence } from './childGit.ts';
 import { hostGit } from './agentHost.ts';
 import { base, F, fenced, launchOf, win } from './fencedTestKit.ts';
 import { LowCopies } from './lowIntegrity.ts';
@@ -328,4 +328,14 @@ test("a fenced program gets none of the daemon's credentials, and git keeps its 
   assert.equal(node.GH_TOKEN, undefined);
   assert.ok(Object.values(git).includes('me'));
   for (let i = 0; i < Number(git.GIT_CONFIG_COUNT); i++) assert.ok(`GIT_CONFIG_KEY_${i}` in git && `GIT_CONFIG_VALUE_${i}` in git, String(i));
+});
+
+test('a folder a person keeps on another disk through a link is still one the runs write in', (t) => {
+  const dir = fs.realpathSync.native(tmpDir('w11555-places-', t));
+  const root = path.join(dir, 'root');
+  const far = path.join(dir, 'far');
+  for (const d of [root, far]) fs.mkdirSync(d);
+  fs.symlinkSync(far, path.join(root, 'sandboxes'), 'junction');
+  const { open } = runPlaces({ root, work: [path.join(root, 'sandboxes')] });
+  assert.ok(open.includes(path.join(root, 'sandboxes')) && open.includes(far), open.join());
 });

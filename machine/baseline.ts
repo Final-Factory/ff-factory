@@ -16,10 +16,11 @@ import { pinnedAgentPython } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers, type EditorWhere } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
+import { bareEnv } from './maxEventsFence.ts';
 import { readJson } from './selfUpdate.ts';
 import { LOCAL, failureDetail, scriptCommand, stdinOf } from '../server/machineDeployWin.ts';
 
-export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number; env?: NodeJS.ProcessEnv }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /**
  * The claude its agents run: the daemon's configured one, else the Agent SDK's own binary for this OS (what the sessions
@@ -353,7 +354,9 @@ export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unkn
     Object.entries(cmds).map(async ([name, [cmd, args]]) => {
       // No command: the tool is known missing without running anything, and its one argument says how (daemonPythonCommand).
       if (!cmd) return [name, args[0] ?? 'missing'] as const;
-      const r = await o.run(cmd, args, { timeoutMs: 15000 }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+      // w11555: the agents' own Git is theirs to write, so its bash gets none of this daemon's tokens.
+      const bare = name === 'bash' && path.win32.isAbsolute(cmd) ? { env: bareEnv() } : {};
+      const r = await o.run(cmd, args, { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
       if (r.code === 0) return [name, versionOf(`${r.stdout}\n${r.stderr}`)] as const;
       const why = `${r.stderr || r.stdout}`.trim().split(/\r?\n/)[0] ?? '';
       return [name, /ENOENT|not found|not recognized/i.test(why) || (r.code === -1 && !why) ? 'missing' : `failed (exit ${r.code})`] as const;

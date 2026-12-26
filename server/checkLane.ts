@@ -8,6 +8,7 @@
 // same drive stayed quick, and off the event loop no stall profile names them any more. So the thread times its own realpath,
 // lstat and open calls, and an ask that takes SLOW_ASK_MS or more is told with its call count and its longest call.
 import fs from 'node:fs';
+import type { GitLaunch, GitRefusal } from './safeGit.ts';
 import { MessageChannel, parentPort, receiveMessageOnPort, SHARE_ENV, Worker, workerData, type MessagePort } from 'node:worker_threads';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -16,6 +17,8 @@ interface Ask {
   id: number;
   op: string;
   args: unknown[];
+  /** w11555: the worker fence this process's own file calls go through (laneFence); the thread's then do too. */
+  fence?: GitLaunch | GitRefusal;
 }
 interface Took {
   ms: number;
@@ -41,6 +44,15 @@ let tellSlow: (line: string) => void = () => {};
 /** Where slow asks are told: the daemon's log. */
 export function onSlowCheck(tell: (line: string) => void): void {
   tellSlow = tell;
+}
+
+let fenceNow: (() => GitLaunch | GitRefusal | undefined) | undefined;
+/**
+ * w11555: a thread has a `node:fs` of its own, which this process's guard (fenceGuard.ts guardFiles) does not wrap. While that guard
+ * is on, each ask carries the fence as it is then, and the thread wraps its own calls before it runs the check.
+ */
+export function laneFence(now: typeof fenceNow): void {
+  fenceNow = now;
 }
 
 const secs = (ms: number) => (ms / 1000).toFixed(1);
@@ -116,9 +128,10 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string)
   const post: CheckLane<T>['post'] = (op, args, resolve, reject) => {
     const id = nextId++;
     try {
+      const fence = fenceNow?.(); // before the thread is asked for: it may throw
       const t = worker ?? start();
       pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject });
-      t.port.postMessage({ id, op, args } satisfies Ask);
+      t.port.postMessage({ id, op, args, ...(fence ? { fence } : {}) } satisfies Ask);
       t.w.ref();
     } catch (e) {
       pending.delete(id);
@@ -193,8 +206,8 @@ function timedCalls() {
   };
 }
 
-/** The thread's side: answers each ask from `checks`. */
-export function serveChecks(checks: Table): void {
+/** The thread's side: answers each ask from `checks`. `into` (fenceGuard.ts fenceThread) puts the thread in the worker fence an ask came with; without it such an ask is refused. */
+export function serveChecks(checks: Table, into?: (fence: GitLaunch | GitRefusal) => void): void {
   const lane = (workerData as { lane?: { port: MessagePort; state: Int32Array } } | null)?.lane;
   if (!parentPort || !lane) return;
   const { port, state } = lane;
@@ -212,6 +225,10 @@ export function serveChecks(checks: Table): void {
     const t0 = performance.now();
     let answer: Answer;
     try {
+      if (m.fence) {
+        if (!into) throw Object.assign(new Error('this thread cannot work inside the worker fence (w11555)'), { code: 'EPERM' });
+        into(m.fence);
+      }
       answer = { id: m.id, value: checks[m.op](...m.args) };
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;

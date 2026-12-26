@@ -68,7 +68,7 @@ import { installMktempShim } from './mktempShim.ts';
 import { OWN_TEMP_VAR } from '../server/tmpWriteFence.ts';
 import { slotAnchor, slotDirsToMake, slotFenceLine, slotFenceMode, slotFenceSetting, slotLinkOnTheWay, slotScope, watchSlotFence, type SlotScope } from './slotFence.ts';
 import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCacheModeLine, idleSlotCacheFloor, idleForRefresh, inFolder, openHoldersAnswer, within, sharedLockBlockers, sharedLockedFolders, sharedLockLine, sharedLockSetting, slotCacheDir, slotCacheEnv, watchShared, type SharedLockSetting } from './slotCaches.ts';
-import { makeSharedLockDirs } from './sharedLockPaths.ts';
+import { makeSharedLockDirs, WORKER_CACHE_CHILDREN } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersBroker, processStartTimes } from './playersBroker.ts';
 import { bootAnchorFile, bootAnchorWarning, bootedAtMs, bootFor, initBootAnchor } from './pids.ts';
@@ -8369,33 +8369,35 @@ export class Daemon {
    * the fence gate then holds sandbox workers instead of starting them unfenced.
    */
   private get workerFence(): WorkerFence | undefined {
-    if (!this.fenceMemo) {
-      let fence: WorkerFence | undefined;
-      let why: string | undefined;
-      try {
-        fence = fenceFor({ setting: this.cfg.workerFence, root: this.cfg.root, home: HOME, workFolders: [this.cfg.tempDir, this.sandboxRoot()], prefDeny: this.cfg.workerPrefFence === true, lockStore: this.storeLock.locked, sharedLock: this.sharedLock === 'on' });
-        if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, secretsDirs: this.secretsDirs };
-        if (this.cfg.workerFence && !fence) why = `"${this.cfg.workerFence}" is set but cannot apply here (macOS with a worker root and ${'/usr/bin/sandbox-exec'} only)`;
-        if (fence) {
-          const probe = probeFence(fencedArgv(fence, '/usr/bin/true', []));
-          if (probe.ok) {
-            log(`worker fence: seatbelt is on for sandbox agents${this.cfg.workerPrefFence === true ? " with the preference-write block (workerPrefFence)" : ""}; root folders kept read-only: ${this.closedRootChildren(fence.open ?? []).join(', ') || 'none'}`);
-            const f = fence;
-            this.checkMaxEventsFence('seatbelt', (file) => fencedArgv(f, '/bin/sh', maxProbeArgv('/bin/sh', file).slice(1)));
-          }
-          else {
-            why = `seatbelt could not run a no-op (${probe.why})`;
-            fence = undefined;
-          }
+    if (!this.fenceMemo) this.makingFence(() => this.makeWorkerFence());
+    return this.fenceMemo!.fence;
+  }
+
+  private makeWorkerFence(): void {
+    let fence: WorkerFence | undefined;
+    let why: string | undefined;
+    try {
+      fence = fenceFor({ setting: this.cfg.workerFence, root: this.cfg.root, home: HOME, workFolders: [this.cfg.tempDir, this.sandboxRoot()], prefDeny: this.cfg.workerPrefFence === true, lockStore: this.storeLock.locked, sharedLock: this.sharedLock === 'on' });
+      if (fence) fence = { ...fence, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, secretsDirs: this.secretsDirs };
+      if (this.cfg.workerFence && !fence) why = `"${this.cfg.workerFence}" is set but cannot apply here (macOS with a worker root and ${'/usr/bin/sandbox-exec'} only)`;
+      if (fence) {
+        const probe = probeFence(fencedArgv(fence, '/usr/bin/true', []));
+        if (probe.ok) {
+          log(`worker fence: seatbelt is on for sandbox agents${this.cfg.workerPrefFence === true ? " with the preference-write block (workerPrefFence)" : ""}; root folders kept read-only: ${this.closedRootChildren(fence.open ?? []).join(', ') || 'none'}`);
+          const f = fence;
+          this.checkMaxEventsFence('seatbelt', (file) => fencedArgv(f, '/bin/sh', maxProbeArgv('/bin/sh', file).slice(1)));
         }
-      } catch (e) {
-        why = (e as Error).message;
-        fence = undefined;
+        else {
+          why = `seatbelt could not run a no-op (${probe.why})`;
+          fence = undefined;
+        }
       }
-      if (why) log(`worker fence: ${why}; sandbox workers are held (w5555)`);
-      this.fenceMemo = { fence, ...(why ? { why } : {}) };
+    } catch (e) {
+      why = (e as Error).message;
+      fence = undefined;
     }
-    return this.fenceMemo.fence;
+    if (why) log(`worker fence: ${why}; sandbox workers are held (w5555)`);
+    this.fenceMemo = { fence, ...(why ? { why } : {}) };
   }
 
   /** The Windows Low fence once set up (lowSetup): the Low claude and agy copies, the root's Git and Unity junction folder. */
@@ -9360,12 +9362,15 @@ export class Daemon {
   /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
   childGit(run?: LaunchSpec): GitLaunch | GitRefusal {
     const root = this.cfg.root!;
+    const work = [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])];
+    // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
+    if (this.fenceInTheMaking) return { ...runPlaces({ root, appDir: appDirOfConfig(this.cfg), work }), refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
     const enforced = this.readFenceEnforced();
     return childGitLaunch({
       platform: process.platform,
       root,
       appDir: appDirOfConfig(this.cfg),
-      work: [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])],
+      work,
       held: this.socketGap(),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
@@ -9374,6 +9379,18 @@ export class Daemon {
       lowGitDir: agentGitPathDir(root),
       env: process.env,
     });
+  }
+
+  /** w11555: workerFence or writeLock is working out its memo; what that does to files asks childGit, which would ask for the memo again. */
+  private fenceInTheMaking = false;
+  private makingFence<T>(make: () => T): T {
+    const outer = this.fenceInTheMaking;
+    this.fenceInTheMaking = true;
+    try {
+      return make();
+    } finally {
+      this.fenceInTheMaking = outer;
+    }
   }
 
   private landlockAbiMemo?: number;
@@ -9408,38 +9425,55 @@ export class Daemon {
    */
   private get writeLock(): string[] | undefined {
     if (!this.lockMemo) {
-      let args: string[] | undefined;
-      let why: string | undefined;
-      let transcripts: string | undefined;
-      let waits: string[] = [];
-      try {
-        if (this.cfg.writeLock && process.platform === 'linux' && this.cfg.root) {
-          waits = this.cfg.transcriptLock === 'on' ? this.transcriptMoveWaits(this.cfg.root) : [];
-          if (waits.length) log(`transcript lock: on, but waiting to move the transcripts until ${waits.length} sandbox agent${waits.length === 1 ? '' : 's'} locked without the transcripts folder end${waits.length === 1 ? 's' : ''} (${waits.join(', ')}): the move would cut them off from their own (w5718); until then workers write the transcripts folder whole, as with the switch off`);
-          transcripts = this.cfg.transcriptLock === 'on' && !waits.length ? this.lockTranscripts(this.cfg.root) : undefined;
-          args = this.lockRules(this.cfg.root, os.homedir(), !!transcripts, (f, why) => log(`write lock: left out the extra writable folder ${f}: ${why} (w5899)`));
-          // w5546: the given-back folders exist before any run, so Landlock grants them (it skips a path that is not there).
-          ensureReadBackDirs(appDirOfConfig(this.cfg), this.cfg.root);
-          // The probe runs with the read half too, so a read rule Landlock refuses leaves agents unlocked, not stuck.
-          const probe = probeFence([LOCK_PYTHON, FF_LANDLOCK, ...args, ...this.readLock, '--', '/bin/true']);
-          if (probe.ok) {
-            log(`write lock: landlock is on for sandbox agents; root folders kept read-only: ${this.closedRootChildren(args.flatMap((x, i) => (args![i - 1] === '--rw' && path.dirname(x) === path.resolve(this.cfg.root!) ? [path.basename(x)] : []))).join(', ') || 'none'}`);
-            const a = args;
-            this.checkMaxEventsFence('landlock', (file) => [LOCK_PYTHON, FF_LANDLOCK, ...a, '--', ...maxProbeArgv('/bin/sh', file)]);
-          }
-          else {
-            why = `landlock could not run a no-op (${probe.why})`;
-            args = undefined;
-          }
-        } else if (this.cfg.writeLock) why = 'writeLock is set but applies on Linux with a worker root only';
-      } catch (e) {
-        why = (e as Error).message;
-        args = undefined;
-      }
-      if (why) log(`write lock: ${why}; sandbox workers are held (w5555)`);
-      this.lockMemo = { args, ...(why ? { why } : {}), ...(args && transcripts ? { transcripts } : {}), ...(args && waits.length ? { transcriptsWait: true } : {}) };
+      this.makingFence(() => this.makeWriteLock());
+      if (this.lockMemo && fencesAll(this.cfg)) this.finishInFence();
     }
-    return this.lockMemo.args;
+    return this.lockMemo!.args;
+  }
+
+  /** w11555: what the lock's making would do in folders the runs write, done now that there is a fence to do it in. */
+  private finishInFence(): void {
+    const root = this.cfg.root;
+    if (!root || !this.lockMemo?.args) return;
+    makeSharedLockDirs(root);
+    if (this.cfg.transcriptLock !== 'on' || this.lockMemo.transcripts || this.lockMemo.transcriptsWait || !this.lockTranscripts(root)) return;
+    this.lockMemo = undefined; // the rules now name the transcripts
+    this.makingFence(() => this.makeWriteLock());
+  }
+
+  private makeWriteLock(): void {
+    let args: string[] | undefined;
+    let why: string | undefined;
+    let transcripts: string | undefined;
+    let waits: string[] = [];
+    try {
+      if (this.cfg.writeLock && process.platform === 'linux' && this.cfg.root) {
+        waits = this.cfg.transcriptLock === 'on' ? this.transcriptMoveWaits(this.cfg.root) : [];
+        if (waits.length) log(`transcript lock: on, but waiting to move the transcripts until ${waits.length} sandbox agent${waits.length === 1 ? '' : 's'} locked without the transcripts folder end${waits.length === 1 ? 's' : ''} (${waits.join(', ')}): the move would cut them off from their own (w5718); until then workers write the transcripts folder whole, as with the switch off`);
+        // w11555: a move is made inside the fence, once there is one (finishInFence).
+        const unmoved = fencesAll(this.cfg) && !transcriptsLinked(this.cfg.root, process.env.CLAUDE_CONFIG_DIR ?? '');
+        transcripts = this.cfg.transcriptLock === 'on' && !waits.length && !unmoved ? this.lockTranscripts(this.cfg.root) : undefined;
+        args = this.lockRules(this.cfg.root, os.homedir(), !!transcripts, (f, why) => log(`write lock: left out the extra writable folder ${f}: ${why} (w5899)`));
+        // w5546: the given-back folders exist before any run, so Landlock grants them (it skips a path that is not there).
+        ensureReadBackDirs(appDirOfConfig(this.cfg), this.cfg.root);
+        // The probe runs with the read half too, so a read rule Landlock refuses leaves agents unlocked, not stuck.
+        const probe = probeFence([LOCK_PYTHON, FF_LANDLOCK, ...args, ...this.readLock, '--', '/bin/true']);
+        if (probe.ok) {
+          log(`write lock: landlock is on for sandbox agents; root folders kept read-only: ${this.closedRootChildren(args.flatMap((x, i) => (args![i - 1] === '--rw' && path.dirname(x) === path.resolve(this.cfg.root!) ? [path.basename(x)] : []))).join(', ') || 'none'}`);
+          const a = args;
+          this.checkMaxEventsFence('landlock', (file) => [LOCK_PYTHON, FF_LANDLOCK, ...a, '--', ...maxProbeArgv('/bin/sh', file)]);
+        }
+        else {
+          why = `landlock could not run a no-op (${probe.why})`;
+          args = undefined;
+        }
+      } else if (this.cfg.writeLock) why = 'writeLock is set but applies on Linux with a worker root only';
+    } catch (e) {
+      why = (e as Error).message;
+      args = undefined;
+    }
+    if (why) log(`write lock: ${why}; sandbox workers are held (w5555)`);
+    this.lockMemo = { args, ...(why ? { why } : {}), ...(args && transcripts ? { transcripts } : {}), ...(args && waits.length ? { transcriptsWait: true } : {}) };
   }
 
   /**
@@ -10992,7 +11026,9 @@ export function useChildLogins(cfg: DaemonConfig): void {
   const places = runPlaces({ root: cfg.root, appDir: appDirOfConfig(cfg), work: [cfg.tempDir, cfg.sandboxes?.root, cfg.unitySlotsDir, ...(cfg.extraRoots ?? []), ...(cfg.writeLockExtra ?? [])] });
   // The folders the start below needs, before the guard has a fence to make them in. The root is no run's to write, and a plain
   // mkdir makes nothing through a link that stands at the name.
-  for (const c of ['claude', 'cache', 'tmp']) {
+  // One level down on Linux alone: Seatbelt lets a run take `cache` itself away and put a link there.
+  const under = process.platform === 'linux' ? WORKER_CACHE_CHILDREN.map((n) => path.join('cache', n)) : [];
+  for (const c of ['claude', 'cache', 'tmp', 'sandboxes', 'unity-slots', 'ffu-sandboxes', 'test-history', ...under]) {
     try {
       fs.mkdirSync(path.join(cfg.root, c));
     } catch {

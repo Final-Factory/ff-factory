@@ -51,7 +51,7 @@ export interface ChildGitFence {
 export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'>): Required<Pick<GitLaunch, 'open' | 'shut'>> {
   const root = path.resolve(f.root);
   const work = (f.work ?? []).filter((w): w is string => !!w).map((w) => path.resolve(w));
-  const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d)]))];
+  const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d), whole(d)]))];
   return {
     // A folder that holds the root (a sandboxes folder above it) opens nothing of it but these.
     open: both([...openChildren(root, work).map((c) => path.join(root, c)), ...work.filter((w) => !root.startsWith(w + path.sep) && w !== root)]),
@@ -63,6 +63,15 @@ function real(p: string): string {
   try {
     const dir = path.dirname(p);
     return path.join(fs.realpathSync.native(dir), path.basename(p));
+  } catch {
+    return p;
+  }
+}
+
+/** Where it leads when it is itself a link (a person may keep `cache` on another disk): the runs write there. */
+function whole(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
   } catch {
     return p;
   }
