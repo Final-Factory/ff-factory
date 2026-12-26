@@ -4,7 +4,10 @@ import fs, { writeFileSync as named } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { guardFiles } from '../server/fenceGuard.ts';
+import { pinnedOps } from '../server/fsLink.ts';
 import { setGitLauncher } from '../server/safeGit.ts';
+import { inPlaceMask, scrubInPlace } from '../server/scrubInPlace.ts';
+import { trimTranscript } from '../server/transcriptTrim.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { base, fenced, launchOf } from './fencedTestKit.ts';
 
@@ -70,7 +73,7 @@ test('the plain fs calls work on in a folder the runs write, each with its own a
   assert.equal(code(() => fs.copyFileSync(own, at('copy'), fs.constants.COPYFILE_EXCL)), 'EEXIST');
 });
 
-test("a link a run put in the way leads no fs call out of the fence, and no file is opened for writing there", async (t) => {
+test("a link a run put in the way leads no fs call out of the fence, and no plain open for writing there", async (t) => {
   const f = fenced(t);
   if ('skip' in f) return t.skip(f.skip);
   const kept = path.join(f.outside, 'kept');
@@ -102,7 +105,6 @@ test("a link a run put in the way leads no fs call out of the fence, and no file
   }
   for (const flags of ['w', 'a', 'r+', 'wx', fs.constants.O_WRONLY | fs.constants.O_CREAT]) {
     assert.equal(code(() => fs.openSync(mine, flags)), 'EPERM', String(flags));
-    assert.equal(await later(fs.promises.open(mine, flags)), 'EPERM', String(flags));
   }
   assert.equal(await new Promise((r) => fs.open(mine, 'w', (e) => r(e?.code))), 'EPERM');
   assert.equal(code(() => fs.createWriteStream(mine)), 'EPERM');
@@ -139,4 +141,68 @@ test('with no fence to be had nothing is changed where the runs write; without a
   setGitLauncher(undefined);
   assert.equal(fs.readFileSync(path.join(dir, 'x'), 'utf8'), '1');
   fs.rmSync(dir, { recursive: true });
+});
+
+test('a file opened for writing in a run folder is held open inside the fence', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  const p = path.join(f.inside, 'open');
+  const h = await fs.promises.open(p, 'wx+', 0o600);
+  const big = Buffer.alloc(9_000_000, 'ab');
+  await h.writeFile(big);
+  assert.deepEqual(await h.write(Buffer.from('xXYx'), 1, 2, 4), { bytesWritten: 2, buffer: Buffer.from('xXYx') });
+  await h.sync();
+  const st = await h.stat();
+  assert.ok(st.isFile() && st.size === big.length && st.ino === fs.statSync(p).ino);
+  const b = Buffer.alloc(6);
+  assert.equal((await h.read(b, 1, 4, 3)).bytesRead, 4);
+  assert.equal(b.toString('latin1'), '\0bXYa\0');
+  assert.throws(() => h.fd, { code: 'EPERM' });
+  await h.truncate(5);
+  await h.close();
+  await h.close();
+  assert.equal(await later(h.write('x')), 'EBADF');
+  assert.equal(fs.readFileSync(p, 'utf8'), 'ababX');
+  assert.equal(await later(fs.promises.open(p, 'wx')), 'EEXIST');
+  assert.equal(await later(fs.promises.open(path.join(f.inside, 'none', 'x'), 'w')), 'ENOENT');
+
+  // Through a link a run put there: nothing outside is opened or made.
+  const mine = path.join(f.outside, 'mine');
+  fs.writeFileSync(mine, 'mine');
+  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction');
+  for (const [name, flags] of [['mine', 'r+'], ['mine', 'w'], ['new', 'w'], ['new', 'a']] as const) assert.match(await later(fs.promises.open(path.join(f.inside, 'way', name), flags)), /^E(PERM|ACCES)$/);
+  assert.equal(fs.readFileSync(mine, 'utf8'), 'mine');
+  assert.ok(!lies(path.join(f.outside, 'new')));
+});
+
+test('masking a transcript, cutting one and the pinned writes change the run file and nothing through its link', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  const secret = 'sk-secret-value-123';
+  const m = { re: new RegExp(secret, 'g'), maxLen: secret.length };
+  const line = `{"a":"${secret}"}\n`;
+  const said = path.join(f.inside, 'said.jsonl');
+  const theirs = path.join(f.outside, 'theirs.jsonl');
+  for (const p of [said, theirs]) fs.writeFileSync(p, line + line);
+  assert.equal((await scrubInPlace(said, m)).count, 2);
+  assert.equal(fs.readFileSync(said, 'utf8'), (line + line).replaceAll(secret, inPlaceMask(secret.length).toString()));
+  fs.symlinkSync(f.outside, path.join(f.inside, 'way'), 'junction');
+  assert.match(await later(scrubInPlace(path.join(f.inside, 'way', 'theirs.jsonl'), m)), /^E(PERM|ACCES)$/);
+  assert.equal(fs.readFileSync(theirs, 'utf8'), line + line);
+
+  const boundary = '{"type":"system","subtype":"compact_boundary"}\n';
+  const talk = path.join(f.inside, 'talk.jsonl');
+  fs.writeFileSync(talk, `{"old":1}\n${boundary}{"mid":1}\n${boundary}{"new":1}\n`);
+  const cut = await trimTranscript(talk, fs.statSync(talk).size, async () => undefined);
+  assert.ok(typeof cut === 'object', String(cut));
+  assert.ok(!fs.readFileSync(talk, 'utf8').includes('"old"'));
+
+  await pinnedOps(f.inside, path.join(f.inside, 'notes'), { make: true, timeoutMs: 60_000 }, [{ op: 'write', name: 'n', text: 'kept' }]);
+  assert.equal(fs.readFileSync(path.join(f.inside, 'notes', 'n'), 'utf8'), 'kept');
 });

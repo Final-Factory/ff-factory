@@ -17,7 +17,10 @@ export const fileId = (st: fs.Stats) => `${st.ino}:${st.birthtimeMs}`;
 
 export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number }, from = 0, o: { dryRun?: boolean } = {}): Promise<{ count: number; size: number; id: string }> {
   // w3855: read by the thread pool, CHUNK at a time, so a chunk's scan is the event loop's only long piece (it was 8 MB read here)
-  const fh = await fs.promises.open(file, o.dryRun ? 'r' : 'r+');
+  const fh = await fs.promises.open(file, 'r');
+  // Opened for writing at the first match only. A project's run can put another file or a link at the name in between, and this
+  // second open is then made inside its fence (w11555, server/fenceGuard.ts): a file that is not the one read is not written.
+  let out: fs.promises.FileHandle | undefined;
   try {
     const st = await fh.stat();
     const size = st.size;
@@ -38,7 +41,11 @@ export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number
         count++;
         if (!o.dryRun) {
           const mask = inPlaceMask(hit[0].length);
-          await fh.write(mask, 0, mask.length, pos + hit.index);
+          if (!out) {
+            out = await fs.promises.open(file, 'r+');
+            if (fileId(await out.stat()) !== id) throw Object.assign(new Error(`${file} is another file by now`), { code: 'ESTALE' });
+          }
+          await out.write(mask, 0, mask.length, pos + hit.index);
         }
       }
       if (last) break;
@@ -47,6 +54,7 @@ export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number
     }
     return { count, size, id };
   } finally {
+    await out?.close();
     await fh.close();
   }
 }

@@ -16,7 +16,8 @@ import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
 import { ghBriefLine, LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { tmpDir } from '../server/testTmp.ts';
-import { childConfig, childEnv, fullChildConfig } from './childDaemons.ts';
+import { childConfig, childEnv, childFiles, fullChildConfig } from './childDaemons.ts';
+import { runPlaces } from './childGit.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, childRulesLine, fencedChildSpec, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
 import { Daemon, useChildLogins, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { FenceGate, fenceWanted } from './fenceGate.ts';
@@ -356,6 +357,21 @@ test("a real light child on a Linux before 7.1 holds every run, says why, and st
   assert.match(JSON.stringify(x.childGit()), /refuse.*before Linux 7\.1/);
   x.landlockAbi = () => 9;
   assert.equal(x.socketGap(), undefined);
+});
+
+test("a real light child does without what would write in its runs' folders from outside the fence", async (t) => {
+  const c = childDaemon(t, { unityMcpServer: { command: 'uvx', args: ['mcp'] } });
+  const x = c.x as unknown as { stdioMcpFor(s: object): unknown; slotCaches: unknown; cfg: DaemonConfig };
+  const spec = { unityMcp: true, sandbox: 'agent1' };
+  assert.equal(x.stdioMcpFor(spec), undefined);
+  assert.equal(x.slotCaches, undefined);
+  x.cfg.childFenceMode = 'warn';
+  assert.ok(x.stdioMcpFor(spec), 'a rule that only warns changes nothing');
+  // The parent opens the child's log, with no guard of its own.
+  const places = runPlaces({ root: c.root, appDir: childFiles(c.root).appDir });
+  for (const p of [childFiles(c.root).log, childFiles(c.root).config]) {
+    assert.ok(places.shut.some((d) => p.startsWith(d + path.sep)), p);
+  }
 });
 
 test('a real light child: a link put in the way while an attachment downloads gets nothing', async (t) => {

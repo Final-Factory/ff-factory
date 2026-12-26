@@ -5,9 +5,10 @@
  * A project's light child daemon and its agent hosts stand outside the fence and work on folders the runs write: a run that puts
  * a link there while one of them checks and then writes has it write anywhere this computer's account can. Asking at each place
  * that writes would miss the next one, so the calls of `node:fs` themselves are wrapped: one that changes a path the runs reach
- * (safeGit.ts workersReach) is made, with the same arguments and the same answer, by a small node inside the fence. A call that
- * cannot be passed on (a file opened for writing) is refused with EPERM. Paths elsewhere, and every process without a launcher,
- * are untouched. Worker threads have an `fs` of their own, and other programs none: neither is covered here.
+ * (safeGit.ts workersReach) is made, with the same arguments and the same answer, by a small node inside the fence. A file that
+ * `fs.promises.open` opens for writing is held open there, and its handle's calls are passed on one by one; every other way to
+ * open one for writing (openSync, createWriteStream) is refused with EPERM. Paths elsewhere, and every process without a
+ * launcher, are untouched. Worker threads have an `fs` of their own, and other programs none: neither is covered here.
  *
  * One node serves the calls of a minute and more; a worker thread holds its pipes, so that a *Sync call can wait for the answer.
  */
@@ -31,16 +32,28 @@ const REFUSED = ['mkdtempDisposable'];
 const IDLE_MS = 60_000;
 const SYNC_MS = 120_000;
 const LINE_MAX = 1024 * 1024;
+/** What one read of an open file brings at most (base64 in one answer line), and one write takes. */
+const READ_MAX = 512 * 1024;
+const WRITE_MAX = 4 * 1024 * 1024;
 
 /** The node inside the fence: one JSON line per call in, one per answer out. */
 const HELPER = `const fs = require('node:fs');
 const own = (v) => v && typeof v === 'object' ? ('$b' in v ? Buffer.from(v.$b, 'base64') : '$d' in v ? new Date(v.$d) : v) : v === null ? undefined : v;
 const say = (i, v, e) => process.stdout.write(JSON.stringify(e ? { i, e: { code: e.code, message: String(e.message), errno: e.errno, syscall: e.syscall, path: e.path, dest: e.dest } } : { i, v: typeof v === 'string' ? v : undefined }) + '\\n');
+const held = new Map();
+const AT = {
+  read: async (h, n, at) => { const b = Buffer.alloc(n); const { bytesRead } = await h.read(b, 0, n, at ?? null); return b.toString('base64', 0, bytesRead); },
+  write: async (h, b, at) => String((await h.write(b, 0, b.length, at ?? null)).bytesWritten),
+  stat: async (h) => JSON.stringify(await h.stat()),
+  close: (h, id) => (held.delete(id), h.close()),
+};
 const run = (line) => {
   const { i, s, f, a } = JSON.parse(line);
   const args = a.map(own);
   try {
-    if (s) say(i, fs[f + 'Sync'](...args));
+    if (f === '$open') fs.promises.open(...args).then((h) => (held.set(i, h), say(i, String(i))), (e) => say(i, undefined, e));
+    else if (f === '$at') { const [id, what, ...of] = args, h = held.get(id); (what === 'close' ? AT.close(h, id) : AT[what] ? AT[what](h, ...of) : h[what](...of)).then((v) => say(i, v), (e) => say(i, undefined, e)); }
+    else if (s) say(i, fs[f + 'Sync'](...args));
     else fs.promises[f](...args).then((v) => say(i, v), (e) => say(i, undefined, e));
   } catch (e) { say(i, undefined, e); }
 };
@@ -106,7 +119,12 @@ interface Lane {
   flag: Int32Array;
   waiting: Map<number, (a: Answer) => void>;
   idle?: NodeJS.Timeout;
+  /** Files it holds open for this process. */
+  held: number;
+  /** No new call begins on it. */
   gone?: boolean;
+  /** Its thread is over: nothing answers any more. */
+  ended?: boolean;
 }
 
 let lane: Lane | undefined;
@@ -124,9 +142,9 @@ function laneNow(): Lane {
   const flag = new Int32Array(new SharedArrayBuffer(8));
   // A string source and an empty execArgv: the thread takes nothing from how this process was started.
   const worker = new Worker(LANE, { eval: true, execArgv: [], workerData: { cmd: p.cmd, args: p.args, env: p.env, port: port2, flag, max: LINE_MAX }, transferList: [port2] });
-  const l: Lane = { key, worker, port: port1, flag, waiting: new Map() };
+  const l: Lane = { key, worker, port: port1, flag, waiting: new Map(), held: 0 };
   const lost = (why: string) => {
-    l.gone = true;
+    l.gone = l.ended = true;
     clearTimeout(l.idle);
     port1.close();
     for (const [i, done] of [...l.waiting]) done({ i, e: { code: 'EIO', message: `the way into the worker fence ${why}` } });
@@ -142,12 +160,13 @@ function laneNow(): Lane {
 function retire(l: Lane): void {
   l.gone = true;
   clearTimeout(l.idle);
-  if (!l.waiting.size) l.worker.postMessage('end');
+  if (!l.waiting.size && !l.held) l.worker.postMessage('end');
 }
 
 function rest(l: Lane): void {
   if (l.waiting.size) return;
   l.worker.unref();
+  if (l.held) return;
   if (l.gone) return void l.worker.postMessage('end');
   clearTimeout(l.idle);
   l.idle = setTimeout(() => {
@@ -308,7 +327,14 @@ async function pass(c: Passed): Promise<unknown> {
   if (!c.fn) return undefined;
   if (c.from !== undefined) return copyIn(c);
   const l = laneNow();
+  const a = await ask(l, c);
+  rest(l);
+  return settle(c.fn, c.at, a);
+}
+
+async function ask(l: Lane, c: Passed): Promise<Answer> {
   const m = lineOf(c, false);
+  if (l.ended) return { i: m.i, e: { code: 'EIO', message: 'the node inside the worker fence ended' } };
   const a = await new Promise<Answer>((resolve) => {
     l.waiting.set(m.i, resolve);
     clearTimeout(l.idle);
@@ -316,8 +342,112 @@ async function pass(c: Passed): Promise<unknown> {
     l.worker.postMessage(m);
   });
   l.waiting.delete(m.i);
+  return a;
+}
+
+const isOptions = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !ArrayBuffer.isView(v);
+
+/** A file the helper holds open: what the daemon's code uses of a FileHandle. Anything else of one is refused, `fd` first. */
+class FencedHandle {
+  private lane: Lane;
+  private id: number;
+  private at: string;
+  private shut: Promise<void> | undefined;
+  constructor(l: Lane, id: number, at: string) {
+    this.lane = l;
+    this.id = id;
+    this.at = at;
+  }
+  private async call(what: string, ...args: unknown[]): Promise<string> {
+    if (this.shut && what !== 'close') throw Object.assign(new Error('EBADF: file closed'), { code: 'EBADF' });
+    const a = await ask(this.lane, { fn: '$at', at: this.at, args: [this.id, what, ...args.map(carried)] });
+    if (what === 'close') this.lane.held--;
+    rest(this.lane);
+    if (a.e) settle(what, this.at, a);
+    return typeof a.v === 'string' ? a.v : '';
+  }
+  async read(into: NodeJS.ArrayBufferView | Record<string, unknown>, offset?: unknown, length?: unknown, position?: unknown): Promise<{ bytesRead: number; buffer: unknown }> {
+    if (isOptions(into)) return this.read((into.buffer as Buffer | undefined) ?? Buffer.alloc(16_384), into.offset, into.length, into.position);
+    if (isOptions(offset)) return this.read(into, offset.offset, offset.length, offset.position);
+    const view = Buffer.from(into.buffer, into.byteOffset, into.byteLength);
+    const from = (offset as number | undefined) ?? 0;
+    const want = Math.min((length as number | undefined) ?? view.length - from, view.length - from, READ_MAX);
+    const got = Buffer.from(await this.call('read', want, position ?? undefined), 'base64');
+    if (got.length > want) throw eperm('read', this.at, 'the worker fence answered more than was asked');
+    got.copy(view, from);
+    return { bytesRead: got.length, buffer: into };
+  }
+  async write(data: string | NodeJS.ArrayBufferView, a?: unknown, b?: unknown, c?: unknown) {
+    if (typeof data === 'string') return { bytesWritten: await this.put(Buffer.from(data, (b as BufferEncoding | undefined) ?? 'utf8'), a as number | null | undefined), buffer: data };
+    const o = isOptions(a) ? a : { offset: a, length: b, position: c };
+    const from = (o.offset as number | undefined) ?? 0;
+    const view = Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(from, o.length == null ? undefined : from + (o.length as number));
+    return { bytesWritten: await this.put(view, o.position as number | null | undefined), buffer: data };
+  }
+  private async put(b: Buffer, position?: number | null): Promise<number> {
+    let done = 0;
+    while (done < b.length) {
+      const piece = b.subarray(done, done + WRITE_MAX);
+      const n = Number(await this.call('write', piece, typeof position === 'number' ? position + done : undefined));
+      if (!(n > 0 && n <= piece.length)) throw Object.assign(new Error(`write '${this.at}' inside the worker fence wrote ${n} of ${piece.length} bytes (w11555)`), { code: 'EIO' });
+      done += n;
+    }
+    return done;
+  }
+  async writeFile(data: string | NodeJS.ArrayBufferView, o?: BufferEncoding | { encoding?: BufferEncoding | null } | null): Promise<void> {
+    if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw eperm('writeFile', this.at, 'a stream cannot be passed into the worker fence');
+    await this.put(typeof data === 'string' ? Buffer.from(data, (typeof o === 'string' ? o : o?.encoding) ?? 'utf8') : Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+  }
+  appendFile(data: string | NodeJS.ArrayBufferView, o?: BufferEncoding | { encoding?: BufferEncoding | null } | null): Promise<void> {
+    return this.writeFile(data, o);
+  }
+  async readFile(o?: BufferEncoding | { encoding?: BufferEncoding | null } | null): Promise<string | Buffer> {
+    const all: Buffer[] = [];
+    for (;;) {
+      const got = Buffer.from(await this.call('read', READ_MAX), 'base64');
+      if (!got.length) break;
+      all.push(got);
+    }
+    const encoding = typeof o === 'string' ? o : o?.encoding;
+    return encoding ? Buffer.concat(all).toString(encoding) : Buffer.concat(all);
+  }
+  async stat(o?: { bigint?: boolean }): Promise<fs.Stats> {
+    if (o?.bigint) throw eperm('stat', this.at, 'bigint cannot be passed into the worker fence');
+    const { atime: _a, mtime: _m, ctime: _c, birthtime: _b, ...plain } = JSON.parse(await this.call('stat')) as Record<string, unknown>;
+    return Object.assign(Object.create(fs.Stats.prototype) as fs.Stats, plain);
+  }
+  async truncate(n = 0): Promise<void> {
+    await this.call('truncate', n);
+  }
+  async sync(): Promise<void> {
+    await this.call('sync');
+  }
+  async datasync(): Promise<void> {
+    await this.call('datasync');
+  }
+  close(): Promise<void> {
+    return (this.shut ??= this.call('close').then(() => undefined));
+  }
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+  get fd(): number {
+    throw eperm('open', this.at, 'a file held inside the worker fence has no descriptor here');
+  }
+}
+
+async function openThere(at: string, flags: unknown, mode: unknown): Promise<FencedHandle> {
+  const l = laneNow();
+  l.held++; // from now on, so that it is not ended between the answer and the first call
+  const a = await ask(l, { fn: '$open', at, args: [at, flags, mode].map(carried) });
+  const got = !a.e && /^\d+$/.test(String(a.v));
+  if (!got) l.held--;
   rest(l);
-  return settle(c.fn, c.at, a);
+  if (!got) {
+    settle('open', at, a);
+    throw eperm('open', at, 'the worker fence gave no file');
+  }
+  return new FencedHandle(l, Number(a.v), at);
 }
 
 const { O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND } = fs.constants;
@@ -326,6 +456,8 @@ const writes = (flags: unknown): boolean => (typeof flags === 'number' ? (flags 
 type Fn = (...args: any[]) => any;
 type Fns = Record<string, Fn>;
 let undo: (() => void) | undefined;
+/** Whether this process's fs calls are wrapped: one by path is then made in the fence by itself. */
+export const filesGuarded = (): boolean => undo !== undefined;
 
 /**
  * Wrap this process's `node:fs` so. `say` gets one line per kind of refused call and folder. With no launcher set
@@ -392,8 +524,8 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
   for (const [on, name] of [[sync, 'openSync'], [sync, 'open'], [later, 'open']] as const) {
     wrap(on, name, (plain) => on === later
       ? async (...args) => {
-          if (writes(args[1])) refuse('open', args[0]);
-          return plain(...args);
+          const p = writes(args[1]) ? pathOf(args[0]) : undefined;
+          return p !== undefined && reached(p) ? openThere(p, args[1], args[2]) : plain(...args);
         }
       : name === 'open'
         ? callback(plain, (args) => {

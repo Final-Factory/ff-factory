@@ -68,7 +68,10 @@ export function childRootOf(parentRoot: string, project: string, platform: NodeJ
   return child;
 }
 
-/** The files of a child: its daemon.json, credential, admission channel and log. */
+/**
+ * The files of a child: its daemon.json, credential, admission channel and log. The log is the parent's to open, so it lies in
+ * the child's daemon folder, never in `<root>/logs`: the child's runs write there, and could put a link at its name (w11555).
+ */
 export function childFiles(root: string) {
   return {
     appDir: path.join(root, 'daemon'),
@@ -76,8 +79,8 @@ export function childFiles(root: string) {
     secrets: path.join(root, 'secrets'),
     token: path.join(root, 'secrets', 'machine-token'),
     channel: path.join(root, 'secrets', 'parent-admission.json'),
-    logs: path.join(root, 'logs'),
-    log: path.join(root, 'logs', 'daemon.log'),
+    logs: path.join(root, 'daemon', 'logs'),
+    log: path.join(root, 'daemon', 'logs', 'daemon.log'),
     tmp: path.join(root, 'tmp'),
   };
 }

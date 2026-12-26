@@ -125,7 +125,7 @@ import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecre
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
 import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } from '../server/workerIsolation.ts';
-import { fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
+import { carrySettings, LEGACY_VAR, WORKER_VAR, fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { killTree, removeTree, run } from '../server/proc.ts';
@@ -4042,7 +4042,8 @@ export class Daemon {
   private async sweepTestRepos(dryRun?: boolean): Promise<void> {
     const root = this.cfg.root;
     const mode = testReposMode(this.cfg.testReposAsideMode);
-    if (!root || mode === 'off' || !this.welcomed || !this.owners) return;
+    // w11555: it renames folders the runs write by a program outside their fence.
+    if (!root || mode === 'off' || !this.welcomed || !this.owners || fencesAll(this.cfg)) return;
     await sweepTestRepos({
       root,
       tempRoots: this.agentTempRoots(),
@@ -4467,12 +4468,21 @@ export class Daemon {
   }
 
   /**
+   * w11555: a project's light child with its fence on has none: no Unity stands there, and warming its uv caches runs a program
+   * outside the fence in folders its runs write.
+   */
+  private unityMcpServer(): ReturnType<typeof resolveUnityMcpServer> {
+    if (fencesAll(this.cfg)) return { source: "none: a project's daemon with light agent folders only (w11555)" };
+    return resolveUnityMcpServer(this.cfg.unityMcpServer, this.cfg.repoPath);
+  }
+
+  /**
    * The stdio MCP servers of an agent here: for spec.unityMcp, the machine's Unity MCP server confined to its sandbox's
    * editor; none outside a sandbox (a standing agent, w536). Never the portal's own commands. Exported through the class for tests.
    */
   stdioMcpFor(spec: Pick<LaunchSpec, 'unityMcp' | 'sandbox'>): LaunchSpec['stdioMcp'] {
     if (!spec.unityMcp || !spec.sandbox) return undefined;
-    const { server } = resolveUnityMcpServer(this.cfg.unityMcpServer, this.cfg.repoPath);
+    const { server } = this.unityMcpServer();
     if (!server) return undefined;
     const appDir = appDirOfConfig(this.cfg);
     const place = spec.sandbox;
@@ -4682,7 +4692,8 @@ export class Daemon {
         // w9235: skip periodic transcript walks while paused and idle; pending back-scan runs on unpause
         paused: () => this.pauseTimerState().quiet,
         // w9235: each start reads every transcript: 19% of LothDesktop's loop for its first ten minutes
-        thread: true,
+        // w11555: a thread's writes are not made inside a project's fence (fenceGuard.ts); its transcripts are few
+        thread: !fencesAll(this.cfg),
       }).start();
     }
     // The pause (w1532): its schedule and a person's 90 minutes run here; the tray app shows it and feeds it on a Windows PC.
@@ -4975,7 +4986,7 @@ export class Daemon {
       );
     }
     // Each agent's Unity MCP server finds only its own place's editor (machine/unityMcp.ts).
-    const mcp = resolveUnityMcpServer(this.cfg.unityMcpServer, this.cfg.repoPath);
+    const mcp = this.unityMcpServer();
     log(mcp.server ? `unity mcp: ${mcp.server.command} ${mcp.server.args.join(' ')} (from ${mcp.source})` : `unity mcp: none (${mcp.source}); agents here get no Unity MCP bridge`);
     // Agents run it against the worker install's uv cache, which nothing else fills (w5377); w5565: Medium agents against
     // their own (mediumUvCacheDir), sandbox agents against the workers' one. One after the other: the same uv downloads.
@@ -6363,7 +6374,8 @@ export class Daemon {
     if (cc.some(([k]) => k === 'FF_SCCACHE')) env[COMPILE_CACHE_CARGO_ENV_VAR] = JSON.stringify(this.compileCargoEnv());
     // and on Windows the slots' server ports, one per slot and instance, from the machine-wide registry: a sandboxed worker cannot
     // read it. w8066: elsewhere a slot server listens on its holder's own UNIX socket (compileCache.ts slotServerAddr), no port.
-    if (this.cfg.root && process.platform === 'win32' && cc.some(([k]) => k === 'FF_SCCACHE')) {
+    // w11555: none in a project's light child: it has no FFU slots, and the registry lies where its runs write.
+    if (this.cfg.root && process.platform === 'win32' && !fencesAll(this.cfg) && cc.some(([k]) => k === 'FF_SCCACHE')) {
       const ports = readyPorts ?? slotPortsText(this.cfg.root, slotIds(), this.compilePorts);
       if (ports) env.FF_SCCACHE_SLOT_PORTS = ports;
     }
@@ -7115,6 +7127,7 @@ export class Daemon {
     // go from here over HTTP with this machine's token, then the run is handed over. Builds come from the sandbox, the
     // session's temp folder or this computer's worker install only.
     all.timed_run = async (args) => {
+      if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it starts no timed runs (w11555)");
       const folder = this.entries.get(sessionId)?.spec?.cwd;
       if (!folder) throw new Error('this session has no working folder on this machine yet');
       const temp = this.sessionTemp(sessionId);
@@ -7131,6 +7144,8 @@ export class Daemon {
       if (args.player !== undefined && args.player !== '') {
         if (typeof args.file === 'string' && args.file.trim()) throw new Error('give file or player, not both');
         const t0 = Date.now();
+        // As in fetch_attachment above: it keeps no game players, and tar would follow a link of the run's (w11555).
+        if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11555)");
         const packed = await packPlayer(playerCacheRoot(this.cfg.root), args.player, temp);
         try {
           const packSecs = Math.round((Date.now() - t0) / 1000);
@@ -7200,7 +7215,7 @@ export class Daemon {
       }
     };
     const file = this.portsFile;
-    if (root && file && process.platform === 'win32') await step('slot ports were', async () => void (run.ports = await offLoop('slotPorts', file, root, slotIds())));
+    if (root && file && process.platform === 'win32' && !fencesAll(this.cfg)) await step('slot ports were', async () => void (run.ports = await offLoop('slotPorts', file, root, slotIds())));
     const git = this.low?.git;
     if (root && git && process.platform === 'win32' && (this.cfg.sessionGitBash ?? 'on') !== 'off') {
       const end = this.sharedWrites.begin([sessionGitParent(root)]);
@@ -7438,6 +7453,7 @@ export class Daemon {
         // The machine's home (process.env.CARGO_HOME, set at start by workerCargoHome) is only read.
         // w8814: under ffuCacheShare every slot builds with the one shared home, so that is what gets seeded (seedCargoHome skips pieces already there).
         seed: (id) => {
+          if (fencesAll(this.cfg)) return Promise.resolve('not filled: a project\'s fence is on (w11555)');
           const from = process.env.CARGO_HOME || workerCargoHomeDir(root);
           if (this.cfg.ffuCacheShare !== 'on' && this.cfg.ffuCacheShare !== 'cargo') return seedCargoHome(from, slotLeaseCargoHome(root, id));
           // one at a time: two takes at once would both stage their copies in the one home's .seed folder
@@ -8040,6 +8056,8 @@ export class Daemon {
    * (SlotCaches.tick): a machine that had warn or on keeps its clones otherwise.
    */
   private get slotCaches(): SlotCaches | undefined {
+    // w11555: its clones are made and merged by programs outside the fence, in folders a project's runs write.
+    if (fencesAll(this.cfg)) return undefined;
     if (this.slotCachesMemo === undefined) {
       const root = this.cfg.root;
       const idleFloor = this.idleCacheFloor();
@@ -8798,7 +8816,7 @@ export class Daemon {
       if (git) this.checkMaxEventsFence('Low integrity', (file) => maxProbeArgv(agentGitBash(root), file), bareEnv());
       // w5402: Low agents run the Unity MCP server under the root's APPDATA (lowEnv), where uv resolves it again; fill
       // the cache for that too, or they get no bridge (BEAST: Python 3.10 from PATH needed packages the cache lacked).
-      const mcp = resolveUnityMcpServer(this.cfg.unityMcpServer, this.cfg.repoPath);
+      const mcp = this.unityMcpServer();
       if (mcp.server) {
         const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
         const server = withPinnedUvx(mcp.server, () => this.pinnedUvDecision());
@@ -10956,8 +10974,26 @@ export function useChildLogins(cfg: DaemonConfig): void {
   // w11555: no git from here on until the daemon stands and can say how it starts inside the fence (childGit).
   if (!fencesAll(cfg)) return;
   const places = runPlaces({ root: cfg.root, appDir: appDirOfConfig(cfg), work: [cfg.tempDir, cfg.sandboxes?.root, cfg.unitySlotsDir, ...(cfg.extraRoots ?? []), ...(cfg.writeLockExtra ?? [])] });
+  // The folders the start below needs, before the guard has a fence to make them in. The root is no run's to write, and a plain
+  // mkdir makes nothing through a link that stands at the name.
+  for (const c of ['claude', 'cache', 'tmp']) {
+    try {
+      fs.mkdirSync(path.join(cfg.root, c));
+    } catch {
+      // there already
+    }
+  }
   setGitLauncher(() => ({ ...places, refuse: "this project's daemon starts git only inside the worker fence, which is not set up yet (w11555)" }));
   guardFiles((line) => log(line));
+}
+
+/** w11555: moveClaudeHome's carry of settings.json, which had no fence to write in yet at the start: tried until it is done, half an hour at most. */
+function carryWhenFenced(env: NodeJS.ProcessEnv, say: (line: string) => void, left = 60): void {
+  const [legacy, dir] = [env[LEGACY_VAR], env[WORKER_VAR]];
+  if (!legacy || !dir) return;
+  const did = carrySettings(legacy, dir);
+  if (!did.startsWith('not carried') || left <= 0) return say(`Claude Code's folder: settings.json ${did} (w11555)`);
+  setTimeout(() => carryWhenFenced(env, say, left - 1), 30_000).unref();
 }
 
 // Run when started directly (not when imported by the tests).
@@ -11011,7 +11047,9 @@ if (isMainModule(import.meta.filename)) {
     } catch (e) {
       log(`cargo home: could not make ${cargo.home}: ${(e as Error).message}`);
     }
-    if (cargo.seedFrom) void seedCargoHome(cargo.seedFrom, cargo.home).then((m) => log(m));
+    // w11555: cp and tar would copy it outside the fence into a folder the runs write; cargo fetches what they need.
+    if (cargo.seedFrom && fencesAll(cfg)) log(`cargo home: ${cargo.home}, not filled from ${cargo.seedFrom} (a project's fence is on)`);
+    else if (cargo.seedFrom) void seedCargoHome(cargo.seedFrom, cargo.home).then((m) => log(m));
     else log(`cargo home: ${cargo.home} (already inside the root)`);
   }
   // w5305: its agents' Claude Code folder is <root>/claude, not the person's ~/.claude (server/claudeHome.ts), unless daemon.json
@@ -11038,9 +11076,10 @@ if (isMainModule(import.meta.filename)) {
   // w5545: what the daemon starts itself (nightly builds, timed runs, ops) asks for slots and tickets as the daemon.
   Object.assign(process.env, d.rpcEnv(`daemon-${cfg.id}`));
   d.start();
+  if (fencesAll(cfg)) carryWhenFenced(process.env, (line) => log(line));
   // w5862: says at start where Medium agents' temp root and cargo home are exposed to workers, or moves them (mediumAgentFolders).
   const medium = d.mediumFolders();
-  if (medium.cargoHome && fs.existsSync(path.join(HOME, '.cargo'))) void seedCargoHome(path.join(HOME, '.cargo'), medium.cargoHome).then((m) => log(m));
+  if (medium.cargoHome && !fencesAll(cfg) && fs.existsSync(path.join(HOME, '.cargo'))) void seedCargoHome(path.join(HOME, '.cargo'), medium.cargoHome).then((m) => log(m));
   // w5870: the same for Medium agents' other tool caches, and the user PATH's entries in folders workers write (mediumAgentCaches).
   d.mediumCaches();
   void d.checkUserPath();

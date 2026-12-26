@@ -9,6 +9,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { filesGuarded } from './fenceGuard.ts';
 import { launchedProgram, workersReach } from './safeGit.ts';
 
 export type FencedOp =
@@ -97,12 +98,12 @@ export async function fencedCopy(from: string, to: string): Promise<boolean> {
   }
 }
 
-/** Rename, inside the fence where a run can write: a folder above `from` or `to` may be its link by now. */
+/** Rename, inside the fence where a run can write: a folder above `from` or `to` may be its link by now. The guard's one node does it where it is on, 100 ms cheaper. */
 export async function safeRename(from: string, to: string): Promise<void> {
-  if (!workersReach(from) || !(await fencedFiles([{ op: 'move', path: from, to }]))) await fs.promises.rename(from, to);
+  if (filesGuarded() || !workersReach(from) || !(await fencedFiles([{ op: 'move', path: from, to }]))) await fs.promises.rename(from, to);
 }
 
 /** Delete one file or a link, never what is in a folder; inside the fence where a run can write. */
 export async function safeUnlink(p: string): Promise<void> {
-  if (!workersReach(p) || !(await fencedFiles([{ op: 'unlink', path: p }]))) await fs.promises.unlink(p);
+  if (filesGuarded() || !workersReach(p) || !(await fencedFiles([{ op: 'unlink', path: p }]))) await fs.promises.unlink(p);
 }
