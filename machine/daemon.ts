@@ -124,7 +124,7 @@ import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
 import { STORE_FETCH_MS } from './storeFetch.ts';
-import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, sharedTurn, slotRpcHandlers, slotsDir, type Preempt } from './unitySlots.ts';
+import { UnitySlots, editorInstancePid, editorInstancePidAsync, gamePlayers, unityProcesses, writeShims, isAlive, runsIn, sharedTurn, slotRpcHandlers, slotsDir, ramUsedPct, type Preempt } from './unitySlots.ts';
 import { McpScopes, mcpHomeStatusDir, mcpStatusDir, resolveUnityMcpServer, scopedUnityMcp, uvPythonPin, uvWarmRuns, withPinnedUvx, mcpPlaces, workerEditorStatusDir, type StdioServer } from './unityMcp.ts';
 import { readStatusFilesAsync, type StatusFile } from '../server/unityMcp.ts';
 import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecrets } from '../server/secrets.ts';
@@ -7212,7 +7212,7 @@ export class Daemon {
     const l = this.lastStats;
     if (l && Date.now() - l.at < 60_000 && l.stats.memTotalBytes) return Math.round((100 * (l.stats.memUsedBytes ?? l.stats.memTotalBytes - l.stats.memFreeBytes)) / l.stats.memTotalBytes);
     // Windows' own numbers; on Linux os.freemem() is MemAvailable (page cache counts as free), so the same sum holds.
-    return process.platform === 'win32' || process.platform === 'linux' ? Math.round((100 * (os.totalmem() - os.freemem())) / os.totalmem()) : undefined;
+    return ramUsedPct();
   }
 
   /** w10285: active non-parked CI jobs seen within the last 2 min, for CI-aware Unity launch admission. */
