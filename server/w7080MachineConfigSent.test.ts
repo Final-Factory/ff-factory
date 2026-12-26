@@ -48,7 +48,7 @@ test('w7080 (4): a restarted portal still knows its writes the daemon is not don
     ...(portalSeq !== undefined ? { portalSeq } : {}),
   });
   const store = new Store(dir);
-  store.putMachine({ id: 'pc', name: 'pc', maxUnity: 3, machineConfigBase: { maxUnity: 3 }, info: { machineConfig: report({ maxUnity: 3 }) } } as unknown as Machine);
+  store.putMachine({ id: 'pc', name: 'pc', maxUnity: 3, unityPriorityChosen: true, machineConfigBase: { maxUnity: 3 }, info: { machineConfig: report({ maxUnity: 3 }) } } as unknown as Machine);
   const a = portal(store);
   const m = () => store.machines.get('pc')!;
   // A person sets 5 and the portal sends it; before the daemon wrote it, they set 3 again. The portal holds its agreement

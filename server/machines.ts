@@ -265,7 +265,7 @@ export interface SandboxLimits {
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
-export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
+export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
 
 /**
  * The machines that take no timed runs unless their record says otherwise (w1861). lothsahn, 2026-10-23, after Ben's
@@ -385,6 +385,20 @@ export function migrateAgentLimit(m: Machine, cell: boolean): string | undefined
 }
 
 /**
+ * w10397: sandbox editors run at Normal on every machine (lothsahn, 2026-12-26: "run unity at normal priority.  These are
+ * build machines--if we want to use them we'll pause the worker."). Once per record, so an add_machine unity_below_normal
+ * true given later stays. A `true` the old standard wrote into the machine's config file is counted as the agreed value, so
+ * the portal's false is the newer one and goes into the file (portalConfigSync). True when it was done now.
+ */
+export function migrateUnityPriority(m: Machine): boolean {
+  if (m.unityPriorityChosen) return false;
+  m.unityPriorityChosen = true;
+  m.unityBelowNormal = false;
+  m.machineConfigBase = { ...(m.machineConfigBase ?? {}), unityBelowNormal: true };
+  return true;
+}
+
+/**
  * w10894: why a changed max_agents_per_sandbox would decide nothing on `prev`, naming the setting that would, or undefined.
  * It is only how many agents may share one game sandbox: raising it was once taken for raising the computer's agent limit.
  * Judged on the record as the same call leaves it (its agent_limit, play_only and sandbox_root count).
@@ -421,7 +435,6 @@ export function localMachineDefaults(cfg: Pick<Config, 'port' | 'repo' | 'sandbo
     diskWarnGB: cfg.hostGuard.warnFreeGB,
     diskCriticalGB: Math.min(cfg.hostGuard.criticalFreeGB, cfg.hostGuard.warnFreeGB),
     protectedPaths: [...new Set([...cfg.protectedPaths, root, cfg.dataDir].filter(Boolean))],
-    unityBelowNormal: true,
   };
 }
 
@@ -763,6 +776,13 @@ export class MachineManager {
       if (!was) continue;
       store.putMachine(m);
       limited.push(was);
+    }
+    // w10397: editors at Normal on every machine, from the records before it.
+    const normal = [...store.machines.values()].filter(migrateUnityPriority);
+    for (const m of normal) store.putMachine(m);
+    if (normal.length) {
+      const text = `[machines] sandbox editors run at Normal priority (w10397); unity_below_normal is off on ${normal.map((m) => m.id).join(', ')}`;
+      setImmediate(() => (this.report ? this.report(text) : console.log(text)));
     }
     if (limited.length) {
       const text = `[machines] one agent limit per computer (w10894), every agent takes one slot: ${limited.join(', ')}`;
@@ -3163,6 +3183,7 @@ export class MachineManager {
       librarySeedCopy: opts.librarySeedCopy ?? prev?.librarySeedCopy,
       librarySeedGB: opts.librarySeedGB ?? prev?.librarySeedGB,
       unityBelowNormal: opts.unityBelowNormal ?? prev?.unityBelowNormal,
+      unityPriorityChosen: true, // w10397: this record is past the migration
       playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, prev?.playerMaxFps),
       playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, prev?.playerRefusedArgs),
       slotRepos: opts.slotRepos ?? prev?.slotRepos,
@@ -3223,7 +3244,7 @@ export class MachineManager {
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.librarySeedGB !== undefined ? { librarySeedGB: opts.librarySeedGB } : {}),
-      ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal } : {}),
+      ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3273,7 +3294,7 @@ export class MachineManager {
       ...(opts.protectedPaths !== undefined ? { protectedPaths: opts.protectedPaths } : {}),
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
-      ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal } : {}),
+      ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),

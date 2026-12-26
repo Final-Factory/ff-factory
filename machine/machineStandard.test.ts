@@ -32,7 +32,7 @@ test('a role key, a helper not read yet and a key of another OS are never drift'
 
 test('a machine is off the standard where it runs a weaker stage, and a stronger stage it never ran needs a go', () => {
   const flags = featureFlags({ storeLock: 'off', hostRestage: 'warn', updateLock: 'enforce', workerIntegrity: 'low', workerIntegrityLockGameData: true }, {});
-  const gaps = standardGaps('win32', flags, { slotRepos: 'unset', belowNormal: 'on', librarySeed: 'set', commitCheck: 'on' });
+  const gaps = standardGaps('win32', flags, { slotRepos: 'unset', belowNormal: 'off', librarySeed: 'set', commitCheck: 'on' });
   const by = Object.fromEntries(gaps.map((g) => [g.key, g]));
   assert.equal(by.storeLock.standard, '"on"');
   assert.equal(by.storeLock.needsGo, false, 'lothsahn approved it on 2026-12-02: the heal makes it');
@@ -44,8 +44,8 @@ test('a machine is off the standard where it runs a weaker stage, and a stronger
   assert.equal(by.winCiFirst, undefined, 'a role key has no standard');
   assert.equal(by.pathFence, undefined, 'pathFence does not act on Windows');
   assert.match(standardLine(gaps) ?? '', /hostRestage "warn" \(standard "on"\)/);
-  const off = standardGaps('win32', featureFlags({ workerTranscriptLabels: false }, {}), { belowNormal: 'off' });
-  for (const k of ['workerTranscriptLabels', 'portal.belowNormal']) assert.equal(off.find((g) => g.key === k)?.needsGo, false, `${k}: lothsahn approved it on 2026-12-03`);
+  const off = standardGaps('win32', featureFlags({ workerTranscriptLabels: false }, {}), { belowNormal: 'on' });
+  for (const k of ['workerTranscriptLabels', 'portal.belowNormal']) assert.equal(off.find((g) => g.key === k)?.needsGo, false, `${k}: lothsahn approved it (2026-12-03; below normal off: 2026-12-26, w10397)`);
   assert.match(standardLine(gaps) ?? '', /storeLock "off" \(standard "on"\)/);
 });
 
@@ -149,17 +149,19 @@ test('turning enforce on over a stale file takes the portal afresh (LothDesktop:
   assert.ok(c.adopted?.some((x) => x.startsWith('slotClaudeHome')));
 });
 
-test('w7745 (lothsahn, 2026-12-03): the heal raises below-normal editor priority in the file\'s portal section on Windows, from unset only', () => {
+test("w10397 (lothsahn, 2026-12-26: \"run unity at normal priority\"): the heal takes below-normal editors off in the file's portal section on every OS", () => {
   assert.equal(PORTAL_HEAL.unityBelowNormal.standard, 'portal.belowNormal');
-  const up = healPortalToStandard('win32', { maxSandboxes: 4, slotRepos: 'all' }, { heal: true });
-  assert.deepEqual(up.portal, { maxSandboxes: 4, slotRepos: 'all', unityBelowNormal: true });
-  assert.deepEqual(up.raised, ['unityBelowNormal: unset -> true']);
-  assert.deepEqual(healPortalToStandard('win32', undefined, { heal: true }).portal, { unityBelowNormal: true, slotRepos: 'all' }, 'an empty section (a turn-on just emptied it) too');
-  const theirs = { unityBelowNormal: false, slotRepos: 'all' };
-  assert.equal(healPortalToStandard('win32', theirs, { heal: true }).portal, theirs, "a value the portal wrote (a person's false) stays");
-  assert.deepEqual(healPortalToStandard('win32', theirs, { heal: true }).raised, []);
-  assert.equal(healPortalToStandard('darwin', { slotRepos: 'all' }, { heal: true }).raised.length, 0, 'a Windows setting');
-  assert.equal(healPortalToStandard('win32', {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
+  for (const os of ['win32', 'darwin', 'linux'] as const) {
+    const unset = healPortalToStandard(os, { maxSandboxes: 4, slotRepos: 'all' }, { heal: true });
+    assert.deepEqual(unset.portal, { maxSandboxes: 4, slotRepos: 'all', unityBelowNormal: false }, os);
+    assert.deepEqual(unset.raised, ['unityBelowNormal: unset -> false'], os);
+    assert.deepEqual(healPortalToStandard(os, undefined, { heal: true }).portal, { unityBelowNormal: false, slotRepos: 'all' }, 'an empty section (a turn-on just emptied it) too');
+    const was = healPortalToStandard(os, { unityBelowNormal: true, slotRepos: 'all' }, { heal: true });
+    assert.deepEqual(was.raised, ['unityBelowNormal: true -> false'], `${os}: what the standard before it wrote`);
+    const same = { unityBelowNormal: false, slotRepos: 'all' };
+    assert.equal(healPortalToStandard(os, same, { heal: true }).portal, same);
+    assert.equal(healPortalToStandard(os, {}, { heal: false }).raised.length, 0, 'machineStandard warn changes nothing');
+  }
 });
 
 test('w7745: --transcript-labels off keeps the labels off against the heal, as every healed switch\'s own flag does', () => {
@@ -177,7 +179,7 @@ test('w7745: the heal raises slot repos to all in the file\'s portal section on 
     assert.ok(up.raised.includes('slotRepos: unset -> "all"'), `${os}: ${up.raised.join('; ')}`);
   }
   for (const theirs of ['new', 'off'] as const) {
-    const r = healPortalToStandard('linux', { slotRepos: theirs }, { heal: true });
+    const r = healPortalToStandard('linux', { slotRepos: theirs, unityBelowNormal: false }, { heal: true });
     assert.equal(r.portal?.slotRepos, theirs, `a person's ${theirs} stays`);
     assert.deepEqual(r.raised, []);
   }

@@ -4,6 +4,13 @@
 // builds. Its runner units were written in w2896 (2026-11-02) with `Nice=10` and `CPUWeight=50` "so agents and the Unity
 // editor get the CPU first": the opposite of what is wanted now.
 //
+// w10397 (lothsahn, 2026-12-26: "Shouldn't all builds be normal priority?", "These are build machines"): worker builds run at
+// the normal level at all times, beside a CI job too, and every build here runs inside an agent's or editor's scope. So the
+// scopes are kept at systemd's defaults (nice 0, weights 100) and nothing is lowered any more. What a tick still does: gives
+// a scope an earlier daemon lowered its weights back (its threads at nice 19 stay so until they end: raising needs
+// CAP_SYS_NICE), and logs both sides' levels when a CI job starts or ends. The runner units' own Nice=10 and CPUWeight=50
+// now leave a CI job the smaller share; changing them is lothsahn's call. What follows is how w5322 worked and why.
+//
 // The runner units stay as they are (w5322's brief: changing the runner service is lothsahn's call). FF Factory lowers its
 // own work below them instead. On Linux the daemon starts every agent host and editor in a systemd user scope of its own
 // (`ffw-<kind>-...scope`, machine/linuxScope.ts), and everything a worker runs (cargo, unity-slot batches, players) runs
@@ -32,10 +39,10 @@ export interface CiFirstSettings {
   ioWeight: number;
 }
 
-/** biscuit's runners run at Nice=10, CPUWeight=50 (w2896): FF Factory's work goes 10:1 below them on both. */
-export const BISCUIT_CI_FIRST: CiFirstSettings = { nice: 19, cpuWeight: 5, ioWeight: 10 };
+/** systemd's defaults (w10397): nothing is lowered, and a scope an earlier daemon lowered gets its weights back. */
+export const BISCUIT_CI_FIRST: CiFirstSettings = { nice: 0, cpuWeight: 100, ioWeight: 100 };
 
-/** The machines whose CI jobs go ahead of FF Factory's own work, by machine id. */
+/** The Linux machines whose scopes' weights are kept and whose CI jobs are logged beside them, by machine id. */
 export const CI_FIRST: Record<string, CiFirstSettings> = { biscuit: BISCUIT_CI_FIRST };
 
 /** A scope the daemon started (machine/linuxScope.ts scopeUnit). */
@@ -104,7 +111,8 @@ export class CiFirst {
     let threads = 0;
     let highest: number | undefined;
     for (const sc of scopes) {
-      if (sc.cpuWeight !== s.cpuWeight || sc.ioWeight !== s.ioWeight) {
+      // An unset weight is systemd's default, 100.
+      if ((sc.cpuWeight ?? 100) !== s.cpuWeight || (sc.ioWeight ?? 100) !== s.ioWeight) {
         try {
           await this.d.setWeights(sc.unit, s.cpuWeight, s.ioWeight);
           weighted.push(sc.unit);
@@ -123,7 +131,7 @@ export class CiFirst {
       }
     }
     if (weighted.length || lowered) {
-      this.d.log(`ci first: lowered ${weighted.length} scope(s) to CPUWeight=${s.cpuWeight} IOWeight=${s.ioWeight}${weighted.length ? ` (${weighted.join(', ')})` : ''} and ${lowered} thread(s) to nice ${s.nice}, so CI jobs here go first`);
+      this.d.log(`ci first: set ${weighted.length} scope(s) to CPUWeight=${s.cpuWeight} IOWeight=${s.ioWeight}${weighted.length ? ` (${weighted.join(', ')})` : ''} and ${lowered} thread(s) to nice ${s.nice}; worker builds run at the normal level (w10397)`);
     }
     let jobs: CiFirstResult['jobs'] = [];
     try {

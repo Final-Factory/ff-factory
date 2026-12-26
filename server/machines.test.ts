@@ -12,7 +12,7 @@ import type { Duplex } from 'node:stream';
 import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
-import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, migrateUnityPriority, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
 import { buildOptions } from './launch.ts';
@@ -23,9 +23,11 @@ import { workLive } from '../shared/workState.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import { agentPath, macReloadLines, nodeSupport, plist } from './machineDeploy.ts';
 import type { Config } from './config.ts';
-import type { HostStats, ImageInput, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
+import type { HostStats, ImageInput, Machine, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
 import { startCheck } from './startChecks.ts';
+import { raiseEditorTree } from '../machine/sandboxes.ts';
+import { portalConfigSync } from '../shared/machineConfig.ts';
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
@@ -180,10 +182,38 @@ test('w536: a machine record that still has max_agents loses it on load, said on
     return { store, reports };
   };
   const first = await load();
-  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop"]);
+  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop", '[machines] sandbox editors run at Normal priority (w10397); unity_below_normal is off on m5, lothdesktop, beast']);
+  for (const m of first.store.machines.values()) assert.equal(m.unityBelowNormal, false, m.id);
   for (const m of first.store.machines.values()) assert.equal('maxSessions' in m, false, m.id);
   // Saved without it: the next start says nothing.
   assert.deepEqual((await load()).reports, []);
+});
+
+test('w10397: a record gets unity_below_normal off once: over the true in its config file too, and never over a later choice', () => {
+  const m = { id: 'lothdesktop', unityBelowNormal: true } as unknown as Machine;
+  assert.equal(migrateUnityPriority(m), true);
+  assert.equal(m.unityBelowNormal, false);
+  for (const file of [{ unityBelowNormal: true }, {}, { unityBelowNormal: false }]) {
+    const sync = portalConfigSync(file, { unityBelowNormal: m.unityBelowNormal }, m.machineConfigBase);
+    assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, JSON.stringify(file));
+    assert.equal(sync.write.unityBelowNormal ?? (file as { unityBelowNormal?: boolean }).unityBelowNormal, false, JSON.stringify(file));
+  }
+  m.unityBelowNormal = true; // add_machine unity_below_normal true, later
+  assert.equal(migrateUnityPriority(m), false);
+  assert.equal(m.unityBelowNormal, true);
+});
+
+test('w10397: an editor left at BelowNormal goes back to Normal with what it started; one at Idle or Normal is left alone', () => {
+  const { PRIORITY_BELOW_NORMAL: B, PRIORITY_NORMAL: N, PRIORITY_LOW: L } = os.constants.priority;
+  const procs = [{ pid: 1, ppid: 0 }, { pid: 2, ppid: 1 }, { pid: 3, ppid: 2 }, { pid: 4, ppid: 1 }, { pid: 9, ppid: 0 }];
+  const run = (root: number) => {
+    const at = new Map([[1, root], [2, B], [3, B], [4, L], [9, B]]);
+    const raised = raiseEditorTree(1, procs, { priorityOf: (p) => at.get(p), setPriorityOf: (p, v) => !!at.set(p, v) });
+    return { raised: raised.sort(), at: [...at.values()] };
+  };
+  assert.deepEqual(run(B), { raised: [1, 2, 3], at: [N, N, N, L, B] });
+  assert.deepEqual(run(L).raised, []);
+  assert.deepEqual(run(N).raised, []);
 });
 
 test('w3337: a daemon that has shut down starts no keep-awake holder, though its detached agents still count as live', async (t) => {
