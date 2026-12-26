@@ -197,7 +197,11 @@ turns on a setting that lets a project's owner do it for their own project. It l
   `full`. Keeping or lowering the share the project has always passes. Every check runs again after the cell answers.
 - **Not covered:** agents of the hub itself (All projects) hold no recorded share, so nothing here keeps slots for them.
   The admin's own assignments are not held to these limits.
-- **Full assignments** (Final Factory's) pass the same readiness check as the admin's, never a softer one.
+- **Full assignments** (Final Factory's) pass the same readiness check as the admin's (`assignRefusal`, w11545): refused,
+  and never queued, unless the computer is online and its daemon says `fullProfileShared`. An owner also cannot
+  disconnect a full one while that is missing, since letting go cleans the folders both use; the admin still can.
+- **Before the admin turns it on:** w11545's fix is live on the hub and on the computers' daemons (without it an owner of
+  Final Factory is refused every computer), and Ben has said yes.
 - **The log** has a line for each change and each refusal of a share, with the login.
 - **Turning it off** stops further changes and leaves connected computers connected; the admin disconnects them on
   Projects & People.

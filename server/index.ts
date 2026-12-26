@@ -2859,9 +2859,7 @@ route('GET', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines', async (re
       continue;
     }
     const room = roomOn(id, m.id);
-    // A full assignment to a computer that is away is queued until it links (w8946), so being away is no refusal there.
-    const queues = profile === 'full' && !machines.isOnline(m.id);
-    const refusal = share ? undefined : (takingProblem(room, m.id, { cap: 1, reserve: 0, profile }) ?? (queues ? undefined : machines.childDaemonsRefusal(m.id, profile)));
+    const refusal = share ? undefined : (takingProblem(room, m.id, { cap: 1, reserve: 0, profile }) ?? assignRefusal({ project: id, machine: m.id, profile, sharedSafe: machines.fullProfileShared(m.id) }) ?? machines.childDaemonsRefusal(m.id, profile));
     out.push({ ...base, room: { slots: room.slots, maxCap: room.maxCap, maxReserve: room.maxReserve }, ...(refusal ? { refusal } : {}) });
   }
   return { on: s.mode !== 'off', profile, machines: out };
@@ -2901,7 +2899,7 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     const a = machineActor(req, id, mid);
     if (a.admin) return a;
     const was = shareNow(id, mid);
-    const no = profileProblem(id, profile, was) ?? takingProblem(roomOn(id, mid), mid, { cap, reserve, profile }, was);
+    const no = profileProblem(id, profile, was) ?? takingProblem(roomOn(id, mid), mid, { cap, reserve, profile }, was) ?? assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
     if (no) {
       console.log(`w11546: refused ${asWho(a)} assigning machine ${mid} to "${id}" (cap ${cap}, reserve ${reserve}, ${profile}): ${no}`);
       throw new HttpError(409, no);
@@ -2983,7 +2981,17 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
   if (!before) throw new HttpError(404, `no project "${id}"`);
   if (before.builtIn) throw new HttpError(400, `${before.name}'s machines are every enrolled machine; none is assigned to it`);
   if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
-  if (!actor.admin && !shareNow(id, mid)) throw new HttpError(404, `${mid} is not assigned to this project`);
+  if (!actor.admin) {
+    const was = shareNow(id, mid);
+    if (!was) throw new HttpError(404, `${mid} is not assigned to this project`);
+    // Letting go of a full-profile share cleans the folders it has with the main portal's workers: only a computer whose
+    // daemon tells them apart (w11545) does that for an owner. A queued one never started, so it is only forgotten.
+    if (was.profile === 'full' && !was.pendingAssign && !machines.fullProfileShared(mid)) {
+      const no = `${mid} cannot be disconnected safely now: this project's workers and the main portal's use the same folders there, and the computer is offline or its FF Factory program does not yet tell them apart (w11545). Nothing was changed`;
+      console.log(`w11546: refused ${by} unassigning machine ${mid} from "${id}": ${no}`);
+      throw new HttpError(409, no);
+    }
+  }
   // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
   machines.post(mid, { type: 'project_unassign', project: id }, false);
   const cell = projects.cellOf(id);

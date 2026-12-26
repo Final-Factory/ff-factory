@@ -96,7 +96,7 @@ export function OwnerComputers() {
                   {m.usable ? '' : ' · only the admin can change it'}
                 </small>
                 {m.usable && editing !== m.id && (
-                  <>
+                  <span style={{ whiteSpace: 'nowrap' }}>
                     <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => setEditing(m.id)}>
                       Change
                     </button>
@@ -110,7 +110,7 @@ export function OwnerComputers() {
                     >
                       Disconnect
                     </button>
-                  </>
+                  </span>
                 )}
                 {m.usable && editing === m.id && <ShareForm m={m} name={nameOf(m)} busy={busy} onSave={(s) => save(m, s)} onCancel={() => setEditing(undefined)} />}
               </li>
@@ -125,7 +125,7 @@ export function OwnerComputers() {
             {free.map((m) => (
               <option key={m.id} value={m.id} disabled={!!m.refusal}>
                 {nameOf(m)}
-                {m.refusal ? (m.online ? ' (cannot take it now)' : ' (offline)') : m.online ? '' : ' (offline: joins when it is back)'}
+                {m.refusal ? (m.online ? ' (cannot take it now)' : ' (offline)') : ''}
               </option>
             ))}
           </select>

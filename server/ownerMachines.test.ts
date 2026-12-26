@@ -146,16 +146,19 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   store.flush();
   // A dry run links no daemon, so a preload stands in for the links: every computer but `away` is online with child daemons,
   // and what the hub sends one is a line of its output.
+  // While `fullSafe` exists, their daemons also say a full assignment is safe there (w11545).
+  const fullSafe = path.join(base, 'full-safe');
   const preload = path.join(base, 'links.mjs');
   fs.writeFileSync(
     preload,
-    `import { MachineManager as M } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'machines.ts')).href)};
-M.prototype.isOnline = function (id) { if (id === 'away') return false; this.hellos.set(id, { protocol: 9, childDaemons: true }); return this.store.machines.has(id); };
+    `import { existsSync } from 'node:fs';
+import { MachineManager as M } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'machines.ts')).href)};
+M.prototype.isOnline = function (id) { if (id === 'away') return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
 M.prototype.post = function (id, msg) { console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
 `,
   );
 
-  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -284,6 +287,22 @@ M.prototype.post = function (id, msg) { console.log('TEST-POST ' + JSON.stringif
   const asAdmin = await ask('ada', 'PUT', M('pc', 'final-factory'), full);
   assert.equal(asOwner.status, 409, asOwner.text);
   assert.deepEqual(asOwner.json, asAdmin.json, 'the same check refuses both');
+  assert.match(asOwner.json.error, /cannot be shared safely yet/, "w11545: the computer's daemon has no such fix");
+  assert.match((await ask('pat', 'PUT', M('away', 'final-factory'), full)).json.error, /cannot be shared safely yet/, 'nor is it queued for a computer that is away');
+  const seen = (await ask('pat', 'GET', '/api/admin/projects/final-factory/machines')).json.machines as { id: string; refusal?: string }[];
+  for (const id of ['pc', 'away']) assert.match(seen.find((m) => m.id === id)!.refusal!, /cannot be shared safely yet/, id);
+  assert.deepEqual(machinesOf('final-factory'), {});
+  // With the fix on the computer an owner's goes through, and is let go only while the fix is there.
+  fs.writeFileSync(fullSafe, '');
+  assert.equal((await ask('pat', 'PUT', M('pc', 'final-factory'), full)).status, 200);
+  assert.deepEqual(machinesOf('final-factory').pc, full);
+  fs.rmSync(fullSafe);
+  const stuck = await ask('pat', 'DELETE', M('pc', 'final-factory'));
+  assert.equal(stuck.status, 409, stuck.text);
+  assert.match(stuck.json.error, /cannot be disconnected safely now/);
+  assert.deepEqual(machinesOf('final-factory').pc, full);
+  fs.writeFileSync(fullSafe, '');
+  assert.equal((await ask('pat', 'DELETE', M('pc', 'final-factory'))).status, 200);
   assert.deepEqual(machinesOf('final-factory'), {});
   // The admin is not held to the owners' limits.
   assert.equal((await ask('ada', 'PUT', M('shared'), { cap: 6, reserve: 6 })).status, 200);

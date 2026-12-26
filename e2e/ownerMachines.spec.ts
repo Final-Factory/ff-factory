@@ -2,6 +2,9 @@ import type { Page } from '@playwright/test';
 import { expect, isMobile, openSidebar, signIn, test } from './fixtures.ts';
 
 // w11546 (docs/multi-project.md §3.2): the admin's setting that lets a project's owner connect computers to their project.
+// A service worker answers before page.route sees the request (WebKit).
+test.use({ serviceWorkers: 'block' });
+
 const ADMIN = 'boss';
 const ADMIN_PASSWORD = 'e2e-password-975';
 
@@ -44,7 +47,7 @@ test('w11546: who connects computers is the admin\'s setting, off, and "their ow
 
 test("w11546: an owner connects, changes and disconnects a computer in their project's settings, inside the room there is", async ({ authed: page }) => {
   // No cell runs here: Wingman's page is answered by the hub's own server, whose owner the tester is.
-  await page.route('**/p/wingman/api/**', (r) => r.continue({ url: r.request().url().replace('/p/wingman/api/', '/api/') }));
+  await page.route('**/p/wingman/api/**', async (r) => r.fulfill({ response: await r.fetch({ url: r.request().url().replace('/p/wingman/api/', '/api/') }) }));
   await page.routeWebSocket(/\/p\/wingman\/ws/, (ws) => void ws.connectToServer());
   type Row = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number }; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
   const machines: Row[] = [
