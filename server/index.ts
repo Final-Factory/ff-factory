@@ -14,7 +14,7 @@ import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
-import { splitTime, splitWorkers } from './splitWorkers.ts';
+import { PeerSplit, splitTime, splitWord, splitWorkers, type SplitWord } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -353,6 +353,9 @@ if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger'
 else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
 // w11545: a worker of both sides is never judged finished here: its Final Factory requests are not in this portal's books.
 if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.work.has(id));
+const peerSplit = cfg.cellMode?.project === 'final-factory' ? new PeerSplit(cfg.dataDir) : undefined;
+if (peerSplit) store.split = peerSplit.part;
+const splitAtNow = () => (peerSplit ? peerSplit.at() : splitTime(cfg.dataDir));
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -1469,7 +1472,7 @@ agents.reports = reports;
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
-attachments.keepBefore = splitTime(cfg.dataDir);
+attachments.keepBefore = splitAtNow();
 attachments.keep = () => [...reports.attachmentIds(), ...pairPlayerIds(store.work.values(), isOpen)];
 
 /**
@@ -1756,7 +1759,7 @@ const hostHealth = new HostHealthMonitor({
       // The pictures and videos of idle conversations (w2268, server/mediaRetention.ts): only inside data/uploads and the
       // review folder, which the guard above keeps whole, so they get a pass of their own, logged with this one. A dry-run
       // portal can share the real review folder: it removes nothing there.
-      const splitAt = splitTime(cfg.dataDir);
+      const splitAt = splitAtNow();
       const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun, split: splitAt === undefined ? undefined : { at: splitAt, part: (s) => store.split?.(s) ?? false } });
       return withMedia(r, media, opts.dryRun);
     },
@@ -4761,6 +4764,10 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         ledger: (body) => {
           if (!store.peer) return { status: 404, body: { error: 'this ledger has no other half' } };
           const bad = store.peer.take(body);
+          if (!bad && peerSplit) {
+            peerSplit.take((body as { split?: unknown }).split);
+            attachments.keepBefore = splitAtNow();
+          }
           return bad ? { status: 400, body: { error: bad } } : { status: 200, body: store.peer.message(blockerWatch.ownLedger()) };
         },
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
@@ -5159,7 +5166,10 @@ if (cellProxy) {
   setInterval(() => void cellProxy.pollAccountEvents(), 5_000).unref();
   // w11534: the waits between the portal's ledger and Final Factory's: what each asks of the other, and the answers.
   const peer = store.peer;
-  if (peer) setInterval(() => void cellProxy.exchangeLedger(peer, () => blockerWatch.ownLedger()), 5_000).unref();
+  // w11545: the workers in both portals are those of the split: read once
+  let word: SplitWord | undefined;
+  const splitSaid = () => (word ??= splitWord(splitTime(cfg.dataDir), store.split, store.sessions.values()));
+  if (peer) setInterval(() => void cellProxy.exchangeLedger(peer, () => blockerWatch.ownLedger(), splitSaid), 5_000).unref();
 }
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();
