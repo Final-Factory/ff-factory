@@ -61,6 +61,43 @@ test('live Windows: under sandboxRootLock on a worker makes nothing in the sandb
   };
   assert.deepEqual(tried(), Object.fromEntries(KEYS.map((k) => [k, 'ok'])), 'the hole: with the old label a worker can do all of it');
 
+  // What a worker does in its own folder: it saves, commits, pushes and compiles.
+  // It has its own Git Bash, as each worker session does (server/sessionGit.ts): git's local push starts sh, and at Low an sh of
+  // the install this job already runs at Medium dies (NtCreateDirectoryObject 0xC0000022), whatever the root's label.
+  // <git>/mingw64/libexec/git-core, or ucrt64 in newer installs.
+  const arch = path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '..', '..');
+  const gitTop = path.dirname(arch);
+  const git = path.join(arch, 'bin', 'git.exe');
+  const ownBin = path.join(base, 'git', 'usr', 'bin');
+  fs.mkdirSync(ownBin, { recursive: true });
+  for (const n of ['sh.exe', 'msys-2.0.dll']) fs.copyFileSync(path.join(gitTop, 'usr', 'bin', n), path.join(ownBin, n));
+  const csc = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  const works = (d: string) => {
+    const own = path.join(root, d);
+    fs.mkdirSync(path.join(own, 'temp'), { recursive: true });
+    const cmd = [
+      `set "MSYSTEM=${path.basename(arch).toUpperCase()}"`,
+      `set "PATH=${ownBin};${path.dirname(git)};%PATH%"`,
+      // Its own temp folder, as a worker has: csc writes there first and names the output file when that is refused.
+      `set "TEMP=${path.join(own, 'temp')}"`,
+      `set "TMP=${path.join(own, 'temp')}"`,
+      `cd /d "${own}"`,
+      `"${git}" init -q --bare origin.git`,
+      `"${git}" init -q work`,
+      'cd work',
+      'echo class P { static void Main() { } }> p.cs',
+      `"${git}" add p.cs`,
+      `"${git}" -c user.name=t -c user.email=t@users.noreply.github.com commit -q -m one`,
+      `"${git}" push -q ../origin.git HEAD:refs/heads/main`,
+      `"${csc}" /nologo /out:p.exe p.cs`,
+    ].join(' && ');
+    const r = low(cmd);
+    assert.equal(r.status, 0, `${d}: ${r.launch ?? r.out}`);
+    assert.ok(fs.existsSync(path.join(own, 'work', 'p.exe')), 'compiled');
+    assert.match(execFileSync(git, ['-c', 'safe.directory=*', '-C', path.join(own, 'origin.git'), 'log', '--format=%s', 'main'], { encoding: 'utf8' }), /^one/, 'pushed');
+  };
+  works('slot1'); // with the old label, so a failure under "on" is the lock's
+
   const reach = async (w: { closed: string[]; open: string[] }) => {
     for (const [dirs, want] of [[w.closed, false], [w.open, true]] as const)
       for (const d of dirs) {
@@ -80,38 +117,8 @@ test('live Windows: under sandboxRootLock on a worker makes nothing in the sandb
   assert.ok(await label());
   assert.match(tried()['root file']!, /^(EPERM|EACCES)$/);
 
-  // What the daemon makes afterwards is the worker's: it saves, commits, pushes and compiles there.
-  // It has its own Git Bash, as each worker session does (server/sessionGit.ts): git's local push starts sh, and at Low an sh of
-  // the install this job already runs at Medium dies (NtCreateDirectoryObject 0xC0000022), whatever the root's label.
-  // <git>/mingw64/libexec/git-core, or ucrt64 in newer installs.
-  const arch = path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '..', '..');
-  const gitTop = path.dirname(arch);
-  const git = path.join(arch, 'bin', 'git.exe');
-  const ownBin = path.join(base, 'git', 'usr', 'bin');
-  fs.mkdirSync(ownBin, { recursive: true });
-  for (const n of ['sh.exe', 'msys-2.0.dll']) fs.copyFileSync(path.join(gitTop, 'usr', 'bin', n), path.join(ownBin, n));
-  const csc = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-  for (const d of ['slot2', 'agent-work/agent2']) {
-    const own = path.join(root, d);
-    fs.mkdirSync(own);
-    const cmd = [
-      `set "MSYSTEM=${path.basename(arch).toUpperCase()}"`,
-      `set "PATH=${ownBin};${path.dirname(git)};%PATH%"`,
-      `cd /d "${own}"`,
-      `"${git}" init -q --bare origin.git`,
-      `"${git}" init -q work`,
-      'cd work',
-      'echo class P { static void Main() { } }> p.cs',
-      `"${git}" add p.cs`,
-      `"${git}" -c user.name=t -c user.email=t@users.noreply.github.com commit -q -m one`,
-      `"${git}" push -q ../origin.git HEAD:refs/heads/main`,
-      `"${csc}" /nologo /out:p.exe p.cs`,
-    ].join(' && ');
-    const r = low(cmd);
-    assert.equal(r.status, 0, `${d}: ${r.launch ?? r.out}`);
-    assert.ok(fs.existsSync(path.join(own, 'work', 'p.exe')), 'compiled');
-    assert.match(execFileSync(git, ['-c', 'safe.directory=*', '-C', path.join(own, 'origin.git'), 'log', '--format=%s', 'main'], { encoding: 'utf8' }), /^one/, 'pushed');
-  }
+  // What the daemon makes afterwards is still the worker's.
+  for (const d of ['slot2', 'agent-work/agent2']) works(d);
 
   // Not closed by this: a folder's own label still lets a worker delete it (docs/worker-fence.md "The sandboxes root").
   fs.mkdirSync(path.join(root, 'slot3'));
