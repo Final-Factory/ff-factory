@@ -21,7 +21,9 @@ export const AGENT_GIT = {
 } as const;
 
 export const agentGitDir = (root: string) => path.join(root, 'tools', 'git');
-export const agentGitBash = (root: string) => path.join(agentGitDir(root), 'bin', 'bash.exe');
+/** The bash.exe of an agents' Git folder (agentGitPathDir). */
+export const gitBashPath = (dir: string) => path.join(dir, 'bin', 'bash.exe');
+export const agentGitBash = (root: string) => gitBashPath(agentGitDir(root));
 const gitExe = (dir: string) => path.join(dir, 'cmd', 'git.exe');
 /** The git.exe of an agents' Git folder (agentGitPathDir). */
 export const gitExePath = gitExe;
@@ -55,7 +57,7 @@ export const fetchBytes = async (url: string): Promise<Buffer> => {
 export const agentGitStamp = (root: string) => path.join(root, 'tools', 'git.json');
 type Stamp = { version: string; git: string; bash: string };
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const hashes = (dir: string) => ({ git: sha(gitExe(dir)), bash: sha(path.join(dir, 'bin', 'bash.exe')) });
+const hashes = (dir: string) => ({ git: sha(gitExe(dir)), bash: sha(gitBashPath(dir)) });
 
 /** The stamped version of the Git at `dir`, when its stamp matches what is there; else undefined and why. */
 function stampedVersion(stampFile: string, dir: string): { version?: string; why: string } {
@@ -153,8 +155,35 @@ export async function ensureAgentGit(root: string, d: AgentGitDeps): Promise<Age
   }
 }
 
-/** The root's agent Git folder, once it is there (Windows), for lowEnv. */
-export function agentGitPathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
-  if (!root || platform !== 'win32') return undefined;
-  return exists(agentGitBash(root)) && exists(gitExe(agentGitDir(root))) ? agentGitDir(root) : undefined;
+/**
+ * The root's agent Git folder, once it is there (Windows), for lowEnv; else the main install's (`parentRoot`: a light project
+ * daemon, w11612, as agentNodePathDir): the machine's own Git cannot start its shell at Low.
+ */
+export function agentGitPathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, parentRoot?: string): string | undefined {
+  if (platform !== 'win32') return undefined;
+  const at = [root, parentRoot].find((r) => r && exists(agentGitBash(r)) && exists(gitExe(agentGitDir(r))));
+  return at ? agentGitDir(at) : undefined;
+}
+
+/**
+ * w11612: why the daemon does not run the programs of the agents' Git at `dir` itself, or undefined. Low workers write that
+ * folder, and a program starts at the level of its own file: a junction in place of `cmd` or `bin` can lead to one that starts at
+ * the daemon's (machine/agentGitProbeWin.test.ts has which). So git.exe and bash.exe must be where their names say, with no link
+ * on the way, and be the ones stamped at their install. The real path is asked, not lstat: node does not call a junction to
+ * a volume with no drive letter a link. A worker can still swap one between this look and the start.
+ */
+export function agentGitProblem(dir: string): string | undefined {
+  const tools = path.dirname(dir);
+  const root = path.dirname(tools);
+  try {
+    const real = path.join(fs.realpathSync.native(root), path.basename(tools), path.basename(dir));
+    for (const exe of [gitExe, gitBashPath]) {
+      const at = fs.realpathSync.native(exe(dir));
+      if (at.toLowerCase() !== exe(real).toLowerCase()) return `${exe(dir)} is reached through a link, at ${at}`;
+    }
+  } catch (e) {
+    return `${dir} could not be followed (${(e as Error).message})`;
+  }
+  const st = stampedVersion(agentGitStamp(root), dir);
+  return st.version ? undefined : st.why;
 }

@@ -24,6 +24,32 @@ test('the live fence tests hold for an unelevated daemon', { skip: !win && 'need
   assert.match(out, /^\S+ skipped 1\r?$/m, out);
 });
 
+/** Runs a diskpart script (elevated only, as a GitHub runner is). */
+const diskpart = (dir: string, lines: string[]) => {
+  const file = path.join(dir, 'diskpart.txt');
+  fs.writeFileSync(file, lines.join('\r\n'));
+  return spawnSync('diskpart', ['/s', file], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+};
+
+test("w11612: a Low worker's junction in the agents' Git, met by a Medium daemon", { skip: !win && 'needs Windows', timeout: 290_000 }, (t) => {
+  const fenced = fencedSession();
+  if (fenced) return t.skip(fenced);
+  const dir = tmpDir('w11612-win-', t);
+  // A small FAT disk in a file, on a folder of its own; none where this process may not make one.
+  const vhd = path.join(dir, 'fat.vhd');
+  const fat = path.join(dir, 'fat');
+  fs.mkdirSync(fat);
+  const made = diskpart(dir, [`create vdisk file="${vhd}" maximum=64 type=fixed`, `select vdisk file="${vhd}"`, 'attach vdisk', 'create partition primary', 'format fs=fat quick', `assign mount="${fat}"`]);
+  try {
+    if (made.status !== 0) t.diagnostic(`no FAT volume: ${made.error ?? made.stdout.trim().slice(-300)}`);
+    const { status, out, err } = testsAsDaemon(dir, [path.join(import.meta.dirname, 'agentGitProbeWin.test.ts')], [], { FF_W11612_FAT: made.status === 0 ? fat : '' });
+    for (const l of out.split(/\r?\n/).filter((x) => x.includes('MEASURED'))) t.diagnostic(l.trim());
+    assert.equal(status, 0, `${err}\n${out.slice(-12_000)}`);
+  } finally {
+    if (fs.existsSync(vhd)) diskpart(dir, [`select vdisk file="${vhd}"`, 'detach vdisk']);
+  }
+});
+
 test('fencedSession: only a level below Medium stops a daemon run; an unread one does not', () => {
   assert.match(fencedSession('low') ?? '', /already inside the worker fence \(low integrity\)/);
   assert.ok(fencedSession('untrusted'));
