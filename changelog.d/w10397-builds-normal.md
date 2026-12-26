@@ -1,0 +1,2 @@
+- Worker builds (Unity, its helpers, compilers, cargo) run at Normal priority on every computer at all times, beside CI jobs too: the "CI jobs go first" rules on LothDesktop and biscuit no longer lower them, and below-normal Unity editors are off everywhere (w10397).
+- A Unity build that gets no CPU on a busy computer is no longer ended as hung: only time in which the computer had free CPU counts, and a missing reading counts for nothing (w10397).

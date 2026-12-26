@@ -243,6 +243,7 @@ test('w11563 case 3: the build reaper ends no build of an unknown worker, asked 
     remove: () => undefined,
     sleep: async () => undefined,
     now: () => clock,
+    cpuIdle: () => ({ idleMs: 8 * clock, cores: 8 }),
     log: () => undefined,
     onEvent: () => undefined,
   };

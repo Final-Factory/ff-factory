@@ -14,9 +14,7 @@ import {
   agentTrees,
   cpuBetween,
   isGamePlayer,
-  isHeavyBuild,
   isLiveFfu,
-  isSandboxUnity,
   LIVE_WINDOW_MS,
   loweredFile,
   priorityName,
@@ -43,6 +41,8 @@ import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 const P = os.constants.priority;
 const R2 = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-2';
 const DAEMON = 5;
+/** The settings that ship: only what starts no build is lowered (w10397). */
+const BUILDS_NORMAL = LOTHDESKTOP_CI_FIRST;
 const BASE: WinProc[] = [
   { pid: 10, ppid: 1, cmd: `"${R2}\\bin\\Runner.Listener.exe" run` },
   { pid: 11, ppid: 10, cmd: `"${R2}\\bin\\Runner.Worker.exe" spawnclient 1 2` },
@@ -68,7 +68,6 @@ interface RigOpts {
   /** w6217: each process's FF_SESSION_ID and FF_WORKER_ROOT, by pid; given, the rig reads environments. */
   env?: Record<number, { session?: string; root?: string }>;
   root?: string;
-  sandboxRoot?: string;
   trackIo?: boolean;
 }
 type Rig = ReturnType<typeof rig>;
@@ -96,8 +95,8 @@ function rig(o: RigOpts = {}) {
   const set: [number, number][] = [];
   const ioSet: { pids: number[]; level: number }[] = [];
   const d: WinCiFirstDeps = {
-    // the logic is the same at any level; these cases are written at BelowNormal (heavy builds at Idle, w11403)
-    settings: o.settings === null ? undefined : (o.settings ?? { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_BELOW_NORMAL }),
+    // the mechanism's own cases lower any tool; what the shipped settings lower is tested with BUILDS_NORMAL (w10397)
+    settings: o.settings === null ? undefined : (o.settings ?? { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_BELOW_NORMAL, lowers: () => true }),
     procs: async () => {
       if (fail) throw new Error('Get-CimInstance timed out');
       return procs;
@@ -123,7 +122,6 @@ function rig(o: RigOpts = {}) {
         }
       : undefined,
     root: o.root,
-    sandboxRoot: o.sandboxRoot,
     self: DAEMON,
     mode: o.mode,
     held: () => held,
@@ -752,7 +750,7 @@ test('tick: one asked for while a tick runs runs once more after it (a turn that
 
 test("Idle: a tool at BelowNormal is lowered to Idle and raised back to BelowNormal; a Unity batch run below a tool is not raised", async () => {
   const procs = [...BASE, { pid: 25, ppid: 22, cmd: '"C:\\U\\Unity.exe" -batchmode -projectPath x' }];
-  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
+  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW, lowers: () => true }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
   r.started.set(25, 1_010_000);
   r.prio.set(25, P.PRIORITY_LOW); // the bench turn's lowerBuild put it at Idle
   await r.cf.tick();
@@ -1219,6 +1217,7 @@ test('w11403: worker ffu-server.exe and ffu-bots.exe are lowered to BelowNormal 
   // Starting at Normal: all worker servers/bots are lowered to BelowNormal; owner's own process stays Normal
   const r = rig({
     procs,
+    settings: BUILDS_NORMAL,
     prio: [
       [24, P.PRIORITY_NORMAL],
       [25, P.PRIORITY_NORMAL],
@@ -1236,6 +1235,7 @@ test('w11403: worker ffu-server.exe and ffu-bots.exe are lowered to BelowNormal 
   // Inherited BelowNormal: still NEVER raised back to Normal beside CI jobs, and sawNewLive does not trigger
   const r2 = rig({
     procs,
+    settings: BUILDS_NORMAL,
     prio: [
       [24, P.PRIORITY_BELOW_NORMAL],
       [25, P.PRIORITY_BELOW_NORMAL],
@@ -1263,13 +1263,6 @@ test('w11403: one rule for every Windows computer (winCiFirstSettings) and WinPr
   assert.equal(winCiFirstSettings('win32', false), undefined);
   assert.equal(winCiFirstSettings('darwin', true), undefined);
   assert.equal(winCiFirstSettings('linux', true), undefined);
-  assert.equal(isHeavyBuild({ pid: 1, ppid: 0, cmd: 'bcl.exe --platform=Windows' }), true);
-  assert.equal(isHeavyBuild({ pid: 1, ppid: 0, cmd: 'clippy-driver.exe' }), true);
-  assert.equal(isHeavyBuild({ pid: 1, ppid: 0, cmd: 'tsc.exe -p .' }), true);
-  assert.equal(isHeavyBuild({ pid: 1, ppid: 0, cmd: 'MSBuild.exe /m' }), true);
-  assert.equal(isHeavyBuild({ pid: 1, ppid: 0, cmd: 'python.exe x.py' }), false);
-  assert.equal(isSandboxUnity({ pid: 1, ppid: 0, cmd: '"C:\\Unity\\Unity.exe" -projectPath "V:\\ffw\\sandboxes\\slot1"' }, 'V:\\ffw\\sandboxes'), true);
-  assert.equal(isSandboxUnity({ pid: 1, ppid: 0, cmd: '"C:\\Unity\\Unity.exe" -projectPath "D:\\work\\FinalFactory"' }, 'V:\\ffw\\sandboxes'), false);
 
   const ran: string[][] = [];
   const h = new WinProcsHelper({
@@ -1286,88 +1279,48 @@ test('w11403: one rule for every Windows computer (winCiFirstSettings) and WinPr
   assert.deepEqual(ran, [['ioprio', '1', '40', '41']]);
 });
 
-test('w11403: heavy worker builds (rustc, clippy-driver, tsc, MSBuild) go to BelowNormal + Low I/O beside CI; shared services/locks (sccache, cargo) are protected', async () => {
-  const procs: WinProc[] = [
-    ...BASE,
-    { pid: 40, ppid: 22, cmd: 'rustc.exe --crate-name ffu' },
-    { pid: 41, ppid: 22, cmd: 'clippy-driver.exe --crate-name ffu' },
-    { pid: 42, ppid: 22, cmd: 'tsc.exe -p tsconfig.json' },
-    { pid: 43, ppid: 22, cmd: 'MSBuild.exe /m' },
-    { pid: 44, ppid: 22, cmd: 'cargo.exe test' }, // holds cargo cache/target locks: BelowNormal CPU, Normal I/O
-    { pid: 45, ppid: 22, cmd: 'sccache.exe --start-server' }, // shared cache server: stays Normal CPU + Normal I/O
-  ];
-  const r = rig({
-    procs,
-    prio: [
-      [40, P.PRIORITY_NORMAL],
-      [41, P.PRIORITY_NORMAL],
-      [42, P.PRIORITY_NORMAL],
-      [43, P.PRIORITY_NORMAL],
-      [44, P.PRIORITY_NORMAL],
-      [45, P.PRIORITY_NORMAL],
-    ],
-    mode: 'enforce',
-    trackIo: true,
-  });
-  await r.cf.tick();
-  assert.equal(r.prio.get(22), P.PRIORITY_BELOW_NORMAL, 'general tool (python) stays BelowNormal');
-  for (const pid of [40, 41, 42, 43]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `heavy build pid ${pid} stays BelowNormal CPU (no Idle starvation)`);
-  assert.equal(r.prio.get(44), P.PRIORITY_BELOW_NORMAL, 'cargo.exe at BelowNormal CPU');
-  assert.equal(r.prio.get(45), P.PRIORITY_NORMAL, 'shared sccache.exe stays Normal CPU');
-  assert.equal(r.ioSet.length, 1);
-  assert.equal(r.ioSet[0].level, IO_PRIORITY_LOW);
-  assert.deepEqual(r.ioSet[0].pids.sort((a, b) => a - b), [40, 41, 42, 43], 'only heavy compilers get Low I/O; cargo and sccache keep Normal I/O');
-
-  // End CI job: everything restored to Normal CPU + Normal I/O
-  r.setProcs(procs.filter((p) => ![10, 11, 12].includes(p.pid)));
-  r.advance(60_000);
-  await r.cf.tick();
-  for (const pid of [22, 40, 41, 42, 43, 44, 45]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} restored after CI`);
-  assert.equal(r.ioSet.length, 2);
-  assert.equal(r.ioSet[1].level, IO_PRIORITY_NORMAL);
-  assert.deepEqual(r.ioSet[1].pids.sort((a, b) => a - b), [40, 41, 42, 43]);
-});
-
-test('w11403: sandbox Unity.exe (BelowNormal, Normal I/O) and Burst compiler (bcl.exe, BelowNormal + Low I/O) yield beside CI; owner Unity.exe and Licensing Client untouched', async () => {
+test('w10397: beside a CI job every build, and whatever may start one, stays at Normal; only servers and bots go down', async () => {
   const SB = 'V:\\ffw\\sandboxes';
+  const builds = ['bash.exe build.sh', 'cargo.exe test', 'rustc.exe --crate-name ffu', 'clippy-driver.exe x', 'tsc.exe -p .', 'MSBuild.exe /m', 'link.exe', 'sccache.exe --start-server', 'node.exe unity-slot run', `Unity.exe -batchmode -projectPath "${SB}\\slot1"`, 'bcl.exe --platform=Windows'];
   const procs: WinProc[] = [
     ...BASE.filter((p) => p.pid !== 23),
-    // Daemon-started sandbox Unity editor (ppid 1, not under any agent host) + its Burst compiler + licensing client
-    { pid: 50, ppid: 1, cmd: `"C:\\Program Files\\Unity\\Editor\\Unity.exe" -projectPath "${SB}\\slot1"` },
-    { pid: 51, ppid: 50, cmd: `"${SB}\\slot1\\Library\\PackageCache\\com.unity.burst\\.Runtime\\bcl.exe" --platform=Windows` },
-    { pid: 52, ppid: 50, cmd: '"C:\\Program Files\\Unity\\Editor\\Data\\Resources\\Licensing\\Client\\Unity.Licensing.Client.exe"' },
-    // Owner's own Unity editor (outside sandboxRoot) + its Burst compiler: NEVER touched
-    { pid: 60, ppid: 1, cmd: '"C:\\Program Files\\Unity\\Editor\\Unity.exe" -projectPath "D:\\work\\FinalFactory"' },
-    { pid: 61, ppid: 60, cmd: '"D:\\work\\FinalFactory\\Library\\PackageCache\\com.unity.burst\\.Runtime\\bcl.exe"' },
+    ...builds.map((cmd, i) => ({ pid: 40 + i, ppid: 22, cmd })),
+    // a project daemon's sandbox Unity, below no host of this daemon, and its compiler
+    { pid: 60, ppid: 1, cmd: `"C:\\Program Files\\Unity\\Editor\\Unity.exe" -batchmode -projectPath "${SB}\\slot2"` },
+    { pid: 61, ppid: 60, cmd: 'bcl.exe --platform=Windows' },
+    { pid: 70, ppid: 22, cmd: 'ffu-server.exe --world w' },
+    { pid: 71, ppid: 22, cmd: 'ffu-headless.exe run' },
   ];
+  const all = [22, ...builds.map((_, i) => 40 + i), 60, 61];
+  const r = rig({ procs, settings: BUILDS_NORMAL, prio: [...all, 70, 71].map((p) => [p, P.PRIORITY_NORMAL]), mode: 'enforce', trackIo: true });
+  await r.cf.tick();
+  for (const pid of all) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} stays Normal`);
+  for (const pid of [70, 71]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `pid ${pid} is lowered`);
+  assert.deepEqual(r.set.map(([p]) => p).sort(), [70, 71]);
+  assert.deepEqual(r.ioSet, [], 'no I/O priority is lowered');
+});
+
+test('w10397: what an earlier version lowered is raised at the first tick, a CI job still running: shells, a sandbox Unity, and a Unity born low below one', async () => {
+  const procs: WinProc[] = [
+    ...BASE.filter((p) => p.pid !== 23),
+    { pid: 40, ppid: 22, cmd: 'Unity.exe -batchmode' }, // born BelowNormal below the lowered shell: in no record
+    { pid: 41, ppid: 40, cmd: 'bcl.exe' },
+    { pid: 60, ppid: 1, cmd: 'Unity.exe -batchmode -projectPath V:\\ffw\\sandboxes\\slot2' },
+    { pid: 61, ppid: 60, cmd: 'bcl.exe' },
+  ];
+  const one = (pid: number, image: string, io?: true) => ({ [`${pid}@${100 + pid}`]: { prev: P.PRIORITY_NORMAL, at: 100 + pid, image, ...(io ? { io } : {}) } });
   const r = rig({
     procs,
-    prio: [
-      [50, P.PRIORITY_NORMAL],
-      [51, P.PRIORITY_NORMAL],
-      [52, P.PRIORITY_NORMAL],
-      [60, P.PRIORITY_NORMAL],
-      [61, P.PRIORITY_NORMAL],
-    ],
+    settings: BUILDS_NORMAL,
+    record: { ...one(22, 'python.exe'), ...one(60, 'Unity.exe'), ...one(61, 'bcl.exe', true) } as Lowered,
+    prio: [22, 40, 41, 60, 61].map((p) => [p, P.PRIORITY_BELOW_NORMAL]),
     mode: 'enforce',
-    sandboxRoot: SB,
     trackIo: true,
   });
   await r.cf.tick();
-  assert.equal(r.prio.get(51), P.PRIORITY_BELOW_NORMAL, 'sandbox bcl.exe lowered to BelowNormal CPU');
-  assert.equal(r.prio.get(50), P.PRIORITY_BELOW_NORMAL, 'sandbox Unity.exe lowered to BelowNormal CPU');
-  assert.equal(r.prio.get(52), P.PRIORITY_NORMAL, 'Unity.Licensing.Client.exe never lowered');
-  assert.equal(r.prio.get(60), P.PRIORITY_NORMAL, "owner's own Unity.exe never lowered");
-  assert.equal(r.prio.get(61), P.PRIORITY_NORMAL, "owner's own bcl.exe never lowered");
-  assert.equal(r.ioSet[0].level, IO_PRIORITY_LOW);
-  assert.deepEqual(r.ioSet[0].pids, [51], 'only bcl.exe gets Low I/O; Unity.exe keeps Normal I/O for sandbox locks/IPC');
-
-  // Bench lock restores sandbox Unity + bcl to Normal CPU + Normal I/O
-  r.setHeld(true);
+  for (const pid of [22, 40, 41, 60, 61]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} is back at Normal`);
+  assert.ok(r.ioSet.some((x) => x.level === IO_PRIORITY_NORMAL && x.pids.includes(61)), 'and its I/O');
   r.advance(60_000);
   await r.cf.tick();
-  assert.equal(r.prio.get(50), P.PRIORITY_NORMAL, 'sandbox Unity.exe restored on bench lock');
-  assert.equal(r.prio.get(51), P.PRIORITY_NORMAL, 'sandbox bcl.exe restored on bench lock');
-  assert.equal(r.ioSet[1].level, IO_PRIORITY_NORMAL);
-  assert.deepEqual(r.ioSet[1].pids, [51]);
+  for (const pid of [22, 40, 41, 60, 61]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} stays there`);
 });

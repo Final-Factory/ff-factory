@@ -5736,7 +5736,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--tools-disk-lock warn|on] (w5959, Windows: on keeps a <root>/tools child that holds a virtual disk (.vhd, .vhdx) Medium,
              so workers cannot write there; warn only logs it, the recovery; daemon.json toolsDiskLock; default: as daemon.json has it,
              warn if it has none; docs/worker-root.md)
-            [--win-ci-first off|warn|enforce] (w6110, Windows: enforce lowers the processes agents' tools start to BelowNormal while a CI
+            [--win-ci-first off|warn|enforce] (w6110, Windows: enforce lowers agents' FFU servers, bots and windowless runs, never a build, to BelowNormal while a CI
              job runs on a CI-first machine, warn only logs what they take, the recovery, off stops it; daemon.json winCiFirst;
              default: as daemon.json has it, warn if it has none)
             [--shared-lock off|warn|on] (w5615, every OS: per-slot copy-on-write tool caches, players installed and launched by the daemon;

@@ -3382,7 +3382,6 @@ export class Daemon {
       // w6217: the env of orphaned trees (a tool whose shell exited) names the session that started it
       envOf: real ? (pids) => readEnvs('win32', pids, { ci: true }) : undefined,
       root: cfg.root,
-      sandboxRoot: () => this.sandboxRoot(),
       self: process.pid,
       mode: cfg.winCiFirst,
       held: () => !!(this.timedHolderHere() ?? this.personHolder()),

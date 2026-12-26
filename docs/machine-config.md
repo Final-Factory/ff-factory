@@ -427,7 +427,7 @@ How the Windows machines differed on 2026-12-02, from BEAST's list_machines line
 | `hostRestage`, `sharedLock` | off the standard | on on LothDesktop | drift: the standard is on |
 | `runnerEnvHeal`, `updateLock`, `slotClaudeHome`, `workerIntegrityLockGameData`, `workerIsolation` | on the standard | unset on LothLaptop | drift: LothLaptop is behind |
 | `runnerPlace` (`move`), `storeLock` (`on`), `workerTranscriptLabels` (true) | on the standard | unset on LothDesktop and LothLaptop | drift: BEAST is ahead |
-| `portal.belowNormal` | on | off on LothDesktop and LothLaptop | drift: the standard is on |
+| `portal.belowNormal` | on | off on LothDesktop and LothLaptop | was drift: since w10397 the standard is off on every machine |
 | `portal.slotRepos` | `all` | unset on LothDesktop and LothLaptop | drift: BEAST's sandboxes are slot repos (w5614), the others' are worktrees of the main clone |
 | `portal.librarySeed` | set | unset on LothLaptop | drift; no standard value yet (a seed needs its own folder and room) |
 | machine config file | none yet | | every machine: the next update writes it |
@@ -448,7 +448,7 @@ standard needs lothsahn's go.
 | storeLock | on | unset | unset | off | unset | on | all but BEAST (each after slot repos) |
 | workerIntegrityLockGameData | true | true | – | – | unset | true (Windows) | LothLaptop |
 | workerTranscriptLabels | true | unset | – | – | unset | true (Windows) | LothDesktop, LothLaptop |
-| belowNormal | on | off | – | – | off | on (Windows) | LothDesktop, LothLaptop |
+| belowNormal | on | off | – | – | off | off (every OS, w10397) | as the portal's record: off everywhere |
 | machineConfig | warn | warn | unset | unset | unset | enforce | every machine |
 | slotRepos (portal) | all | unset | ? | ? | unset | all | none (the brief asked for it) |
 
@@ -550,20 +550,24 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
 - storeLock and runnerPlace wait while the main clone still has worktrees (a sandbox not yet a slot repo); the run says
   `waiting: storeLock (N worktree(s) of the main clone left)` and the next update after the conversion turns them on.
 - A test install (`isTestInstall`, `--no-cleanup`) never heals.
-- **hostRestage, transcript labels and below-normal priority** (lothsahn, 2026-12-03: "Yes, turn hostRestage on
+- **hostRestage and transcript labels** (lothsahn, 2026-12-03: "Yes, turn hostRestage on
   everywhere through the installer." and "Yes, turn both on everywhere through the installer."): `hostRestage` is raised
   from unset or warn to on on every OS, and Windows' `workerTranscriptLabels` from unset or false to true, as the other
-  switches. Below-normal editor priority is a portal setting (`unityBelowNormal`, list_machines `portal.belowNormal`), so
-  the final write of an install or update under enforce (`machineConfigWrite`) puts `unityBelowNormal: true` into a
-  Windows file's portal section where it is unset, and the portal takes it from the file (`portalConfigSync`: no
-  agreement, or the portal has not moved since). A value the portal wrote there (a person's `unity_below_normal` false
-  on `add_machine`) is never raised again. The run says `raised N portal setting(s) in the file`.
+  switches.
+- **Editors at Normal priority** (w10397; lothsahn, 2026-12-26: "run unity at normal priority.  These are build
+  machines--if we want to use them we'll pause the worker."; it replaces the below-normal standard of 2026-12-03). It is a
+  portal setting (`unityBelowNormal`, list_machines `portal.belowNormal`): the portal sets it off once on every record
+  (`migrateUnityPriority`), and the final write of an install or update under enforce (`machineConfigWrite`) puts
+  `unityBelowNormal: false` into the file's portal section where it is unset or true, on every OS. A person's `true` on
+  `add_machine` after that stands: the portal's value goes back into the file (`portalConfigSync`). The run says
+  `raised N portal setting(s) in the file`. An editor an earlier setting left at BelowNormal is raised when the daemon
+  next finds it (Windows).
 - **Slot repos** (the brief's "slot repos everywhere", no go needed): the same final write puts `slotRepos: "all"` into
   the file's portal section where it is unset, on every OS, and the portal takes it. The daemon then converts each
   worktree sandbox only while it is idle or at a placement, keeping its branch, index, stash, uncommitted files and warm
   Library (machines.md, "Slot repos (w5614)"); storeLock and runnerPlace are raised by a later update once the main clone
   has no worktree left at all (`mainCloneWorktrees`: a person's own worktree of it holds them back too, since the daemon
-  never converts one). A person's `new` or `off` (and below-normal `false`) stays: the portal never takes a file value
+  never converts one). A person's `new` or `off` (and below-normal `true`) stays: the portal never takes a file value
   that is the heal's and not the agreed one over a value it holds (`portalConfigSync`, w7745 review 11), and writes its
   own into the file instead.
 - **Not healed, only reported:** the fences and sizing.
@@ -573,8 +577,8 @@ So every install and update now heals daemon.json to the standard (`HEAL` in `sh
   switch is turned off with its own flag, and stays off as above. Every healed switch has one, on every route:
   `shared_lock`, `store_lock`, `runner_place`, `update_lock`, `runner_env_heal`, `worker_isolation`, `slot_claude_home`,
   `worker_ssh`, `host_restage`, `ffu_slot_lease` (w8630), `integrity_lock_game_data` and `transcript_labels` (both Windows) on the ops worker;
-  install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Below-normal priority's way back is the
-  portal's own: `add_machine` with `unity_below_normal` false, which the portal writes into the file; slot repos' is
+  install.ps1, install.sh and worker.ts take the same (docs/ops-worker.md). Editor priority's way back is the
+  portal's own: `add_machine` with `unity_below_normal` true, which the portal writes into the file; slot repos' is
   `slot_repos off` (or `new`) the same way, and a slot-repo sandbox goes back to a worktree by deleting and recreating it.
 - `ffuCacheShare` (w8814/w9593, `ffu_cache_share`, `--ffu-cache-share`, `-FfuCacheShare`) is not in the heal and has no standard other
   than its default, `off`. With `cargo` (w9593), the ffu slots share one cargo home (`<root>/cache/ffu-shared/cargo`) while keeping

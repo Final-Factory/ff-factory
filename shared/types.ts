@@ -1525,8 +1525,10 @@ export interface Machine {
   librarySeedCopy?: 'robocopy' | 'clone';
   /** Room a Library copy needs, in GB, on top of disk_warn_gb (default 30). */
   librarySeedGB?: number;
-  /** Its sandbox editors run at below-normal priority, so a game the user plays there wins every contest for the CPU. */
+  /** Its sandbox editors run at below-normal priority. Off is the standard on every machine (w10397). */
   unityBelowNormal?: boolean;
+  /** w10397: unityBelowNormal is a choice made since off became the standard, so the portal's one-time change to off is done here. */
+  unityPriorityChosen?: true;
   /**
    * w7026: a cap on the frame rate of every game player its daemon starts for a timed run's legs (30 to 1000; unset: none).
    * LothLaptop hard-powered off 2 to 4 minutes into uncapped legs. The daemon appends `-ffFeelFps <cap>` after a variant's own arguments.
