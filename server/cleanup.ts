@@ -1,4 +1,5 @@
 import { execFileOffThread } from './spawnThread.ts';
+import { unknownWorkerWhy } from './knownWorker.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -129,12 +130,46 @@ export interface CleanupGuard {
   resumable?: string[];
   /** The portal has not yet said which stopped workers a request waits for (w10337): any slot's holder counts as one of them. */
   waitersUnknown?: boolean;
+  /**
+   * w11545: the workers' temp folders, for two rules that no pass, step or relaxed guard may go around: one whose worker
+   * this portal does not know is kept, and all are kept while stale output is on dry-run. Absent: neither rule (tests, scripts).
+   */
+  workerTemps?: WorkerTemps;
   /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
   borrowers?: Borrowers;
   /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
   unlock?: Unlock;
   /** Gives this account the right to read what is locked in a closed worker's temp folder, so that it can be judged (w11194, machine/shutFolders.ts openShut); whether it may be worth another look. */
   openWhole?: (dir: string) => Promise<boolean>;
+}
+
+export interface WorkerTemps {
+  /** The folders that hold them (<root>/tmp, <root>/tmp-medium). */
+  roots: string[];
+  /** Whether this daemon's own portal knows the worker, running or finished. */
+  known: (id: string) => boolean;
+  /** Stale output is on dry-run: no worker's folder, nor anything in one, is deleted. */
+  keepAll?: boolean;
+}
+
+/**
+ * w11545: why the worker's temp folder that `p` is, lies in or holds is kept, or undefined. After Final Factory moved to its own
+ * portal, the old portal knew nothing of the moved workers, and their folders were judged those of finished workers and deleted.
+ */
+export function workerTempWhy(p: string, w: WorkerTemps | undefined): string | undefined {
+  if (!w) return undefined;
+  const n = norm(p);
+  for (const root of w.roots) {
+    const r = norm(root);
+    if (r === n || r.startsWith(n + '/')) return "the workers' temp folders are in it";
+    if (!n.startsWith(r + '/')) continue;
+    // A removal under way or stuck renamed it: ffa-<id>.ffclean-<ms> (server/renameAway.ts).
+    const id = /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n.slice(r.length + 1).split('/')[0]!)?.[1];
+    if (!id) continue;
+    if (!w.known(id)) return unknownWorkerWhy(id);
+    if (w.keepAll) return "a worker's temp folder, and stale output is on dry-run: no pass deletes one";
+  }
+  return undefined;
 }
 
 export interface CleanupItem {
@@ -294,6 +329,8 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if (n === home || home.startsWith(n + '/')) return 'the home folder or a folder holding it';
   if (norm(Pp.dirname(Pp.resolve(p))) === home) return 'a top-level folder of the home folder';
   if ((win ? SYSTEM_TOP_WIN : SYSTEM_TOP_POSIX).has(parts[win ? 1 : 0])) return 'a system folder';
+  const worker = workerTempWhy(p, g.workerTemps);
+  if (worker) return worker;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
   for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
@@ -498,7 +535,7 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, g
 
 /**
  * What work a clone of a worker whose requests all closed holds that exists nowhere else (w3656): commits on no remote (of
- * HEAD, or of any other branch or tag: w10337) and stashes only. Uncommitted changes do not count there: the request closed, so what it meant to keep was pushed or dropped,
+ * HEAD, or of any other branch or tag: w10337) and stashes only. Uncommitted changes are closedWorkWhy's to find (w11545), which decides what goes. They did not count until then: the request closed, so what it meant to keep was pushed or dropped,
  * and LothDesktop kept 13.3 GB for "1 uncommitted change" (ffa-6b25d859/clone-3286) and 8.5 GB for 43,754 of them. A git
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
@@ -687,6 +724,28 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
   if (!work.length && rescueMarkDirs(dir).some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
   if (!work.length && (await lockedGitFile(dir))) work.push(GIT_REFUSED);
   return work.length ? work.join(', ') : undefined;
+}
+
+/**
+ * What a clone of a finished worker holds that exists nowhere else (w11545): all that unpushedWorkWhy and localWorkWhy find, so
+ * uncommitted changes and untracked files that git does not ignore keep it, and so does a git that fails or runs out of time.
+ * Until then w3656 let them go unsaid: on 2026-12-25 it removed a clone on biscuit and ten folders on m3 whose edits nobody can
+ * prove were saved. A unit test's own fixture repository holds nobody's work (w9544).
+ */
+export async function closedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
+  const unpushed = await unpushedWorkWhy(dir, timeoutMs, depth, gone);
+  if (unpushed) return unpushed;
+  if ((await isTestFixtureRepo(dir)) && (await isTestsOwnClone(dir, askGit(dir, timeoutMs), timeoutMs, gone).catch(() => false))) return undefined;
+  const work = await localWorkWhy(dir, timeoutMs, depth, gone);
+  // Commits of a branch whose pull request was squash-merged are on no remote by name, but nothing of them is lost (w9684). Only
+  // when that is all, and GitHub says it once more: a question that fails keeps the clone.
+  if (!work || !/^\d+ commits? on no remote$/.test(work)) return work;
+  try {
+    const git = askGit(dir, timeoutMs);
+    return (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs, await remoteProof(dir, git, timeoutMs, gone ?? dir))) ? undefined : work;
+  } catch {
+    return work;
+  }
 }
 
 /**
@@ -1236,8 +1295,9 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   const untracked = lines.filter((l) => l.startsWith('??')).length;
   if (untracked === lines.length) return untracked;
   try {
+    // w11545: `diff` rewrites the index whatever --no-optional-locks says, and the clone then read as "changed recently": kept, but not listed.
     const out = await new Promise<string>((resolve, reject) =>
-      callGit(['--no-optional-locks', '-C', dir, 'diff', 'HEAD', '--no-renames', '--ignore-cr-at-eol', '--numstat', '--summary'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, o) => (e ? reject(e) : resolve(String(o)))),
+      callGit(['--no-optional-locks', '-c', 'diff.autoRefreshIndex=false', '-C', dir, 'diff', 'HEAD', '--no-renames', '--ignore-cr-at-eol', '--numstat', '--summary'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, o) => (e ? reject(e) : resolve(String(o)))),
     );
     const changed = new Set<string>();
     for (const l of out.split('\n')) {

@@ -174,7 +174,7 @@ function at(root: string, session: string, live: string[], mode?: CheckoutPinMod
     ...real,
     refusalFreshMs: undefined, // w10397: every look judges the slots
     max: 1,
-    facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners } as unknown as FfuSlotDeps['facts'],
+    facts: { at: new Date(NOW + 60_000).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live, resumable: [], open: [], closed: [], owners, known: ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444'] } as unknown as FfuSlotDeps['facts'],
     now: () => NOW + 60_000,
     freeGB: () => 500,
     write: () => undefined,

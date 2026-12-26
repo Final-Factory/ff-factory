@@ -224,6 +224,11 @@ export interface LeftoverDeps {
   sessionLive(id: string): boolean;
   /** A session this machine runs or ran (the daemon's entries, the portal's list in its welcome). */
   sessionKnown(id: string): boolean;
+  /**
+   * w11545: why the stopped session `id` is not this portal's to judge (server/knownWorker.ts), or undefined. The daemon may have run it
+   * itself: its worker may have moved to a project's own portal, where its request is still open, so what it left running stays.
+   */
+  stranger?(id: string): string | undefined;
   /** A request still waits for the session (the portal's `resumable`, w1097). */
   resumable(id: string): boolean;
   /**
@@ -616,6 +621,8 @@ export class LeftoverReaper {
   private readonly stuck = new Map<string, number>();
   /** w4047: the programs started for a person already logged as spared (by pid and command line). */
   private readonly forPersonSeen = new Set<string>();
+  /** Programs already said to be left running for a worker this portal does not know (w11545). */
+  private readonly strangersSaid = new Set<string>();
   /** w11174: what was already said of a process judged by machine/nodeOrphans.ts (pid, command line and what was said). */
   private readonly nodeOrphanSaid = new Set<string>();
   /** w11174: nodePass's own clocks, apart from the look's: when each session was first seen closed, each process's looks and CPU time, and what SIGKILL did not end. */
@@ -955,6 +962,7 @@ export class LeftoverReaper {
       if (c.session) {
         v = sessionVerdict({ live: d.sessionLive(c.session), resumable: d.resumable(c.session), moved: d.movedRequests?.(c.session), wakeAt: d.wakeAt(c.session), holdsTicket: d.holdsTicket?.(c.session), busy: atWork.get(c.p.pid), stoppedSince: this.stopped.get(c.session) ?? now, now });
         owner = d.sessionLive(c.session) ? 'live' : 'stopped';
+        const stranger = d.sessionLive(c.session) ? undefined : d.stranger?.(c.session);
         // Named by an argument only: another worker's shell may be reading that folder, so it ends once its starter is gone too.
         const starter = c.via === 'arg' && v.end ? liveParent(c.p, procs, facts, d.platform) : undefined;
         if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
@@ -962,6 +970,12 @@ export class LeftoverReaper {
         // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
         const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
         if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
+        // Last, so nothing above ends it: not its grace, a bench ticket or a wait loop.
+        if (stranger && v.end) {
+          v = { end: false, why: stranger };
+          if (!this.strangersSaid.has(id)) d.log(`leftovers: pid ${c.p.pid} is left running: ${stranger}: ${c.p.cmd.slice(0, 160)} (w11545)`);
+          this.strangersSaid.add(id);
+        }
       } else {
         // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
         // of another pid is another player's: runs of one build share a slot, so it says nothing about this one.
@@ -992,6 +1006,7 @@ export class LeftoverReaper {
     }
     for (const id of [...this.looks.keys()]) if (!seen.has(id)) this.looks.delete(id);
     for (const id of [...this.stuck.keys()]) if (!seen.has(id)) this.stuck.delete(id);
+    for (const id of [...this.strangersSaid]) if (!seen.has(id)) this.strangersSaid.delete(id);
     for (const id of [...this.forPersonSeen]) if (!procs.some((p) => `${p.pid}|${p.cmd}` === id)) this.forPersonSeen.delete(id);
     for (const s of [...this.stopped.keys()]) if (!sessions.has(s)) this.stopped.delete(s);
     this.players = players;
