@@ -1621,3 +1621,63 @@ test('w11146: a check made again after a restart waits for a timed run and for n
   assert.equal(r.state.machines.beast.status, 'failed');
   assert.equal(r.state.machines.beast.rollback, 'ok');
 });
+
+/** The rollout's snapshot, whose savedNow a test holds or fails. */
+const snapOf = (r: MachineRollout) => (r as unknown as { snap: { savedNow(): Promise<boolean> } }).snap;
+
+test('w11167: a verified deploy whose rollout could not be saved keeps its marker for the next tick', async () => {
+  const w = world([mac('m5')]);
+  const r = w.make();
+  const marker = path.join(w.dir, VERIFIED_FILE);
+  const snap = snapOf(r);
+  const orig = snap.savedNow.bind(snap);
+  w.verify();
+  snap.savedNow = async () => false;
+  await r.tick();
+  assert.ok(fs.existsSync(marker), 'a crash now still finds it');
+  snap.savedNow = orig;
+  await r.tick();
+  assert.ok(!fs.existsSync(marker));
+  assert.equal(w.calls.length, 1, 'and the machine is updated once');
+});
+
+test('w11167: the marker is retired after the rollout is on disk, off the main thread, and a newer one is not lost', async () => {
+  const w = world([mac('m5')]);
+  const r = w.make();
+  const marker = path.join(w.dir, VERIFIED_FILE);
+  const NEWER = 'c'.repeat(40);
+  const snap = snapOf(r);
+  const orig = snap.savedNow.bind(snap);
+  let saved: string | undefined;
+  w.verify();
+  snap.savedNow = async () => {
+    const ok = await orig();
+    assert.equal(JSON.parse(await fs.promises.readFile(marker, 'utf8')).sha, NEW, 'not retired before the save');
+    saved = JSON.parse(await fs.promises.readFile(path.join(w.dir, ROLLOUT_FILE), 'utf8')).sha;
+    // a newer deploy's comes while the disk is slow
+    await fs.promises.writeFile(marker, JSON.stringify({ sha: NEWER, previous: NEW, at: '2026-10-10T18:00:00Z' }));
+    return ok;
+  };
+  const onLoop: string[] = [];
+  const f = fs as unknown as Record<string, (...a: unknown[]) => unknown>;
+  const names = ['readFileSync', 'writeFileSync', 'renameSync', 'rmSync', 'openSync'];
+  const was = names.map((k) => f[k]);
+  names.forEach((k, i) => {
+    f[k] = (...a) => {
+      if (String(a[0]).startsWith(marker)) onLoop.push(k);
+      return was[i](...a);
+    };
+  });
+  try {
+    await r.tick();
+  } finally {
+    names.forEach((k, i) => (f[k] = was[i]));
+  }
+  assert.equal(saved, NEW);
+  assert.deepEqual(onLoop, []);
+  assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).sha, NEWER);
+  snap.savedNow = orig;
+  await r.tick();
+  assert.equal(r.state.sha, NEWER, 'the next tick takes it');
+  assert.ok(!fs.existsSync(marker));
+});

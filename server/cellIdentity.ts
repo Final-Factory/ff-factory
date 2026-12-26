@@ -124,6 +124,7 @@ export class CellIdentity {
     this.secretFile = cfg.secretFile;
     this.isPerson = isPerson;
     this.now = now;
+    this.key(); // read at the start, not in the first request: on a slow disk that held every request for 8 s (w11167)
   }
 
   /** The secret, read again only when the file changes; undefined when it is missing or malformed. */

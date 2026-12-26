@@ -82,13 +82,8 @@ const RUNNER_HOLD_REPEAT_MS = 10 * 60_000;
 const DEAD_MS = 45_000;
 /** How far back a machine's CPU use is averaged for placement (w2054): four of its daemon's 15 s reports. */
 export const CPU_WINDOW_MS = 60_000;
-/** Sessions whose last seq a daemon's connect looks up in one loop turn (w2026). */
-const ATTACH_SLICE = 200;
-/**
- * w3855: and at most this long. On 2026-11-09 the portal VM's first minute after a restart spent 5.4 s in these lookups, several
- * daemons' slices of 200 in one loop turn (they connect together), inside a 1.7 s block at 15:11:10 UTC.
- */
-const ATTACH_SLICE_MS = 25;
+/** Sessions whose last seq a daemon's connect reads at the same time, off the main thread (w2026, w3855, w11167). */
+const ATTACH_SLICE = 8;
 /** w1894: a daemon's person-play report older than this holds nothing (its stats come every 15 s). */
 export /** w4589: a guess with a margin: a daemon sends stats every few seconds and the sweep looks once a minute; older is a daemon gone quiet. */
 const BUSY_JOB_STALE_MS = 5 * 60_000;
@@ -3992,31 +3987,22 @@ export class MachineManager {
     Object.assign(m, { online: true, lastSeen: new Date().toISOString() });
     this.store.putMachine(m);
     const ids = m.sessionIds.filter((sid) => this.store.sessions.has(sid));
-    // At most ATTACH_SLICE sessions' last seqs (and ATTACH_SLICE_MS) a loop turn: a machine lists every session it ever ran, and after a start none is
-    // remembered (w2026: 738ed3ad2's first minute spent 12.8 s in this lookup, so the daemons' 8 s handshakes timed out and each
-    // machine reconnected up to 8 times before it stayed).
-    const seqs: (number | undefined)[] = [];
-    const slice = () => {
-      const until = performance.now() + ATTACH_SLICE_MS;
-      const end = Math.min(ids.length, seqs.length + ATTACH_SLICE);
-      while (seqs.length < end) {
-        seqs.push(this.store.lastSeqNow(ids[seqs.length]));
-        if (performance.now() >= until) break;
-      }
-    };
-    slice();
-    if (seqs.length === ids.length && seqs.every((n) => n !== undefined)) return this.welcome(id, ws, m, ids.map((sid, i) => ({ id: sid, lastSeq: seqs[i]! })));
-    // w2026: a compressed transcript without its tail file is unzipped off the main thread first (Store.lastSeqAsync), one at a
-    // time, and the welcome waits for it; the loop answers /api/health and the other daemons meanwhile.
+    // A machine lists every session it ever ran, and after a start no last seq is remembered (w2026: 738ed3ad2's first minute spent
+    // 12.8 s in this lookup, so the daemons' 8 s handshakes timed out and each machine reconnected up to 8 times before it stayed).
+    // So those not remembered are read off the main thread, ATTACH_SLICE at a time (a compressed transcript without its tail file is
+    // unzipped there, one at a time), and the welcome waits for them; the loop answers /api/health and the other daemons meanwhile.
+    const known = () => ids.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqKnown(sid) }));
+    const all = known();
+    if (all.every((s): s is { id: string; lastSeq: number } => s.lastSeq !== undefined)) return this.welcome(id, ws, m, all);
     void (async () => {
-      while (seqs.length < ids.length) {
-        await new Promise((r) => setImmediate(r));
-        if (this.links.get(id) !== link) return;
-        slice();
-      }
-      const sessions: { id: string; lastSeq: number }[] = [];
-      for (const [i, sid] of ids.entries()) sessions.push({ id: sid, lastSeq: seqs[i] ?? (await this.store.lastSeqAsync(sid)) });
-      if (this.links.get(id) === link) this.welcome(id, ws, m, sessions);
+      const read = new Map<string, number>();
+      const left = all.filter((s) => s.lastSeq === undefined).map((s) => s.id);
+      const next = async () => {
+        for (let sid = left.shift(); sid && this.links.get(id) === link; sid = left.shift()) read.set(sid, await this.store.lastSeqAsync(sid));
+      };
+      await Promise.all(Array.from({ length: ATTACH_SLICE }, next));
+      // Those that got events meanwhile, as they are now.
+      if (this.links.get(id) === link) this.welcome(id, ws, m, known().map((s) => ({ id: s.id, lastSeq: s.lastSeq ?? read.get(s.id) ?? 0 })));
     })().catch((e) => console.warn(`machine ${id}: the welcome failed:`, (e as Error).message));
   }
 

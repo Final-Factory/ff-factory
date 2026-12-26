@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, currentAccounts, dispatcherPoolOf, pinnedVaultEntry, type Config } from './config.ts';
 import { writeFileDurable } from './durable.ts';
+import { fileKey } from './fileStamps.ts';
 import { redactSecrets } from './secrets.ts';
 
 /** The file in the secrets folder that holds FFBox's connector token hash (providers.ffbox.tokenSha256File). */
@@ -250,13 +251,25 @@ function scrubSavedVersions(configFile: string, secretsDir: string): string[] {
  */
 export function readableConfigFiles(configFile: string): string[] {
   return [configFile, `${configFile}.prev`, `${configFile}.1`, `${configFile}.2`, `${configFile}.3`].filter((f) => {
+    // Each orchestrator start asks: a file is read again only when it changed (w11167: one read took 7.2 s on BEAST).
+    const key = fileKey(f);
+    if (key === 'missing') return false;
+    const had = readable.get(f);
+    if (had?.key === key) return had.ok;
+    let ok = false;
     try {
-      return inlineSecrets(parse(fs.readFileSync(f, 'utf8'))).length === 0;
+      ok = inlineSecrets(parse(fs.readFileSync(f, 'utf8'))).length === 0;
     } catch {
+      readable.delete(f);
       return false;
     }
+    // Kept only when nothing wrote the file while it was read.
+    if (fileKey(f) === key) readable.set(f, { key, ok });
+    else readable.delete(f);
+    return ok;
   });
 }
+const readable = new Map<string, { key: string; ok: boolean }>();
 
 /**
  * The token file of the retired "tokenfile" account (w464; `fffctl claude-token` wrote it) once nothing needs it: config

@@ -64,7 +64,7 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
  * an agy turn (w9202, streamed). A copy of the record is kept first.
  */
 export async function repairSpend(store: Store, spend: SpendStore, out: Log = consoleLog, maxBytes = SPEND_JOB_MAX_BYTES): Promise<void> {
-  spend.backupOnce('pre-w1209');
+  await spend.backupOnce('pre-w1209');
   const acct = spend.repairAccounts();
   if (acct.sessions) out.log(`spend repair: the accounts of ${acct.sessions} corrected session(s) and ${acct.requests} request(s) put right`);
   let looked = 0;
@@ -130,7 +130,7 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   const engineCapped: string[] = [];
   // version 2 (engineV 2) takes out what the turn log billed; a session version 1 read is read again only when it ran agy turns
   const engineDue = (x: SessionSpend) => x.engineV !== 2 && engineReplayDue(x, x.engineV === 1);
-  if ([...spend.sessions.values()].some(engineDue)) spend.backupOnce('pre-w9202b');
+  if ([...spend.sessions.values()].some(engineDue)) await spend.backupOnce('pre-w9202b');
   for (const s of [...spend.sessions.values()].filter((x) => x.engineV !== 2)) {
     try {
       const keep = (line: string) => line.includes('"kind":"result"') || line.includes('"kind":"user"');

@@ -9,11 +9,10 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { gitExecFileSync } from './safeGit.ts';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
-import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { migrateConfig, readableConfigFiles, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -88,6 +87,7 @@ import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachmen
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
+import { rememberLinkedProjects } from './secretGuard.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
 import { ReportError, ReportStore, backfillAudienceOf, isReportKind } from './reports.ts';
 import { HostHealthMonitor } from './hostHealth.ts';
@@ -141,7 +141,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
-import { appendCleanupLog, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
@@ -149,7 +149,7 @@ import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, stal
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
 import { UsageTracker, accountLines, agyPlanLines, buildAccounts, sessionSource } from './usage.ts';
-import { appVersion, formatVersion, portalCommit } from './version.ts';
+import { appVersion, formatVersion, portalCommit, warmVersion } from './version.ts';
 import { VoiceService } from './voice.ts';
 import { startBaseRefresh } from './baseRefresh.ts';
 import { DRY_RUN_BANNER, DRY_RUN_WHY, dryRun } from './dryRun.ts';
@@ -236,6 +236,11 @@ import { drainOf, runnerStopHold } from './machineDrain.ts';
 // process starts anything that could inherit it.
 const openedKey = takeOpenedKey();
 const WEB = path.join(ROOT, 'web', 'dist');
+
+/** This app's git HEAD as this process started, to tell the orchestrator what an update or restart changed. Read here, before the
+ * first use of appVersion and portalCommit, off the main thread (w11167). */
+const [bootHead] = await Promise.all([warmVersion(), rememberLinkedProjects(process.env.CLAUDE_CONFIG_DIR)]);
+readableConfigFiles(configPath()); // each orchestrator's start answers from this look
 
 /** The server's version plus the web UI build it serves now (server/webStatic.ts): an open page reloads when that changes. */
 const appNow = () => ({ ...appVersion(), web: webBuild(WEB) });
@@ -757,7 +762,7 @@ machines.onActivitySet = (id, a) => {
 // The stale-output rules (w459) attribute build and run output to the ledger's requests: each daemon gets its facts
 // at connect and every 10 minutes, and its every pass is kept here too (data/cleanup/<machine>/cleanup-log.jsonl).
 machines.cleanupContext = () => staleContextOf(store.work.values());
-machines.cleanupLog = (machineId, entry) => appendCleanupLog(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry });
+machines.cleanupLog = (machineId, entry) => appendCleanupLogOffLoop(path.join(cfg.dataDir, 'cleanup', machineId.replace(/[^\w.-]/g, '_')), { machine: machineId, ...entry }, (m) => console.warn(m));
 machines.processThrottle = (machineId, event) => {
   const dir = path.join(cfg.dataDir, 'throttle', machineId.replace(/[^\w.-]/g, '_'));
   void fileWrites.run(dir, 'throttleEvent', dir, event).catch(() => {});
@@ -1743,7 +1748,7 @@ const hostHealth = new HostHealthMonitor({
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
     stale: async () => (await staleUnityLibraries([cleanupEnv.home], cfg.hostGuard.cleanup.libraryReportDays)).filter((l) => !neverDelete(l.path, hostCleanupGuard())),
-    log: (e) => appendCleanupLog(cfg.dataDir, e),
+    log: (e) => appendCleanupLogOffLoop(cfg.dataDir, e, (m) => console.warn(m)),
     staleAt: staleAtFile(cfg.dataDir),
     // The disk is the volume(s) of the home folder and the data; the temp folder is shown apart (in the VM a tmpfs of half
     // the RAM, which as "the disk" read 1.9 GB free while the disk had 101 GB, w566).
@@ -5543,15 +5548,6 @@ server.listen(cfg.port, cfg.host, () => {
   if (cfg.cellMode) console.log(`cell mode (${cfg.cellMode.project}): off: ${[...offInCell, 'logins, passwords, API keys and device approval'].join('; ')}`);
 });
 
-/** This app's git HEAD, to tell the orchestrator what an update or restart changed. */
-function appHead(): string | undefined {
-  try {
-    return gitExecFileSync(['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }).trim() || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 let stopping = false;
 /**
  * Stop the server cleanly: record which sessions to resume (data/resume.json), stop the agent
@@ -5564,7 +5560,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   if (!isDryRun) deployNotice.stopping();
   console.log(`stopping (${req.reason}): stopping the portal's agent processes (the machines' agents and editors are their daemons')`);
   try {
-    const f = agents.resumeFile(req, drained, appHead());
+    const f = agents.resumeFile(req, drained, bootHead);
     writeResumeFile(cfg.dataDir, f);
     console.log(`recorded ${f.sessions.length} session(s) to resume: ${f.sessions.map((e) => `${e.id} (${e.why})`).join(', ') || 'none'}`);
   } catch (e) {
@@ -7006,17 +7002,17 @@ setTimeout(() => {
     // w5887: the restart's done line, and its downtime as a sample for the next estimate.
     deployNotice.booted({ running: appVersion().sha, resumeAt: clean?.at, update: clean?.update });
     if (clean) {
-      agents.resumeAfterRestart(clean, cutOff, { head: appHead(), version: appVersion().version }, notes);
+      agents.resumeAfterRestart(clean, cutOff, { head: bootHead, version: appVersion().version }, notes);
       return;
     }
     const cause = describeUncleanStop({ lastAliveAt: lastAlive?.at, bootAt: Date.now() - os.uptime() * 1000, host: os.hostname() });
     if (!mayRecoverUnclean(cfg.dataDir)) {
       // A second unclean stop within 30 minutes: maybe a crash loop. Report only, as before.
       notes.push(`Cause: ${cause}. This is the second unclean stop within 30 minutes, so nothing was resumed or restarted automatically (crash-loop guard)${pending ? `, and the pending update (${pending.reason}) was not retried` : ''}.`);
-      agents.resumeAfterRestart(undefined, cutOff, { head: appHead(), version: appVersion().version }, notes);
+      agents.resumeAfterRestart(undefined, cutOff, { head: bootHead, version: appVersion().version }, notes);
       return;
     }
-    const f = agents.uncleanResumeFile(cutOff, cause, lastAlive?.at, appHead());
+    const f = agents.uncleanResumeFile(cutOff, cause, lastAlive?.at, bootHead);
     console.warn(`unclean stop: ${cause}; ${f.sessions.length} session(s) to bring back${pending ? `; retrying the pending update (${pending.reason})` : ''}`);
     if (pending && !host.elevated) {
       // Hand it to the supervisor as a clean update would, with everything to bring back in the resume file.
@@ -7032,7 +7028,7 @@ setTimeout(() => {
       fileWrites.settleSync();
       process.exit(0);
     }
-    agents.resumeAfterRestart(f, cutOff, { head: appHead(), version: appVersion().version }, notes);
+    agents.resumeAfterRestart(f, cutOff, { head: bootHead, version: appVersion().version }, notes);
   } catch (e) {
     console.error('resume after restart:', e);
   }

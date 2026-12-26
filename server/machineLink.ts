@@ -144,24 +144,24 @@ export class UpdateBundles {
   private async withHeadAt(commit: string, fn: (cwd: string) => Promise<unknown>): Promise<void> {
     const common = path.resolve(this.root, (await git(this.root, ['rev-parse', '--git-common-dir'])).trim());
     // One left by a portal that stopped in the middle; making a bundle takes minutes at most.
-    for (const n of fs.readdirSync(this.dir).filter((x) => x.startsWith('rollback-'))) {
+    for (const n of (await fs.promises.readdir(this.dir)).filter((x) => x.startsWith('rollback-'))) {
       const old = path.join(this.dir, n);
       try {
-        if (Date.now() - fs.statSync(old).mtimeMs > 60 * 60_000) fs.rmSync(old, { recursive: true, force: true });
+        if (Date.now() - (await fs.promises.stat(old)).mtimeMs > 60 * 60_000) await fs.promises.rm(old, { recursive: true, force: true });
       } catch {
         // Held by another program: a leftover never stops a rollback.
       }
     }
-    const dir = fs.mkdtempSync(path.join(this.dir, 'rollback-'));
+    const dir = await fs.promises.mkdtemp(path.join(this.dir, 'rollback-'));
     try {
       await git(dir, ['init', '--quiet', '--bare']);
-      fs.mkdirSync(path.join(dir, 'objects', 'info'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'objects', 'info', 'alternates'), `${path.join(common, 'objects').replaceAll('\\', '/')}\n`);
-      fs.writeFileSync(path.join(dir, 'HEAD'), `${commit}\n`);
+      await fs.promises.mkdir(path.join(dir, 'objects', 'info'), { recursive: true });
+      await fs.promises.writeFile(path.join(dir, 'objects', 'info', 'alternates'), `${path.join(common, 'objects').replaceAll('\\', '/')}\n`);
+      await fs.promises.writeFile(path.join(dir, 'HEAD'), `${commit}\n`);
       await fn(dir);
     } finally {
       try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       } catch {
         // The bundle is made all the same; the next one removes it.
       }
@@ -169,17 +169,17 @@ export class UpdateBundles {
   }
 
   private async make(commit: string, not: string[] = []): Promise<UpdateBundle> {
-    fs.mkdirSync(this.dir, { recursive: true });
+    await fs.promises.mkdir(this.dir, { recursive: true });
     const head = `${commit.slice(0, 16)}.`;
     const file = path.join(this.dir, not.length ? `${head}from-${not[0].slice(0, 12)}.bundle` : `${head}bundle`);
-    if (!fs.existsSync(file)) {
+    if (!(await fs.promises.access(file).then(() => true, () => false))) {
       const tmp = `${file}.${process.pid}.tmp`;
       // Its HEAD as the bundle's HEAD: the machine fetches HEAD and checks the commit (machine/selfUpdate.ts checkoutFromBundle).
       // An incremental one leaves out what `not` reaches.
       const bundle = (cwd: string) => git(cwd, ['bundle', 'create', '--quiet', tmp, 'HEAD', ...not.map((c) => `^${c}`)]);
       if (this.rollbacks.has(head) && (await portalCommit(this.root)) !== commit) await this.withHeadAt(commit, bundle);
       else await bundle(this.root);
-      fs.renameSync(tmp, file);
+      await fs.promises.rename(tmp, file);
     }
     const sha256 = await new Promise<string>((resolve, reject) => {
       const h = createHash('sha256');
@@ -187,15 +187,18 @@ export class UpdateBundles {
     });
     // This commit's bundles stay (its full one and each machine's incremental one, which a rollout may still hand out), and
     // the newest one before it; a rollback's too (w11146), and making one deletes nothing: the rollout's others may be in use.
-    const old = this.rollbacks.has(head) ? [] : fs.readdirSync(this.dir).filter((n) => n.endsWith('.bundle') && !n.startsWith(head) && ![...this.rollbacks].some((r) => n.startsWith(r))).map((n) => path.join(this.dir, n)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    for (const f of old.slice(1)) {
+    const names = this.rollbacks.has(head) ? [] : (await fs.promises.readdir(this.dir)).filter((n) => n.endsWith('.bundle') && !n.startsWith(head) && ![...this.rollbacks].some((r) => n.startsWith(r)));
+    const old = await Promise.all(names.map(async (n) => ({ f: path.join(this.dir, n), at: (await fs.promises.stat(path.join(this.dir, n))).mtimeMs })));
+    for (const { f } of old.sort((a, b) => b.at - a.at).slice(1)) {
+      // A rollback asked for while the disk was slow keeps its own.
+      if ([...this.rollbacks].some((r) => path.basename(f).startsWith(r))) continue;
       try {
-        fs.rmSync(f, { force: true });
+        await fs.promises.rm(f, { force: true });
       } catch {
         // Best effort: a bundle still being sent (EBUSY on Windows) goes at the next one.
       }
     }
-    return { commit, file, sha256, size: fs.statSync(file).size, ...(not.length ? { from: not } : {}) };
+    return { commit, file, sha256, size: (await fs.promises.stat(file)).size, ...(not.length ? { from: not } : {}) };
   }
 
   /** This machine may fetch this bundle for the next hour. */

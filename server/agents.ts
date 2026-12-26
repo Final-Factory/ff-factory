@@ -2430,10 +2430,10 @@ export class Agents {
   }
 
   /** publish_review from a machine (docs/review.md): check the call and answer the plan its daemon sends the files by. */
-  private reviewPlan(machineId: string, info: SessionInfo, a: Record<string, unknown>): string {
+  private async reviewPlan(machineId: string, info: SessionInfo, a: Record<string, unknown>): Promise<string> {
     const review = this.requireReview();
-    const plan = review.plan(machineId, { topic: a.topic, files: a.files });
-    const note = typeof a.note === 'string' && a.note.trim() ? review.writeNote(plan.topic, reviewBy(info), a.note, plan.uploads.map((u) => u.name)) : undefined;
+    const plan = await review.plan(machineId, { topic: a.topic, files: a.files });
+    const note = typeof a.note === 'string' && a.note.trim() ? await review.writeNote(plan.topic, reviewBy(info), a.note, plan.uploads.map((u) => u.name)) : undefined;
     console.log(`review: ${reviewBy(info)} publishes ${plan.uploads.length} file(s) to ${plan.topic} from ${machineId}`);
     // w2478: the topic is the requests' review media, whatever it is named: a question about them must show some of it.
     if (plan.uploads.some((u) => MEDIA_FILE.test(u.name))) {
