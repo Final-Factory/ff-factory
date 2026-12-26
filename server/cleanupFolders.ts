@@ -159,8 +159,11 @@ export class StepWatch {
     this.onStall = onStall;
   }
 
+  /** A step was given up because the time limit ran out: a timer can fire a millisecond before the wall clock says so (w11565). */
+  private ended = false;
+
   timeUp(): boolean {
-    return !!this.clock && Date.now() >= this.clock.endAt;
+    return this.ended || (!!this.clock && Date.now() >= this.clock.endAt);
   }
 
   /**
@@ -181,6 +184,7 @@ export class StepWatch {
         const left = clock.endAt + graceMs - Date.now();
         timer = setTimeout(() => {
           over = true;
+          if (left <= clock.stepMs) this.ended = true;
           const secs = Math.round((Date.now() - since) / 1000);
           const text = left <= clock.stepMs ? `${at}: still waiting after ${secs} s when the time limit ran out` : `${at}: no answer in ${secs} s`;
           this.stalled.push(text);
