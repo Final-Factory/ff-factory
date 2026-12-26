@@ -520,9 +520,10 @@ the project archived at the hub.
     2,263 MB).
 - **A cell that is down (w11540).** `fff-watchdog` looks at every active cell each 30 s. One that failed is started again
   after 2 minutes, then 4, 8, up to once an hour, for as long as it takes, and only while the VM has the cell's whole cap
-  free; one that runs but has not answered for 5 minutes is restarted. It never starts a cell that has not yet run for 10
-  minutes in a row on this VM (`/etc/fff/cells/<id>/seen-running`), one a person stopped (disabled), or anything while the
-  watchdog is paused. The hub (`server/cellDownAlert.ts`) tells the owners and its orchestrator once when any cell, on the VM
+  free; one that runs but has not answered for 5 minutes is restarted. Before each start its cap is sized anew
+  (`fff-cell raise-memory`). A cell that has not yet run for 10 minutes in a row on this VM
+  (`/etc/fff/cells/<id>/seen-running`) gets five restarts, then the watchdog gives up and the owners are told so. It never
+  starts one a person stopped (disabled), or anything while the watchdog is paused. The hub (`server/cellDownAlert.ts`) tells the owners and its orchestrator once when any cell, on the VM
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor
   (`scripts/supervise.ps1`) starts it again.
