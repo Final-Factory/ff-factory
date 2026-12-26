@@ -70,6 +70,7 @@ import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
+import { assignRefusal, fullAssignmentsLine } from './projectAssign.ts';
 import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { AGY_PAGE_PATH, agySignInPage } from './agySignInPage.ts';
@@ -991,6 +992,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
   machines.onFullProfileHello = (mid) => {
@@ -1001,6 +1003,11 @@ if (!cfg.cellMode) {
       for (const entry of pending) {
         const cell = projects.cellOf(entry.project);
         if (!cell) continue;
+        const unsafe = assignRefusal({ project: entry.project, machine: mid, profile: entry.profile, sharedSafe: machines.fullProfileShared(mid) });
+        if (unsafe) {
+          console.warn(`w11545: the queued assignment of ${mid} to "${entry.project}" waits: ${unsafe}`);
+          continue;
+        }
         try {
           const r = await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap: entry.cap });
           const token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
@@ -2816,6 +2823,9 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     const other = projects.fullProfileProject(mid);
     if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
   }
+  // w11545: before the queue below too, and before the cell issues a credential
+  const unsafe = assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
+  if (unsafe) throw new HttpError(409, unsafe);
   const why = machines.childDaemonsRefusal(mid, profile);
   if (why) {
     // w8946: if the machine is enrolled but currently offline and profile === 'full', store pendingAssign so it
