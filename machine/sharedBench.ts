@@ -3,14 +3,14 @@
 // `low` for a Unity slot or a bench ticket, and put its own computer settings over the other's. So each says its part in its
 // shared-root facts, and both write the same file made of the two.
 import type { BenchPriority, NoTimedRuns, TimedAskMark } from '../shared/types.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 
 /** What a portal's bench_priorities message says of the computer, beside its sessions. */
 export interface BenchSent {
   singleWorker?: boolean;
   noTimedRuns?: NoTimedRuns;
   timedAsk?: TimedAskMark;
-  workBars?: WorkBars;
+  workBars?: ShellBars;
 }
 
 /** One daemon's part of priorities.json. */

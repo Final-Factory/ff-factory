@@ -17,7 +17,7 @@ import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, 
 import { checkTiming } from './timingGuard.ts';
 import { checkWorkBarsLaunch, shellCommandOf } from './workBarsGuard.ts';
 import type { BenchRefusalMark } from '../machine/benchLock.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
@@ -229,9 +229,10 @@ export function sandboxGuard(opts: {
   /**
    * w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork; machine/benchLock.ts readWorkBars),
    * else undefined. On a noGpuWork machine, game players, FFU clients and screen captures are refused; on a noLoadTests
-   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). Absent: not checked.
+   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). w11617: under its no-players hold
+   * (noPlayers), game players and FFU clients are refused. Absent: not checked.
    */
-  workBars?: () => WorkBars | undefined;
+  workBars?: () => ShellBars | undefined;
   /**
    * w9771: this worker session's recent refused exclusive bench-lock attempt on this machine (machine/benchLock.ts
    * readBenchRefusal), else undefined. Once refused, game/FFU/uncapped/load runs cannot run unticketed here. Absent: not checked.

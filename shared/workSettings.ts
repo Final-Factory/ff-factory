@@ -37,6 +37,13 @@ export type WorkSettingsRecord = Partial<Record<WorkSettingKey, WorkSettingEntry
 export type WorkBars = Partial<Record<WorkSettingKey, string>>;
 
 /**
+ * w11617: what the portal tells a computer's daemon to refuse in a worker's shell: its work settings, and its no-players hold
+ * (Machine.noPlayers, server/machines.ts noPlayersOf), which is not a work setting: machine_settings does not change it, and
+ * placement reads it by its own name.
+ */
+export type ShellBars = WorkBars & { noPlayers?: string };
+
+/**
  * The defaults, used for a setting nobody has set on that machine (Machine.workSettings has no entry for it): in place from
  * the deploy with nobody setting them by hand, and changed at runtime with machine_settings, whose entry then wins (an "off"
  * entry turns a default off). LothLaptop: lothsahn, w8509: "lothLaptop can do build and test work. It just can't run load
