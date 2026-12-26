@@ -408,9 +408,11 @@ export class WriteLane {
   }
 
   private failed(e: Entry, err: Error): void {
+    // Its file is removed next: nothing is lost, as for a write that still waited (drop).
+    if (e.dropped) return this.finish(e, (w) => w.resolve(undefined));
     const lost = err instanceof LaneLost;
     // A folder that is gone (a test's temp folder, or the data drive) leaves nothing to append to.
-    const over = e.dropped || (!lost && (!KEPT.has(e.op) || (err as NodeJS.ErrnoException).code === 'ENOENT'));
+    const over = !lost && (!KEPT.has(e.op) || (err as NodeJS.ErrnoException).code === 'ENOENT');
     if (over) return this.finish(e, (w) => w.reject(err));
     // Again: the same step, before everything asked after it.
     e.posted = false;

@@ -195,6 +195,21 @@ test('w11167: while the disk refuses a file: its readers go on, a stop names it,
   assert.equal(text(path.join(d, 'ran')).match(/rewrite/g)?.length, 1, 'rewrites that wait go as one');
 });
 
+test('w11621: a line the disk refuses while its file is being removed is given up, as one that still waits is', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const gone = path.join(d, 'gone.jsonl');
+  await lane.appendLines(gone, '1\n');
+  flag(d, 'refuse-all');
+  flag(d, 'stall');
+  const lost = lane.appendLines(gone, '2\n');
+  assert.ok(lane.writing(gone), 'the thread has it');
+  const removed = lane.remove(gone);
+  clear(d, 'stall');
+  await Promise.all([lost, removed]);
+  assert.ok(!fs.existsSync(gone));
+});
+
 test('w11167: a reader of lines that wait behind refused ones goes on, and a stop gives them up as soon as the refused ones', { timeout: 60_000 }, async (t) => {
   const d = folder(t);
   const lane = laneOn(t, d, SHORT);
