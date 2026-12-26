@@ -310,6 +310,7 @@ import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
+import { bringMovedNotes } from './movedNotes.ts';
 import { SHARED_ROOT, SharedRootPeers, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -11345,6 +11346,11 @@ export class Daemon {
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
             // Whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
             this.learnSecrets(msg.spec.env, msg.spec.secretEnv);
+            // w11545: a standing agent whose project moved here; a copy that fails fails the start, so blank notes never take its place.
+            if (!e.s.live && !msg.spec.sandbox && this.cfg.sharedRoot) {
+              const notes = bringMovedNotes(msg.spec.cwd, appDirOfConfig(this.cfg), this.pinnedToolParents().parentAppDir);
+              if (notes) log(`its files came from the main daemon's folder to ${msg.spec.cwd}: ${notes.copied.join(', ') || 'none'}${notes.left.length ? `; left there: ${notes.left.join(', ')}` : ''} (w11545)`);
+            }
             if (!e.s.live) prepare(msg.spec, this.cfg.tempDir, fencesAll(this.cfg));
             // w1746: its sandbox's editor was closed while its Live view sat idle: it starts again with this turn.
             const reopened = this.reopenIdle(msg.spec.sandbox, id);
