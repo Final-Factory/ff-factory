@@ -1296,6 +1296,8 @@ the host logs it and starts claude without it, and so does the daemon while the 
   through the launcher, which is what sets the folder's list (measured on beast, 2026-12-26). It ends as those workers do.
 - Windows: a worker that replaces its own emptied folder with a link starts its next session without the fence, which the host
   logs (by reading the code, not tried).
+- Windows: a worker that denies writes on its sandbox's own access list makes the launcher's check fail there, so later workers
+  of that sandbox start without the fence until the list is repaired. The host logs it (by reading the code, not tried).
 - Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
   change it; workers of other sandboxes can read, delete or replace it (a new file moved over it), but not change
   it in place. The delete is granted by name: Server 2025 asks a restricting SID for it, Windows 11 26300 does not. Agents that share a sandbox can for
