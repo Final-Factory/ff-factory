@@ -144,6 +144,8 @@ const SOMETIMES = new Map<string, Rule>(
   } satisfies Record<string, Rule>),
 );
 
+/** A helper such as function g($d) { git -C $d @args }: only logged, and the machine's own limit still holds. */
+const IN_VARIABLE = "git's command is in a variable";
 function gitChanges(args: string[]): string | false {
   let i = 0;
   while (args[i]?.startsWith('-')) i += /^(-C|-c|--git-dir|--work-tree)$/.test(args[i]) ? 2 : 1;
@@ -152,6 +154,7 @@ function gitChanges(args: string[]): string | false {
   const s = rest.join(' ');
   const names = rest.filter((x) => !x.startsWith('-')).length;
   if (!sub) return false;
+  if (/^[$@]/.test(sub)) return IN_VARIABLE;
   if (
     /^(status|log|show|diff|rev-parse|rev-list|ls-files|ls-tree|ls-remote|cat-file|describe|blame|grep|shortlog|merge-base|for-each-ref|show-ref|name-rev|count-objects|check-ignore|check-attr|var|version|help|whatchanged|cherry|verify-commit|diff-tree|diff-index|diff-files|fsck|range-diff|merge-tree)$/.test(
       sub,
@@ -285,7 +288,7 @@ class Judge {
     const [first, ...args] = w;
     const name = base(first);
     if (own.has(first.toLowerCase()) && !(lang === 'powershell' && PS_ALIASES.has(name))) return;
-    if (/^[$%(]/.test(first) || (/^[&.]$/.test(first) && /^[$(]/.test(args[0] ?? ''))) return this.add('log', c.line, code, 'the command is in a variable');
+    if ((lang === 'cmd' ? /^[$%(]/ : /^[$(]/).test(first) || (/^[&.]$/.test(first) && /^[$(]/.test(args[0] ?? ''))) return this.add('log', c.line, code, 'the command is in a variable');
     if (lang === 'powershell') {
       const cmdlet = psChange(first, args);
       if (cmdlet) {
@@ -302,6 +305,9 @@ class Judge {
         }
         this.add('log', c.line, code, `${real ?? first} runs what this check cannot read`);
       }
+      // gci | % Delete: ForEach-Object calls the method it is given by name.
+      if (/^ForEach-Object$/i.test(real ?? first) && args.some((a) => /^['"]?(Delete|MoveTo|CopyTo|Kill|Create|CreateSubdirectory|Encrypt|Decrypt|SetAccessControl|Stop|Start|Terminate|Change)['"]?$/i.test(a)))
+        return this.add('refuse', c.line, code, `it calls a method that changes something on every item: ${LOOK}`);
       if (real) return;
     }
     if (/^(eval|source|\.)$/.test(first)) {
@@ -316,7 +322,8 @@ class Judge {
     if (/^(--help|--version|\/\?)$/.test(args.join(' '))) return;
     const rule = SOMETIMES.get(name);
     const why = rule ? rule(args, args.join(' ')) : ALWAYS.get(name);
-    if (why) this.add('refuse', c.line, code, `${name}${through === 'xargs' ? ' (through xargs)' : ''} changes the machine: ${why}`);
+    if (why === IN_VARIABLE) this.add('log', c.line, code, why);
+    else if (why) this.add('refuse', c.line, code, `${name}${through === 'xargs' ? ' (through xargs)' : ''} changes the machine: ${why}`);
   }
 
   /** A shell or interpreter: its script is judged too, wherever it comes from. True when it was one. */

@@ -173,3 +173,13 @@ test('stdin is read as a script only when the command runs it', () => {
   assert.equal(stdinLang('python3 -c "print(1)"', 'linux'), undefined);
   assert.deepEqual(wholeInvocation('powershell -NoProfile -ExecutionPolicy Bypass -File F:\\a.ps1 -Id 3', 'win32'), { lang: 'powershell', file: 'F:\\a.ps1', args: ['-Id', '3'] });
 });
+
+test('what the replay of real diagnoses taught: helpers around git, and a method called by name (w11622)', () => {
+  const levels = (script: string) => checkRemote('powershell -NoProfile -Command -', 'win32', script).map((f) => f.level);
+  assert.deepEqual(levels('function g($d) { $a=@($args); git -C $d @a }\ng F:\\x log'), ['log']);
+  assert.deepEqual(levels('git -C $d status'), []);
+  assert.deepEqual(levels('git -C $d checkout main'), ['refuse']);
+  assert.deepEqual(levels('gci F:\\x | % { "{0} {1}" -f $_.Name, $_.Length }'), []);
+  assert.deepEqual(levels('gci F:\\x | % Name'), []);
+  for (const bad of ['gci F:\\x | % Delete', 'gci F:\\x | ForEach-Object -MemberName Delete', 'gci F:\\x | % { ri $_ }', 'gci F:\\x | foreach MoveTo F:\\y']) assert.deepEqual(levels(bad), ['refuse'], bad);
+});
