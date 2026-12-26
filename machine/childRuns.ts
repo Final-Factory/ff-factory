@@ -152,7 +152,7 @@ const CELL_FF_ENV =
 const cellMaySet = (k: string) => !LOADER_ENV.test(k) && (!/^FFU?_/i.test(k) || CELL_FF_ENV.test(k));
 
 /** What only this daemon may put in a launch: the fence itself, and the programs it starts. */
-const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced', 'gitLaunch'] as const;
+const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced', 'gitLaunch', 'rootFence'] as const;
 
 export interface ChildSpec {
   spec: LaunchSpec;

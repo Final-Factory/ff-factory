@@ -237,6 +237,8 @@ export interface LaunchSpec {
   claudeExecutable?: string;
   /** Set by a project's light child daemon alone, on a launch it saw carry this OS's fence (w11548; the host's place file keeps it). */
   childFenced?: true;
+  /** w11579: the fence and locks a full-profile project's daemon started this run in, set by the daemon alone; the host's place file keeps it. */
+  rootFence?: string;
   /** w11555: how that run's agent host starts git, and its own file work in the run's folders: inside the run's fence (machine/childGit.ts). Set by the daemon alone. */
   gitLaunch?: GitLaunch;
   /** Run claude inside the worker write fence (server/workerFence.ts, w5333; daemon.json `workerFence`, off by default). */

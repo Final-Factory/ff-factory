@@ -8035,6 +8035,9 @@ export class Daemon {
       delete launch.childFenced;
       delete launch.gitLaunch;
     }
+    const rootFence = spec.sandbox ? this.rootFenceMark() : undefined;
+    if (rootFence) launch.rootFence = rootFence;
+    else delete launch.rootFence;
     if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce(`bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
     return launch;
   }
@@ -8752,13 +8755,13 @@ export class Daemon {
   }
 
   /**
-   * w11579: a project's daemon's new game sandboxes, idle by its own word: their caches are made here. Only made, never
-   * refreshed: what else uses such a sandbox (a batch build) is not known here.
+   * w11579: a project's daemon's game sandboxes with a cache missing, which is made here: every one that can hold the shared
+   * lock off (lockSandboxes). Never idle: only made, never refreshed, as what else uses it (a batch build) is not known here.
    */
-  private peerSandboxesWithoutClones(): PeerSandbox[] {
+  private peerSandboxesWithoutClones(): { id: string; idle: boolean }[] {
     const root = this.cfg.root;
     const pool = this.rootPeers.view()?.pool ?? [];
-    return root ? pool.filter((s) => s.ready && !s.editorRunning && !this.peerHoldsFolder(s.id) && missingSlotCaches(root, s.id).length > 0) : [];
+    return root ? pool.filter((s) => missingSlotCaches(root, s.id).length > 0).map((s) => ({ id: s.id, idle: false })) : [];
   }
 
   /**
@@ -8782,12 +8785,14 @@ export class Daemon {
               // night (switchHoldIn, as switch_branch refuses; review w6212 L4). One holds() read per tick; one that fails or
               // does not answer counts every sandbox busy (review w6281).
               // w6393: the light agent folders too (agent1, ...): under "on" their workers get a slot folder as well.
-              sandboxes: () =>
-                idleForRefresh(
-                  [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id)), ...this.peerSandboxesWithoutClones()],
+              sandboxes: async () => [
+                ...(await idleForRefresh(
+                  [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id))],
                   () => this.slots.holds(),
                   (sb, holds) => this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
-                ),
+                )),
+                ...this.peerSandboxesWithoutClones(),
+              ],
               copy: this.workerCopy(),
               // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
               // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
@@ -9197,6 +9202,7 @@ export class Daemon {
       await new Promise((r) => setTimeout(r, SHARED_ROOT.FENCE_LOOK_MS));
     }
     if (this.cfg.storeLock === 'on' && !this.storeLock.locked) return `the main daemon keeps the main clone closed to workers, and this one cannot: ${this.storeLock.blockers.join('; ')}`;
+    if (sharedLockSetting(this.cfg.sharedLock) === 'on' && this.sharedLock !== 'on') return `the main daemon keeps the shared caches closed to workers, and this one cannot: ${sharedLockBlockers(this.cfg.root, []).join('; ')}`;
     log(`worker fence: the main daemon's fence is on; this project's workers start inside it (shared lock ${this.sharedLock}, store lock ${this.storeLock.locked ? 'on' : 'off'}) (w11579)`);
     return undefined;
   }
@@ -10466,6 +10472,23 @@ export class Daemon {
   }
 
   /**
+   * w11579: the fence and locks this full-profile project's daemon starts its sandbox workers in, as its settings say (an
+   * agent host is taken back before the fence set-up ends); undefined for any other daemon, or with no fence wanted.
+   */
+  private rootFenceMark(): string | undefined {
+    if (this.cleansRoot() || !fenceWanted(this.cfg, process.platform)) return undefined;
+    return `${process.platform}, shared lock ${this.sharedLock}, store lock ${this.storeLock.locked ? 'on' : 'off'}`;
+  }
+
+  /** Why an agent host that outlived the daemon before this one may not go on, or undefined: its fence is not known, or not today's. */
+  private hostOutsideFence(place: ReturnType<typeof hostPlace>): string | undefined {
+    if (fencesAll(this.cfg)) return hostFenced(place) ? undefined : "it is not known to run inside the worker fence, which a project's agents always do (w11548)";
+    const mark = this.rootFenceMark();
+    if (!mark || (place && !place.sandbox) || place?.rootFence === mark) return undefined;
+    return `it runs in another worker fence (${place?.rootFence ?? 'none known'}) than this project's workers get now (${mark}) (w11579)`;
+  }
+
+  /**
    * At start (w605): take back the agent hosts the daemon before this one started. A host still running is adopted, its
    * agent carrying on mid-turn or idle; what it recorded meanwhile is forwarded. One that is gone leaves its session not
    * live: the portal resumes it if it was mid-turn (resumeCutOff), and its next message starts a new host.
@@ -10477,8 +10500,9 @@ export class Daemon {
     for (const h of hostFolders(this.hostsRoot)) {
       if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
         // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
-        if (fencesAll(this.cfg) && !hostFenced(hostPlace(h.dir)) && pidAlive(h.record.pid)) {
-          log(`agent host ${h.sessionId} (pid ${h.record.pid}): not known to run inside the worker fence, which a project's agents always do: ended (w11548)`);
+        const outside = this.hostOutsideFence(hostPlace(h.dir));
+        if (outside && pidAlive(h.record.pid)) {
+          log(`agent host ${h.sessionId} (pid ${h.record.pid}): ${outside}: ended`);
           // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
           void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
           continue;
@@ -10510,8 +10534,9 @@ export class Daemon {
         e.seq = s.seq;
         kept++;
         // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
-        if (fencesAll(this.cfg) && !hostFenced(place)) {
-          log(`agent host ${h.sessionId}: it is not known to run inside the worker fence, which a project's agents always do: stopped; its next message starts it inside (w11548)`);
+        const outside = this.hostOutsideFence(place);
+        if (outside) {
+          log(`agent host ${h.sessionId}: ${outside}: stopped; its next message starts it inside`);
           s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
         } else this.leftoverWouldSay(h.sessionId, place);
         log(`agent host ${h.sessionId} (pid ${h.record?.pid}) adopted: ${s.info.status}${s.live ? ', live' : ''}`);
