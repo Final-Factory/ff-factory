@@ -118,7 +118,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, sameCardText, sameSubject, sharesSubject, startsAsReply, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
+import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, quotedCard, sameCardText, sameSubject, sharesSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
 import { allCards, approvalKey, cardReviewMode, copiesOf, flagHeld, flagKey, holding, openCards, questionKey, sameWait, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -1385,7 +1385,7 @@ export class Orchestrators {
   private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean } {
     const open = this.openFor(w);
     const had = (o: OpenFor, at: string) => (earlier ? o.since < Date.parse(at) : o.since <= Date.parse(at));
-    const said = heard.map((m) => ({ ...m, text: personPart(m.text).trim(), click: clicked(personPart(m.text)) }));
+    const said = heard.map((m) => ({ ...m, raw: m.text, text: personPart(m.text).trim(), click: clicked(personPart(m.text)) }));
     const typed = said.filter((m) => !m.click);
     const hits = new Map<string, { on: OpenFor; answer: string; asked: string; question?: number }>();
     for (const m of said) {
@@ -1415,21 +1415,18 @@ export class Orchestrators {
     const seen = open.filter((o) => msgs.some((m) => had(o, m.at)));
     if (!seen.length) return { stale: true };
     if (seen.length === 1) return { on: seen[0]! };
-    const about = (text: string): OpenFor | undefined => seen[whichAsked(text, seen.map((o) => o.asks)) ?? -1];
+    const cards = seen.map((o) => ({ asks: o.asks, kept: gatedOn(o.r ? { ...w, needsYou: o.r } : w) }));
+    const front = seen.findIndex((o) => !o.r || o.r === w.needsYou);
+    // The words quoted say which, never the rest of the message: "Yes to the map. Keep the old saves." is two answers.
+    const theirs = quoted.length ? words! : msgs.map((m) => m.text).join('\n');
     // A reply that quotes the card it is under says which by that quote.
-    const theirs = [...(quoted.length ? [words!] : []), msgs.map((m) => m.text).join('\n')];
-    const raw = heard.filter((m) => !clicked(personPart(m.text))).map((m) => m.text).join('\n');
-    const front = seen.find((o) => !o.r || o.r === w.needsYou);
-    const kept = (o: OpenFor) => gatedOn(o.r ? { ...w, needsYou: o.r } : w);
-    const on = theirs.map(about).find(Boolean) ?? about(raw);
-    if (on) return { on };
-    // Their words name none. A bare "yes" is to the one they were shown; a longer one too, unless only they decide that. The note is
-    // an orchestrator's reading: it may point at a question, never at one only a person decides, and never move a bare reply.
-    const read = about(note);
-    const bare = plainReply(theirs.at(-1)!);
-    const shown = front && (bare || (startsAsReply(theirs.at(-1)!) && !kept(front))) ? front : undefined;
-    if (shown && (!read || read === shown)) return { on: shown };
-    if (read && !bare && !kept(read)) return { on: read };
+    const under = quotedCard(msgs.map((m) => m.raw).join('\n'), cards);
+    if (under !== undefined) return { on: seen[under]! };
+    const named = whichAsked(theirs, cards, front);
+    // The note is an orchestrator's reading: another card named there makes it unclear, and alone it never picks one only they decide.
+    const read = whichAsked(note, cards, front);
+    if (named && (named.sure || !read?.named || read.at === named.at)) return { on: seen[named.at]! };
+    if (!named && read?.named && !cards[read.at]!.kept) return { on: seen[read.at]! };
     return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none and no worker was told: if their words do answer one, give a note for each and quote in words the sentence that names it, else ask them which; anything else a worker should know goes with message_agent` };
   }
 
@@ -4649,8 +4646,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     };
     if (note && mine.own && this.openFor(w).length) {
       const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier) : { stale: askedSince(w) === Infinity };
-      this.bring(w, to.on?.r);
+      // Read before the card moves to the front: an escalated error is held by the card there.
       flagWaits = !!to.on?.r && flagHeld(w);
+      this.bring(w, to.on?.r);
       if (to.answer) {
         note = to.answer;
         if (to.question) input.answers_question = to.question;
@@ -4738,7 +4736,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       // w11569: a design question waits for a person's own words too: their orchestrator's note adds to it.
       if (w.flag && !w.humanAsked) what.push(`the ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} stays open: a note outside ${owner.displayName}'s own turn answers nothing`);
-      else if (w.flag && flagWaits) what.push('its design question is still being checked and stays open');
+      else if (w.flag && flagWaits) what.push(`its ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} is still being checked and stays open`);
       else if (w.flag) {
         what.push(`answers the ${w.flag.kind === 'error' ? 'escalated error' : 'design question'} "${clip(w.flag.text, 120)}"`);
         w.flag = undefined;

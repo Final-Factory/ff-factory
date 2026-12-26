@@ -1150,25 +1150,67 @@ test('w11569: an answer that fails midway leaves the card in review, on no tab',
 });
 
 test('w11569: which of several open questions words are about', () => {
-  const q = (question: string, ...labels: string[]) => [{ question, options: labels.map((label) => ({ label })) }];
-  const lane = q('Which lane goes first where two belts merge?', 'The left lane first, as today', 'Both lanes in turn');
-  const mac = q('Delete the old player saves on the Mac?', 'Yes', 'No');
-  const pc = q('Delete the old player saves on the PC?', 'Yes', 'No');
-  const fix = q('Which one do I fix first?', 'The save menu', 'The belt tool');
+  const q = (kept: boolean, question: string, ...labels: string[]) => ({ kept, asks: [{ question, options: labels.map((label) => ({ label })) }] });
+  const lane = q(false, 'Which lane goes first where two belts merge?', 'The left lane first, as today', 'Both lanes in turn');
+  const map = q(false, 'Should the belt test cover the asteroid map too?', 'Yes', 'No');
+  const start = q(false, 'Should the tutorial start on the flat map?', 'Yes', 'No');
+  const mac = q(true, 'Delete the 40 old player saves on the Mac?', 'Yes', 'No');
+  const pc = q(true, 'Delete the 40 old player saves on the PC?', 'Yes', 'No');
+  const release = q(true, 'Release the new version to all players today?', 'Yes, release it now', 'No, wait');
+  const gpu = q(true, 'May I rent a second GPU machine for the test runs, about $40 a month?', 'Yes', 'No');
+  const fix = q(false, 'Which one do I fix first?', 'The save menu', 'The belt tool');
+  const copies = q(true, 'Delete the old copies?', 'Delete them', 'Keep them');
+  // The card shown is the first one.
   for (const [text, cards, want] of [
-    // One word in common names nothing.
-    ['Yes, that will save us time.', [lane, mac], undefined],
-    ['Yes, I tried it on my Mac and it looks right.', [lane, mac], undefined],
+    // About the one shown, or about nothing open: never the one behind that only a person decides.
+    ['Yes, that will save us time.', [lane, mac], 0],
+    ['Yes, I tried it on my Mac and it looks right.', [lane, mac], 0],
+    ['Yes, old players know that one.', [start, mac], undefined],
+    ['Yes, new players always start there.', [start, release], undefined],
+    ['Yes, we need it for the new version.', [map, release], undefined],
+    ['Yes, run that test on the second machine.', [map, gpu], undefined],
+    ['Yes, before we release the new version to players.', [map, release], undefined],
+    ['Yes for the tutorial, but do not release the new version yet.', [start, release], undefined],
+    ['Keep the old one for now.', [map, mac], undefined],
     ['Please also write the changelog entry in French.', [lane, mac], undefined],
+    ['Yes to the map.', [map, mac], 0],
     ['The save menu', [fix, mac], 0],
+    // It names the one behind.
     ['The left lane, please', [mac, lane], 1],
+    ['Yes, cover the asteroid map too.', [mac, map], 1],
     ['No, keep all of the old player saves please.', [lane, mac], 1],
+    ['Yes, delete the old player saves on the Mac.', [pc, mac], 1],
+    ['> Delete the 40 old player saves on the Mac?\n\nYes', [pc, mac], 1],
+    // Short answers to a shown one that only a person decides.
+    ['Yes, delete them', [mac, map], 0],
+    ['Yes, release it', [release, map], 0],
+    ['Go ahead', [mac, map], 0],
+    ['No, keep them', [mac, map], 0],
+    ['Keep them', [copies, map], 0],
+    ['The release one', [release, map], 0],
     ['Yes, delete the old player saves on the PC.', [pc, mac], 0],
     ['The PC ones can go.', [pc, mac], 0],
+    ['Yes', [mac, lane], 0],
+    // For another one, or for either.
+    ['Yes, delete them', [map, mac], undefined],
+    ['Keep them', [mac, copies], 1],
     ['Yes, delete the old player saves.', [pc, mac], undefined],
-    ['> Delete the old player saves on the Mac?\n\nYes', [pc, mac], 1],
-    ['Yes', [lane, mac], undefined],
-  ] as const) assert.equal(whichAsked(text, cards), want, text);
+    ['Yes, that will help us a lot this week.', [mac, map], undefined],
+  ] as const) assert.equal(whichAsked(text, cards, 0)?.at, want, text);
+});
+
+test('w11569: one message that answers two cards puts each part on its own', async (t) => {
+  const { x, note, open } = await both(t, false, SAVES, MAP);
+  await sayer(x)('Yes to the map. Keep the old player saves for now.');
+  // Read onto the wrong one, it answers none.
+  assert.match((await note('Yes, delete the 40 old player saves', { words: 'Yes to the map.' })).text, /2 open questions/);
+  assert.match((await note('Yes, cover the asteroid map too', { words: 'Yes to the map.' })).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['saves']);
+  assert.match((await note('Keep the old player saves for now', { words: 'Keep the old player saves for now.' })).text, /answers the \[needs you\] question/);
+  await until('the worker has both', () => {
+    if (x.agents.waker.pending(x.id)) x.agents.waker.fireEarly(x.id, 'test');
+    return /words: Yes, cover the asteroid map too\s[\s\S]*asteroid/.test(x.back()) && /words: Keep the old player saves for now\s[\s\S]*Delete the 40/.test(x.back());
+  });
 });
 
 test("w11569: a bare yes is to the card shown, and the orchestrator's note never moves it to one only a person decides", async (t) => {
@@ -1193,6 +1235,25 @@ test('w11569: a longer yes that names nothing does not answer a shown card only 
   await says('Yes please');
   assert.match((await note('Yes please')).text, /answers the \[needs you\] question/);
   assert.deepEqual(open(), ['asteroid']);
+});
+
+test('w11569: an answer to a card leaves an escalated error in review open', async (t) => {
+  const x = await asked(t);
+  await x.ask(MAP);
+  await decide(x, { outcome: 'pass' });
+  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  const w = x.w();
+  const at = new Date().toISOString();
+  // As escalateError leaves it: the error on the request, and a card of its own for it.
+  w.flag = { kind: 'error', text: 'The belt build failed 3 times: disk full. What should happen?', at, for: [{ userId: 'ben', displayName: 'Ben' }] };
+  w.status = 'question';
+  (x.o as unknown as { needsYou(w: WorkItem, c: object): void }).needsYou(w, { kind: 'question', key: `error:zz9:${at}`, question: w.flag.text, names: ['Ben'], worker: 'zz9' });
+  await until('its review is asked for', () => x.w().cardReview?.state === 'held' && !!x.w().cardReview!.sentAt && x.session(x.ben.id)!.status === 'idle');
+  await sayer(x)('Yes, cover the asteroid map too.');
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Yes, cover the asteroid map too.' });
+  assert.match(r.text, /escalated error is still being checked/);
+  assert.equal(x.w().flag?.kind, 'error');
+  assert.equal(x.w().status, 'question');
 });
 
 test('w11569: an answer to a card leaves a design question in review open', async (t) => {

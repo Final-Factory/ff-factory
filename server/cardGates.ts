@@ -369,44 +369,61 @@ export function sameSubject(quote: string, asks: readonly { question: string; op
 }
 
 type Asked = { question: string; options?: readonly { label: string }[] };
+/** An open card as `whichAsked` reads it: its own questions, and whether only a person decides it. */
+export interface OpenCard {
+  asks: readonly Asked[];
+  kept: boolean;
+}
 const bare = (s: string) => (plain(s).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
-const holds = (text: string, part: string) => ` ${text} `.includes(` ${part} `);
 /** Words that tell no question from another. */
 const SMALL = new Set("the a an and or but if so than then of to in on at by for from with as is are was were be been it its this that these those there here he she they them we us you your my our me i im ill id will would can could should may might must do does did has have had not no yes yeah ok okay please just too also all any some which what who when where why how one ones now".split(' '));
-const telling = (s: string) => new Set(bare(s).split(' ').filter((x) => x.length > 1 && !SMALL.has(x)).map((x) => (x.length > 3 ? x.replace(/s$/, '') : x)));
+const telling = (s: string) =>
+  new Set(bare(s).split(' ').filter((x) => x.length > 1 && !SMALL.has(x) && !REPLY.has(x)).map((x) => (x.length > 4 ? x.replace(/(ing|ed|es|s|e)$/, '') : x.length > 3 ? x.replace(/[se]$/, '') : x)));
+
+/** The one open card whose question a text quotes, if it quotes one. */
+export function quotedCard(text: string, cards: readonly OpenCard[]): number | undefined {
+  const said = ` ${bare(text)} `;
+  const at = cards.flatMap((c, i) => (c.asks.some((a) => bare(a.question).split(' ').length > 2 && said.includes(` ${bare(a.question.slice(0, 300))} `)) ? [i] : []));
+  return at.length === 1 ? at[0] : undefined;
+}
 
 /**
- * Which of several open questions a text is about, by its place in `cards`, each card's own questions (w11569). In this order: the
- * question it quotes, the answer it is word for word, the one it shares at least two words with. One shared word names nothing: "that
- * will save us time" is not about deleting saves. Two alike ("... on the PC?", "... on the Mac?") are told apart by the words only
- * one of them has. Undefined: none, or not clear which.
+ * Which of several open cards a typed text answers (w11569), `front` being the place of the one shown (-1: none they had). The shown
+ * one is what a reply is to, unless the text names another; `named` says it names the card, `sure` that no reading of it can differ.
+ * A card only a person decides is never picked from behind on some words in common ("new players always start there" is no yes to
+ * releasing the new version to players): only by its question quoted, its answer word for word, or a text that says three or more of
+ * its words and nothing else, none of them the shown one's when that is not one only a person decides. Undefined: not clear, so it answers none.
  */
-export function whichAsked(text: string, cards: readonly (readonly Asked[])[]): number | undefined {
-  const only = (hit: (c: readonly Asked[], i: number) => boolean) => {
-    const at = cards.flatMap((c, i) => (hit(c, i) ? [i] : []));
-    return at.length === 1 ? at[0] : undefined;
-  };
-  const said = bare(text);
-  const quoted = cards.map((c) => c.some((a) => bare(a.question).split(' ').length > 2 && holds(said, bare(a.question.slice(0, 300)))));
-  if (quoted.some(Boolean)) return only((_, i) => quoted[i]!);
-  const picked = only((c) => c.some((a) => a.options?.some((o) => !plainReply(o.label) && bare(o.label) === said)));
-  if (picked !== undefined) return picked;
+export function whichAsked(text: string, cards: readonly OpenCard[], front: number): { at: number; named: boolean; sure?: boolean } | undefined {
+  const quoted = quotedCard(text, cards);
+  if (quoted !== undefined) return { at: quoted, named: true, sure: true };
+  const shown = cards[front];
   const mine = telling(text);
-  const words = cards.map((c) => telling(c.flatMap((a) => [a.question, ...(a.options ?? []).map((o) => o.label)]).join('\n')));
-  const shared = words.map((q) => [...mine].filter((x) => q.has(x)));
-  const near = shared.map((s, i) => s.length >= Math.max(1, Math.min(2, words[i]!.size)));
-  if (near.filter(Boolean).length === 1) return near.indexOf(true);
-  // Of two that ask nearly the same, or that it is near to both: the one with a word of its own in it, when no other has one.
-  const alike = words.every((q, i) => words.every((p, j) => i === j || [...q].filter((x) => p.has(x)).length * 2 >= Math.min(p.size, q.size)));
-  if (!near.some(Boolean) && !alike) return undefined;
-  return only((_, i) => (near[i] || !near.some(Boolean)) && shared[i]!.some((x) => words.every((q, j) => j === i || !q.has(x))));
+  const picked = cards.flatMap((c, i) => (c.asks.some((a) => a.options?.some((o) => bare(o.label) === bare(text))) ? [i] : []));
+  // An answer only one of them has, word for word. A yes or a no is to the one shown, whichever offers it.
+  if (picked.length === 1 && !/^(yes|no|ok|okay)$/.test(bare(text))) return { at: picked[0]!, named: true, sure: true };
+  if (plainReply(text) || !mine.size) return shown && (plainReply(text) || (startsAsReply(text) && !shown.kept)) ? { at: front, named: false } : undefined;
+  if (picked.includes(front)) return { at: front, named: false };
+  const words = cards.map((c) => telling(c.asks.flatMap((a) => [a.question, ...(a.options ?? []).map((o) => o.label)]).join('\n')));
+  const shared = words.map((q) => [...mine].filter((x) => q.has(x)).length);
+  const here = shown ? shared[front]! : 0;
+  // Those whose words it says and nothing else: "Yes, delete them", "The asteroid one".
+  const all = cards.flatMap((_, i) => (shared[i] === mine.size ? [i] : []));
+  if (all.includes(front)) return all.length === 1 ? { at: front, named: true } : shown!.kept || all.some((i) => cards[i]!.kept) ? undefined : { at: front, named: false };
+  if (all.length) return all.length === 1 && (!cards[all[0]!]!.kept || (mine.size >= 3 && (!here || shown!.kept))) ? { at: all[0]!, named: true } : undefined;
+  // Others have words of their own in them: a card behind only when it has more of them than the shown one.
+  const more = cards.flatMap((_, i) => (i !== front && shared[i]! >= 2 && shared[i]! > here ? [i] : []));
+  if (more.length) return more.length === 1 && !cards[more[0]!]!.kept ? { at: more[0]!, named: true } : undefined;
+  if (!shown) return undefined;
+  if (here >= 2) return { at: front, named: true };
+  return !shown.kept && (here || startsAsReply(text)) ? { at: front, named: false } : undefined;
 }
 
 /** Whether a message begins as an answer to what was just shown: yes, no, or as you say. */
-export const startsAsReply = (text: string): boolean => /^\W*(yes|yeah|yep|no|nope|ok|okay|sure|agreed|go ahead|do it|fine)\b/i.test(plain(text));
+const startsAsReply = (text: string): boolean => /^\W*(yes|yeah|yep|no|nope|ok|okay|sure|agreed|go ahead|do it|fine)\b/i.test(plain(text));
 
 /** Small words a bare reply is made of: which one, yes or no, as you say. It names nothing, so it can only be about what was asked. */
-const REPLY = new Set("yes yeah yep no nope ok okay sure please thanks thank you the a it that this is as your my first second third fourth last former latter one option answer choice go with for i i'd i'll take pick choose recommend recommended recommendation agree agreed fine good fairer better best sounds do keep leave way they are both neither none and".split(' '));
+const REPLY = new Set("yes yeah yep no nope ok okay sure please thanks thank you the a it that this is as your my first second third fourth last former latter one option answer choice go with for i i'd i'll take pick choose recommend recommended recommendation agree agreed fine good fairer better best sounds do keep leave way they are both neither none and ahead them those".split(' '));
 /** Whether a message is only such a reply: "Yes please, do that for the trailer" is about a trailer. */
 export function plainReply(text: string): boolean {
   const words = plain(text).toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
