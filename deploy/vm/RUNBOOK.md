@@ -508,6 +508,7 @@ sudo fffctl cell list                                   # id, port, recorded sta
 sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health
 sudo fffctl cell logs ID --since 2026-12-25T22:40Z -n 500  # its journal, redacted, then the kernel's OOM kills in it (--oom: those alone)
 sudo fffctl cell create ID --port 7411 --name 'Light Tree' --public-url https://fff.tailedfcad.ts.net/p/ID
+sudo fffctl cell start ID [--memory-max 2G] [--check]   # start a stopped or failed cell as recorded; --check changes nothing
 sudo fffctl cell archive ID                             # stop and disable; the folder, account, key and port stay
 sudo fffctl cell apply                                  # act on data/cell-requests now (fff-cell-apply.path does it)
 journalctl -u fff-cell@ID -u fff-cell-apply --no-pager -n 100
@@ -516,8 +517,9 @@ journalctl -u fff-cell@ID -u fff-cell-apply --no-pager -n 100
 - `create` needs the hub's secret for the cell first (`/srv/fff/secrets/cells/ID`, 64 hex characters, which the hub
   writes). It is safe to run again: it repairs the account, folder, key and config and never wipes data. It refuses a
   port another cell or service uses, and a different port for an existing cell.
-- A cell that crashed 5 times in 10 minutes stays down: read its journal, fix the cause, then `fffctl cell create ID
-  --port N` again (it resets the failure and starts it).
+- A cell that crashed 5 times in 10 minutes stays down: read its journal, fix the cause, then `fffctl cell start ID`
+  (it resets the failure and starts it; an owner can ask their orchestrator for it instead, w11544). `fffctl cell create ID
+  --port N` also repairs its account, folders and key.
 - After a deploy the running cells restart one at a time (`journalctl -u fff-cell-rollout`). One that does not come back
   is reported to the dispatcher; the hub is not touched. A cell has no rollback of its own: it runs the hub's release.
 - A cell runs no agents yet. Its unit cannot execute anything under `/srv` or `/tmp`, so an agent it tries to start fails.

@@ -129,7 +129,14 @@ set -euo pipefail
 echo "$*" >>"$NODE_LOG"
 case "${1:-}" in
   server/h4FinalFactoryCell.ts)
-    if [ "${2:-}" = --join ]; then exit 0; fi
+    if [ "${2:-}" = --join-undo ]; then rm -rf "$3"/.h4-join-*; exit 0; fi
+    if [ "${2:-}" = --join ]; then
+      case "$3 $*" in
+        */.h4-dryrun.*/hub\ *--on-copy*) [ "${FAKE_JOIN_FAIL:-}" != copy ] || { echo "h4FinalFactoryCell: the cell's work.json cannot be read as JSON" >&2; exit 1; } ;;
+        *) [ "${FAKE_JOIN_FAIL:-}" != live ] || { mkdir -p "$3/.h4-join-x"; rm -f "$3/data/h4-final-factory-cell.md"; echo "fake join died" >&2; exit 1; } ;;
+      esac
+      exit 0
+    fi
     hub=$2 cell=$3
     copy=0
     for a in "$@"; do [ "$a" != --on-copy ] || copy=1; done
@@ -155,6 +162,10 @@ case "${1:-}" in
     jq '. + {split: true}' "$hub/config/config.json" >"$hub/config/.config.json.tmp"
     mv "$hub/config/.config.json.tmp" "$hub/config/config.json"
     printf 'split\n' >"$hub/data/h4-final-factory-cell.md"
+    ;;
+  server/h4Reports.ts)
+    [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
+    echo '{"toRestore": 3}'
     ;;
   server/vaultCli.ts)
     file=${*: -1}
@@ -373,6 +384,59 @@ echo "ok: the new cell is watched before and after the portal starts; the result
 st_out=$(h4 status) || fail "status failed: $st_out"
 printf '%s\n' "$st_out" | matches -F '"action": "apply"' || fail "status missing result: $st_out"
 echo "ok: status reports service states and last result"
+
+# rehearse-rollback (w11547): the join on copies while both portals run; nothing stops or changes.
+sum0=$(hub_sum)
+: >"$W/sc.log"
+: >"$W/node.log"
+out=$(h4 rehearse-rollback) || fail "rehearse-rollback failed: $out"
+matches -E -- "--join $W/srv/fff/.h4-dryrun\.[^ ]*/hub $W/srv/fff/.h4-dryrun\.[^ ]*/ff-cell --on-copy" "$W/node.log" || fail "rehearse-rollback did not join the copies: $(cat "$W/node.log")"
+! matches -F -- "--join $W/srv/fff " "$W/node.log" || fail "rehearse-rollback joined the live data"
+! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "rehearse-rollback touched a service: $(cat "$W/sc.log")"
+[ "$sum0" = "$(hub_sum)" ] || fail "rehearse-rollback changed the hub"
+! compgen -G "$W/srv/fff/.h4-dryrun.*" >/dev/null || fail "rehearse-rollback left its copies"
+if out=$(FAKE_JOIN_FAIL=copy h4 rehearse-rollback); then fail "rehearse-rollback passed though the join refused"; fi
+printf '%s\n' "$out" | matches -F "work.json cannot be read" || fail "rehearse-rollback does not say why: $out"
+echo "ok: rehearse-rollback joins copies, stops nothing, leaves nothing and says why when the join refuses"
+
+# check-reports and restore-reports (w11551): beside the running portals.
+: >"$W/sc.log"
+: >"$W/node.log"
+out=$(h4 check-reports) || fail "check-reports failed: $out"
+printf '%s\n' "$out" | matches -F '"toRestore": 3' || fail "check-reports prints no counts: $out"
+! matches -F -- --apply "$W/node.log" || fail "check-reports restored"
+for bad in 'check-reports x' 'restore-reports' 'restore-reports --by' 'restore-reports --by ben x'; do
+  # shellcheck disable=SC2086 # the words are the arguments
+  if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
+done
+for f in migrate-h4.mutating migrate-h4.request; do
+  touch "$W/srv/fff/data/$f"
+  if out=$(h4 restore-reports --by lothsahn); then fail "restore-reports ran beside $f"; fi
+  rm -f "$W/srv/fff/data/$f"
+done
+! matches -F -- --apply "$W/node.log" || fail "a refused restore-reports restored"
+out=$(h4 restore-reports --by lothsahn) || fail "restore-reports failed: $out"
+matches -F -- "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply" "$W/node.log" || fail "restore-reports did not restore: $(cat "$W/node.log")"
+printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-reports does not say who asked: $out"
+! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the reports commands touched a service: $(cat "$W/sc.log")"
+echo "ok: check-reports only counts; restore-reports needs a name, waits for no migration to be pending, and stops nothing"
+
+# A rollback whose join refuses on the copies stops nothing.
+h4 rollback --no-wait --by ben >/dev/null || fail "refused rollback: request failed"
+: >"$W/sc.log"
+if out=$(FAKE_JOIN_FAIL=copy h4 run-request); then fail "a rollback ran though its trial refused: $out"; fi
+! matches -E "^stop " "$W/sc.log" || fail "a refused rollback stopped a service: $(cat "$W/sc.log")"
+[ "$sum0" = "$(hub_sum)" ] && [ "$(res .ok)" = false ] || fail "a refused rollback changed the hub or did not say it failed"
+echo "ok: a rollback whose join would refuse stops and changes nothing"
+
+# The live join dies half way: the snapshot and the join's own journal put everything back.
+h4 rollback --no-wait --by ben >/dev/null || fail "died rollback: request failed"
+if out=$(FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
+no_unbound "$out" died-rollback
+matches -E -- "--join-undo $W/srv/fff --snapshot $W/srv/fff/.h4-undo\." "$W/node.log" || fail "the join was not told to undo what it did outside config/ and data/: $(cat "$W/node.log")"
+[ "$sum0" = "$(hub_sum)" ] || fail "a died rollback changed the hub"
+[ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] || fail "a died rollback left the portal down"
+echo "ok: a join that dies is taken back, inside and outside config/ and data/, and the portal starts again"
 
 # rollback --no-wait + run-request: --join, the cell archived, the portal back, the watchdog resumed.
 out=$(h4 rollback --no-wait --by ben) || fail "rollback --no-wait failed: $out"

@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { applyDetachedSetup, launchDetached, type DetachedSetup } from '../server/spawnThread.ts';
+import { ownGitEnvNow, setOwnGitEnv } from '../server/safeGit.ts';
 import { childStarts, type StartStreak } from './startStreak.ts';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
@@ -313,10 +314,14 @@ export function takeSignalPos(s: unknown, name: SignalName): SignalPos | undefin
 
 const CREDENTIAL_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN'] as const;
 
-/** The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. */
-export function credsOf(env: Record<string, string | undefined> | undefined): string {
+/**
+ * The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. `gitEnv`
+ * (w11548): its host's git is kept from the computer's logins; none leaves the hash as it was.
+ */
+export function credsOf(env: Record<string, string | undefined> | undefined, gitEnv?: Record<string, string | undefined>): string {
   const h = createHash('sha256');
   for (const k of CREDENTIAL_ENV) h.update(`${k}=${env?.[k] ?? ''};`);
+  if (gitEnv) h.update(`git=${JSON.stringify(gitEnv)};`);
   return h.digest('hex').slice(0, 32);
 }
 
@@ -399,6 +404,8 @@ export interface HostStart {
   info: SessionInfo;
   /** The transcript's last seq so far: the host numbers on from it. */
   seq: number;
+  /** w11548: what the host's own git starts with (server/safeGit.ts setOwnGitEnv), in a child daemon that lends no login. */
+  gitEnv?: Record<string, string | undefined>;
   spec: LaunchSpec;
   editorUp?: boolean;
   /**
@@ -768,7 +775,7 @@ export class HostedSession implements SessionHandle {
    */
   private otherThanHost(): string | undefined {
     const spec = this.deps.spec(true);
-    if (this.creds !== credsOf(spec.env)) return 'other credentials than its host started with (w1745)';
+    if (this.creds !== credsOf(spec.env, ownGitEnvNow())) return 'other credentials than its host started with (w1745)';
     const rec = readJson<HostRecord>(this.files.host);
     if (!rec) return undefined;
     if (rec.code !== LOADED_CODE) return `FF Factory code ${LOADED_CODE.slice(0, 7) || 'from a checkout'}, while its host runs ${rec.code === undefined ? 'code from before w2625' : rec.code.slice(0, 7) || 'a checkout'} (w2625)`;
@@ -877,8 +884,8 @@ export class HostedSession implements SessionHandle {
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
-    this.creds = credsOf(spec.env);
+    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+    this.creds = credsOf(spec.env, ownGitEnvNow());
     this.restaged = undefined;
     this.n = 0;
     this.savedOffset = 0;
@@ -900,7 +907,7 @@ export class HostedSession implements SessionHandle {
         { path: f.in, data: JSON.stringify(firstCmd) + '\n' },
       ],
     };
-    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
+    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, ...(ownGitEnvNow() ? { gitEnv: ownGitEnvNow() } : {}), spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
     // Tests that pass a custom launch expect the files on disk before launch runs; the daemon uses launchHost, which hands
     // `setup` to the spawn thread with the launch so no synchronous file call runs on the event loop (w11342).
     if (this.deps.launch) applyDetachedSetup(setup);
@@ -1721,9 +1728,9 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
  * (w5702), set for a locked run: whether its lock lets it write in `<root>/transcripts` (the whole folder, or its own
  * conversation's rules), so moving the transcripts there leaves it its own. Missing on a host older than w5702. `path`
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
- * folder. Missing on a host older than w5899.
+ * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.
@@ -1758,6 +1765,7 @@ export const holdsTranscripts = (lock: string[], transcripts?: string) => !!tran
 
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */
 export async function runHost(dir: string, start: HostStart): Promise<void> {
+  if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.

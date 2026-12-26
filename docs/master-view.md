@@ -404,6 +404,7 @@ so it asked a worker.
   - It refuses a project the person does not hold, with the same words as one that does not exist.
   - It allows at most 4 questions in flight per asker.
   - The wait lives in the portal process: a restart drops it.
+  - A question the cell could not take is kept and tried again, as a routed message is (w11553, below).
 - **Brief**: one line in the personal brief tells the orchestrator to answer these questions itself and never to file work
   or message a worker for them. The owner's brief cap moved to its measured 30,325 characters.
 
@@ -475,6 +476,19 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
   in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+- **A project with a cell is reached at its cell only (w11553, `server/keptSends.ts`).** The hub serves a project itself
+  only when its own record says `builtIn` (a legacy hub's Final Factory). The project's id decides nothing: after Final
+  Factory moved to a cell, a fallback on its id kept sending its messages to the hub's old chat.
+  - When the cell is down, times out or refuses, the sender is told "NOT delivered", why, and that the message is kept.
+    The hub tries it again every 30 s for 24 h (at most 20 per sender), across restarts, and a `[routed reply <id>]` or
+    `[project answer <id>]` line follows, or one saying it was never delivered.
+  - Before each retry the hub checks the person still holds the project, and asks the cell whether it has that id already.
+    A retry carries the message's first send time, so words older than the 10-minute proof arrive as unverified.
+  - Kept in `project-routes-kept.json` and `project-asks-kept.json`; the master's replies to a cell
+    (`master-replies-kept.json`) are kept for 16 minutes, which is how long the cell waits for one.
+  - On a portal-only hub a project chat from before the move stays readable. Its page shows a notice with a link to the
+    project, and its orchestrator is told the same (`shared/movedChat.ts`).
+  - Tests: `server/w11553CellRouting.test.ts`, `e2e/movedChat.spec.ts`.
 - **Project-to-master direct messaging (`message_master`, `shared/masterMessage.ts`, `server/masterMessage.ts`, w10694).**
   A person's project-cell orchestrator (or built-in hub project orchestrator) can message that same person's All projects
   (master) orchestrator directly instead of asking the user to copy-paste into the All projects chat. Following the

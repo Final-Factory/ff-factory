@@ -855,3 +855,16 @@ test('w11366: smallLeavingsMode and playerCacheMode are taken from machine.json 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('w11548: an enforced file never turns off the rules for the projects connected to a computer, and records what daemon.json says', () => {
+  const on = { childFenceMode: 'on', childGithubMode: 'on' };
+  for (const platform of ['win32', 'darwin', 'linux'] as const)
+    for (const said of [{}, { childFenceMode: 'warn', childGithubMode: 'warn' }]) {
+      const file: MachineConfig = { version: 1, id: 'm5', daemon: said, portal: {}, holds: {} };
+      const c = convergeDaemonConfig({ daemon: { id: 'm5', portalUrl: 'https://p', machineConfig: 'enforce', [workerFenceOf(platform).key]: workerFenceOf(platform).want, ...on }, id: 'm5', platform, read: read(file) });
+      assert.deepEqual([c.daemon.childFenceMode, c.daemon.childGithubMode], ['on', 'on']);
+      assert.match((c.kept ?? []).join(), /childFenceMode: daemon\.json "on" kept.*childGithubMode: daemon\.json "on" kept/);
+      const written = machineConfigAfter(c.base!, c.daemon).config.daemon;
+      assert.deepEqual([written.childFenceMode, written.childGithubMode], ['on', 'on']);
+    }
+});
