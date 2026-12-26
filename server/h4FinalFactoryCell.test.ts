@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkState } from './store.ts';
+import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { Vault } from './vault.ts';
 import { H4_REPORT, applyH4Split, h4CountsProblem, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -27,6 +28,7 @@ function makeFixture(hubRoot: string) {
 
   // H3 marker
   fs.writeFileSync(path.join(data, W8945_REPORT), '# w8945 done\n');
+  fs.writeFileSync(path.join(data, SCRUB_MARKER), '{"done":true}');
   fs.writeFileSync(path.join(data, 'claude-lending.json'), JSON.stringify({ choices: { ben: { wingman: true } } }, null, 2));
   fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ port: 8787, publicUrl: 'https://hub.example', repo: { url: '', basePath: path.join(hubRoot, 'base') }, providers: { ffbox: { enabled: true } } }, null, 2));
 
@@ -151,6 +153,9 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.deepEqual(ffStateAfter.delegations.map((d: any) => d.id), ['del-ff']);
       assert.equal(ffStateAfter.machines[0].ssh, undefined, 'ff machine records must strip ssh');
       assert.equal(ffStateAfter.machines[0].online, false);
+
+      // w11540: both sides know the secret scrub is done, so a new cell does not read every transcript again at its start.
+      for (const root of [hubRoot, ffRoot]) assert.equal(fs.readFileSync(path.join(root, 'data', SCRUB_MARKER), 'utf8'), '{"done":true}');
 
       // Compressed hub transcript (.jsonl.gz + .tail) stays on hub, not moved to ff cell
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-hub-w1.jsonl.gz')), true);

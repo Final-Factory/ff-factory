@@ -24,6 +24,10 @@
 #                           read-only: every check create makes before it changes anything (id, port, URL, memory, an
 #                           existing config.json's port), exit 1 with the first problem; on a port problem it names the
 #                           free port (w9964: fff-migrate-h4's dry run and pre-flight run it before the portal stops).
+#   fff-cell memory-for ID [--from-hub]
+#                           read-only: the memory cap (e.g. 2727M) for ID, from how many agent sessions its data holds
+#                           (--from-hub: the hub's, before a split) and what the VM has left beside the hub and the other
+#                           cells (w11540). create without --memory-max and restart-running raise a cell's cap to it.
 #   fff-cell free-port ID   read-only: ID's recorded port when it still passes the port check, else the lowest port in
 #                           7411-7499 no cell holds and nothing listens on (w9964).
 #   fff-cell list           one line per cell: id, port, state, unit, name.
@@ -84,15 +88,74 @@ id_problem() {
   esac
 }
 
+# The cap of a cell's portal (w11540). Measured 2026-12-25 on made data (docs/multi-project.md section 4.7): a cell peaks at
+# 317 MB empty, 817 MB with 8,872 sessions and 762-957 MB with 17,745; Final Factory's live one was killed at 1.5G. So 1G,
+# and CELL_MEM_PER_1000_MB for every 1,000 sessions on top: about three times the measured peak (the margin is a guess).
+# It never takes what the hub needs: CELL_HUB_RESERVE_MB is a little over the hub's highest recorded peak (4.1G, systemd's line of
+# 2026-12-26 00:36Z, which counts file cache too).
+CELL_MEM_BASE_MB=1024 CELL_MEM_MAX_MB=3072
+CELL_MEM_PER_1000_MB=${CELL_MEM_PER_1000_MB:-96}
+CELL_HUB_RESERVE_MB=${CELL_HUB_RESERVE_MB:-4352}
+
+# memory_room ID: the MB ID's cap may take: the VM's memory less the hub's reserve and every other active cell's cap.
+memory_room() {
+  local id=$1 rec other room
+  room=$(($(mem_mb MemTotal) - CELL_HUB_RESERVE_MB))
+  for rec in "$FFF_CELLS_ETC"/*/cell.json; do
+    [ -f "$rec" ] || continue
+    other=$(basename "$(dirname "$rec")")
+    if [ "$other" = "$id" ] || [ "$(rec_get "$other" state)" = archived ]; then continue; fi
+    room=$((room - $(cell_cap_mb "$other")))
+  done
+  echo "$room"
+}
+
+# memory_for ID [hub]: the cap for ID as <n>M. The sessions are counted by the data's own account (never root reading a file
+# a cell may replace), in 1 GB at most; data that cannot be read counts as none.
+memory_for() {
+  local id=$1 n want room
+  if [ "${2:-}" = hub ]; then
+    n=$(ulimit -v 1048576; as_fff jq -r '.sessions | length' "$DATA/state.json" 2>/dev/null) || n=0
+  elif [ -d "$PROJECTS/$id" ]; then
+    n=$(ulimit -v 1048576; as_cell "$id" jq -r '.sessions | length' "$PROJECTS/$id/data/state.json" 2>/dev/null) || n=0
+  else
+    n=0
+  fi
+  [[ $n =~ ^[0-9]{1,7}$ ]] || n=0
+  want=$((CELL_MEM_BASE_MB + CELL_MEM_PER_1000_MB * n / 1000))
+  room=$(memory_room "$id")
+  [ "$want" -le "$room" ] || want=$room
+  [ "$want" -le "$CELL_MEM_MAX_MB" ] || want=$CELL_MEM_MAX_MB
+  # The first 1G is every cell's, as fff-cell@.service gives it.
+  [ "$want" -ge "$CELL_MEM_BASE_MB" ] || want=$CELL_MEM_BASE_MB
+  echo "${want}M"
+}
+
+# memory_room_problem ID SIZE: why SIZE, asked for by hand, would take memory the hub or another cell needs, or nothing.
+memory_room_problem() {
+  local mb room
+  mb=$(size_mb "$2")
+  [ "$mb" -gt "$CELL_MEM_BASE_MB" ] || return 0
+  room=$(memory_room "$1")
+  [ "$mb" -gt "$room" ] || return 0
+  [ "$room" -ge "$CELL_MEM_BASE_MB" ] || room=$CELL_MEM_BASE_MB
+  echo "memoryMax $2 is more than this VM can give $1: at most ${room}M beside the hub ($CELL_HUB_RESERVE_MB MB) and the other cells"
+}
+
+# memory_raise ID: the cap to record for ID when none is asked for: the recorded one, or memory_for's when that is higher.
+# Prints nothing while the unit's own 1G is enough and nothing is recorded.
+memory_raise() {
+  local have want
+  have=$(rec_get "$1" memoryMax)
+  want=$(memory_for "$1")
+  if [ "$(size_mb "$want")" -gt "$(cell_cap_mb "$1")" ]; then echo "$want"; else echo "$have"; fi
+}
+
 # memory_max_problem SIZE: why SIZE cannot be MemoryMax= (256M to 3G), or nothing.
 memory_max_problem() {
   local s=$1 mb
   if ! [[ $s =~ ^[0-9]+(\.[0-9]+)?[MG]$ ]]; then echo "memoryMax must match <number>[M|G] (e.g. 1.5G or 768M)"; return; fi
-  mb=$(awk -v s="$s" 'BEGIN {
-    u = substr(s, length(s), 1);
-    n = substr(s, 1, length(s) - 1) + 0;
-    printf "%d", (u == "G" ? n * 1024 : n);
-  }')
+  mb=$(size_mb "$s")
   if [ "$mb" -lt 256 ] || [ "$mb" -gt 3072 ]; then echo "memoryMax $s is out of range (256M to 3G)"; return; fi
 }
 
@@ -458,17 +521,6 @@ record() {
 rec_get() { jq -r ".$2 // empty" "$FFF_CELLS_ETC/$1/cell.json" 2>/dev/null || true; }
 
 cell_health() { curl -fsS -m 5 "http://127.0.0.1:$1/api/health" >/dev/null 2>&1; }
-# cell_why ID: why the cell's unit stopped, for its answer and the admin's page: the last line its journal holds this boot
-# that is not systemd's routine (starting, stopping, restart counts), cut to 200 characters; empty when there is none.
-cell_why() {
-  local lines line
-  lines=$(journalctl -u "fff-cell@$1.service" -b --no-pager -o cat -n 80 2>/dev/null |
-    grep -Ev '^(Started|Starting|Stopped|Stopping|Consumed) |Scheduled restart job|Start request repeated too quickly|^fff-cell@.*: (Deactivated successfully|Failed with result|Main process exited)|Failed to start fff-cell@|^Node\.js v|^[[:space:]]+at |^[[:space:]]*[{}^]?[[:space:]]*$' || true)
-  # An error's own line (Node's "Error: EACCES ...", systemd's "Failed at step CHDIR ...") before the last line of all.
-  line=$(printf '%s\n' "$lines" | grep -E 'Error|error|ERR_|EACCES|EPERM|ENOENT|denied|Failed at step|status=' | tail -n 1)
-  [ -n "$line" ] || line=$(printf '%s\n' "$lines" | tail -n 1)
-  printf '%s' "$line" | tr -d '\000-\037' | cut -c 1-200
-}
 # health_problem ID PORT: what wait_health found wrong, for die.
 health_problem() {
   local why
@@ -528,10 +580,12 @@ cmd_create() {
   p=$(port_problem "$id" "$port")
   [ -z "$p" ] || die "$p"
   [ -z "$url" ] || url_ok "$url" "$id" || die "--public-url is exactly http(s)://host[:port]/p/$id"
-  if [ -z "$mem" ]; then mem=$(rec_get "$id" memoryMax); fi
   if [ -n "$mem" ]; then
     p=$(memory_max_problem "$mem")
+    [ -n "$p" ] || p=$(memory_room_problem "$id" "$mem")
     [ -z "$p" ] || die "$p"
+  else
+    mem=$(memory_raise "$id")
   fi
   name=$(clean_name "$name")
   [ -n "$name" ] || name=$id
@@ -610,10 +664,12 @@ cmd_check() {
     die "$p (none of $PORT_MIN-$PORT_MAX is free)"
   fi
   [ -z "$url" ] || url_ok "$url" "$id" || die "--public-url is exactly http(s)://host[:port]/p/$id (got $url)"
-  [ -n "$mem" ] || mem=$(rec_get "$id" memoryMax)
   if [ -n "$mem" ]; then
     p=$(memory_max_problem "$mem")
+    [ -n "$p" ] || p=$(memory_room_problem "$id" "$mem")
     [ -z "$p" ] || die "$p"
+  else
+    mem=$(rec_get "$id" memoryMax)
   fi
   cfg=$PROJECTS/$id/config/config.json
   if [ -e "$cfg" ]; then
@@ -632,6 +688,8 @@ cmd_archive() {
   take_lock
   out=$(sc disable --now "fff-cell@$id.service" 2>&1) || die "could not stop fff-cell@$id.service: ${out##*$'\n'}"
   agents_down "$id"
+  # The watchdog restarts only a cell it has seen hold (fff-watchdog wd_cell): one brought back later proves itself again.
+  rm -f "$FFF_CELLS_ETC/$id/seen-running"
   record "$id" "$(rec_get "$id" port)" "$(rec_get "$id" name)" archived "$(rec_get "$id" memoryMax)"
   log "cell $id archived: its unit and its agents' socket, agents and views are stopped and disabled; $PROJECTS/$id, the accounts fff-$id and fff-$id-agent and its key stay"
 }
@@ -762,7 +820,7 @@ cmd_apply() {
 }
 
 cmd_restart_running() {
-  local u id port failed=()
+  local u id port mem failed=()
   take_lock
   while read -r u; do
     [ -n "$u" ] || continue
@@ -771,6 +829,15 @@ cmd_restart_running() {
     port=$(rec_get "$id" port)
     # Its agents' units from this release's template (and their account, views and socket, for a cell made before S2c).
     if ! (agents_up "$id"); then failed+=("$id (its agents' units: fffctl cell create $id repairs them)"); fi
+    # Its data grew: its cap is raised (never lowered) before the restart that applies it (w11540).
+    mem=$(memory_raise "$id")
+    if [ -n "$port" ] && [ -n "$mem" ] && [ "$mem" != "$(rec_get "$id" memoryMax)" ]; then
+      if (memory_dropin "$id" "$mem" >/dev/null && record "$id" "$port" "$(rec_get "$id" name)" active "$mem"); then
+        log "cell $id: its memory cap is now $mem"
+      else
+        warn "cell $id: could not raise its memory cap to $mem"
+      fi
+    fi
     log "cell $id: restarting it onto the current release"
     if ! sc try-restart "$u"; then failed+=("$id (the restart failed)"); continue; fi
     if [ -z "$port" ] || ! wait_health "$id" "$port"; then failed+=("$id (no /api/health within $CELL_HEALTH_WAIT_SEC s)"); continue; fi
@@ -794,6 +861,11 @@ case "${1:-help}" in
     p=$(free_port "$2")
     [ -n "$p" ] || die "no free port in $PORT_MIN-$PORT_MAX"
     echo "$p"
+    ;;
+  memory-for)
+    [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --from-hub ]; } || die "fff-cell memory-for ID [--from-hub]"
+    [ -z "$(id_problem "$2")" ] || die "$(id_problem "$2")"
+    memory_for "$2" "$([ $# -eq 2 ] || echo hub)"
     ;;
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;

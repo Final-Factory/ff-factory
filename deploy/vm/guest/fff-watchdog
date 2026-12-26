@@ -12,6 +12,12 @@
 # again. Not while the VM shuts down, nor while a unit is starting or stopping or has a job queued, nor while
 # $RUN/watchdog.pause exists (fffctl watchdog pause; gone at the next boot). The portal is left alone while it is held until
 # the next boot (fffctl prepare-shutdown, the host's nightly restart).
+#
+# The project cells too (w11540, wd_cell), by gentler rules: a cell whose unit failed, or that has not answered /api/health
+# for CELL_MISS_SEC, is restarted after a back-off that doubles from CELL_BACKOFF_SEC to CELL_BACKOFF_MAX_SEC and then goes
+# on at that pace; only while the VM has the cell's whole memory cap free, so a retry never takes the hub's memory; and only
+# a cell that has once held WATCHDOG_HEALTHY_SEC ($FFF_CELLS_ETC/<id>/seen-running): a new one that never held is reported
+# and left to a person. The portal tells the owners (server/cellDownAlert.ts), with the cause this file gives.
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh
 . "${FFF_LIB:-/usr/local/lib/fff}/lib.sh"
@@ -58,6 +64,10 @@ wd_busy() {
   sc list-jobs --no-legend 2>/dev/null | matches -E '(shutdown|poweroff|reboot|halt|kexec)\.target|systemd-(poweroff|reboot|halt|kexec)' && return 0
   return 1
 }
+
+CELL_BACKOFF_SEC=${CELL_BACKOFF_SEC:-120}
+CELL_BACKOFF_MAX_SEC=${CELL_BACKOFF_MAX_SEC:-3600}
+CELL_MISS_SEC=${CELL_MISS_SEC:-300}
 
 EVENTS=$WD_DIR/events.new
 ROWS=$WD_DIR/rows.new
@@ -165,6 +175,79 @@ wd_unit() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "${active:-unknown}" "${ufs:-unknown}" "$st" "$attempts" "$next_iso" >>"$ROWS"
 }
 
+# wd_cell ID: look at one project cell, restart it when that is due and safe, add its row (with why it is down).
+wd_cell() {
+  local id=$1 u=fff-cell@$1.service f seen=$FFF_CELLS_ETC/$1/seen-running port active result ufs st=ok why="" act=0 due free cap
+  local attempts=0 next_at=0 healthy_since=0 down_since=0 miss_since=0 delay ok_now next_iso=""
+  f=$WD_DIR/$u.json
+  PROPS=$(sc show -p ActiveState -p Result -p UnitFileState "$u" 2>/dev/null || true)
+  active=$(prop ActiveState); result=$(prop Result); ufs=$(prop UnitFileState)
+  port=$(jq -r '.port // empty' "$FFF_CELLS_ETC/$id/cell.json" 2>/dev/null || true)
+  if [ -f "$f" ]; then
+    read -r attempts next_at healthy_since down_since miss_since < <(jq -r '[.attempts // 0, .nextAt // 0, .healthySince // 0, .downSince // 0, .missSince // 0] | @tsv' "$f" 2>/dev/null || echo "0 0 0 0 0")
+  fi
+  if [ -e "$PAUSE" ]; then
+    st=paused
+  elif [ -e "$HOLD" ]; then
+    st=held
+  elif [ "$active" = active ]; then
+    if [[ $port =~ ^[0-9]+$ ]] && "${FFF_CURL:-curl}" -fsS -m 5 "http://127.0.0.1:$port/api/health" >/dev/null 2>&1; then
+      down_since=0; miss_since=0
+      [ "$healthy_since" != 0 ] || healthy_since=$NOW
+      if [ $((NOW - healthy_since)) -ge "$WATCHDOG_HEALTHY_SEC" ]; then
+        attempts=0; next_at=0
+        [ -e "$seen" ] || : >"$seen"
+      fi
+    else
+      healthy_since=0
+      [ "$miss_since" != 0 ] || miss_since=$NOW
+      [ "$down_since" != 0 ] || down_since=$NOW
+      # Just started, or one slow answer: not down yet.
+      if [ $((NOW - miss_since)) -ge "$CELL_MISS_SEC" ]; then act=1; due=$next_at; why="running, but it has not answered since $(iso "$miss_since")"; fi
+    fi
+  elif [ "$active" = failed ] || [ "$active" = inactive ]; then
+    healthy_since=0; miss_since=0
+    # Disabled: a person stopped it on purpose (or made it with --no-start), so it is not down.
+    if [ "$active" = inactive ] && ! enable_state_ok "$ufs"; then
+      st=held; down_since=0
+    else
+      [ "$down_since" != 0 ] || down_since=$NOW
+      act=1; due=$((down_since + CELL_BACKOFF_SEC)); [ "$next_at" -le "$due" ] || due=$next_at
+      why=$(cell_cause "$id" "$result")
+    fi
+  fi
+  if [ "$act" = 1 ] && [ -n "$(sc list-jobs --no-legend 2>/dev/null | awk '{print $2}' | grep -xF "$u" || true)" ]; then act=0; fi
+  if [ "$act" = 1 ]; then
+    st=backoff
+    cap=$(cell_cap_mb "$id")
+    free=$(mem_mb MemAvailable)
+    if [ ! -e "$seen" ]; then
+      st=gave-up
+      why="$why. It never ran for $((WATCHDOG_HEALTHY_SEC / 60)) minutes here, so it is not started by itself"
+    elif [ "$NOW" -ge "$due" ] && [ "$active" != active ] && [ "${free:-0}" -lt "$cap" ]; then
+      next_at=0
+      why="$why. Its restart waits for memory: $free MB is free and its cap is $cap MB"
+    elif [ "$NOW" -ge "$due" ]; then
+      attempts=$((attempts + 1))
+      delay=$CELL_BACKOFF_MAX_SEC
+      if [ "$attempts" -le 10 ] && [ $((CELL_BACKOFF_SEC * (1 << attempts))) -lt "$delay" ]; then delay=$((CELL_BACKOFF_SEC * (1 << attempts))); fi
+      next_at=$((NOW + delay))
+      miss_since=0
+      sc reset-failed "$u" >/dev/null 2>&1 || true
+      # Its start takes a while: never waited for here (the hub is looked after in this same pass).
+      if sc restart --no-block "$u" >/dev/null 2>&1; then ok_now=true; else ok_now=false; fi
+      wd_log "restarted $u (restart $attempts, the next not before $delay s): $why$([ "$ok_now" = true ] || echo '; the restart itself failed')"
+      wd_event "$u" restart "$(tr -d '\000-\037' <<<"$why")" "$attempts" "$ok_now"
+    else
+      next_at=$due
+    fi
+  fi
+  jq -nc --argjson a "$attempts" --argjson n "$next_at" --argjson h "$healthy_since" --argjson d "$down_since" --argjson m "$miss_since" \
+    '{attempts: $a, nextAt: $n, healthySince: $h, downSince: $d, missSince: $m}' >"$f.new" && mv -f "$f.new" "$f"
+  if [ "$st" = backoff ] && [ "$next_at" -gt 0 ]; then next_iso=$(iso "$next_at"); fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "${active:-unknown}" "${ufs:-unknown}" "$st" "$attempts" "$next_iso" "$(tr -d '\000-\037' <<<"$why" | cut -c 1-300)" >>"$ROWS"
+}
+
 # wd_publish: $DATA/unit-watchdog.json, for fffctl status and the portal: every unit's state and the last 50 events.
 wd_publish() {
   local prev='[]' events json
@@ -172,7 +255,7 @@ wd_publish() {
   events=$(jq -cs --argjson prev "$prev" '($prev + .) | .[-50:]' "$EVENTS")
   json=$(jq -n --arg rows "$(cat "$ROWS")" --argjson events "$events" --arg now "$(iso "$NOW")" --arg host "$(hostname -s)" '
     {schema: 1, updatedAt: $now, host: $host,
-     units: ($rows | split("\n") | map(select(length > 0) | split("\t") | {unit: .[0], active: .[1], enabled: .[2], state: .[3], attempts: (.[4] | tonumber), nextTryAt: (.[5] // "")})),
+     units: ($rows | split("\n") | map(select(length > 0) | split("\t") | {unit: .[0], active: .[1], enabled: .[2], state: .[3], attempts: (.[4] | tonumber), nextTryAt: (.[5] // "")} + (if (.[6] // "") != "" then {why: .[6]} else {} end))),
      events: $events}')
   # Only when something changed, and at least every 2 minutes (the portal reads a silent file as a stopped watchdog).
   if [ -f "$WD_FILE" ] && [ "$(jq -S 'del(.updatedAt)' "$WD_FILE" 2>/dev/null)" = "$(jq -S 'del(.updatedAt)' <<<"$json")" ] &&
@@ -183,9 +266,15 @@ wd_publish() {
 }
 
 main() {
-  local u
+  local u rec
   if wd_busy; then return 0; fi
   for u in "${FFF_CRITICAL_UNITS[@]}"; do wd_unit "$u"; done
+  # A cell never ends the pass: the hub's own units above are done, and the file is still written.
+  for rec in "$FFF_CELLS_ETC"/*/cell.json; do
+    [ -f "$rec" ] && [ "$(jq -r '.state // empty' "$rec" 2>/dev/null)" = active ] || continue
+    u=$(basename "$(dirname "$rec")")
+    wd_cell "$u" || wd_log "could not look at cell $u"
+  done
   wd_publish
 }
 main

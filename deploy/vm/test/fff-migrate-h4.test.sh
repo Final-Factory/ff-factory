@@ -12,6 +12,8 @@
 #       too: errexit deep in a function (w9964's "started: unbound variable"), a half-done split, a port taken mid-run,
 #       a sha256 mismatch, a portal that never answers.
 #  6.   an earlier try's hub secret is reused; a bad one fails the checks.
+#  5c.  the watch over the new cell (w11540): one that restarts, is killed for memory, nears its cap or stops answering
+#       is undone before the portal starts; after that it is reported and nothing is put back.
 #  7.   rollback, status, and fff-cell check / free-port themselves.
 set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
@@ -57,7 +59,19 @@ case "$cmd" in
     fi
     rm -f "$UNITS/$1" ;;
   start) [ "${1:-}" = --no-block ] && shift; touch "$UNITS/$1" ;;
-  show) unit=${*: -1}; if [ -f "$UNITS/$unit" ]; then echo active; else echo inactive; fi ;;
+  show)
+    unit=${*: -1} up=inactive
+    [ ! -f "$UNITS/$unit" ] || up=active
+    # $FAKE_CELL_RESTARTS: systemd restarted the cell that often; with $FAKE_CELL_LATE only once the portal is back.
+    n=${FAKE_CELL_RESTARTS:-0}
+    [ -z "${FAKE_CELL_LATE:-}" ] || [ -f "$UNITS/fff-portal.service" ] || n=0
+    case "$*" in
+      *NRestarts*) echo "$n" ;;
+      *MainPID*) echo 4242 ;;
+      *ControlGroup*) echo "/$unit" ;;
+      *"-p Result"*) echo success ;;
+      *) echo "$up" ;;
+    esac ;;
 esac
 EOF
 
@@ -74,6 +88,11 @@ EOF
 cat >"$tmp/bin/fake-curl" <<'EOF'
 #!/usr/bin/env bash
 [ -z "${FAKE_CURL_DOWN:-}" ] || exit 7
+# $FAKE_CELL_SILENT N: the cell (7412) answers N times, then never.
+if [ -n "${FAKE_CELL_SILENT:-}" ] && [[ $* == *:7412/* ]]; then
+  echo x >>"$UNITS/../cell-asked"
+  [ "$(wc -l <"$UNITS/../cell-asked")" -le "$FAKE_CELL_SILENT" ] || exit 7
+fi
 printf '{"ok":true,"sha":"abc1234"}\n'
 EOF
 
@@ -152,7 +171,7 @@ cat >"$tmp/bin/fake-fff-cell" <<EOF
 set -euo pipefail
 echo "\$*" >>"\$CELL_LOG"
 case "\$1" in
-  check | free-port) exec bash "$REAL_CELL" "\$@" ;;
+  check | free-port | memory-for) exec bash "$REAL_CELL" "\$@" ;;
   create)
     id=\$2 port=""
     shift 2
@@ -169,7 +188,7 @@ case "\$1" in
     ;;
 esac
 EOF
-chmod +x "$tmp/bin/"*
+find "$tmp/bin" -type f -exec chmod +x {} + # not through the link to tar
 printf 'dummy-vault-key\n' >"$tmp/vault.key"
 
 # world NAME: a fresh hub (FFF_ROOT, /etc/fff/cells with cell legal on 7411, run dir, remote home, logs). Sets W.
@@ -199,6 +218,17 @@ world() {
   chmod +x "$W/lib/"*
   printf 'FFF_ROOT=%q\nFFF_USER=%q\nFFF_PORT=7410\nBACKUP_SSH_TARGET=%s\n' "$r" "$(id -un)" "${2:-}" >"$W/fff.conf"
   touch "$W/units/fff-portal.service"
+  # The VM's memory, and the cell's own cgroup: 500 MB in use of a cap of 1,024.
+  printf 'MemTotal: 8000000 kB\nMemAvailable: 6000000 kB\n' >"$W/meminfo"
+  mkdir -p "$W/cgroup/fff-cell@final-factory.service"
+  cell_memory 500 0
+}
+# cell_memory MB KILLS: what the cell's cgroup reads.
+cell_memory() {
+  local d=$W/cgroup/fff-cell@final-factory.service
+  printf 'anon %s\nfile 1048576\n' "$(($1 * 1048576))" >"$d/memory.stat"
+  echo $((1024 * 1048576)) >"$d/memory.max"
+  printf 'oom 0\noom_kill %s\n' "$2" >"$d/memory.events"
 }
 
 # h4 ARGS...: fff-migrate-h4 in world $W.
@@ -206,6 +236,7 @@ h4() {
   FFF_TEST_NOROOT=1 FFF_LIB=$W/lib FFF_CONF=$W/fff.conf FFF_VAULT_KEY=$tmp/vault.key FFF_CELLS_ETC=$W/etc \
     FFF_RUN_DIR=$W/run FFF_SYSTEMCTL=$tmp/bin/fake-systemctl FFF_CURL=$tmp/bin/fake-curl FFF_SYSTEMD_RUN=$tmp/bin/fake-systemd-run SR_LOG=$W/sr.log \
     FFF_OPS_SSH_WRAPPER=${SSH_WRAPPER:-$tmp/bin/fake-ops-ssh} FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=2 \
+    FFF_H4_WATCH_SEC=1 FFF_H4_WATCH_AFTER_SEC=1 FFF_H4_WATCH_STEP_SEC=1 FFF_H4_WATCH_MISS_SEC=2 FFF_MEMINFO=$W/meminfo FFF_CGROUP_ROOT=$W/cgroup \
     FFF_H4_LEGACY_SCRATCH=$W/legacy-var-tmp \
     UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
     REMOTE=$W/remote CELLS_ETC=$W/etc CELL_ROOT_BASE=$W/srv/fff/projects \
@@ -334,6 +365,10 @@ mkdir -p "$W/restore"
 { cmp -s "$W/restore/data/ff-only.json" "$before/data/ff-only.json" && cmp -s "$W/restore/config/config.json" "$before/config/config.json"; } ||
   fail "restore differs from the hub before the split"
 echo "ok: two-pass apply: part 0 while the portal runs, part 1 only what changed at the stop, both restore exactly; downtime $(res .downtimeSec)s recorded"
+
+[ "$(res '.cellWatch | "\(.peakMb) \(.capMb) \(.restarts)"')" = "500 1024 0" ] || fail "the result lacks the watch's numbers: $(res .cellWatch)"
+grep -q "^create final-factory .*--memory-max [0-9]*M " "$W/cell.log" || fail "the cell was not made with a cap from memory-for: $(cat "$W/cell.log")"
+echo "ok: the new cell is watched before and after the portal starts; the result has its memory and restarts"
 
 st_out=$(h4 status) || fail "status failed: $st_out"
 printf '%s\n' "$st_out" | matches -F '"action": "apply"' || fail "status missing result: $st_out"
@@ -520,6 +555,42 @@ out=$(after_stop timeout killed KILL) || fail "after-stop failed: $out"
 { res .error | matches -F "the portal is HELD" && res .error | matches -F ".h4-undo."; } || fail "kill-mid-split result: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
 echo "ok: a SIGKILL mid-split: after-stop keeps the portal held, resumes the watchdog and names the undo snapshot"
 
+# ---- 5c. the watch over the new cell (w11540) ----
+# expect_watch_undone NAME WORDS [ENV...]: the cell does not hold before the portal starts: undone, the cause in the result.
+expect_watch_undone() {
+  local name=$1 words=$2 sum0 out
+  shift 2
+  world "watch-$name"
+  [ "$name" != oom ] || cell_memory 500 1
+  [ "$name" != near-cap ] || cell_memory 940 0
+  h4 apply --no-wait --backup-target biscuit --by ben >/dev/null
+  sum0=$(hub_sum)
+  if out=$(for kv in "$@"; do export "${kv?}"; done; h4 run-request); then fail "watch $name: run-request succeeded: $out"; fi
+  no_unbound "$out" "watch $name"
+  { [ "$(res .stage)" = start-cell ] && [ "$(res .hubRestored)" = yes ]; } || fail "watch $name: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
+  res .error | matches -F "$words" || fail "watch $name: the cause is missing: $(res .error)"
+  [ "$sum0" = "$(hub_sum)" ] || fail "watch $name: the hub was not put back"
+  { [ -f "$W/units/fff-portal.service" ] && [ ! -f "$W/units/fff-cell@final-factory.service" ]; } || fail "watch $name: portal or cell state"
+  echo "ok: watch: a cell that does not hold ($name) is undone before the portal starts, with the cause"
+}
+expect_watch_undone restarts "it stopped and was restarted 1 time(s)" FAKE_CELL_RESTARTS=1
+expect_watch_undone oom "it ran out of memory: 1 process(es) killed at its cap of 1024 MB"
+expect_watch_undone near-cap "it uses 940 MB of its cap of 1024 MB"
+expect_watch_undone silent "it has not answered /api/health for" FAKE_CELL_SILENT=1
+
+# It fails once the portal is back: the hub has new data, so nothing is put back; the snapshot is kept and named.
+world watch-late
+h4 apply --no-wait --backup-target biscuit --by ben >/dev/null
+if out=$(FAKE_CELL_RESTARTS=2 FAKE_CELL_LATE=1 h4 run-request); then fail "watch late: run-request succeeded: $out"; fi
+no_unbound "$out" "watch late"
+{ [ "$(res .ok)" = false ] && [ "$(res .stage)" = watch-cell ] && [ "$(res .hubRestored)" = no ] && [ "$(res .portal)" = running ]; } ||
+  fail "watch late: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
+res .error | matches -F "restarted 2 time(s)" || fail "watch late: the cause is missing: $(res .error)"
+[ -d "$(res .undoSnapshot)" ] || fail "watch late: the undo snapshot is not kept: $(res .undoSnapshot)"
+{ [ -f "$W/srv/fff/data/h4-final-factory-cell.md" ] && [ -f "$W/units/fff-portal.service" ]; } || fail "watch late: the hub was put back or is stopped"
+{ [ ! -e "$W/run/watchdog.pause" ] && [ ! -e "$W/run/portal.hold" ]; } || fail "watch late: paused or held"
+echo "ok: watch: a cell that fails after the portal is back is reported; the hub keeps its data and the snapshot is kept"
+
 # ---- 6. the hub secret ----
 world secret-reused
 mkdir -p "$W/srv/fff/secrets/cells"
@@ -541,7 +612,7 @@ echo "ok: an earlier try's hub secret is reused unchanged; a bad one fails the c
 # ---- 7. fff-cell check and free-port, the real script ----
 world cellcmd
 cell() {
-  FFF_TEST_NOROOT=1 FFF_LIB=$W/lib FFF_CONF=$W/fff.conf FFF_CELLS_ETC=$W/etc FFF_SYSTEMCTL=$tmp/bin/fake-systemctl \
+  FFF_TEST_NOROOT=1 FFF_LIB=$W/lib FFF_CONF=$W/fff.conf FFF_CELLS_ETC=$W/etc FFF_SYSTEMCTL=$tmp/bin/fake-systemctl FFF_MEMINFO=$W/meminfo \
     FFF_PATH_PREFIX=$tmp/bin UNITS=$W/units SC_LOG=$W/sc.log bash "$REAL_CELL" "$@" 2>&1
 }
 [ "$(cell free-port final-factory)" = 7412 ] || fail "free-port: $(cell free-port final-factory)"
@@ -554,9 +625,17 @@ printf '{"id":"final-factory","port":7420,"state":"archived"}\n' >"$W/etc/final-
 cell check final-factory --port 7420 --public-url https://fff.example.ts.net/p/final-factory --memory-max 1.5G >/dev/null || fail "check refused the cell's own port"
 if out=$(cell check final-factory --port 7410); then fail "check accepted the hub's port"; fi
 printf '%s\n' "$out" | matches -F "is not in 7411-7499" || fail "hub port: $out"
+if out=$(cell check final-factory --port 7420 --memory-max 3500M); then fail "check accepted a cap the VM has no room for"; fi
 if out=$(cell check final-factory --port 7420 --memory-max 9G); then fail "check accepted 9G"; fi
 mkdir -p "$W/srv/fff/projects/final-factory/config"
 printf '{"port":7430}\n' >"$W/srv/fff/projects/final-factory/config/config.json"
 if out=$(cell check final-factory --port 7420); then fail "check accepted a port the cell's config.json disagrees with"; fi
 printf '%s\n' "$out" | matches -F "has port 7430" || fail "config port: $out"
+# memory-for: 1 GB and 96 MB per 1,000 sessions, never more than the VM has beside the hub and cell legal (MemoryMax 1G).
+sessions() { jq -n --argjson n "$1" '{sessions: [range($n)]}' >"$W/srv/fff/data/state.json"; }
+for want in "0 1024M" "2000 1216M" "14000 2368M" "40000 2436M"; do
+  sessions "${want% *}"
+  [ "$(cell memory-for final-factory --from-hub)" = "${want#* }" ] || fail "memory-for ${want% *} sessions: $(cell memory-for final-factory --from-hub), want ${want#* }"
+done
+echo "ok: memory-for grows with the sessions and stops at what the hub and the other cells leave"
 echo "ok: fff-cell check mirrors create's checks; free-port keeps a cell's own port, skips held and archived ones"
