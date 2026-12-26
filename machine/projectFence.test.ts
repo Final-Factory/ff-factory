@@ -18,7 +18,8 @@ import { childFenceFile, FULL_LEFT_OUT, fullChildConfig } from './childDaemons.t
 import { type PeerSandbox, type SharedRootFacts, sharedRootFactsFile } from './sharedRoot.ts';
 import { HOST_PROTOCOL, placeText } from './agentHost.ts';
 import { hostFiles } from './hostLook.ts';
-import { MARKER, missingSlotCaches, slotCacheDir } from './slotCaches.ts';
+import { writeWorkers } from './sandboxWorkers.ts';
+import { MARKER, missingSlotCaches, readMarker, slotCacheDir, type SlotCachesDeps } from './slotCaches.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, writeLockSpawner } from './writeLock.ts';
 
 const noFence = (): string | undefined => {
@@ -43,7 +44,9 @@ type Internals = {
   children: { children: Map<string, unknown> };
   sharedRootTick(): void;
   slots: { holds(): Promise<unknown> };
-  slotCaches?: { tick(): Promise<unknown> };
+  slotCaches?: { tick(): Promise<unknown>; d: SlotCachesDeps };
+  startingIn: Map<string, number>;
+  writeSharedRootFacts(): void;
   ownSandboxes(): PeerSandbox[];
   startClones(id: string): Promise<void>;
 };
@@ -312,6 +315,65 @@ test('a busy project sandbox without caches gets them, and does not loosen the m
   await new Promise((r) => setTimeout(r, 1100));
   const said = await parent.slotCaches!.tick();
   assert.deepEqual(linked(), [], String(said));
+});
+
+test('w11580: a worker of either daemon that starts while the main one copies keeps its sandbox\'s caches', async (t) => {
+  for (const [who, id] of [['main', 'agent1'], ['project', 'slot1'], ['project', 'agent1']] as const) {
+    const c = await computer(t, { ...UNFENCED, sharedLock: 'on' });
+    const parent = c.parent();
+    assert.equal(parent.sharedLock, 'on');
+    parent.slots.holds = async () => ({ reqs: [], unity: [] }); // no process list on some computers
+    const child = c.child();
+    if (id === 'agent1') parent.light.create(id);
+    writeWorkers(path.join(c.root, 'sandboxes', id === 'agent1' ? 'agent-work' : '', id), []); // no unknown worker's files there
+    child.ownSandboxes = () => (id === 'slot1' ? [{ id, path: path.join(c.root, 'sandboxes', id), ready: true, editorRunning: false } as PeerSandbox] : []);
+    child.writeSharedRootFacts();
+    await new Promise((r) => setTimeout(r, 1100));
+    await parent.slotCaches!.tick();
+    const dir = slotCacheDir(c.root, id);
+    const m = readMarker(dir)!;
+    // Hard-linked clones are made again as copies while their sandbox is idle.
+    fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ ...m, linked: m.tools }));
+    fs.writeFileSync(path.join(dir, 'uv', 'in-use'), 'x');
+    const { d } = parent.slotCaches!;
+    const copy = d.copy;
+    let copies = 0;
+    d.copy = async (...a) => {
+      await copy(...a);
+      if (copies++) return;
+      const starts = who === 'main' ? parent : child;
+      starts.startingIn.set(id, Date.now() + 60_000);
+      starts.writeSharedRootFacts();
+    };
+    const said = String(await parent.slotCaches!.tick());
+    assert.equal(copies, 1, `${who} ${id}: ${said}`);
+    assert.ok(fs.existsSync(path.join(dir, 'uv', 'in-use')), `${who} ${id}: ${said}`);
+    assert.match(said, /no longer idle/);
+  }
+});
+
+test('w11580: clones are hard-linked only where the shared lock is not asked for, also when it is held at warn', async (t) => {
+  const linkedWith = async (extra: Extra, lock: string) => {
+    const c = await computer(t, { ...UNFENCED, ...extra });
+    const seed = path.join(c.root, 'cache', 'npm', '_cacache', 'content-v2', 'a1');
+    fs.mkdirSync(path.dirname(seed), { recursive: true });
+    fs.writeFileSync(seed, 'package');
+    const child = c.child();
+    child.ownSandboxes = () => [{ id: 'slot1', path: path.join(c.root, 'sandboxes', 'slot1'), ready: true, editorRunning: false } as PeerSandbox];
+    child.writeSharedRootFacts();
+    const parent = c.parent();
+    assert.equal(parent.sharedLock, lock);
+    parent.slotCaches!.d.blockClone = () => false; // as on ext4
+    const said = String(await parent.slotCaches!.tick());
+    const dir = slotCacheDir(c.root, 'slot1');
+    assert.equal(fs.readFileSync(path.join(dir, 'npm', '_cacache', 'content-v2', 'a1'), 'utf8'), 'package', said);
+    const linked = !!readMarker(dir)!.linked?.includes('npm');
+    assert.equal(fs.statSync(seed).nlink, linked ? 2 : 1, said);
+    return linked;
+  };
+  assert.equal(await linkedWith({ sharedLock: 'on' }, 'warn'), false, 'a linked clone would hold the lock at warn at the next start too');
+  assert.equal(await linkedWith({ sharedLock: 'warn' }, 'warn'), process.platform === 'linux');
+  assert.equal(await linkedWith({ sharedLock: 'warn', slotCacheLinks: 'off' }, 'warn'), false);
 });
 
 test('a project whose shared-cache lock is weaker than the main daemon\'s starts no worker', async (t) => {

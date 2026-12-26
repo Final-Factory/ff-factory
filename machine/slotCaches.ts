@@ -16,7 +16,8 @@
  * - w9062: none made or refreshed while the disk is short of space (lowDisk), and none for an idle light folder with no
  *   folder under "warn" (its agents use the seeds; ensure clones it when the portal makes it);
  * - refreshed once a day while the sandbox is idle: what is new in the clone goes back into the seed first (mergeBack), then
- *   the clone is made again from the seed, so every slot gets what any slot downloaded;
+ *   the clone is made again from the seed, so every slot gets what any slot downloaded. Idle is asked again before each
+ *   cache is swapped (w11580): a worker that started during the copy keeps the one it has;
  * - each sandbox agent's and editor's environment names its own clone (UV_CACHE_DIR, PIP_CACHE_DIR and the rest).
  * Measured on m5, 2026-11-26: an APFS clone of cache/uv (331 MB) took 1.62 s; `uv run --with pillow` ran in 0.042-0.044 s warm
  * from the clone as from the shared cache (first run 0.067 s against 0.145 s).
@@ -1858,6 +1859,7 @@ export class SlotCaches {
    * Make a sandbox's clones (again). `refresh`: the sandbox is idle and had clones: merge what is new back into the seed
    * first, then replace each clone. A tool whose seed is missing gets an empty folder. `until` (ensure, w6393): when the
    * light folder's create answered and its worker may run; past it a cache folder that is there is never replaced.
+   * Without it (a tick's pass) the sandbox is asked for again before each cache that is there is replaced (w11580).
    */
   async make(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     const dir = slotCacheDir(this.d.root, sandbox);
@@ -1873,6 +1875,14 @@ export class SlotCaches {
     /** Caches whose copy was dropped, the folder there kept (review w6394). */
     const left: string[] = [];
     const failed: string[] = [];
+    /** w11580: caches kept because a worker started in the sandbox after the pass found it idle. */
+    const startedIn: string[] = [];
+    /** Whether nothing runs in the sandbox now either: one no longer listed, or no answer, counts as a worker there. */
+    const stillIdle = () =>
+      within(Promise.resolve().then(() => this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes").then(
+        (all) => all.some((s) => s.id === sandbox && s.idle),
+        () => false,
+      );
     /**
      * w8448: caches a refresh left as they were because a process holds a file in them (BEAST, 2026-12-05: agent11's cargo
      * rename failed with EPERM, logged as "tried again in 60 min"). Kept, not failed: the next daily refresh tries them again.
@@ -1934,6 +1944,12 @@ export class SlotCaches {
       const seed = path.join(seedRoot, t.dir);
       // w9062: under "on" a clone hard-linked to the seed is replaced by a copy, as a refresh replaces it
       const replace = refresh || (this.d.setting === "on" && !!before?.linked?.includes(t.dir));
+      // w11580: a worker is there since an earlier cache of this pass: nothing more is copied only to be dropped.
+      if (replace && startedIn.length && fs.existsSync(own)) {
+        startedIn.push(t.dir);
+        tools.push(t.dir);
+        continue;
+      }
       if (replace && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
@@ -2009,6 +2025,15 @@ export class SlotCaches {
           tools.push(t.dir);
           continue;
         }
+        // w11580: the copy can take minutes, and a worker that started meanwhile would lose its cache in the middle of a
+        // command. Asked last: from the answer to the renames nothing else is waited for.
+        if (until === undefined && fs.existsSync(own) && !(await stillIdle())) {
+          this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a worker started there)`;
+          await this.d.removeTree(fresh);
+          startedIn.push(t.dir);
+          tools.push(t.dir);
+          continue;
+        }
         if (fs.existsSync(own)) {
           try {
             rename(own, gone);
@@ -2074,7 +2099,7 @@ export class SlotCaches {
       : refresh && !madeNow.length
         ? `nothing made again from the shared seed (${secs} s)`
         : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ")})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""}${linkedNow.length ? `; hard-linked the seed's content-addressed entries of ${linkedNow.join(", ")} (no block clones on this disk, w9062)` : ""}${fellBack.length ? `; copied, their link failed: ${fellBack.slice(0, 5).join("; ")}${fellBack.length > 5 ? ` and ${fellBack.length - 5} more` : ""} (w9062)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${startedIn.length ? `; kept as it was, its sandbox is no longer idle: ${startedIn.join(", ")}; tried again ${refresh ? "at the next daily refresh" : "once it is idle"} (w11580)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""}${linkedNow.length ? `; hard-linked the seed's content-addressed entries of ${linkedNow.join(", ")} (no block clones on this disk, w9062)` : ""}${fellBack.length ? `; copied, their link failed: ${fellBack.slice(0, 5).join("; ")}${fellBack.length > 5 ? ` and ${fellBack.length - 5} more` : ""} (w9062)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }

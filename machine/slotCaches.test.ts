@@ -363,6 +363,44 @@ test("tick: a busy sandbox is not refreshed; one with no clone yet is cloned bus
   assert.equal(readMarker(slotCacheDir(p.root, "slot1"))!.made, p.clock.t);
 });
 
+test("w11580: a worker that starts while a refresh copies keeps its clones; the fresh copy is dropped", async (t) => {
+  for (const how of ["busy", "gone from the list", "no answer"]) {
+    const list = [{ id: "slot1", idle: true }];
+    let started = false;
+    let copies = 0;
+    const p = pool(t, list, {
+      sandboxes: async () => {
+        if (!started) return list;
+        if (how === "no answer") throw new Error("no pool");
+        return how === "busy" ? [{ id: "slot1", idle: false }] : [];
+      },
+      copy: async (src, dst) => {
+        copies++;
+        await copyTree(src, dst);
+        if (refreshing) started = true;
+      },
+    });
+    let refreshing = false;
+    put(seedDir(p.root, "npm", "_cacache", "index-v5", "a"), "npm seed");
+    await p.caches.tick();
+    const dir = slotCacheDir(p.root, "slot1");
+    for (const tool of ["uv", "npm"]) put(path.join(dir, tool, "worker"), "in use");
+    p.clock.t += 2 * REFRESH_MS;
+    refreshing = true;
+    copies = 0;
+    const line = (await p.caches.tick())!;
+    for (const tool of ["uv", "npm"]) assert.ok(fs.existsSync(path.join(dir, tool, "worker")), `${how}: ${tool} was replaced under a worker`);
+    assert.equal(copies, 1, `${how}: nothing more is copied once a worker is there`);
+    assert.match(line, /nothing made again .*kept as it was, its sandbox is no longer idle: .*uv.*\(w11580\)/, how);
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => /^\.ff-(new|old)-/.test(n)), [], how);
+    // Idle again: the next daily refresh replaces them.
+    started = refreshing = false;
+    p.clock.t += 2 * REFRESH_MS;
+    assert.match((await p.caches.tick())!, /made again/);
+    assert.ok(!fs.existsSync(path.join(dir, "npm", "worker")), how);
+  }
+});
+
 test("idleForRefresh: holds read once; a rejecting or never-answering holds() counts every sandbox busy (review w6281)", async () => {
   const list = [{ id: "slot1" }, { id: "slot2" }];
   let reads = 0;

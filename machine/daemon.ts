@@ -8823,11 +8823,22 @@ export class Daemon {
               // w6393: the light agent folders too (agent1, ...): under "on" their workers get a slot folder as well.
               sandboxes: () => {
                 const peers = this.peerSandboxesWithoutClones();
-                const busy = new Set(peers.filter((s) => !s.ready || s.editorRunning || this.peerHoldsFolder(s.id)).map((s) => s.id));
+                const peerIds = new Set(peers.map((s) => s.id));
+                // w11580: read after the holds, which can take a minute, and not from the memo: a refresh swaps a folder on
+                // this answer. A worker on its way up counts, here and (its daemon's facts name it) in another project's.
+                const free = (id: string) => {
+                  const peer = peerIds.has(id) ? this.rootPeers.view()?.pool.find((s) => s.id === id) : undefined;
+                  if (peerIds.has(id) && (!peer?.ready || peer.editorRunning)) return false;
+                  return !this.peerHoldsFolder(id) && (this.startingIn.get(id.toLowerCase()) ?? 0) <= Date.now();
+                };
                 return idleForRefresh(
                   [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id)), ...peers],
-                  () => this.slots.holds(),
-                  (sb, holds) => !busy.has(sb.id) && this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
+                  async () => {
+                    const holds = await this.slots.holds();
+                    this.rootPeers.reread();
+                    return holds;
+                  },
+                  (sb, holds) => free(sb.id) && this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
                 );
               },
               copy: this.workerCopy(),
