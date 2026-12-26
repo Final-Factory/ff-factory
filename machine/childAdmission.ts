@@ -40,6 +40,10 @@ export interface MachineHolds {
   bench?: string;
   /** w8946: Dev Drive grow hold active on parent HostGuard; blocks new child starts until grow completes. */
   devDriveHold?: string;
+  /** w11545: why the computer's own guard starts no agent now (low disk space, its drive gone, a grow), or undefined. */
+  guard?: string;
+  /** w11545: a person's hold on new agents here (a drain), as its words, or undefined: it holds every portal's. */
+  agentsHold?: string;
   /** The machine's agent total (its agent limit). */
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
@@ -130,6 +134,8 @@ export class Admission {
     if (mine.has(sessionId)) return undefined;
     if (holds.paused) return `this machine is paused: ${holds.paused}; send again when it runs ${ADMISSION_TAG}`;
     if (holds.devDriveHold) return `this machine is growing its Dev Drive (${holds.devDriveHold}); send again when it finishes ${ADMISSION_TAG}`;
+    if (holds.agentsHold) return `this machine is held for agents: ${holds.agentsHold}; send again when the hold is lifted ${ADMISSION_TAG}`;
+    if (holds.guard) return `this machine starts no agent now: ${holds.guard}; send again when that is over ${ADMISSION_TAG}`;
     if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
     if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
     const all = holds.parentUsed + this.childrenUsed(now);
@@ -173,6 +179,10 @@ export interface ChildReport {
   idleForGrow?: boolean;
   /** w8946: number of live Unity editors owned by this child. */
   unityEditors?: number;
+  /** w11545: it starts nothing in a sandbox now, as the parent's devDriveHold asked. */
+  holding?: boolean;
+  /** w11545: asked to leave (ChildReportReply.leaving), and nothing of it runs here any more: no worker, no agent host, no sandbox work. */
+  drained?: boolean;
 }
 
 /** w8946: parent state returned in POST /report answers so a shared-root child stays in sync with parent pause/grow/sessions. */
@@ -181,6 +191,10 @@ export interface ChildReportReply {
   paused?: { paused: boolean; reason?: string; detail?: string };
   devDriveHold?: boolean;
   hubSessions?: string[];
+  /** w11545: the project is being unassigned: start nothing, let each turn end, end the workers, then report `drained`. */
+  leaving?: boolean;
+  /** Since when (ISO), across restarts of either daemon. */
+  leavingSince?: string;
 }
 
 export interface AdmissionServerDeps {
@@ -247,6 +261,8 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(typeof body.version === 'string' ? { version: body.version.slice(0, 80) } : {}),
           ...(typeof body.idleForGrow === 'boolean' ? { idleForGrow: body.idleForGrow } : {}),
           ...(typeof body.unityEditors === 'number' && Number.isInteger(body.unityEditors) && body.unityEditors >= 0 ? { unityEditors: body.unityEditors } : {}),
+          ...(body.holding === true ? { holding: true } : {}),
+          ...(body.drained === true ? { drained: true } : {}),
         });
         const extra = d.reportReply?.(project) ?? {};
         return reply(200, { ok: true, ...extra });
@@ -297,6 +313,8 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
     ...(typeof j.why === 'string' ? { why: j.why } : {}),
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),
+    ...(j.leaving === true ? { leaving: true } : {}),
+    ...(typeof j.leavingSince === 'string' ? { leavingSince: j.leavingSince } : {}),
     ...(Array.isArray(j.hubSessions) ? { hubSessions: j.hubSessions.filter((s): s is string => typeof s === 'string') } : {}),
   };
 }

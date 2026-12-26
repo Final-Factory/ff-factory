@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { EDITOR_HOME_SEED, MacUnity, linuxEditorFenceFor, seedEditorHomeFenced, linuxLicensingClientRunning, macEditorStatusDir, seedLinuxEditorHome, type EditorFence, type Proc, type UnityDeps } from '../machine/unity.ts';
-import { FF_LANDLOCK, writeLockArgs } from '../machine/writeLock.ts';
+import { FF_LANDLOCK, LOCK_PYTHON, writeLockArgs } from '../machine/writeLock.ts';
 import { tmpDir } from './testTmp.ts';
 
 const ROOT = '/home/u/ffw';
@@ -190,7 +190,7 @@ test('w6356 (review of w5631): the daemon seeds the home in a child under ff-lan
   const r = await seedEditorHomeFenced(path.join(tmpDir('w5631argv-', t), 'home'), '/home/u', async (cmd, args) => (calls.push([cmd, ...args]), { code: 0, stdout: '{"seeded":[],"refused":[],"safe":[]}\n', stderr: '' }) as never);
   assert.deepEqual(r, { seeded: [], refused: [], safe: [] });
   const [cmd, lock, ...rest] = calls[0];
-  assert.equal(cmd, 'python3');
+  assert.equal(cmd, LOCK_PYTHON);
   assert.equal(lock, FF_LANDLOCK);
   assert.deepEqual(rest.slice(0, 3), ['--rw', rest[1], '--'], 'one writable folder, the home');
   assert.ok(rest.includes(EDITOR_HOME_SEED));

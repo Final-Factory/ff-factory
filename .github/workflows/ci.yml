@@ -115,13 +115,17 @@ jobs:
         shell: bash
         env:
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
+          # Each TypeScript file's types are stripped once a shard, not once a test file (scripts/stripCache.ts, w11543).
+          FF_STRIP_CACHE: ${{ runner.temp }}/strip-cache
         run: |
           set -o pipefail
-          # npm run test:coverage, with TEST_FLAGS: node takes options only before the files. PowerShell 7 (pwsh, on
-          # the runner) runs the scripts' tests that need no Windows (server/testPowershell.ts).
+          # npm run test:coverage's command on this shard's files, plus stripCache.ts, TEST_FLAGS and the lcov report (node takes
+          # options only before the files). scripts/testEnv.test.ts fails when the two differ: until w11577 this step ran without
+          # testEnv.ts, the guard every other test run loads. PowerShell 7 (pwsh, on the runner) runs the scripts' tests
+          # that need no Windows (server/testPowershell.ts).
           # The shard's files on a line of their own: a planner that fails must fail the step, not leave node to look for tests.
           files=$(node scripts/test-shards.ts --shard ${{ matrix.shard }}/${{ strategy.job-total }} server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
-          node scripts/test-watchdog.ts --minutes 10 -- node --test $TEST_FLAGS --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' $files 2>&1 | tee coverage.txt
+          node scripts/test-watchdog.ts --minutes 10 -- node --import ./scripts/testEnv.ts --import ./scripts/stripCache.ts --test $TEST_FLAGS --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' $files 2>&1 | tee coverage.txt
       - name: Test files' time (a file whose process outlives its tests, or one over 150 s, fails here)
         if: always()
         shell: bash
@@ -222,6 +226,16 @@ jobs:
           # green only when the root test ran (a skipped one passes unseen otherwise, w7106 B1)
           t='w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them'
           grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+      # This is CI's only macOS runner: a project daemon's git and file work under the real seatbelt too (w11555).
+      - name: The worker fence, live (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts 2>&1 | tee fence-tests.txt
+          # green only when every live test ran (a skipped one passes unseen otherwise)
+          grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
+
       # w11147: the daemon ends git processes it proves abandoned. Proven with real git on Linux and macOS here (as this
       # job already has both), on Windows in windows.yml.
       - name: Real git, what is left of a cut-off fetch is found and ended
@@ -235,6 +249,35 @@ jobs:
           for t in "${names[@]}"; do
             grep -F "✔ $t" git-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
           done
+
+  two-portals:
+    if: github.event_name != 'push'
+    # Two portals' daemons on one computer (w11552): the real daemons on a scratch folder, on each OS a computer of ours runs.
+    # A case that does not hold yet is a "todo" (OPEN in the test); no computer is connected while there is one
+    # (docs/two-portals-first-connection.md).
+    name: Two portals on one computer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: The cases
+        env:
+          FF_TWO_PORTALS_TEST: '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/twoPortals.test.ts 2>&1 | tee two-portals.txt
+          grep -E '✔ two portals on one computer' two-portals.txt >/dev/null || { echo '::error::the cases did not run'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

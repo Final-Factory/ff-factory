@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CleanupFacts } from '../server/cleanupFolders.ts';
+import { knowsWorker } from '../server/knownWorker.ts';
 import type { FfuSlotState, FfuWaiter } from './ffuSlots.ts';
 import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 
@@ -100,7 +101,8 @@ export const grantEnds = (facts: CleanupFacts | undefined, session: string): num
  * slot wait. False when facts are missing, disconnected or stale (never drops a waiter when unsure).
  */
 export function leftSlotLine(facts: CleanupFacts | undefined, session: string, now: number): boolean {
-  if (!sleepKnown(facts, now)) return false;
+  if (!facts || !sleepKnown(facts, now)) return false;
+  if (facts.known && !knowsWorker(facts, session)) return false; // another portal's worker: its place in line is that portal's (w11563)
   if (sleepsInLine(facts, session, now)) return false;
   if (!facts?.owners) return false;
   const o = facts.owners[session];

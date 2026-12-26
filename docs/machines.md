@@ -1904,6 +1904,33 @@ most one Unity editor. The folder name is also the Unity project name, so the ed
 `lothdesktop/sb1`. The daemon does the work (`machine/sandboxes.ts`, `SandboxPool`); the portal keeps the labels
 and agents and shows what the daemon reports.
 
+**Whose work a sandbox holds (w11563):** two portals can use one computer, each knowing only its own workers. Beside each sandbox,
+`<sandbox_root>/.ff-workers/<name>/` has one file per worker that ran there, `<worker id>.json`: when it was last seen running, and
+its agent host's folder. Every daemon on the computer writes its own workers' files and reads all of them. While one is of a worker this
+daemon's portal does not know, or nobody has a record of who was there:
+
+- While that worker runs (its host's process lives, or it was noted in the last 5 minutes), nobody starts there and nothing there is
+  switched, saved, renamed, deleted or stopped.
+- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an open Unity project,
+  an uncommitted, untracked or ignored file Unity does not make again, or a commit on no branch keeps the sandbox (`kept`, shown as
+  "not free: ..."); a delete also stops at a stash and at a commit on no remote. What cannot be read counts as unsaved.
+- With nothing left there, the sandbox is free and the unknown worker's file goes. With only a stash or pushed-nowhere commits left, the
+  file is marked `clean`: others may work there, and a delete still keeps it.
+
+A worker that was in the sandbox last may always come back to it. A light folder is not looked at with git, so while it holds anything of
+an unknown worker, no other worker starts there. Sandboxes without a note get one as soon as the daemon is linked, from its own memory of
+who was there. A start whose note cannot be written (a full disk) is refused.
+
+To free a kept one, commit and push the work or move it out of the sandbox. The clean-up deletes nothing in a kept sandbox, its Library
+caches are not trimmed and its editor is not restarted. A computer pause leaves unknown workers' programs running, the compile cache
+servers of their ffu slots too; the stop of a build that fills the disk and the stop of an idle bench holder leave them alone as well, and
+such a worker keeps its place in the slot line. With a shared worker
+root (`sharedRoot`), a request number this portal has closed is no reason to delete a folder: the other portal may use the same number.
+A daemon that changes a sandbox holds `.ff-workers/<name>.claim` meanwhile, so another one starts nobody there. The
+pool's own repair, reset and cache trimming hold it too. A reinstall or uninstall refuses while `children.json` in the daemon's folder
+lists a project, as its workers run on this install and are not in this portal's list; and, also once that project is gone, while a sandbox
+or light folder that holds anything has a file of a worker missing from `cleanup-facts.json`, or such a worker holds an ffu slot (`uninstall --force` goes on).
+
 **Settings** (`add_machine`, kept on the record and in `daemon.json`, and sent to the daemon in every `welcome`, so a
 change applies on the next reconnect; omitted on a redeploy: kept):
 
@@ -4763,8 +4790,9 @@ must hold its main clone.
 
 - **At most one per machine:** `Projects.setMachine` refuses a second active `profile: 'full'` project on the same machine.
 - **In-place game root, isolated child secrets:** The child sets `sharedRoot` to the parent's worker root so it uses `<root>/repo`, `<root>/sandboxes`, and Unity in place without cloning or moving 50+ GB of sandboxes, while keeping its own `daemon.json`, `secrets/`, `temp/`, and `rpc/` under `<root>/children/<project>/`.
-- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child; on `project-unassign`, the parent reclaims it.
-- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline records `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
+- **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child once no worker of the parent holds a sandbox and nothing of the pool runs; on `project-unassign`, the parent reclaims it once the child's workers have finished (docs/multi-project.md, w11545).
+- **One clean-up per computer (w11545):** Only the parent sweeps, frees low disk and stops slot growth on the shared root. The child does none of it. Each writes what its portal says holds work to `shared-root-facts.json` in its own app folder every 15 s (`machine/sharedRoot.ts`), and judges by both. While the other's facts are missing or older than 90 s, nothing on the root is taken for finished.
+- **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline is refused, as its daemon cannot say `fullProfileShared` (w11545). A share queued before that rule has `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1
 

@@ -14,6 +14,7 @@
  * servers (createSdkMcpServer) are reached through agyMcpRelay.mjs, a stdio relay agy starts, joined to them over a loopback
  * socket with a one-time key.
  */
+import { fencedFiles, fencedFilesSync, fencedRead } from './fencedFiles.ts';
 import type { HookCallbackMatcher, McpServerConfig, Options, PermissionResult, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -521,14 +522,16 @@ export async function writePluginBridge(geminiDir: string, lists: string[]): Pro
   const file = path.join(geminiDir, 'config', 'plugins.json');
   let cur: { inherits?: { path: string }[]; entries?: unknown[] } = {};
   try {
-    cur = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+    cur = JSON.parse(await fencedRead(file)); // what is read here is written back where the run can read it
   } catch {
     /* none yet */
   }
   const have = new Set((cur.inherits ?? []).map((i) => i.path));
   const inherits = [...(cur.inherits ?? []), ...lists.map((l) => l.replace(/\\/g, '/')).filter((l) => !have.has(l)).map((l) => ({ path: l }))];
+  const data = JSON.stringify({ ...cur, inherits }, null, 2);
+  if (await fencedFiles([{ op: 'file', path: file, data, mode: 0o600 }], 60_000)) return file;
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
-  await fs.promises.writeFile(file, JSON.stringify({ ...cur, inherits }, null, 2), { mode: 0o600 });
+  await fs.promises.writeFile(file, data, { mode: 0o600 });
   return file;
 }
 
@@ -840,7 +843,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           await restoring?.catch(() => {});
           await before?.done;
           // a busy file on Windows: the temp sweep takes it
-          for (const f of leftovers()) await fs.promises.rm(f, rmOpts).catch(() => {});
+          for (const f of leftovers()) await (async () => (!kept && (await fencedFiles([{ op: 'remove', path: f }], 60_000))) || fs.promises.rm(f, rmOpts))().catch(() => {});
         })().finally(() => {
           if (cleanups.get(home) === mine) cleanups.delete(home);
         }),
@@ -849,7 +852,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           if (proc) killTreeNow(proc);
           for (const f of leftovers()) {
             try {
-              fs.rmSync(f, rmOpts);
+              if (kept || !fencedFilesSync([{ op: 'remove', path: f }])) fs.rmSync(f, rmOpts);
             } catch {
               /* as above */
             }

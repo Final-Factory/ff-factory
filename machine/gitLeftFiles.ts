@@ -37,7 +37,7 @@ export interface LeftFile {
   real: string;
 }
 
-const { lstat, readdir, readFile, realpath, unlink } = fs.promises;
+const { lstat, readdir, readFile, realpath } = fs.promises; // looks only: a changing call is made through fs.promises, which fenceGuard.ts wraps later
 /** lstat calls a junction a folder on a Dev Drive (measured on BEAST), so isLink asks another way. */
 const realDir = async (p: string): Promise<boolean> => (await lstat(p).then((s) => s.isDirectory(), () => false)) && !isLink(p);
 const touched = (s: fs.Stats): number => Math.max(s.mtimeMs, s.ctimeMs, s.birthtimeMs);
@@ -163,7 +163,7 @@ export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOpti
       out.set(f.path, 'kept: its folder moved');
       continue;
     }
-    out.set(f.path, await unlink(f.path).then(() => 'deleted', (e: Error) => `not deleted: ${e.message.slice(0, 120)}`));
+    out.set(f.path, await fs.promises.unlink(f.path).then(() => 'deleted', (e: Error) => `not deleted: ${e.message.slice(0, 120)}`));
   }
   return out;
 }

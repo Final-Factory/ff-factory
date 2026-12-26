@@ -54,7 +54,7 @@ class LosingAgent extends FakeAgent {
 async function setup(t: TestContext) {
   const tmp = tmpDir('ffsb-w10691-');
   const cfg = { dataDir: tmp, limits: { maxSessions: 6 }, repo: { url: 'x' }, worker: { effort: 'high' } } as unknown as Config;
-  const dir = path.join(tmp, 'sb');
+  const dir = path.join(tmp, 'agents', 'sb');
   losses.length = 0;
   HOST_DIED_RESUME_MS.value = 30;
   let mm!: MachineManager;

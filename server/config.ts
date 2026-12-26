@@ -137,8 +137,9 @@ export interface IntakeConfig {
   };
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:
-   * an owner's reply that a model judges acknowledges the bug files their own approved request, and a coverage check files
-   * every thread of the last `windowDays` that nothing owns, for a reviewer. `channels`: aliases from the ffbox config
+   * an owner's reply that a model judges acknowledges the bug files their own approved request, and a coverage check lists
+   * every thread of the last `windowDays` that nothing owns and files those that report a crash, a hang or a desync, approved
+   * under `ffbox.crash` and `ffbox.desync`'s daily counts (`coverage.file: false` files none); the rest are left for lothsahn (w11574). `channels`: aliases from the ffbox config
    * (default bug_reports and dev_bug_reports). `owners`: { "<discord id>": "<login>" }, added to intake.discord.trusted's
    * ben and lothsahn and the ffbox config's operators. `judgeModel` default "haiku".
    */
@@ -799,7 +800,8 @@ export interface Config {
     referenceRepo?: string;
     /**
      * Every how many minutes the base clone, which the orchestrators read, is fetched and moved to defaultBase
-     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it).
+     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it), except
+     * in a project's cell, which always refreshes its own clone (w11565: 0 is the default there).
      */
     refreshMinutes?: number;
   };
@@ -1464,6 +1466,16 @@ export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' |
   if (!cfg.cellMode) return true;
   if (cfg.cellMode.project === 'final-factory') return true;
   return cfg.project?.community === true;
+}
+
+/**
+ * w11565: whether this process looks after the CI of the game's repositories (server/repoCi.ts: ffu and FinalFactory): the
+ * CI queue, the trunk watch and what they do (hold and cancel runs, file a trunk's fix). Exactly one portal does: Final
+ * Factory's own cell, or the one portal of an install not split yet. Two would each file a red trunk's fix.
+ */
+export function ownsGameCi(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (cfg.cellMode) return cfg.cellMode.project === 'final-factory';
+  return !isPortalOnlyHub(cfg) && isFinalFactoryInstall(cfg);
 }
 
 export function loadConfig(): Config {

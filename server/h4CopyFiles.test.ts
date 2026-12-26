@@ -120,7 +120,7 @@ describe('w11564: files a finished split left behind', () => {
     assert.deepEqual(attachments, { referenced: 6, inCell: 0, waiting: 0, toCopy: 3, portalOwned: 1, gamePlayers: 1, missing: 1, files: 3, filesRecovered: 0 });
     assert.equal(counts.bytes, b1 + b2);
     assert.deepEqual(counts.cleanUpDays, { mainPortal: { attachments: 30, pictures: 14 }, cell: { attachments: 30, pictures: 14 } });
-    assert.deepEqual(missing, { pictures: ['s-ff/gone', 's-ff/lost'], attachments: [id('nofile')], portalOwned: [id('hubs'), 's-hub/h1'].sort() });
+    assert.deepEqual(missing, { pictures: ['s-ff/gone', 's-ff/lost'], attachments: [id('nofile')], recent: [], portalOwned: [id('hubs'), 's-hub/h1'].sort() });
   });
 
   it('copies only Final Factory’s, which the running portal takes in and its clean-up keeps; a second run does nothing', async () => {
@@ -201,6 +201,22 @@ describe('w11564: files a finished split left behind', () => {
     const was = tree(base);
     for (const flag of ['--apply', '--undo']) assert.equal(run(flag).status, 1);
     assert.deepEqual(tree(base), was);
+  });
+
+  it('tells recent files that are nowhere from old ones', () => {
+    const event = (t: string, text: string, ...images: string[]) => `${JSON.stringify({ seq: 1, t, kind: 'user', text, images: images.map((i) => ({ id: i, mediaType: 'image/png' })) })}\n`;
+    const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+    put(cell, 'data/transcripts/s-ff.jsonl', event(day(40), `old ${id('ancient')}`, 'p1', 'oldpic') + event(day(5), `new ${id('new')} /api/uploads/s-ff/newurl`, 'p1', 'newpic'));
+    const { items } = JSON.parse(read(cell, 'work.json')) as { items: object[] };
+    put(cell, 'data/work.json', { items: [...items, { id: 'w92', status: 'active', brief: id('open') }, { id: 'w93', status: 'done', brief: id('closed') }] });
+    const state = JSON.parse(read(cell, 'state.json')) as { sessions: object[] };
+    put(cell, 'data/state.json', { ...state, sessions: [...state.sessions, { id: 's-wait', waitingOn: { who: 'x', about: '/api/uploads/s-ff/card' } }] });
+    const { counts, missing } = checkH4CopyFiles(hub, cell);
+    assert.deepEqual(missing.recent, [id('new'), id('open'), 's-ff/card', 's-ff/newpic', 's-ff/newurl']);
+    assert.equal(counts.recent.picturesMissing, 3);
+    assert.equal(counts.recent.attachmentsMissing, 2);
+    for (const x of [id('ancient'), id('closed')]) assert.ok(missing.attachments.includes(x), x);
+    assert.ok(missing.pictures.includes('s-ff/oldpic'));
   });
 
   /** The cell's running portal, as far as its settings go. */

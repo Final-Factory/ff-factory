@@ -105,3 +105,16 @@ test('w3731: a machine with no bench queue folder rescans nothing', () => {
   assert.deepEqual(resumeRevokes(root(), f.deps), []);
   assert.deepEqual(f.lines, []);
 });
+
+test('w11563: a revoked ticket of a worker this portal does not know keeps its helper', async () => {
+  const r = root();
+  ticket(r, 't00000042', { revokedTs: NOW - REVOKE_KILL_GRACE_MS * 2 });
+  const f = fakes(NOW);
+  assert.deepEqual(resumeRevokes(r, f.deps, () => 'not known here'), []);
+  await settle();
+  assert.deepEqual(f.killed, []);
+  assert.match(f.lines.join(), /left running: not known here/);
+  resumeRevokes(r, f.deps, () => undefined);
+  await settle();
+  assert.deepEqual(f.killed, [4242], 'the control: a known worker\'s is ended');
+});

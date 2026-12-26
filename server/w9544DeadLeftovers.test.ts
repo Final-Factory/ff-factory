@@ -232,6 +232,11 @@ test('w9544: stray sibling cargo target inside ffu slot (target-mine) is reclaim
   assert.equal(pOn.items.filter((i) => i.rule === 'ffu-slot-stray-target' && i.path === strayTarget).length, 1);
   assert.equal(pOn.items.filter((i) => i.path === warmTarget).length, 0);
 
+  // w11563: nor is it taken from a holder this portal does not know
+  const temps = { roots: [], known: (id: string) => id !== 'live1111' } as unknown as CleanupGuard['workerTemps'];
+  const strangers = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: { ...guard, workerTemps: temps }, procs: [], places: [], now, settings: mode('on') });
+  assert.equal(strangers.items.filter((i) => i.path === strayTarget).length, 0);
+
   // ff-leftovers folders & check: strayTarget DELETE, warmTarget KEEP, notes KEEP
   const facts: CleanupFacts = { ...baseFacts(root, now), live: ['live1111'] };
   const rows = await planFolders(facts, { now, sizes: 'none', slots: slotCtx() });

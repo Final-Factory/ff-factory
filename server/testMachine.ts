@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { Daemon, type Probes, type SessionFactory } from '../machine/daemon.ts';
 import type { LiveDeps } from '../machine/live.ts';
 import { SandboxPool, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
+import { writeWorkers } from '../machine/sandboxWorkers.ts';
 import { mergeSandboxes, type MachineManager } from './machines.ts';
 import { machineAttachment } from './attachments.ts';
 import { copyTree, removeTree, run, type RunResult } from './proc.ts';
@@ -60,6 +61,8 @@ function repoTemplate(): string {
   const origin = path.join(root, 'origin.git');
   const main = path.join(root, 'FinalFactory');
   gitExecFileSync(['init', '-q', '--bare', '-b', 'master', origin], { windowsHide: true });
+  // No maintenance in the background after the push: its lock file would come and go while the template is copied.
+  gitIn(origin, 'config', 'receive.autogc', 'false');
   gitExecFileSync(['clone', '-q', origin, main], { stdio: 'pipe', windowsHide: true });
   gitIn(main, 'switch', '-q', '-c', 'master');
   fs.writeFileSync(path.join(main, '.gitignore'), 'Library/\nLogs/\nTemp/\n');
@@ -251,6 +254,7 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
     if (bad) throw new Error(`test sandbox ${bad.id} failed: ${bad.statusDetail}`);
     return pool.list().every((s) => s.status === 'ready');
   });
+  for (const s of pool.list()) writeWorkers(s.path, []); // w11563: as the daemon notes a sandbox it makes; one with no note is kept until it was looked at
 
   let server: http.Server | undefined;
   let daemon: Daemon | undefined;

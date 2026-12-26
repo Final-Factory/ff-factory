@@ -299,6 +299,8 @@ export interface CellInternalDeps {
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
   badge?: () => Record<string, number>;
+  /** w11558: this cell's FFBox as the main portal shows it, in the badge answer (server/cellProvider.ts). */
+  provider?: () => unknown;
   /** S4: PUT /internal/census, the hub's machine census (server/machineCensus.ts checkCensus, CellCensusStore). */
   census?: (body: unknown) => { status: number; body: unknown };
   /**
@@ -440,7 +442,7 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
     await d.readJson(req);
-    return d.send(res, 200, { counts: d.badge() });
+    return d.send(res, 200, { counts: d.badge(), ...(d.provider ? { provider: d.provider() } : {}) });
   }
   return d.send(res, 404, { error: NO_SUCH_CALL });
 }
