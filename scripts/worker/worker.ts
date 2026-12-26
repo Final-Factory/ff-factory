@@ -918,8 +918,9 @@ export function daemonJson(o: InstallOptions, l: Layout, id: string, claude: str
     ...(o.unitySlotsDir ? { unitySlotsDir: o.unitySlotsDir } : {}),
     ...(o.unityEditorRoot ? { unityEditorRoot: o.unityEditorRoot } : {}),
     ...(o.unityPath ? { unityPath: o.unityPath } : {}),
-    // A test install beside a computer's real one (--no-cleanup, w1596): it cleans nothing, ends no process (the leftover
-    // reaper reads every process here and the shared player slots) and starts no tray.
+    // A test install beside a computer's real one (--no-cleanup, w1596): it cleans nothing, runs no leftover reaper
+    // (which reads every process here and the shared player slots) and starts no tray. The git programs its own daemon left behind it
+    // does end (machine/abandonedGit.ts, w11147): the 23.5 GB of them on BEAST were such an install's.
     ...(o.noCleanup ? { cleanup: { everyMinutes: 0, softFreeGB: 0 }, leftovers: false, tray: false } : {}),
     ...(o.env ? { env: { ...(carried.env && typeof carried.env === 'object' ? (carried.env as Record<string, string>) : {}), ...o.env } } : {}),
     sandboxes,

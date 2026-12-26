@@ -239,11 +239,19 @@ test('w11176: the tool is told on only while the stale step is on, and a fenced 
   assert.deepEqual(cachedCommits(undefined), []);
 });
 
-test('w11176: playerCacheMode warns until daemon.json says on; a mistyped value warns, and the start line says so', () => {
-  assert.equal(runnerFirstSettings({}).playerCacheMode, 'warn');
+test('w11176, w11366: playerCacheMode defaults to on everywhere except m5 (warn); daemon.json overrides, mistyped warns, and the start line says so', () => {
+  assert.equal(runnerFirstSettings({}).playerCacheMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'lothdesktop' }).playerCacheMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'biscuit' }).playerCacheMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'm5' }).playerCacheMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'M5' }).playerCacheMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'm5', playerCacheMode: 'on' }).playerCacheMode, 'on');
+  assert.equal(runnerFirstSettings({ playerCacheMode: 'warn' }).playerCacheMode, 'warn');
   assert.equal(runnerFirstSettings({ playerCacheMode: 'on' }).playerCacheMode, 'on');
   assert.equal(runnerFirstSettings({ playerCacheMode: 'off' }).playerCacheMode, 'off');
   assert.equal(runnerFirstSettings({ playerCacheMode: 'yes' }).playerCacheMode, 'warn');
+  assert.match(playerCacheModeLine({}), /: on \(the default\)/);
+  assert.match(playerCacheModeLine({ id: 'm5' }), /: warn \(the default on m5: Ben's hold\)/);
   assert.match(playerCacheModeLine({ playerCacheMode: 'yes' }), /: warn \(daemon\.json playerCacheMode "yes" is not/);
 });
 

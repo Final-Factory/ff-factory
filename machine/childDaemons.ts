@@ -139,7 +139,7 @@ const MACHINE_WIDE_OFF = {
 /**
  * A child's daemon.json (review F12): its own root, folder and repository path, never the parent's; the cell's portal; the
  * fence of the machine; no tray, no clean-up and no leftover reaper (as a test install beside a computer's main one, w1596:
- * they read the whole machine, which is the parent's); light folders only (no game sandbox, no Unity editor). Exported for tests.
+ * they read the whole machine, which is the parent's; its own abandoned git it does end, machine/abandonedGit.ts); light folders only (no game sandbox, no Unity editor). Exported for tests.
  */
 export function childConfig(parent: DaemonConfig, project: string, cap: number, root: string, parentAppDir?: string): DaemonConfig {
   const f = childFiles(root);
@@ -219,7 +219,7 @@ const PATH_KEY = /^path$/i;
 /** The computer's own GitHub login as gh reads it from the environment: never a project's (w11548). */
 const GITHUB_TOKEN_VAR = /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i;
 /** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
-const MACHINE_SWITCH = /^FF_ABANDONED_GIT$/i;
+const MACHINE_SWITCH = /^FF_ABANDONED_GIT(_FILES)?$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
 
 /**

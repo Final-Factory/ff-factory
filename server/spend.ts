@@ -1625,11 +1625,14 @@ export class SpendStore {
   }
 
   /** A copy of the record before something rewrites history in it (once per tag). */
-  backupOnce(tag: string): void {
+  async backupOnce(tag: string): Promise<void> {
     const to = `${this.path}.${tag}`;
-    if (!fs.existsSync(this.path) || fs.existsSync(to)) return;
-    this.file.flushSync();
-    fs.copyFileSync(this.path, to);
+    const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
+    if (!(await there(this.path)) || (await there(to))) return;
+    await this.file.savedNow();
+    // Under its name only when whole: a crash in the middle leaves no half copy that counts as the backup.
+    await fs.promises.copyFile(this.path, `${to}.tmp`);
+    await fs.promises.rename(`${to}.tmp`, to);
   }
 
   /**

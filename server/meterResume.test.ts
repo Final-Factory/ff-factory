@@ -183,7 +183,7 @@ test('w1484: the saved state stays small: file reads are hashed and only the new
   assert.equal(n.drain().reread?.n, 1);
 });
 
-test('w1484: meterStates keeps one file per conversation, refuses ids that are no file name, and drops old ones', (t) => {
+test('w1484: meterStates keeps one file per conversation, refuses ids that are no file name, and drops old ones', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-meters-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const s = firstProcess().snapshot();
@@ -193,14 +193,15 @@ test('w1484: meterStates keeps one file per conversation, refuses ids that are n
   fs.utimesSync(old, past, past);
   const store = meterStates(dir);
   store.save('3f2c-uuid', s);
-  assert.deepEqual(store.load('3f2c-uuid'), s);
+  assert.deepEqual(await store.load('3f2c-uuid'), s);
+  for (let i = 0; i < 200 && fs.existsSync(old); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(fs.existsSync(old), false, 'past METER_STATE_DAYS');
   store.save('../escape', s);
-  assert.equal(store.load('../escape'), undefined);
+  assert.equal(await store.load('../escape'), undefined);
   assert.equal(fs.existsSync(path.join(dir, '..', 'escape.json')), false);
-  assert.equal(store.load('nobody'), undefined);
+  assert.equal(await store.load('nobody'), undefined);
   fs.writeFileSync(path.join(dir, 'broken.json'), '{"v":1,');
-  assert.equal(store.load('broken'), undefined);
+  assert.equal(await store.load('broken'), undefined);
 });
 
 test('w1484: AgentSession saves the meter after its calls and a new process of the conversation picks it up (no carried)', async (t) => {
@@ -255,7 +256,7 @@ test('w1484: AgentSession saves the meter after its calls and a new process of t
   await settle();
   assert.equal(one.live, false, 'the process ended');
   assert.equal(one.info.sdkSessionId, 'conv-1484');
-  assert.equal(store.meters.load('conv-1484')?.lastCtx, 161_001, 'saved for the next process');
+  assert.equal((await store.meters.load('conv-1484'))?.lastCtx, 161_001, 'saved for the next process');
 
   // the next process of the same conversation: a new host, a new AgentSession
   const two = new AgentSession({ ...info, sdkSessionId: 'conv-1484', id: 'sess-1484b' }, store, () => ({}), new EventEmitter());

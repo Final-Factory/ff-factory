@@ -21,12 +21,12 @@ const HELD = 80 << 20;
 const GHP = `ghp_${'FAKE'.repeat(8)}yVC9`;
 
 /** One transcript of BIG bytes, compressed or not; with `secret`, its last line carries a token. */
-function big(file: string, o: { gz?: boolean; secret?: boolean } = {}) {
+function big(file: string, o: { gz?: boolean; secret?: boolean; bytes?: number } = {}) {
   const lines = Array.from({ length: 64 }, (_, i) => JSON.stringify({ seq: i, t: '2026-12-25T00:00:00.000Z', kind: 'tool_result', toolUseId: 'x', text: `belt ${i} ` + 'lorem ipsum '.repeat(1365) }) + '\n').join('');
   const block = Buffer.from(lines);
   const last = Buffer.from(JSON.stringify({ seq: 65, t: '2026-12-25T00:00:01.000Z', kind: 'assistant', text: `the reactor ${o.secret ? GHP : ''}` }) + '\n');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const n = Math.ceil(BIG / block.length);
+  const n = Math.ceil((o.bytes ?? BIG) / block.length);
   // gzip members one after another are one gzip file
   const b = o.gz ? zlib.gzipSync(block, { level: 1 }) : block;
   const fd = fs.openSync(file, 'w');
@@ -59,6 +59,18 @@ process.exit(0);
   assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
   return Number(/held (\d+)/.exec(r.stdout)![1]);
 }
+
+/** The start-up scan's own thread, run as the job's main one: its two messages are answered here. Leaves its outcome in `r`. */
+const SCAN = `const wt = await import('node:worker_threads');
+const { registerHooks } = await import('node:module');
+const { EventEmitter } = await import('node:events');
+const { commitScrubbed } = await load('./scrubSecrets.ts');
+const port = new EventEmitter();
+const finished = new Promise((r) => { port.postMessage = (m) => { if (m.commit) setImmediate(() => port.emit('message', commitScrubbed(m.commit))); if (m.done) r(m.done); }; });
+globalThis.scrubPort = { parentPort: port, workerData: { dataDir: dir + '/data', values: [], fresh: false } };
+registerHooks({ resolve: (s, c, next) => (s === 'node:worker_threads' && c.parentURL?.endsWith('scrubThread.ts') ? { url: 'data:text/javascript,export const { parentPort, workerData } = globalThis.scrubPort', shortCircuit: true } : next(s, c)) });
+await load('./scrubThread.ts');
+const r = await finished;`;
 
 test('w11540: pieces of a file joined at line ends are the file again, plain, zipped and from an offset', async (t) => {
   const dir = tmpDir('pieces-', t);
@@ -102,19 +114,9 @@ test('w11540: the start-up secret scan holds a few MB of a transcript, whatever 
   const dir = tmpDir('big-scrub-', t);
   big(path.join(dir, 'data/transcripts/a.jsonl'), { secret: true });
   big(path.join(dir, 'data/transcripts/b.jsonl.gz'), { gz: true, secret: true });
-  // The scan's own thread, run as this process's main one: its two messages are answered here.
   const held = heldBy(
     dir,
-    `const wt = await import('node:worker_threads');
-const { registerHooks } = await import('node:module');
-const { EventEmitter } = await import('node:events');
-const { commitScrubbed } = await load('./scrubSecrets.ts');
-const port = new EventEmitter();
-const finished = new Promise((r) => { port.postMessage = (m) => { if (m.commit) setImmediate(() => port.emit('message', commitScrubbed(m.commit))); if (m.done) r(m.done); }; });
-globalThis.scrubPort = { parentPort: port, workerData: { dataDir: dir + '/data', values: [], fresh: false } };
-registerHooks({ resolve: (s, c, next) => (s === 'node:worker_threads' && c.parentURL?.endsWith('scrubThread.ts') ? { url: 'data:text/javascript,export const { parentPort, workerData } = globalThis.scrubPort', shortCircuit: true } : next(s, c)) });
-await load('./scrubThread.ts');
-const r = await finished;
+    `${SCAN}
 if (r.errors.length || r.total !== 2) throw new Error(JSON.stringify(r));`,
   );
   t.diagnostic(`held ${(held / 1048576).toFixed(0)} MB`);
@@ -185,4 +187,25 @@ test('w11540: the sizes a start logs are counts and sizes, never a name', async 
   fs.writeFileSync(path.join(dir, 'state.json'), 'x'.repeat(1048576));
   for (const [n, size] of [['a.jsonl', 1], ['b.jsonl', 3], ['c.jsonl.gz', 2], ['c.jsonl.gz.tail', 9]] as const) fs.writeFileSync(path.join(dir, 'transcripts', n), 'x'.repeat(size * 1048576));
   assert.equal(await dataSizes(dir), 'state.json 1.0 MB, work.json none, spend.json none; 2 plain transcript(s) (4.0 MB, the largest 3.0 MB), 1 compressed (2.0 MB, the largest 2.0 MB)');
+});
+
+test('w11540: what a start holds does not grow with how much history there is', (t) => {
+  const dir = tmpDir('big-history-', t);
+  const first = path.join(dir, 'data/transcripts/t0.jsonl');
+  big(first, { bytes: 8 << 20 });
+  // 384 MB in 48 transcripts: links to one file, so the test writes 8 MB
+  for (let i = 1; i < 48; i++) fs.linkSync(first, path.join(dir, `data/transcripts/t${i}.jsonl`));
+  const held = heldBy(
+    dir,
+    `const { Store } = await load('./store.ts');
+const { TranscriptIndex } = await load('./searchIndex.ts');
+const store = new Store(dir + '/data');
+const x = new TranscriptIndex(dir + '/data/transcripts');
+await x.refresh();
+if (x.stats().bytes < 384 * 1048576) throw new Error('not all indexed: ' + x.stats().bytes);
+${SCAN}
+if (r.errors.length || r.scanned !== 48) throw new Error(JSON.stringify(r));`,
+  );
+  t.diagnostic(`held ${(held / 1048576).toFixed(0)} MB`);
+  assert.ok(held < HELD, `held ${(held / 1048576).toFixed(0)} MB of 384 MB of history`);
 });
