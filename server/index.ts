@@ -1039,6 +1039,8 @@ if (!cfg.cellMode) {
   };
   // w11546: a share whose credential ended with no new one delivered (a change that failed half way) gets one now.
   machines.onChildDaemonsHello = (mid) => {
+    // w11545: its answer (project_unassigned) is sent once, and lost with the link: asked again, it says so again.
+    for (const project of projects.leavingOn(mid)) machines.post(mid, { type: 'project_unassign', project }, false);
     if (!cellProxy) return;
     for (const project of projects.renewalsFor(mid)) void shareTurns.run(`${project} ${mid}`, () => renewCredential(mid, project)).catch((e) => console.warn(`w11546: ${mid} got no new credential for "${project}": ${(e as Error).message}`));
   };

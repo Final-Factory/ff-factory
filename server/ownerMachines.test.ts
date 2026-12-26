@@ -349,6 +349,11 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   assert.equal(leaving.json.leaving, true);
   assert.deepEqual(machinesOf('final-factory').pc, { ...full, leaving: true });
   assert.equal(revokes(), revoked, 'its workers keep their credential');
+  // Its answer is sent once and lost with the link: the computer is asked again at its next hello.
+  const asks = () => log.split('"type":"project_unassign","project":"final-factory"').length;
+  const asked = asks();
+  fs.writeFileSync(hello, 'pc');
+  await until('asked again', () => asks() > asked);
   assert.equal((await ask('pat', 'PUT', M('pc', 'final-factory'), full)).status, 200);
   assert.deepEqual(machinesOf('final-factory').pc, full, 'assigned again: it stays');
   await sayGone('pc final-factory');

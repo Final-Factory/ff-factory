@@ -348,7 +348,7 @@ export class Projects {
     const out: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m || m.pendingAssign || m.leaving) continue; // w11545: one leaving is told again at each hello to finish
+      if (p.builtIn || p.archived || !m || m.pendingAssign || m.leaving) continue; // w11545: one leaving is asked again at each hello (leavingOn)
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}) });
     }
     return out;
@@ -374,6 +374,11 @@ export class Projects {
     records[i] = { ...rec, machines: { ...rec.machines, [machine]: { ...(rec.machines[machine] as Record<string, unknown>), leaving: true } } };
     this.write(records);
     return records[i] as unknown as ProjectRecord;
+  }
+
+  /** w11545: the projects whose share of `machine` is being ended: asked again at each hello, as its answer may have been lost. */
+  leavingOn(machine: string): string[] {
+    return this.list().filter((p) => p.machines && Object.hasOwn(p.machines, machine) && p.machines[machine].leaving === true).map((p) => p.id);
   }
 
   /** w11545: whether `id`'s share of `machine` is being ended. */

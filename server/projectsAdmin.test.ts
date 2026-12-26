@@ -110,6 +110,7 @@ test('w11545: a share being ended is out of what a computer is told to run, stil
   projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
   projects.markLeaving('wingman', 'pc');
   assert.equal(projects.isLeaving('wingman', 'pc'), true);
+  assert.deepEqual(projects.leavingOn('pc'), ['wingman'], 'asked again at each hello');
   assert.deepEqual(projects.assignedTo('pc'), []);
   assert.equal(projects.fullProfileProject('pc'), 'wingman');
   projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
