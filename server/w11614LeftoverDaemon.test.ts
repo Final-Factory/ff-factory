@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { CHILDREN, ChildDaemons, childFiles, childRootOf, childrenFile, type ChildProc } from './childDaemons.ts';
-import { endLeftover, lastLine, LEFTOVER, lookQuery, parseLook, readRunning, realLeftoverProcs, runningFile, whoIs, writeRunning, type LeftoverProcs, type ProcSeen, type RunningChild } from './childRunning.ts';
-import type { DaemonConfig } from './daemon.ts';
-import type { FromDaemon } from '../server/machineProtocol.ts';
-import { tmpDir } from '../server/testTmp.ts';
+import { CHILDREN, ChildDaemons, childFiles, childRootOf, childrenFile, type ChildProc } from '../machine/childDaemons.ts';
+import { endLeftover, lastLine, LEFTOVER, lookQuery, parseLook, readRunning, realLeftoverProcs, runningFile, whoIs, writeRunning, type LeftoverProcs, type ProcSeen, type RunningChild } from '../machine/childRunning.ts';
+import type { DaemonConfig } from '../machine/daemon.ts';
+import type { FromDaemon } from './machineProtocol.ts';
+import { tmpDir } from './testTmp.ts';
 
 Object.assign(LEFTOVER, { SELF_MS: 60, TERM_MS: 60, KILL_MS: 5_000, LOOK_MS: 5 });
 

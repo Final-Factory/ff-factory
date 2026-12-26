@@ -1622,7 +1622,7 @@ cell until that repo has a home the VM reaches.
   unassign stops the child; the parent's sweeps and the leftover reaper leave the child's root alone.
   A child left hanging by a restart is ended before the next one starts (by Windows itself there), and its worker mid-turn runs on, is adopted
   and ends its turn once (`server/twoPortals.test.ts`, "a project daemon left hanging by a restart", real processes on all
-  three; `machine/childRunning.test.ts` for a reused pid and one that cannot be ended).
+  three; `server/w11614LeftoverDaemon.test.ts` for a reused pid and one that cannot be ended).
 - **On the deployed portal,** after S2 and after each S5 step: log in as a test login for each role, check what each
   sees, and record it in the PR:
   - a Final Factory member, like Lothsahn;
