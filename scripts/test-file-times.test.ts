@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { addEvent, check, lingerS, type FileTime } from './test-file-times.ts';
+import { addEvent, check, lingerS, runLine, type FileTime, type RunTimes } from './test-file-times.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const cwd = path.resolve('/repo');
@@ -17,7 +17,7 @@ test('w5619: a file is its own test: its wall time, its top-level tests added up
   addEvent(files, { name: 'two', nesting: 0, file: f, details: { duration_ms: 2000 } }, cwd, 3000);
   addEvent(files, { name: path.join('server', 'a.test.ts'), nesting: 0, file: f, details: { duration_ms: 284_600 } }, cwd, 284_600);
   addEvent(files, { name: 'no file', nesting: 0, details: { duration_ms: 5 } }, cwd);
-  assert.deepEqual([...files.values()], [{ file: 'server/a.test.ts', wallMs: 284_600, testsMs: 3000, lastTestAt: 3000, lingerMs: 281_600 }]);
+  assert.deepEqual([...files.values()], [{ file: 'server/a.test.ts', wallMs: 284_600, testsMs: 3000, lastTestAt: 3000, lingerMs: 281_600, endMs: 284_600 }]);
   assert.equal(lingerS([...files.values()][0]), 281.6);
 });
 
@@ -45,7 +45,10 @@ test('w10337: a slow start is not a handle left open; a process that lives on af
   const env: NodeJS.ProcessEnv = { ...process.env, FF_TEST_FILE_TIMES: out };
   delete env.NODE_TEST_CONTEXT;
   execFileSync(process.execPath, ['--test', `--test-reporter=${path.join(import.meta.dirname, 'test-file-times.ts')}`, 'start.test.mjs', 'linger.test.mjs'], { cwd: dir, env });
-  const rows = JSON.parse(fs.readFileSync(out, 'utf8')) as FileTime[];
+  const run = JSON.parse(fs.readFileSync(out, 'utf8')) as RunTimes;
+  const rows = run.files;
+  assert.ok(rows.every((r) => r.endMs! >= r.wallMs && r.endMs! <= run.endMs), JSON.stringify(run));
+  assert.match(runLine(run), /^The run: \d+ s, its last file ended at \d+ s, then [\d.]+ s to its end/);
   const by = (n: string) => rows.find((r) => r.file === n)!;
   assert.ok(by('start.test.mjs').wallMs > 2400 && by('linger.test.mjs').wallMs > 2400, JSON.stringify(rows));
   assert.ok(lingerS(by('linger.test.mjs')) > 2, JSON.stringify(rows));
@@ -82,7 +85,7 @@ test('w11306: a file past two thirds of --max-wall is a warning that names it an
   assert.deepEqual(check(rows, 45, 15).near, [], 'no limit, no warning');
 
   const json = path.join(tmpDir('ff-w11306-', t), 'times.json');
-  fs.writeFileSync(json, JSON.stringify(rows.slice(2)));
+  fs.writeFileSync(json, JSON.stringify({ files: rows.slice(2), endMs: 140_000 }));
   // It exits 0 (execFileSync throws otherwise).
   const out = execFileSync(process.execPath, [path.join(import.meta.dirname, 'test-file-times.ts'), '--check', json, '--max-wall', '180'], { encoding: 'utf8' });
   assert.match(out, /^::warning file=server\/near\.test\.ts::136 s in all, near the 180 s limit/m);

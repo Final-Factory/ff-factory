@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { has, prepush } from './prepush.ts';
@@ -67,7 +67,13 @@ test('prepush shellcheck: a planted finding in a VM script fails lint.sh --shell
   cpSync(path.join(ROOT, 'deploy'), path.join(dir, 'deploy'), { recursive: true });
   execFileSync('git', ['init', '--quiet'], { cwd: dir });
   execFileSync('git', ['-c', `user.email=${NOREPLY}`, '-c', 'user.name=CI', 'commit', '--quiet', '--allow-empty', '-m', 'base'], { cwd: dir });
-  // The scripts as they are pass shellcheck: CI's VM lint job proves that on every change to them.
+  // The scripts as they are pass shellcheck: CI's VM lint job proves that on every change to them. So the ones this test
+  // does not plant in are emptied here: linting all of them took 70 s of a CI shard to find the one finding (w11543).
+  const planted = 'deploy/vm/host/lib.sh';
+  const listed = /^scripts=\(([^)]*)\)/m.exec(readFileSync(path.join(dir, 'deploy/vm/test/lint.sh'), 'utf8'))![1].split(/\s+/);
+  assert.ok(listed.includes(planted), 'lint.sh lints the script the finding is planted in');
+  for (const f of listed) if (f !== planted && f !== 'deploy/vm/test/lint.sh') writeFileSync(path.join(dir, f), '#!/usr/bin/env bash\n');
+  assert.equal(prepush(dir, 'HEAD', ['shellcheck']), 0, 'nothing planted yet');
   appendFileSync(path.join(dir, 'deploy/vm/host/lib.sh'), '\nplanted() { ls $1 | grep x; }\n');
   assert.equal(prepush(dir, 'HEAD', ['shellcheck']), 1);
 });
