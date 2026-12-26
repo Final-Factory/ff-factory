@@ -1104,6 +1104,15 @@ without one means it is off or failing, worth a person's look.
   through <m>'s drop (its daemon reports it running)"), and the blocker watch counts a machine online only after its hello
   on the current link (`BlockerFacts.online` is `Machines.hasHello`). A worker not in the hello's `live` list keeps its gate
   and is resumed by it as before.
+- **A crash hold needs the computer's own word that it restarted** (w3740, w11611). When a computer drops unplanned under a
+  worker with a game player or timed leg there, `workersCutOff` keeps an `unproven` hold in the ledger: nothing refuses on
+  it and nobody is told, since a restart of either portal, a daemon update and a network loss look the same from here. The
+  daemon's next hello carries the boot time (`bootedAt`), and `Orchestrators.settleCrashHolds` decides, before any worker is
+  resumed: a boot after the portal last heard from the computer (5 minutes allowed for clocks, and never the boot it already
+  had) makes the hold live, on the request's log, in the guard and in the worker's resume; the same boot ends it in silence.
+  A daemon that sends no boot time holds nothing. A hold already announced that proves false is ended and its worker told.
+  A GPU or login-session crash with no reboot makes no hold. The portal's journal says each verdict on a `crash check: <m>`
+  line: `restarted (booted ..., last heard ...): crash hold on wN` or `did not crash, only its link dropped (...)`.
 - **A machine offline long is named to the dispatcher** (w2433). Once a cut-off gate is older than config
   `ledger.offlineNoticeMinutes` (default 60, at least 5) and its machine is still offline, the blocker watch
   (`Orchestrators.noticeLongOffline`) sends the dispatcher one `[ledger] <m> has been offline N min …` per machine: each
@@ -4636,7 +4645,9 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
 - **A decision the person already made carries into a later turn** (w5896). In a turn that is not theirs (a check-in,
   a timer, a worker update) or one a relay joined, `turnOwnWords` also accepts `words` found verbatim in a message of
   theirs (`from` 'human') in this chat in the last `DECISION_WORDS_HOURS` (72) hours, when the quote has at least
-  `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. lothsahn's 2026-11-25
+  `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. The window is time, never a
+  count of events (w11613: the last 4,000 events of a busy chat were under 16 hours): read any such window with
+  `Store.personMessagesBack`, not `readTranscript(id, n)`. lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
   matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which

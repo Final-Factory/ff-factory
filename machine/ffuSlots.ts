@@ -395,6 +395,43 @@ export function liveFfuSlotMax(root: string, env: NodeJS.ProcessEnv = {}): numbe
   const max = env.FF_FFU_SLOTS_MAX?.trim() ? Number(env.FF_FFU_SLOTS_MAX) : NaN;
   return liveCountFile(root) ?? (Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX);
 }
+/** w11592: a line per take, release, leave or sweep a worker ran in its own process. The daemon makes the file on Windows (ffuSlotsLock.ts); nothing else does. */
+export const OWN_RUNS_LOG = 'own-runs.log';
+export const SLOTS_PROBE = '.w11592-probe-';
+
+/**
+ * w11592: whether the slots' folder refuses this process a new name (daemon.json `ffuSlotsLock` "on", ffuSlotsLock.ts). Asked
+ * of the folder, not of a setting: the daemon closes and opens it while agents run. Only a refusal counts; anything else is no.
+ */
+export function slotsFolderClosed(root: string): boolean {
+  const probe = path.join(slotsBase(root), `${SLOTS_PROBE}${process.pid}`);
+  try {
+    fs.mkdirSync(probe);
+  } catch (e) {
+    return ['EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '');
+  }
+  try {
+    fs.rmdirSync(probe);
+  } catch {
+    // Held open for a moment (an antivirus): an empty folder stays, whose name the audit knows.
+  }
+  return false;
+}
+
+/** w11592: counts a worker's own run that writes in the slots' folder; `away`: it asked the daemon first, which "on" makes it do until the daemon is back. Never a Medium agent's, nor the daemon's. */
+export function noteOwnRun(argv: readonly string[], env: NodeJS.ProcessEnv, d: Pick<FfuSlotDeps, 'medium' | 'root' | 'session'>, away: boolean): void {
+  if (env[FFU_SLOT_LEASE_VAR] === 'run' || d.medium || !d.session || !['take', 'release', 'leave', 'sweep'].includes(argv[0] ?? '')) return;
+  try {
+    const fd = fs.openSync(path.join(slotsBase(d.root), OWN_RUNS_LOG), fs.constants.O_WRONLY | fs.constants.O_APPEND);
+    try {
+      fs.writeSync(fd, `${new Date().toISOString()} ${argv[0]} ${d.session} ${away ? 'away' : 'direct'}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // No file (another OS, an older daemon) or a busy one: the run matters more than its count.
+  }
+}
 export const slotDir = (root: string, id: string) => path.join(slotsBase(root), id);
 export const slotCheckout = (root: string, id: string) => path.join(slotDir(root, id), 'ffu');
 export const slotTarget = (root: string, id: string) => path.join(slotDir(root, id), 'target');
@@ -922,6 +959,7 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T, waiting?: () => void, kind: ty
           // that keeps failing is a real permissions problem, said with its code (review w7568), not as a held lock.
           busyTries = fileBusy(e) ? busyTries + 1 : 0;
           if (busyTries >= LOCK_BUSY_TRIES) {
+            if (slotsFolderClosed(d.root)) throw new Error(`only the daemon may write in ${fwd(slotsBase(d.root))} (ffuSlotsLock), and this agent does not ask it for slots: its agent must start again (w11592)`);
             throw new Error(`the ffu slots' lock ${lock} could not be made: ${code} ${busyTries} times in a row (check that folder's permissions)`);
           }
           const st = fileBusy(e) ? undefined : fs.statSync(lock, { throwIfNoEntry: false });
@@ -4523,10 +4561,11 @@ export function takeWaitLine(d: FfuSlotDeps, asked: number): string {
 /**
  * w5616: a worker's take, release or sweep under the lease: the daemon runs it (`ffu/slot`), and a take's lines (envLines,
  * with this worker's own pinned Rust) are written here. A daemon that cannot be reached, or one with the lease off or no
- * such call (an older one), leaves it to the local run (`local`), said once: the fence does not close the slots to workers
- * until the per-slot fence's "on". A daemon that was asked and did not answer is not asked twice, nor run here.
+ * such call (an older one), leaves it to the local run (`local`), said once. Where the slots' folder is closed to this process
+ * (w11592) a local run cannot work, so it asks again until the daemon is back, for DAEMON_BACK_MS at most. A daemon that was
+ * asked and did not answer is not asked twice, nor run here.
  */
-export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: BrokerCall, local: (d: FfuSlotDeps) => number, pause: (ms: number) => Promise<void> = abortableSleep, notice = { firstMs: 10_000, everyMs: 2 * 60_000 }): Promise<number> {
+export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: BrokerCall, local: (d: FfuSlotDeps) => number, pause: (ms: number) => Promise<void> = abortableSleep, notice = { firstMs: 10_000, everyMs: 2 * 60_000 }, closed: (root: string) => boolean = slotsFolderClosed): Promise<number> {
   const { cmd, opts } = parseSlotArgs(argv) as { cmd: string; opts: Map<string, string | true> };
   const opt = (k: string) => {
     const v = opts.get(k);
@@ -4542,7 +4581,10 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
     }
     body.wait = Math.min(FFU_BROKER_MAX_WAIT_MIN, Math.ceil(Number(wait)));
   }
+  const ask = () => (cmd === 'take' ? takeOverRestarts(body, d, call, pause) : call(body, brokeredDeadlineMs()));
+  const notLeasing = (e: unknown) => e instanceof RpcUnavailable || (e instanceof RpcRefused && (e.status === 404 || e.status === 409));
   let a: BrokeredAnswer;
+  let away: number | undefined;
   const asked = d.now();
   const tell = () => d.say(takeWaitLine(d, asked));
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4555,9 +4597,23 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
     timer.unref();
   }
   try {
-    a = cmd === 'take' ? await takeOverRestarts(body, d, call, pause) : await call(body, brokeredDeadlineMs());
+    for (;;) {
+      try {
+        a = await ask();
+        break;
+      } catch (e) {
+        if (!notLeasing(e) || !closed(d.root)) throw e;
+        if (away === undefined) d.say(`ffu-slot: the daemon does not answer (${(e as Error).message}), and only it may write in ${fwd(slotsBase(d.root))}: asking again for up to ${DAEMON_BACK_MS / 60_000} min (w11592)\n`);
+        away ??= d.now();
+        if (d.now() - away >= DAEMON_BACK_MS) {
+          d.say(`ffu-slot: the daemon is still not leasing slots (${(e as Error).message}). Nothing was changed; run the same command again later (w11592)\n`);
+          return 3;
+        }
+        await pause(DAEMON_BACK_POLL_MS);
+      }
+    }
   } catch (e) {
-    if (e instanceof RpcUnavailable || (e instanceof RpcRefused && (e.status === 404 || e.status === 409))) {
+    if (notLeasing(e)) {
       d.say(`ffu-slot: the daemon does not lease slots here (${(e as Error).message}); running it here (w5616)\n`);
       // Review w7747 C: with the machine's CARGO_HOME, as before the lease; the slot's own home is seeded only by the daemon.
       return local({ ...d, lease: false });
@@ -4783,8 +4839,14 @@ if (isMainModule(import.meta.filename)) {
       const d = realFfuSlotDeps();
       // Fourth review: the look again runs with the deps the first run used (a broker fallback's lease: false).
       let last = d;
-      const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, (last = dd));
-      let code = brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
+      const asks = brokerWanted(argv, process.env, d);
+      let noted = false;
+      const local = (dd: FfuSlotDeps = d) => {
+        if (!noted) noteOwnRun(argv, process.env, dd, asks);
+        noted = true;
+        return ffuSlotMain(argv, (last = dd));
+      };
+      let code = asks ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
       code = await retakeAfterAsk(argv, code, d.admission, () => askFirstCleanup(process.env, d.say), () => local(last));
       const stop = failedSetupStdout(argv, code);
       if (stop) process.stdout.write(stop, () => process.exit(code));

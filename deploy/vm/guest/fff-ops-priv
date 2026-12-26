@@ -336,7 +336,14 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" cell logs "${@:3}"
         ;;
-      *) refuse "cell list | cell status ID | cell logs ID [--since T] [--until T] [-n N] [--oom] | cell start ID with a cell-start grant | cell help (create, archive and apply are a person's or the hub's)" ;;
+      files)
+        # w11564: counts, dates and hashes of what a cell keeps, never contents; fff-cell reads as the cell's own account.
+        if ! [[ ${3:-} =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || ! { [ $# -eq 3 ] || { [ $# -eq 4 ] && [ "$4" = --deleted ]; } || { [ $# -eq 5 ] && [ "$4" = --find ] && [[ $5 =~ ^(review|uploads|transcripts|attachments)(/[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{0,199}){1,6}$ ]]; }; }; then
+          refuse "cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
+        fi
+        exec "$FFFCTL" cell files "${@:3}"
+        ;;
+      *) refuse "cell list | cell status ID | cell logs ID [--since T] [--until T] [-n N] [--oom] | cell files ID [--deleted | --find FOLDER/PATH] | cell start ID with a cell-start grant | cell help (create, archive and apply are a person's or the hub's)" ;;
     esac
     ;;
   fence-check)
@@ -449,8 +456,8 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help | rehearse-rollback | check-reports | check-files)
-        if [ "$2" = check-files ] && [ $# -eq 3 ] && [ "$3" = --missing ]; then exec "$FFFCTL" migrate-h4 check-files --missing; fi
+      status | help | rehearse-rollback | check-reports | check-files | check-chats)
+        if [[ $2 == check-files || $2 == check-chats ]] && [ $# -eq 3 ] && [ "$3" = --missing ]; then exec "$FFFCTL" migrate-h4 "$2" --missing; fi
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -506,13 +513,18 @@ case "${1:-help}" in
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
+      restore-chats | undo-restore-chats)
+        # w11564: adds the chats Final Factory's portal deleted, out of the split's backup, or takes those copies back.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 "$2" --by "$4"
+        ;;
       free-originals)
         # w11564: counts the main portal's originals of those copies; --apply deletes them, only after that person said so.
         if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
         [[ $# -eq 5 && $3 == --apply && $4 == --by && ( $5 == ben || $5 == lothsahn ) ]] || refuse "migrate-h4 free-originals [--apply --by ben|lothsahn]"
         exec "$FFFCTL" migrate-h4 free-originals --apply --by "$5"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --by ben|lothsahn]" ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --by ben|lothsahn] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

@@ -213,6 +213,48 @@ async function endOfFile(file: string, gz?: string): Promise<string | undefined>
   }
 }
 
+const HUMAN_MARK = '"from":"human"';
+/** The longest piece humanLinesBack reads at once. */
+const BACK_CHUNK = 8 * 1024 * 1024;
+
+/**
+ * The lines of a transcript that carry HUMAN_MARK, newest first, back to the first piece that starts before `since`. `read` gives
+ * the bytes from..to of its `size`. Only those lines are made into strings: the tool output that fills the file is passed as bytes.
+ */
+function* humanLinesBack(read: (from: number, to: number) => Buffer, size: number, since: number): Generator<string> {
+  let end = size;
+  let rest: Buffer[] = []; // the end of a line whose start is not read yet, in file order
+  for (let chunk = TAIL_CHUNK; end > 0; chunk = Math.min(chunk * 2, BACK_CHUNK)) {
+    const from = Math.max(0, end - chunk);
+    const piece = read(from, end);
+    end = from;
+    const nl = from > 0 ? piece.indexOf(0x0a) : -1;
+    if (from > 0 && nl < 0) {
+      rest.unshift(piece);
+      continue;
+    }
+    const buf = Buffer.concat([piece.subarray(nl + 1), ...rest]);
+    rest = [piece.subarray(0, nl + 1)];
+    for (let to = buf.length; to > 0; ) {
+      const hit = buf.lastIndexOf(HUMAN_MARK, to - 1);
+      if (hit < 0) break;
+      const start = buf.lastIndexOf(0x0a, hit) + 1;
+      const stop = buf.indexOf(0x0a, hit);
+      yield buf.toString('utf8', start, stop < 0 ? buf.length : stop);
+      to = start;
+    }
+    const oldest = firstLineTime(buf);
+    if (oldest !== undefined && oldest < since) return;
+  }
+}
+
+/** The time of the first line in `buf`, read from that line's end alone. */
+function firstLineTime(buf: Buffer): number | undefined {
+  const nl = buf.indexOf(0x0a);
+  const end = nl < 0 ? buf.length : nl;
+  return lineTime(buf.toString('utf8', Math.max(0, end - 200), end));
+}
+
 /** Non-empty lines in `buf` after its first newline: the lines a tail read holds whole. */
 function completeLines(buf: Buffer): number {
   let n = 0;
@@ -1265,6 +1307,71 @@ export class Store {
       if (!t) return [];
       const events = parseLines(t.text);
       if (t.whole || (events[0] && events[0].seq <= seq)) return events.filter((e) => e.seq >= seq);
+    }
+  }
+
+  /**
+   * w11613: the messages from 'human' in a transcript since `since` (ms), newest first, however many events lie between them. Read
+   * backwards from the end and only as far as the caller goes on: a recent message costs little, none at all costs the window.
+   */
+  *personMessagesBack(sessionId: string, since: number): Generator<Extract<TranscriptEvent, { kind: 'user' }>> {
+    const seen = new Set<number>(); // a line being appended may be both on its way and on disk
+    for (const line of this.humanLines(sessionId, since)) {
+      const e = parseLines(line).at(0);
+      if (e?.kind !== 'user' || e.from !== 'human' || !(Date.parse(e.t) >= since) || seen.has(e.seq)) continue;
+      seen.add(e.seq);
+      yield e;
+    }
+  }
+
+  private *humanLines(sessionId: string, since: number): Generator<string> {
+    const inBuffer = (buf: Buffer) => humanLinesBack((from, to) => buf.subarray(from, to), buf.length, since);
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) yield* inBuffer(Buffer.from((p.whole ?? '') + p.landing + p.waiting));
+    if (p?.whole !== undefined) return;
+    let fd: number;
+    try {
+      fd = fs.openSync(f, 'r');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const buf = this.compressedSince(f, since);
+      if (buf) yield* inBuffer(buf);
+      return;
+    }
+    try {
+      const read = (from: number, to: number) => {
+        const buf = Buffer.alloc(to - from);
+        let got = 0;
+        while (got < buf.length) {
+          const n = fs.readSync(fd, buf, got, buf.length - got, from + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        return buf.subarray(0, got);
+      };
+      yield* humanLinesBack(read, fs.fstatSync(fd).size, since);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** A compressed transcript back to `since` at least: its tail file when that reaches so far, else all of it. */
+  private compressedSince(f: string, since: number): Buffer | undefined {
+    try {
+      const tail = fs.readFileSync(`${f}.gz.tail`);
+      const nl = tail.indexOf(0x0a);
+      const head = JSON.parse(tail.toString('utf8', 0, nl)) as { of?: number; whole?: boolean };
+      const body = tail.subarray(nl + 1);
+      if (head.of === fs.statSync(`${f}.gz`).size && (head.whole || (firstLineTime(body) ?? Infinity) < since)) return body;
+    } catch {
+      // no tail file, or a damaged one: the transcript is unzipped
+    }
+    try {
+      return zlib.gunzipSync(fs.readFileSync(`${f}.gz`));
+    } catch {
+      const text = this.textOnDisk(f); // the write thread may just have put the plain file back
+      return text === undefined ? undefined : Buffer.from(text);
     }
   }
 

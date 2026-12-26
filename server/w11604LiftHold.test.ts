@@ -2,7 +2,7 @@
 // worker at once: 23 folders and about 55 GB on biscuit for 5 places. The real daemons are in twoPortals.test.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LIGHT_FOLDER_GB, PlaceAgain, REFUSED_START_MS } from './placeAgain.ts';
+import { LIGHT_FOLDER_COPY_GB, LIGHT_FOLDER_GB, lightFolderGB, PlaceAgain, REFUSED_START_MS } from './placeAgain.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import type { Machine, MachineSandbox, SessionInfo } from '../shared/types.ts';
 
@@ -14,8 +14,8 @@ const stopped = (id: string, over: Partial<SessionInfo> = {}): W =>
 const folder = (id: string, sessionIds: string[] = []) => ({ id, name: id, path: `/r/agent-work/${id}`, kind: 'light', status: 'ready', unity: { state: 'stopped' }, sessionIds, createdAt: '2026-12-01T00:00:00Z' }) as unknown as MachineSandbox;
 
 /** One computer: a send queue in order, a portal that sees `cap` places, a daemon that starts up to `daemonFree` more workers. */
-function computer(workers: W[], o: { cap: number; daemonFree?: number; sandboxes?: MachineSandbox[]; freeGB?: number; warnGB?: number }) {
-  const machine = { id: 'pc', online: true, sandboxes: o.sandboxes ?? [] } as unknown as Machine;
+function computer(workers: W[], o: { cap: number; daemonFree?: number; sandboxes?: MachineSandbox[]; freeGB?: number; warnGB?: number; platform?: Machine['platform'] }) {
+  const machine = { id: 'pc', online: true, platform: o.platform ?? 'linux', sandboxes: o.sandboxes ?? [] } as unknown as Machine;
   let now = NOW;
   let daemonFree = o.daemonFree ?? Infinity;
   const queue = workers.map((info) => ({ info, refusedAt: undefined as number | undefined }));
@@ -135,7 +135,7 @@ test('w11604: a folder that does not fit above the disk warning line is not made
   const none = stopped('none');
   const c = computer([own, none], { cap: 5, sandboxes: [folder('agent1', ['own'])], freeGB: 15 + LIGHT_FOLDER_GB - 1 });
   const why = c.p.answer(none)!;
-  assert.match(why, /^waiting for disk space before its light agent folder is made: pc has 17\.0 GB free, .* warning line of 15 GB$/);
+  assert.match(why, /^waiting for disk space before its light agent folder is made: pc has 15\.0 GB free, .* warning line of 15 GB$/);
   assert.doesNotMatch(why, ROOM_WAIT, 'its work is on this computer: no reason to move it');
   assert.equal(c.p.answer(own), undefined);
   assert.equal(own.machineSandbox, 'agent1');
@@ -144,4 +144,15 @@ test('w11604: a folder that does not fit above the disk warning line is not made
   roomy.drain();
   await roomy.settle();
   assert.equal(roomy.made.length, 1);
+});
+
+test('w11605: a new light folder needs 1 GB on Linux and macOS, and a full copy of the caches on Windows or an unknown computer', () => {
+  const refusal = (platform: Machine['platform'], freeGB: number) => {
+    const none = stopped('none');
+    return computer([none], { cap: 5, freeGB: 15 + freeGB, platform }).p.answer(none);
+  };
+  for (const platform of ['linux', 'darwin'] as const) assert.match(refusal(platform, LIGHT_FOLDER_GB)!, /^being placed in a new light agent folder/, platform);
+  assert.match(refusal('win32', LIGHT_FOLDER_GB)!, /a new folder needs 3 GB above its warning line/);
+  assert.match(refusal('win32', LIGHT_FOLDER_COPY_GB)!, /^being placed in a new light agent folder/);
+  assert.equal(lightFolderGB({ platform: undefined }), LIGHT_FOLDER_COPY_GB);
 });

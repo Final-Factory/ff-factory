@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compileCacheEnvSource, Daemon, withRootDefaults, type CompileCacheEnvSource, type DaemonConfig, type Probes } from './daemon.ts';
-import { fullChildConfig } from './childDaemons.ts';
+import { childConfig, fullChildConfig } from './childDaemons.ts';
 import { childFenceFile } from './childFence.ts';
 import { RUNNER_RIG } from './ciRunnerOwner.ts';
 import { toolCommands, toolSource } from './baseline.ts';
@@ -13,6 +13,7 @@ import { projectToolsFlag, projectToolsLogLine } from './projectTools.ts';
 import { readFenceProbeTargets } from './readFence.ts';
 import { pinnedRust } from './sharedCaches.ts';
 import { readLockArgs } from './writeLock.ts';
+import { agentGitDir, gitBashPath, gitExePath } from '../server/agentGit.ts';
 import { agentNodePathDir, pinnedPosixNode } from '../server/agentNode.ts';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../server/agentNodePin.ts';
 import { pinnedAgentPython } from '../server/agentPython.ts';
@@ -167,7 +168,13 @@ function computer(t: TestContext) {
     t.after(() => d.loadGate.stop());
     return d;
   };
-  return { root, appDir, childAppDir: childCfg.appDir!, main: () => start(mainCfg), project: () => start(childCfg) };
+  const light = (): Side => {
+    const cfg = withRootDefaults({ ...childConfig(mainCfg, 'light', 2, path.join(dir, 'ff-light')), token: 't', ...base } as unknown as DaemonConfig);
+    fs.mkdirSync(cfg.appDir!, { recursive: true });
+    fs.writeFileSync(childFenceFile(cfg.appDir!), JSON.stringify({ secrets: [], codeAppDir: appDir }));
+    return start(cfg);
+  };
+  return { root, appDir, childAppDir: childCfg.appDir!, main: () => start(mainCfg), project: () => start(childCfg), light };
 }
 
 const place = (file: string, text = '') => {
@@ -213,4 +220,16 @@ test('the first look waits for the sccache check, so a placed sccache is not cal
   };
   assert.doesNotMatch(await look({ ok: true, why: '' }), /sccache/);
   assert.match(await look({ ok: false, why: 'not placed' }), /sccache/);
+});
+
+test("w11612: on Windows a light project daemon gives its workers the main install's Git, and says NOT READY without it", { skip: process.platform !== 'win32' && 'the agents have a Git of their own on Windows only' }, async (t) => {
+  const pc = computer(t);
+  const light = pc.light() as Side & { agentGitDir(): string | undefined };
+  const flag = async () => (await light.addProjectTools({ tools: {}, flags: {} })).flags[PROJECT_TOOLS_FLAG];
+  assert.match(await flag(), /^missing: .*\bgit\b/);
+  const git = agentGitDir(pc.root);
+  place(gitExePath(git));
+  place(gitBashPath(git));
+  assert.equal(light.agentGitDir(), git);
+  assert.doesNotMatch(await flag(), /\bgit\b/);
 });

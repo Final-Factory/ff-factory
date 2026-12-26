@@ -52,7 +52,7 @@ import { buildOptions } from './launch.ts';
 import { AttachmentStore } from './attachments.ts';
 import { readCrashHold, readTimedAsk, writeBenchPriorities } from '../machine/benchLock.ts';
 import { checkCrashHoldLaunch } from './guard.ts';
-import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
+import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, openCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
 import {
   shortSlowTurns,
   BEN,
@@ -1249,6 +1249,8 @@ test("w3740: a machine that drops under a worker's game player holds its request
   await until('its first turn', () => a.info.status === 'idle');
   // pc drops (unplanned) with both mid-turn; only a's game player ran there in the last half hour.
   o.workersCutOff('pc', [a.id, b.id], { [a.id]: 'its "running player pid 57328 slot 0" ticket there, last seen 21:34Z' });
+  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 0, 'the link dropped, no more: nothing holds yet (w11611)');
+  assert.equal(o.settleCrashHolds('pc', new Date().toISOString(), new Set()), true, 'it booted since');
   const w1 = store.work.get('w1')!;
   assert.equal(w1.crashHolds?.length, 1);
   assert.equal(store.work.get('w2')!.crashHolds, undefined, 'no player of its own there: no hold');
@@ -1296,6 +1298,7 @@ test("w3740: a machine that drops under a worker's game player holds its request
 
   // A second drop under its player holds it again.
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "probe" ticket there, last seen 22:10Z' });
+  o.settleCrashHolds('pc', new Date().toISOString(), new Set());
   assert.equal(liveCrashHolds(w1, 'pc').length, 1);
 });
 
@@ -1306,10 +1309,10 @@ test('w3740: a worker that ran on through the drop (a network blip) shows the ma
   const a = await startedFor(env, 'w1');
   await until('its first turn', () => a.info.status === 'idle');
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "running player pid 1" ticket there, last seen 10:00Z' });
-  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 1);
+  assert.equal(openCrashHolds(store.work.get('w1')!).length, 1);
   o.workersLived('pc', [a.id]);
   const w1 = store.work.get('w1')!;
-  assert.equal(liveCrashHolds(w1).length, 0);
+  assert.equal(openCrashHolds(w1).length, 0);
   assert.match(w1.crashHolds![0].clearedBy ?? '', /ran on through the drop/);
   assert.equal(agents.benchPriorities('pc')[a.id].crashHold, undefined);
   o.workersCutOff('pc', [a.id]);

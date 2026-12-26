@@ -348,6 +348,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
     ...(f.ownTemp === 'off' || f.ownTemp === 'warn' || f.ownTemp === 'on' ? { ownTemp: f.ownTemp } : {}),
     ...(f.sandboxRootLock === 'off' || f.sandboxRootLock === 'warn' || f.sandboxRootLock === 'on' ? { sandboxRootLock: f.sandboxRootLock } : {}),
+    ...(f.ffuSlotsLock === 'off' || f.ffuSlotsLock === 'warn' || f.ffuSlotsLock === 'on' ? { ffuSlotsLock: f.ffuSlotsLock } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' || f.ffuSlotLease === 'start' ? { ffuSlotLease: f.ffuSlotLease } : {}),
     ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'cargo' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),

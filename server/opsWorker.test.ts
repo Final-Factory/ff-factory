@@ -57,6 +57,10 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     // w11542: a cell's journal and OOM kills, and the help forms people type
     'fffctl cell logs final-factory',
     'fffctl cell logs final-factory --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500 --oom',
+    // w11564: what a cell keeps, and the chats its portal deleted
+    'fffctl cell files final-factory --deleted',
+    'fffctl cell files final-factory --find review/w1-look/pair-battery.png',
+    'fffctl migrate-h4 check-chats --missing',
     'fffctl --help',
     'fffctl cell --help',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
@@ -1390,6 +1394,16 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(machineUpdateSshFlags('win32', { sandboxRootLock: 'off' }), ['-SandboxRootLock off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { sandboxRootLock: 'warn' }), ['--sandbox-root-lock warn'], 'written everywhere, acts on Windows');
+  // w11592: the ffu slots folder's lock, off, warn or on and nothing else; the link and ssh routes both carry it.
+  for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ffuSlotsLock: bad as never }), /ffu_slots_lock: off, warn or on/);
+  for (const m of ['off', 'warn', 'on'] as const) {
+    ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ffuSlotsLock: m });
+    await turnEnded(sessions);
+    const flWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+    assert.ok(flWin.text.includes(`-FfuSlotsLock ${m} -MachineConfig warn"'`), flWin.text);
+  }
+  assert.deepEqual(machineUpdateSshFlags('win32', { ffuSlotsLock: 'off' }), ['-FfuSlotsLock off']);
+  assert.deepEqual(machineUpdateSshFlags('linux', { ffuSlotsLock: 'warn' }), ['--ffu-slots-lock warn'], 'written everywhere, acts on Windows');
   // w5616: each slot's Claude Code home, off, warn or on and nothing else, every OS; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'biscuit', workId: 'w847', slotClaudeHome: bad as never }), /slot_claude_home: off, warn or on/);
   ops.machineInstall(ben, { machine: 'beast', workId: 'w847', slotClaudeHome: 'warn' });

@@ -67,6 +67,7 @@ const ALLOWED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'slotFence',
   'ownTemp',
   'sandboxRootLock',
+  'ffuSlotsLock',
   'slotClaudeHome',
   'ffuSlotLease',
   'ffuCacheShare',
