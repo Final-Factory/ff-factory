@@ -1046,8 +1046,8 @@ export interface ApprovedBenchMark {
  * w3740 (ben, after w3704 crashed his m3 twice in one request: "you really need to stop crashin git"): a machine went
  * offline mid-turn under this request's worker within CRASH_HOLD_WINDOW_MS of a game player or exclusive timing ticket of
  * that worker there, so the request launches no game player on that machine again until a person clears it in their own
- * turn with their verbatim words (clear_crash_hold). `cleared` ends it; a worker that ran on through the drop (a network
- * blip, w2474) ends it too, with `clearedBy` saying so.
+ * turn with their verbatim words (clear_crash_hold). `cleared` ends it. w11611: the drop alone only makes it `unproven`,
+ * which holds nothing and is told to nobody; the machine's next hello settles it by its boot time (crashHolds.ts restarted).
  */
 export interface CrashHold {
   machine: string;
@@ -1057,6 +1057,13 @@ export interface CrashHold {
   worker: string;
   /** What it ran there last: the ticket's "what" and when the portal last saw it. */
   why: string;
+  /** w11611: only the link dropped so far; whether the computer went down is not known yet. */
+  unproven?: true;
+  /** w11611: when the portal last heard the machine before the drop (default: `at`), and the boot time its hello had said. */
+  heardAt?: string;
+  bootBefore?: string;
+  /** w11611: the later boot time that proved the computer went down. */
+  booted?: string;
   cleared?: string;
   clearedBy?: string;
   /** The person's own words that cleared it. */

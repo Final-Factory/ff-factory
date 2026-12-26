@@ -2,7 +2,7 @@ import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
-import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
+import { noteBench, recentPlayers, type DropFacts, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type WorkSettingEntry } from '../shared/workSettings.ts';
 import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
@@ -1354,7 +1354,14 @@ export class MachineManager {
    * Workers cut off mid-turn by a machine's link dropping (w2433, wired by index.ts to the ledger): their requests are
    * marked Blocked on the machine. Returns the workers that got a gate, whose resume the gate's clearing does.
    */
-  workersCutOff?: (machineId: string, sessionIds: string[], players?: Record<string, string>) => string[];
+  workersCutOff?: (machineId: string, sessionIds: string[], players?: Record<string, string>, drop?: DropFacts) => string[];
+  /**
+   * w11611: a machine said hello: its boot time settles the crash holds its drop left unproven (Orchestrators.settleCrashHolds).
+   * True when a hold came or went, so its guard hears it at once.
+   */
+  crashEvidence?: (machineId: string, bootedAt: string | undefined, live: ReadonlySet<string>) => boolean;
+  /** w11611: the boot time each machine's last hello said. */
+  private readonly bootedAt = new Map<string, string>();
   /** w3740: the last game player or exclusive timing ticket each worker held on each machine (server/crashHolds.ts). */
   private readonly playerSeen = new Map<string, PlayerSeen>();
   /** Workers the daemon's hello reports still running after a drop (w2474): the wait their cut-off gave them goes. */
@@ -4135,6 +4142,7 @@ export class MachineManager {
   }
 
   private detach(id: string) {
+    const heardAt = this.links.get(id)?.lastPong ?? Date.now();
     this.links.delete(id);
     // w7002: a write sent on this link may be lost with it; the next hello sends it again.
     this.mcWrites.delete(id);
@@ -4194,10 +4202,11 @@ export class MachineManager {
     // itself (an update over its link after every deploy, a forced redeploy): the daemon is back in seconds and its agents
     // run on (w605), so the gate only flashed the machine's requests Blocked and "went offline" in the ledger every deploy;
     // a worker such a drop did stop is resumed by the cutOff path below instead.
-    // w3740: and a worker whose game player or timed leg ran there in the last half hour holds its requests off players there
+    // w3740: and a worker whose game player or timed leg ran there in the last half hour holds its requests off players there,
+    // once its next hello's boot time shows the computer went down (w11611)
     const players = expected === undefined ? recentPlayers(this.playerSeen.get(id), midTurn, Date.now()) : {};
     this.playerSeen.delete(id);
-    const gated = expected === undefined && midTurn.length ? new Set(this.workersCutOff?.(id, midTurn, players) ?? []) : new Set<string>();
+    const gated = expected === undefined && midTurn.length ? new Set(this.workersCutOff?.(id, midTurn, players, { heardAt, bootedAt: this.bootedAt.get(id) }) ?? []) : new Set<string>();
     const resume = midTurn.filter((sid) => !gated.has(sid));
     if (why === false) this.cutOff.delete(id);
     else if (resume.length) {
@@ -4386,6 +4395,11 @@ export class MachineManager {
             this.store.putSession(s.info);
           }
         }
+        // w11611: before anything resumes a worker, and also when this portal restarted since the drop (no droppedAt then).
+        const bootedAt = typeof msg.bootedAt === 'string' ? msg.bootedAt : undefined;
+        if (bootedAt) this.bootedAt.set(id, bootedAt);
+        else this.bootedAt.delete(id);
+        if (this.crashEvidence?.(id, bootedAt, live)) this.pushBenchPrioritiesTo(id);
         // w2474: a worker the drop cut off mid-turn whose process ran on is not Blocked on this machine any more.
         if (dropped !== undefined) {
           const lived = m.sessionIds.filter((sid) => live.has(sid));
