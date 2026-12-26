@@ -1106,6 +1106,8 @@ let ownGitEnv: Env | undefined;
 export function setOwnGitEnv(env: Env | undefined): void {
   ownGitEnv = env;
 }
+/** What setOwnGitEnv set: a daemon hands it to its agent hosts, whose guard asks remotes a worker names too. */
+export const ownGitEnvNow = (): Env | undefined => ownGitEnv;
 const callEnv = (env: Env | undefined): Env => (ownGitEnv ? { ...(env ?? process.env), ...ownGitEnv } : (env ?? process.env));
 
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */

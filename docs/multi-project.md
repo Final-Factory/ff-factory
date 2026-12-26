@@ -237,6 +237,15 @@ make Final Factory logins, which is what they are for.
 a project runs what that project's cell sends, and a remote cell runs code nobody here chose. So the limits are kept by
 the project's child daemon on the computer; the cell cannot turn one off.
 
+**Each limit only warns until its rule is turned on for the computer.** Two keys in the computer's own `daemon.json`, copied
+into every child's at its start: `childFenceMode` (a light child's fence, folders, launch values, messages and leftover runs)
+and `childGithubMode` (the computer's `gh` login). `warn`, the default, changes nothing for a run: the child's log says once per
+run what `on` would do (`... (warn only, w11548)`: which runs are outside the fence, which would be refused, which variables
+would go, which have no project token). `on` enforces it. To go live: read those lines on each connected computer, give the
+projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart. The start-up line
+`project rules: ...` says which hold. The checks for a planted link before a light folder is made or deleted, and before an
+attachment is written, always hold. The table is what `on` gives:
+
 | | A light child (its own root, `ff-<id>`) | A full-profile child (Final Factory's, `sharedRoot`) |
 |---|---|---|
 | **Worker fence** | Every run, or it does not start. The fence of its OS is on whatever `daemon.json` or `worker_fence` says: Low integrity on Windows, seatbelt on macOS, Landlock on Linux | As its parent's settings say; standing agents run outside it |
@@ -246,7 +255,7 @@ the project's child daemon on the computer; the cell cannot turn one off.
 | **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
 | **What the daemon writes or deletes for a run** (its folder, attachments, seed files) | Refused when a link stands in the way, looked at right before. An attachment is downloaded into the daemon's own folder first | Attachments are never written through a linked `Inbox` or file |
 | **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
-| **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh` use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
+| **The computer's own `gh` login** | The daemon never reads or lends it. Its own `git` and `gh`, and those of the guard in each agent's host, use the project's token or none: no credential helper, `.netrc`, askpass program, ssh key or global setting that could hold a login. A run may still find one: see below | The same |
 
 - **No project token means no GitHub.** `GH_CONFIG_DIR` is an empty folder in the child's root and `GH_TOKEN` is the word
   `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past

@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { applyDetachedSetup, launchDetached, type DetachedSetup } from '../server/spawnThread.ts';
+import { ownGitEnvNow, setOwnGitEnv } from '../server/safeGit.ts';
 import { childStarts, type StartStreak } from './startStreak.ts';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
@@ -399,6 +400,8 @@ export interface HostStart {
   info: SessionInfo;
   /** The transcript's last seq so far: the host numbers on from it. */
   seq: number;
+  /** w11548: what the host's own git starts with (server/safeGit.ts setOwnGitEnv), in a child daemon that lends no login. */
+  gitEnv?: Record<string, string | undefined>;
   spec: LaunchSpec;
   editorUp?: boolean;
   /**
@@ -900,7 +903,7 @@ export class HostedSession implements SessionHandle {
         { path: f.in, data: JSON.stringify(firstCmd) + '\n' },
       ],
     };
-    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
+    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, ...(ownGitEnvNow() ? { gitEnv: ownGitEnvNow() } : {}), spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
     // Tests that pass a custom launch expect the files on disk before launch runs; the daemon uses launchHost, which hands
     // `setup` to the spawn thread with the launch so no synchronous file call runs on the event loop (w11342).
     if (this.deps.launch) applyDetachedSetup(setup);
@@ -1758,6 +1761,7 @@ export const holdsTranscripts = (lock: string[], transcripts?: string) => !!tran
 
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */
 export async function runHost(dir: string, start: HostStart): Promise<void> {
+  if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.

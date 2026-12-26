@@ -95,7 +95,7 @@ import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } 
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
-import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, isChild, isLightChild, isOwnRun, lightChildRefusal, withGhToken, withGithubNote } from './childRuns.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, withGhToken, withGithubNote } from './childRuns.ts';
 import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -762,6 +762,12 @@ export interface DaemonConfig {
    * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
    */
   closedTempPackMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11548: this computer's two rules for the projects connected to it (machine/childRuns.ts), copied into each child's file:
+   * every run of a light child fenced to its root or refused; the computer's GitHub login never lent. "warn" (unset) only logs.
+   */
+  childFenceMode?: 'warn' | 'on';
+  childGithubMode?: 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -1667,7 +1673,7 @@ export class Daemon {
 
   constructor(cfg: DaemonConfig, makeSession?: SessionFactory, probes: Probes = REAL_PROBES, poolDeps?: PoolDeps, guardEffects?: MachineGuardEffects, voiceDeps?: Partial<ConstructorParameters<typeof DaemonVoice>[2]>, reaperDeps?: ReaperDeps, leftoverDeps?: Partial<LeftoverDeps>, liveDeps?: (sandbox: string) => LiveDeps) {
     // w11548: a project's light child runs nothing outside the fence, so its key is on whatever its file says.
-    if (isLightChild(cfg)) cfg = childFenceOn(cfg, process.platform);
+    if (fencesAll(cfg)) cfg = childFenceOn(cfg, process.platform);
     this.cfg = cfg;
     // w5576/w5715: the portal hosts it follows. Its own portalUrl and previousPortalUrl are always dialled (an unpinned
     // one is logged, kept and reported); a relocate, or a review or attachment fetch's redirect, to an unpinned host is refused
@@ -1679,7 +1685,7 @@ export class Daemon {
     onPortalRedirect((from, to, refusable) => this.pin.redirect(from, to, refusable));
     this.liveDeps = liveDeps;
     this.guardEffects = guardEffects;
-    this.fence = new FenceGate({ wanted: fenceWanted(cfg, process.platform), kind: fenceKindFor(process.platform), machine: cfg.id, must: isLightChild(cfg), changed: (r) => this.send({ type: 'worker_fence', fence: r }) });
+    this.fence = new FenceGate({ wanted: fenceWanted(cfg, process.platform), kind: fenceKindFor(process.platform), machine: cfg.id, must: fencesAll(cfg), changed: (r) => this.send({ type: 'worker_fence', fence: r }) });
     this.probes = probes;
     const platform = machinePlatformOf(process.platform);
     const where = { editorRoot: cfg.unityEditorRoot, unityPath: cfg.unityPath };
@@ -2106,6 +2112,8 @@ export class Daemon {
     log(closedCloneModeLine(cfg.closedCloneRescueMode));
     log(testReposModeLine(cfg.testReposAsideMode));
     log(closedTempPackModeLine(cfg.closedTempPackMode));
+    const rules = childRulesLine(cfg);
+    if (rules) log(rules);
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -4693,7 +4701,7 @@ export class Daemon {
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
     const pinnedGhExe = this.pinnedGhDecision();
     void this.lookAtPinnedTools();
-    if (this.probes.gh && !isChild(this.cfg)) {
+    if (this.probes.gh && !lendsNoLogin(this.cfg)) {
       const probe = this.probes.gh;
       this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
       this.timers.push(setInterval(this.timerFn('ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
@@ -5959,7 +5967,7 @@ export class Daemon {
     void this.reportStats();
     // The last gh login reading (w1463): a portal that restarted, or a new one, has it at once.
     this.ghLogin?.resend();
-    if (isChild(this.cfg)) this.send({ type: 'gh_login', gh: { checkedAt: new Date().toISOString(), ok: false, error: LOGIN_NOT_LENT } }); // w11548
+    if (lendsNoLogin(this.cfg)) this.send({ type: 'gh_login', gh: { checkedAt: new Date().toISOString(), ok: false, error: LOGIN_NOT_LENT } }); // w11548
     this.steamClient?.resend();
     // w6792: a portal that restarted has the self-reboot state at once, and the supervisor sees this daemon linked now.
     this.selfRebootSent = undefined;
@@ -6956,7 +6964,7 @@ export class Daemon {
       // recorded as published from a player cache; any other file of such a name is a plain file.
       if (ref.publishedPlayer === true && playerAttachmentOf(ref.name)) {
         // Its cache is a folder workers write, and this daemon unpacks into it outside the fence (w11548).
-        if (isLightChild(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11548)");
+        if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11548)");
         if (!ATTACHMENT_ID.test(ref.id) || path.basename(ref.name) !== ref.name) throw new Error('not an attachment of this portal: its id or name is not plain');
         const root = playerCacheRoot(this.cfg.root);
         if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE): build the player here instead');
@@ -7254,7 +7262,7 @@ export class Daemon {
     // w5553/w5560: the owner's secrets (gh login, ~/.ssh, browser profiles, the Keychain) are closed with the read fence,
     // on its own off switch; the gh folder stays open only to a run with no GitHub token at all (ownerReadDenied).
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
-    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: isChild(this.cfg) });
+    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) });
     const { ghMachine, owner } = ow;
     const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
     const unslotted = spec.sandbox ? this.workerFence : undefined;
@@ -7299,8 +7307,9 @@ export class Daemon {
     const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
     const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
-    if (!look && isLightChild(this.cfg) && !carriesFence(launch, !!low, process.platform)) throw new Error(`agent ${info.id} was not started: a project's agents run only inside the worker fence, and this start carries none (w11548)`);
-    if (!look && isLightChild(this.cfg)) launch.childFenced = true;
+    if (!look && fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) throw new Error(`agent ${info.id} was not started: a project's agents run only inside the worker fence, and this start carries none (w11548)`);
+    if (!look && fencesAll(this.cfg)) launch.childFenced = true;
+    if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce(`bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
     return launch;
   }
 
@@ -7488,7 +7497,7 @@ export class Daemon {
    * `gh auth token` outside every fence and kept 30 minutes. Its value is never logged; only whether there was one.
    */
   private machineGh(): Record<string, string> {
-    if (isChild(this.cfg)) return {}; // w11548: never read for a project, so never lent
+    if (lendsNoLogin(this.cfg)) return {}; // w11548: never read for a project, so never lent
     // w5973: read off the event loop (gh auth token took up to 30 s on it). A stale token is used while the next read
     // runs; before the first read lands (the daemon starts one at once), a run gets none and takes the folder fallback.
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) void this.readMachineGh();
@@ -7511,7 +7520,7 @@ export class Daemon {
 
   /** machineGh once a read has landed (the probes, which run off the launch path and may wait for it). */
   private async machineGhRead(): Promise<Record<string, string>> {
-    if (isChild(this.cfg)) return {}; // w11548
+    if (lendsNoLogin(this.cfg)) return {}; // w11548
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) await this.readMachineGh();
     return machineGhEnv({}, this.ghMemo?.token);
   }
@@ -8848,7 +8857,7 @@ export class Daemon {
    * Prints only the result, never gh's token lines. Never throws; agents stay fenced either way.
    */
   private async lowGhSelfTest(root: string, gh: string | undefined, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<void> {
-    if (isChild(this.cfg)) return; // w11548: its runs never get the login this tests
+    if (lendsNoLogin(this.cfg)) return; // w11548: its runs never get the login this tests
     const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Log gh in as this machine's user (gh auth login), or set GH_CONFIG_DIR for the daemon.`);
     try {
       if (!gh) return loud(`no gh login here: no GH_CONFIG_DIR and no hosts.yml under ${process.env.APPDATA ?? '%APPDATA%'}\\GitHub CLI`);
@@ -9540,7 +9549,7 @@ export class Daemon {
     for (const h of hostFolders(this.hostsRoot)) {
       if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
         // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
-        if (isLightChild(this.cfg) && !hostPlace(h.dir)?.childFenced && pidAlive(h.record.pid)) {
+        if (fencesAll(this.cfg) && !hostPlace(h.dir)?.childFenced && pidAlive(h.record.pid)) {
           log(`agent host ${h.sessionId} (pid ${h.record.pid}): not known to run inside the worker fence, which a project's agents always do: ended (w11548)`);
           // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
           void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
@@ -9572,7 +9581,7 @@ export class Daemon {
         e.seq = s.seq;
         kept++;
         // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
-        if (isLightChild(this.cfg) && !place?.childFenced) {
+        if (fencesAll(this.cfg) && !place?.childFenced) {
           log(`agent host ${h.sessionId}: it is not known to run inside the worker fence, which a project's agents always do: stopped; its next message starts it inside (w11548)`);
           s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
         }
@@ -9879,7 +9888,7 @@ export class Daemon {
       return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     }
     // w11548: a run this light child gave a folder of its own, which no pool lists.
-    if (isLightChild(this.cfg) && isOwnRun(spec, this.sandboxRoot(), process.platform)) return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
+    if (fencesAll(this.cfg) && isOwnRun(spec, this.sandboxRoot(), process.platform)) return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
     if (sb.status !== 'ready') return `sandbox ${sb.id} is ${sb.status}${sb.statusDetail ? ` (${sb.statusDetail})` : ''}`;
@@ -9920,7 +9929,7 @@ export class Daemon {
 
   /** The pool settings the portal sent, as this daemon follows them: a light child's never leave its root (w11548). */
   private childPool(sent: SandboxPoolSettings | null): SandboxPoolSettings | null {
-    if (!isLightChild(this.cfg) || !this.cfg.root) return sent;
+    if (!fencesAll(this.cfg) || !this.cfg.root) return sent;
     const own = this.cfg.sandboxes?.root ?? path.join(this.cfg.root, 'sandboxes');
     const kept = childPoolSettings(sent, { sandboxRoot: own }) ?? null;
     if (sent && kept && kept.root !== sent.root) log(`its portal named the sandbox folder ${sent.root}: this project's own, ${own}, is used (w11548)`);
@@ -9929,7 +9938,7 @@ export class Daemon {
 
   /** A daemon-side push or fetch: with the portal's token, else with no login in a project's child, else as this machine. */
   private netEnv(token: string | undefined): NodeJS.ProcessEnv | undefined {
-    return githubNetEnv(token) ?? (isChild(this.cfg) && this.cfg.root ? { GH_TOKEN: '', GH_CONFIG_DIR: workerGhConfigDir(this.cfg.root), ...githubCredentialEnv(process.env), GIT_TERMINAL_PROMPT: '0' } : undefined);
+    return githubNetEnv(token) ?? (lendsNoLogin(this.cfg) && this.cfg.root ? { GH_TOKEN: '', GH_CONFIG_DIR: workerGhConfigDir(this.cfg.root), ...githubCredentialEnv(process.env), GIT_TERMINAL_PROMPT: '0' } : undefined);
   }
 
   /** w11548: sessions a light child gave a folder of its own, until their first start there (notes copied, conversation fresh). */
@@ -9944,8 +9953,9 @@ export class Daemon {
    */
   private childSpec(sent: LaunchSpec, session: string): LaunchSpec | { refuse: string } {
     if (!isChild(this.cfg)) return sent;
-    let spec = withGhToken(sent);
-    if (isLightChild(this.cfg)) {
+    this.childWouldSay(sent, session);
+    let spec = lendsNoLogin(this.cfg) ? withGhToken(sent) : sent;
+    if (fencesAll(this.cfg)) {
       const root = this.cfg.root;
       const sandboxRoot = this.sandboxRoot();
       if (!root || !sandboxRoot) return { refuse: "this project's daemon has no root of its own to fence the run to (w11548)" };
@@ -9954,6 +9964,7 @@ export class Daemon {
       spec = r.spec;
       if (r.movedFrom && !this.entries.get(session)?.s.live && !this.movedRuns.has(session) && !fs.existsSync(spec.cwd)) this.movedRuns.set(session, r.movedFrom);
     }
+    if (!lendsNoLogin(this.cfg)) return spec;
     // The daemon's own git (it asks a worker folder's remote what is pushed) uses the project's token, never the computer's login.
     if (this.ownGitEnv) process.env.GH_TOKEN = hasOwnGithub(spec.env) ? spec.env!.GH_TOKEN! : NO_GITHUB_TOKEN;
     if (!hasOwnGithub(spec.env) && !this.githubNoteSaid.has(session)) {
@@ -9963,6 +9974,32 @@ export class Daemon {
     return withGithubNote(spec);
   }
 
+  private readonly wouldSaid = new Set<string>();
+  /** A line for the log, once per `key`: what a rule in "warn" would have done (w11548). */
+  private wouldOnce(key: string, line: string): void {
+    if (this.wouldSaid.has(key) || this.wouldSaid.size >= 2000) return;
+    this.wouldSaid.add(key);
+    log(`${line} (warn only, w11548)`);
+  }
+
+  /** What the rules that only warn here would change for a run: names and folders, never a value. It must not stop the run. */
+  private childWouldSay(sent: LaunchSpec, session: string): void {
+    try {
+      if (!lendsNoLogin(this.cfg) && !hasOwnGithub(withGhToken(sent).env))
+        this.wouldOnce(`gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
+      const { root } = this.cfg;
+      const sandboxRoot = this.sandboxRoot();
+      if (!isLightChild(this.cfg) || fencesAll(this.cfg) || !root || !sandboxRoot) return;
+      const r = fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
+      if ('refuse' in r) return this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
+      if (r.movedFrom) return this.wouldOnce(`run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
+      const dropped = Object.keys(sent.env ?? {}).filter((k) => !(k in (r.spec.env ?? {})));
+      if (dropped.length) this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would drop these variables its portal set: ${dropped.slice(0, 20).join(', ')}`);
+    } catch (e) {
+      this.wouldOnce('failed', `could not tell what the project rules would change: ${(e as Error).message}`);
+    }
+  }
+
   /**
    * w11548: why a light child's run may not use its folder any more. childSpec looked when the message came, but files and
    * admission can take minutes, and a run could have put a link there meanwhile: asked again right before anything is written.
@@ -9970,7 +10007,7 @@ export class Daemon {
   private placeMoved(spec: LaunchSpec): string | undefined {
     const root = this.cfg.root;
     const sandboxRoot = this.sandboxRoot();
-    if (!isLightChild(this.cfg)) return undefined;
+    if (!fencesAll(this.cfg)) return undefined;
     if (!root || !sandboxRoot) return "this project's daemon has no root of its own to fence the run to (w11548)";
     return fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
   }
@@ -9985,7 +10022,7 @@ export class Daemon {
   /** An attachment into a session's Inbox: in a light child by way of this daemon's own folder, the place looked at after the download (w11548). */
   private async fetchInto(folder: string, ref: AttachmentRef): Promise<string> {
     const { portalUrl, token } = this.cfg;
-    if (isLightChild(this.cfg)) return fetchThrough(portalUrl, token, ref, path.join(appDirOfConfig(this.cfg), 'incoming'), () => this.inbox(folder, ref));
+    if (fencesAll(this.cfg)) return fetchThrough(portalUrl, token, ref, path.join(appDirOfConfig(this.cfg), 'incoming'), () => this.inbox(folder, ref));
     const dest = await this.inbox(folder, ref);
     await fetchAttachment(portalUrl, token, ref, dest);
     return dest;
@@ -10010,7 +10047,8 @@ export class Daemon {
 
   private onMessage(msg: ToDaemon) {
     const no = isLightChild(this.cfg) ? lightChildRefusal(msg) : undefined;
-    if (no) {
+    if (no && !fencesAll(this.cfg)) this.wouldOnce(`message ${msg.type}`, `${msg.type}: childFenceMode "on" would refuse it: ${no.refuse}`);
+    else if (no) {
       log(`${msg.type}: refused: ${no.refuse}`);
       if (no.reply) this.send(no.reply as unknown as Parameters<Daemon['send']>[0]);
       return;
@@ -10420,7 +10458,7 @@ export class Daemon {
             fs.mkdirSync(msg.spec.cwd, { recursive: true });
             // w61: a large file takes minutes; the portal shows the agent starting meanwhile, not Stopped with 0 turns.
             this.reportFetching(msg.info, files);
-            fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files, {}, isLightChild(this.cfg) ? (ref) => this.fetchInto(msg.spec.cwd, ref) : undefined);
+            fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files, {}, fencesAll(this.cfg) ? (ref) => this.fetchInto(msg.spec.cwd, ref) : undefined);
           } catch (err) {
             // Never left showing "fetching" with nothing coming: the portal records the failure, as a refused start's.
             if (!this.entries.get(id)?.s.live) lease?.refused();
@@ -10673,7 +10711,7 @@ export class Daemon {
         // Only the sandboxes and the standing agents' folders (and, for one session's image, its own temp folder): inline
         // images, nothing else. Not the main clone (w536): no agent works there.
         const roots = [path.join(appDirOfConfig(this.cfg), 'agents'), ...this.pool.paths()];
-        if (isLightChild(this.cfg)) roots.push(...[...this.entries.values()].flatMap((e) => (e.spec && isOwnRun(e.spec, this.sandboxRoot(), process.platform) ? [e.spec.cwd] : [])));
+        if (fencesAll(this.cfg)) roots.push(...[...this.entries.values()].flatMap((e) => (e.spec && isOwnRun(e.spec, this.sandboxRoot(), process.platform) ? [e.spec.cwd] : [])));
         if (msg.op === 'read' && msg.sessionId) roots.push(...this.sessionTemps(msg.sessionId));
         try {
           if (msg.op === 'read') {
@@ -10837,7 +10875,7 @@ export function githubNetEnv(token: string | undefined): NodeJS.ProcessEnv | und
 
 /** At a child daemon's start, before anything of it runs git or gh: this process's own find none of the user's logins (w11548). */
 export function useChildLogins(cfg: DaemonConfig): void {
-  if (!isChild(cfg) || !cfg.root) return;
+  if (!lendsNoLogin(cfg) || !cfg.root) return;
   const theirs = gitSpawnSync(['config', '--global', '--includes', '-z', '--list'], { encoding: 'utf8', timeout: 20_000 });
   setOwnGitEnv(childGitHome(path.join(appDirOfConfig(cfg), 'git-home'), theirs.stdout ?? ''));
   Object.assign(process.env, childOwnEnv(process.env, workerGhConfigDir(cfg.root)));
@@ -10916,7 +10954,7 @@ if (isMainModule(import.meta.filename)) {
   // w6350: the tray's foreground lock guard, on unless daemon.json says "foregroundLockGuard": false.
   cfg.foregroundLockGuard ??= true;
   const d = new Daemon(cfg);
-  d.ownGitEnv = isChild(cfg);
+  d.ownGitEnv = lendsNoLogin(cfg);
   // w5545: what the daemon starts itself (nightly builds, timed runs, ops) asks for slots and tickets as the daemon.
   Object.assign(process.env, d.rpcEnv(`daemon-${cfg.id}`));
   d.start();

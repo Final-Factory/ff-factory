@@ -7,12 +7,15 @@
  *   a sandbox (a standing agent) gets a folder of its own under the child's sandbox root and is fenced as a sandbox run is.
  * - **Every** child, light or full, never lends the computer's own `gh` login: a run with no project token has none.
  *
+ * Each rule only logs until this computer's daemon.json turns it on (childRuleMode below).
+ *
  * A full-profile child (`sharedRoot`, Final Factory's) keeps the fence rules of its parent: it owns the computer's game
  * sandboxes in the parent's root, so "its own root" is the parent's, and its standing agents read the main clone there.
  *
  * Pure but for realpath and lstat, and every rule takes its platform, so the tests cover Windows, macOS and Linux on any of them.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { githubCredentialEnv, type LaunchSpec } from '../server/launch.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
@@ -27,9 +30,31 @@ interface ChildCfg {
   parentAdmission?: string;
   sharedRoot?: boolean;
 }
+interface ChildRuleCfg {
+  childFenceMode?: unknown;
+  childGithubMode?: unknown;
+}
 
 /** Any project's child daemon, light or full. */
 export const isChild = (cfg: ChildCfg): boolean => !!cfg.parentAdmission;
+/**
+ * How far this computer holds its projects to the two rules (its own daemon.json `childFenceMode` and `childGithubMode`, copied
+ * into each child's; nothing a cell sends reaches either): "on" does what this file says, "warn" (unset, or a value it does not
+ * know) changes nothing for a run and logs what "on" would have done. Unset is "warn" until the live projects are ready.
+ */
+export type ChildRuleMode = 'warn' | 'on';
+export const childRuleMode = (v: unknown): ChildRuleMode => (typeof v === 'string' && v.trim().toLowerCase() === 'on' ? 'on' : 'warn');
+/** A light child whose every run is fenced or refused. */
+export const fencesAll = (cfg: ChildCfg & ChildRuleCfg): boolean => isLightChild(cfg) && childRuleMode(cfg.childFenceMode) === 'on';
+/** A child, light or full, whose runs and own git never get the computer's GitHub login. */
+export const lendsNoLogin = (cfg: ChildCfg & ChildRuleCfg): boolean => isChild(cfg) && childRuleMode(cfg.childGithubMode) === 'on';
+/** The start-up line that says which rules hold; undefined in a daemon that is no child. */
+export function childRulesLine(cfg: ChildCfg & ChildRuleCfg): string | undefined {
+  if (!isChild(cfg)) return undefined;
+  const say = (v: unknown) => `${childRuleMode(v)}${v === undefined ? ' (the default)' : ''}`;
+  return `project rules: every run fenced: ${isLightChild(cfg) ? say(cfg.childFenceMode) : 'not for a full-profile project'}; the computer's GitHub login never lent: ${say(cfg.childGithubMode)} (w11548)`;
+}
+
 /** A child with a root of its own: the fence is not a choice there. */
 export const isLightChild = (cfg: ChildCfg): boolean => isChild(cfg) && !cfg.sharedRoot;
 
@@ -238,9 +263,11 @@ export function childGitHome(dir: string, settings: string): Record<string, stri
     const nl = row.indexOf('\n');
     const key = nl < 0 ? row : row.slice(0, nl);
     if (!GIT_KEPT.test(key) && !(key === 'http.proxy' && !row.includes('@'))) continue;
+    // Its home is another folder here, so a path under theirs is written out.
+    const value = nl < 0 ? '' : row.slice(nl + 1).replace(/^~(?=\/)/, () => os.homedir());
     const [section, ...rest] = key.split('.');
     const name = rest.pop()!;
-    lines.push(rest.length ? `[${section} "${rest.join('.')}"]` : `[${section}]`, nl < 0 ? `\t${name}` : `\t${name} = ${quote(row.slice(nl + 1))}`);
+    lines.push(rest.length ? `[${section} "${rest.join('.')}"]` : `[${section}]`, nl < 0 ? `\t${name}` : `\t${name} = ${quote(value)}`);
   }
   const file = path.join(dir, '.gitconfig');
   fs.writeFileSync(file, `${lines.join('\n')}\n`);
