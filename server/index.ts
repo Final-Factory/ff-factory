@@ -357,7 +357,7 @@ const loopWatch = new LoopWatch().start();
 // A stall names the functions that held the loop, from V8's sampling profiler in this process (w2026, server/stallProfile.ts).
 const stallProfiler = isDryRun ? undefined : new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
 
-const store = new Store(cfg.dataDir);
+const store = new Store(cfg.dataDir, { portalOnly: isPortalOnlyHub(cfg) });
 // w11534: since H4 the portal's requests are here on the hub and Final Factory's in its cell; each looks up the other's by id.
 if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger');
 else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
