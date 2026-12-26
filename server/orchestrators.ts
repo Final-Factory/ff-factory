@@ -13,7 +13,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, isPortalOnlyHub, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, gateWaitsOn, isHandedGate, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -138,7 +138,7 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -615,6 +615,8 @@ export interface OrchestratorsDeps {
   startTimedLeg?: (w: WorkItem, machine: string, why: string, moves: readonly Occupant[]) => boolean;
   /** w2168: a started leg waiting for an exclusive ticket on a big computer moves to an idle small one: its log line, if it did. */
   relocateTimedLeg?: (w: WorkItem) => string | undefined;
+  /** w11607: why a worker's computer takes no wake now (offline, paused, on hold), or undefined. */
+  wakeHeld?: (sessionId: string) => string | undefined;
   /** w2277: withdraw big-computer fallback "here" answers once a small timed computer is idle (Agents.withdrawStaleTimedHere). */
   withdrawStaleTimedHere?: () => string[];
   /**
@@ -1058,6 +1060,16 @@ interface TrunkFixFacts {
   fixes: () => { requestIds: Set<string>; prs: Set<number> };
   red: () => CiHold | undefined;
 }
+
+/** What a worker hears when a check-in a block cancelled, or a resume it kept (w1128), comes back; `lead` says how the block ended. */
+function checkInNote(id: string, h: HeldCheckIn, lead: string): string {
+  const waited = h.kept ? ` It waited for your computer (${h.kept.why}).` : '';
+  return h.resume
+    ? `${lead}. An earlier resume reached you only after ${id} was blocked again, so it was kept until now;${waited ? `${waited} Carry` : ' carry'} on from it: ${h.note}`
+    : `${lead}. This is your own check-in, which the block cancelled; carry on from it.${waited} Its note was: ${h.note}`;
+}
+
+const keptLine = (sid: string, why: string) => `worker ${sid}'s check-in is kept, not handed back: ${why}; it goes when its computer takes work again (w11607)`;
 
 export class Orchestrators {
   private readonly d: OrchestratorsDeps;
@@ -3442,14 +3454,30 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     // The check-ins a block held (w829) go with its gates. A request still open (a start, a stall, a question, a queue)
     // hands them back so no worker is left with nothing to wake it (w1094); a close drops them.
+    // w11607: one whose worker's computer cannot take it now stays kept (sweepKeptCheckIns).
     if (w.heldCheckIns && !w.blocked) {
-      const held = w.heldCheckIns;
-      w.heldCheckIns = undefined;
-      if (isOpen(w) || w.status === 'stalled') {
-        for (const h of held) {
-          if (this.store.sessions.get(h.session) && onRequest(w, h.session)) this.wakeNow(h.session, `${w.id}'s block ended (${clip(line, 200)}). This is your own check-in, which the block cancelled; carry on from it. Its note was: ${h.note}`, w.id);
+      const live = isOpen(w) || w.status === 'stalled';
+      const kept: HeldCheckIn[] = [];
+      for (const h of w.heldCheckIns) {
+        if (!live) {
+          if (h.kept) w.log = appendWorkLog(w.log, now, `dropped worker ${h.session}'s kept check-in: ${w.id} is ${w.status}`);
+          continue;
         }
+        if (h.kept) {
+          kept.push(h);
+          continue;
+        }
+        if (!this.store.sessions.get(h.session) || !onRequest(w, h.session)) continue;
+        const lead = `${w.id}'s block ended (${clip(line, 200)})`;
+        const why = this.d.wakeHeld?.(h.session);
+        if (why) {
+          kept.push(this.keepCheckIn(w, h, why, lead));
+          w.log = appendWorkLog(w.log, now, keptLine(h.session, why));
+          continue;
+        }
+        this.wakeNow(h.session, checkInNote(w.id, h, lead), w.id);
       }
+      w.heldCheckIns = kept.length ? kept : undefined;
     }
     if (w.status !== 'queued' && w.queuedFor) w.queuedFor = undefined;
     // A leg (w1863) is not its status: it goes only when its worker starts, or the request closes (stalled keeps it).
@@ -7138,22 +7166,86 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /**
    * The check-ins a block cancelled (w829), handed back to their workers to fire at once: the worker resumes on its own,
    * with no one having to pass the word on. `lead` says how its block ended ("w12 is unblocked: …"). The gate's owner
-   * (`except`) is resumed by resumeGatedWorker instead, its check-in folded in. Returns the workers whose check-in was
-   * handed back.
+   * (`except`) is resumed by resumeGatedWorker instead, its check-in folded in. One whose worker's computer is offline, paused
+   * or on hold stays in heldCheckIns (w11607). Returns the workers whose check-in was handed back.
    */
   private handBackCheckIns(w: WorkItem, lead: string, except?: string | readonly string[]): string[] {
     const back: string[] = [];
+    const kept: HeldCheckIn[] = [];
     const skip = typeof except === 'string' ? [except] : (except ?? []);
     for (const h of w.heldCheckIns ?? []) {
       if (skip.includes(h.session) || !this.store.sessions.get(h.session) || !onRequest(w, h.session)) continue;
-      const note = h.resume
-        ? `${lead}. An earlier resume reached you only after ${w.id} was blocked again, so it was kept until now; carry on from it: ${h.note}`
-        : `${lead}. This is your own check-in, which the block cancelled; carry on from it. Its note was: ${h.note}`;
+      const old = this.keptOutdated(w, h);
+      if (old) {
+        this.stamp(w, `dropped worker ${h.session}'s kept check-in: ${old}`);
+        continue;
+      }
+      const why = this.d.wakeHeld?.(h.session);
+      if (why) {
+        kept.push(this.keepCheckIn(w, h, why, lead));
+        if (!h.kept) this.stamp(w, keptLine(h.session, why));
+        continue;
+      }
+      const note = checkInNote(w.id, h, lead);
       if (!this.wakeNow(h.session, note, w.id)) continue;
       this.noteResume(w, h.session, note);
       back.push(h.session);
     }
+    w.heldCheckIns = kept.length ? kept : undefined;
     return back;
+  }
+
+  private keepCheckIn(w: WorkItem, h: HeldCheckIn, why: string, lead: string): HeldCheckIn {
+    return { ...h, kept: h.kept ? { ...h.kept, why, lead } : { at: this.now().toISOString(), why, lead, workers: [...w.sessionIds] } };
+  }
+
+  /** Why a kept check-in (w11607) no longer matters, or undefined: its worker left, finished or had a turn since, or a new worker took the request. */
+  private keptOutdated(w: WorkItem, h: HeldCheckIn): string | undefined {
+    if (!h.kept) return undefined;
+    if (!this.store.sessions.get(h.session)) return 'that worker is gone';
+    if (!onRequest(w, h.session)) return `it is no longer on ${w.id}`;
+    if (doneOf(w)[h.session]) return 'it is done with its part';
+    const next = w.sessionIds.find((sid) => !h.kept!.workers.includes(sid) && onRequest(w, sid));
+    if (next) return `worker ${next} took ${w.id} since`;
+    if (this.store.readTranscript(h.session, 400).some((e) => e.kind === 'user' && e.t > h.kept!.at)) return 'it has had a turn since';
+    return undefined;
+  }
+
+  /**
+   * The check-ins kept because their worker's computer was offline, paused or on hold when the block ended (w11607): each goes
+   * once that computer takes it, or is dropped, logged, once outdated. A request blocked again keeps them for its unblock.
+   * w10955 on 2026-12-26: the hand-back to 6a91a5b2, stopped on the held and offline m5, counted as its resume, and
+   * 8fa88960, whose wait had cleared, was never woken. Returns what it did, by request id.
+   */
+  sweepKeptCheckIns(): Map<string, string> {
+    const did = new Map<string, string>();
+    for (const w of this.store.work.values()) {
+      if (!w.heldCheckIns?.some((h) => h.kept) || w.blocked) continue;
+      const left: HeldCheckIn[] = [];
+      const lines: string[] = [];
+      for (const h of w.heldCheckIns) {
+        const old = this.keptOutdated(w, h);
+        if (old) {
+          lines.push(`dropped worker ${h.session}'s kept check-in: ${old}`);
+          continue;
+        }
+        const note = checkInNote(w.id, h, h.kept?.lead ?? `${w.id}'s block ended`);
+        if (this.d.wakeHeld?.(h.session) || !this.wakeNow(h.session, note, w.id)) {
+          left.push(h);
+          continue;
+        }
+        this.noteResume(w, h.session, note);
+        if (w.status === 'new') w.status = 'active';
+        lines.push(`handed back worker ${h.session}'s kept check-in, which resumes it now: its computer takes work again`);
+      }
+      if (!lines.length) continue;
+      w.heldCheckIns = left.length ? left : undefined;
+      this.stamp(w, lines.join('; '));
+      this.store.putWork(w);
+      console.log(`ledger: ${w.id}: ${lines.join('; ')}`);
+      did.set(w.id, lines.join('; '));
+    }
+    return did;
   }
 
   /**
@@ -7210,11 +7302,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w7945: nor when its runs were cancelled, not failed: there is nothing red to read, and the cancel may be on purpose.
     // Its hint is added to the usual one, never instead of it: a job cancelled at its time limit reads cancelled too.
     // w7945: a CI wait that failed earlier while this worker still waited on more (failedBeside) makes it a failure.
-    const earlier = ciGates.map((g) => g.failedBeside).find(Boolean);
+    const earlier = gates.map((g) => g.failedBeside).find((x) => x && !cleared.includes(x.slice(0, 200)));
     // Told per pull request whose CI was read cancelled, now or earlier while it still waited on more (cancelledBeside), and
     // only when nothing failed: a failure beside a cancel is a failure.
     const cancelRefs = [...new Set([...cancelledRefs(cleared), ...gates.flatMap((g) => g.cancelledBeside ?? [])])];
-    const cancelled = cancelRefs.length > 0 && !/(runs|checks) failed/.test(cleared) && !earlier;
+    const cancelled = cancelRefs.length > 0 && !/(runs|checks) failed/.test(cleared) && !gates.some((g) => g.failedBeside);
     const ci = ciGates.length > 0 && !/CI can't run|no CI run exists|not mergeable as it stands/.test(cleared);
     // A deploy (w890): its worker was released while it waited, and does its check after the deploy now.
     const deploy = gates.some((g) => g.kind === 'deploy');
@@ -8723,7 +8815,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
             w.blocked = undefined;
             w.gateEndedAt = now.getTime();
             w.alsoBlocked = undefined;
-            w.heldCheckIns = undefined;
             w.gateResumes = undefined;
             this.stamp(w, `${MERGE_ON_GREEN_MARK}: ${g.ref} merged in mass merge ${h!.id} and ${trunk}'s full check passed (${why}); filing worker ${m.session}'s report${handed.length ? `; handed back ${handed.join(', ')}'s check-in` : ''}`);
             this.store.putWork(w);
@@ -10707,7 +10798,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.blocked = undefined;
     w.gateEndedAt = this.now().getTime();
     w.alsoBlocked = undefined;
-    w.heldCheckIns = undefined;
     w.gateResumes = undefined;
     this.stamp(w, `${MERGE_ON_GREEN_MARK}: FF Factory merged ${g.ref} at ${m.head.slice(0, 12)} on green CI with no model turn (${why}); filing worker ${m.session}'s report${handed.length ? `; handed back ${handed.join(', ')}'s check-in` : ''}`);
     this.store.putWork(w);
@@ -10881,7 +10971,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (opts.moved) {
       for (const g of gatesOf(w)) {
         const by = gateSetter(g);
-        if (by && by !== s.id && offSince(w, by)) g.by = `worker ${s.id}`;
+        if (by && by !== s.id && offSince(w, by)) {
+          if (g.setBy) g.setBy = s.id;
+          else g.by = `worker ${s.id}`;
+        }
       }
       // w7945: the waits a CI hold set aside move with it, so they stay matched to its stand-in.
       for (const g of w.ciHeld?.gates ?? []) {
@@ -12370,13 +12463,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const line = `${gate.ref} is ${to}'s to act on, not ${w.id}'s (${why}); ${w.id} now waits for it to merge (w5845)`;
     // w6446: the holder is the request it now waits on, so the blocker watch's wait-cycle check sees the wait (waitCycles).
     const next: WorkBlocker = { kind: 'pr', ref: gate.ref, what: `${gate.ref} merging (${to} works on it, w5845)`, holder: to, at: this.now().toISOString(), by: 'blocker watch' };
+    // w11607: it stays its worker's own wait, with what that worker's other waits already brought.
+    const setter = gateSetter(gates[i]);
+    if (setter) next.setBy = setter;
+    for (const k of ['failedBeside', 'cancelledBeside', 'resultBeside', 'clearedBeside', 'pairDidNotRunBeside'] as const) if (gates[i][k]) Object.assign(next, { [k]: gates[i][k] });
     const left = gates.map((g, j) => (j === i ? next : g)).filter((g, j, xs) => xs.findIndex((x) => sameGate(x, g)) === j);
     w.blocked = left[0];
     w.alsoBlocked = left.length > 1 ? left.slice(1) : undefined;
     this.stamp(w, line);
     this.store.putWork(w);
     console.log(`ledger: ${line}`);
+    // w11607: results its worker was not told yet go to it now: they waited for this CI, never for another request's merge.
+    const own = setter ? left.filter((g) => gateSetter(g) === setter) : [];
+    const news = [...new Set(own.flatMap((g) => g.clearedBeside ?? []))];
+    if (news.length && own.every(isHandedGate)) this.dropHanded(w, own, news.join('; '));
     return true;
+  }
+
+  /** w11607: a worker's last waits, all handed to other requests (handPrGate), end so that it hears `news`, its cleared waits' results. */
+  private dropHanded(w: WorkItem, own: readonly WorkBlocker[], news: string) {
+    if (own.length === gatesOf(w).length) this.unblock(w.id, news, own);
+    else this.gatesCleared(w.id, own, news, own);
   }
 
   /** A line in an intake request's log (an escalation that repeats it). */
@@ -13760,14 +13867,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /**
    * A blocked request's blocker cleared (server/blockerWatch.ts): it goes back to the dispatcher (`new`), which is told
-   * at once to start it, and its people hear why. No person has to nudge it.
+   * at once to start it, and its people hear why. No person has to nudge it. `handed`: gates that end unmerged, their pull
+   * requests being other requests' to act on (w11607, clearedWords).
    */
-  unblock(id: string, why: string) {
+  unblock(id: string, why: string, handed: readonly WorkBlocker[] = []) {
     const w = this.store.work.get(id);
     if (!w || w.status !== 'blocked' || !w.blocked) return;
     const gates = gatesOf(w);
     const b = { what: gates.map((g) => g.what).join('; ') };
     const name = gatesName(gates, this.now().getTime());
+    const said = this.clearedWords(gates, why, handed);
     // w846, w1094: the gate's owner (the worker that set it, or the newest standing in for it) is resumed within a minute,
     // its own check-in folded in. w829: every other worker whose check-in the block cancelled gets it back.
     // w2153: gates several workers set (a pair run's legs) clearing in one look resume each of them, not only the first.
@@ -13776,22 +13885,21 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       setters.length > 1
         ? setters.flatMap((sid) => {
             const own = gates.filter((g) => gateSetter(g) === sid);
-            return this.resumeGatedWorker(w, own, `${gatesName(own, this.now().getTime())} cleared (${why})`);
+            return this.resumeGatedWorker(w, own, this.clearedWords(own, why, handed));
           })
-        : this.resumeGatedWorker(w, gates, `${name} cleared (${why})`);
-    const handed = this.handBackCheckIns(w, `${w.id} is unblocked: ${name} cleared (${why})`, resumedIds);
-    const back = [...resumedIds, ...handed];
+        : this.resumeGatedWorker(w, gates, said);
+    const returned = this.handBackCheckIns(w, `${w.id} is unblocked: ${said}`, resumedIds);
+    const back = [...resumedIds, ...returned];
     const resumed = resumedIds.length > 0;
     w.status = back.length ? 'active' : 'new';
     w.blocked = undefined;
     w.gateEndedAt = this.now().getTime();
     w.alsoBlocked = undefined;
-    w.heldCheckIns = undefined;
     // The hand-back goes first: a log line is clipped, and a CI reason can be long.
-    const how = [resumed ? `its worker ${resumedIds.join(', ')} resumes within a minute` : '', handed.length ? `handed back ${handed.map((sid) => `${sid}'s check-in`).join(', ')}, which resumes it now` : ''].filter(Boolean).join('; ');
-    this.stamp(w, `unblocked${how ? ` (${how})` : ''}: ${name} cleared (${why})`);
+    const how = [resumed ? `its worker ${resumedIds.join(', ')} resumes within a minute` : '', returned.length ? `handed back ${returned.map((sid) => `${sid}'s check-in`).join(', ')}, which resumes it now` : ''].filter(Boolean).join('; ');
+    this.stamp(w, `unblocked${how ? ` (${how})` : ''}: ${said}`);
     this.store.putWork(w);
-    console.log(`ledger: unblocked ${w.id}: ${name} cleared (${why})${resumed ? `; resumed its worker ${resumedIds.join(', ')}` : ''}${handed.length ? `; handed back the check-in of ${handed.join(', ')}` : ''}`);
+    console.log(`ledger: unblocked ${w.id}: ${said}${resumed ? `; resumed its worker ${resumedIds.join(', ')}` : ''}${returned.length ? `; handed back the check-in of ${returned.join(', ')}` : ''}`);
     if (back.length) {
       this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; its worker ${back.join(', ')} carries on now`));
       return;
@@ -13823,11 +13931,35 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     else this.gatesCleared(t.id, self, why);
   }
 
-  gatesCleared(id: string, cleared: readonly WorkBlocker[], why: string) {
+  /** How `gates` ended: those that cleared, with why, then those `handed` to other requests that end unmerged (w11607). */
+  private clearedWords(gates: readonly WorkBlocker[], why: string, handed: readonly WorkBlocker[]): string {
+    const open = gates.filter((g) => handed.some((h) => sameGate(h, g)));
+    if (!open.length) return `${gatesName(gates, this.now().getTime())} cleared (${why})`;
+    const met = gates.filter((g) => !open.includes(g));
+    const first = met.length ? `${gatesName(met, this.now().getTime())} cleared (${why})` : `your other waits cleared earlier (${why})`;
+    return `${first}; ${open.map((g) => `${g.ref} is ${gateWaitsOn(g)}'s to act on, so do not push to it or merge it (block on it merging again if you need it)`).join('; ')}. Act on your own pull requests' results now: ff-pr merge merges a green one, a red one you fix`;
+  }
+
+  gatesCleared(id: string, cleared: readonly WorkBlocker[], why: string, handed: readonly WorkBlocker[] = []) {
     const w = this.store.work.get(id);
     if (!w || w.status !== 'blocked' || !w.blocked) return;
-    const left = gatesOf(w).filter((g) => !cleared.some((c) => sameGate(c, g)));
+    let left = gatesOf(w).filter((g) => !cleared.some((c) => sameGate(c, g)));
     if (!left.length || left.length === gatesOf(w).length) return;
+    // w11607: a merge wait on a pull request another request took over (handPrGate) never holds back what its worker's own
+    // waits brought: when only such waits are left of a worker's, they end with the last of its own. In w10955 #3330's red CI
+    // and #3577's green one would else have waited for w11459 to merge #3688.
+    const over = left.filter((g) => {
+      const sid = gateSetter(g);
+      return !!sid && isHandedGate(g) && cleared.some((c) => gateSetter(c) === sid) && left.every((x) => gateSetter(x) !== sid || isHandedGate(x));
+    });
+    if (over.length === left.length) {
+      this.unblock(id, why, over);
+      return;
+    }
+    if (over.length) {
+      handed = [...handed, ...over];
+      left = left.filter((g) => !over.includes(g));
+    }
     const now = this.now().getTime();
     const gone = gatesOf(w).filter((g) => !left.includes(g));
     // w7945: a CI failure whose worker still waits on more CI: a repo-wide CI hold must not set that CI aside (failedBeside).
@@ -13862,8 +13994,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       const refs = goneBy.get(gateSetter(g));
       if (!refs) continue;
+      g.clearedBeside = [...new Set([...(g.clearedBeside ?? []), clip(why, 600)])];
       if (failedFor(refs)) {
-        if (g.kind === 'ci') g.failedBeside = clip(why, 300);
+        g.failedBeside = clip(why, 300);
         g.cancelledBeside = undefined;
         continue;
       }
@@ -13879,9 +14012,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const resumed: string[] = [];
     for (const sid of new Set(gone.map(gateSetter).filter((x): x is string => !!x))) {
       if (left.some((g) => gateSetter(g) === sid)) continue;
-      resumed.push(...this.resumeGatedWorker(w, gone.filter((g) => gateSetter(g) === sid), `${gatesName(gone.filter((g) => gateSetter(g) === sid), now)} cleared (${why})`, left));
+      resumed.push(...this.resumeGatedWorker(w, gone.filter((g) => gateSetter(g) === sid), this.clearedWords(gone.filter((g) => gateSetter(g) === sid), why, handed), left));
     }
-    this.stamp(w, `${gatesName(cleared, now)} cleared (${why}); still blocked on ${gatesName(left, now)}${resumed.length ? `; its worker ${resumed.join(', ')} resumes within a minute` : ''}`);
+    this.stamp(w, `${this.clearedWords(gone, why, handed)}; still blocked on ${gatesName(left, now)}${resumed.length ? `; its worker ${resumed.join(', ')} resumes within a minute` : ''}`);
     this.store.putWork(w);
   }
 

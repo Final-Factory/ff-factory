@@ -4010,7 +4010,8 @@ LothDesktop and Beast, not just when BEAST is full").
       itself. The log line names who was told and who not, and why. When two or more requests' gates on one PR would
       clear at once (red CI, a conflict), only one is woken (`BlockerWatch.oneWakePerPr`: the owner, else the newest
       `blocked_on`) and the others' gates become a `pr:` wait for that PR to merge (`Orchestrators.handPrGate`), with a
-      log line saying who works on it. Learned (w5845, 2026-11-25): ffu#1140 (w5476's, M6.13 blueprints, `Request: w5476`
+      log line saying who works on it. That wait stays its worker's own (`setBy`) and never holds back its other results
+      (w11607, docs/orchestrators.md). Learned (w5845, 2026-11-25): ffu#1140 (w5476's, M6.13 blueprints, `Request: w5476`
       and `Part of: w2895`) and ffu#1097 (w5472's, M6.6 turrets) conflicted, and the notice went to the planner w2895's
       worker 00d724a6 as "w2895's" while w5476's own worker was on #1140 and w2895's other worker was already merging main
       into #1097: a `Part of:` line names the parent planner, not the PR's owner, so it never routes a notice while a

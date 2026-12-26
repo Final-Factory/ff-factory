@@ -3844,10 +3844,20 @@ export interface WorkBlocker {
    */
   ciHold?: string;
   /**
-   * ci (w7945): another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
+   * w7945: another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
    * this one): that gate's reason. A repo-wide CI hold never sets this worker's CI aside, and its wake names the failure.
    */
   failedBeside?: string;
+  /**
+   * w11607: why the worker's other waits that cleared while it still waited on this one cleared, in order: its wake tells them
+   * when this gate is one another request took over (setBy), which never holds them back.
+   */
+  clearedBeside?: string[];
+  /**
+   * w11607: a merge wait the blocker watch set in place of a worker's own wait (w5845, Orchestrators.handPrGate): the id of the
+   * worker whose wait it is. `by` stays "blocker watch"; gateSetter reads this, so its clearing resumes that worker.
+   */
+  setBy?: string;
   /** w11350: pair run(s) whose report gate cleared without running the check while this worker still waited on this gate. */
   pairDidNotRunBeside?: string[];
   /**
@@ -4104,6 +4114,12 @@ export interface HeldCheckIn {
   note: string;
   /** w1128: a gate's resume that came after the request was blocked again (Orchestrators.staleResume), not the worker's own check-in. */
   resume?: true;
+  /**
+   * w11607: its block ended while its worker's computer was offline, paused or on hold (`why`): kept, not handed back, until
+   * that computer takes it, or dropped once outdated (Orchestrators.sweepKeptCheckIns). `lead`: how the block ended;
+   * `workers`: who was on the request then.
+   */
+  kept?: { at: string; why: string; lead: string; workers: string[] };
 }
 
 /** What a request's flag (WorkItem.flag) is, as the ledger and the Waiting tab name it. */
