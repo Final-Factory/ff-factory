@@ -340,7 +340,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
 // w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '5a5ca06dfeab853a' };
+// w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
+// drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
+const DECIDED = { protocol: 9, fingerprint: 'fff63f7cfac6ebd3' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
