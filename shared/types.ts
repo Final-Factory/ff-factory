@@ -1930,8 +1930,11 @@ export interface Provider {
   tokenSet: boolean;
   /** Why no token can be checked: none set, or its hash file is missing, unreadable or damaged (never what it holds). */
   tokenProblem?: string;
-  /** FFBox's connector belongs to another portal now: the main portal after the Final Factory split. */
-  movedTo?: string;
+  /**
+   * On the main portal once FFBox is linked to a project's own portal (w11558): that project, and its state as that
+   * portal last said. unknown: it did not say, so nothing is claimed. Everything else here is then that portal's word.
+   */
+  home?: { project: string; name: string; state: 'online' | 'offline' | 'unknown' };
   /** The newest refused connection while none is up. */
   refused?: { at: string; why: string };
   online: boolean;
@@ -5128,4 +5131,15 @@ export interface VaultClaudeState {
   label: string;
   text: string;
   refused?: { at: string; why: string };
+}
+
+/** w11544: GET and POST /api/projects/<id>/start: whether an owner can start this project's stopped portal now. */
+export interface CellStartView {
+  canStart: boolean;
+  /** Why it cannot be started. */
+  why?: string;
+  /** The server is starting it. */
+  starting?: boolean;
+  /** Why the last start failed. */
+  failed?: string;
 }

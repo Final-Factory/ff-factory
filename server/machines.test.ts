@@ -125,7 +125,7 @@ async function setup() {
   const mm = new MachineManager(cfg, store, sessions);
   // Its workers are in sandbox "sb" (w536: none in the main clone). This daemon has no pool, so their spec names no
   // sandbox and it runs them in that folder as it would a standing agent's, under the machine's agent cap.
-  const agentDir = path.join(tmp, 'sb');
+  const agentDir = path.join(tmp, 'agents', 'sb');
   mm.hooks = {
     specFor: (info) => ({ cwd: agentDir, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: agentDir, protectedPaths: [], gameRepos: [] }, model: info.model }),
     handlersFor: (_info, m) => ({ set_label: async (a) => mm.setPurpose(m.id, String(a.purpose)).purpose, wake_me: async (a) => `waking you in ${a.minutes} min: ${a.note}` }),
@@ -154,7 +154,8 @@ async function setup() {
     // The link closed after the last session/machine update it carried; their saves land before the folder goes.
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // A daemon that just shut down may still finish a write there (ENOTEMPTY, seen on CI).
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   return { store, sessions, mm, daemon, token, cleanup, tmp, upgrades: () => upgrades };
 }
@@ -871,15 +872,18 @@ test('machine: add_machine on a worker root install changes its settings in plac
 });
 
 test('w6414: add_machine commit_check "off" on a worker root install reaches its running daemon in a welcome, and its commit check says nothing on a start; "warn" turns it back on', async (t) => {
-  const { store, mm, daemon, cleanup } = await setup();
+  const { store, mm, daemon, cleanup, tmp } = await setup();
   t.after(cleanup);
+  // A folder of this system's own shape: the daemon refuses another's (w11566).
+  const root = `${tmp}-root`;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const d = daemon();
   await until('online', () => mm.isOnline('mx'));
   (mm as unknown as { runDeploy: () => Promise<void> }).runDeploy = async () => assert.fail('a root install is never redeployed over ssh');
   // What add_machine sends its daemon now.
   const welcomeAfter = (o: { commitCheck: 'off' | 'warn' }) => {
     // The test's daemon is no root install, so its own hello and reports clear the root again: set it for each call.
-    Object.assign(store.machines.get('mx')!, { root: 'D:\\work\\ffw', sandboxRoot: 'D:\\work\\ffw\\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3 });
+    Object.assign(store.machines.get('mx')!, { root, sandboxRoot: path.join(root, 'sandboxes'), maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3 });
     const sent: string[] = [];
     const link = (mm as unknown as { links: Map<string, { ws: { send: (s: string) => void } }> }).links.get('mx')!;
     const send = link.ws.send;
@@ -959,8 +963,8 @@ test('w2313: a worker started while a slow welcome is on its way keeps running, 
   const old = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'old', permissionMode: 'default' });
   let unzip!: () => void;
   const unzipped = new Promise<void>((r) => (unzip = r));
-  const lastSeqNow = store.lastSeqNow.bind(store);
-  store.lastSeqNow = (sid) => (sid === old.info.id ? undefined : lastSeqNow(sid));
+  const lastSeqKnown = store.lastSeqKnown.bind(store);
+  store.lastSeqKnown = (sid) => (sid === old.info.id ? undefined : lastSeqKnown(sid));
   store.lastSeqAsync = async () => (await unzipped, 0);
   // Its hello waits too, so the brief is queued first, as a3d1d9f7's was ("has not said hello yet").
   const priv = mm as unknown as { onMessage(id: string, msg: { type: string }): void };

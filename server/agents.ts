@@ -953,7 +953,7 @@ export class Agents {
   /** w10801: called right after the hub's own deploy verifies (update.verified.json), to trigger immediate project-cell updates. */
   onPortalVerified?: (sha: string) => void;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
-  extraStatusLines?: () => string[];
+  extraStatusLines?: (user?: string) => string[];
   /**
    * The dispatcher's token at its stop line (w1109, server/dispatcherStop.ts): its name when `account` (a session's
    * credential key) is that token and a meter of it is at or above vault.pool.dispatcherStopPercent; wired by index.ts.
@@ -2434,10 +2434,10 @@ export class Agents {
   }
 
   /** publish_review from a machine (docs/review.md): check the call and answer the plan its daemon sends the files by. */
-  private reviewPlan(machineId: string, info: SessionInfo, a: Record<string, unknown>): string {
+  private async reviewPlan(machineId: string, info: SessionInfo, a: Record<string, unknown>): Promise<string> {
     const review = this.requireReview();
-    const plan = review.plan(machineId, { topic: a.topic, files: a.files });
-    const note = typeof a.note === 'string' && a.note.trim() ? review.writeNote(plan.topic, reviewBy(info), a.note, plan.uploads.map((u) => u.name)) : undefined;
+    const plan = await review.plan(machineId, { topic: a.topic, files: a.files });
+    const note = typeof a.note === 'string' && a.note.trim() ? await review.writeNote(plan.topic, reviewBy(info), a.note, plan.uploads.map((u) => u.name)) : undefined;
     console.log(`review: ${reviewBy(info)} publishes ${plan.uploads.length} file(s) to ${plan.topic} from ${machineId}`);
     // w2478: the topic is the requests' review media, whatever it is named: a question about them must show some of it.
     if (plan.uploads.some((u) => MEDIA_FILE.test(u.name))) {
@@ -11618,8 +11618,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             dead_slot_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8623: daemon.json deadSlotCacheMode (w8594, the slot caches' removal of a dead slot cache, every OS): off, warn or on; the default is warn, on deletes. Takes effect at the daemon's next start. Restarts the daemon."),
             ffu_take_admission: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8726: daemon.json ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is on (w10363); warn only logs \"would wait\"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Restarts the daemon."),
             runner_target_cap: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8741: daemon.json runnerTargetMode (w6291, the FFU CI runners' cargo-target cap between jobs: stale units at 48 h, then the 24 GB cap; a runner running a job is never touched; every OS): off (the default), warn (logs what on would take) or on, which deletes. w8825: a low pass's prune (w8507) of a runner target that has no CACHEDIR.TAG goes by it too: warn lists, on prunes its stale units. Takes effect at the daemon's next start. Restarts the daemon."),
-            small_leavings: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json smallLeavingsMode (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots; every OS): off, warn (the default, lists what on would take) or on, which deletes. Takes effect at the daemon's next start. Restarts the daemon."),
-            player_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json playerCacheMode (w11176, server/playerCacheRule.ts: shared player cache entries by the rule ff-leftovers shares; every OS): off, warn (the default, lists what on would take) or on, which deletes. Takes effect at the daemon's next start. Restarts the daemon."),
+            small_leavings: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json smallLeavingsMode (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots; every OS): warn (the default: lists what on would take, and the way back), on (deletes) or off. Takes effect at the daemon's next start. Restarts the daemon."),
+            player_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json playerCacheMode (w11176, server/playerCacheRule.ts: shared player cache entries by the rule ff-leftovers shares; every OS): on (the default everywhere except m5), warn (the default on m5 under Ben's hold; lists what on would take, and the way back) or off. Takes effect at the daemon's next start. Restarts the daemon."),
             helper_heal: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6913, Windows: whether every update and tools run reports where the PC is off what the installer gives every Windows worker (its firewall rules with the agent node tailnet only, the player-slot config, the portal's ssh key where an sshd runs), read from the machine unelevated; on (the default, lothsahn: \"One admin prompt that fixes everything; if declined, don\'t ask again until something new is missing\") makes an update that finds it off make them again in one administrator prompt, on the PC's desktop over the daemon's link, asked again only when something new is missing; warn reports and changes nothing; off says nothing; warn and off are the way back; daemon.json helperHeal (docs/worker-install.md, \"The helper baseline\")."),
             machine_config: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w6949, any OS: whether every update takes this machine's config file (docs/machine-config.md, outside the worker root) over daemon.json; warn (the default) only reports where daemon.json is off the file; enforce has the update take the file's chosen keys (a flag in the same update still wins) and write the file back, only with the worker fence on and the file owned by an administrator, SYSTEM or the task's user, else it is held and daemon.json stays as it was; send enforce only with a person's go; left out, the machine keeps what it has"),
             machine_config_writers: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w7076, any OS: whether others who can write this machine's config file hold it (daemon.json machineConfigWriters, docs/machine-config.md); warn (the default) only says who; enforce, under machine_config enforce, has the update repair the file's permissions first and hold the file, daemon.json as it was, if others can still write it; warn is the way back: over the link it takes the file's values again, by ssh it also sets machine_config warn; send enforce only with lothsahn's go, over the daemon link only, to a daemon and portal on this code (an older daemon ignores it and stays warn); left out, the machine keeps what it has"),
@@ -12022,7 +12022,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                   ]
                 : []),
               ...(wants('accounts') ? (this.usageLines?.() ?? []) : []),
-              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.() ?? [])] : []),
+              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.(ctx.owner?.userId) ?? [])] : []),
               ...(wants('capacity') ? [this.standing.noMachineLine()].filter((l): l is string => !!l) : []),
               ...(part ? [`(only ${part}; without part: capacity, load and accounts together)`] : []),
             ].join('\n');
@@ -12373,7 +12373,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             return this.describeMachine(one, true);
           }
           // w10983: the places and claims once for the whole list, not per line of it (blocks of 3.0-3.8 s on 2026-12-24).
-          return [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
+          return [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...(this.providers?.home && this.providers.visibleTo(ctx.owner?.userId) ? [this.providers.statusLine()!] : []), ...this.ops.groupLines()].join('\n');
         }),
       ),
       tool(
@@ -12417,6 +12417,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         wrap(clamped({ limit: [1, 2000], offset: [0, 1000000], after: [0], before: [0], turns: [0, 20] }, async ({ show, key, full, limit, id, offset, run, chars, log, since, until, grep, regex, report, kind, version, platform, signature, session, game, file, thread, sha256, agent_class, after, before, turns, empty }) => {
           const p = this.providers;
           if (!p) return 'FFBox is not wired into this server.';
+          // w11558: its lists and its live answers are in the portal it is linked to; what is kept here is from before the split.
+          if (p.home) {
+            if (!p.visibleTo(ctx.owner?.userId)) return "FFBox is linked to a project you have no access to.";
+            return [p.statusLine()!, `Only this line is read here: ${p.home.name()}'s portal has FFBox's conversations, reports and live answers (ask that project's orchestrator).`].join('\n');
+          }
           if (show === 'config') return describeConfig(await p.query(show), { key: keyList(key), full });
           // The updater line from what FFBox pushed, above the live answer (which carries the same block as `updater`).
           if (show === 'status') return [p.updaterLine() ?? 'FFBox updates: not reported (a connector from before w265)', describeQuery(await p.query(show))].join('\n');

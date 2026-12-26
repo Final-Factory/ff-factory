@@ -1,0 +1,1 @@
+- **Packing a closed worker's temp folder is on again (w11194).** `closedTempPackMode` is `on` by default: only folders of workers this portal knows are packed (w11545), and none while stale output is on dry-run.

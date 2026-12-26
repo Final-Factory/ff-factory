@@ -1,0 +1,1 @@
+- **All Projects shows FFBox's real state** (w11558). After the Final Factory split, FFBox is linked to Final Factory's own portal, and All Projects showed it as moved or offline. It now shows what that portal says: online, offline with when it was last seen, or "not known" when that portal does not answer. Only people with access to Final Factory see it.

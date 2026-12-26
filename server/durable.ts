@@ -599,6 +599,8 @@ export class SnapshotFile {
   private failures = 0;
   /** changedNow: the next write starts without waiting (w2044). */
   private urgent = false;
+  /** savedNow's callers, woken after each write. */
+  private waiting: (() => void)[] = [];
   /** The last background write, for tests and shutdown. */
   private inFlight: Promise<void> = Promise.resolve();
   readonly file: string;
@@ -635,6 +637,26 @@ export class SnapshotFile {
     this.schedule();
   }
 
+  /**
+   * changedNow, and resolves once the snapshot as it is now is on disk: true, or false when that write failed (it is retried in
+   * the background). For a caller whose next step must not come before the save, off the main thread (w11167).
+   */
+  async savedNow(): Promise<boolean> {
+    const before = this.version;
+    this.changedNow();
+    while (this.committed <= before) {
+      if (!this.dirty && !this.writing) return false; // its folder is gone
+      if (this.version > before && !this.writing) return false;
+      this.timer?.ref();
+      await new Promise<void>((r) => this.waiting.push(r));
+    }
+    return true;
+  }
+
+  private wake() {
+    for (const r of this.waiting.splice(0)) r();
+  }
+
   get pending() {
     return this.dirty || this.writing;
   }
@@ -668,6 +690,7 @@ export class SnapshotFile {
     } finally {
       this.writing = false;
       this.schedule();
+      this.wake();
     }
   }
 
@@ -696,6 +719,7 @@ export class SnapshotFile {
       this.failed(e, !fs.existsSync(path.dirname(this.file)));
       this.schedule();
     }
+    this.wake();
   }
 
   /** Resolves once no background write is running or due (tests). */

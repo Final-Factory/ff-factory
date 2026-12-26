@@ -1,6 +1,6 @@
 import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
-import type { ModelListView, ModelTiers } from '../../shared/types';
+import type { CellStartView, ModelListView, ModelTiers } from '../../shared/types';
 import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
 import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../../shared/socketPolicy';
 import type {
@@ -266,6 +266,9 @@ export const api = {
   addProject: (p: { id: string; name: string; url?: string; machine?: string }) => request<{ project: AdminProject; warning?: string }>('POST', hub('/api/admin/projects'), p),
   /** w8913 S5a: bring in the logins a portal from another computer had (with their passwords), now. */
   importLogins: (id: string) => request<{ import: { added: string[]; kept: { username: string; why: string }[]; refused: { username: string; why: string }[] } }>('POST', hub(`/api/admin/projects/${enc(id)}/import-logins`)),
+  /** w11544: whether an owner can start this project's stopped portal, and the start itself. */
+  projectStart: (id: string) => request<CellStartView>('GET', hub(`/api/projects/${enc(id)}/start`)),
+  startProject: (id: string) => request<CellStartView>('POST', hub(`/api/projects/${enc(id)}/start`)),
   updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
   // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
   assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number; profile?: 'light' | 'full' }) => request<{ project: AdminProject; warning?: string; pendingAssign?: boolean }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),

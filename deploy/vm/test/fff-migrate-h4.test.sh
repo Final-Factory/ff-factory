@@ -21,9 +21,10 @@ G=deploy/vm/guest
 REAL_CELL=$PWD/$G/fff-cell
 fail() { echo "FAIL: $*"; exit 1; }
 matches() { grep "$@" >/dev/null; }
-tmp=$(cd "$(mktemp -d)" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
+tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fff-migrate-h4-test.XXXXXX")" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin"
+mkdir -p "$tmp/bin" "$tmp/tmp"
+export TMPDIR=$tmp/tmp # what a run cut off by SIGKILL leaves goes with this test
 
 # GNU tar: the two-pass backup needs --listed-incremental. CI (ubuntu) has it as tar; on a Mac set FFF_TEST_GNU_TAR.
 gnu_tar=""
@@ -163,7 +164,7 @@ case "${1:-}" in
     mv "$hub/config/.config.json.tmp" "$hub/config/config.json"
     printf 'split\n' >"$hub/data/h4-final-factory-cell.md"
     ;;
-  server/h4Reports.ts)
+  server/h4Reports.ts | server/h4CopyFiles.ts)
     [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
     echo '{"toRestore": 3}'
     ;;
@@ -420,6 +421,32 @@ matches -F -- "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory 
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-reports does not say who asked: $out"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the reports commands touched a service: $(cat "$W/sc.log")"
 echo "ok: check-reports only counts; restore-reports needs a name, waits for no migration to be pending, and stops nothing"
+
+# check-files, copy-files and undo-copy-files (w11564): beside the running portals.
+: >"$W/sc.log"
+: >"$W/node.log"
+files_js="server/h4CopyFiles.ts $W/srv/fff $W/srv/fff/projects/final-factory"
+out=$(h4 check-files) || fail "check-files failed: $out"
+h4 check-files --missing >/dev/null || fail "check-files --missing failed"
+matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
+for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing'; do
+  # shellcheck disable=SC2086 # the words are the arguments
+  if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
+done
+for f in migrate-h4.mutating migrate-h4.request; do
+  touch "$W/srv/fff/data/$f"
+  if out=$(h4 copy-files --by lothsahn); then fail "copy-files ran beside $f"; fi
+  if out=$(h4 undo-copy-files --by lothsahn); then fail "undo-copy-files ran beside $f"; fi
+  rm -f "$W/srv/fff/data/$f"
+done
+! matches -E -- '--(apply|undo)' "$W/node.log" || fail "a check or a refused command copied: $(cat "$W/node.log")"
+out=$(h4 copy-files --by lothsahn) || fail "copy-files failed: $out"
+matches -F -- "$files_js --apply" "$W/node.log" || fail "copy-files did not copy: $(cat "$W/node.log")"
+printf '%s\n' "$out" | matches -F "by lothsahn" || fail "copy-files does not say who asked: $out"
+h4 undo-copy-files --by lothsahn >/dev/null || fail "undo-copy-files failed"
+matches -F -- "$files_js --undo" "$W/node.log" || fail "undo-copy-files did not undo: $(cat "$W/node.log")"
+! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
+echo "ok: check-files only counts; copy-files and undo-copy-files need a name, wait for no migration to be pending, and stop nothing"
 
 # A rollback whose join refuses on the copies stops nothing.
 h4 rollback --no-wait --by ben >/dev/null || fail "refused rollback: request failed"

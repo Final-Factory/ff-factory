@@ -1,4 +1,4 @@
-import { gitExecFileSync } from './safeGit.ts';
+import { gitExecFileSync, gitOffThread } from './safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppVersion } from '../shared/types.ts';
@@ -62,6 +62,27 @@ let cached: AppVersion | undefined;
 export function appVersion(): AppVersion {
   cached ??= { version: readVersion(), sha: readSha() };
   return cached;
+}
+
+/**
+ * Reads both ids once, off the main thread, for appVersion and portalCommit to answer from (w11167: their first use ran git on it,
+ * for up to 52.7 s on BEAST while the portal started). Answers the checkout's own HEAD, whatever FFSB_GIT_SHA says.
+ */
+export async function warmVersion(root = ROOT): Promise<string | undefined> {
+  const revParse = async (...args: string[]) => {
+    try {
+      const r = await gitOffThread(['-C', root, 'rev-parse', ...args, 'HEAD'], { timeoutMs: 10_000 });
+      return r.code === 0 ? r.stdout.trim() || undefined : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const [short, head] = await Promise.all([revParse('--short=7'), revParse()]);
+  const env = process.env.FFSB_GIT_SHA?.trim();
+  cached ??= { version: readVersion(root), sha: env ? env.slice(0, 12) : short };
+  const full = [env?.toLowerCase(), head?.toLowerCase()].find((c) => c && FULL_COMMIT.test(c));
+  commitCached ??= { v: full };
+  return head;
 }
 
 /** "v0.1.0 (1a2b3c4)", or "v0.1.0" without a SHA. */

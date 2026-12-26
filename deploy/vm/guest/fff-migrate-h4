@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7; made safe to retry by w9964): root VM wrapper for the Final Factory ->
-# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|help> [options]`.
+# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 #                          [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
@@ -34,6 +34,16 @@
 #       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.
 #       check-reports counts them and writes nothing; restore-reports copies them back, never over a report the hub has,
 #       and leaves the cell's copies. The portal shows them after its next start.
+#   fff-migrate-h4 check-files [--missing]
+#   fff-migrate-h4 copy-files --by LOGIN
+#   fff-migrate-h4 undo-copy-files --by LOGIN
+#       All on a live portal (w11564, server/h4CopyFiles.ts): the split of 2026-12-25 left Final Factory's chat pictures and
+#       attachments in the main portal (later splits copy them). check-files counts what Final Factory's chats, requests
+#       and reports name by where it is, and writes nothing (--missing names what is nowhere); copy-files copies them into
+#       the cell, each checked by its SHA-256, never over a file there, and leaves the main portal's; the cell takes the
+#       attachments in within a minute. It has the cell's running portal stop its clean-up of them first, or copies nothing.
+#       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
+#       data/h4-recovered/{uploads,attachments} first, laid out as in data/.
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
@@ -410,7 +420,7 @@ snapshot_copy() {
     --exclude='data/attachments' --exclude='data/agy-home' --exclude='data/backups' --exclude='data/cleanup'
     --exclude='data/throttle' --exclude='data/orchestrator-inbox' --exclude='data/unit-watchdog.json'
     --exclude='data/.unit-watchdog.json.*' --exclude='data/migrate-h4.*' --exclude='data/.migrate-h4.*'
-    --exclude='data/vault.json.*'
+    --exclude='data/vault.json.*' --exclude='data/h4-recovered'
   )
   for d in config data secrets; do
     [ ! -e "$root/$d" ] || snap_parts+=("$d")
@@ -430,6 +440,14 @@ snapshot_copy() {
   fi
 }
 
+# data_kb ROOT: the KB of ROOT's data that snapshot_copy takes, without the large folders it leaves out.
+data_kb() {
+  local all out
+  all=$(du -sk "$1/data" 2>/dev/null | awk '{print $1 + 0}')
+  out=$( (du -sk "$1/data/attachments" "$1/data/h4-recovered" 2>/dev/null || true) | awk '{s += $1} END {print s + 0}')
+  echo $((${all:-0} - out))
+}
+
 # rollback_trial: the rollback's join on copies of the hub's and the cell's data as they are now (w11547), while both
 # portals run. Changes nothing live. Logs PASS/FAIL, the join's counts and the ids both sides gave out (never contents).
 rollback_trial() {
@@ -439,10 +457,10 @@ rollback_trial() {
   chmod 0700 "$DRY_RUN_SCRATCH"
   install -d -m 0700 "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell"
   # The trial's copies of both sides, then the join's own copies of the cell's files.
-  cell_kb=$(du -sk "$FF_CELL_ROOT/data" 2>/dev/null | awk '{print $1 + 0}')
+  cell_kb=$(data_kb "$FF_CELL_ROOT")
   free_kb=$(df -Pk "$FFF_ROOT" | tail -n 1 | awk '{print $4}')
   local hub_kb
-  hub_kb=$(du -sk "$FFF_ROOT/data" 2>/dev/null | awk '{print $1 + 0}')
+  hub_kb=$(data_kb "$FFF_ROOT")
   if [[ ${free_kb:-} =~ ^[0-9]+$ ]] && [ "$free_kb" -gt $((hub_kb + cell_kb * 2 + 524288)) ]; then
     check_pass "disk: $((free_kb / 1024)) MB free under $FFF_ROOT; the hub's data is $((hub_kb / 1024)) MB, the cell's $((cell_kb / 1024)) MB"
   else
@@ -492,13 +510,16 @@ copy_check() {
   COPY_VERIFY_SEC=$(($(now_epoch) - t0))
   if [ "$rc" -ne 0 ]; then check_fail "copy check: a vault does not verify after the split"; return 0; fi
   check_pass "copy check: both vaults verify (${COPY_VERIFY_SEC}s)"
-  # Room for the split on the VM: the cell's copies; the hub's side only shrinks (the undo snapshot is hard links).
+  # Room for the split on the VM: the cell's copies, and the attachments, which the copy leaves out (w11564); the hub's
+  # side only shrinks (the undo snapshot is hard links). The attachments' copy keeps 2 GB free itself.
+  local att_kb
+  att_kb=$( (du -sk "$DATA/attachments" 2>/dev/null || true) | awk '{s = $1} END {print s + 0}')
   cell_kb=$(du -sk "$DRY_RUN_SCRATCH/ff-cell" 2>/dev/null | awk '{print $1 + 0}')
   free_kb=$(df -Pk "$FFF_ROOT" | tail -n 1 | awk '{print $4}')
-  if [[ ${free_kb:-} =~ ^[0-9]+$ ]] && [ "$free_kb" -gt $((cell_kb * 2 + 524288)) ]; then
-    check_pass "disk: $((free_kb / 1024)) MB free under $FFF_ROOT, the cell takes $((cell_kb / 1024)) MB"
+  if [[ ${free_kb:-} =~ ^[0-9]+$ ]] && [ "$free_kb" -gt $((cell_kb * 2 + att_kb + 2097152)) ]; then
+    check_pass "disk: $((free_kb / 1024)) MB free under $FFF_ROOT, the cell takes $((cell_kb / 1024)) MB and at most $((att_kb / 1024)) MB of attachments"
   else
-    check_fail "disk: ${free_kb:-?} KB free under $FFF_ROOT; the cell takes $cell_kb KB (want twice that plus 512 MB)"
+    check_fail "disk: ${free_kb:-?} KB free under $FFF_ROOT; the cell takes $cell_kb KB (want twice that, $att_kb KB for attachments and 2 GB)"
   fi
   rc=0
   (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy) || rc=$?
@@ -568,7 +589,7 @@ backup_first() {
   leak=$(vault_key_leak ${parts[@]+"${parts[@]}"})
   [ -z "$leak" ] || fail_req "$leak"
   BACKUP_NAME="fff-h4-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)"
-  BACKUP_WORK=$(mktemp -d)
+  BACKUP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/fff-h4-backup.XXXXXX") # a template: macOS mktemp ignores TMPDIR without one
   chmod 0700 "$BACKUP_WORK"
   rm -f "$BACKUP_WORK/snar"
   ship_part "$target" "$dir" "$BACKUP_NAME.0.tar.gz" "$BACKUP_WORK/snar" "part 0 (full, portal running)"
@@ -780,6 +801,29 @@ cmd_reports() {
   log "restore-reports: by $by"
   (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
   log "restore-reports: done; the portal shows them after its next start (every deploy starts it)"
+}
+
+# cmd_files check|copy|undo (w11564): Final Factory's chat pictures and attachments, which the split left in the main portal.
+cmd_files() {
+  local what=$1 name=$1-files by="" flag=()
+  shift
+  [ "$what" != undo ] || name=undo-copy-files
+  if [ "$what" = check ]; then
+    [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --missing ]; } || die "check-files [--missing]"
+    flag=("$@")
+  else
+    [ $# -eq 2 ] && [ "$1" = --by ] && [[ $2 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$name --by LOGIN"
+    by=$2
+    if [ "$what" = copy ]; then flag=(--apply); else flag=(--undo); fi
+  fi
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run $name after it"
+  [ "$what" = check ] || log "$name: by $by"
+  (cd "$CURRENT" && low_prio node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" ${flag[@]+"${flag[@]}"})
+  case "$what" in
+    check) log "check-files: nothing was written" ;;
+    *) log "$name: done; Final Factory's portal takes the attachments' part in within a minute" ;;
+  esac
 }
 
 cmd_status() {
@@ -1295,6 +1339,9 @@ case "${1:-help}" in
   rollback) shift; cmd_rollback "$@" ;;
   check-reports) shift; cmd_reports check "$@" ;;
   restore-reports) shift; cmd_reports restore "$@" ;;
+  check-files) shift; cmd_files check "$@" ;;
+  copy-files) shift; cmd_files copy "$@" ;;
+  undo-copy-files) shift; cmd_files undo "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
   after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;
