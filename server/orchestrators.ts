@@ -132,7 +132,7 @@ import { mergeOwnerCheck, mergeOwnerRefusal, priorWorkerCiPrsFromLog, type Merge
 import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
-import { SLOT_GRANT_MS } from './ffuSlotWait.ts';
+import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
@@ -634,6 +634,8 @@ export interface OrchestratorsDeps {
   restoreWake?: (sessionId: string, note: string, resumeOf?: string) => boolean;
   /** w11473: a worker was just given an ffu build slot: its computer is told now, not at the next heartbeat (Machines.tellOwnersSoon). */
   slotGranted?: () => void;
+  /** w11593: whether the slot set aside for a resumed worker (or, that run out, a free one) is its to take now; 'unsure' until its computer has it on file. */
+  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure';
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
@@ -6614,7 +6616,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.resumeOn = undefined;
       return [];
     }
-    this.noteResume(w, sid, note);
+    this.noteResume(w, sid, note, slot);
     // Folded in above: not handed back again when the rest clears (unblock's handBackCheckIns).
     if (held && still?.length) {
       const rest = w.heldCheckIns!.filter((h) => h !== held);
@@ -6688,9 +6690,80 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return refs.map((ref) => this.store.work.get(ref)).map((r) => (r ? this.d.publishedFiles?.(r) : '')).filter(Boolean).map((b) => ` ${b}`).join('');
   }
 
-  private noteResume(w: WorkItem, sid: string, note: string) {
-    const r: GateResume = { session: sid, at: this.now().toISOString(), mark: note.slice(0, 120), note, seq: this.store.lastSeq(sid), tries: 1 };
+  private noteResume(w: WorkItem, sid: string, note: string, slot?: WorkBlocker) {
+    const r: GateResume = { session: sid, at: this.now().toISOString(), mark: note.slice(0, 120), note, seq: this.store.lastSeq(sid), tries: 1, ...(slot && promisesSlot(note, slot.ref!) ? { slot: { machine: slot.ref!, since: slot.at } } : {}) };
+    this.setResumesTaken(w, (w.resumesTaken ?? []).filter((x) => x.session !== sid));
     w.gateResumes = [...(w.gateResumes ?? []).filter((x) => x.session !== sid), r];
+  }
+
+  private setResumesTaken(w: WorkItem, l: NonNullable<WorkItem['resumesTaken']>) {
+    w.resumesTaken = l.length ? l : undefined;
+  }
+
+  private noteTaken(w: WorkItem, r: { session: string; mark: string; seq: number }) {
+    this.setResumesTaken(w, [...(w.resumesTaken ?? []).filter((x) => x.session !== r.session), { session: r.session, mark: r.mark, seq: r.seq }]);
+  }
+
+  /**
+   * w11593: a gate's resume, as it is handed to its worker's computer. On 2026-12-26 85ba5146 (LothDesktop) was unblocked for a
+   * slot, waited minutes for the agent limit, was told twice that the slot was set aside for it for 10 minutes, and found all
+   * four held. So one its transcript shows already does not go again, and a slot's is judged again here: still its, and its
+   * SLOT_GRANT_MS begin now; its computer has not confirmed it yet, and it waits a moment; gone, and the worker goes back to its
+   * place in line, not started for nothing.
+   */
+  resumeNow(workId: string, sid: string, note: string): { hold: string } | { drop: string } | undefined {
+    const w = this.store.work.get(workId.toLowerCase());
+    if (!w) return undefined;
+    const mark = note.slice(0, 120);
+    const pending = w.gateResumes?.find((r) => r.session === sid && r.mark === mark);
+    const sent = pending ?? w.resumesTaken?.find((r) => r.session === sid && r.mark === mark);
+    if (sent && this.store.readTranscript(sid, 400).some((e) => e.seq > sent.seq && e.kind === 'user' && e.text.includes(mark))) {
+      if (pending) {
+        this.dropResume(w, sid);
+        this.noteTaken(w, pending);
+        this.store.putWork(w);
+      }
+      return { drop: `it has this resume of ${w.id} already` };
+    }
+    const slot = pending?.slot;
+    if (!slot || w.status !== 'active' || this.store.sessions.get(sid)?.machineId?.toLowerCase() !== slot.machine) return undefined;
+    const now = this.now();
+    const had = w.slotGrants?.find((g) => g.session === sid && g.machine === slot.machine);
+    const stands = this.d.slotStands?.(slot.machine, sid, { since: slot.since, at: had?.at ?? slot.since });
+    if (stands === undefined) return undefined;
+    if (stands === 'unsure') return { hold: `${slot.machine} has not confirmed yet that it keeps an ffu build slot for it` };
+    const others = (w.slotGrants ?? []).filter((g) => g !== had);
+    if (stands) {
+      w.slotGrants = [...others, { session: sid, machine: slot.machine, since: slot.since, at: now.toISOString(), first: had?.first ?? had?.at ?? slot.since }];
+      this.store.putWork(w);
+      this.d.slotGranted?.();
+      return undefined;
+    }
+    w.slotGrants = others.length ? others : undefined;
+    w.blocked = this.makeGate({ kind: 'ffuslot', ref: slot.machine, what: `an ffu build slot on ${slot.machine}` }, slot.since, `worker ${sid}`);
+    w.alsoBlocked = undefined;
+    w.status = 'blocked';
+    w.heldCheckIns = [...(w.heldCheckIns ?? []).filter((h) => h.session !== sid), { session: sid, at: now.toISOString(), note: withoutSlotPromise(note, slot.machine), resume: true }];
+    this.dropResume(w, sid);
+    this.stamp(w, `the ffu build slot on ${slot.machine} went to another worker before worker ${sid} could start: Blocked on one again, its place in line kept (w11593)`);
+    this.store.putWork(w);
+    this.d.slotGranted?.();
+    return { drop: `the ffu build slot on ${slot.machine} it was for went to another worker before it could start; ${w.id} waits for one again, its place in line kept` };
+  }
+
+  /** w11593: the resume resumeNow let go was refused by its computer: the set-aside runs from its first moment again, so no slot stays idle for a worker that cannot start. */
+  resumeRefused(workId: string, sid: string) {
+    const w = this.store.work.get(workId.toLowerCase());
+    const g = w?.slotGrants?.find((x) => x.session === sid && x.first);
+    if (!w || !g) return;
+    w.slotGrants = w.slotGrants!.map((x) => (x === g ? { session: g.session, machine: g.machine, since: g.since, at: g.first! } : x));
+    this.store.putWork(w);
+    this.d.slotGranted?.();
+  }
+
+  private dropResume(w: WorkItem, sid: string) {
+    const left = (w.gateResumes ?? []).filter((r) => r.session !== sid);
+    w.gateResumes = left.length ? left : undefined;
   }
 
   /**
@@ -6714,7 +6787,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const s = this.store.sessions.get(r.session);
         if (!s) continue;
         const delivered = this.store.readTranscript(r.session, 400).some((e) => e.seq > r.seq && e.kind === 'user' && e.text.includes(r.mark));
-        if (delivered) continue;
+        if (delivered) {
+          this.noteTaken(w, r);
+          continue;
+        }
         if (now - Date.parse(r.at) < RESUME_SWEEP_MS || this.d.pendingWake?.(r.session) || queued(r.session) || s.status === 'running' || s.status === 'starting') {
           left.push(r);
           continue;

@@ -56,7 +56,8 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
-import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
+import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -1227,6 +1228,8 @@ export class Agents {
     this.ticks.push(buildTick);
     // w1128: a gate's resume that waited while its request was blocked again is kept for the new gates, not delivered.
     sessions.staleResume = (work, sid, note) => this.orchestrators?.staleResume(work, sid, note);
+    sessions.resumeNow = (work, sid, note) => this.orchestrators?.resumeNow(work, sid, note);
+    sessions.resumeRefused = (work, sid) => this.orchestrators?.resumeRefused(work, sid);
     sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
@@ -1549,6 +1552,11 @@ export class Agents {
           ...(t.nextFireAt ? { nextFireAt: t.nextFireAt } : {}),
         })),
       slotGranted: () => this.machines.tellOwnersSoon(),
+      slotStands: (machine, session, slot) => {
+        if (slotUnconfirmed(this.machines.statsOf(machine)?.ffuSlots, session, Date.parse(slot.at) || 0, Date.now())) return 'unsure';
+        const turn = this.ffuSlotTurn(machine, session, slot);
+        return turn.ready && !turn.why.startsWith(NO_SLOT_COMING);
+      },
       restoreWake: (id, note, resumeOf) => {
         try {
           // w2417: a resume carries a quoted report and the files its request published: 2000 characters cut the ids off.
@@ -2001,13 +2009,13 @@ export class Agents {
    * ciReleaseWhy), and it is resumed when the checks finish (Orchestrators.unblock).
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
-  ffuSlotTurn(machine: string, session: string): { ready: boolean; why: string } {
+  ffuSlotTurn(machine: string, session: string, standing?: { since: string; at: string }): { ready: boolean; why: string } {
     // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
     const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
     const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
-    if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
+    if (off) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
     const ranks = new Map<string, number>();
     const rankOf = (sid: string) => {
@@ -2015,14 +2023,25 @@ export class Agents {
       if (r === undefined) ranks.set(sid, (r = slotLineRank(bySession.get(sid) ?? [], sid)));
       return r;
     };
+    const report = this.machines.statsOf(machine)?.ffuSlots;
+    const waits = [...slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })), ...this.slotsElsewhere(machine, report)];
+    // Its set-aside ran out before it could start: it stands in line as it did before it.
+    const m = machine.toLowerCase();
+    if (standing && !waits.some((w) => w.session === session && w.machine === m)) waits.push({ session, machine: m, since: standing.since, rank: rankOf(session) });
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })),
-      report: this.machines.statsOf(machine)?.ffuSlots,
+      standing: !!standing,
+      waits,
+      report,
       ...(disk ?? {}),
       rankOf,
     });
+  }
+
+  /** w11593: the set-asides of the other portals' workers on a computer they share with this one. */
+  private slotsElsewhere(machine: string, r: FfuSlotsReport | undefined): SlotWait[] {
+    return slotsSetAsideElsewhere(r, machine, Date.now(), (sid) => this.store.sessions.has(sid));
   }
 
   ciWait(i: SessionInfo): string | undefined {
@@ -10722,7 +10741,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
       const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
-      if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
+      if (st?.ffuSlots) for (const sid of slotSleepers([...(slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), ...this.slotsElsewhere(m.id, st.ffuSlots)], m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length + this.ffuStartingOn(m.id);
       // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
       const freeSbs = new Set<string>();
