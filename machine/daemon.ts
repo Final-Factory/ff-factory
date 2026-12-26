@@ -48,7 +48,7 @@ import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { gitExecFile, type GitLaunch, gitSpawnSync, setGitLauncher, setOwnGitEnv } from '../server/safeGit.ts';
+import { gitExecFile, type GitLaunch, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
@@ -4064,6 +4064,8 @@ export class Daemon {
     const root = this.cfg.root;
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
+    // w11555: the archive is made outside the fence and runs can read it, so a link a run puts in would show it the user's own files.
+    if (fencesAll(this.cfg)) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const act = mode === 'on' && !dryRun;
     const done = await packClosedTemp({
@@ -9337,6 +9339,7 @@ export class Daemon {
     return childGitLaunch({
       platform: process.platform,
       root,
+      appDir: appDirOfConfig(this.cfg),
       held: this.socketGap(),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
@@ -10758,7 +10761,7 @@ export class Daemon {
         void this.ensureBashTmp()
           .catch(() => undefined)
           .then(() => {
-            if (!this.bashTmp || !same(this.bashTmp, temp)) return fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 2 });
+            if (!this.bashTmp || !same(this.bashTmp, temp)) return workersReach(temp) ? removeTree(temp).then(() => undefined) : fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 2 });
           })
           .catch(() => undefined);
         return;

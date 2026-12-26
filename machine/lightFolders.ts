@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitFolderOf, objectsOf } from '../server/isolatedFetch.ts';
 import type { Borrowers } from '../server/borrowers.ts';
-import { fencedFiles, fencedFilesSync, fencedRun } from '../server/fencedFiles.ts';
+import { fencedFiles, fencedFilesSync } from '../server/fencedFiles.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
@@ -1649,7 +1649,7 @@ export class LightFolders {
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
       this.o.check?.(trash);
-      const r = await removeTree(trash, this.o.fenced ? { run: fencedRun } : {});
+      const r = await removeTree(trash);
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
       return `Deleted light folder ${id} (${p}).${left}${savedNote}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
@@ -1728,7 +1728,7 @@ export class LightFolders {
       } catch {
         continue; // a link leads out of its place: left alone
       }
-      await removeTree(p, this.o.fenced ? { run: fencedRun } : {}).catch(() => undefined); // tried again at the next look
+      await removeTree(p).catch(() => undefined); // tried again at the next look
       if (!fs.existsSync(p)) gone.push(p);
     }
     return gone;

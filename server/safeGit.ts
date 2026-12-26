@@ -65,6 +65,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { secretEnvNames } from '../shared/secretShapes.ts';
 import { runOffThread } from './hostProbe.ts';
 import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
 import type { RunResult } from './proc.ts';
@@ -1057,6 +1058,8 @@ export interface GitLaunch {
   /** The git to start; default `git`, looked up on the call's PATH. */
   bin?: string;
   env?: Env;
+  /** Folders no run may write: what is in them is moved and deleted as it always was (workersReach). */
+  shut?: string[];
 }
 
 let gitLauncher: (() => GitLaunch | { refuse: string }) | undefined;
@@ -1068,6 +1071,26 @@ let gitLauncher: (() => GitLaunch | { refuse: string }) | undefined;
  */
 export function setGitLauncher(launcher: typeof gitLauncher): void {
   gitLauncher = launcher;
+}
+
+/** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. */
+export function workersReach(p: string): boolean {
+  const l = gitLauncher?.();
+  if (!l) return false;
+  const at = path.resolve(p);
+  return 'refuse' in l || !l.shut?.some((d) => at === d || at.startsWith(d + path.sep));
+}
+
+/**
+ * The environment without this process's credentials (the daemon's own token for its calls first): a program a run planted
+ * inherits what the fenced git or node was given. `login`: git keeps GH_TOKEN and GITHUB_TOKEN, which a fetch signs in with and
+ * the runs of a project that is lent a login have themselves; without one they hold no token (childOwnEnv). git's own
+ * GIT_CONFIG_* are counted, so none of them is taken out.
+ */
+function withoutCredentials(env: Env, login: boolean): Env {
+  const out = { ...env };
+  for (const k of [...secretEnvNames(env), 'FF_DAEMON_TOKEN', 'FF_DAEMON_RPC']) if (!/^GIT_CONFIG_/.test(k) && !(login && /^(?:GH|GITHUB)_TOKEN$/.test(k))) delete out[k];
+  return out;
 }
 
 /** The program and arguments that start a fenced call: `args` when the runner changed them, `bin` when it has its own git. */
@@ -1085,7 +1108,7 @@ export function launchedProgram(cmd: string, args: string[], env: Env = process.
   const l = gitLauncher?.();
   if (!l) return undefined;
   if ('refuse' in l) throw new Error(l.refuse);
-  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...env, ...l.env } };
+  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...withoutCredentials(env, false), ...l.env } };
 }
 
 /** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */
@@ -1093,7 +1116,7 @@ function launchOf(env: Env): { launch?: GitLaunch; env: Env } | Fenced {
   const l = gitLauncher?.();
   if (!l) return { env };
   if ('refuse' in l) return { args: [`--${l.refuse.replace(/\s+/g, '-')}`], env: withConfigFirst(env, FIXED_GIT_CONFIG), refused: l.refuse };
-  return { launch: l, env: { ...env, ...l.env } };
+  return { launch: l, env: { ...withoutCredentials(env, true), ...l.env } };
 }
 
 function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {

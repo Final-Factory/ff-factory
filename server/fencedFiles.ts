@@ -9,8 +9,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { launchedProgram } from './safeGit.ts';
-import { run, type RunResult } from './proc.ts';
+import { launchedProgram, workersReach } from './safeGit.ts';
 
 export type FencedOp =
   /** Make a folder and those above it. */
@@ -18,7 +17,9 @@ export type FencedOp =
   /** Write a file, its folder made first. `keep`: one that is there stays as it is; else it is replaced. */
   | { op: 'file'; path: string; data: string | Buffer; keep?: boolean; mode?: number; dirMode?: number }
   | { op: 'move'; path: string; to: string }
-  | { op: 'remove'; path: string };
+  | { op: 'remove'; path: string }
+  /** One file or link. */
+  | { op: 'unlink'; path: string };
 
 const FAIL = `const fail = (e) => { process.stderr.write(String(e.code || '') + ' ' + e.message + '\\n'); process.exitCode = 1; };`;
 const READ_WORK = `${FAIL} try { process.stdout.write(require('node:fs').readFileSync(process.argv[1])); } catch (e) { fail(e); }`;
@@ -27,6 +28,7 @@ const put = (p, mode, data) => fs.writeFileSync(p, data, { flag: 'wx', mode: mod
 const work = (o) => {
   if (o.op === 'dir') return void fs.mkdirSync(o.path, { recursive: true, mode: o.mode ?? 0o777 });
   if (o.op === 'move') return fs.renameSync(o.path, o.to);
+  if (o.op === 'unlink') return fs.unlinkSync(o.path);
   if (o.op === 'remove') return fs.rmSync(o.path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   fs.mkdirSync(path.dirname(o.path), { recursive: true, mode: o.dirMode ?? 0o777 });
   if (!o.keep) fs.rmSync(o.path, { force: true });
@@ -95,8 +97,12 @@ export async function fencedCopy(from: string, to: string): Promise<boolean> {
   }
 }
 
-/** proc.ts `run` inside the fence, for removeTree. */
-export const fencedRun: typeof run = async (cmd, args, opts): Promise<RunResult> => {
-  const p = launchedProgram(cmd, args, opts?.env);
-  return p ? run(p.cmd, p.args, { ...opts, env: p.env }) : run(cmd, args, opts);
-};
+/** Rename, inside the fence where a run can write: a folder above `from` or `to` may be its link by now. */
+export async function safeRename(from: string, to: string): Promise<void> {
+  if (!workersReach(from) || !(await fencedFiles([{ op: 'move', path: from, to }]))) await fs.promises.rename(from, to);
+}
+
+/** Delete one file or a link, never what is in a folder; inside the fence where a run can write. */
+export async function safeUnlink(p: string): Promise<void> {
+  if (!workersReach(p) || !(await fencedFiles([{ op: 'unlink', path: p }]))) await fs.promises.unlink(p);
+}

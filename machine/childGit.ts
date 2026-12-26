@@ -13,7 +13,7 @@ import path from 'node:path';
 import { gitExePath } from '../server/agentGit.ts';
 import type { GitLaunch } from '../server/safeGit.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
-import { FF_LANDLOCK, LOCK_PYTHON } from './writeLock.ts';
+import { FF_LANDLOCK, LOCK_PYTHON, LOCKED_CHILDREN } from './writeLock.ts';
 import { lowEnv } from './lowIntegrity.ts';
 
 /** Where the child daemon's git finds its home (childRuns.ts childGitHome): a folder its workers can read and not write, and Low too. */
@@ -28,6 +28,8 @@ process.exit(r.error || r.status === null ? 127 : r.status);`;
 export interface ChildGitFence {
   platform: NodeJS.Platform;
   root: string;
+  /** The daemon's own folder, when it is not `<root>/daemon`. */
+  appDir?: string;
   /** Why no run is started here at all (the fence gate's reason): git is not either. */
   held?: string;
   mac?: WorkerFence;
@@ -48,21 +50,22 @@ export function childGitLaunch(f: ChildGitFence): GitLaunch | { refuse: string }
   if (f.held) return refuse(f.held);
   // The daemon's own temp folder is shut to its workers, so to this git.
   const tmp = f.tmp ?? path.join(f.root, 'tmp');
+  const shut = [...LOCKED_CHILDREN.map((c) => path.join(f.root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])];
   const temp = { TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   if (f.platform === 'darwin') {
     if (!f.mac) return refuse('seatbelt is not on here');
     const [cmd, ...pre] = fencedArgv(f.mac, 'git', []);
-    return { cmd, pre: pre.slice(0, -1), env: temp };
+    return { cmd, pre: pre.slice(0, -1), env: temp, shut };
   }
   if (f.platform === 'linux') {
     if (!f.linux) return refuse('landlock is not on here');
-    return { cmd: LOCK_PYTHON, pre: [FF_LANDLOCK, ...f.linux, '--'], env: temp };
+    return { cmd: LOCK_PYTHON, pre: [FF_LANDLOCK, ...f.linux, '--'], env: temp, shut };
   }
   if (f.platform === 'win32') {
     if (!f.lowNode) return refuse('there is no Low node to start it with yet');
     const key = Object.keys(f.env).find((k) => k.toUpperCase() === 'PATH') ?? 'Path';
     // NODE_OPTIONS is for the daemon's node; the launcher takes nothing from it.
-    return { cmd: f.lowNode, pre: ['-e', LOW_GIT_SCRIPT, '--'], ...(f.lowGitDir ? { bin: gitExePath(f.lowGitDir) } : {}), env: { ...lowEnv(f.root, f.lowGitDir, key, f.env[key]), ...temp, NODE_OPTIONS: '' } };
+    return { cmd: f.lowNode, pre: ['-e', LOW_GIT_SCRIPT, '--'], ...(f.lowGitDir ? { bin: gitExePath(f.lowGitDir) } : {}), env: { ...lowEnv(f.root, f.lowGitDir, key, f.env[key]), ...temp, NODE_OPTIONS: '' }, shut };
   }
   return refuse(`${f.platform} has none`);
 }

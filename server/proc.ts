@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type Fenced, gitFence, gitStart, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
+import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, workersReach } from './safeGit.ts';
 import { startProgram } from './pipedChild.ts';
 import { limitDownload } from './gitLimits.ts';
 import { execFileOffThread } from './spawnThread.ts';
@@ -234,8 +234,29 @@ export async function copyTree(src: string, dst: string, opts: { signal?: AbortS
  * the plain path would name another folder (`x.` is `x`). A Low worker can make these names. `o` is for tests.
  */
 export async function removeTree(dir: string, o: { run?: typeof run; platform?: NodeJS.Platform } = {}): Promise<RunResult> {
-  const exec = o.run ?? run;
-  if ((o.platform ?? process.platform) !== 'win32') return goneOr(dir, await exec('rm', ['-rf', dir]));
+  const plain = o.run ?? run;
+  // w11555: a run can put a link into a tree while it is deleted, and a delete outside the fence may follow it.
+  const fenced = workersReach(dir);
+  const exec: typeof run = fenced
+    ? async (cmd, args, opts) => {
+        try {
+          const p = launchedProgram(cmd, args, opts?.env)!;
+          return await plain(p.cmd, p.args, { ...opts, env: p.env });
+        } catch (e) {
+          return { code: 1, stdout: '', stderr: (e as Error).message }; // the launcher refuses: nothing is deleted
+        }
+      }
+    : plain;
+  if ((o.platform ?? process.platform) !== 'win32') {
+    let r = await exec('rm', ['-rf', dir]);
+    if (fenced && presentAt(dir)) {
+      // A read-only folder in it (renameAway.ts makeTreeWritable), then the folder's own entry, where the fence keeps its parent shut.
+      await exec('chmod', ['-R', 'u+rwX', dir]);
+      r = await exec('rm', ['-rf', dir]);
+      await fs.promises.rmdir(dir).catch(() => undefined);
+    }
+    return goneOr(dir, r);
+  }
   // rd copes with long paths and read-only files far better than a recursive unlink of Library/.
   // w11147: cmd reads some characters of a path as its own (a folder may be named `a&b`); such a path goes in by a variable,
   // whose value cmd puts in after it has read the line.

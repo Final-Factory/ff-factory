@@ -4,16 +4,17 @@
  * a step between the config scan and git's own start, so the race is won every time.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { restoreBundle } from '../server/agyAccounts.ts';
 import { writePluginBridge } from '../server/agyQuery.ts';
-import { fencedCopy, fencedFiles, fencedFilesSync, fencedReadSync, fencedRun, type FencedOp } from '../server/fencedFiles.ts';
-import { run } from '../server/proc.ts';
-import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, setGitLauncher, type GitLaunch } from '../server/safeGit.ts';
+import { fencedCopy, fencedFiles, fencedFilesSync, fencedReadSync, safeRename, safeUnlink, type FencedOp } from '../server/fencedFiles.ts';
+import { removeTree, run } from '../server/proc.ts';
+import { removeTree as removeAway, renameAway } from '../server/renameAway.ts';
+import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, launchedProgram, setGitLauncher, workersReach, type GitLaunch } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
 import { childGitHomeDir, childGitLaunch, LOW_GIT_SCRIPT, socketFenceProblem, SOCKET_FENCE_ABI, type ChildGitFence } from './childGit.ts';
@@ -231,7 +232,6 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   assert.equal(await fencedCopy(src, path.join(inside, 'copy')), true);
   assert.equal(fs.readFileSync(path.join(inside, 'copy'), 'utf8'), 'copied');
   assert.throws(() => fencedReadSync(path.join(inside, 'none')), { code: 'ENOENT' });
-  assert.equal((await fencedRun(process.execPath, ['-e', 'process.stdout.write("hi")'])).stdout, 'hi');
 
   // Through the link, nothing.
   const bad: FencedOp[] = [
@@ -240,6 +240,7 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
     { op: 'dir', path: path.join(link, 'dir') },
     { op: 'move', path: path.join(link, 'keep'), to: path.join(inside, 'stolen') },
     { op: 'remove', path: path.join(link, 'keep') },
+    { op: 'unlink', path: path.join(link, 'keep') },
   ];
   for (const op of bad) {
     assert.throws(() => fencedFilesSync([op]), /inside the worker fence failed/, op.op);
@@ -258,6 +259,111 @@ test("live: a link a run puts in the way leads the daemon's file work nowhere th
   assert.equal(await fencedCopy(src, path.join(link, 'copy')), false);
   restoreBundle(link, bundle);
   assert.ok(fs.existsSync(path.join(outside, '.gemini')));
+});
+
+test("live: the daemon's deletes and renames stay inside the fence, whatever link is put above or in them", async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const { inside, outside, launch } = f;
+  t.after(() => setGitLauncher(undefined));
+  setGitLauncher(() => launch);
+  if (win && fencedTry(() => fencedFilesSync([{ op: 'file', path: path.join(outside, 'probe'), data: 'x' }]))) return t.skip('this elevated token passes integrity labels');
+  const tree = (name: string) => {
+    const d = path.join(inside, name);
+    fs.mkdirSync(path.join(d, 'a', 'b'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'a', 'b', 'f'), 'x');
+    return d;
+  };
+  const theirs = path.join(outside, 'theirs');
+  fs.mkdirSync(path.join(theirs, 'a', 'b'), { recursive: true });
+  fs.writeFileSync(path.join(theirs, 'a', 'b', 'f'), 'theirs');
+
+  // A read-only folder and a link to the outside in the tree: the tree goes, what the link names stays.
+  for (const [name, remove] of [['one', removeTree], ['two', removeAway]] as const) {
+    const d = tree(name);
+    fs.symlinkSync(theirs, path.join(d, 'a', 'out'), 'junction');
+    if (!win) fs.chmodSync(path.join(d, 'a', 'b'), 0o555);
+    await remove(d);
+    assert.equal(fs.existsSync(d), false, name);
+  }
+  const d = tree('three');
+  const doomed = await renameAway(d);
+  assert.ok(doomed && !fs.existsSync(d));
+  await removeAway(doomed);
+  assert.equal(fs.existsSync(doomed), false);
+
+  // The folder above was changed for a link after the daemon chose what to delete.
+  const link = path.join(inside, 'was-a-folder');
+  fs.symlinkSync(theirs, link, 'junction');
+  assert.notEqual((await removeTree(path.join(link, 'a'))).code, 0);
+  await assert.rejects(removeAway(path.join(link, 'a')), { code: 'EPERM' });
+  await assert.rejects(safeRename(path.join(link, 'a'), path.join(inside, 'stolen')), /inside the worker fence failed/);
+  await assert.rejects(safeUnlink(path.join(link, 'a', 'b', 'f')), /inside the worker fence failed/);
+  assert.equal(fs.readFileSync(path.join(theirs, 'a', 'b', 'f'), 'utf8'), 'theirs');
+
+  // With no way to start inside the fence, nothing is deleted.
+  const kept = tree('kept');
+  setGitLauncher(() => ({ refuse: 'no fence here' }));
+  assert.match((await removeTree(kept)).stderr, /no fence here/);
+  await assert.rejects(removeAway(kept), /./);
+  await assert.rejects(safeUnlink(path.join(kept, 'a', 'b', 'f')), /no fence here/);
+  assert.ok(fs.existsSync(path.join(kept, 'a', 'b', 'f')));
+});
+
+test('live: a folder changed for a link again and again while its tree is deleted loses nothing outside', { skip: win && 'the junction swap needs a rename over a folder' }, async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const { inside, outside, launch } = f;
+  t.after(() => setGitLauncher(undefined));
+  setGitLauncher(() => launch);
+  const files = Array.from({ length: 40 }, (_, i) => `f${i}`);
+  const fill = (dir: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const n of files) fs.writeFileSync(path.join(dir, n), 'x');
+  };
+  fill(outside);
+  const tree = path.join(inside, 'tree');
+  for (let i = 0; i < 60; i++) fill(path.join(tree, `d${i}`));
+  const swap = spawn(process.execPath, ['-e', `const fs = require('node:fs'); const [tree, out] = process.argv.slice(1);
+process.stdout.write('go');
+for (;;) for (let i = 0; i < 60; i++) { const d = tree + '/d' + i; try { fs.renameSync(d, d + '.x'); fs.symlinkSync(out, d); fs.unlinkSync(d); fs.renameSync(d + '.x', d); } catch {} }`, tree, outside]);
+  t.after(() => void swap.kill('SIGKILL'));
+  await new Promise((r) => swap.stdout.once('data', r));
+  for (let i = 0; i < 4; i++) await removeAway(tree).catch(() => undefined);
+  swap.kill('SIGKILL');
+  assert.deepEqual(fs.readdirSync(outside).sort(), [...files].sort());
+});
+
+test('a folder no run can write is deleted as ever, outside the fence', async (t) => {
+  const root = tmpDir('w11555-shut-', t);
+  t.after(() => setGitLauncher(undefined));
+  const app = path.join(root, 'app');
+  const l = launchOf(base({ root, appDir: app, linux: [] }));
+  setGitLauncher(() => ({ ...l, cmd: 'no-such-program' }));
+  assert.equal(workersReach(path.join(root, 'sandboxes', 'a')), true);
+  assert.equal(workersReach(path.join(root, 'daemon-2')), true, 'only the folder itself');
+  for (const own of [path.join(root, 'daemon', 'x'), path.join(app, 'x'), path.join(root, 'secrets')]) {
+    assert.equal(workersReach(own), false, own);
+    fs.mkdirSync(own, { recursive: true });
+    assert.equal((await removeTree(own)).code, 0);
+    assert.equal(fs.existsSync(own), false);
+  }
+  setGitLauncher(undefined);
+  assert.equal(workersReach(path.join(root, 'sandboxes')), false, 'no launcher: every other daemon');
+});
+
+test("a fenced program gets none of the daemon's credentials, and git keeps its login and its counted config", (t) => {
+  t.after(() => setGitLauncher(undefined));
+  setGitLauncher(() => ({ cmd: process.execPath, pre: ['-e', 'console.log(JSON.stringify(process.env))', '--'] }));
+  const secret = { FF_DAEMON_TOKEN: 's', FF_DAEMON_RPC: 's', ANTHROPIC_API_KEY: 's', CLAUDE_CODE_OAUTH_TOKEN: 's', STEAM_PASSWORD: 's' };
+  const given = { ...env(), ...secret, GH_TOKEN: 'login', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'me' };
+  const git = JSON.parse(String(gitSpawnSync(['--version'], { env: given, encoding: 'utf8' }).stdout)) as Record<string, string>;
+  const node = launchedProgram('x', [], given)!.env;
+  for (const k of Object.keys(secret)) assert.deepEqual([k, git[k], node[k]], [k, undefined, undefined]);
+  assert.equal(git.GH_TOKEN, 'login');
+  assert.equal(node.GH_TOKEN, undefined);
+  assert.ok(Object.values(git).includes('me'));
+  for (let i = 0; i < Number(git.GIT_CONFIG_COUNT); i++) assert.ok(`GIT_CONFIG_KEY_${i}` in git && `GIT_CONFIG_VALUE_${i}` in git, String(i));
 });
 
 function fencedTry(fn: () => unknown): boolean {

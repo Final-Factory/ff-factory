@@ -274,21 +274,26 @@ attachment is written, always hold. The table is what `on` gives:
     `server/safeGit.ts` puts aside the programs a clone's config names, but one written between that look and the call runs as
     the daemon.
   - *What the daemon reads in a run's folder*, and the empty temp folders it makes there, go through no fence. A link can
-    show the daemon another file of the computer's user. It cannot make the daemon change one.
+    show the daemon another file of the computer's user. The daemon's deletes and renames there, which could change one, are
+    fenced; what is left outside is the making of an empty folder and the removal of an empty one.
   - *Linux before 7.1 with `projectsWithoutSocketFence`*, below.
 - **How the daemon works in folders its workers write** (w11555). A look before the work, at a clone's config or for a planted
   link, always leaves an instant in which a worker can change what was looked at. So the work itself runs where a worker's
   trick gains nothing: inside the workers' fence. `setGitLauncher` (server/safeGit.ts) gives every `git` of the process one
   launcher, and machine/childGit.ts makes it: `sandbox-exec` on macOS, `ff-landlock.py` on Linux, a Low copy of node on
   Windows. An agent's host gets the launcher of its own run's fence, so its `git` reaches no other run's folder.
-  server/fencedFiles.ts does file work the same way. With no fence set up, the call is refused, never run outside it.
+  server/fencedFiles.ts does file work the same way, and `removeTree` (server/proc.ts, server/renameAway.ts) deletes that way
+  every folder a run can write (`workersReach`). With no fence set up, the call is refused, never run outside it.
+  - *What such a program is given:* none of the daemon's credentials, its token for its own calls first, since a program planted
+    in a clone inherits them. `git` keeps the GitHub login it fetches with, which a run that is lent one has itself.
   - *Why not a copy of the config:* `git` also reads attributes, `info/`, worktree and submodule settings and hooks from the
     clone, and still writes through links in it. A copy would have to follow every one of them, in every version of `git`.
   - *Why not open folder handles:* Node can work from one only on Linux (`/proc/self/fd`), not on macOS or Windows.
   - *What it costs:* on Linux about 85 ms a call (measured on biscuit, 40 calls: 86 ms against 1 ms), and a call that looks at the config
     first pays it twice.
   - *What a light child does without:* the rescue of commits from closed clones, whose `git` writes in the daemon's own folder
-    (the clone stays where it is), and FFU slots.
+    (the clone stays where it is), the packing of closed temp folders, whose archive every run can read and is made outside
+    the fence (the folder stays), and FFU slots.
 - **Linux before 7.1** (Landlock ABI 9). Landlock there cannot keep a run from the user's `systemd` socket, which starts
   programs outside the fence. With `childFenceMode` `on`, a light child on such a kernel starts no run and no `git`, and says
   why on the computer's page; with `warn` its log says that it would. To accept the gap for every project on that computer, set
