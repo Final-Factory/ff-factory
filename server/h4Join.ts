@@ -17,7 +17,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
+import { COPIED_FILE } from './h4Files.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
+import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
 import { checkState } from './store.ts';
 
 export { H4JoinRefusal } from './h4Rejoin.ts';
@@ -339,7 +341,7 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   const splitAt = mtime(path.join(hubRoot, MARKER));
   const conflicts = new Set<string>();
   const leftInCell: string[] = [];
-  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', ...LOG_DIRS]);
+  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', COPIED_FILE, ...LOG_DIRS]);
 
   const hubJson = <T>(rel: string) => readStrict<T>(path.join(hubData, rel), `the hub's ${rel}`);
   const cellRaw = <T>(rel: string) => readStrict<T>(path.join(cellData, rel), `the cell's ${rel}`);
@@ -501,7 +503,8 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
     const h = hubJson(rel);
     if (c === undefined) return;
     if (h !== undefined && mtime(cellFile) <= splitAt) return;
-    if (h === undefined || mtime(hubFile) <= splitAt) return stage.json(`data/${rel}`, c);
+    // The cell's attachment index began empty: the hub's holds what stayed the hub's, however old it is.
+    if (h === undefined || (mtime(hubFile) <= splitAt && rel !== 'attachments/index.json')) return stage.json(`data/${rel}`, c);
     // The cell is the one that did Final Factory's part since the split.
     stage.json(`data/${rel}`, rejoin(undefined, undefined, undefined, h, c, rel, rel === 'usage.json' && mtime(hubFile) > mtime(cellFile) ? 'hub' : 'cell', ctx(rel, { orFlags: OR_FLAGS.has(rel) })));
   };
@@ -525,8 +528,15 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
       return undefined;
     }
     if (fs.lstatSync(src).isSymbolicLink() || fs.lstatSync(dst).isSymbolicLink()) return 'hub';
+    // Named after its SHA-256: the size tells, without reading gigabytes while both portals are down.
+    if (rel.startsWith('data/attachments/blobs/') && fs.statSync(src).size === fs.statSync(dst).size) return 'hub';
     const p = samePrefix(dst, src);
     if (p.same && p.a === p.b) return 'hub';
+    if (path.basename(rel) === TOMBSTONE) {
+      // What each side's clean-up removed (w11564: the cell has a copy of the hub's notes).
+      stage.json(rel, { ...readTombstone(path.dirname(dst)), ...readTombstone(path.dirname(src)) });
+      return 'cell';
+    }
     const [hubAt, cellAt] = [mtime(dst), mtime(src)];
     if (cellAt <= splitAt) return 'hub';
     if (hubAt <= splitAt) {
@@ -602,7 +612,9 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   for (const d of LOG_DIRS) tree(path.join(cellData, d), `data/${d}`, { rule: () => 'log' });
   tree(path.join(cellData, 'uploads'), 'data/uploads');
   tree(path.join(cellData, 'agy-home'), 'data/agy-home', { skip: (n) => /^h-/.test(n) });
-  tree(path.join(cellData, 'attachments'), 'data/attachments', { skip: (n) => /^(index\.json(\.\d)?$|partial(\/|$))/.test(n) });
+  // import/: attachments the cell had not taken in yet (w11564), which the hub takes in when it starts. Its undo is not for
+  // the hub: it names the hub's own originals.
+  tree(path.join(cellData, 'attachments'), 'data/attachments', { skip: (n) => /^(index\.json(\.\d)?$|partial(\/|$)|import\/(\.|[^/]+-undo$))/.test(n) });
   tree(path.join(cellData, 'providers'), 'data/providers', { skip: (n) => /^[^/]+\.json(\.\d)?$/.test(n) });
   tree(path.join(cellData, 'orchestrator-inbox'), 'data/orchestrator-inbox');
   tree(path.join(cellData, 'orchestrator-memory'), 'data/orchestrator-memory', { skip: (n) => n === '.git' || n.startsWith('portal-person-'), rule: (n) => (n.endsWith('.md') ? 'append' : 'newer') });

@@ -1,0 +1,531 @@
+// w11564: the chat pictures (data/uploads/<session>/) and attachments (data/attachments/) of Final Factory's chats,
+// requests and reports, from the main portal to its own. The split of 2026-12-25 never copied them. The split copies them
+// itself now (h4FinalFactoryCell.ts), and `fffctl migrate-h4 copy-files` (h4CopyFiles.ts) does it for the split that did not.
+//
+// Whose a file is: a picture is its session's. An attachment is the session's that published it, else (a person's) it is
+// Final Factory's when Final Factory's data names it. The main portal's own are never copied, only counted when named.
+// It only adds. Every copy is read back and must match its SHA-256; nothing the cell has is written over, and nothing is
+// deleted. Attachments reach a running cell through attachments/import/ (attachments.ts takeImports): the store keeps its
+// index in memory, and deletes every stored file that index does not name.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { ATTACHMENT_ID, playerAttachmentOf } from '../shared/attachments.ts';
+import { IMPORT_DIR, IMPORT_LIST, SHA256, sourceSession, type AttachmentImport, type AttachmentRecord } from './attachments.ts';
+import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
+
+/** Files from a backup or a snapshot that the main portal no longer has, laid out as data/ is: read after the hub's own. */
+export const RECOVERED_DIR = 'h4-recovered';
+/** In the cell's data: what was copied, so that it can be undone. */
+export const COPIED_FILE = 'h4-files-copied.json';
+const STAGE_PREFIX = '.h4-files-';
+/** Disk space that must stay free after the copy. */
+const KEEP_FREE_BYTES = 2 * 1024 ** 3;
+
+export type FileSide = 'hub' | 'ff' | 'both' | 'unknown';
+export type AsOwner = <T>(fn: () => T) => T;
+
+export interface H4FilesCounts {
+  pictures: {
+    /** Different pictures Final Factory's data shows. */
+    referenced: number;
+    /** Of referenced: the cell has it. */
+    inCell: number;
+    /** Of referenced: only the main portal, or the recovered files, have it. */
+    toCopy: number;
+    /** Of referenced: a picture of the main portal's own session. Not copied. */
+    portalOwned: number;
+    /** Of referenced: nowhere. */
+    missing: number;
+    /** Of missing: the main portal's clean-up noted that it removed it. */
+    missingRemoved: number;
+    /** Files to copy, named or not: every file of a Final Factory session, with the notes on what clean-up removed. */
+    files: number;
+    filesRecovered: number;
+    filesInCell: number;
+    /** The cell has another file under that name: the cell's stays. */
+    nameTaken: number;
+    /** Files of sessions neither side knows. Not copied. */
+    unknownOwner: number;
+    bytes: number;
+  };
+  attachments: {
+    referenced: number;
+    inCell: number;
+    /** Copied, and waiting for the cell to take them in. */
+    waiting: number;
+    toCopy: number;
+    portalOwned: number;
+    /** Packed game players: rebuilt when needed, and gone after two days in any case. Not copied. */
+    gamePlayers: number;
+    missing: number;
+    /** Records to copy, named or not. */
+    files: number;
+    filesRecovered: number;
+    bytes: number;
+  };
+  bytes: number;
+  freeBytes: number;
+  copied: { pictures: number; attachments: number };
+  /** Did not match its SHA-256 or could not be read: not copied. */
+  damaged: number;
+  /** Histories of the cell that do not unpack: what they name is not counted. */
+  unreadableHistories: number;
+}
+
+export interface H4FilesMissing {
+  pictures: string[];
+  attachments: string[];
+  /** Named by Final Factory's data, but the main portal's own. */
+  portalOwned: string[];
+}
+
+export interface H4FilesOptions {
+  /** Whose a session is. */
+  ownerOf: (session: string) => FileSide;
+  /** Runs a write as the account that owns the cell's data. */
+  asOwner?: AsOwner;
+  now?: Date;
+}
+
+interface Todo {
+  pictures: { rel: string; src: string; size: number }[];
+  attachments: { rec: AttachmentRecord; src: string }[];
+}
+
+const lstat = (f: string) => fs.lstatSync(f, { throwIfNoEntry: false });
+const plainSize = (f: string) => {
+  const st = lstat(f);
+  return st?.isFile() ? st.size : undefined;
+};
+function entries(dir: string, want: 'dirs' | 'files'): string[] {
+  if (!lstat(dir)?.isDirectory()) return [];
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => (want === 'dirs' ? e.isDirectory() : e.isFile()))
+    .map((e) => e.name)
+    .sort();
+}
+
+// ---------------------------------------------------------------- what Final Factory's data names
+
+const LINE = 10;
+/** Text is looked at in pieces of whole lines, so a long transcript never makes one string too long for V8. */
+const PIECE = 64 * 1024 * 1024;
+
+function scan(buf: Buffer, sid: string | undefined, pictures: Set<string>, attachments: Set<string>) {
+  for (let at = 0; at < buf.length; ) {
+    let end = Math.min(buf.length, at + PIECE);
+    if (end < buf.length) {
+      const nl = buf.indexOf(LINE, end);
+      end = nl < 0 ? buf.length : nl + 1;
+    }
+    const text = buf.toString('latin1', at, end);
+    at = end;
+    for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) attachments.add(m[0]);
+    for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) pictures.add(`${m[1]}/${m[2]}`);
+    if (!sid) continue;
+    // A transcript event's pictures: "images":[{ id, mediaType }]. Inside a text it would be written \"images\".
+    for (let i = text.indexOf('"images":['); i >= 0; ) {
+      const from = text.lastIndexOf('\n', i) + 1;
+      const nl = text.indexOf('\n', i);
+      const to = nl < 0 ? text.length : nl;
+      try {
+        const ev = JSON.parse(text.slice(from, to)) as { images?: { id?: unknown }[] };
+        for (const img of Array.isArray(ev.images) ? ev.images : []) if (typeof img?.id === 'string' && /^[\w-]+$/.test(img.id)) pictures.add(`${sid}/${img.id}`);
+      } catch {
+        // A line cut off while the portal writes it.
+      }
+      i = text.indexOf('"images":[', to);
+    }
+  }
+}
+
+/** Every picture (`<session>/<id>`) and attachment id the cell's chats, requests and reports name. */
+function references(cellData: string) {
+  const pictures = new Set<string>();
+  const attachments = new Set<string>();
+  let unreadable = 0;
+  const read = (file: string, sid?: string) => {
+    if (plainSize(file) === undefined) return;
+    let raw = fs.readFileSync(file);
+    try {
+      if (file.endsWith('.gz')) raw = zlib.gunzipSync(raw);
+    } catch {
+      unreadable++;
+      return;
+    }
+    scan(raw, sid, pictures, attachments);
+  };
+  const transcripts = path.join(cellData, 'transcripts');
+  for (const f of entries(transcripts, 'files')) {
+    const sid = /^(.+?)\.jsonl(\.gz(\.tail)?)?$/.exec(f)?.[1];
+    if (sid) read(path.join(transcripts, f), sid);
+  }
+  for (const f of entries(cellData, 'files')) if (f.endsWith('.json') && f !== COPIED_FILE) read(path.join(cellData, f));
+  const reports = path.join(cellData, 'reports');
+  for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) read(path.join(reports, r, f));
+  return { pictures, attachments, unreadable };
+}
+
+// ---------------------------------------------------------------- the plan
+
+const blobOf = (data: string, sha: string) => path.join(data, 'attachments', 'blobs', sha.slice(0, 2), sha);
+
+function records(data: string, who: string): AttachmentRecord[] {
+  const file = path.join(data, 'attachments', 'index.json');
+  if (!lstat(file)) return [];
+  let v: { records?: AttachmentRecord[] };
+  try {
+    v = JSON.parse(fs.readFileSync(file, 'utf8')) as { records?: AttachmentRecord[] };
+  } catch {
+    throw new Error(`${who}'s attachments/index.json cannot be read as JSON`);
+  }
+  if (!Array.isArray(v?.records)) throw new Error(`${who}'s attachments/index.json has no records`);
+  return v.records.filter((r) => ATTACHMENT_ID.test(r?.id ?? '') && SHA256.test(r.sha256 ?? '') && typeof r.name === 'string' && Number.isSafeInteger(r.size));
+}
+
+/** Attachments a copy left for the cell, which it has not taken in yet. */
+function waitingIds(cellData: string): Set<string> {
+  const dir = path.join(cellData, 'attachments', IMPORT_DIR);
+  const ids = new Set<string>();
+  for (const d of entries(dir, 'dirs')) {
+    let list: AttachmentImport;
+    try {
+      if (d.startsWith('.')) continue;
+      list = JSON.parse(fs.readFileSync(path.join(dir, d, IMPORT_LIST), 'utf8')) as AttachmentImport;
+    } catch {
+      // The running cell took it in just now.
+      continue;
+    }
+    for (const id of list.forget ?? []) ids.delete(id);
+    for (const r of list.records ?? []) ids.add(r.id);
+  }
+  return ids;
+}
+
+function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing } {
+  const hubData = path.join(hubRoot, 'data');
+  const cellData = path.join(cellRoot, 'data');
+  if (!lstat(cellData)?.isDirectory()) throw new Error('the cell has no data folder');
+  const recovered = path.join(hubData, RECOVERED_DIR);
+  const sources = [hubData, recovered];
+  const named = references(cellData);
+  const namedSessions = new Set([...named.pictures].map((p) => p.split('/')[0]));
+  // A session no side knows any more is Final Factory's when Final Factory's data shows its pictures.
+  const sideOf = (sid: string): FileSide => {
+    const side = o.ownerOf(sid);
+    return side === 'unknown' && namedSessions.has(sid) ? 'ff' : side;
+  };
+  const disk = fs.statfsSync(cellData);
+  const pictures = { referenced: named.pictures.size, inCell: 0, toCopy: 0, portalOwned: 0, missing: 0, missingRemoved: 0, files: 0, filesRecovered: 0, filesInCell: 0, nameTaken: 0, unknownOwner: 0, bytes: 0 };
+  const attachments = { referenced: named.attachments.size, inCell: 0, waiting: 0, toCopy: 0, portalOwned: 0, gamePlayers: 0, missing: 0, files: 0, filesRecovered: 0, bytes: 0 };
+  const counts: H4FilesCounts = { pictures, attachments, bytes: 0, freeBytes: disk.bavail * disk.bsize, copied: { pictures: 0, attachments: 0 }, damaged: 0, unreadableHistories: named.unreadable };
+  const missing: H4FilesMissing = { pictures: [], attachments: [], portalOwned: [] };
+  const todo: Todo = { pictures: [], attachments: [] };
+
+  // ---- pictures
+  const idOf = (name: string) => name.slice(0, name.lastIndexOf('.'));
+  const uploads = path.join(cellData, 'uploads');
+  const cellHas = new Set<string>();
+  for (const sid of entries(uploads, 'dirs')) for (const f of entries(path.join(uploads, sid), 'files')) if (f !== TOMBSTONE) cellHas.add(`${sid}/${idOf(f)}`);
+  const planned = new Set<string>();
+  const coming = new Set<string>();
+  const removed = new Set<string>();
+  for (const data of sources) {
+    for (const sid of entries(path.join(data, 'uploads'), 'dirs')) {
+      const dir = path.join(data, 'uploads', sid);
+      const side = sideOf(sid);
+      const files = entries(dir, 'files').filter((f) => f === TOMBSTONE || !f.startsWith('.'));
+      if (side === 'unknown') pictures.unknownOwner += files.length;
+      if (side !== 'ff' && side !== 'both') continue;
+      for (const name of Object.keys(readTombstone(dir))) removed.add(`${sid}/${idOf(name)}`);
+      for (const f of files) {
+        const rel = `${sid}/${f}`;
+        const size = plainSize(path.join(dir, f));
+        if (planned.has(rel) || size === undefined) continue;
+        planned.add(rel);
+        const there = lstat(path.join(uploads, sid, f));
+        if (there) {
+          // The cell's own note on what its clean-up removed may well differ.
+          if (f === TOMBSTONE || there.size === size) pictures.filesInCell++;
+          else pictures.nameTaken++;
+          continue;
+        }
+        if (f !== TOMBSTONE) coming.add(`${sid}/${idOf(f)}`);
+        todo.pictures.push({ rel, src: path.join(dir, f), size });
+        pictures.files++;
+        pictures.bytes += size;
+        if (data === recovered) pictures.filesRecovered++;
+      }
+    }
+  }
+  for (const ref of named.pictures) {
+    if (cellHas.has(ref)) pictures.inCell++;
+    else if (coming.has(ref)) pictures.toCopy++;
+    else if (sideOf(ref.split('/')[0]) === 'hub') {
+      pictures.portalOwned++;
+      missing.portalOwned.push(ref);
+    } else {
+      pictures.missing++;
+      if (removed.has(ref)) pictures.missingRemoved++;
+      missing.pictures.push(ref);
+    }
+  }
+
+  // ---- attachments
+  const own = new Set(
+    records(cellData, 'the cell')
+      .filter((r) => plainSize(blobOf(cellData, r.sha256)) === r.size)
+      .map((r) => r.id),
+  );
+  const waiting = waitingIds(cellData);
+  const settled = new Set<string>();
+  const shas = new Set<string>();
+  for (const data of sources) {
+    for (const r of records(data, data === recovered ? 'the recovered files' : 'the main portal')) {
+      if (own.has(r.id) || waiting.has(r.id) || settled.has(r.id)) continue;
+      const isNamed = named.attachments.has(r.id);
+      const sid = sourceSession(r);
+      const side = sid ? sideOf(sid) : 'unknown';
+      if (side === 'hub') {
+        settled.add(r.id);
+        if (isNamed) {
+          attachments.portalOwned++;
+          missing.portalOwned.push(r.id);
+        }
+        continue;
+      }
+      if (side === 'unknown' && !isNamed) continue;
+      if (playerAttachmentOf(r.name)) {
+        settled.add(r.id);
+        if (isNamed) attachments.gamePlayers++;
+        continue;
+      }
+      // A record without its file may have it in the next source.
+      const src = sources.map((d) => blobOf(d, r.sha256)).find((f) => plainSize(f) === r.size);
+      if (!src) continue;
+      settled.add(r.id);
+      todo.attachments.push({ rec: r, src });
+      attachments.files++;
+      if (src.startsWith(recovered + path.sep)) attachments.filesRecovered++;
+      if (isNamed) attachments.toCopy++;
+      if (!shas.has(r.sha256)) attachments.bytes += r.size;
+      shas.add(r.sha256);
+    }
+  }
+  for (const id of named.attachments) {
+    if (own.has(id)) attachments.inCell++;
+    else if (waiting.has(id)) attachments.waiting++;
+    else if (!settled.has(id)) {
+      attachments.missing++;
+      missing.attachments.push(id);
+    }
+  }
+  counts.bytes = pictures.bytes + attachments.bytes;
+  for (const l of Object.values(missing) as string[][]) l.sort();
+  return { todo, counts, missing };
+}
+
+/** Counts what Final Factory's data names, who has it and what a copy would do; writes nothing. */
+export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): { counts: H4FilesCounts; missing: H4FilesMissing } {
+  const { counts, missing } = plan(hubRoot, cellRoot, o);
+  return { counts, missing };
+}
+
+// ---------------------------------------------------------------- the copy
+
+const CHUNK = 1 << 20;
+
+/** This one file is not to be had whole; a full disk or a refused write is not this, and stops the copy. */
+class DamagedFile extends Error {}
+
+function readAll(fd: number, each: (b: Buffer) => void): string {
+  const h = createHash('sha256');
+  const buf = Buffer.alloc(CHUNK);
+  for (let n = fs.readSync(fd, buf); n > 0; n = fs.readSync(fd, buf)) {
+    h.update(buf.subarray(0, n));
+    each(buf.subarray(0, n));
+  }
+  return h.digest('hex');
+}
+
+/**
+ * `src` to the new file `dst`, read back from there. Throws, leaving no `dst`, when it is not a plain file or a hash differs.
+ * The copy's date is now, as the split's own copies': the cell's clean-up counts its days from the copy.
+ */
+function copyVerified(src: string, dst: string, asOwner: AsOwner, sha256?: string) {
+  let from: number;
+  try {
+    from = fs.openSync(src, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    throw new DamagedFile((e as Error).message);
+  }
+  try {
+    const st = fs.fstatSync(from);
+    if (!st.isFile()) throw new DamagedFile('not a plain file');
+    asOwner(() => {
+      const to = fs.openSync(dst, 'wx', 0o600);
+      let ok = false;
+      try {
+        const read = readAll(from, (b) => fs.writeFileSync(to, b));
+        fs.fchmodSync(to, st.mode & 0o777);
+        fs.fsyncSync(to);
+        const back = fs.openSync(dst, 'r');
+        try {
+          ok = readAll(back, () => {}) === read && (sha256 === undefined || read === sha256);
+        } finally {
+          fs.closeSync(back);
+        }
+      } finally {
+        fs.closeSync(to);
+        if (!ok) fs.rmSync(dst, { force: true });
+      }
+      if (!ok) throw new DamagedFile('does not match its SHA-256');
+    });
+  } finally {
+    fs.closeSync(from);
+  }
+}
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+interface CopiedRun {
+  at: string;
+  /** What the run set out to copy, with its size; written before the first takes its place. */
+  pictures: Record<string, number>;
+  attachments: string[];
+  undone?: string;
+}
+
+function readRuns(cellData: string): CopiedRun[] {
+  const file = path.join(cellData, COPIED_FILE);
+  return lstat(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as { runs: CopiedRun[] }).runs : [];
+}
+
+function writeWhole(file: string, v: unknown) {
+  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(v, null, 1)}\n`, { mode: 0o600 });
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+const importName = (iso: string) => `${iso.replace(/[^0-9TZ]/g, '')}-${process.pid}`;
+
+/** Copies what planH4Files counted. Run again, after a cut-off run too, it does what is left. */
+export function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): H4FilesCounts {
+  const { todo, counts } = plan(hubRoot, cellRoot, o);
+  if (!todo.pictures.length && !todo.attachments.length) return counts;
+  if (counts.freeBytes < counts.bytes + KEEP_FREE_BYTES) throw new Error(`the files take ${counts.bytes} bytes and the disk has ${counts.freeBytes} free: ${KEEP_FREE_BYTES} must stay free`);
+  const asOwner: AsOwner = o.asOwner ?? ((fn) => fn());
+  const cellData = path.join(cellRoot, 'data');
+  const uploads = path.join(cellData, 'uploads');
+  const imports = path.join(cellData, 'attachments', IMPORT_DIR);
+  const now = (o.now ?? new Date()).toISOString();
+  const stage = path.join(cellData, `${STAGE_PREFIX}${process.pid}`);
+  asOwner(() => {
+    for (const d of entries(cellData, 'dirs')) {
+      const pid = d.startsWith(STAGE_PREFIX) ? Number(d.slice(STAGE_PREFIX.length)) : 0;
+      if (pid && (pid === process.pid || !alive(pid))) fs.rmSync(path.join(cellData, d), { recursive: true, force: true });
+    }
+    fs.mkdirSync(path.join(stage, 'import'), { recursive: true, mode: 0o700 });
+    // Written before any takes its place: a run cut off half way can be undone too.
+    const run: CopiedRun = { at: now, pictures: Object.fromEntries(todo.pictures.map((p) => [p.rel, p.size])), attachments: todo.attachments.map((a) => a.rec.id) };
+    writeWhole(path.join(cellData, COPIED_FILE), { runs: [...readRuns(cellData), run] });
+  });
+  /** False when this one file is damaged. */
+  const copied = (src: string, dst: string, sha256?: string) => {
+    try {
+      copyVerified(src, dst, asOwner, sha256);
+      return true;
+    } catch (e) {
+      if (e instanceof DamagedFile) return false;
+      throw e;
+    }
+  };
+  try {
+    const tmp = path.join(stage, 'picture');
+    for (const p of todo.pictures) {
+      const dst = path.join(uploads, p.rel);
+      if (!copied(p.src, tmp)) {
+        counts.damaged++;
+        continue;
+      }
+      asOwner(() => {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        try {
+          // A link, unlike a rename, never takes the place of a file the cell wrote just now.
+          fs.linkSync(tmp, dst);
+          counts.copied.pictures++;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        }
+        fs.rmSync(tmp);
+      });
+    }
+    const staged = new Map<string, boolean>();
+    const taken: AttachmentRecord[] = [];
+    for (const { rec, src } of todo.attachments) {
+      if (!staged.has(rec.sha256)) staged.set(rec.sha256, copied(src, path.join(stage, 'import', rec.sha256), rec.sha256));
+      // Used now, so that the cell's retention counts its days from the copy.
+      if (staged.get(rec.sha256)) taken.push({ ...rec, lastUsedAt: now });
+      else counts.damaged++;
+    }
+    if (taken.length) {
+      asOwner(() => {
+        writeWhole(path.join(stage, 'import', IMPORT_LIST), { records: taken } satisfies AttachmentImport);
+        fs.mkdirSync(imports, { recursive: true });
+        // The cell sees the folder whole, by this one rename.
+        fs.renameSync(path.join(stage, 'import'), path.join(imports, importName(now)));
+      });
+      counts.copied.attachments = taken.length;
+    }
+  } finally {
+    asOwner(() => fs.rmSync(stage, { recursive: true, force: true }));
+  }
+  return counts;
+}
+
+/**
+ * Takes back what copyH4Files added: a picture still as it was copied is deleted, and the cell's store is told to forget
+ * the attachments. The main portal's copies were never touched.
+ */
+export function undoH4Files(cellRoot: string, o: { asOwner?: AsOwner; now?: Date } = {}): { pictures: number; attachments: number; changedSince: number } {
+  const asOwner: AsOwner = o.asOwner ?? ((fn) => fn());
+  const cellData = path.join(cellRoot, 'data');
+  const now = (o.now ?? new Date()).toISOString();
+  const n = { pictures: 0, attachments: 0, changedSince: 0 };
+  return asOwner(() => {
+    const runs = readRuns(cellData);
+    const open = runs.filter((r) => !r.undone);
+    const forget = [...new Set(open.flatMap((r) => r.attachments))].filter((id) => ATTACHMENT_ID.test(id));
+    const pictures = new Map(open.flatMap((r) => Object.entries(r.pictures)));
+    for (const [rel, size] of pictures) {
+      if (!/^[\w-]+\/[\w-]+\.[\w-]+$/.test(rel) && !(/^[\w-]+\//.test(rel) && rel.split('/').slice(1).join('/') === TOMBSTONE)) continue;
+      const file = path.join(cellData, 'uploads', rel);
+      const is = plainSize(file);
+      if (is === undefined) continue;
+      if (is !== size) n.changedSince++;
+      else {
+        fs.rmSync(file);
+        n.pictures++;
+      }
+    }
+    if (forget.length) {
+      const imports = path.join(cellData, 'attachments', IMPORT_DIR);
+      const name = `${importName(now)}-undo`;
+      fs.mkdirSync(path.join(imports, `.${name}`), { recursive: true });
+      writeWhole(path.join(imports, `.${name}`, IMPORT_LIST), { forget } satisfies AttachmentImport);
+      fs.renameSync(path.join(imports, `.${name}`), path.join(imports, name));
+      n.attachments = forget.length;
+    }
+    if (open.length) writeWhole(path.join(cellData, COPIED_FILE), { runs: runs.map((r) => (r.undone ? r : { ...r, undone: now })) });
+    return n;
+  });
+}

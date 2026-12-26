@@ -19,6 +19,7 @@ import { namesPortal } from '../shared/portalWork.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { ownCellPaths } from './configMigration.ts';
+import { copyH4Files, type H4FilesCounts } from './h4Files.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -85,6 +86,8 @@ export interface H4PlanResult {
   preExistingMissingSessions: string[];
   agyOwner: AgyOwner;
   backupDir?: string;
+  /** w11564: the chat pictures and attachments copied to the cell (after a split). */
+  files?: H4FilesCounts;
   problems: string[];
 }
 
@@ -675,7 +678,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     writeJson(path.join(ffData, 'wakes.json'), split.ffWakes);
   }
 
-  // 6. Split transcripts, meters, transcript-seals, uploads by session owner
+  // 6. Split transcripts, meters, transcript-seals by session owner
   for (const sub of ['transcripts', 'meters', 'transcript-seals']) {
     const srcDir = path.join(hubData, sub);
     if (!fs.existsSync(srcDir)) continue;
@@ -728,6 +731,10 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     writeJson(path.join(ffData, 'spend.json'), ff);
   }
   copyIfExists(path.join(hubData, 'spend-days.json'), path.join(ffData, 'spend-days.json'));
+
+  // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies: its
+  // clean-up removes them in time, and a rollback finds them there. The cell takes the attachments in when it starts.
+  const files = copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
 
   // 11. Update hub config.json, ff config.json, and hub projects.json
   const hubCfg = readJson<Record<string, any>>(path.join(hubConfigDir, 'config.json'));
@@ -784,6 +791,9 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     ffVaultAfter,
   );
 
+  const [filesDone, filesDue] = [files.copied.pictures + files.copied.attachments + files.damaged, files.pictures.files + files.attachments.files];
+  if (filesDone !== filesDue) problems.push(`chat pictures and attachments: ${filesDue} to copy, ${filesDone} done`);
+
   const hubStateAfter = readJson<StateFileRaw>(path.join(hubData, 'state.json'));
   const ffStateAfter = readJson<StateFileRaw>(path.join(ffData, 'state.json'));
   const hubStateErr = checkState(hubStateAfter);
@@ -801,6 +811,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     preExistingMissingSessions: split.preExistingMissingSessions,
     agyOwner,
     backupDir,
+    files,
     problems,
   };
 
@@ -838,6 +849,14 @@ export function formatH4Report(r: H4PlanResult): string {
     row('Antigravity entries', r.before.agyEntries, r.hub.agyEntries, r.ff.agyEntries),
     row('API keys', r.before.apiKeys, r.hub.apiKeys, r.ff.apiKeys),
     '',
+    ...(r.files
+      ? [
+          `- Chat pictures copied to the cell: ${r.files.copied.pictures}; named there and found nowhere: ${r.files.pictures.missing}`,
+          `- Attachments copied to the cell: ${r.files.copied.attachments}; named there and found nowhere: ${r.files.attachments.missing}`,
+          `- Of both, damaged in the portal and not copied: ${r.files.damaged}`,
+          '',
+        ]
+      : []),
   ].join('\n');
 }
 

@@ -587,6 +587,8 @@ const pruneAttachments = async () => {
 };
 setTimeout(pruneAttachments, 60_000).unref();
 setInterval(pruneAttachments, 60 * 60_000).unref();
+// w11564: files `fffctl migrate-h4 copy-files` left for this store while it runs.
+setInterval(() => void attachments.takeImports(), 60_000).unref();
 // FFBox, through the connector it runs (docs/ffbox-integration.md): read-only reports, off by default.
 const providers = new ProviderManager(cfg);
 // Max, the Discord bot agents post as (docs/max.md): their ffdiscord calls, the token's health, a read-only inbound.
