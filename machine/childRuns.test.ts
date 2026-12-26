@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { LaunchSpec } from '../server/launch.ts';
-import { gitExecFile, gitSpawnSync, setOwnGitEnv } from '../server/safeGit.ts';
+import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
@@ -204,7 +204,7 @@ test('messages that start a program outside the fence are refused in a light chi
 function childDaemon(t: Parameters<typeof tmpDir>[1] & { after(fn: () => void): void }, over: Partial<DaemonConfig>) {
   const root = path.join(fs.realpathSync(tmpDir('w11548-', t)), 'ff-demo');
   fs.mkdirSync(path.join(root, 'sandboxes'), { recursive: true });
-  const cfg = withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', root, repoPath: path.join(root, 'repo'), project: 'demo', childFenceMode: 'on', childGithubMode: 'on', parentAdmission: path.join(root, 'channel.json'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, agentHosts: false, sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 0, maxAgents: 4, maxUnity: 0 }, ...over } as unknown as DaemonConfig);
+  const cfg = withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', root, repoPath: path.join(root, 'repo'), project: 'demo', childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true, parentAdmission: path.join(root, 'channel.json'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, agentHosts: false, sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 0, maxAgents: 4, maxUnity: 0 }, ...over } as unknown as DaemonConfig);
   let ghReads = 0;
   const started: { info: SessionInfo; options: () => { env?: Record<string, string>; cwd?: string } }[] = [];
   const d = new Daemon(
@@ -328,6 +328,7 @@ test("a child daemon's start turns its own git's logins off, a parent's leaves t
   const was = { ...process.env };
   t.after(() => {
     setOwnGitEnv(undefined);
+    setGitLauncher(undefined);
     for (const k of Object.keys(process.env)) if (!(k in was)) delete process.env[k];
     Object.assign(process.env, was);
   });
@@ -339,6 +340,10 @@ test("a child daemon's start turns its own git's logins off, a parent's leaves t
   useChildLogins({ ...cfg, childGithubMode: undefined } as DaemonConfig);
   assert.equal(secret(), 'X: THEIRS', 'a rule not turned on changes nothing');
   useChildLogins(cfg);
+  const early = gitSpawnSync(['--version'], { cwd: root, encoding: 'utf8' });
+  assert.equal(early.status, 128);
+  assert.match(early.stderr, /only inside the worker fence, which is not set up yet/);
+  setGitLauncher(undefined);
   assert.equal(secret(), '');
   assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
 });
@@ -368,7 +373,7 @@ test('a real light child: a link put in the way while an attachment downloads ge
     fs.symlinkSync(out, inbox, 'junction');
   };
   fs.rmSync(plain);
-  await assert.rejects(x.fetchInto(cwd, ref), /is a link, not a folder/);
+  await assert.rejects(x.fetchInto(cwd, ref));
   fs.unlinkSync(inbox);
   during = () => {
     fs.renameSync(cwd, `${cwd}-was`);
@@ -405,15 +410,15 @@ test('a real light child stops an adopted agent host with no mark of the fence, 
   const stops: string[] = [];
   Object.defineProperty(x, 'hosted', { value: true });
   x.hostedSession = (info) => ({ info, live: true, seq: 0, adopt: () => true, stop: (onPurpose = true) => void stops.push(`${info.id} ${onPurpose}`) });
-  for (const [id, childFenced] of [['s-bare', undefined], ['s-in', true]] as const) {
+  for (const [id, childFenced, gitFenced] of [['s-bare', undefined, undefined], ['s-git-outside', true, undefined], ['s-in', true, true]] as const) {
     const f = hostFiles(path.join(x.hostsRoot, id));
     fs.mkdirSync(path.dirname(f.host), { recursive: true });
     fs.writeFileSync(f.host, JSON.stringify({ sessionId: id, pid: process.pid, hostProtocol: HOST_PROTOCOL, startedAt: new Date().toISOString() }));
     fs.writeFileSync(f.state, JSON.stringify({ info: { id, title: id, status: 'running', pendingPermissions: [] } }));
-    fs.writeFileSync(f.place, JSON.stringify({ cwd: c.root, sandbox: 'agent1', childFenced }));
+    fs.writeFileSync(f.place, JSON.stringify({ cwd: c.root, sandbox: 'agent1', childFenced, gitFenced }));
   }
   x.adoptHosts();
-  assert.deepEqual(stops, ['s-bare false']);
+  assert.deepEqual(stops.sort(), ['s-bare false', 's-git-outside false']);
 });
 
 test('a real light child ends an agent host with no mark of the fence that speaks another protocol, and no other program with its pid', async (t) => {

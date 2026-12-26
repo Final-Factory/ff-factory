@@ -51,6 +51,7 @@ function sources(): string[] {
 const NOT_GIT: Record<string, string> = {
   'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
   'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
+  'server/fencedFiles.ts|p.cmd': "node (process.execPath) inside a project's worker fence, doing the file work in a run's folder this file spells out (fencedFiles, fencedCopy, w11555)",
   'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
   'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
   'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",

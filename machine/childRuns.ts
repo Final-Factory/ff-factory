@@ -95,8 +95,8 @@ export function realPlace(p: string, platform: NodeJS.Platform, real: (p: string
 
 /**
  * Throws when a link stands anywhere between `root` and `p` (or `p` is not in it). The daemon itself runs outside the fence, so
- * it asks this right before it makes, fills or deletes a folder where a run could have planted one. What is swapped in the
- * instant after the look is not covered (docs/multi-project.md 3.2).
+ * it asks this right before it makes, fills or deletes a folder where a run could have planted one. A link swapped in after the
+ * look is worth nothing: the work itself is done inside the fence (server/fencedFiles.ts, w11555).
  */
 export function assertNoLink(root: string, p: string, platform: NodeJS.Platform, real?: (p: string) => string): void {
   const x = at(platform);
@@ -152,7 +152,7 @@ const CELL_FF_ENV =
 const cellMaySet = (k: string) => !LOADER_ENV.test(k) && (!/^FFU?_/i.test(k) || CELL_FF_ENV.test(k));
 
 /** What only this daemon may put in a launch: the fence itself, and the programs it starts. */
-const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced'] as const;
+const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced', 'gitLaunch'] as const;
 
 export interface ChildSpec {
   spec: LaunchSpec;

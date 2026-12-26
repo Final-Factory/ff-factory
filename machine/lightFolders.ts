@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitFolderOf, objectsOf } from '../server/isolatedFetch.ts';
 import type { Borrowers } from '../server/borrowers.ts';
+import { fencedFiles, fencedFilesSync, fencedRun } from '../server/fencedFiles.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
@@ -1327,6 +1328,8 @@ interface LightOptions {
   lookGithub?: AskGithub;
   /** Throws when a folder about to be made or deleted is not plainly where its path says: a link a worker planted (w11548). */
   check?: (p: string) => void;
+  /** w11555: folders are made, moved aside and deleted inside the worker fence (server/fencedFiles.ts), whatever a worker swaps in after `check`. */
+  fenced?: boolean;
   /** Instead of CHECK_MS, for tests. */
   checkMs?: number;
 }
@@ -1449,7 +1452,7 @@ export class LightFolders {
     if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
     this.o.check?.(p);
     const had = fs.existsSync(p);
-    fs.mkdirSync(p, { recursive: true });
+    if (!had && !(this.o.fenced && fencedFilesSync([{ op: 'dir', path: p }]))) fs.mkdirSync(p, { recursive: true });
     if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
     this.o.onChange?.();
     return had ? `Light folder ${id} at ${p} is there already; kept as it is.` : `Made light folder ${id} at ${p}.`;
@@ -1639,14 +1642,14 @@ export class LightFolders {
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
       this.o.check?.(p);
       try {
-        fs.renameSync(p, trash);
+        if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: p, to: trash }])))) fs.renameSync(p, trash);
       } catch (e) {
         throw new Error(`delete refused: light folder ${id} could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open; nothing was deleted`);
       }
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
       this.o.check?.(trash);
-      const r = await removeTree(trash);
+      const r = await removeTree(trash, this.o.fenced ? { run: fencedRun } : {});
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
       return `Deleted light folder ${id} (${p}).${left}${savedNote}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
@@ -1725,7 +1728,7 @@ export class LightFolders {
       } catch {
         continue; // a link leads out of its place: left alone
       }
-      await removeTree(p);
+      await removeTree(p, this.o.fenced ? { run: fencedRun } : {}).catch(() => undefined); // tried again at the next look
       if (!fs.existsSync(p)) gone.push(p);
     }
     return gone;

@@ -650,23 +650,31 @@ export function publicRef(r: AttachmentRef): AttachmentRef {
   return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType, ...(r.publishedPlayer === true ? { publishedPlayer: true as const } : {}) };
 }
 
+export const INBOX_IGNORE = '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n';
+
+/** Where `ref`'s copy goes below `folder`; nothing is made. */
+export function inboxPlace(folder: string, ref: { id: string; name: string }): string {
+  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
+  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
+  return path.join(folder, INBOX_DIR, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
+}
+
 /**
  * Make `<folder>/Inbox/` (with its .gitignore of "*") and return where `ref`'s copy goes. Shared with the machine
  * daemon, which writes its copies itself.
  */
 export async function prepareInbox(folder: string, ref: { id: string; name: string }): Promise<string> {
-  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
-  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
-  const dir = path.join(folder, INBOX_DIR);
+  const dest = inboxPlace(folder, ref);
+  const dir = path.dirname(dest);
   await fs.promises.mkdir(dir, { recursive: true });
   // The agent can write in its folder, and this process may write where the agent may not (w11548): never through a link.
   // isLink: lstat alone calls a junction a Low worker made a plain folder on Windows.
   if (isLink(dir) || !(await fs.promises.lstat(dir)).isDirectory()) throw new Error(`${dir} is a link, not a folder: nothing was written there`);
   const ignore = path.join(dir, '.gitignore');
-  await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n', { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
+  await fs.promises.writeFile(ignore, INBOX_IGNORE, { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
     if (e.code !== 'EEXIST') throw e;
   });
-  return path.join(dir, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
+  return dest;
 }
 
 /**

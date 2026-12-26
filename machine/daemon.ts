@@ -48,7 +48,7 @@ import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { gitExecFile, gitSpawnSync, setOwnGitEnv } from '../server/safeGit.ts';
+import { gitExecFile, type GitLaunch, gitSpawnSync, setGitLauncher, setOwnGitEnv } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
@@ -80,7 +80,7 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
@@ -96,6 +96,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, withGhToken, withGithubNote } from './childRuns.ts';
+import { childGitHomeDir, childGitLaunch, socketFenceProblem } from './childGit.ts';
 import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -202,7 +203,8 @@ import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repo
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, sessionTokensDir, type GhAppSetup } from './ghApp.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
 import { fetchAttachment, fetchAttachments, fetchThrough, publishAttachmentFromMachine } from './attachments.ts';
-import { prepareInbox } from '../server/attachments.ts';
+import { INBOX_IGNORE, inboxPlace, prepareInbox } from '../server/attachments.ts';
+import { fencedCopy, fencedFiles, fencedFilesSync, type FencedOp } from '../server/fencedFiles.ts';
 import { ATTACHMENT_ID } from '../shared/attachments.ts';
 import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.ts';
 import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
@@ -465,6 +467,11 @@ export interface DaemonConfig {
    * docs/worker-root.md, "Write lock (Linux, trial)".
    */
   writeLock?: boolean;
+  /**
+   * w11555: Linux before 7.1 only (Landlock ABI 9): a light project's runs start although such a kernel cannot keep them off the
+   * user's systemd socket, a way out of the fence (childGit.ts socketFenceProblem). Read from this computer's own file alone.
+   */
+  projectsWithoutSocketFence?: boolean;
   /** More folders a locked worker may write, each one a measured need (docs/worker-root.md lists them). */
   writeLockExtra?: string[];
   /**
@@ -2876,7 +2883,7 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
-    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers, ...(isLightChild(cfg) && cfg.root ? { check: (p) => assertNoLink(cfg.root!, p, process.platform) } : {}) });
+    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers, ...(fencesAll(cfg) && cfg.root ? { check: (p) => assertNoLink(cfg.root!, p, process.platform), fenced: true } : {}) });
     if (cfg.root) {
       this.leavings = new SlotLeavings({
         root: cfg.root,
@@ -4083,6 +4090,8 @@ export class Daemon {
   private async sweepClosedClones(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
+    // w11555: the rescue's git writes a repository in the daemon's own folder, which a light child's fenced git cannot; the clone stays.
+    if (fencesAll(this.cfg)) return [];
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const token = async () => (await this.machineGhRead()).GH_TOKEN;
@@ -6097,6 +6106,8 @@ export class Daemon {
 
   /** Read the ffu slots again in the background once FFU_REPORT_MS passed (w5912); the next stats carry the result. */
   private refreshFfuReport() {
+    // w11555: ffu-slot starts its git in a process of its own, outside a light child's fence, and a light project has no ffu slots.
+    if (fencesAll(this.cfg)) return;
     if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
@@ -7308,7 +7319,13 @@ export class Daemon {
     const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
     if (!look && fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) throw new Error(`agent ${info.id} was not started: a project's agents run only inside the worker fence, and this start carries none (w11548)`);
-    if (!look && fencesAll(this.cfg)) launch.childFenced = true;
+    if (!look && fencesAll(this.cfg)) {
+      // w11555: its agent host's own git runs in this very run's fence, never in the wider one all this child's runs share.
+      const git = this.childGit(launch);
+      if ('refuse' in git) throw new Error(`agent ${info.id} was not started: ${git.refuse}`);
+      launch.gitLaunch = git;
+      launch.childFenced = true;
+    }
     if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce(`bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
     return launch;
   }
@@ -7402,7 +7419,7 @@ export class Daemon {
 
   private ffuSlotHandlers(): Record<string, RpcHandler> {
     const root = this.cfg.root;
-    if (!root) return {};
+    if (!root || fencesAll(this.cfg)) return {};
     return {
       'ffu/slot': ffuSlotRpcHandler({
         root,
@@ -8406,7 +8423,9 @@ export class Daemon {
           for (const dir of existingEditorStatusDirs(this.workerFence.root)) addMcpStatusDir(dir); // w5616, as above
         } else this.fence.failed(this.fenceMemo?.why ?? 'seatbelt could not apply');
       } else if (process.platform === 'linux') {
-        if (this.writeLock) this.fence.on();
+        const gap = this.socketGap();
+        if (gap) this.fence.failed(gap);
+        else if (this.writeLock) this.fence.on();
         else this.fence.failed(this.lockMemo?.why ?? 'landlock could not apply');
       } else this.fence.failed(`no worker fence on ${process.platform}`);
     } catch (e) {
@@ -8763,6 +8782,11 @@ export class Daemon {
       const gh = ghConfigDirFor(process.env);
       const editor = versions.length && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
       const transcripts = await this.lowTranscripts(root, exec, say);
+      if (fencesAll(this.cfg)) {
+        const copy = await this.lowMakeAsync(process.execPath);
+        if (!copy) return this.lowFail('no Low copy of node could be made for this daemon\'s git');
+        this.gitNode = { copy, at: Date.now() };
+      }
       this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(transcripts ? { transcripts } : {}) };
       log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor ? `start at Low too (launcher ${editor.launcher}), from their next start` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (no Low launcher or no Unity junction)'}`);
       await this.lowGhSelfTest(root, gh, exec, say);
@@ -9290,6 +9314,39 @@ export class Daemon {
     return fencesWorkers(process.platform, this.cfg);
   }
 
+  /** w11555: why this Linux starts no run of a light project's, or undefined (childGit.ts). */
+  private socketGap(fenced = fencesAll(this.cfg)): string | undefined {
+    return fenced ? socketFenceProblem({ platform: process.platform, abi: () => this.landlockAbi(), allowed: this.cfg.projectsWithoutSocketFence }) : undefined;
+  }
+
+  /** The Low node a light child's git starts through, hashed again (lowCheck, about 100 ms) at most once a minute. */
+  private gitNode?: { copy: string; at: number };
+  private gitLowNode(): string | undefined {
+    if (process.platform !== 'win32' || !this.gitNode) return undefined;
+    if (Date.now() - this.gitNode.at > 60_000) {
+      const copy = this.lowCheck(this.gitNode.copy);
+      this.gitNode = copy ? { copy, at: Date.now() } : undefined;
+    }
+    return this.gitNode?.copy;
+  }
+
+  /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
+  childGit(run?: LaunchSpec): GitLaunch | { refuse: string } {
+    const root = this.cfg.root!;
+    const enforced = this.readFenceEnforced();
+    return childGitLaunch({
+      platform: process.platform,
+      root,
+      held: this.socketGap(),
+      mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
+      linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
+      ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
+      lowNode: this.low && this.gitLowNode(),
+      lowGitDir: agentGitPathDir(root),
+      env: process.env,
+    });
+  }
+
   private landlockAbiMemo?: number;
   /** w8066: the kernel's Landlock ABI (ff-landlock.py --abi), once; 0 when there is none or it cannot be asked. */
   private landlockAbi(): number {
@@ -9313,7 +9370,7 @@ export class Daemon {
     // w5615 (review w6355 M2): the workers' cache children, before --rw-children lists them: under the shared lock "on"
     // `cache` itself is out of the write set, so a worker could no longer make a missing one.
     makeSharedLockDirs(root);
-    return writeLockArgs({ root, appDir: appDirOfConfig(this.cfg), extraRoots: this.cfg.extraRoots, unitySlots: this.slotMailbox, runtimeDir: process.env.XDG_RUNTIME_DIR, home, extra: this.cfg.writeLockExtra, workFolders: [this.cfg.tempDir, this.sandboxRoot()], transcriptLock, lockStore: this.storeLock.locked, sharedLock, ...(dropped ? { dropped } : {}), ...(slot ? { slot } : {}) });
+    return writeLockArgs({ root, appDir: appDirOfConfig(this.cfg), extraRoots: this.cfg.extraRoots, unitySlots: this.slotMailbox, runtimeDir: process.env.XDG_RUNTIME_DIR ?? (fencesAll(this.cfg) && process.getuid ? `/run/user/${process.getuid()}` : undefined), home, extra: this.cfg.writeLockExtra, workFolders: [this.cfg.tempDir, this.sandboxRoot()], transcriptLock, lockStore: this.storeLock.locked, sharedLock, ...(dropped ? { dropped } : {}), ...(slot ? { slot } : {}) });
   }
   /**
    * The Linux write lock's ff-landlock.py arguments for sandbox agents, or undefined when daemon.json leaves it off.
@@ -9549,7 +9606,7 @@ export class Daemon {
     for (const h of hostFolders(this.hostsRoot)) {
       if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
         // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
-        if (fencesAll(this.cfg) && !hostPlace(h.dir)?.childFenced && pidAlive(h.record.pid)) {
+        if (fencesAll(this.cfg) && !hostFenced(hostPlace(h.dir)) && pidAlive(h.record.pid)) {
           log(`agent host ${h.sessionId} (pid ${h.record.pid}): not known to run inside the worker fence, which a project's agents always do: ended (w11548)`);
           // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
           void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
@@ -9581,7 +9638,7 @@ export class Daemon {
         e.seq = s.seq;
         kept++;
         // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
-        if (fencesAll(this.cfg) && !place?.childFenced) {
+        if (fencesAll(this.cfg) && !hostFenced(place)) {
           log(`agent host ${h.sessionId}: it is not known to run inside the worker fence, which a project's agents always do: stopped; its next message starts it inside (w11548)`);
           s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
         }
@@ -9990,6 +10047,8 @@ export class Daemon {
       const { root } = this.cfg;
       const sandboxRoot = this.sandboxRoot();
       if (!isLightChild(this.cfg) || fencesAll(this.cfg) || !root || !sandboxRoot) return;
+      const gap = this.socketGap(true);
+      if (gap) this.wouldOnce('sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
       const r = fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
       if ('refuse' in r) return this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
       if (r.movedFrom) return this.wouldOnce(`run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
@@ -10012,17 +10071,20 @@ export class Daemon {
     return fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
   }
 
-  /** prepareInbox for a session's folder, looked at once more in a light child (w11548). */
+  /** Where an attachment goes in a session's Inbox, the place looked at once more in a light child (w11548) and its folder made inside the fence (w11555). */
   private async inbox(folder: string, ref: AttachmentRef): Promise<string> {
+    if (!fencesAll(this.cfg)) return prepareInbox(folder, ref);
     const why = this.placeMoved({ cwd: folder } as LaunchSpec);
     if (why) throw new Error(why);
-    return prepareInbox(folder, ref);
+    const dest = inboxPlace(folder, ref);
+    await fencedFiles([{ op: 'file', path: path.join(path.dirname(dest), '.gitignore'), data: INBOX_IGNORE, keep: true }]);
+    return dest;
   }
 
   /** An attachment into a session's Inbox: in a light child by way of this daemon's own folder, the place looked at after the download (w11548). */
   private async fetchInto(folder: string, ref: AttachmentRef): Promise<string> {
     const { portalUrl, token } = this.cfg;
-    if (fencesAll(this.cfg)) return fetchThrough(portalUrl, token, ref, path.join(appDirOfConfig(this.cfg), 'incoming'), () => this.inbox(folder, ref));
+    if (fencesAll(this.cfg)) return fetchThrough(portalUrl, token, ref, path.join(appDirOfConfig(this.cfg), 'incoming'), () => this.inbox(folder, ref), {}, fencedCopy);
     const dest = await this.inbox(folder, ref);
     await fetchAttachment(portalUrl, token, ref, dest);
     return dest;
@@ -10034,11 +10096,12 @@ export class Daemon {
     if (path.dirname(path.resolve(from)) !== path.resolve(agents)) return;
     try {
       if (!fs.lstatSync(from).isDirectory()) return;
-      fs.mkdirSync(to, { recursive: true });
+      const ops: FencedOp[] = [{ op: 'dir', path: to }];
       for (const d of fs.readdirSync(from, { withFileTypes: true })) {
         const f = path.join(from, d.name);
-        if (d.isFile() && fs.lstatSync(f).size <= 1024 * 1024) fs.copyFileSync(f, path.join(to, d.name), fs.constants.COPYFILE_EXCL);
+        if (d.isFile() && fs.lstatSync(f).size <= 1024 * 1024) ops.push({ op: 'file', path: path.join(to, d.name), data: fs.readFileSync(f), keep: true });
       }
+      if (!fencedFilesSync(ops)) return;
       log(`its notes were copied from ${from} to ${to}, inside this project's root (w11548)`);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') log(`its notes in ${from} were not all copied to ${to}: ${(e as Error).message} (w11548)`);
@@ -10409,7 +10472,7 @@ export class Daemon {
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
             // Whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
             this.learnSecrets(msg.spec.env, msg.spec.secretEnv);
-            if (!e.s.live) prepare(msg.spec, this.cfg.tempDir);
+            if (!e.s.live) prepare(msg.spec, this.cfg.tempDir, fencesAll(this.cfg));
             // w1746: its sandbox's editor was closed while its Live view sat idle: it starts again with this turn.
             const reopened = this.reopenIdle(msg.spec.sandbox, id);
             // w1829: a timed run's turn closed its editor or asked its player to quit: said once, with the next message.
@@ -10455,7 +10518,7 @@ export class Daemon {
           if (why) return deliver();
           let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
           try {
-            fs.mkdirSync(msg.spec.cwd, { recursive: true });
+            if (!fencesAll(this.cfg)) fs.mkdirSync(msg.spec.cwd, { recursive: true }); // a light child's is made inside the fence (fetchInto)
             // w61: a large file takes minutes; the portal shows the agent starting meanwhile, not Stopped with 0 turns.
             this.reportFetching(msg.info, files);
             fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files, {}, fencesAll(this.cfg) ? (ref) => this.fetchInto(msg.spec.cwd, ref) : undefined);
@@ -10735,10 +10798,13 @@ export class Daemon {
 }
 
 /** Make the spec's folder, seed files and the machine's temp_dir exist before its process starts. */
-function prepare(spec: LaunchSpec, tempDir?: string) {
-  fs.mkdirSync(spec.cwd, { recursive: true });
+function prepare(spec: LaunchSpec, tempDir?: string, light = false) {
   if (tempDir) fs.mkdirSync(tempDir, { recursive: true });
-  for (const [name, content] of Object.entries(spec.init?.files ?? {})) {
+  const seeds = Object.entries(spec.init?.files ?? {});
+  // w11555: a light child's run may have put a link anywhere in its folder: that work is done inside its fence.
+  if (light && (seeds.length || !fs.existsSync(spec.cwd)) && fencedFilesSync([{ op: 'dir', path: spec.cwd }, ...seeds.map(([name, data]) => ({ op: 'file' as const, path: path.join(spec.cwd, name), data, keep: true }))])) return;
+  fs.mkdirSync(spec.cwd, { recursive: true });
+  for (const [name, content] of seeds) {
     const f = path.join(spec.cwd, name);
     // wx: a link planted at that name is never followed out of the folder (w11548).
     try {
@@ -10875,10 +10941,16 @@ export function githubNetEnv(token: string | undefined): NodeJS.ProcessEnv | und
 
 /** At a child daemon's start, before anything of it runs git or gh: this process's own find none of the user's logins (w11548). */
 export function useChildLogins(cfg: DaemonConfig): void {
-  if (!lendsNoLogin(cfg) || !cfg.root) return;
-  const theirs = gitSpawnSync(['config', '--global', '--includes', '-z', '--list'], { encoding: 'utf8', timeout: 20_000 });
-  setOwnGitEnv(childGitHome(path.join(appDirOfConfig(cfg), 'git-home'), theirs.stdout ?? ''));
-  Object.assign(process.env, childOwnEnv(process.env, workerGhConfigDir(cfg.root)));
+  if (!cfg.root) return;
+  if (lendsNoLogin(cfg)) {
+    // w11555: a fenced git may not read the daemon's folder.
+    const home = fencesAll(cfg) ? childGitHomeDir(cfg.root) : path.join(appDirOfConfig(cfg), 'git-home');
+    const theirs = gitSpawnSync(['config', '--global', '--includes', '-z', '--list'], { encoding: 'utf8', timeout: 20_000 });
+    setOwnGitEnv(childGitHome(home, theirs.stdout ?? ''));
+    Object.assign(process.env, childOwnEnv(process.env, workerGhConfigDir(cfg.root)));
+  }
+  // w11555: no git from here on until the daemon stands and can say how it starts inside the fence (childGit).
+  if (fencesAll(cfg)) setGitLauncher(() => ({ refuse: "this project's daemon starts git only inside the worker fence, which is not set up yet (w11555)" }));
 }
 
 // Run when started directly (not when imported by the tests).
@@ -10955,6 +11027,7 @@ if (isMainModule(import.meta.filename)) {
   cfg.foregroundLockGuard ??= true;
   const d = new Daemon(cfg);
   d.ownGitEnv = lendsNoLogin(cfg);
+  if (fencesAll(cfg)) setGitLauncher(() => d.childGit()); // in place of useChildLogins' refusing one
   // w5545: what the daemon starts itself (nightly builds, timed runs, ops) asks for slots and tickets as the daemon.
   Object.assign(process.env, d.rpcEnv(`daemon-${cfg.id}`));
   d.start();

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
+import { type Fenced, gitFence, gitStart, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
 import { startProgram } from './pipedChild.ts';
 import { limitDownload } from './gitLimits.ts';
 import { execFileOffThread } from './spawnThread.ts';
@@ -34,18 +34,19 @@ export interface RunOptions {
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  const f: Pick<Fenced, 'args' | 'env' | 'refused' | 'launch'> = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
   // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   // w11147: git started here is marked as the daemon's, so that what its timeout leaves can be told (server/gitTree.ts).
   const mark = isGit(cmd) ? daemonGitOwner() : undefined;
   const env = mark ? { ...f.env, [DAEMON_GIT_ENV]: mark } : f.env;
+  const start = isGit(cmd) ? gitStart(f, limitDownload(f.args), cmd) : { cmd, args: f.args };
   return new Promise((resolve) => {
     // w6077, w10867: the daemon starts programs from its spawn thread, the portal on Linux from its helper process
     // (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
-      cmd,
-      isGit(cmd) ? limitDownload(f.args) : f.args,
+      start.cmd,
+      start.args,
       { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.

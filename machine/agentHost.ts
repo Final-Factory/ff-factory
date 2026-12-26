@@ -21,6 +21,7 @@
 // process ends the host closes, and the next message starts a new host that resumes the conversation.
 //
 //   node machine/agentHost.ts <host folder>      (started by the daemon; the start record comes on stdin)
+import { setGitLauncher } from '../server/safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { applyDetachedSetup, launchDetached, type DetachedSetup } from '../server/spawnThread.ts';
@@ -880,7 +881,7 @@ export class HostedSession implements SessionHandle {
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
     this.creds = credsOf(spec.env);
     this.restaged = undefined;
     this.n = 0;
@@ -1724,9 +1725,9 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
  * (w5702), set for a locked run: whether its lock lets it write in `<root>/transcripts` (the whole folder, or its own
  * conversation's rules), so moving the transcripts there leaves it its own. Missing on a host older than w5702. `path`
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
- * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence.
+ * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence; `gitFenced` (w11555): and gave it a launcher for its own git.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.
@@ -1762,6 +1763,11 @@ export const holdsTranscripts = (lock: string[], transcripts?: string) => !!tran
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */
 export async function runHost(dir: string, start: HostStart): Promise<void> {
   if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
+  // w11555: this host stands outside its run's fence, and the guard asks git about the run's clones at every shell command.
+  if (start.spec.childFenced) {
+    const launch = start.spec.gitLaunch ?? { refuse: "this project's agent host was given no way to start git inside the worker fence (w11555)" };
+    setGitLauncher(() => launch);
+  }
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
@@ -2013,3 +2019,6 @@ if (isMainModule(import.meta.filename)) {
     process.exit(1);
   });
 }
+
+/** Whether a host's place file says its run and its own git are inside the worker fence, as a project's light child always starts them (w11548, w11555). */
+export const hostFenced = (p: { childFenced?: boolean; gitFenced?: boolean } | undefined): boolean => !!p?.childFenced && !!p.gitFenced;
