@@ -287,7 +287,7 @@ test('w1397: the brief tells the orchestrator to ask every question this way, an
   assert.match(prompt, /Ask (?:every question to )?Ben with ask_person/);
   assert.match(prompt, /one recommended (?:option|pick)/);
   assert.ok(prompt.includes('never copy it with ask_person (w6813)'), 'w6813: a [needs you] that lists its answers is its own card');
-  assert.ok(prompt.includes('or on a blocked request, with ask_person;'));
+  assert.ok(prompt.includes('or on a blocked request, with ask_person.'));
 });
 
 test('w1419: a question’s and an option’s stills and clips are kept whole, apart from the words the limits count', () => {
