@@ -12,7 +12,7 @@ import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '
 import { pythonExe } from './benchQueue.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { startCheck } from '../server/startChecks.ts';
-import { pinnedAgentPython } from '../server/agentPython.ts';
+import { agentPythonDir, pinnedAgentPython, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
 import { readHelperBaseline, readUnixHelpers, type EditorWhere } from './helperBaseline.ts';
 import { installHasSsh, installHelpersOf } from './installSsh.ts';
@@ -223,7 +223,9 @@ export function probeTools(o: ToolsAsked): { cmds: Record<string, [string, strin
 }
 
 function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null, parents: PinnedToolParents = {}): [string, string[]] {
-  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined;
+  // w11610: Windows' stamp check reads the real disk, so it is asked only for a python `exists` reports, as the rest of this probe.
+  const ready = (r: string) => (exists(path.join(agentPythonDir(r), 'python.exe')) ? pinnedAgentPythonReady(r) : { ok: false, why: 'none there' });
+  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { ...parents, ready, isFile: (p) => exists(p) }) : undefined;
   if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
   const found = resolveTool(pythonExe(env, platform), env, platform, exists);
   if (!found) return ['', ['missing']];
