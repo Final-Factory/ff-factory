@@ -1760,14 +1760,17 @@ export const holdsTranscripts = (lock: string[], transcripts?: string) => !!tran
 
 // ------------------------------------------------------------------------------------------------ the host process
 
+/** w11555: a host stands outside its run's fence, and the guard asks git about the run's clones at every shell command: that git starts inside it. */
+export function hostGit(spec: Pick<LaunchSpec, 'childFenced' | 'gitLaunch'>): void {
+  if (!spec.childFenced) return;
+  const launch = spec.gitLaunch ?? { refuse: "this project's agent host was given no way to start git inside the worker fence (w11555)" };
+  setGitLauncher(() => launch);
+}
+
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */
 export async function runHost(dir: string, start: HostStart): Promise<void> {
   if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
-  // w11555: this host stands outside its run's fence, and the guard asks git about the run's clones at every shell command.
-  if (start.spec.childFenced) {
-    const launch = start.spec.gitLaunch ?? { refuse: "this project's agent host was given no way to start git inside the worker fence (w11555)" };
-    setGitLauncher(() => launch);
-  }
+  hostGit(start.spec);
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.

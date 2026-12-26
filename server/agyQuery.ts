@@ -14,7 +14,7 @@
  * servers (createSdkMcpServer) are reached through agyMcpRelay.mjs, a stdio relay agy starts, joined to them over a loopback
  * socket with a one-time key.
  */
-import { fencedFilesSync } from './fencedFiles.ts';
+import { fencedFilesSync, fencedReadSync } from './fencedFiles.ts';
 import type { HookCallbackMatcher, McpServerConfig, Options, PermissionResult, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -504,7 +504,7 @@ export function writePluginBridge(geminiDir: string, lists: string[]): string | 
   const file = path.join(geminiDir, 'config', 'plugins.json');
   let cur: { inherits?: { path: string }[]; entries?: unknown[] } = {};
   try {
-    cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cur = JSON.parse(fencedReadSync(file)); // what is read here is written back where the run can read it
   } catch {
     /* none yet */
   }

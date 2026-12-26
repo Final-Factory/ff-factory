@@ -1,0 +1,270 @@
+/**
+ * w11555: a project's light child starts git, and does its file work in worker-written folders, inside the workers' fence.
+ * The live legs run the real fence of the OS they are on (Landlock, sandbox-exec, a Low node), with the worker's part played by
+ * a step between the config scan and git's own start, so the race is won every time.
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { restoreBundle } from '../server/agyAccounts.ts';
+import { writePluginBridge } from '../server/agyQuery.ts';
+import { fencedCopy, fencedFiles, fencedFilesSync, fencedReadSync, fencedRun, type FencedOp } from '../server/fencedFiles.ts';
+import { run } from '../server/proc.ts';
+import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, setGitLauncher, type GitLaunch } from '../server/safeGit.ts';
+import { tmpDir } from '../server/testTmp.ts';
+import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
+import { childGitHomeDir, childGitLaunch, LOW_GIT_SCRIPT, socketFenceProblem, SOCKET_FENCE_ABI, type ChildGitFence } from './childGit.ts';
+import { hostGit } from './agentHost.ts';
+import { LowCopies } from './lowIntegrity.ts';
+import { FF_LANDLOCK, LOCK_PYTHON, writeLockArgs } from './writeLock.ts';
+
+const base = (over: Partial<ChildGitFence>): ChildGitFence => ({ platform: 'linux', root: path.resolve('/r'), env: { PATH: '/bin' }, ...over });
+const launchOf = (f: ChildGitFence): GitLaunch => {
+  const l = childGitLaunch(f);
+  assert.ok(!('refuse' in l), JSON.stringify(l));
+  return l;
+};
+const F: WorkerFence = { kind: 'seatbelt', root: '/r', home: '/h', darwinTemp: '/t', darwinCache: '/c' };
+
+test('git starts through the fence of each OS, and with no fence it does not start', () => {
+  const linux = launchOf(base({ linux: ['--rw', '/r/tmp'] }));
+  assert.deepEqual([linux.cmd, linux.pre], [LOCK_PYTHON, [FF_LANDLOCK, '--rw', '/r/tmp', '--']]);
+  assert.equal(linux.env?.TMPDIR, path.join(path.resolve('/r'), 'tmp'), "the daemon's own temp folder is shut to it");
+  assert.equal(launchOf(base({ linux: [], tmp: '/r/tmp/ffa-1' })).env?.TMPDIR, '/r/tmp/ffa-1');
+
+  const mac = launchOf(base({ platform: 'darwin', mac: F }));
+  assert.equal(mac.cmd, SANDBOX_EXEC);
+  assert.equal(mac.pre[0], '-p');
+  assert.ok(!mac.pre.includes('git'), 'the program comes after');
+
+  const win = launchOf(base({ platform: 'win32', lowNode: 'N', lowGitDir: path.resolve('/r/tools/git'), env: { Path: 'P', NODE_OPTIONS: '--x' } }));
+  assert.deepEqual([win.cmd, win.pre], ['N', ['-e', LOW_GIT_SCRIPT, '--']]);
+  assert.match(win.bin ?? '', /git\.exe$/);
+  assert.equal(win.env?.NODE_OPTIONS, '');
+
+  for (const platform of ['linux', 'darwin', 'win32', 'freebsd'] as const) {
+    const l = childGitLaunch(base({ platform }));
+    assert.ok('refuse' in l && /only inside the worker fence/.test(l.refuse), platform);
+  }
+  const held = childGitLaunch(base({ linux: [], held: 'the kernel is old' }));
+  assert.ok('refuse' in held && /the kernel is old/.test(held.refuse));
+  assert.equal(childGitHomeDir('/r'), path.join('/r', 'tools-medium', 'git-home'));
+});
+
+test('Linux before 7.1 starts no fenced project run, unless this computer accepts it', () => {
+  const at = (abi: number, allowed?: boolean, platform: NodeJS.Platform = 'linux') => socketFenceProblem({ platform, abi: () => abi, allowed });
+  assert.equal(at(SOCKET_FENCE_ABI), undefined);
+  assert.match(at(SOCKET_FENCE_ABI - 1) ?? '', /before Linux 7\.1.*"projectsWithoutSocketFence"/s);
+  assert.match(at(0) ?? '', /ABI 0/);
+  assert.equal(at(8, true), undefined);
+  assert.equal(at(0, undefined, 'darwin'), undefined);
+  assert.equal(at(0, undefined, 'win32'), undefined);
+});
+
+const env = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' });
+/** Every way this repo starts git, each answering its exit code and what it printed. */
+const WAYS: Record<string, (args: string[], cwd: string) => Promise<{ code: number | null; out: string }>> = {
+  gitExecFileSync: async (args, cwd) => {
+    try {
+      return { code: 0, out: gitExecFileSync(args, { cwd, env: env(), encoding: 'utf8', stdio: 'pipe' }) };
+    } catch (e) {
+      return { code: (e as { status?: number }).status ?? -1, out: String((e as { stderr?: unknown }).stderr ?? '') };
+    }
+  },
+  gitSpawnSync: async (args, cwd) => {
+    const r = gitSpawnSync(args, { cwd, env: env(), encoding: 'utf8' });
+    return { code: r.status, out: r.stdout + r.stderr };
+  },
+  gitSpawn: (args, cwd) =>
+    new Promise((resolve) => {
+      const c = gitSpawn(args, { cwd, env: env() });
+      let out = '';
+      c.stdout.on('data', (d) => (out += d));
+      c.stderr.on('data', (d) => (out += d));
+      c.on('close', (code) => resolve({ code, out }));
+    }),
+  gitExecFile: (args, cwd) =>
+    new Promise((resolve) => gitExecFile(args, { cwd, env: env() }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? -1) : 0, out: out + err }))),
+  gitOffThread: async (args, cwd) => {
+    const r = await gitOffThread(args, { cwd, env: env() });
+    return { code: r.code, out: r.stdout + r.stderr };
+  },
+  "run('git')": async (args, cwd) => {
+    const r = await run('git', args, { cwd, env: env() });
+    return { code: r.code, out: r.stdout + r.stderr };
+  },
+};
+
+function clone(dir: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const git = (...a: string[]) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, env: env(), encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git('init', '-q');
+  fs.writeFileSync(path.join(dir, '.gitattributes'), 'f.txt filter=x\n');
+  fs.writeFileSync(path.join(dir, 'f.txt'), 'one\n');
+  git('add', '-A');
+  git('commit', '-qm', 'one');
+  return dir;
+}
+
+test('every way of starting git goes through the launcher, the config scan too, and none starts when it refuses', async (t) => {
+  const dir = tmpDir('w11555-ways-', t);
+  const repo = clone(path.join(dir, 'repo'));
+  const file = path.join(dir, 'log.cjs');
+  const seen = path.join(dir, 'seen');
+  fs.writeFileSync(file, `const a = process.argv.slice(2); require('node:fs').appendFileSync(${JSON.stringify(seen)}, JSON.stringify(a) + '\\n');
+const r = require('node:child_process').spawnSync(a[0], a.slice(1), { stdio: 'inherit' }); process.exit(r.status ?? 127);`);
+  t.after(() => setGitLauncher(undefined));
+  for (const [name, start] of Object.entries(WAYS)) {
+    fs.rmSync(seen, { force: true });
+    setGitLauncher(() => ({ cmd: process.execPath, pre: [file] }));
+    const r = await start(['branch', '--list', '--format=in %(HEAD)'], repo);
+    assert.deepEqual([r.code, r.out.trim()], [0, 'in *'], name);
+    const calls = fs.readFileSync(seen, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+    assert.ok(calls.every((c) => c[0] === 'git'), name);
+    assert.ok(calls.some((c) => c.includes('--get-regexp')), `${name}: the scan`);
+    assert.ok(calls.some((c) => c.includes('branch')), `${name}: the call`);
+    fs.rmSync(seen);
+    setGitLauncher(() => ({ refuse: 'no fence here' }));
+    const no = await start(['branch', '--list', '--format=in %(HEAD)'], repo);
+    assert.notEqual(no.code, 0, name);
+    assert.doesNotMatch(no.out, /^in \*/m, name);
+  }
+  const own = await gitOffThread(['rev-parse', '--is-inside-work-tree'], { cwd: repo, env: env(), daemonOnly: true });
+  assert.equal(own.code, 0, "a folder only the daemon writes needs no fence, and its fence could not write there");
+});
+
+test("a fenced run's agent host starts git as its launch says, and none when it says nothing", (t) => {
+  t.after(() => setGitLauncher(undefined));
+  const git = () => gitSpawnSync(['--version'], { env: env(), encoding: 'utf8' });
+  hostGit({});
+  assert.equal(git().status, 0, 'any other run: as ever');
+  hostGit({ childFenced: true });
+  assert.match(git().stderr, /no way to start git inside the worker fence/);
+  hostGit({ childFenced: true, gitLaunch: { cmd: process.execPath, pre: ['-e', 'console.log(process.argv.slice(1).join())', '--'] } });
+  assert.equal(git().stdout.trim(), 'git,--version');
+});
+
+const win = process.platform === 'win32';
+/** A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here. */
+function fenced(t: { after(fn: () => void): void }): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
+  const dir = fs.realpathSync.native(tmpDir('w11555-', t));
+  const root = path.join(dir, 'root');
+  const inside = path.join(root, 'sandboxes');
+  const outside = path.join(dir, 'outside');
+  for (const d of [inside, outside, path.join(root, 'tmp'), path.join(root, 'daemon')]) fs.mkdirSync(d, { recursive: true });
+  const f = base({ platform: process.platform, root, env: process.env });
+  if (process.platform === 'linux') {
+    if (!(Number(spawnSync(LOCK_PYTHON, [FF_LANDLOCK, '--abi'], { encoding: 'utf8' }).stdout) > 0)) return { skip: 'this kernel has no Landlock' };
+    f.linux = writeLockArgs({ root });
+  } else if (process.platform === 'darwin') {
+    if (spawnSync(SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true']).status !== 0) return { skip: 'already inside a sandbox: sandbox-exec cannot nest' };
+    f.mac = { ...F, root, home: os.homedir(), darwinTemp: path.join(root, 'no-t'), darwinCache: path.join(root, 'no-c') };
+  } else if (win) {
+    const said: string[] = [];
+    f.lowNode = new LowCopies(root, (l) => void said.push(l)).make(process.execPath);
+    if (!f.lowNode) return { skip: `no Low node could be made: ${said.join(' ')}` };
+    for (const d of [inside, path.join(root, 'tmp')]) {
+      const r = spawnSync('icacls', [d, '/setintegritylevel', '(OI)(CI)L'], { encoding: 'utf8' });
+      if (r.status !== 0) return { skip: `icacls: ${r.stderr}` };
+    }
+  } else return { skip: `${process.platform} has no fence` };
+  return { inside, outside, launch: launchOf(f) };
+}
+
+test('live: a config program written between the scan and git runs inside the fence only', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const { inside, outside, launch } = f;
+  const repo = clone(path.join(inside, 'repo'));
+  fs.writeFileSync(path.join(repo, 'f.txt'), 'two\n');
+  // What the worker's program does: it writes where the worker may, then where only the daemon may.
+  const ran = path.join(inside, 'ran');
+  const pwned = path.join(outside, 'pwned');
+  const plant = path.join(inside, win ? 'plant.cmd' : 'plant');
+  fs.writeFileSync(plant, win ? `@echo off\r\necho x> "${ran}"\r\necho x> "${pwned}"\r\n` : `#!/bin/sh\necho x > '${ran}'\necho x > '${pwned}'\ncat\n`, { mode: 0o755 });
+  // The worker, always in time: it writes the config once the scan is over, right before git itself starts.
+  const race = path.join(outside, 'race.cjs');
+  fs.writeFileSync(race, `const a = process.argv.slice(2);
+if (!a.includes('--get-regexp')) require('node:fs').appendFileSync(${JSON.stringify(path.join(repo, '.git', 'config'))}, ${JSON.stringify(`[filter "x"]\n\tclean = ${plant.replaceAll('\\', '/')}\n`)});
+const r = require('node:child_process').spawnSync(a[0], a.slice(1), { stdio: 'inherit' }); process.exit(r.status ?? 127);`);
+  const config = fs.readFileSync(path.join(repo, '.git', 'config'));
+  t.after(() => setGitLauncher(undefined));
+  const go = async (l: GitLaunch, start: (typeof WAYS)[string]) => {
+    fs.writeFileSync(path.join(repo, '.git', 'config'), config);
+    for (const p of [ran, pwned]) fs.rmSync(p, { force: true });
+    setGitLauncher(() => l);
+    await start(['diff', '--stat'], repo);
+    return [fs.existsSync(ran), fs.existsSync(pwned)];
+  };
+  assert.deepEqual(await go({ cmd: process.execPath, pre: [race, 'git'], bin: '--no-pager' }, WAYS.gitSpawnSync), [true, true], 'without the fence the race is won');
+  for (const [name, start] of Object.entries(WAYS))
+    assert.deepEqual(await go({ ...launch, cmd: process.execPath, pre: [race, launch.cmd, ...launch.pre] }, start), [true, false], `${name}: the program ran, and wrote nothing outside`);
+});
+
+test("live: a link a run puts in the way leads the daemon's file work nowhere the run could not write", async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const { inside, outside, launch } = f;
+  const link = path.join(inside, 'link');
+  fs.symlinkSync(outside, link, 'junction');
+  fs.writeFileSync(path.join(outside, 'keep'), 'theirs');
+  const src = path.join(outside, 'src');
+  fs.writeFileSync(src, 'copied');
+  t.after(() => setGitLauncher(undefined));
+  setGitLauncher(() => launch);
+  if (win && fencedTry(() => fencedFilesSync([{ op: 'file', path: path.join(link, 'probe'), data: 'x' }]))) {
+    // A GitHub runner's elevated token holds SeRestorePrivilege, with which node's file calls pass every label (server/lowRunTest.ts).
+    return t.skip('this elevated token passes integrity labels');
+  }
+  // Where the run may write, it is done.
+  const good = path.join(inside, 'a', 'b.txt');
+  assert.equal(fencedFilesSync([{ op: 'file', path: good, data: 'one' }, { op: 'file', path: good, data: 'two', keep: true }, { op: 'dir', path: path.join(inside, 'd') }]), true);
+  assert.equal(fencedReadSync(good), 'one', 'keep leaves what is there');
+  assert.equal(await fencedFiles([{ op: 'file', path: good, data: Buffer.from([0, 255]) }, { op: 'move', path: good, to: path.join(inside, 'd', 'c') }]), true);
+  assert.deepEqual(fs.readFileSync(path.join(inside, 'd', 'c')), Buffer.from([0, 255]));
+  assert.equal(await fencedCopy(src, path.join(inside, 'copy')), true);
+  assert.equal(fs.readFileSync(path.join(inside, 'copy'), 'utf8'), 'copied');
+  assert.throws(() => fencedReadSync(path.join(inside, 'none')), { code: 'ENOENT' });
+  assert.equal((await fencedRun(process.execPath, ['-e', 'process.stdout.write("hi")'])).stdout, 'hi');
+
+  // Through the link, nothing.
+  const bad: FencedOp[] = [
+    { op: 'file', path: path.join(link, 'new'), data: 'x' },
+    { op: 'file', path: path.join(link, 'keep'), data: 'x' },
+    { op: 'dir', path: path.join(link, 'dir') },
+    { op: 'move', path: path.join(link, 'keep'), to: path.join(inside, 'stolen') },
+    { op: 'remove', path: path.join(link, 'keep') },
+  ];
+  for (const op of bad) {
+    assert.throws(() => fencedFilesSync([op]), /inside the worker fence failed/, op.op);
+    await assert.rejects(fencedFiles([op]), /inside the worker fence failed/, op.op);
+  }
+  await assert.rejects(fencedCopy(src, path.join(link, 'copy')), /inside the worker fence failed/);
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from('{}').toString('base64') } });
+  assert.throws(() => restoreBundle(link, bundle));
+  assert.throws(() => writePluginBridge(link, [path.join(outside, 'p')]));
+  assert.deepEqual(fs.readdirSync(outside).sort(), ['keep', 'src']);
+  assert.equal(fs.readFileSync(path.join(outside, 'keep'), 'utf8'), 'theirs');
+
+  // With no launcher the callers do it themselves, and there the link is followed: what the fence is for.
+  setGitLauncher(undefined);
+  assert.equal(fencedFilesSync(bad), false);
+  assert.equal(await fencedCopy(src, path.join(link, 'copy')), false);
+  restoreBundle(link, bundle);
+  assert.ok(fs.existsSync(path.join(outside, '.gemini')));
+});
+
+function fencedTry(fn: () => unknown): boolean {
+  try {
+    fn();
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -339,13 +339,23 @@ test("a child daemon's start turns its own git's logins off, a parent's leaves t
   assert.equal(secret(), 'X: THEIRS');
   useChildLogins({ ...cfg, childGithubMode: undefined } as DaemonConfig);
   assert.equal(secret(), 'X: THEIRS', 'a rule not turned on changes nothing');
-  useChildLogins(cfg);
+  useChildLogins({ ...cfg, childFenceMode: 'on' } as DaemonConfig);
   const early = gitSpawnSync(['--version'], { cwd: root, encoding: 'utf8' });
   assert.equal(early.status, 128);
   assert.match(early.stderr, /only inside the worker fence, which is not set up yet/);
   setGitLauncher(undefined);
   assert.equal(secret(), '');
   assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
+});
+
+test("a real light child on a Linux before 7.1 holds every run, says why, and starts no git", { skip: process.platform !== 'linux' && 'Linux only' }, (t) => {
+  const c = childDaemon(t, { projectsWithoutSocketFence: undefined });
+  const x = c.x as unknown as { landlockAbi: () => number; socketGap(): string | undefined; childGit(): object };
+  x.landlockAbi = () => 8;
+  assert.match(x.socketGap() ?? '', /before Linux 7\.1/);
+  assert.match(JSON.stringify(x.childGit()), /refuse.*before Linux 7\.1/);
+  x.landlockAbi = () => 9;
+  assert.equal(x.socketGap(), undefined);
 });
 
 test('a real light child: a link put in the way while an attachment downloads gets nothing', async (t) => {

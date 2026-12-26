@@ -150,3 +150,4 @@ server/w11484TerminalWindows.test.ts | machine/terminalWindows.ts | Terminal-cla
 server/w11194KnownFolders.test.ts | server/borrowers.ts | the folders known to hold no clone, told by their Windows paths, and a worktree in one (w11194)
 machine/ownTempWin.test.ts | machine/ownTempWin.ts, machine/winOwnTemp.cs, machine/csHelper.ts | the own-temp launcher for real (w11505): a write-restricted token, the temp folders' access lists, a child, a junction and another worker's folder refused
 server/ownTempDelete.test.ts | server/ownTempDelete.ts | the temp folder told by its Windows path, with junctions in it, and the refusal that names rd (w11186)
+machine/childGit.test.ts | machine/childGit.ts, server/fencedFiles.ts, server/safeGit.ts | a project daemon's git started by a real Low node (w11555): a config program written between the scan and git runs and writes nothing above Low

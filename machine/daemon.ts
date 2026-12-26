@@ -10077,8 +10077,7 @@ export class Daemon {
     const why = this.placeMoved({ cwd: folder } as LaunchSpec);
     if (why) throw new Error(why);
     const dest = inboxPlace(folder, ref);
-    await fencedFiles([{ op: 'file', path: path.join(path.dirname(dest), '.gitignore'), data: INBOX_IGNORE, keep: true }]);
-    return dest;
+    return (await fencedFiles([{ op: 'file', path: path.join(path.dirname(dest), '.gitignore'), data: INBOX_IGNORE, keep: true }])) ? dest : prepareInbox(folder, ref);
   }
 
   /** An attachment into a session's Inbox: in a light child by way of this daemon's own folder, the place looked at after the download (w11548). */

@@ -20,7 +20,9 @@ export type FencedOp =
   | { op: 'move'; path: string; to: string }
   | { op: 'remove'; path: string };
 
-const NODE_WORK = `const fs = require('node:fs'), path = require('node:path');
+const FAIL = `const fail = (e) => { process.stderr.write(String(e.code || '') + ' ' + e.message + '\\n'); process.exitCode = 1; };`;
+const READ_WORK = `${FAIL} try { process.stdout.write(require('node:fs').readFileSync(process.argv[1])); } catch (e) { fail(e); }`;
+const NODE_WORK = `${FAIL} const fs = require('node:fs'), path = require('node:path');
 const put = (p, mode, data) => fs.writeFileSync(p, data, { flag: 'wx', mode: mode ?? 0o666 });
 const work = (o) => {
   if (o.op === 'dir') return void fs.mkdirSync(o.path, { recursive: true, mode: o.mode ?? 0o777 });
@@ -30,7 +32,6 @@ const work = (o) => {
   if (!o.keep) fs.rmSync(o.path, { force: true });
   try { put(o.path, o.mode, Buffer.from(o.data, 'base64')); } catch (e) { if (!o.keep || e.code !== 'EEXIST') throw e; }
 };
-const fail = (e) => { process.stderr.write(String(e.code || '') + ' ' + e.message + '\\n'); process.exitCode = 1; };
 const copyTo = process.argv[1];
 try {
   if (copyTo) {
@@ -55,6 +56,15 @@ export function fencedFilesSync(ops: FencedOp[]): boolean {
   const r = spawnSync(p.cmd, p.args, { env: p.env, input: input(ops), encoding: 'utf8', timeout: 60_000, windowsHide: true });
   if (r.error || r.status !== 0) throw failed('file work', r.stderr ?? '', r.status, r.error);
   return true;
+}
+
+/** A text file of the run's, read inside the fence when there is a launcher: a link there shows only what the run may read. Throws as readFileSync does. */
+export function fencedReadSync(file: string): string {
+  const p = launchedProgram(process.execPath, ['-e', READ_WORK, '--', file]);
+  if (!p) return fs.readFileSync(file, 'utf8');
+  const r = spawnSync(p.cmd, p.args, { env: p.env, encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  if (r.error || r.status !== 0) throw failed('a read', r.stderr ?? '', r.status, r.error);
+  return r.stdout;
 }
 
 function start(what: string, args: string[], stdin: 'pipe' | number, data?: string): Promise<boolean> {
