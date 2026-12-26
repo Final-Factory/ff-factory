@@ -59,6 +59,23 @@ test('testEnv: npm test and npm run test:coverage load the guard before any test
   for (const s of ['test', 'test:coverage']) assert.match(scripts[s], /^node --import \.\/scripts\/testEnv\.ts --test /, s);
 });
 
+test("w11577: Linux CI's unit-test step runs npm run test:coverage's command, the guard included", () => {
+  const scripts = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).scripts as Record<string, string>;
+  const yml = fs.readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const files = /files=\$\(node scripts\/test-shards\.ts --shard .*\}\} (.+)\)/.exec(yml)?.[1];
+  const step = / -- (node .*--experimental-test-coverage .*\$files) 2>&1/.exec(yml)?.[1];
+  assert.ok(files && step, 'the unit-test step of ci.yml reads differently: update this check with it');
+  // What CI adds on purpose: the types stripped once a shard (w11543), its reporters and the timeout (TEST_FLAGS), and
+  // the coverage as lcov for the coverage job.
+  const command = step
+    .replace(' --import ./scripts/stripCache.ts', '')
+    .replace(' $TEST_FLAGS', '')
+    .replace(' --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov"', '')
+    .replace('$files', files)
+    .replaceAll("'", '');
+  assert.equal(command, scripts['test:coverage']);
+});
+
 test('testEnv: a token planted in the parent environment is not visible inside the tests', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'testenv-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
