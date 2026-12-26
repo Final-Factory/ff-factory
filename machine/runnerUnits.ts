@@ -23,11 +23,14 @@
 //     and dotnet-diagnostic-<pid>-*-socket in /tmp (biscuit, 2026-11-25: 44 pairs), which .NET puts in TMPDIR or /tmp.
 //     A listener started before it (its /proc environ lacks that TMPDIR) is restarted once it is idle: no worker, not busy,
 //     not paused, not cooling down.
+// (e) w11602: every runner unit gets CPU_DROPIN, the same CPU share as a worker build; nothing is restarted for it
+//     (machine/runnerCpu.ts).
 // The units' names, labels and count are untouched: only the drop-ins are written, and only systemctl --user is run.
 import fs from 'node:fs';
 import path from 'node:path';
 import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
+import { CPU_DROPIN, CPU_DROPIN_NAME, NORMAL_CPU_WEIGHT, type RunnerCpuDeps, applyWeight } from './runnerCpu.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
 import { type HookEnv, type HookRestartMode, hookSeenText, startedBeforeEnv } from './hookRestart.ts';
 import { HEALS_PER_DAY, HEAL_WARN_TAIL, type HealMark, type RunnerHealMode, addMark, healKey, healVerdict } from './runnerHeal.ts';
@@ -110,6 +113,12 @@ export function runnerRootOf(text: string, exists: (p: string) => boolean = fs.e
   return root && exists(path.posix.join(root, '.runner')) ? root : undefined;
 }
 
+/** The CPUWeight a unit file sets, undefined when it sets none (w11602). */
+export function unitCpuWeight(text: string): number | undefined {
+  const v = unitValue(text, 'CPUWeight');
+  return v && /^\d+$/.test(v) ? Number(v) : undefined;
+}
+
 /** The runner units among the user unit files in `dir` (~/.config/systemd/user). */
 export function findRunnerUnits(dir: string, exists: (p: string) => boolean = fs.existsSync): RunnerUnit[] {
   let names: string[];
@@ -172,11 +181,14 @@ export function busySince(tail: string | undefined): number | undefined {
 export interface UnitShow {
   activeState: string;
   result: string;
+  /** Only when asked for (w11602). */
+  controlGroup?: string;
 }
 
-/** `systemctl --user show -p ActiveState -p Result <unit>`. */
+/** `systemctl --user show -p ActiveState -p Result [-p ControlGroup] <unit>`. */
 export function parseShow(out: string): UnitShow {
-  return { activeState: unitValue(out, 'ActiveState') ?? '', result: unitValue(out, 'Result') ?? '' };
+  const controlGroup = unitValue(out, 'ControlGroup');
+  return { activeState: unitValue(out, 'ActiveState') ?? '', result: unitValue(out, 'Result') ?? '', ...(controlGroup ? { controlGroup } : {}) };
 }
 
 export interface RunnerUnitsDeps {
@@ -208,6 +220,8 @@ export interface RunnerUnitsDeps {
    */
   readHeals?(): Record<string, HealMark[]> | undefined;
   writeHeals?(h: Record<string, HealMark[]>): void;
+  /** w11602: the runners' CPU share (machine/runnerCpu.ts); unset: left alone. */
+  cpu?: RunnerCpuDeps;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
   systemctl(args: string[]): Promise<string>;
   /** Free bytes on the volume holding `p`, undefined when it cannot be read. */
@@ -301,8 +315,8 @@ export class RunnerUnits {
    * census still shows it idle with no job worker (N1: the pass's census can be several restarts old). Anything else is said
    * once and the unit is left running as it is.
    */
-  private sayOnce(key: string, text: string) {
-    if (!this.said.has(key)) this.d.log(`runner units: ${text} (w5834)`);
+  private sayOnce(key: string, text: string, request = 'w5834') {
+    if (!this.said.has(key)) this.d.log(`runner units: ${text} (${request})`);
     this.said.add(key);
   }
 
@@ -418,6 +432,53 @@ export class RunnerUnits {
     return true;
   }
 
+  /** (e) w11602: whether the unit's CPU drop-in was written or removed, so systemd needs a reload. */
+  private cpuDropin(unit: string): boolean {
+    const cpu = this.d.cpu;
+    if (!cpu || cpu.mode() !== 'enforce' || this.d.readDropin(unit, CPU_DROPIN_NAME) === CPU_DROPIN) return false;
+    try {
+      this.d.writeDropin(unit, CPU_DROPIN, CPU_DROPIN_NAME);
+      this.d.log(`runner units: ${unit}: wrote ${CPU_DROPIN_NAME} (Nice=0, CPUWeight=${NORMAL_CPU_WEIGHT}: the same CPU share as a worker build; its nice from its next start) (w11602)`);
+      return true;
+    } catch (e) {
+      this.sayOnce(`${unit}/cpu-write`, `${unit}: could not write ${CPU_DROPIN_NAME}: ${(e as Error).message}`, 'w11602');
+      return false;
+    }
+  }
+
+  /** (e) w11602: a running unit's weight, set without a restart; "off" gives back the unit file's own once, then drops the drop-in. */
+  private async cpuWeight(unit: string): Promise<void> {
+    const cpu = this.d.cpu;
+    if (!cpu) return;
+    const mode = cpu.mode();
+    const has = this.d.readDropin(unit, CPU_DROPIN_NAME) !== undefined;
+    if (mode === 'warn') {
+      if (!has) this.sayOnce(`${unit}/cpu-warn`, `${unit}: would set Nice=0 and CPUWeight=${NORMAL_CPU_WEIGHT} (warn-only: daemon.json runnerCpuEqual)`, 'w11602');
+      return;
+    }
+    if (mode === 'off' && !has) return;
+    try {
+      const done = await applyWeight(
+        cpu,
+        {
+          unit,
+          systemctl: (a) => this.d.systemctl(a),
+          show: parseShow,
+          log: (t) => this.d.log(`runner units: ${unit}: ${t} (w11602)`),
+          sayOnce: (k, t) => this.sayOnce(`${unit}/${k}`, `${unit}: ${t}`, 'w11602'),
+        },
+        mode === 'off' ? (cpu.ownWeight(unit) ?? NORMAL_CPU_WEIGHT) : NORMAL_CPU_WEIGHT,
+      );
+      if (mode === 'off' && done) {
+        cpu.removeDropin(unit, CPU_DROPIN_NAME);
+        this.reloadOwed = true;
+        this.d.log(`runner units: ${unit}: removed ${CPU_DROPIN_NAME} (daemon.json runnerCpuEqual "off"): the unit's own CPU values again (w11602)`);
+      }
+    } catch (e) {
+      this.sayOnce(`${unit}/cpu-set`, `${unit}: could not set its CPU share (${(e as Error).message}): tried again each pass`, 'w11602');
+    }
+  }
+
   private async step() {
     const units = this.d.units();
     if (!units.length) return;
@@ -443,6 +504,7 @@ export class RunnerUnits {
           this.said.add(`${u.unit}/tmp`);
         }
       }
+      if (this.cpuDropin(u.unit)) wrote++;
       if (this.d.readDropin(u.unit) === DROPIN) continue;
       try {
         this.d.writeDropin(u.unit, DROPIN);
@@ -465,6 +527,7 @@ export class RunnerUnits {
         this.sayOnce('daemon-reload', `daemon-reload failed (${(e as Error).message}): retried each pass, the rest of this pass goes on`);
       }
     }
+    for (const u of units) await this.cpuWeight(u.unit);
     let census: RunnerCensus | undefined;
     for (const u of units) {
       if (this.cooling(u.unit)) continue;

@@ -9,7 +9,7 @@
 // scopes are kept at systemd's defaults (nice 0, weights 100) and nothing is lowered any more. What a tick still does: gives
 // a scope an earlier daemon lowered its weights back (its threads at nice 19 stay so until they end: raising needs
 // CAP_SYS_NICE), and logs both sides' levels when a CI job starts or ends. The runner units' own Nice=10 and CPUWeight=50
-// now leave a CI job the smaller share; changing them is lothsahn's call. What follows is how w5322 worked and why.
+// left a CI job the smaller share, so w11602 puts them at the same defaults (machine/runnerCpu.ts). What follows is how w5322 worked and why.
 //
 // The runner units stay as they are (w5322's brief: changing the runner service is lothsahn's call). FF Factory lowers its
 // own work below them instead. On Linux the daemon starts every agent host and editor in a systemd user scope of its own

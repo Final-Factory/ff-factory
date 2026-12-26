@@ -234,7 +234,8 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHeals } from './runnerUnits.ts';
+import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
@@ -551,6 +552,8 @@ export interface DaemonConfig {
   ciHookInstall?: 'off' | 'warn' | 'enforce';
   /** w7320: restart an idle macOS/Linux listener once after its .env names the ci-park hook (machine/hookRestart.ts); unset: enforce. */
   ciHookRestart?: 'off' | 'warn' | 'enforce';
+  /** w11602: Linux CI runners at the same CPU share as worker builds (machine/runnerCpu.ts); unset: enforce; "off" gives the units' own values back. */
+  runnerCpuEqual?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
    * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
@@ -3022,6 +3025,12 @@ export class Daemon {
       hookRestartMode: () => ciHookRestartMode(cfg, machineReal),
       hookEnv: (root) => offLoop('readHookEnv', root),
       startedAt: (pid) => linuxStartedAt(pid),
+      cpu: {
+        mode: () => runnerCpuModeOf(cfg, machineReal),
+        ownWeight: (unit) => unitCpuWeight(fs.readFileSync(path.join(userUnits, unit), 'utf8')),
+        removeDropin: (unit, name) => fs.rmSync(path.join(userUnits, `${unit}.d`, name), { force: true }),
+        cgroupWeight: linuxReads.cgroupWeight,
+      },
       ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
@@ -12741,6 +12750,12 @@ function procEnvValue(pid: number, key: string): string | null | undefined {
 function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof hookRestartMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return hookRestartMode(real, file ? file.ciHookRestart : cfg.configFile ? 'warn' : cfg.ciHookRestart);
+}
+
+/** w11602: daemon.json runnerCpuEqual, read at each look; unset: enforce; unreadable or broken: warn. */
+function runnerCpuModeOf(cfg: DaemonConfig, real: boolean): ReturnType<typeof runnerCpuMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return runnerCpuMode(real, file ? file.runnerCpuEqual : cfg.configFile ? 'warn' : cfg.runnerCpuEqual);
 }
 
 /** w7013: daemon.json runnerEnvHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */

@@ -81,6 +81,7 @@ export const FEATURE_KEYS = [
   'ciHookRefresh',
   'ciHookInstall',
   'ciHookRestart',
+  'runnerCpuEqual',
   'licenseClientHeal',
   'runnerEnvHeal',
   'runnerListenerHeal',
