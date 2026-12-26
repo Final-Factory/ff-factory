@@ -56,8 +56,15 @@ export const RELEASE_AFTER_MS = 30 * 60_000;
  */
 export const LIVE_HOLD_MS = 12 * 60 * 60_000;
 
-/** w11604: a new light folder's slot caches where the disk has no block clone (biscuit, 2026-12-26: 2.40 GB each), rounded up. */
-export const LIGHT_FOLDER_GB = 3;
+/**
+ * w11604, w11605: the free disk a new light folder needs. On Linux its slot caches link to the seed or clone its blocks: 151 MB
+ * measured on biscuit (ext4, 2026-12-26), and cargo unpacks about 0.6 GB more there once a worker builds. macOS clones blocks.
+ */
+export const LIGHT_FOLDER_GB = 1;
+/** On Windows, where only a Dev Drive clones blocks and the portal does not know the drive: a full copy (2.40 GB), rounded up. */
+export const LIGHT_FOLDER_COPY_GB = 3;
+export const lightFolderGB = (m: Pick<Machine, 'platform'>): number =>
+  m.platform === 'linux' || m.platform === 'darwin' ? LIGHT_FOLDER_GB : LIGHT_FOLDER_COPY_GB;
 /** w11604: how long a refused start holds new light folders back: the queue sends it again each minute, so one older than this waits for something else. */
 export const REFUSED_START_MS = 3 * 60_000;
 
@@ -2043,8 +2050,9 @@ export class PlaceAgain {
       return wait(`another agent is starting on ${m.id}, and folders are made one at a time`);
     }
     const disk = this.d.disk?.(info, m.id);
-    if (disk && disk.freeBytes < (disk.warnGB + LIGHT_FOLDER_GB) * 1024 ** 3)
-      return `waiting for disk space before its light agent folder is made: ${m.id} has ${(disk.freeBytes / 1024 ** 3).toFixed(1)} GB free, and a new folder needs ${LIGHT_FOLDER_GB} GB above its warning line of ${disk.warnGB} GB`;
+    const needGB = lightFolderGB(m);
+    if (disk && disk.freeBytes < (disk.warnGB + needGB) * 1024 ** 3)
+      return `waiting for disk space before its light agent folder is made: ${m.id} has ${(disk.freeBytes / 1024 ** 3).toFixed(1)} GB free, and a new folder needs ${needGB} GB above its warning line of ${disk.warnGB} GB`;
     return undefined;
   }
 

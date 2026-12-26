@@ -2589,7 +2589,8 @@ takes such work".
     portal cannot count the other portal's agents at all. So (`PlaceAgain.noNewLight`): a worker that waits in a folder made for
     this resume takes a place; folders are made one at a time, the next once the daemon took the last start; after a refusal
     none is made until that worker is in (3 minutes at most, renewed by each refusal); and the free disk must hold a folder
-    (`LIGHT_FOLDER_GB`, 3) above the computer's `disk_warn_gb`. The others stay in the send queue with the reason and no
+    (`lightFolderGB`: 1 GB on Linux and macOS since w11605 (`docs/worker-root.md` §4.4), 3 GB on Windows, where a drive that is
+    no Dev Drive still copies the caches in full) above the computer's `disk_warn_gb`. The others stay in the send queue with the reason and no
     folder. A worker whose own folder stands resumes in it and is asked none of this. The queue goes by the priority of the
     worker's work, the oldest message first within one; a bench ticket's holder still goes first. Tests:
     `server/w11604LiftHold.test.ts`, and "a lifted hold" in `server/twoPortals.test.ts` with real daemons on every OS.
