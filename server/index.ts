@@ -1029,6 +1029,8 @@ if (!cfg.cellMode) {
     const cell = projects.cellOf(project);
     const was = share();
     if (!was || !cell) return;
+    const unsafe = assignRefusal({ project, machine: mid, profile: was.profile ?? 'light', sharedSafe: machines.fullProfileShared(mid) });
+    if (unsafe) return console.warn(`w11546: ${mid} waits for its new credential for "${project}": ${unsafe}`);
     const { token, status } = await issueCredential(cell, mid, was.cap);
     if (!token) return console.warn(`w11546: ${mid} got no new credential for "${project}" (${status || 'unreachable'}): it asks again at its next hello`);
     if (!share()) return console.warn(`w11546: ${mid} no longer needs a credential for "${project}"; ${await revokeCredential(cell, mid)}`);
@@ -1039,7 +1041,11 @@ if (!cfg.cellMode) {
   };
   // w11546: a computer removed from the portal is nobody's, whatever enrols under its name later.
   machines.onRemoved = (mid) => {
-    if (projects.forget({ machine: mid }).length) console.log(`w11546: ${mid} was removed: it is no longer recorded as anyone's`);
+    try {
+      if (projects.forget({ machine: mid }).length) console.log(`w11546: ${mid} was removed: it is no longer recorded as anyone's`);
+    } catch (e) {
+      console.warn(`w11546: ${mid} was removed, but whose it was could not be cleared: ${(e as Error).message}`);
+    }
   };
   // w8913 S5a (§4.6): the hub's secret of each remote cell a machine runs, sent at each welcome of its daemon.
   machines.cellSecretsFor = (id) => projects.remoteOn(id).map((p) => ({ project: p.id, secret: cellSecret(secretsDirOf(configPath()), p.id) }));
@@ -2842,6 +2848,10 @@ const roomOn = (id: string, mid: string) => {
 };
 /** One change at a time of a project's share of a computer (w11546): assign, unassign, and what a hello sets off. */
 const shareTurns = new Turns();
+/** An owner's change never lines up behind another: a row of them would hold off the admin's disconnect. */
+function noOverlap(req: http.IncomingMessage, id: string, mid: string) {
+  if (!machineActor(req, id, mid).admin && shareTurns.busy(`${id} ${mid}`)) throw new HttpError(409, `another change of ${mid} for this project is still running: try again in a moment`);
+}
 /** A credential for `mid` from the project's cell, which ends the one before it. */
 async function issueCredential(cell: CellTarget, mid: string, cap: number): Promise<{ token?: string; status: number }> {
   const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
@@ -2869,7 +2879,7 @@ async function revokeCredential(cell: CellTarget, mid: string): Promise<string> 
 function ownerProblem(id: string, mid: string, want: { cap: number; reserve: number; profile: 'light' | 'full' }, was: ReturnType<typeof shareNow>): string | undefined {
   const claim = was?.lapsed ? undefined : was;
   const cell = projects.cellOf(id);
-  return (claim || !cell ? undefined : cellProblem(cell)) ?? profileProblem(id, want.profile, was) ?? takingProblem(roomOn(id, mid), mid, want, claim);
+  return (claim || !cell ? undefined : cellProblem(cell)) ?? profileProblem(id, want.profile, claim) ?? takingProblem(roomOn(id, mid), mid, want, claim);
 }
 function shareNow(id: string, mid: string) {
   const all = projects.list().find((p) => p.id === id)?.machines;
@@ -2944,6 +2954,7 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
   }
   const profile: 'light' | 'full' = body.profile === 'full' ? 'full' : 'light';
   // w11546: one change of this project on this computer at a time, in the order asked.
+  noOverlap(req, id, mid);
   return shareTurns.run(`${id} ${mid}`, async () => {
     // Whether the project, the login's rights and the room are as this needs, as they stand now: asked after each wait,
     // right before a change.
@@ -2980,17 +2991,21 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
       }
       throw new HttpError(409, why);
     }
-    const { token, status } = await issueCredential(cell, mid, cap);
-    if (!token) throw new HttpError(502, `the project's cell did not issue the machine a credential (${status || 'unreachable'})`);
-    // The new credential ended the one before it. When this change stops here, a share the computer runs on now must not be
-    // left without one: it is given the new one with the share it had, or marked to get one at its next hello.
+    // A new credential ends the one before it. When this change then stops, a share the computer runs on now must not be left
+    // without one: it is given the new one with the share it had, or gets one at its next hello. Marked before the cell is
+    // asked, since its answer can be lost after it made one; the record written at the end has no mark.
     const running = () => {
       const was = shareNow(id, mid);
       return was && !was.pendingAssign && !was.lapsed && projects.cellOf(id) ? was : undefined;
     };
+    if (running()) projects.markRenew(id, mid);
+    const { token, status } = await issueCredential(cell, mid, cap);
+    if (!token) {
+      console.log(`w11546: ${by} did not get machine ${mid} for "${id}": its cell did not issue a credential (${status || 'unreachable'})${running() ? '; the share it had gets a new one when the machine next connects' : ''}`);
+      throw new HttpError(502, `the project's cell did not issue the machine a credential (${status || 'unreachable'})`);
+    }
     const letGo = async (e: unknown): Promise<string> => {
       const kept = running();
-      if (kept) projects.markRenew(id, mid);
       const said = await revokeCredential(cell, mid);
       console.log(`w11546: ${by} did not get machine ${mid} for "${id}": ${(e as Error).message}; ${said}${kept ? '; the share it had gets a new credential when the machine next connects' : ''}`);
       return said;
@@ -3001,6 +3016,7 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
       const was = running();
       if (was && machines.isOnline(mid)) {
         machines.post(mid, { type: 'project_assign', project: id, cap: was.cap, reserve: was.reserve, token, ...(was.profile === 'full' ? { profile: 'full' as const } : {}) }, false);
+        projects.setMachine(id, mid, { cap: was.cap, reserve: was.reserve, ...(was.profile ? { profile: was.profile } : {}) });
         console.log(`w11546: ${by} did not change machine ${mid} in "${id}": ${(e as Error).message}; it keeps the share it had (cap ${was.cap}, reserve ${was.reserve}), with the new credential`);
         throw e;
       }
@@ -3034,6 +3050,7 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
   machineActor(req, id, mid);
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
   const proxy = cellProxy;
+  noOverlap(req, id, mid);
   // w11546: after a change of this project on this computer that is still running, or that one would record it again.
   return shareTurns.run(`${id} ${mid}`, async () => {
     const actor = machineActor(req, id, mid);
@@ -3064,6 +3081,8 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
       console.warn(`w11546: ${by} unassigned machine ${mid} from "${id}" but the hub could not record it: ${(e as Error).message}`);
       throw new HttpError(400, (e as Error).message);
     }
+    // Again, now that no record lists it: a computer that came back meanwhile was told by project_sync to keep it.
+    machines.post(mid, { type: 'project_unassign', project: id }, false);
     console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
     return { project: projectFor(actor, p), ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
   });

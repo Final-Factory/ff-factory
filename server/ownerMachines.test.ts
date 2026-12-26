@@ -143,7 +143,11 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
       if (req.url !== '/internal/machine-credential') return void res.writeHead(404).end('{}');
       const b = JSON.parse(body) as { action: string; machine: string };
       calls.push({ action: b.action, machine: b.machine });
-      await hold?.(b.action);
+      try {
+        await hold?.(b.action);
+      } catch {
+        return void res.destroy();
+      }
       res.writeHead(200).end(JSON.stringify(b.action === 'issue' ? { token: `tok-${calls.length}` } : {}));
     });
   });
@@ -345,11 +349,32 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   assert.deepEqual(machinesOf('wingman').shared, { cap: 1, reserve: 0 });
   assert.deepEqual(machinesOf('secretproj').shared, { cap: 5, reserve: 5 });
 
+  // So too for a project archived before shares were marked, and a full share the admin once gave is no claim to another.
+  const old = onDisk();
+  const w = old.projects.find((p) => p.id === 'wingman')! as { archived?: boolean; machines?: Record<string, unknown> };
+  w.archived = true;
+  w.machines = { ...w.machines, shared: { cap: 6, reserve: 6 }, pc: { cap: 1, reserve: 0, profile: 'full' } };
+  fs.writeFileSync(file, JSON.stringify(old));
+  assert.equal((await archive(false)).status, 200);
+  assert.match((await ask('sam', 'PUT', M('shared'), { cap: 6, reserve: 6 })).json.error, /at most 1/);
+  assert.match((await ask('sam', 'PUT', M('pc'), { cap: 6, reserve: 0, profile: 'full' })).json.error, /only the admin/);
+  assert.equal((await ask('ada', 'DELETE', M('pc'))).status, 200);
+
+  // The computer comes back while its disconnect waits for the cell: it is told again once no record lists it.
+  assert.equal((await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 })).status, 200);
+  fs.writeFileSync(offline, 'pc');
+  hold = async (a) => a === 'revoke' && fs.rmSync(offline);
+  assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 200);
+  hold = undefined;
+  assert.equal(lastTo('pc')?.type, 'project_unassign');
+
   // A disconnect asked for while a connect waits for the cell comes after it, and the other way round.
   let other: Promise<{ status: number }> | undefined;
   hold = async (a) => {
     if (a !== 'issue' || other) return;
-    other = ask('sam', 'DELETE', M('pc'));
+    other = Promise.resolve({ status: 0 });
+    assert.match((await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 })).json.error, /still running/, "an owner's never lines up");
+    other = ask('ada', 'DELETE', M('pc'));
     await settle();
   };
   assert.equal((await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 })).status, 200);
@@ -362,7 +387,7 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   other = undefined;
   hold = async (a) => {
     if (a !== 'revoke' || other) return;
-    other = ask('sam', 'PUT', M('pc'), { cap: 2, reserve: 0 });
+    other = ask('ada', 'PUT', M('pc'), { cap: 2, reserve: 0 });
     await settle();
   };
   assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 200);
@@ -384,6 +409,15 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
     assert.equal(lastTo('pc')?.type, 'project_unassign');
     assert.equal((await archive(false)).status, 200);
   }
+
+  // The cell's answer is lost: the share it had is marked for a new credential, and the next good change clears the mark.
+  assert.equal((await ask('ada', 'PUT', M('mac'), { cap: 1, reserve: 0 })).status, 200);
+  hold = async (a) => {
+    if (a === 'issue') throw new Error('lost');
+  };
+  assert.equal((await ask('sam', 'PUT', M('mac'), { cap: 2, reserve: 0 })).status, 502);
+  hold = undefined;
+  assert.deepEqual(machinesOf('wingman').mac, { cap: 1, reserve: 0, renew: true });
 
   // The computer drops off while the cell answers: the share it had stays, and its next hello brings it a new credential.
   assert.equal((await ask('ada', 'PUT', M('mac'), { cap: 1, reserve: 0 })).status, 200);

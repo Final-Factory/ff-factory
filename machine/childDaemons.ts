@@ -33,6 +33,8 @@ export const CHILDREN = {
   UP_RESET_MS: 10 * 60_000,
   /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
   STOP_KILL_MS: 30_000,
+  /** And one that ignored that is killed outright after this much more: its project's next change waits for its end (w11546). */
+  STOP_FORCE_MS: 10_000,
   /** A child's log past this size is moved to daemon.log.1 at its next start. */
   LOG_ROTATE_BYTES: 50 * 1024 * 1024,
 };
@@ -728,7 +730,14 @@ export class ChildDaemons {
     }
     clearTimeout(c.killTimer);
     c.killTimer = setTimeout(() => {
-      if (c.proc === proc) proc.kill();
+      if (c.proc !== proc) return;
+      proc.kill();
+      c.killTimer = setTimeout(() => {
+        if (c.proc !== proc) return;
+        this.d.log(`child daemons: project ${c.rec.project}'s daemon did not stop when asked: killed outright`);
+        proc.kill('SIGKILL');
+      }, CHILDREN.STOP_FORCE_MS);
+      c.killTimer.unref?.();
     }, CHILDREN.STOP_KILL_MS);
     c.killTimer.unref?.();
   }

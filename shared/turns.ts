@@ -19,6 +19,11 @@ export class Turns {
     return mine;
   }
 
+  /** Whether work for `key` is running or waiting. */
+  busy(key: string): boolean {
+    return this.last.has(key);
+  }
+
   /** The keys with work running or waiting. */
   keys(): string[] {
     return [...this.last.keys()];

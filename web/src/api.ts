@@ -181,7 +181,7 @@ export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: 
 export type OwnerMachinesMode = 'off' | 'own' | 'all';
 export type OwnerMachinesSetting = { mode: OwnerMachinesMode; owners: Record<string, string> };
 /** w11546: a computer as a project's owner sees it: theirs to use, what the project has there, and the room others leave. */
-export type ProjectComputer = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: true }; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
+export type ProjectComputer = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number; profile?: 'light' | 'full'; lapsed?: true; pendingAssign?: true }; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
 export type ProjectComputers = { on: boolean; profile?: 'light' | 'full'; machines: ProjectComputer[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */

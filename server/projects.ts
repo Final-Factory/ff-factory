@@ -280,11 +280,12 @@ export class Projects {
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
     const rec = { ...(records[i] as Record<string, unknown>) };
     if (patch.name !== undefined) rec.name = patch.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
-    if (patch.archived === true) {
-      rec.archived = true;
+    // Both ways: a project archived before the mark existed gets it when it comes back.
+    if (patch.archived !== undefined && (patch.archived || rec.archived)) {
       if (isObj(rec.machines)) rec.machines = Object.fromEntries(Object.entries(rec.machines).map(([m, share]) => [m, isObj(share) ? { ...share, lapsed: true } : share]));
     }
-    if (patch.archived === false) delete rec.archived;
+    if (patch.archived === true) rec.archived = true;
+    else if (patch.archived === false) delete rec.archived;
     if (patch.importLogins === true) rec.importLogins = true;
     else if (patch.importLogins === false) delete rec.importLogins;
     if (patch.pool === null) delete rec.pool;
@@ -354,7 +355,7 @@ export class Projects {
     const out: { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] = [];
     for (const p of this.list()) {
       const m = p.machines?.[machine];
-      if (p.builtIn || p.archived || !m?.pendingAssign) continue;
+      if (p.builtIn || p.archived || !m?.pendingAssign || m.lapsed) continue; // w11546: a lapsed one is assigned again by a person
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, profile: m.profile === 'full' ? 'full' : 'light' });
     }
     return out;

@@ -564,6 +564,28 @@ test('w11546: an unassign or a sync without the project, come while its assign s
   assert.equal(kids.active(), true, 'assigned after the sync');
 });
 
+test('w11546: a child that ignores being asked to stop is killed outright, so the next assign of its project runs', async (t) => {
+  shorten(t, { STOP_KILL_MS: 20, STOP_FORCE_MS: 20 });
+  const tmp = tmpDir('w11546-stuck-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const kills: (string | undefined)[] = [];
+  const spawn = () => {
+    const ev = new EventEmitter();
+    return { pid: 1, stdin: { end: () => undefined }, kill: (s?: string) => (kills.push(s), s === 'SIGKILL' && ev.emit('exit', null, s)), once: (n: string, f: (...a: unknown[]) => void) => ev.once(n, f) } as unknown as ChildProc;
+  };
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn, lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
+  t.after(() => kids.stopAll());
+  await kids.assign('wingman', 2, 1, 'tok-1');
+  void kids.unassign('wingman');
+  // The kill timers are unref'd: this keeps the test alive while they run.
+  const alive = setInterval(() => undefined, 10);
+  t.after(() => clearInterval(alive));
+  await kids.assign('wingman', 1, 0, 'tok-2');
+  assert.deepEqual(kills, [undefined, 'SIGKILL']);
+  assert.equal(kids.active(), true);
+});
+
 test("lockSecrets: the secrets folder is its owner's alone, and its owner can still write and remove it", async (t) => {
   const dir = path.join(tmpDir('w8913-secrets-', t), 'secrets');
   await lockSecrets(dir);

@@ -202,7 +202,8 @@ turns on a setting that lets a project's owner do it for their own project. It l
   decides what they run and whether they are fenced; a project with no GitHub login of its own may use the computer's. So
   a cell that is not on the hub (`cell.url`) gets its first share of a computer from the admin only. In mode `all` each
   project owner can run code on every enrolled computer: choose it only if every owner is trusted with that.
-- **One change at a time** for a project on a computer, on the hub and in its daemon, in the order asked. A change that
+- **One change at a time** for a project on a computer, on the hub and in its daemon, in the order asked. An
+  owner's is refused while another one runs, so a row of them never holds off the admin's disconnect. A change that
   fails after the cell made a new credential keeps the old share; `renew` marks one whose credential ended, and it gets a
   new one at the computer's next hello.
 - **Not covered:** agents of the hub itself (All projects) hold no recorded share, so nothing here keeps slots for them.
