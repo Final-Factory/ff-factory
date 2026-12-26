@@ -29,10 +29,10 @@ export interface SandboxWorkersDeps {
   places(): Place[];
   /** Why this portal does not know worker `id`, or undefined when it does. */
   stranger(id: string): string | undefined;
-  /** Where the sandbox has no note: the workers this daemon remembers there. */
-  remembered(sandbox: string): string[];
-  /** A process of an unknown worker that runs in the sandbox, in words. */
-  running(sandbox: string): string | undefined;
+  /** Where the sandbox has no note: the workers this daemon remembers there, and when each was last known to be (ms). */
+  remembered(sandbox: string): Map<string, number>;
+  /** A process of an unknown worker other than `but` that runs in the sandbox, in words. */
+  running(sandbox: string, but?: string): string | undefined;
   /** A process that names a path in the sandbox, in words, asked while an unknown worker is noted there. Throws when they cannot be read. */
   processIn(sandbox: string, dir: string): Promise<string | undefined>;
   /** The folder worker `id`'s agent host has or will have: its host.json says whether it runs. */
@@ -63,7 +63,25 @@ interface Note {
   host?: string;
   /** When its daemon last saw it running (ms). */
   at: number;
+  /** A look since found none of its files there, only commits or stashes that a delete would lose: whoever works there may go on. */
+  clean?: boolean;
 }
+
+function readNote(dir: string, worker: string): Note | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(noteFile(dir, worker), 'utf8')) as Note;
+  } catch {
+    return undefined;
+  }
+}
+
+const isEmpty = (dir: string) => {
+  try {
+    return !fs.readdirSync(dir).length;
+  } catch (e) {
+    return codeOf(e) === 'ENOENT';
+  }
+};
 
 function writeNote(file: string, note: Note): void {
   const tmp = `${file}.${process.pid}.tmp`;
@@ -72,12 +90,13 @@ function writeNote(file: string, note: Note): void {
 }
 
 /** Note `workers` at `dir`, whose notes are made in one step: a folder half written would say that nobody else was there. */
-export function writeWorkers(dir: string, workers: string[], note: Note = { at: 0 }): void {
+export function writeWorkers(dir: string, workers: string[], note: Note | ((worker: string) => Note) = { at: 0 }): void {
+  const of = (w: string) => (typeof note === 'function' ? note(w) : note);
   const to = notesDir(dir);
   if (!fs.existsSync(to)) {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     const made = fs.mkdtempSync(path.join(path.dirname(to), '.new-'));
-    for (const w of workers) fs.writeFileSync(path.join(made, `${encodeURIComponent(w)}.json`), JSON.stringify(note));
+    for (const w of workers) fs.writeFileSync(path.join(made, `${encodeURIComponent(w)}.json`), JSON.stringify(of(w)));
     try {
       return fs.renameSync(made, to);
     } catch (e) {
@@ -85,7 +104,7 @@ export function writeWorkers(dir: string, workers: string[], note: Note = { at: 
       if (!fs.existsSync(to)) throw e;
     }
   }
-  for (const w of workers) writeNote(noteFile(dir, w), note);
+  for (const w of workers) writeNote(noteFile(dir, w), of(w));
 }
 
 /** Unity's own folders at a project's top. What a worker saved into one goes at its top, so a data file there still counts. */
@@ -163,6 +182,8 @@ export class SandboxWorkers {
   private readonly looks = new Map<string, { at: number; who: string; why?: string }>();
   /** The sandboxes an operation of this daemon holds now, by their claim file, and how many hold each. */
   private readonly held = new Map<string, number>();
+  /** The sandboxes whose note could not be written, said once each. */
+  private readonly unwritten = new Set<string>();
   private looking?: Promise<void>;
 
   constructor(d: SandboxWorkersDeps) {
@@ -181,23 +202,27 @@ export class SandboxWorkers {
     return w === UNRECORDED || !!this.d.stranger(w);
   }
 
-  /** The unknown workers whose work may be in the sandbox, in words, or undefined when this portal knows everyone who was there. */
-  unknown(id: string): string | undefined {
+  /**
+   * The unknown workers whose files may be in the sandbox, in words, or undefined when this portal knows everyone who was there.
+   * `gone`: those too who left nothing but commits or stashes. `but`: a worker not to count, the one that asks.
+   */
+  unknown(id: string, gone = false, but?: string): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
     const noted = workersNoted(p.path);
-    const who = noted ?? this.d.remembered(id);
+    const all = noted ?? [...this.d.remembered(id).keys()];
+    const who = all.filter((w) => w !== but && (gone || !noted || !this.strange(w) || !readNote(p.path, w)?.clean));
     const strange = who.filter((w) => w !== UNRECORDED && this.strange(w)).sort();
     if (strange.length) return `worker ${strange.join(', ')}, which this computer's portal does not know`;
-    return who.includes(UNRECORDED) || (!noted && !who.length) ? 'a worker nobody has a record of' : undefined;
+    return who.includes(UNRECORDED) || (!noted && !all.length) ? 'a worker nobody has a record of' : undefined;
   }
 
   /** An unknown worker that runs in the sandbox now, in words: one this daemon sees, or one another daemon here noted. */
-  running(id: string): string | undefined {
-    const seen = this.d.running(id);
+  running(id: string, but?: string): string | undefined {
+    const seen = this.d.running(id, but);
     if (seen) return seen;
     const p = this.place(id);
-    const runs = p && workersNoted(p.path)?.find((w) => w !== UNRECORDED && this.strange(w) && this.notedRunning(p.path, w));
+    const runs = p && workersNoted(p.path)?.find((w) => w !== UNRECORDED && w !== but && this.strange(w) && this.notedRunning(p.path, w));
     return runs && `agent ${runs}, which this computer's portal does not know, runs there, or did minutes ago; it is left running (w11563)`;
   }
 
@@ -228,16 +253,17 @@ export class SandboxWorkers {
     const p = this.place(id);
     const running = this.running(id);
     if (running) return running;
-    const who = this.unknown(id);
+    const who = this.unknown(id, gone);
     if (!p || !who || p.light) return undefined;
     const since = this.now();
     const found = await this.found(id, p.path).catch((e: Error) => [`it could not be read (${e.message})`]);
     const only = found.length ? [] : await onlyIn(p.path, this.d.git).catch((e: Error) => [`it could not be read (${e.message})`]);
     const why = this.say(who, found);
-    this.told(id, { at: this.now(), who, ...(why ? { why } : {}) });
+    const files = this.unknown(id);
+    if (files) this.told(id, { at: this.now(), who: files, ...(why ? { why } : {}) });
     const began = this.running(id);
     if (began) return began;
-    if (!found.length && !only.length) this.settle(p.path, since);
+    if (!found.length) await this.alone(id, async () => this.settle(id, p.path, since, only.length > 0)).catch((e: Error) => this.d.log(`${p.path}: could not note that nothing of an unknown worker is left there: ${e.message}`));
     return why ?? (gone ? this.say(who, only) : undefined);
   }
 
@@ -253,16 +279,19 @@ export class SandboxWorkers {
       : undefined;
   }
 
-  /** Nothing of the unknown workers runs or is left at `dir`: forget them, but none that was noted again since the look began. */
-  private settle(dir: string, since: number): void {
-    try {
-      writeWorkers(dir, []);
-      for (const w of workersNoted(dir) ?? []) {
-        const file = noteFile(dir, w);
-        if (this.strange(w) && fs.statSync(file).mtimeMs < since - 2000) fs.rmSync(file, { force: true });
-      }
-    } catch (e) {
-      this.d.log(`${dir}: could not note that nothing of an unknown worker is left there: ${(e as Error).message}`);
+  /**
+   * Nothing of the unknown workers runs or is left at `dir`: forget them, but none that was noted again since the look began. `only`: they
+   * left commits or stashes, so they are kept in mind for a delete.
+   */
+  private settle(id: string, dir: string, since: number, only: boolean): void {
+    if (!workersNoted(dir)) {
+      return only ? this.note({ id, path: dir }, true) : writeWorkers(dir, []);
+    }
+    for (const w of workersNoted(dir)!) {
+      const file = noteFile(dir, w);
+      if (!this.strange(w) || fs.statSync(file).mtimeMs >= since - 2000) continue;
+      if (only) writeNote(file, { at: 0, ...readNote(dir, w), clean: true });
+      else fs.rmSync(file, { force: true });
     }
   }
 
@@ -289,33 +318,64 @@ export class SandboxWorkers {
     return this.looking;
   }
 
-  /** Why worker `session` may not start in the sandbox, by the last look at it. One that was there before may come back, unless an unknown worker runs there. */
+  /**
+   * Why worker `session` may not start in the sandbox, by the last look at it: an unknown worker runs there or may have left files there,
+   * though `session` was there before. Not where `session` was there last: what is there it had already. A light folder is looked at by no
+   * one, so there only an empty one passes.
+   */
   startRefusal(id: string, session: string): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
-    const before = (workersNoted(p.path) ?? this.d.remembered(id)).includes(session);
-    const why = this.claimedBy(p.path) ?? (before ? this.running(id) : this.kept(id));
+    const who = this.lastThere(p.path, session) ? undefined : this.unknown(id, false, session);
+    const left = who && (p.light ? (isEmpty(p.path) ? undefined : `it may hold work of ${who}`) : this.kept(id));
+    const why = this.claimedBy(p.path) ?? this.running(id, session) ?? left;
     return why && `sandbox ${id} is not free: ${why}`;
+  }
+
+  private lastThere(dir: string, session: string): boolean {
+    const mine = readNote(dir, session)?.at;
+    return mine !== undefined && workersNoted(dir)!.every((w) => w === session || !this.strange(w) || (readNote(dir, w)?.at ?? Infinity) < mine);
   }
 
   /**
    * Worker `session` runs in the sandbox now, or is about to start there. Called before anything else records it, so that a sandbox
-   * nobody has a record of is noted as that. Returns why it may not start after all: another daemon took the sandbox meanwhile.
+   * nobody has a record of is noted as that. Returns why it may not start after all: another daemon took the sandbox meanwhile, or would
+   * not learn of the worker.
    */
   ran(id: string, session: string): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
     const host = this.d.hostDir(session);
     try {
-      if (!workersNoted(p.path)) {
-        const who = this.d.remembered(id);
-        writeWorkers(p.path, who.length ? who : [UNRECORDED]);
-      }
+      this.note(p);
+      if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (this.strange(w) && w !== session) fs.rmSync(noteFile(p.path, w), { force: true });
       writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
+      this.unwritten.delete(id);
     } catch (e) {
-      this.d.log(`sandbox ${id}: could not note that worker ${session} runs there: ${(e as Error).message}`);
+      const why = `it could not be noted that worker ${session} runs there (${(e as Error).message}), so another daemon on this computer could take it (w11563)`;
+      if (!this.unwritten.has(id)) this.d.log(`sandbox ${id}: ${why}`);
+      this.unwritten.add(id);
+      return why;
     }
     return this.claimedBy(p.path);
+  }
+
+  private note(p: Place, clean?: boolean): void {
+    if (workersNoted(p.path)) return;
+    const who = this.d.remembered(p.id);
+    writeWorkers(p.path, who.size ? [...who.keys()] : [UNRECORDED], (w) => ({ at: who.get(w) ?? this.now(), ...(clean ? { clean } : {}) }));
+  }
+
+  /** Every sandbox without a note gets one, while this daemon's memory of who was there is still everyone: before another portal's workers come. */
+  noteAll(): void {
+    for (const p of this.d.places()) {
+      try {
+        if (fs.existsSync(p.path)) this.note(p);
+      } catch (e) {
+        if (!this.unwritten.has(p.id)) this.d.log(`sandbox ${p.id}: could not note who was there: ${(e as Error).message}`);
+        this.unwritten.add(p.id);
+      }
+    }
   }
 
   private claimedBy(dir: string): string | undefined {
@@ -357,15 +417,37 @@ export class SandboxWorkers {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     for (let n = 0; ; n++) {
       try {
-        return fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
+        const fd = fs.openSync(file, 'wx');
+        try {
+          fs.writeSync(fd, String(process.pid));
+        } catch (e) {
+          // On a full disk the empty file is there, and holds the sandbox for LIVE_MS: a delete that frees space may go on.
+          if (codeOf(e) !== 'ENOSPC') throw e;
+        } finally {
+          fs.closeSync(fd);
+        }
+        return;
       } catch (e) {
-        if (codeOf(e) === 'ENOSPC') return;
         if (codeOf(e) !== 'EEXIST') throw e;
         const by = this.claimedBy(dir);
         if (by || n) throw new Error(`sandbox ${id}: ${by ?? 'its claim file could not be replaced'}`);
-        fs.rmSync(file, { force: true });
+        this.dropStale(file);
       }
     }
+  }
+
+  /** A dead daemon's claim goes. Another daemon may have replaced it since it was read: a live one's is put back. */
+  private dropStale(file: string): void {
+    const aside = `${file}.${process.pid}.stale`;
+    try {
+      fs.renameSync(file, aside);
+    } catch (e) {
+      if (codeOf(e) === 'ENOENT') return;
+      throw e;
+    }
+    const pid = Number(fs.readFileSync(aside, 'utf8'));
+    if (pid && pid !== process.pid && this.d.alive(pid)) fs.renameSync(aside, file);
+    else fs.rmSync(aside, { force: true });
   }
 
   /** The sandbox at `dir` is new: nobody was there. */

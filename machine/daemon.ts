@@ -191,7 +191,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { SandboxWorkers, UNRECORDED } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -2408,6 +2408,7 @@ export class Daemon {
           return !!exe && (await runDaemonSccache((breakerFence ??= playerFenceFor()), exe, ['--stop-server'], at, { ms: 3000 })) !== undefined;
         },
         procs: async () => sccacheProcs(await pd.procs(), [daemonSccacheLayout(appDirOfConfig(cfg)).exe, sccacheLayout(root).exe], process.platform),
+        theirs: (slot) => this.slotStranger(root, slot),
         kill: (pid) => endPid(pid),
         sameRoot: (a, b) => samePathOn(a, b, process.platform),
         wait: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -3182,6 +3183,11 @@ export class Daemon {
           removing: (items, f) => asDaemonWrite(this.sharedWrites, this.cfg.root, items.map((i) => i.path), f),
           endStrays: async (strays) => {
             for (const st of strays) {
+              const stranger = this.hostStranger(path.basename(st.dir).replace(/^ffa-/i, '').replace(/(?:\.ffclean-\d+)+$/i, ''));
+              if (stranger) {
+                log(`clean-up: process ${st.pid} is left running: ${stranger} (w11563)`);
+                continue;
+              }
               log(`clean-up: ending process ${st.pid} of a stopped session (${st.why}): ${st.cmd.slice(0, 120)}`);
               await realHostProcs().killTree(st.pid).catch(() => undefined);
             }
@@ -3271,6 +3277,17 @@ export class Daemon {
     return this.timed?.busy() ? cleanupHoldFloorGB(this.currentPool()?.diskWarnGB) * 1024 ** 3 : undefined;
   }
 
+  /** Which of `pids` a worker of this portal started. One of a worker it does not know is left running (w11563). */
+  private endableBuilds(pids: number[], env: Map<number, ProcEnv>, platform: 'win32' | 'darwin' | 'linux'): Set<number> {
+    const workers = pids.flatMap((pid) => {
+      const e = env.get(pid);
+      return e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform) ? [{ pid, stranger: this.hostStranger(e.session) }] : [];
+    });
+    const left = workers.filter((w) => w.stranger);
+    if (left.length) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} left running: ${left[0].stranger} (w11563)`);
+    return new Set(workers.filter((w) => !w.stranger).map((w) => w.pid));
+  }
+
   /** w10337: a build that fills the drive from one ffu slot is ended, and the slot swept at its first gap (machine/slotGrowthStop.ts). */
   private makeSlotGrowthStop(): SlotGrowthStop | undefined {
     if (!this.cfg.root) return undefined;
@@ -3286,8 +3303,7 @@ export class Daemon {
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
-        const mine = (e: ProcEnv | undefined) => !!e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform);
-        return new Set(pids.filter((p) => mine(env.get(p))));
+        return this.endableBuilds(pids, env, platform);
       },
       born: async (pids) => new Map((await realInspect(process.platform as 'win32' | 'darwin' | 'linux')(pids).catch(() => [])).flatMap((f) => (f.startedAt === undefined ? [] : [[f.pid, f.startedAt] as const]))),
       end: (pid, same) => endPid(pid, undefined, same),
@@ -3897,7 +3913,7 @@ export class Daemon {
     // One whose requests are partly in another portal, and that runs here now, may switch and save its own sandbox.
     stranger: (id) => (this.entries.get(id)?.s.live && !this.strangers.has(id) ? undefined : this.hostStranger(id)),
     remembered: (sandbox) => this.rememberedIn(sandbox),
-    running: (sandbox) => this.strangerIn(sandbox),
+    running: (sandbox, but) => this.strangerIn(sandbox, but),
     processIn: (sandbox, dir) => this.processIn(sandbox, dir),
     hostDir: (id) => (this.hosted ? path.join(this.hostsRoot, id) : undefined),
     alive: pidAlive,
@@ -3915,20 +3931,28 @@ export class Daemon {
     return this.staleCtx && this.rootShared() ? { ...this.staleCtx, closed: [] } : this.staleCtx;
   }
 
-  /** w11563: the workers this daemon remembers in a sandbox that has no note of them. Where another daemon uses it too, that is not everyone. */
-  private rememberedIn(sandbox: string): string[] {
-    const placed = readPlacements(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE));
-    return [
-      ...new Set([
-        ...Object.keys(placed).filter((s) => placed[s][sandbox] !== undefined),
-        ...hostFolders(this.hostsRoot).filter((h) => hostPlace(h.dir)?.sandbox === sandbox).map((h) => h.sessionId),
-        ...[...this.entries].filter(([, e]) => e.spec?.sandbox === sandbox).map(([id]) => id),
-        ...(this.rootShared() ? [UNRECORDED] : []),
-      ]),
-    ];
+  /** w11563: ffu slot `id`, or any slot, is held by a worker this portal does not know, or by one nobody can say. */
+  private slotStranger(root: string, id?: string): boolean {
+    try {
+      return readSlotStateStrict(root).slots.some((s) => (!id || s.id === id) && !!s.holder && !!this.hostStranger(s.holder));
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
   }
 
-  /** w11563: a process that names a path in the sandbox, unless an agent of this daemon runs there (it is that agent's then). git's own looks do not count. */
+  /** w11563: the workers this daemon remembers in a sandbox that has no note of them. Where another daemon uses it too, that is not everyone. */
+  private rememberedIn(sandbox: string): Map<string, number> {
+    const placed = readPlacements(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE));
+    const who = new Map<string, number>();
+    const add = (id: string, at: number) => who.set(id, Math.max(at, who.get(id) ?? 0));
+    for (const id of Object.keys(placed)) if (placed[id][sandbox] !== undefined) add(id, placed[id][sandbox] * 1000);
+    for (const h of hostFolders(this.hostsRoot)) if (hostPlace(h.dir)?.sandbox === sandbox) add(h.sessionId, fs.statSync(h.dir, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+    for (const [id, e] of this.entries) if (e.spec?.sandbox === sandbox) add(id, 0);
+    if (this.rootShared()) add(UNRECORDED, Date.now());
+    return who;
+  }
+
+  /** w11563: a process that names a path in the sandbox or runs in it, unless an agent of this daemon runs there (it is that agent's then). git's own looks do not count. */
   private async processIn(sandbox: string, dir: string): Promise<string | undefined> {
     if (this.liveIn(sandbox)) return undefined;
     const flat = (x: string) => (process.platform === 'win32' ? x.replaceAll('\\', '/').toLowerCase() : x);
@@ -3938,8 +3962,15 @@ export class Daemon {
       return false;
     };
     const p = (await (this.freshProcs ?? this.procs)()).find((x) => x.pid !== process.pid && x.ppid !== process.pid && names(flat(x.cmd)) && !/^"?([^"]*[\\/])?git(\.exe)?"? -C /i.test(x.cmd));
-    return p && `a program there still runs (pid ${p.pid})`;
+    if (p) return `a program there still runs (pid ${p.pid})`;
+    const places = await this.procPlaces();
+    if (!places) throw new Error('where the running processes run from could not be read');
+    const real = await fs.promises.realpath(dir).catch(() => dir);
+    const in_ = places.find((x) => x.pid !== process.pid && [x.cwd, x.exe].some((f) => f && (pathIn(f, dir) || pathIn(f, real))));
+    return in_ && `a program there still runs (pid ${in_.pid})`;
   }
+
+  private procPlaces = procPlaces;
 
   private revokesResumed = false;
 
@@ -3956,6 +3987,7 @@ export class Daemon {
 
   /** w11563: every worker that runs here is noted again in its sandbox, so another daemon knows that it still runs. */
   private noteWorkers(): void {
+    if (this.welcomed && this.gameOwner()) this.workersOf.noteAll();
     for (const [id, e] of this.entries) if (e.s.live && e.spec?.sandbox) this.workersOf.ran(e.spec.sandbox, id);
   }
 
@@ -3968,8 +4000,8 @@ export class Daemon {
   }
 
   /** w11563: a worker this portal does not know whose program runs in the sandbox, in words. */
-  private strangerIn(sandbox: string): string | undefined {
-    const l = this.lingeringHosts().find((h) => h.sandbox === sandbox && this.hostStranger(h.sessionId));
+  private strangerIn(sandbox: string, but?: string): string | undefined {
+    const l = this.lingeringHosts().find((h) => h.sandbox === sandbox && h.sessionId !== but && this.hostStranger(h.sessionId));
     return l && `agent ${l.sessionId}, which this computer's portal does not know, runs there (pid ${l.pid}); it is left running (w11563)`;
   }
 
@@ -10429,7 +10461,7 @@ export class Daemon {
       case 'bench_revoke':
         // w3715: a worker's idle background work holds the bench lock; give its ticket back, and end its helper if it will not
         if (!this.cfg.root) log(`bench revoke ${msg.ticket}: no worker root here`);
-        else revokeTicket(this.cfg.root, msg, { log: (line) => log(line) });
+        else revokeTicket(this.cfg.root, msg, { log: (line) => log(line) }, (session) => this.hostStranger(session));
         return;
       case 'timed_run_cancel':
         // w2218: the portal no longer waits for this run; its ticket goes back with it
@@ -10931,9 +10963,10 @@ export class Daemon {
         return;
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
+        if (msg.split) this.partKnown.add(msg.sessionId);
         const known = this.portalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         this.strangers.delete(msg.sessionId);
-        this.removedHere.add(msg.sessionId);
+        if (!this.partKnown.has(msg.sessionId)) this.removedHere.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
         e?.s.stop();
         e?.s.dispose?.();
         this.entries.delete(msg.sessionId);

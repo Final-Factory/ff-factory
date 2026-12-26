@@ -652,7 +652,7 @@ export class RemoteSession implements SessionHandle {
 
   dispose() {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -3613,6 +3613,11 @@ export class MachineManager {
 
   touch(s: RemoteSession) {
     this.store.putSession(s.info);
+  }
+
+  /** w11563: some of the worker's requests are in another portal. */
+  isSplit(info: SessionInfo): boolean {
+    return !!this.store.split?.(info);
   }
 
   forget(s: RemoteSession) {

@@ -17,6 +17,7 @@ import { neverDelete, type CleanupGuard } from './cleanup.ts';
 import { judgeSandbox, type CleanupFacts } from './cleanupFolders.ts';
 import { MachineManager } from './machines.ts';
 import { lingeringLine } from './agents.ts';
+import { readSlotsOrNone } from '../machine/ffuSlots.ts';
 import { removeTree } from './renameAway.ts';
 import type { Machine } from '../shared/types.ts';
 
@@ -69,6 +70,11 @@ interface Inner {
   cfg: { sharedRoot?: boolean };
   procs(): Promise<{ pid: number; ppid: number; cmd: string }[]>;
   freshProcs?: unknown;
+  procPlaces(): Promise<{ pid: number; cwd?: string; exe?: string }[] | undefined>;
+  noteWorkers(): void;
+  gameOwner(): boolean;
+  slotStranger(root: string, id?: string): boolean;
+  endableBuilds(pids: number[], env: Map<number, object>, platform: string): Set<number>;
   staleCtx: { at: string; open: string[]; closed: string[] };
   cleanupGuard(): CleanupGuard;
   cleanupFacts(): CleanupFacts;
@@ -98,6 +104,7 @@ function daemon(t: TestContext, root: string, dir: string) {
   const sent: Sent[] = [];
   i.procs = async () => [];
   i.freshProcs = undefined;
+  i.procPlaces = async () => [];
   i.pool.list = () => [{ id: 'slot1', path: dir, status: 'ready', unity: { state: 'stopped' } }];
   i.pool.remove = async () => (did.push('remove'), 'removed');
   i.pool.switch = async () => (did.push('switch'), { from: 'a', to: 'b' });
@@ -482,4 +489,124 @@ test('w11563: a submodule with files in it, and a file git was told not to look 
   fs.writeFileSync(path.join(dir, 'sub', 'work.txt'), 'x');
   git(dir, 'update-index', '--skip-worktree', '.gitignore');
   assert.deepEqual((await unsavedIn(dir)).sort(), ['.gitignore (git ignores changes to it)', 'sub (a submodule)']);
+});
+
+test('w11563: a worker that was in a sandbox before may not come back over what an unknown worker left there since; the one that was there last may', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  fs.writeFileSync(path.join(dir, 'Notes.md'), 'x');
+  writeWorkers(dir, [KNOWN], { at: 1000 });
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  writeWorkers(dir, [OTHER], { at: 2000 });
+  assert.match(i.workersOf.startRefusal('slot1', KNOWN) ?? '', new RegExp(OTHER));
+  writeWorkers(dir, [KNOWN], { at: 3000 });
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+});
+
+test('w11563: once only an unknown worker\'s commits or stashes are left, others may work there, and a delete still keeps them', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  fs.utimesSync(path.join(root, 'sandboxes', '.ff-workers', 'slot1', `${OTHER}.json`), new Date(0), new Date(0));
+  fs.appendFileSync(path.join(dir, '.gitignore'), 'x\n');
+  git(dir, 'stash', '-q');
+  await i.workersOf.look();
+  i.workersOf.ran('slot1', KNOWN);
+  fs.writeFileSync(path.join(dir, 'Mine.md'), 'x');
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true, 'its own files are its own to switch with');
+  fs.rmSync(path.join(dir, 'Mine.md'));
+  assert.match((await ask({ type: 'sandbox', op: 'delete' })).text ?? '', new RegExp(`${OTHER}.*stash`));
+  assert.deepEqual(did, ['switch']);
+  i.workersOf.ran('slot1', OTHER);
+  assert.match(i.unknownWork('slot1') ?? '', new RegExp(OTHER), 'it came back: its files count again');
+});
+
+test('w11563: every sandbox is noted while this portal is alone on the computer, with whom the daemon remembers', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  i.gameOwner = () => true;
+  fs.writeFileSync(path.join(root, 'daemon', 'move-rescue-placements.json'), JSON.stringify({ [KNOWN]: { slot1: 1_700_000_000 } }));
+  i.noteWorkers();
+  assert.deepEqual(workersNoted(dir), [KNOWN]);
+  i.cfg.sharedRoot = true;
+  assert.equal(i.unknownWork('slot1'), undefined, 'so when another portal\'s workers come, it is still known who was there');
+});
+
+test('w11563: a program that runs in the sandbox without naming it keeps it, and so does a list of programs that cannot be read', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  for (const at of [{ cwd: path.join(dir, 'Assets') }, { exe: path.join(dir, 'Builds', 'game') }]) {
+    i.procPlaces = async () => [{ pid: 7, ...at }];
+    assert.match((await ask({ type: 'sandbox', op: 'delete' })).text ?? '', /still runs \(pid 7\)/);
+  }
+  i.procPlaces = async () => undefined;
+  assert.match((await ask({ type: 'sandbox', op: 'delete' })).text ?? '', /could not be read/);
+  assert.deepEqual(did, []);
+  i.procPlaces = async () => [{ pid: 7, cwd: `${dir}0` }];
+  assert.equal((await ask({ type: 'sandbox', op: 'delete' })).ok, true, 'the control');
+});
+
+test('w11563: a start whose note cannot be written is refused: another daemon could take the sandbox under it', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  assert.equal(i.workersOf.ran('slot1', KNOWN), undefined, 'the control');
+  fs.rmSync(path.join(root, 'sandboxes', '.ff-workers'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'sandboxes', '.ff-workers'), 'x');
+  assert.match(i.workersOf.ran('slot1', KNOWN) ?? '', /could not be noted/);
+});
+
+test('w11563: no worker starts in a light folder that holds something of an unknown worker', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const at = path.join(root, 'agent-work', 'agent1');
+  fs.mkdirSync(at, { recursive: true });
+  i.light.list = () => [{ id: 'agent1', path: at }];
+  writeWorkers(at, [OTHER]);
+  assert.equal(i.workersOf.startRefusal('agent1', KNOWN), undefined, 'the control: it is empty');
+  fs.writeFileSync(path.join(at, 'x'), 'x');
+  assert.match(i.workersOf.startRefusal('agent1', KNOWN) ?? '', new RegExp(OTHER));
+  fs.rmSync(path.join(at, 'x'));
+  i.workersOf.ran('agent1', KNOWN);
+  assert.deepEqual(workersNoted(at), [KNOWN], 'and what comes after is the new worker\'s');
+});
+
+test('w11563: a worker removed here that has requests in the other portal is not this portal\'s to end afterwards', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  i.portalSessions = new Set([KNOWN, OTHER, 'a04b9811']);
+  i.onMessage({ type: 'remove', sessionId: KNOWN });
+  assert.equal(i.hostStranger(KNOWN), undefined, 'the control');
+  i.onMessage({ type: 'remove', sessionId: OTHER, split: true });
+  assert.match(i.hostStranger(OTHER) ?? '', /./);
+  i.onMessage({ type: 'welcome', machineId: 'box', maxSessions: 1, sessions: [], partKnown: ['a04b9811'] });
+  i.onMessage({ type: 'remove', sessionId: 'a04b9811' });
+  assert.match(i.hostStranger('a04b9811') ?? '', /./);
+});
+
+test('w11563: a build that fills the disk is ended only when a worker of this portal started it', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const env = new Map([[1, { session: KNOWN, root }], [2, { session: OTHER, root }]]);
+  assert.deepEqual([...i.endableBuilds([1, 2, 3], env, process.platform)], [1]);
+});
+
+test('w11563: an ffu slot is an unknown worker\'s by its holder; a slot list that cannot be read is nobody\'s to give away', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  assert.equal(i.slotStranger(root), false);
+  assert.deepEqual(readSlotsOrNone(root), { slots: [] });
+  const file = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ slots: [{ id: 'slot1', holder: KNOWN }, { id: 'slot2', holder: OTHER }, { id: 'slot3' }] }));
+  assert.deepEqual([i.slotStranger(root), i.slotStranger(root, 'slot1'), i.slotStranger(root, 'slot2'), i.slotStranger(root, 'slot3')], [true, false, true, false]);
+  fs.writeFileSync(file, '{"slots": [{"id": "sl');
+  assert.equal(i.slotStranger(root), true);
+  assert.throws(() => readSlotsOrNone(root), /could not be read/);
 });

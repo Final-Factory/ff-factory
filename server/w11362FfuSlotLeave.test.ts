@@ -47,6 +47,8 @@ test('w11362: ffu-slot leave and daemon auto-dequeue drop waiters whose wait cha
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 2)), 4);
   const blockedOnCi: Owners = { ...awake, cccc3333: own('blocked') };
   assert.equal(leftSlotLine(as('dddd4444', 2, blockedOnCi).facts, 'cccc3333', NOW + 2 * MIN), true);
+  const { facts } = as('dddd4444', 2, { ...awake, cccc3333: own('blocked') });
+  assert.equal(leftSlotLine({ ...facts!, known: ['dddd4444'] }, 'cccc3333', NOW + 2 * MIN), false, 'w11563: a worker this portal does not know keeps its place');
   // Now dddd4444 takes the slot right away!
   assert.equal(ffuSlotMain(['take'], as('dddd4444', 2, blockedOnCi)), 0);
 

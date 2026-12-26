@@ -375,7 +375,9 @@ export type ToDaemon =
   /** sessionId: whose image, so its own temp folder counts too (older daemons ignore it). */
   | { type: 'fs'; id: string; op: 'read'; path: string; sessionId?: string }
   | { type: 'fs'; id: string; op: 'list'; dirs?: string[] }
-  | { type: 'stop' | 'remove'; sessionId: string }
+  | { type: 'stop'; sessionId: string }
+  /** `split` (w11563, no bump): some of its requests are in another portal, so what it left there is not ended. */
+  | { type: 'remove'; sessionId: string; split?: boolean }
   /** Interrupt an agent's turn; with an id, answered by interrupt_result (w3673: a daemon before it answers nothing). */
   | { type: 'interrupt'; sessionId: string; id?: string }
   /**

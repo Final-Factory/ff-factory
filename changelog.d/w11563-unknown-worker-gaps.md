@@ -7,3 +7,5 @@
   builds, test runs, editors and players running. A worker that was removed, restored and then moved to another portal is not stopped.
   A worker another daemon on the computer runs is seen by its note, so nothing in its sandbox is stopped or deleted. The clean-up passes
   delete nothing in a kept sandbox, and where two portals share the worker root a closed request's number no longer marks folders as done.
+  Nor does anything else end or take over its work: the stop of a build that fills the disk, taking back an idle worker's bench turn,
+  stopping compile cache servers for a pause, or the slot line. A slot list that cannot be read no longer reads as "all slots free".

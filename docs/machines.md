@@ -1914,10 +1914,17 @@ daemon's portal does not know, or nobody has a record of who was there:
 - When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an open Unity project,
   an uncommitted, untracked or ignored file Unity does not make again, or a commit on no branch keeps the sandbox (`kept`, shown as
   "not free: ..."); a delete also stops at a stash and at a commit on no remote. What cannot be read counts as unsaved.
-- With nothing left there, the sandbox is free and the unknown worker's file goes.
+- With nothing left there, the sandbox is free and the unknown worker's file goes. With only a stash or pushed-nowhere commits left, the
+  file is marked `clean`: others may work there, and a delete still keeps it.
+
+A worker that was in the sandbox last may always come back to it. A light folder is not looked at with git, so while it holds anything of
+an unknown worker, no other worker starts there. Sandboxes without a note get one as soon as the daemon is linked, from its own memory of
+who was there. A start whose note cannot be written (a full disk) is refused.
 
 To free a kept one, commit and push the work or move it out of the sandbox. The clean-up deletes nothing in a kept sandbox, its Library
-caches are not trimmed and its editor is not restarted. A computer pause leaves unknown workers' programs running. With a shared worker
+caches are not trimmed and its editor is not restarted. A computer pause leaves unknown workers' programs running, the compile cache
+servers of their ffu slots too; the stop of a build that fills the disk and the stop of an idle bench holder leave them alone as well, and
+such a worker keeps its place in the slot line. With a shared worker
 root (`sharedRoot`), a request number this portal has closed is no reason to delete a folder: the other portal may use the same number.
 A daemon that changes a sandbox holds `.ff-workers/<name>.claim` meanwhile, so another one starts nobody there.
 

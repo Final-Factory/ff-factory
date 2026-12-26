@@ -1571,7 +1571,7 @@ export class LightFolders {
     await stillListed();
     await unchanged();
     const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
-    if (!places && o.retire) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
+    if (!places && (o.retire || over)) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);
     if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
