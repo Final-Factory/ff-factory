@@ -139,17 +139,17 @@ test('w10985: one line for each worker, and one that just finished never takes t
 });
 
 /** The daemon's own methods on a planted install, without its constructor: nothing of this computer is started or read. */
-function bareDaemon(root: string) {
+function bareDaemon(root: string, known: string[]) {
   const lines: string[] = [];
   const d = Object.create(Daemon.prototype) as Record<string, unknown>;
-  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), hostSessions: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
+  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), portalSessions: new Set(known), partKnown: new Set(), hostSessions: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
   for (const [k, value] of Object.entries(fields)) Object.defineProperty(d, k, { value, writable: true });
   return { lines, d: d as unknown as { noteNotRemoved(i: { path: string; why: string }[]): void; noteFfuBusy(p: object): object; resumable: Set<string> } };
 }
 
 test('w10985: a closed worker\'s whole folder that could not be deleted is logged by its pass, after any number of others', async (t) => {
   const w = world(t);
-  const { lines, d } = bareDaemon(w.root);
+  const { lines, d } = bareDaemon(w.root, [path.basename(w.session).slice(4)]);
   const tmp = path.join(w.root, 'tmp');
   const others = Array.from({ length: 60 }, (_, i) => path.join(tmp, `other${i}.ffclean-1`));
   for (const o of others) fs.mkdirSync(o);
@@ -194,7 +194,7 @@ test('w10985: a folder dropped because a low-disk rule judges something in it is
 
 test('w10985: the daemon says why an old folder is not judged, and says nothing of one that is judged closed', (t) => {
   const w = world(t);
-  const { lines, d } = bareDaemon(w.root);
+  const { lines, d } = bareDaemon(w.root, [path.basename(w.session).slice(4)]);
   const old = Date.now() / 1000 - 10 * 86_400;
   // A host folder with nothing in it for ten days: the worker is judged closed, so "not judged closed" would be false.
   const host = path.join(w.root, 'daemon', 'hosts', path.basename(w.session).slice(4));

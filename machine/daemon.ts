@@ -3979,13 +3979,13 @@ export class Daemon {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
+    if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
     if (!this.portalKnows(id)) return unknownWorkerWhy(id);
     if (this.owners[id]) return 'it is on a request that is not closed';
     if (this.resumable.has(id)) return 'a request still waits for it';
     if (this.wakes.has(id)) return 'it has a check-in set';
     if (this.mayReturn.has(id)) return 'it may be started again (a queued message, a standing agent, a cut-off turn or a build that paused it)';
     const host = path.join(this.hostsRoot, id);
-    if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
     if (this.hosted && fs.existsSync(host) && hostLook(host) !== 'gone') return 'its agent host may still run';
     return undefined;
   }
