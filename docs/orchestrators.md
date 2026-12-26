@@ -3912,7 +3912,7 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 | `[heartbeat]` | each person's own orchestrator, with that person's busy workers, when they turned it on |
 | `[timer <id> "<title>"]` | the orchestrator that set the timer ([Timers](#timers)): after its current turn, coalesced |
 | `[person message]` | the recipient's own orchestrator (message_person), and a notification to the recipient alone |
-| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for an obvious bug), gathered a minute at a time ([intake.md](intake.md)) |
+| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for a crash, a hang or a desync), gathered a minute at a time ([intake.md](intake.md)) |
 | `[intake question]` | the reviewers' own orchestrators, when a worker on an intake request stops at a design decision |
 | `[needs you] wNNN "title"` | the own orchestrator of each person a request waits on: the dispatcher's question, a worker's `waiting_on_person`, or a worker report whose "still open" line names a person; once per question ([Questions for a person](#questions-for-a-person-needs-you-w1378)) |
 | `[needs you] digest` | the same, for the waits open when w1378 shipped (or begun while the portal was down): one message per person, once, 3 minutes after a start |

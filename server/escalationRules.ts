@@ -3,7 +3,7 @@
 // FFBox's host posts it to POST /api/intake/ffbox with a key scoped to that endpoint alone. This is the check of that
 // body and what it becomes in the ledger. Pure: server/intake.ts files it.
 import { z } from 'zod';
-import { classifyBug, cleanBlock, cleanLine, quoteUntrusted } from './intakeRules.ts';
+import { classifyBug, cleanBlock, cleanLine, gameStop, quoteUntrusted, stopWaits } from './intakeRules.ts';
 import { DiagnosisSchema, type Diagnosis } from './diagnosisRules.ts';
 import { HandoffSchema, type Handoff } from './reportRules.ts';
 import { MAX_ATTACHMENTS } from '../shared/attachments.ts';
@@ -73,6 +73,20 @@ export function escalationTriage(e: Escalation): WorkTriage {
   if (e.kind !== 'bug') return { class: 'needs-human', reason: `needs a human: a ${e.kind === 'design' ? 'design decision' : 'developer decision'} Max escalated (Max's call: ${max})` };
   const t = classifyBug({ title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000), version: e.version });
   return { class: t.class, reason: `${t.reason} (Max's call: ${max})` };
+}
+
+/**
+ * The triage of a bug Max passes on from a thread when the player's words say the game crashed, hung or desynced (w11574):
+ * worked at once under that policy and its daily cap. Undefined for every other escalation, and for a report a person
+ * reads first (stopWaits): escalationTriage decides those.
+ */
+export function escalationStop(e: Escalation): { triage: WorkTriage; policy: 'crash' | 'desync' } | undefined {
+  if (e.kind !== 'bug') return undefined;
+  const words = { title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000) };
+  const stop = stopWaits(words) ? undefined : gameStop(words);
+  if (!stop) return undefined;
+  const policy = stop === 'a desync' ? 'desync' : 'crash';
+  return { policy, triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, passed on by Max: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
 }
 
 export function escalationTitle(e: Escalation): string {

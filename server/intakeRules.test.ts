@@ -9,6 +9,7 @@ import {
   bundleVersionOf,
   capProblem,
   classifyBug,
+  gameStop,
   triageOf,
   cleanBlock,
   ffboxReviewFrom,
@@ -235,6 +236,48 @@ test('FFBox: an idle conversation with an unreviewed ffbox/* branch becomes a re
   assert.equal(ffboxReviewFrom(conv({ branch: 'ffbox/x', pr: { number: 3, state: 'merged' } }), on), undefined, 'already merged');
   assert.equal(ffboxReviewFrom(conv({ branch: 'feature/x' }), on), undefined, 'not an FFBox branch');
   assert.equal(ffboxReviewFrom(conv({ branch: 'ffbox/x' }), { branches: false, diagnoses: true }), undefined);
+});
+
+test('w11574: a crash, a hang and a desync stop the game; a hitch, a slowdown, a crashed ship and other bugs do not', () => {
+  const stop = (title: string, text = '') => gameStop({ title, text });
+  const is = (want: string | undefined, cases: [string, string?][]) => {
+    for (const [title, text] of cases) assert.equal(stop(title, text), want, `${title} / ${text ?? ''}`);
+  };
+  is('a crash', [
+    ['Crash when docking'],
+    ['Map', 'My game crashed twice today.'],
+    ['Help', "It won’t stop crashing"],
+    ['Help', "It doesn't always crash, but often"],
+    ['CTD on load'],
+    ['Save', 'The game closes to desktop when I save'],
+    ['Lag', 'It stutters for a few seconds and then crashes with no error'],
+  ]);
+  is('a hang', [
+    ['Freeze when opening the map'],
+    ['Game freezes'],
+    ['Map', 'the game completely froze'],
+    ['Map', 'Opening it hangs the whole game.'],
+    ['Loading', 'Stuck on the loading screen since the update'],
+    ['Inserters', 'When I place one it freezes and I have to restart the game'],
+    ['Client not responding'],
+    ['Lag', 'It lagged for a few seconds, then the game froze and never recovered'],
+  ]);
+  is('a desync', [['Desync in co-op'], ['Multiplayer', 'the clients got out of sync'], ['MP', 'de-synced after an hour']]);
+  is(undefined, [
+    ['Mining T2 missing', 'The upgrade is missing'],
+    ['Slow', 'The game is slow and laggy on big stations'],
+    ['Freezes on autosave', 'The game freezes for two seconds every autosave'],
+    ['Micro freezes'],
+    ['Stutter', 'game hangs for a moment when building'],
+    ['Wreck', 'A crashed ship has no loot'],
+    ['Pathing', 'Freighters crash into the station'],
+    ['Inserter', 'My inserter freezes with an item in hand'],
+    ['Belts', "They stop. The game doesn't crash, no crash log, never desyncs"],
+    ['Sound', 'the audio is out of sync with the animation'],
+    ['Hanging lamps are too dark'],
+    ['Freeze ray', 'does no damage'],
+    ['Something is odd', 'weird after a while'],
+  ]);
 });
 
 test('triage: an obvious bug names a clear defect and a version and asks for nothing; anything else needs a human', () => {

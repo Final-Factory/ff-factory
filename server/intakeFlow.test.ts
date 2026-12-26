@@ -777,8 +777,8 @@ test('escalations from Max: off by default; checked against the ledger and filed
   assert.deepEqual(intake.onEscalation({ ...ESCALATION, ref: 'conv-501-turn-1', conversation: '501', threadId: '1554888928090263999', url: 'https://discord.com/channels/530867164866150410/1554888928090263999' }), { status: 'done', workId: person.id, version: '0.50.0.51' });
 });
 
-test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambiguous, suggestion, money and self-approving reports wait; the cap holds', async (t) => {
-  const { intake, work, heard, dispatcher } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 20, autoApprove: { enabled: true, maxPerDay: 2 } } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
+test('w299, w11574: a player\'s clear crash is approved and reaches the dispatcher; ambiguous, suggestion, money and self-approving reports wait; the cap holds', async (t) => {
+  const { intake, work, heard, dispatcher } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 20, crash: { maxPerDay: 2 }, autoApprove: { enabled: true, maxPerDay: 1 } } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
   const CLEAR = 'The game crashes to desktop every time I dock a freighter at the station, on 0.50.0.69. Steps: build a dock, send a freighter.';
   let n = 0;
   const report = (text: string, title = 'Docking a freighter') => {
@@ -828,7 +828,7 @@ test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambigu
 
   // A player's bug report FFBox files as a request: triaged by its words too.
   const r = intake.onRequest({ type: 'request', ref: 'r-clear', kind: 'dev', title: 'Freighter dock crash', brief: CLEAR, opener: 'player', conversation: '801' })!;
-  assert.equal(r.status, 'pending_approval', 'past the cap it waits, an obvious bug');
+  assert.equal(r.status, 'new', 'its own rule and count');
   assert.equal(work().find((w) => w.id === r.workId)!.triage?.class, 'obvious-bug');
   const vague = intake.onRequest({ type: 'request', ref: 'r-vague', kind: 'dev', title: 'Belts', brief: 'belts are weird', opener: 'player', conversation: '802' })!;
   assert.equal(work().find((w) => w.id === vague.workId)!.triage?.class, 'needs-human');
@@ -836,7 +836,39 @@ test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambigu
   assert.match(work().find((w) => w.id === esc.workId)!.triage!.reason, /FFBox work that started from players/, 'an escalation of work FFBox cannot do still needs a developer');
 });
 
-test('escalations from Max: an obvious bug by FF Factory\'s rules may be auto-approved; caps skip', async (t) => {
+test('w11574: with ffbox.autoApprove off, a crash, a hang and a desync Max passes on go ahead, each under its policy; an ordinary bug never does, on or off', async (t) => {
+  const { intake, work, cfg } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 50 } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
+  let n = 0;
+  const escalate = (title: string, report: string, kind: 'bug' | 'design' | 'escalation' = 'bug') => {
+    const id = String(++n).padStart(5, '0');
+    const a = intake.onEscalation({ ...ESCALATION, ref: `conv-${900 + n}-turn-1`, conversation: String(900 + n), kind, title, report, threadId: `15548889280999${id}`, url: `https://discord.com/channels/530867164866150410/15548889280999${id}` }) as { workId: string };
+    const w = work().find((x) => x.id === a.workId)!;
+    return [w.triage?.class, w.approval?.state];
+  };
+  assert.deepEqual(escalate('Docking', 'The game crashes to desktop every time I dock a freighter.'), ['ffbox-crash', 'approved']);
+  assert.deepEqual(escalate('Map screen', 'The game freezes when I open the map, I had to use task manager.'), ['ffbox-crash', 'approved']);
+  assert.deepEqual(escalate('Co-op', 'Our session desynced after an hour of mining.'), ['ffbox-desync', 'approved']);
+  assert.deepEqual(escalate('Crash question', 'The game crashes, what should happen to the wreck?', 'design'), ['needs-human', 'pending']);
+  const BUG = 'The research panel stopped working after I loaded my save on 0.50.0.69 this morning.';
+  assert.deepEqual(escalate('Research panel', BUG), ['obvious-bug', 'pending']);
+
+  const request = (ref: string, over: object) => {
+    const r = intake.onRequest({ type: 'request', ref, kind: 'dev', title: `Panel ${ref}`, brief: BUG, opener: 'player', conversation: `c-${ref}`, ...over })!;
+    return work().find((x) => x.id === r.workId)!;
+  };
+  const op = request('op', { title: 'Tidy the logs', brief: 'Please.', opener: 'operator', requestedBy: LOTH });
+  assert.deepEqual([op.triage?.class, op.approval?.state, (op.approval?.by as Requester).userId], ['person', 'approved', 'lothsahn'], "an operator's request is its own approval");
+
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50 };
+  assert.deepEqual(escalate('Belt tooltip', BUG.replace('research panel', 'belt tooltip')), ['obvious-bug', 'pending']);
+  const asked = request('r-panel', {});
+  assert.deepEqual([asked.triage?.class, asked.approval?.state], ['obvious-bug', 'pending']);
+  intake.onConversation(conv({ id: '9900', opener: 'player', source: 'discord', title: 'The turret panel stopped working on 0.50.0.69 today', branch: 'ffbox/turret-1' }));
+  const branch = work().find((x) => x.source?.branch === 'ffbox/turret-1')!;
+  assert.deepEqual([branch.triage?.class, branch.approval?.state], ['obvious-bug', 'pending']);
+});
+
+test('escalations from Max: a crash by FF Factory\'s rules is auto-approved; caps skip', async (t) => {
   const { intake, work } = setup(t, { ffbox: { enabled: true, escalations: true, dailyCap: 2, autoApprove: { enabled: true, maxPerDay: 5 } } });
   const bug = (n: number, text = 'The game crashes to desktop every time I dock a freighter at the station.', title = `Crash when docking ${n}`) => ({
     ...ESCALATION,
@@ -851,7 +883,7 @@ test('escalations from Max: an obvious bug by FF Factory\'s rules may be auto-ap
   });
   const a = intake.onEscalation(bug(1));
   assert.deepEqual([a.status, (a as { triage: string }).triage], ['filed', 'obvious-bug']);
-  assert.equal(work()[0].approval?.by, 'auto', 'auto-approve applies to an obvious bug by the fixed rules');
+  assert.equal(work()[0].approval?.by, 'auto', 'a crash by the fixed rules');
   const vague = intake.onEscalation(bug(2, 'mining feels slow', 'Mining 2'));
   assert.deepEqual([vague.status, (vague as { triage: string }).triage], ['filed', 'needs-human'], "Max calling it obvious does not make it so");
   assert.equal(work()[1].approval?.state, 'pending');
@@ -999,11 +1031,12 @@ test('intake diagnoses: off by switch, idempotent by ref, filed per category wit
   // A desync whose root cause was found, no PR: the policy too (the worker writes the class 2 fix).
   const found = intake.onDiagnosis(diag(2));
   assert.equal(work().find((x) => x.id === (found as { workId: string }).workId)!.triage?.class, 'ffbox-desync');
-  // No PR, root cause not found: an investigation item by the w299 triage, held while auto-approve is off.
-  const inv = intake.onDiagnosis(diag(3, { rootCause: 'not_found', verdict: 'NEEDS-INFO' }));
-  assert.equal(inv.status, 'held');
+  // No PR, root cause not found: investigated under the desync policy's own cap, whatever ffbox.autoApprove says (w11574).
+  const inv = intake.onDiagnosis(diag(3, { title: 'Desync powerGrid at heartbeat 910', rootCause: 'not_found', verdict: 'NEEDS-INFO' }));
+  assert.equal(inv.status, 'filed');
   const iw = work().find((x) => x.id === (inv as { workId: string }).workId)!;
-  assert.deepEqual([iw.triage?.class, iw.approval?.state, iw.source?.rootCause], ['obvious-bug', 'pending', 'not_found']);
+  assert.deepEqual([iw.triage?.class, iw.approval?.state, iw.source?.rootCause], ['ffbox-desync', 'approved', 'not_found']);
+  assert.match(iw.triage!.reason, /root cause not found: investigate it/);
   // A crash with a PR is not a desync PR: the w299 triage.
   const crash = '20261004T090009Z-crash-abc009';
   const c = intake.onDiagnosis(diag(9, { pr: { branch: 'ffbox/crash-9', number: 1009 } }, { kind: 'crash', lead: crash, reportIds: [crash], group: undefined, signature: undefined, divergedSurfaces: undefined, heartbeat: undefined, role: undefined, paired: undefined, correlationId: undefined }));
