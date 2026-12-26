@@ -10,10 +10,12 @@
 // It runs in a worker thread (server/searchWorker.ts) and is rebuilt there when the portal starts; files are only ever
 // appended to, rewritten whole by a rename (Store.amend) or compressed (server/dataGuard.ts), and each is caught by its
 // size, inode, modification time and the bytes before where the index stopped.
+//
+// Files are read a piece at a time (server/filePieces.ts, w11540), so the build holds a few MB whatever a transcript's size.
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import type { TranscriptEvent } from '../shared/types.ts';
+import { filePieces, lineBlocks } from './filePieces.ts';
 import { matchLine, prefilterParts, searchableText, snippet } from './searchText.ts';
 
 /** A chunk's size: one line longer than that is a chunk of its own. */
@@ -23,8 +25,10 @@ const SCRATCH_BITS = 1 << 20;
 const MIN_BITS = 1 << 10;
 /** The bytes before the indexed end that must still be there for the index of a grown file to be kept. */
 const TAIL = 64;
-/** Decompressed transcripts kept while one search runs. */
-const GZ_CACHE_BYTES = 256 << 20;
+/** The chunks a search takes from a compressed transcript in one pass over it: more are taken in another pass. */
+const GZ_TAKE_BYTES = 64 << 20;
+/** Such chunks kept while one search runs, each until it is read. */
+const GZ_CACHE_BYTES = 128 << 20;
 /** The early stop leaves a second for times written in other forms ("…:00Z" against "…:00.123Z"). */
 const STOP_MARGIN_MS = 1000;
 
@@ -128,6 +132,11 @@ function lineTime(line: string): number | undefined {
   }
 }
 
+/** The last TAIL bytes of `a` followed by `b`, copied, so the piece they came from is not kept. */
+const tailOf = (a: Buffer, b: Buffer) =>
+  b.length >= TAIL ? Buffer.from(b.subarray(b.length - TAIL)) : Buffer.concat([a.subarray(Math.max(0, a.length + b.length - TAIL)), b]);
+
+/** One refresh or search at a time: a caller waits for the last one (server/searchWorker.ts queues them). */
 export class TranscriptIndex {
   private readonly files = new Map<string, FileEntry>();
   private readonly scratch = new Uint32Array(SCRATCH_BITS / 32);
@@ -141,7 +150,7 @@ export class TranscriptIndex {
   }
 
   /** Bring the index up to date with the folder: new and grown transcripts are indexed, gone ones dropped. */
-  refresh(): void {
+  async refresh(): Promise<void> {
     let names: string[];
     try {
       names = fs.readdirSync(this.dir).filter((f) => f.endsWith('.jsonl') || f.endsWith('.jsonl.gz'));
@@ -158,7 +167,7 @@ export class TranscriptIndex {
       if (gz && all.has(`${id}.jsonl`)) continue;
       seen.add(id);
       try {
-        this.refreshFile(id, name, gz);
+        await this.refreshFile(id, name, gz);
       } catch {
         this.files.delete(id); // gone or unreadable mid-way: as search skipped it before
       }
@@ -166,66 +175,60 @@ export class TranscriptIndex {
     for (const id of this.files.keys()) if (!seen.has(id)) this.files.delete(id);
   }
 
-  private refreshFile(id: string, name: string, gz: boolean): void {
+  private async refreshFile(id: string, name: string, gz: boolean): Promise<void> {
     const file = path.join(this.dir, name);
     const st = fs.statSync(file);
     const old = this.files.get(id);
     if (old && old.name === name && old.ino === st.ino && old.size === st.size && old.mtimeMs === st.mtimeMs) return;
-    let content: Buffer;
-    let base = 0;
-    // The common case: a plain transcript appended to. Only its new bytes are read.
-    if (old && !gz && !old.gz && old.ino === st.ino && st.size > old.size && old.indexed <= st.size) {
-      const fd = fs.openSync(file, 'r');
-      try {
-        const from = Math.max(0, old.indexed - TAIL);
-        const tail = Buffer.alloc(old.indexed - from);
-        fs.readSync(fd, tail, 0, tail.length, from);
-        if (tail.equals(old.tail)) {
-          const last = old.chunks.at(-1);
-          // A short last chunk is indexed again with what follows it.
-          base = last && last.end - last.start < this.chunkBytes ? last.start : old.indexed;
-          const readFrom = Math.max(0, base - TAIL);
-          content = Buffer.alloc(st.size - readFrom);
-          fs.readSync(fd, content, 0, content.length, readFrom);
-          const chunks = base === old.indexed ? old.chunks : old.chunks.slice(0, -1);
-          const kept = { ...old, size: st.size, mtimeMs: st.mtimeMs, chunks, indexed: base };
-          this.files.set(id, this.indexInto(kept, content, base - readFrom, base));
-          return;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-    content = gz ? zlib.gunzipSync(fs.readFileSync(file)) : fs.readFileSync(file);
     const entry: FileEntry = { id, name, gz, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, indexed: 0, tail: Buffer.alloc(0), chunks: [] };
-    // Compressed, or its compressed file unpacked again (a resumed session): the same bytes, so the chunks already built stay.
-    // A plain file that changed without growing was rewritten: every chunk is built again.
-    if (old && (gz !== old.gz || name !== old.name) && content.length >= old.indexed && content.subarray(Math.max(0, old.indexed - TAIL), old.indexed).equals(old.tail)) {
-      const last = old.chunks.at(-1);
-      const keep = last && last.end - last.start < this.chunkBytes ? old.chunks.slice(0, -1) : old.chunks;
-      entry.chunks = keep;
-      entry.indexed = keep.at(-1)?.end ?? 0;
-    }
-    this.files.set(id, this.indexInto(entry, content, entry.indexed, entry.indexed));
+    // The common case, a plain transcript appended to: only its new bytes are read. And one compressed, or its compressed file
+    // unpacked again (a resumed session): the same bytes, so the chunks already built stay. A plain file that changed without
+    // growing was rewritten: every chunk is built again.
+    const grown = old && !gz && !old.gz && old.ino === st.ino && st.size > old.size && old.indexed <= st.size;
+    const next = (old && (grown || gz !== old.gz) && (await this.indexFrom(entry, file, old))) || (await this.indexFrom(entry, file));
+    this.files.set(id, next!);
   }
 
   /**
-   * Index `content` from offset `at` (a line end; the file offset `base`) up to its last line end. The bytes before `at`
-   * are only there for the tail.
+   * Index `file` up to its last line end. With `old`, its chunks are kept and only what follows them is indexed; undefined
+   * when the bytes before where it stopped are no longer the same.
    */
-  private indexInto(entry: FileEntry, content: Buffer, at: number, base: number): FileEntry {
-    const buf = content.subarray(at);
-    const end = buf.lastIndexOf(0x0a) + 1;
-    if (end === 0) return { ...entry, indexed: base, tail: Buffer.from(content.subarray(Math.max(0, at - TAIL), at)) };
-    const chunks = [...entry.chunks];
-    let s = 0;
-    while (s < end) {
-      let e = s + this.chunkBytes >= end ? end : buf.indexOf(0x0a, s + this.chunkBytes - 1) + 1;
-      if (e <= s || e > end) e = end;
-      chunks.push(this.chunk(buf, s, e, base));
-      s = e;
+  private async indexFrom(entry: FileEntry, file: string, old?: FileEntry): Promise<FileEntry | undefined> {
+    const last = old?.chunks.at(-1);
+    // A short last chunk is indexed again with what follows it.
+    const chunks = !old ? [] : last && last.end - last.start < this.chunkBytes ? old.chunks.slice(0, -1) : [...old.chunks];
+    const base = chunks.at(-1)?.end ?? 0;
+    const from = entry.gz ? 0 : Math.max(0, base - TAIL);
+    const check = Buffer.alloc(old?.tail.length ?? 0);
+    const checkAt = (old?.indexed ?? 0) - check.length;
+    let pos = from;
+    let same = check.length === 0;
+    let tail: Buffer = Buffer.alloc(0);
+    // The file's pieces from `base` on; those before it only give the tail and the check.
+    const fresh = async function* () {
+      for await (const p of filePieces(file, entry.gz ? { gz: true } : { start: from, end: entry.size })) {
+        const at = pos;
+        pos += p.length;
+        if (!same) {
+          if (pos > checkAt && at < checkAt + check.length) p.copy(check, Math.max(0, at - checkAt), Math.max(0, checkAt - at), checkAt + check.length - at);
+          if (pos >= checkAt + check.length) {
+            if (!check.equals(old!.tail)) return;
+            same = true;
+          }
+        }
+        if (at < base) tail = tailOf(tail, p.subarray(0, base - at));
+        if (pos > base) yield p.subarray(Math.max(0, base - at));
+      }
+    };
+    let s = base;
+    for await (const block of lineBlocks(fresh(), this.chunkBytes)) {
+      const end = block.lastIndexOf(0x0a) + 1;
+      if (!end) break; // a last line still being written
+      chunks.push(this.chunk(block, 0, end, s));
+      tail = tailOf(tail, block.subarray(0, end));
+      s += end;
     }
-    return { ...entry, chunks, indexed: base + end, tail: Buffer.from(content.subarray(Math.max(0, at + end - TAIL), at + end)) };
+    return same ? { ...entry, chunks, indexed: s, tail } : undefined;
   }
 
   private chunk(buf: Buffer, s: number, e: number, base: number): Chunk {
@@ -286,9 +289,9 @@ export class TranscriptIndex {
   }
 
   /** Refresh, then search: the newest `limit` matches, newest first. */
-  search(q: IndexQuery): IndexSearchResult {
+  async search(q: IndexQuery): Promise<IndexSearchResult> {
     const t0 = performance.now();
-    this.refresh();
+    await this.refresh();
     const t1 = performance.now();
     const { words, since, until } = q;
     const limit = Math.min(Math.max(q.limit, 1), 500);
@@ -310,8 +313,10 @@ export class TranscriptIndex {
     todo.sort((x, y) => y.c.maxT - x.c.maxT || (x.f.id < y.f.id ? -1 : x.f.id > y.f.id ? 1 : x.c.start - y.c.start));
     let hits: RawHit[] = [];
     const byTime = (a: RawHit, b: RawHit) => b.t.localeCompare(a.t);
-    const gzCache = new Map<string, Buffer>();
-    let gzBytes = 0;
+    const gz = { chunks: new Map<Chunk, Buffer>(), bytes: 0 };
+    // Each compressed transcript's chunks to read, in the order they are read.
+    const gzTodo = new Map<FileEntry, Chunk[]>();
+    for (const { f, c } of todo) if (f.gz) gzTodo.set(f, [...(gzTodo.get(f) ?? []), c]);
     let chunksRead = 0;
     let bytesRead = 0;
     for (const { f, c } of todo) {
@@ -322,7 +327,7 @@ export class TranscriptIndex {
       }
       let raw: string;
       try {
-        raw = this.read(f, c, gzCache, (n) => (gzBytes += n), () => gzBytes);
+        raw = f.gz ? await this.readGz(f, c, gzTodo.get(f)!, gz) : this.read(f, c);
       } catch {
         continue;
       }
@@ -338,29 +343,57 @@ export class TranscriptIndex {
     return { hits: hits.slice(0, limit), scanned, chunksRead, bytesRead, refreshMs: t1 - t0, searchMs: performance.now() - t1, stats: this.stats() };
   }
 
-  private read(f: FileEntry, c: Chunk, cache: Map<string, Buffer>, add: (n: number) => void, held: () => number): string {
-    const file = path.join(this.dir, f.name);
-    if (!f.gz) {
-      const buf = Buffer.alloc(c.end - c.start);
-      const fd = fs.openSync(file, 'r');
-      try {
-        fs.readSync(fd, buf, 0, buf.length, c.start);
-      } finally {
-        fs.closeSync(fd);
-      }
-      return buf.toString('utf8');
+  private read(f: FileEntry, c: Chunk): string {
+    const buf = Buffer.alloc(c.end - c.start);
+    const fd = fs.openSync(path.join(this.dir, f.name), 'r');
+    try {
+      fs.readSync(fd, buf, 0, buf.length, c.start);
+    } finally {
+      fs.closeSync(fd);
     }
-    let all = cache.get(f.id);
-    if (!all) {
-      all = zlib.gunzipSync(fs.readFileSync(file));
-      while (cache.size && held() + all.length > GZ_CACHE_BYTES) {
-        const [k, v] = cache.entries().next().value!;
-        cache.delete(k);
-        add(-v.length);
+    return buf.toString('utf8');
+  }
+
+  /**
+   * One chunk of a compressed transcript. The pass that unzips it for `c` also takes the chunks the search reads after it
+   * (`todo`), up to GZ_TAKE_BYTES, and keeps those only.
+   */
+  private async readGz(f: FileEntry, c: Chunk, todo: Chunk[], held: { chunks: Map<Chunk, Buffer>; bytes: number }): Promise<string> {
+    if (!held.chunks.has(c)) {
+      const take: Chunk[] = [];
+      let bytes = 0;
+      for (let i = todo.indexOf(c); i < todo.length && (!take.length || bytes + todo[i].end - todo[i].start <= GZ_TAKE_BYTES); i++) {
+        take.push(todo[i]);
+        bytes += todo[i].end - todo[i].start;
       }
-      cache.set(f.id, all);
-      add(all.length);
+      for (const [k, v] of held.chunks) {
+        if (held.bytes + bytes <= GZ_CACHE_BYTES) break;
+        held.chunks.delete(k);
+        held.bytes -= v.length;
+      }
+      take.sort((a, b) => a.start - b.start);
+      const got = take.map((k) => Buffer.alloc(k.end - k.start));
+      let at = 0;
+      let first = 0;
+      for await (const p of filePieces(path.join(this.dir, f.name), { gz: true })) {
+        const end = at + p.length;
+        for (let i = first; i < take.length && take[i].start < end; i++) {
+          p.copy(got[i], Math.max(0, at - take[i].start), Math.max(0, take[i].start - at), Math.min(p.length, take[i].end - at));
+          if (take[i].end <= end) first = i + 1;
+        }
+        at = end;
+        if (first === take.length) break;
+      }
+      if (first < take.length) throw new Error('shorter than indexed'); // changed since the refresh: skipped, as a torn read was
+      for (let i = 0; i < take.length; i++) {
+        if (held.chunks.has(take[i])) continue;
+        held.chunks.set(take[i], got[i]);
+        held.bytes += got[i].length;
+      }
     }
-    return all.toString('utf8', c.start, c.end);
+    const buf = held.chunks.get(c)!;
+    held.chunks.delete(c); // each chunk is read once in a search
+    held.bytes -= buf.length;
+    return buf.toString('utf8');
   }
 }

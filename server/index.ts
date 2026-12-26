@@ -114,6 +114,7 @@ import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { dataSizes } from './dataSizes.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
@@ -538,6 +539,7 @@ const afterResumes: Promise<void> = new Promise<void>((r) => setTimeout(r, 30_00
 // Records and files written before their store redacted, or before a token shape was known (w1584): masked at start, once
 // per scrub version for the whole data folder (server/scrubSecrets.ts). Paths and counts only in the log.
 setTimeout(async () => {
+  void dataSizes(cfg.dataDir).then((line) => console.log(`data: ${line}`), () => {}); // w11540: before the jobs that read them
   // w5613: both halves yield to the event loop (the records in slices, the files on their own thread).
   const held = await store.scrubSecrets().catch((e: NodeJS.ErrnoException) => (console.warn(`secrets: the held records' scrub failed (${e?.code ?? e?.name ?? 'error'})`), 0));
   if (held) console.log(`secrets: redacted ${held} secret(s) in the sessions and work items held`);
