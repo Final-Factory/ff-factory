@@ -951,7 +951,7 @@ export class Agents {
   /** w10801: called right after the hub's own deploy verifies (update.verified.json), to trigger immediate project-cell updates. */
   onPortalVerified?: (sha: string) => void;
   /** More lines for system_status (the outside watchdog; wired by index.ts). */
-  extraStatusLines?: () => string[];
+  extraStatusLines?: (user?: string) => string[];
   /**
    * The dispatcher's token at its stop line (w1109, server/dispatcherStop.ts): its name when `account` (a session's
    * credential key) is that token and a meter of it is at or above vault.pool.dispatcherStopPercent; wired by index.ts.
@@ -12005,7 +12005,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                   ]
                 : []),
               ...(wants('accounts') ? (this.usageLines?.() ?? []) : []),
-              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.() ?? [])] : []),
+              ...(wants('load') ? [...hostHealthLines(this.hostHealth?.status, this.cfg.hostGuard), ...(this.extraStatusLines?.(ctx.owner?.userId) ?? [])] : []),
               ...(wants('capacity') ? [this.standing.noMachineLine()].filter((l): l is string => !!l) : []),
               ...(part ? [`(only ${part}; without part: capacity, load and accounts together)`] : []),
             ].join('\n');
@@ -12356,7 +12356,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             return this.describeMachine(one, true);
           }
           // w10983: the places and claims once for the whole list, not per line of it (blocks of 3.0-3.8 s on 2026-12-24).
-          return [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...this.ops.groupLines()].join('\n');
+          return [this.placementRead(() => mm.list().map((m) => this.describeMachine(m, !!detail)).join('\n\n')) || 'No machines yet.', ...(mm.elsewhere?.() ?? []), ...(this.providers?.home && this.providers.visibleTo(ctx.owner?.userId) ? [this.providers.statusLine()!] : []), ...this.ops.groupLines()].join('\n');
         }),
       ),
       tool(
@@ -12400,6 +12400,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         wrap(clamped({ limit: [1, 2000], offset: [0, 1000000], after: [0], before: [0], turns: [0, 20] }, async ({ show, key, full, limit, id, offset, run, chars, log, since, until, grep, regex, report, kind, version, platform, signature, session, game, file, thread, sha256, agent_class, after, before, turns, empty }) => {
           const p = this.providers;
           if (!p) return 'FFBox is not wired into this server.';
+          // w11558: its lists and its live answers are in the portal it is linked to; what is kept here is from before the split.
+          if (p.home) {
+            if (!p.visibleTo(ctx.owner?.userId)) return "FFBox is linked to a project you have no access to.";
+            return [p.statusLine()!, `Only this line is read here: ${p.home.name()}'s portal has FFBox's conversations, reports and live answers (ask that project's orchestrator).`].join('\n');
+          }
           if (show === 'config') return describeConfig(await p.query(show), { key: keyList(key), full });
           // The updater line from what FFBox pushed, above the live answer (which carries the same block as `updater`).
           if (show === 'status') return [p.updaterLine() ?? 'FFBox updates: not reported (a connector from before w265)', describeQuery(await p.query(show))].join('\n');
