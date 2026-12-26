@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { agentGitDir, agentGitProblem, agentGitStamp, gitBashPath, gitExePath } from '../server/agentGit.ts';
+import { lowStart } from '../server/lowStart.ts';
 import { lowRunner } from '../server/lowRunTest.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -22,9 +23,10 @@ const LEVELS: Record<string, string> = { '4096': 'low', '8192': 'medium', '8448'
 
 const icacls = (...args: string[]) => execFileSync(path.join(SYS, 'icacls.exe'), args, { encoding: 'utf8', windowsHide: true });
 const sha = (p: string) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-/** The level a program that prints its token's groups (whoami.exe) starts at from this process. */
-const levelOf = (exe: string): string => {
-  const r = spawnSync(exe, ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+/** The level a program that prints its token's groups (whoami.exe) starts at from this process, or through the Low node `node`. */
+const levelOf = (exe: string, node?: string): string => {
+  const [cmd, ...args] = node ? lowStart(node, [exe, '/groups']) : [exe, '/groups'];
+  const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
   const n = /S-1-16-(\d+)/.exec(r.stdout ?? '')?.[1];
   return n ? (LEVELS[n] ?? n) : `did not start (${r.error?.message ?? `exit ${r.status}: ${r.stderr}`})`;
 };
@@ -69,7 +71,7 @@ function swapped(t: TestContext, r: ReturnType<typeof rig>, what: string, target
     return r.low(`move "${at}" "${at}.old" && mklink /J "${at}" "${target}"`);
   });
   const made = out.every((o) => o.status === 0);
-  const levels = made ? [gitExePath(r.git), gitBashPath(r.git)].map(levelOf) : [];
+  const levels = made ? [gitExePath(r.git), gitBashPath(r.git)].map((exe) => levelOf(exe)) : [];
   measured(t, `${what}: ${made ? `junction made; git.exe and bash.exe start at ${levels.join(', ')}; ${agentGitProblem(r.git)}` : `junction refused (${out.map((o) => o.out.trim().split(/\r?\n/).at(-1)).join('; ')})`}`);
   return { made, level: levels[0] };
 }
@@ -95,6 +97,21 @@ test('a junction to a Low folder that holds a Medium program is refused', { skip
   assert.equal(made, true);
   assert.equal(level, 'medium', 'what the check is for');
   assert.match(agentGitProblem(r.git) ?? '', /through a link/);
+});
+
+test('swapped after the look, a Medium program still starts at Low through the Low node (w11616)', { skip }, (t) => {
+  const r = rig(t);
+  const node = path.join(path.dirname(path.dirname(path.dirname(r.git))), 'low-node.exe');
+  fs.copyFileSync(process.execPath, node);
+  icacls(node, '/setintegritylevel', 'low');
+  assert.equal(levelOf(WHOAMI, node), 'low');
+  assert.equal(agentGitProblem(r.git), undefined, 'the look finds nothing');
+  const { made, level } = swapped(t, r, 'a swap between the look and the start', r.decoy('mixed', true, 'medium'));
+  assert.equal(made, true);
+  assert.equal(level, 'medium', 'started as it is');
+  const through = [gitExePath(r.git), gitBashPath(r.git)].map((exe) => levelOf(exe, node));
+  measured(t, `the same two programs through the Low node start at ${through.join(', ')}`);
+  assert.deepEqual(through, ['low', 'low']);
 });
 
 test('a Medium program renamed into place is refused by its stamp', { skip }, (t) => {

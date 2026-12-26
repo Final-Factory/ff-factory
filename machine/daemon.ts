@@ -135,7 +135,7 @@ import { carrySettings, LEGACY_VAR, WORKER_VAR, fencedLoginFiles, legacyProjects
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { killTree, removeTree, run } from '../server/proc.ts';
-import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline } from './baseline.ts';
+import { agentClaude, helperReadInFlight, pinnedClaude, pinnedClaudePathDir, probeBaseline, type AgentGitStart } from './baseline.ts';
 import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
@@ -145,6 +145,7 @@ import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
+import { lowStart } from '../server/lowStart.ts';
 import { LOOP_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, sessionGitParent, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
@@ -1213,6 +1214,8 @@ interface Entry {
   handed?: Map<string, number>;
 }
 
+/** Why the daemon runs nothing of the agents' Git although it is as installed (agentGitStart). */
+const NO_LOW_NODE = 'there is no Low node to start it with (w11616)';
 const HOME = os.homedir();
 /** A knob's later moves within this long amend its line in the conversation instead of adding one (a drag is one line). */
 const LIVE_LINE_MERGE_MS = 5000;
@@ -4417,8 +4420,13 @@ export class Daemon {
       return made.dir;
     }
     if (!first) return git;
+    const node = this.lowMake(process.execPath);
+    if (!node) {
+      log(`session git (w8269, warn): ${id}'s own Git at ${made.dir} not checked: no Low node to start its cygpath with (w11616); it runs the shared ${git}`);
+      return git;
+    }
     const temp = this.sessionTemp(id);
-    const tmp = probeSessionTmp(made.dir, temp);
+    const tmp = probeSessionTmp(made.dir, temp, node);
     const same = !!tmp && path.resolve(tmp).toLowerCase() === path.resolve(temp).toLowerCase();
     log(`session git (w8269, warn): ${id}'s own Git at ${made.dir} maps /tmp to ${tmp ?? '(cygpath gave nothing)'}${same ? ', its own temp folder' : `, NOT its temp folder ${temp}`}; it runs the shared ${git} until daemon.json sessionGitBash is "on"`);
     return git;
@@ -6597,7 +6605,7 @@ export class Daemon {
     this.baselineRereading = true;
     try {
       await this.lookAtPinnedTools();
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       await this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -6849,7 +6857,7 @@ export class Daemon {
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
       const probing = this.lookAtPinnedTools()
-        .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .then(async () => probeBaseline({ run, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
         .then((b) => this.addProjectTools(b))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
@@ -8423,14 +8431,12 @@ export class Daemon {
   private evalRunsHandlers(): Record<string, RpcHandler> {
     const appDir = appDirOfConfig(this.cfg);
     const root = this.cfg.root;
-    const bash = process.platform === 'win32' && root && fs.existsSync(agentGitBash(root)) ? agentGitBash(root) : undefined;
     return evalRunsRpcHandlers({
       dir: path.join(appDir, 'eval-runs'),
       credential: (session) => credentialOf(this.entries.get(session)?.spec?.env),
       charge: (caller, r) =>
         this.out({ type: 'eval_cost', sessionId: caller.session, runId: r.id, script: r.script, usd: r.spend.usd, tokens: { in: r.spend.in, out: r.spend.out, cr: r.spend.cr, cw: r.spend.cw }, models: r.spend.models, calls: r.spend.calls, at: Date.now() }),
       mode: () => (this.cfg.evalRuns === 'off' ? 'off' : 'on'),
-      env: { ...process.env, ...(bash ? { CLAUDE_CODE_GIT_BASH_PATH: bash } : {}) },
       killTree: (child) => (child.pid ? killTree(child.pid, 5000).catch(() => undefined) : undefined),
       log: (l) => log(l),
     });
@@ -8640,11 +8646,12 @@ export class Daemon {
   }
 
   /** w5552 on Windows: through the agents' Git bash, when there is one the daemon may run (w11612). */
-  private checkMaxEventsAtLow(git: string | undefined): void {
+  private async checkMaxEventsAtLow(git: string | undefined): Promise<void> {
     if (!git) return;
-    const problem = agentGitProblem(git);
+    const start = await this.agentGitStart();
+    const problem = agentGitProblem(git) ?? (start([]) ? undefined : NO_LOW_NODE);
     if (problem) return log(`max events: WARNING: could not check whether Low integrity refuses a worker's write: the daemon does not run the agents' Git: ${problem} (w11612)`);
-    this.checkMaxEventsFence('Low integrity', (file) => maxProbeArgv(gitBashPath(git), file), bareEnv());
+    this.checkMaxEventsFence('Low integrity', (file) => start(maxProbeArgv(gitBashPath(git), file))!, bareEnv());
   }
 
   /**
@@ -9146,6 +9153,17 @@ export class Daemon {
   /** The Git for Low workers on Windows: the root's, else the main install's for a light project daemon (w11612). */
   private agentGitDir(): string | undefined {
     return agentGitPathDir(this.cfg.root, process.platform, fs.existsSync, this.pinnedToolParents().parentRoot);
+  }
+
+  /**
+   * w11616: how this daemon starts a program of the agents' Git, which workers write: through the Low node, so whatever file
+   * is there by then runs at Low at most. Where workers are Low and there is no Low node, undefined: it is not run. Where
+   * they are not (no fence, Mac, Linux) they have this daemon's level already, and it starts as it is.
+   */
+  private async agentGitStart(): Promise<AgentGitStart> {
+    if (!lowCopiesWanted(this.cfg, process.platform)) return (argv) => argv;
+    const node = await this.lowMakeAsync(process.execPath);
+    return (argv) => (node ? lowStart(node, argv) : undefined);
   }
 
   /** w11595: on Mac and Linux, the main install's git-lfs folder for a project's workers; a main daemon has it on its own PATH (unixTools.ts pinnedLfsDir). */
@@ -9749,7 +9767,8 @@ export class Daemon {
       if (s === 'failed' || s === 'setting_up') return; // no sandbox agent starts here now
       const root = this.cfg.root;
       const lowGit = s === 'on' ? this.low?.git : undefined;
-      const problem = lowGit && agentGitProblem(lowGit);
+      const start = await this.agentGitStart();
+      const problem = lowGit && (agentGitProblem(lowGit) ?? (start([]) ? undefined : NO_LOW_NODE));
       if (problem) {
         this.fence.measured({ why: `the daemon does not run the agents' Git: ${problem}`.slice(0, 200) });
         log(`WARNING: worker integrity: sandbox agents' level and unity-slot status not checked: the daemon does not run the agents' Git: ${problem}; no pre-w5297 pair run goes here (w11612)`);
@@ -9761,7 +9780,8 @@ export class Daemon {
         log("worker integrity: sandbox agents' level not measured: no agent Git bash; no pre-w5297 pair run goes here (w6003)");
         return;
       }
-      const argv = integrityArgv({ lowBash, systemRoot: process.env.SystemRoot });
+      const level = integrityArgv({ lowBash, systemRoot: process.env.SystemRoot });
+      const argv = lowBash ? start(level)! : level;
       const m = await measureAgentIntegrity(argv, (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 30_000, ...(lowBash ? { env: bareEnv() } : {}) }));
       this.fence.measured(m);
       const how = lowBash ? 'whoami /groups in the agent Git bash' : 'whoami /groups from the daemon, whose token unfenced agents inherit';
@@ -9770,7 +9790,7 @@ export class Daemon {
         const shim = path.join(windowsShimsDir(root), 'unity-slot');
         if (fs.existsSync(shim)) {
           const env = { ...bareEnv(), FF_UNITY_SLOTS: this.slotMailbox };
-          const r = await lowSlotStatus(slotStatusArgv(lowBash, shim), (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000, env }));
+          const r = await lowSlotStatus(start(slotStatusArgv(lowBash, shim))!, (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000, env }));
           log(r.ok ? `worker integrity: unity-slot status at Low answers (${r.line}): the gh, ff-pr and unity-slot shims run for sandbox agents (w6883)` : `WARNING: worker integrity: unity-slot status at Low fails (${r.why}): sandbox agents' gh, ff-pr and unity-slot shims cannot run their node, ${path.join(root, 'tools', 'node')} (w6865, w6883)`);
         }
       }
@@ -10086,7 +10106,7 @@ export class Daemon {
       await this.lowGhSelfTest(root, gh, exec, say);
       // w5717: the agent Git sits in a folder Low workers write, so its bash runs here with nothing of the daemon's
       // environment (it starts at Low anyway, by its label).
-      this.checkMaxEventsAtLow(git);
+      await this.checkMaxEventsAtLow(git);
       // w5402: Low agents run the Unity MCP server under the root's APPDATA (lowEnv), where uv resolves it again; fill
       // the cache for that too, or they get no bridge (BEAST: Python 3.10 from PATH needed packages the cache lacked).
       const mcp = this.unityMcpServer();
@@ -10186,7 +10206,7 @@ export class Daemon {
       const editor = unity && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
       this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
       log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor ? 'Low' : 'Medium'}), in the folders the main daemon labelled (w11579)`);
-      this.checkMaxEventsAtLow(git);
+      await this.checkMaxEventsAtLow(git);
     } catch (e) {
       this.lowFail((e as Error).message);
     }

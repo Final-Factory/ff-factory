@@ -169,6 +169,7 @@ on:
       - 'server/remoteGuard.ts'
       - 'server/republish.test.ts'
       - 'server/agentGit.ts'
+      - 'server/lowStart.ts'
       - 'server/safeGit.ts'
       - 'server/fenceGuard.ts'
       - 'server/fencedFiles.ts'

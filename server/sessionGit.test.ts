@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { tmpDir } from './testTmp.ts';
 import { START_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, realSessionGitFs, removeSessionGit, sessionGitBash, sessionGitDir, sweepSessionGits } from './sessionGit.ts';
 
 const win = process.platform === 'win32';
@@ -219,6 +220,25 @@ test('w8269 review: a marker or a link planted in the shared Git is not carried 
  * The bug itself, live (Windows with the worker root's agent Git, as on LothDesktop): two sessions' Gits, each started with
  * its own TEMP, map /tmp to their own folders, while the shared Git maps both to one.
  */
+test("w11616: warn mode's cygpath is started by the Low node, with nothing of the daemon's environment", { skip: win && 'its stand-in node is a shell script; the live test below starts a real one' }, (t) => {
+  const dir = tmpDir('w11616-', t);
+  const seen = path.join(dir, 'seen.json');
+  const node = path.join(dir, 'low');
+  fs.writeFileSync(node, `#!/bin/sh\n${JSON.stringify(process.execPath)} -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ env: process.env, argv: process.argv.slice(2) }))' -- '${seen}' "$@"\necho /its/temp/\n`, { mode: 0o755 });
+  const kept = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret';
+  try {
+    assert.ok(probeSessionTmp(path.join(dir, 'git'), '/its/temp', node));
+  } finally {
+    if (kept === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = kept;
+  }
+  const { env, argv } = JSON.parse(fs.readFileSync(seen, 'utf8')) as { env: NodeJS.ProcessEnv; argv: string[] };
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.TEMP, '/its/temp');
+  assert.deepEqual(argv.slice(-3), [path.join(dir, 'git', 'usr', 'bin', 'cygpath.exe'), '-w', '/tmp']);
+});
+
 test('two session Gits give two sessions two /tmp folders (Windows, live)', { skip: !win || !liveGit() ? 'needs Windows and Git Bash (CLAUDE_CODE_GIT_BASH_PATH)' : false }, (t) => {
   const git = liveGit()!;
   // the session Gits must be on the Git's volume (hard links): a scratch root beside it, under the test's own temp
@@ -237,7 +257,7 @@ test('two session Gits give two sessions two /tmp folders (Windows, live)', { sk
       const r = makeSessionGit(root, git, `w8269test${s}${process.pid}`);
       assert.ok(r.dir, r.error ?? '');
       dirs.push(r.dir!);
-      return probeSessionTmp(r.dir!, temps[i]);
+      return probeSessionTmp(r.dir!, temps[i], process.execPath);
     });
     assert.deepEqual(got.map((g) => g?.toLowerCase()), temps.map((t) => t.toLowerCase()));
     // and bash itself agrees

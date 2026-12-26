@@ -135,12 +135,18 @@ export function readEvalRequest(body: Record<string, unknown>): EvalRequest {
   return { script, args: def!.build(args as string[]), arms: checked, json: body.json === true, maxUsd };
 }
 
-/** The daemon variables a run keeps (what node, the Agent SDK and claude need to start); everything else is left out. */
+/**
+ * The daemon variables a run keeps (what node, the Agent SDK and claude need to start); everything else is left out.
+ *
+ * CLAUDE_CODE_GIT_BASH_PATH is not one (w11616): the bash it named was the workers' own to write, and a claude that starts it
+ * hands it the run's Claude credential (measured, claude 2.1.358). No eval lets its model run a command, and claude starts
+ * no bash before one is allowed; it starts without the variable, and without any Git.
+ */
 export const EVAL_ENV_KEEP = [
   'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'SystemDrive', 'windir', 'ComSpec', 'COMSPEC', 'OS',
   'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
   'CommonProgramFiles', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'USER', 'USERNAME', 'LOGNAME',
-  'SHELL', 'LANG', 'LC_ALL', 'TZ', 'CLAUDE_CODE_GIT_BASH_PATH',
+  'SHELL', 'LANG', 'LC_ALL', 'TZ',
 ];
 
 /** A run's environment: the kept basics with no credential, its own temp and Claude config folders, its cap, and the stdin mark. */
