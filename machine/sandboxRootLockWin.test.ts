@@ -81,12 +81,22 @@ test('live Windows: under sandboxRootLock on a worker makes nothing in the sandb
   assert.match(tried()['root file']!, /^(EPERM|EACCES)$/);
 
   // What the daemon makes afterwards is the worker's: it saves, commits, pushes and compiles there.
-  const git = execFileSync('where.exe', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0]!;
+  // It has its own Git Bash, as each worker session does (server/sessionGit.ts): git's local push starts sh, and at Low an sh of
+  // the install this job already runs at Medium dies (NtCreateDirectoryObject 0xC0000022), whatever the root's label.
+  // <git>/mingw64/libexec/git-core, or ucrt64 in newer installs.
+  const arch = path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '..', '..');
+  const gitTop = path.dirname(arch);
+  const git = path.join(arch, 'bin', 'git.exe');
+  const ownBin = path.join(base, 'git', 'usr', 'bin');
+  fs.mkdirSync(ownBin, { recursive: true });
+  for (const n of ['sh.exe', 'msys-2.0.dll']) fs.copyFileSync(path.join(gitTop, 'usr', 'bin', n), path.join(ownBin, n));
   const csc = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
   for (const d of ['slot2', 'agent-work/agent2']) {
     const own = path.join(root, d);
     fs.mkdirSync(own);
     const cmd = [
+      `set "MSYSTEM=${path.basename(arch).toUpperCase()}"`,
+      `set "PATH=${ownBin};${path.dirname(git)};%PATH%"`,
       `cd /d "${own}"`,
       `"${git}" init -q --bare origin.git`,
       `"${git}" init -q work`,
