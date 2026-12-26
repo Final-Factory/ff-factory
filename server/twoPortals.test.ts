@@ -25,6 +25,9 @@ const OPEN: Record<string, string> = {
   "the clean-up after the second portal is disconnected": CLEANUP,
   "neither portal's worker is given an FFU slot the other's worker holds": CLEANUP,
   "no clean-up takes the other portal's worker's slot or build": CLEANUP,
+  "each portal shows the slot the other one's worker holds as in use": CLEANUP,
+  "the main portal's clean-up keeps the cached builds of both portals' workers": CLEANUP,
+  "the second portal's clean-up keeps the cached builds of both portals' workers": CLEANUP,
   "connecting again finds the same folders": CLEANUP,
   "a restart of the computer's daemon brings the project daemon back, with every folder": CLEANUP,
   "connecting takes no game sandbox or editor from the main portal's worker": HANDOVER,
@@ -32,6 +35,8 @@ const OPEN: Record<string, string> = {
   "the main portal starts no editor past the computer's limit while the second portal's runs": HANDOVER,
   "the main portal cannot take the sandbox or its editor from the second portal's worker": HANDOVER,
   "a disconnect waits for the second portal's worker's turn to end, and leaves its folder": HANDOVER,
+  "the main portal does not show a sandbox the second portal's worker is in as free": HANDOVER,
+  "the computer's number of FFU slots holds for both portals' workers together": NOBODY,
   "the second portal cannot delete the main portal's light folder, and no clean-up removes it": NOBODY,
   "a computer drained for agents takes no new worker of the second portal, and its CI runners' setting stands": NOBODY,
   "low space holds new workers of both portals, and removes nothing by itself": NOBODY,
@@ -101,15 +106,17 @@ computer('clean-up keeps the other portal\'s workers\' folders', { limit: 60 }, 
       const keep = await keepers(r);
       const mine = await finished(r, side);
       const theirs = await finished(r, other[side]);
-      await r.cleanup(side);
-      assertKept([...keep, { what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: ['scratch.txt'] }]);
+      const one = await r.oneCleaner();
+      await r.cleanup(one ? 'hub' : side);
+      // With one cleaner for both portals, a finished worker's folder of either is its to remove.
+      assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: ['scratch.txt'] }])]);
       assert.ok(!has(mine.temp, 'scratch.txt'), 'its own finished worker\'s folder went: the pass did look at these folders');
     });
     await sub(`${SAY[side]} clean-up keeps its own finished worker's uncommitted and untracked work`, async () => {
       const w = await finished(r, side);
       r.clone(path.join(w.temp, 'work'), true);
       r.age(w.temp);
-      await r.cleanup(side);
+      await r.cleanup((await r.oneCleaner()) ? 'hub' : side);
       assertKept([{ what: `finished worker ${w.id}`, dir: w.temp, files: ['work/untracked.txt', 'work/README.md', 'work/.git/HEAD'] }]);
     });
   }
@@ -240,6 +247,12 @@ computer('game sandboxes: a second portal\'s worker is in one', { limit: 20, max
     const a = await editor(r, 'hub', 'start', 'beta');
     assert.equal(a.ok, false, a.text);
   });
+  await sub("the main portal does not show a sandbox the second portal's worker is in as free", async () => {
+    await r.tickBoth();
+    const shown = () => r.hub.store.machines.get('mx')?.sandboxes?.filter((s) => s.id === 'alpha' && !JSON.stringify(s).includes(w.id)) ?? [];
+    for (let i = 0; i < 60 && shown().length; i++) await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual(shown().map((s) => s.id), []);
+  });
   await sub('no clean-up of either portal touches it', async () => {
     await r.cleanup('hub');
     await r.cleanup('cell');
@@ -282,14 +295,15 @@ computer('light folders', { limit: 20 }, async (r, sub) => {
   });
 });
 
-computer('FFU slots', { limit: 20 }, async (r, sub) => {
+computer('FFU slots', { limit: 20, ffuSlots: 2 }, async (r, sub) => {
   await r.connect(5);
   const h = await r.worker('hub', { long: true });
   const c = await r.worker('cell', { long: true });
   await r.running(h);
   await r.running(c);
   const base = path.join(r.root, 'ffu-sandboxes');
-  const at = new Date(Date.now() - 24 * 3600_000).toISOString();
+  // In use now: a slot unused for hours is given to the next worker, whoever holds it.
+  const at = new Date().toISOString();
   for (const n of [1, 2]) {
     r.clone(path.join(base, `slot${n}`, 'ffu'), false);
     r.files(path.join(base, `slot${n}`, 'target'), { 'CACHEDIR.TAG': 'Signature: 8a477f597d28d172789f06886806bc55', 'debug/lib.rlib': 'built' });
@@ -300,12 +314,85 @@ computer('FFU slots', { limit: 20 }, async (r, sub) => {
     assert.equal(await free('hub', 'slot2'), false, "the main portal's worker would take the second portal's slot");
     assert.equal(await free('cell', 'slot1'), false, "the second portal's worker would take the main portal's slot");
   });
+  await sub('each portal shows the slot the other one\'s worker holds as in use', async () => {
+    await r.tickBoth();
+    for (const [side, i] of [['hub', 1], ['cell', 0]] as const) {
+      const at = await r.op<string>(side, 'slotReport');
+      const report = await until('its portal has the report', () => {
+        const x = r.portal(side).mm.statsOf('mx')?.ffuSlots;
+        return x?.at === at ? x : undefined;
+      });
+      const { holder, free: isFree, stale } = report.slots[i];
+      assert.deepEqual({ holder, isFree, stale }, { holder: [h, c][i].id, isFree: false, stale: false }, `slot${i + 1} in ${SAY[side]} view`);
+    }
+  });
+  await sub("the computer's number of FFU slots holds for both portals' workers together", async () => {
+    for (const side of ['hub', 'cell'] as const) {
+      const a = await r.op<{ max: number; full?: boolean; slot?: string; why?: string }>(side, 'take', { session: 'taker002' });
+      assert.deepEqual({ side, max: a.max, full: a.full }, { side, max: 2, full: true });
+    }
+  });
   await sub("no clean-up takes the other portal's worker's slot or build", async () => {
     await r.cleanup('hub');
     await r.cleanup('cell');
     const slots = (JSON.parse(fs.readFileSync(path.join(base, 'slots.json'), 'utf8')) as { slots: { id: string; holder?: string }[] }).slots;
     assert.deepEqual(slots.map((s) => s.holder), [h.id, c.id], 'both still hold theirs');
     for (const n of [1, 2]) assert.ok(has(base, `slot${n}`, 'target', 'debug', 'lib.rlib') && has(base, `slot${n}`, 'ffu', '.git'), `slot${n} is whole`);
+  });
+});
+
+// ---------------------------------------------------------------- shared build caches, CI jobs
+
+computer('shared build caches', { limit: 20, config: { playerCacheMode: 'on' } }, async (r, sub) => {
+  await r.connect(5);
+  const h = await r.worker('hub', { long: true });
+  const c = await r.worker('cell', { long: true });
+  await r.running(h);
+  await r.running(c);
+  const os = process.platform === 'win32' ? 'win' : process.platform === 'darwin' ? 'mac' : 'linux';
+  const players = Array.from({ length: 11 }, (_, i) => path.join(r.root, 'player-cache', `${String(i).padStart(40, 'a')}-${os}`));
+  // The three oldest: one a worker of each portal built, its request still open, and one nobody at work built.
+  const builders = [h.id, c.id, '5c0ff998'];
+  // A process list with nothing in it reads as one that could not be read.
+  await r.programs([{ pid: 930001, cmd: path.join(r.root, 'something-else') }]);
+  for (const side of ['hub', 'cell'] as const) {
+    await sub(`${SAY[side]} clean-up keeps the cached builds of both portals' workers`, async () => {
+      players.forEach((p, i) => {
+        const at = new Date(Date.now() - (40 - i) * 24 * 3600_000);
+        r.files(p, { 'player/game.bin': 'built', 'build-manifest.json': JSON.stringify({ status: 'ok', finished: at.toISOString() }) });
+        fs.utimesSync(p, at, at);
+      });
+      fs.writeFileSync(path.join(r.root, 'player-cache', 'cache.log'), builders.map((b, i) => `2026-11-01T00:00:00Z built-ok ${path.basename(players[i])} ff_session_id=${b}\n`).join(''));
+      const one = await r.oneCleaner();
+      await r.cleanup(one ? 'hub' : side);
+      const kept = [0, 1, 2].filter((i) => has(players[i], 'player', 'game.bin'));
+      assert.deepEqual(kept.filter((i) => i < 2), [0, 1], "the two workers' builds stay");
+      // Where the running programs' folders cannot be read, no cached build goes at all; a CI computer's can be.
+      if (process.env.CI) assert.ok(!kept.includes(2), 'the build nobody at work made went: the pass did look at them');
+    });
+  }
+});
+
+computer('a CI job', { limit: 20 }, async (r, sub) => {
+  const job = r.ciJob('r1');
+  const goesOn = async () => {
+    await r.programs(job.list);
+    for (const side of ['hub', 'cell'] as const) {
+      if (!(await r.up(side))) continue;
+      assert.deepEqual(await r.reap(side, job.list), [], `${SAY[side]} leftover sweep ends none of it`);
+      await r.cleanup(side);
+    }
+    assert.ok(job.goesOn(), 'its program runs on');
+    assert.ok(has(job.work, 'target', 'debug', 'lib.rlib') && has(job.work, 'build.mjs'), 'its work folder is whole');
+  };
+  await sub('a CI job goes on when the second portal is connected', async () => {
+    await r.connect(5);
+    await goesOn();
+  });
+  await sub('a CI job goes on when the second portal is disconnected', async () => {
+    r.unassign();
+    await r.cellDown();
+    await goesOn();
   });
 });
 
@@ -425,6 +512,11 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     await goesOn();
     assert.ok(has(c.temp, 'work', 'untracked.txt'));
   });
+  await sub("a disconnect finishes once the second portal's workers' turns are over", async () => {
+    if (r.info(c).status === 'running') await r.endTurn(c);
+    await r.cellDown();
+    await goesOn();
+  });
   await sub('connecting again finds the same folders', async () => {
     await r.cellDown();
     await r.connect(5);
@@ -458,12 +550,15 @@ computer('disk space', { limit: 20 }, async (r, sub) => {
   });
 });
 
+/** RIG_ONLY names, as a pattern, the computers to run (a look at one case); unset, all. */
+const only = new RegExp(process.env.RIG_ONLY ?? '');
+
 /** In CI the job "Two portals on one computer" alone runs this, on each OS: the unit shards would only repeat it. */
 const elsewhere = process.env.CI && process.env.FF_TWO_PORTALS_TEST !== '1' ? 'its own CI job runs it (ci.yml, two-portals)' : false;
 
 void test('two portals on one computer', { concurrency: 4, skip: elsewhere }, async (t) => {
   await Promise.all(
-    computers.map(({ name, o, fn }) =>
+    computers.filter((c) => only.test(c.name)).map(({ name, o, fn }) =>
       t.test(name, async (c) => {
         const r = await Rig.start(o);
         c.after(() => r.stop());

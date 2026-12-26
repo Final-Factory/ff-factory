@@ -16,7 +16,7 @@ import type { HelperResult } from './privileged.ts';
 import type { MachineGuardEffects } from '../machine/hostGuard.ts';
 import { cleanupFactsFile, Daemon, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
 import { CHILDREN } from '../machine/childDaemons.ts';
-import { slotFree, readSlotState, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { liveFfuSlotMax, NoFreeSlot, readSlotState, slotFree, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { readCleanupFacts } from '../machine/leftovers.ts';
 import { gitSpawnSync } from './safeGit.ts';
 import { FAKE_PROBES, fakePoolDeps } from './testMachine.ts';
@@ -25,9 +25,10 @@ import { FAKE_PROBES, fakePoolDeps } from './testMachine.ts';
 export interface FakeProgram {
   pid: number;
   cmd: string;
-  session: string;
+  /** Absent: no worker's, as a CI job's. */
+  session?: string;
   /** The daemon that started its worker: `hub`, or the project. */
-  scope: string;
+  scope?: string;
 }
 
 /** An agent that answers a message at once, or stays mid-turn on one starting "long" until it is told "end". */
@@ -93,10 +94,16 @@ interface Inside {
   agentTempRoots(): string[];
   sandboxRoot(): string | undefined;
   machineHolds(): unknown;
+  owners?: Record<string, unknown>;
   writeCleanupFacts(): void;
   awake: () => void;
   guard?: { tick(): Promise<void>; blockReason(kind: string): string | undefined };
   ciRunnerScale?: unknown;
+  ffuReport?: { at: string };
+  ffuReportAt: number;
+  ffuReporting: boolean;
+  refreshFfuReport(): void;
+  reportStats(): Promise<void>;
   children?: { d: { script: string; nodeArgs: string[] }; projects?(): unknown };
 }
 
@@ -128,10 +135,11 @@ async function main() {
     mem: () => ({ free: 32 * 1024 ** 3, total: 64 * 1024 ** 3 }),
     runHelper: async () => ({ ok: false, output: 'no helper in the test' }) as unknown as HelperResult,
   };
+  const envs = (pids: number[]) => new Map(programs.filter((p) => p.session && pids.includes(p.pid)).map((p) => [p.pid, { session: p.session!, machine: cfg.id, root: cfg.root, scope: p.scope }]));
   const d = new Daemon(cfg, (i, s, _o, e) => new FakeAgent(i, s, e), FAKE_PROBES, poolDeps, guard, undefined, undefined, {
     procs: async () => programs.map((p) => ({ pid: p.pid, ppid: 1, cmd: p.cmd })),
-    envOf: async (pids) => new Map(programs.filter((p) => pids.includes(p.pid)).map((p) => [p.pid, { session: p.session, machine: cfg.id, root: cfg.root, scope: p.scope }])),
-    strictEnvOf: async (pids) => new Map(programs.filter((p) => pids.includes(p.pid)).map((p) => [p.pid, { session: p.session, machine: cfg.id, root: cfg.root, scope: p.scope }])),
+    envOf: async (pids) => envs(pids),
+    strictEnvOf: async (pids) => envs(pids),
     inspect: async (pids) => pids.map((pid) => ({ pid, startedAt: started })),
     kill: async (pid) => {
       ended.push(pid);
@@ -143,6 +151,22 @@ async function main() {
     now,
   });
   const me = d as unknown as Inside;
+  const slotDeps = (session: string, max: number): FfuSlotDeps => ({
+    root: cfg.root!,
+    session,
+    max,
+    facts: readCleanupFacts(cleanupFactsFile(appDir)),
+    now: () => Date.now(),
+    git: (args, cwd) => {
+      const r = gitSpawnSync(args, { cwd, encoding: 'utf8', windowsHide: true });
+      return { code: r.status ?? 1, out: String(r.stdout ?? ''), err: String(r.stderr ?? '') };
+    },
+    freeGB: () => 500,
+    write: () => {},
+    say: () => {},
+    sleep: () => {},
+    procs: () => [],
+  });
   me.awake = () => undefined;
   if (me.children) Object.assign(me.children.d, { script: import.meta.filename, nodeArgs: ['--no-warnings'] });
 
@@ -173,6 +197,7 @@ async function main() {
       sandboxRoot: me.sandboxRoot(),
       holds: me.machineHolds(),
       ended,
+      owned: Object.keys(me.owners ?? {}),
       scalesRunners: !!me.ciRunnerScale,
       watchesDisk: !!me.guard,
     }),
@@ -183,6 +208,8 @@ async function main() {
       await me.pool.tick?.();
     },
     endTurn: ({ session }: { session: string }) => (me.entries.get(session)?.s as FakeAgent | undefined)?.end(),
+    /** The computer's programs from now on. */
+    programs: ({ list }: { list: FakeProgram[] }) => void (programs = list),
     /** Two looks of the leftover reaper, further apart than any grace it gives a stopped worker's programs. */
     reap: async ({ list }: { list: FakeProgram[] }) => {
       programs = list;
@@ -197,28 +224,31 @@ async function main() {
     /** Whether `session` would be given FFU slot `slot` now, judged on the facts this daemon wrote for its workers. */
     slot: ({ slot, session }: { slot: string; session: string }) => {
       me.writeCleanupFacts();
-      const root = cfg.root!;
-      const s = readSlotState(root).slots.find((x) => x.id === slot);
+      const s = readSlotState(cfg.root!).slots.find((x) => x.id === slot);
       if (!s) throw new Error(`no slot ${slot}`);
-      const deps: FfuSlotDeps = {
-        root,
-        session,
-        max: 2,
-        facts: readCleanupFacts(cleanupFactsFile(appDir)),
-        now: () => Date.now(),
-        git: (args, cwd) => {
-          const r = gitSpawnSync(args, { cwd, encoding: 'utf8', windowsHide: true });
-          return { code: r.status ?? 1, out: String(r.stdout ?? ''), err: String(r.stderr ?? '') };
-        },
-        freeGB: () => 500,
-        write: () => {},
-        say: () => {},
-        sleep: () => {},
-        procs: () => [],
-      };
-      const free: unknown = slotFree(deps, s);
+      const free: unknown = slotFree(slotDeps(session, 2), s);
       // Newer code says why beside it.
       return typeof free === 'object' && free ? (free as { free?: boolean }).free === true : free === true;
+    },
+    /** What `ffu-slot take` answers a worker of this daemon: the slot, or that none is free. */
+    take: ({ session }: { session: string }) => {
+      me.writeCleanupFacts();
+      const max = liveFfuSlotMax(cfg.root!);
+      try {
+        return { max, slot: takeSlot(slotDeps(session, max), { remote: path.join(cfg.root!, 'no-such-remote') }) };
+      } catch (e) {
+        return { max, full: e instanceof NoFreeSlot, why: (e as Error).message };
+      }
+    },
+    /** Read the FFU slots again and tell the portal; answers when they were judged. */
+    slotReport: async () => {
+      me.writeCleanupFacts();
+      while (me.ffuReporting) await new Promise((r) => setTimeout(r, 10));
+      me.ffuReportAt = 0;
+      me.refreshFfuReport();
+      while (me.ffuReporting) await new Promise((r) => setTimeout(r, 10));
+      await me.reportStats();
+      return me.ffuReport?.at;
     },
     /** What it tells the other daemon on a timer, told now. */
     tick: () => {

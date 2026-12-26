@@ -72,6 +72,8 @@ export interface Look {
   tempRoot: string;
   holds: { paused?: string; total: number; parentUsed: number };
   ended: number[];
+  /** The workers whose request it knows to be open. */
+  owned: string[];
   scalesRunners: boolean;
   watchesDisk: boolean;
 }
@@ -88,6 +90,8 @@ export interface RigOptions {
   /** The computer's agent limit (default 6). */
   limit?: number;
   maxUnity?: number;
+  /** The computer's FFU build slots, set in the main portal (default 4). */
+  ffuSlots?: number;
   /** More of the parent's daemon.json. */
   config?: Record<string, unknown>;
 }
@@ -143,6 +147,7 @@ export class Rig {
       portalUrl: url,
       noSsh: true,
     }).token;
+    if (o.ffuSlots) Object.assign(this.hub.store.machines.get(MACHINE)!, { ffuSlotCount: { count: o.ffuSlots } });
     fs.writeFileSync(path.join(this.root, 'secrets', 'machine-token'), `${this.token}\n`);
     fs.writeFileSync(
       path.join(this.root, 'daemon', 'daemon.json'),
@@ -341,6 +346,10 @@ export class Rig {
     p.places.set(id, { cwd, ...(o.sandbox ? { sandbox: o.sandbox } : {}) });
     const request = `w${++this.requests}`;
     p.store.putWork({ id: request, title: request, status: 'active', sessionIds: [id] } as unknown as WorkItem);
+    if (await this.up(side)) {
+      this.tellWork(side);
+      await until(`${side}'s daemon told of ${request}`, async () => (await this.look(side)).owned.includes(id), () => this.tail(side));
+    }
     if (o.start !== false) p.sessions.send(id, o.long ? 'long task' : 'hello');
     return { id, side, request, temp: path.join(this.root, 'tmp', `ffa-${id}`) };
   }
@@ -413,6 +422,7 @@ export class Rig {
    * holds). It is planned first, and nothing is removed if the plan names a path outside the test's own folder.
    */
   async cleanup(side: Side) {
+    if (side === 'cell' && (await this.oneCleaner())) return;
     // A pass's own git calls make a clone look used: every folder is old again for the plan, and for the pass.
     const old = () => {
       for (const e of fs.readdirSync(path.join(this.root, 'tmp'), { withFileTypes: true })) if (e.isDirectory() && e.name.startsWith('ffa-')) this.age(path.join(this.root, 'tmp', e.name));
@@ -429,6 +439,34 @@ export class Rig {
     if (!r.ok) throw new Error(`${side}'s clean-up did not run: ${r.error}${this.tail(side)}`);
     return r.summary!;
   }
+  /** Only the computer's own daemon cleans its disk, for both portals: the project daemon refuses a pass. */
+  async oneCleaner(): Promise<boolean> {
+    const a = await this.ask<'cleanup_result'>('cell', { type: 'cleanup_now', dryRun: true });
+    return !a.ok && /cleaned by its main daemon/.test(a.error ?? '');
+  }
+
+  /** Both daemons see these programs on the computer from now on. */
+  async programs(list: FakeProgram[]): Promise<void> {
+    for (const s of ['hub', 'cell'] as const) if (await this.up(s)) await this.op(s, 'programs', { list });
+  }
+  private jobs: ChildProcess[] = [];
+  /** A stand-in CI job: a real process that runs from runner `name`'s work folder until the rig stops, and its runner's program. */
+  ciJob(name: string): { list: FakeProgram[]; work: string; goesOn: () => boolean } {
+    const runner = path.join(this.root, 'ffu-runners', name);
+    const work = path.join(runner, '_work', 'ffu', 'ffu');
+    const script = path.join(work, 'build.mjs');
+    this.files(runner, { '.runner': '{}', '_work/ffu/ffu/build.mjs': 'process.stdin.resume().on("end", () => process.exit());', '_work/ffu/ffu/target/CACHEDIR.TAG': 'Signature: 8a477f597d28d172789f06886806bc55', '_work/ffu/ffu/target/debug/lib.rlib': 'built' });
+    const job = spawn(process.execPath, [script], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    this.jobs.push(job);
+    return {
+      work,
+      list: [
+        { pid: 910001, cmd: `${path.join(runner, 'bin', 'Runner.Worker')} spawnclient 1 2` },
+        { pid: job.pid!, cmd: `${process.execPath} ${script}` },
+      ],
+      goesOn: () => job.exitCode === null && job.signalCode === null,
+    };
+  }
 
   async reap(side: Side, list: FakeProgram[]): Promise<number[]> {
     await this.tickBoth();
@@ -437,6 +475,11 @@ export class Rig {
 
   async stop(): Promise<void> {
     await this.stopParent();
+    for (const j of this.jobs.filter((x) => x.exitCode === null && !x.signalCode)) {
+      const gone = new Promise((r) => j.once('exit', r));
+      j.stdin!.end();
+      await gone;
+    }
     // To look at a failure: RIG_LOGS names a folder that gets both daemons' logs.
     const logs = process.env.RIG_LOGS;
     if (logs) for (const s of ['hub', 'cell'] as const) if (fs.existsSync(path.join(this.appDir(s), 'rig.log'))) fs.copyFileSync(path.join(this.appDir(s), 'rig.log'), path.join(logs, `${path.basename(this.scratch)}-${s}.log`));
