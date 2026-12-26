@@ -1189,7 +1189,11 @@ function checkStaleOutput(key: string, value: unknown): Partial<StaleOutputSetti
  * file at its next connection (server/configMigration.ts ffboxTokenHash).
  */
 function setFfboxToken(file: string, cfg: Config, raw: Record<string, unknown>, text: string, hash: string | undefined): { before: unknown; after: unknown } {
-  const hashFile = cfg.providers?.ffbox?.tokenSha256File ?? path.join(secretsDirOf(file), FFBOX_HASH_FILE);
+  const secretsDir = secretsDirOf(file);
+  const own = path.join(secretsDir, FFBOX_HASH_FILE);
+  const configured = cfg.providers?.ffbox?.tokenSha256File;
+  // A cell never writes the main portal's file (w11558).
+  const hashFile = configured && !(cfg.cellMode && path.relative(path.dirname(secretsDir), configured).startsWith('..')) ? configured : own;
   const before = ffboxTokenHash(cfg);
   writeFfboxTokenHash(hashFile, hash, file);
   const named = getPath(raw, 'providers.ffbox.tokenSha256File');

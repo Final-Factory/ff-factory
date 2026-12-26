@@ -512,8 +512,9 @@ export function machineGlance(m: Machine, sessions: SessionInfo[], now: number, 
  * cannot update, or an updater that has stopped running: shared/updaterHealth.ts), or online with its free slots.
  */
 export function providerGlance(p: Provider, now: number): Glance {
+  if (p.movedTo) return { tone: 'grey', label: `Moved to ${p.movedTo}`, attention: 0 };
   if (!p.enabled) return { tone: 'grey', label: 'Switched off', attention: 0 };
-  if (!p.tokenSet) return { tone: 'amber', label: 'No connector token', attention: 0 };
+  if (!p.tokenSet) return { tone: 'amber', label: 'No connector token', detail: p.tokenProblem, attention: 0 };
   if (!p.online) return { tone: p.lastSeen ? 'red' : 'grey', label: p.lastSeen ? 'Connector offline' : 'Waiting for the connector', detail: p.lastSeen ? `seen ${fmtRelative(p.lastSeen, now)}` : undefined, attention: 0 };
   const u = updaterHealth(p.updater, now);
   if (u && u.state !== 'ok') return { tone: 'red', label: 'Updates failing', detail: u.line.replace(/^FFBox updates failing: /, ''), attention: 0 };

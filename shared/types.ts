@@ -1921,6 +1921,12 @@ export interface Provider {
   enabled: boolean;
   /** Whether a connector token is configured (its hash; the token itself is never kept). */
   tokenSet: boolean;
+  /** Why no token can be checked: none set, or its hash file is missing, unreadable or damaged (never what it holds). */
+  tokenProblem?: string;
+  /** FFBox's connector belongs to another portal now: the main portal after the Final Factory split. */
+  movedTo?: string;
+  /** The newest refused connection while none is up. */
+  refused?: { at: string; why: string };
   online: boolean;
   connectedSince?: string;
   lastSeen?: string;

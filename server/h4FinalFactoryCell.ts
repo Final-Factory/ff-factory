@@ -18,6 +18,7 @@ import path from 'node:path';
 import { namesPortal } from '../shared/portalWork.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
+import { ownCellPaths } from './configMigration.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -733,7 +734,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   if (hubCfg) {
     const publicUrl = opts.publicUrl ?? (typeof hubCfg.publicUrl === 'string' && hubCfg.publicUrl ? `${hubCfg.publicUrl.replace(/\/+$/, '')}/p/${HUB_PROJECT}` : `http://127.0.0.1:${port}/p/${HUB_PROJECT}`);
     const ffCfg = {
-      ...hubCfg,
+      ...ownCellPaths(hubCfg, ffCellRoot).out,
       port,
       host: '127.0.0.1',
       trustProxy: false,
