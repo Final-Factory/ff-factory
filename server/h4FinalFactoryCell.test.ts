@@ -112,7 +112,7 @@ function makeFixture(hubRoot: string) {
 }
 
 describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --apply / --join)', () => {
-  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
+  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', async () => {
     const base = tmpDir('ff-w8946-mig-');
     const hubRoot = path.join(base, 'hub');
     const ffRoot = path.join(base, 'ff-cell');
@@ -139,7 +139,7 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false, 'dry run must not write H4 marker');
 
       // 2. Apply split
-      const applied = applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true });
+      const applied = await applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true });
       assert.deepEqual(applied.problems, []);
       assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), true);
@@ -235,12 +235,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
 });
 
 describe('w11551: the split and the reports', () => {
-  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', () => {
+  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', async () => {
     const base = tmpDir('ff-w11551-');
     const [hub, ff] = [path.join(base, 'hub'), path.join(base, 'ff-cell')];
     try {
       makeFixture(hub);
-      const r = applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true });
+      const r = await applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true });
       assert.deepEqual(r.problems, []);
       const list = (root: string) => new ReportStore(path.join(root, 'data')).list().map((x) => `${x.id} ${x.workId}`).sort();
       assert.deepEqual(list(hub), ['r1 w8946', 'r3 w1']);

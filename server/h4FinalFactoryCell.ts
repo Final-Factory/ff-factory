@@ -608,7 +608,7 @@ export const splitHubConfig = (cfg: Record<string, any>): Record<string, any> =>
 });
 
 /** Apply H4 split: backs up hub files first, splits data into hub + ffCell, updates configs & projects.json, verifies all invariants. */
-export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Options = {}): H4PlanResult {
+export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Options = {}): Promise<H4PlanResult> {
   const agyOwner: AgyOwner = opts.agyOwner ?? 'hub';
   const port = opts.port ?? 7411;
   const hubData = path.join(hubRoot, 'data');
@@ -734,7 +734,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
 
   // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies: its
   // clean-up removes them in time, and a rollback finds them there. The cell takes the attachments in when it starts.
-  const files = copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
+  const files = await copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
 
   // 11. Update hub config.json, ff config.json, and hub projects.json
   const hubCfg = readJson<Record<string, any>>(path.join(hubConfigDir, 'config.json'));
@@ -904,7 +904,7 @@ async function main(argv: string[]) {
     console.log(JSON.stringify({ ok: true, action: 'join', ...res }, null, 2));
     return;
   }
-  const res = apply ? applyH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner, onCopy }) : planH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner });
+  const res = apply ? await applyH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner, onCopy }) : planH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner });
   console.log(formatH4Report(res));
   if (res.problems.length) process.exit(1);
 }

@@ -58,7 +58,7 @@ function history(file: string, prs: string[], runs: string[]) {
   db.close();
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11547-'));
   hub = path.join(base, 'hub');
   cell = path.join(hub, 'projects', 'final-factory');
@@ -102,7 +102,7 @@ beforeEach(() => {
   v.add({ name: 'claude-ben', kind: 'claude', value: `sk-ant-oat01-${'a'.repeat(80)}`, owner: 'ben' });
   v.add({ name: 'steam', kind: 'env', env: 'FFSTEAM_PASSWORD', value: 'steam-secret', owner: 'ben' });
 
-  assert.deepEqual(applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true }).problems, []);
+  assert.deepEqual((await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true })).problems, []);
   // Everything below happens after the split.
   const past = new Date(Date.now() - 60_000);
   for (const root of [hub]) for (const rel of Object.keys(tree(root))) fs.utimesSync(path.join(root, rel), past, past);

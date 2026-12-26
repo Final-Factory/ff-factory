@@ -38,7 +38,7 @@ const until = async (what: string, cond: () => boolean) => {
 };
 
 /** A main portal's folder, split: the cell is <hub>/projects/final-factory, as on the VM. */
-function split() {
+async function split() {
   const hub = tmpDir('ff-w11558-');
   const cell = path.join(hub, 'projects', HUB_PROJECT);
   const token = mintProviderToken();
@@ -50,12 +50,12 @@ function split() {
   write(path.join(hub, 'data', 'projects.json'), { projects: [] });
   const original = { port: 7410, publicUrl: 'https://hub.example', dataDir: path.join(hub, 'data'), hostDiskPaths: [hub], providers: { ffbox: { enabled: true, tokenSha256File: hubHash } } };
   write(path.join(hub, 'config', 'config.json'), original);
-  applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true });
+  await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true });
   return { hub, cell, token, hubHash, original, cellConfig: path.join(cell, 'config', 'config.json'), cellSecrets: path.join(cell, 'secrets'), ownHash: path.join(cell, 'secrets', FFBOX_HASH_FILE) };
 }
 
 /** The cell's config as the split wrote it before w11558. */
-function asSplitBefore(s: ReturnType<typeof split>) {
+function asSplitBefore(s: Awaited<ReturnType<typeof split>>) {
   const cfg = read(s.cellConfig);
   cfg.providers.ffbox.tokenSha256File = s.hubHash;
   cfg.hostDiskPaths = [s.hub];
@@ -63,10 +63,10 @@ function asSplitBefore(s: ReturnType<typeof split>) {
 }
 
 /** What the cell's service sees of the main portal's secrets: nothing. */
-const hideHubSecrets = (s: ReturnType<typeof split>) => fs.renameSync(path.join(s.hub, 'secrets'), path.join(s.hub, 'hidden'));
+const hideHubSecrets = (s: Awaited<ReturnType<typeof split>>) => fs.renameSync(path.join(s.hub, 'secrets'), path.join(s.hub, 'hidden'));
 
 /** The main portal and the cell, each on the config in its folder, and FFBox's connector dialling the main portal. */
-async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeof split>) {
+async function serve(t: { after: (fn: () => void) => void }, s: Awaited<ReturnType<typeof split>>) {
   const hubSecrets = tmpDir('ff-w11558-hubsecrets-');
   const secretFile = path.join(s.cellSecrets, 'hub-secret');
   write(secretFile, `${cellSecret(hubSecrets, HUB_PROJECT)}\n`);
@@ -135,7 +135,7 @@ async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeo
 
 describe("w11558: FFBox's connector after the Final Factory split", () => {
   it('connects through the main portal to a cell that was just split', async (t) => {
-    const s = split();
+    const s = await split();
     hideHubSecrets(s);
     const cfg = read(s.cellConfig);
     assert.equal(cfg.providers.ffbox.tokenSha256File, s.ownHash);
@@ -148,7 +148,7 @@ describe("w11558: FFBox's connector after the Final Factory split", () => {
   });
 
   it('repairs a cell split before, which refused the connector and says why', async (t) => {
-    const s = split();
+    const s = await split();
     asSplitBefore(s);
     hideHubSecrets(s);
     const before = fs.readFileSync(s.cellConfig, 'utf8');
@@ -175,8 +175,8 @@ describe("w11558: FFBox's connector after the Final Factory split", () => {
     assert.equal(now.pm.summary().refused, undefined);
   });
 
-  it('says so when the cell has no copy of the hash file, and never writes the main portal\'s', (t) => {
-    const s = split();
+  it('says so when the cell has no copy of the hash file, and never writes the main portal\'s', async (t) => {
+    const s = await split();
     asSplitBefore(s);
     fs.rmSync(s.ownHash);
     assert.deepEqual(repairCellConfig(s.cellConfig, s.cellSecrets).warnings.filter((w) => /FFBox/.test(w)), [], 'the named file still reads: nothing is broken');
@@ -197,8 +197,8 @@ describe("w11558: FFBox's connector after the Final Factory split", () => {
     assert.match(repairCellConfig(s.cellConfig, s.cellSecrets).warnings.join('\n'), /FFBox cannot connect: .* its own copy .* is missing/);
   });
 
-  it('names other main-portal paths, leaves a portal that is no cell alone, and the join puts the paths back', () => {
-    const s = split();
+  it('names other main-portal paths, leaves a portal that is no cell alone, and the join puts the paths back', async () => {
+    const s = await split();
     write(s.cellConfig, { ...read(s.cellConfig), anthropicApiKeyFile: path.join(s.hub, 'secrets', 'api-key'), voice: { uvPath: path.join(s.hub, 'app', 'uv') } });
     assert.match(repairCellConfig(s.cellConfig, s.cellSecrets).warnings.join('\n'), /cannot see: anthropicApiKeyFile \([^,]*\)$/);
     const hubConfig = path.join(s.hub, 'config', 'config.json');
@@ -211,7 +211,7 @@ describe("w11558: FFBox's connector after the Final Factory split", () => {
   });
 
   it("shows on the main portal what Final Factory's portal says of FFBox: linked, unlinked, unreachable, older", async (t) => {
-    const s = split();
+    const s = await split();
     hideHubSecrets(s);
     const { pm, connect, hubPm, cellProxy, clock, cell, stopCell } = await serve(t, s);
     const seen: unknown[] = [];
