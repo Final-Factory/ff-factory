@@ -140,6 +140,12 @@ and an owner's acknowledgement there approves one that waits. At most `coverage.
 the game repo's PRs unreadable it files nothing that pass. Each pass logs `bug threads: coverage since <day>: N
 thread(s), M owned, K unowned, F filed, L left for lothsahn` (and `, B with FFBox now`) and one `bug threads: unowned: …` line per thread, with
 `filed as w…`, `left for lothsahn` or the FFBox conversation working on it (`portal_logs` grep "bug threads").
+**A report sent from the game counts like a player's own post**: the in-game reporter opens its thread through the
+"Bug Bot" webhook, so a bot as opener does not rule a thread out. Until w11574 the check dropped every bot-opened thread without
+saying so: a crash sent from the game was never filed. Its form fields (the encrypted email, the
+attached files' names) are not read as the player's words (`foldedReport`). Only a thread our own bot opened is left out,
+and only where the reader knows our bot's id (reading Discord with a token); the line then ends `, O more opened by our own bot and left out`.
+An opening post that could not be read is noted in the line, judged by its title and read again next pass.
 This replaces the orchestrators' hourly bug-thread timers.
 
 Why here and not in FFBox: FFBox's listener sees an operator's plain reply but declines it at the engage gate
