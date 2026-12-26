@@ -201,17 +201,23 @@ async function listed(dir: string, git: GitRun, what: string, args: string[]): P
   return n ? [`${n} ${what}`] : [];
 }
 
+/** The ignored files at `dir` that nothing makes again, by name (onlyIn). */
+export async function ignoredIn(dir: string, git: GitRun = realGit): Promise<string[]> {
+  const status = await git(dir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--no-renames', '--ignored', '--untracked-files=normal', '--ignore-submodules=dirty', '-z']);
+  if (status.code !== 0) return ['ignored files git could not list'];
+  const found: string[] = [];
+  for (const l of status.stdout.split('\0')) if (l.startsWith('!! ')) found.push(...(await ignoredUnsaved(dir, l.slice(3))));
+  return found;
+}
+
 /**
  * What only this checkout holds, which its deletion would lose and a switch would not: ignored files nothing makes again (every used
  * sandbox of the game has some: sound banks, screenshots, editor settings; w11545), commits on no remote, and stashes.
  */
 export async function onlyIn(dir: string, git: GitRun = realGit): Promise<string[]> {
   if (!fs.existsSync(dir)) return [];
-  const status = await git(dir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--no-renames', '--ignored', '--untracked-files=normal', '--ignore-submodules=dirty', '-z']);
-  const ignored = status.code === 0 ? [] : ['ignored files git could not list'];
-  if (status.code === 0) for (const l of status.stdout.split('\0')) if (l.startsWith('!! ')) ignored.push(...(await ignoredUnsaved(dir, l.slice(3))));
   return [
-    ...ignored,
+    ...(await ignoredIn(dir, git)),
     ...(await listed(dir, git, 'commit(s) on no remote', ['rev-list', '--max-count=50', 'HEAD', '--branches', '--not', '--remotes'])),
     ...(await listed(dir, git, 'stash(es)', ['stash', 'list', '--format=%H'])),
   ];

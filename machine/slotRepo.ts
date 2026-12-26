@@ -317,7 +317,9 @@ export async function keepSlotStash(git: StoreGit, id: string, dir: string, sign
   for (const ref of await refsUnder(git, 'refs/kept-stash/', dir, signal)) await git(['-C', dir, 'update-ref', '-d', ref], { signal, timeoutMs: 60_000 });
   for (const ref of await refsUnder(git, keptStashPrefix(id), undefined, signal)) await git(['update-ref', '-d', ref], { signal, timeoutMs: 60_000 });
   const list = await git(['-C', dir, 'stash', 'list', '--format=%H'], { signal, timeoutMs: 60_000 });
-  const shas = list.code === 0 ? list.stdout.split('\n').map((l) => l.trim()).filter(Boolean) : [];
+  // w11600: a list that could not be read is no empty one: the folder that holds the only copy goes next.
+  if (list.code !== 0) return `its stash could not be read (${list.code}): ${short(list.stderr || list.stdout)}`;
+  const shas = list.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!shas.length) return undefined;
   for (const [n, sha] of shas.entries()) {
     const r = await git(['-C', dir, 'update-ref', `refs/kept-stash/${n}`, sha], { signal, timeoutMs: 60_000 });

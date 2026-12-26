@@ -20,6 +20,7 @@ import { MAX_ATTACHMENTS_RANGE } from '../shared/attachments.ts';
 import { STOP_KINDS } from './intakeRules.ts';
 import { STALE_OUTPUT_DEFAULTS, staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { poolLimits, poolSettingProblem, weeklyCapsProblem, type PoolConfigKey } from './tokenPool.ts';
+import { dataGuardSettings } from './dataGuard.ts';
 import { AUTO_COMPACT_LIMITS, EARLY_COMPACT_MIN_TOKENS } from './autoCompact.ts';
 
 /** The efforts worker.effort takes (w2000, lothsahn's brief: "validated to low, medium, high or max"). */
@@ -48,6 +49,12 @@ export const SETTABLE_KEYS = [
   'hostGuard.cleanup.softFreeGB',
   // The portal's pictures and videos of idle conversations (w2268, server/mediaRetention.ts): days, 0 never.
   'hostGuard.cleanup.mediaDays',
+  // The data guard's deleting of old chats (w11603, server/dataGuard.ts): how long they stay, from how full a disk they go, the
+  // switch that keeps them all, and the pause after a project's move.
+  'dataGuard.retainDays',
+  'dataGuard.pruneAtUsedPercent',
+  'dataGuard.deleteChats',
+  'dataGuard.movePauseDays',
   'machines.cleanup.everyMinutes',
   'machines.cleanup.softFreeGB',
   // The stale build and run output rules (w459, server/staleOutput.ts): this host's, and every machine's.
@@ -1027,6 +1034,28 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error(`${key} is 0 (never) or a whole number of days from 1 to 3650`);
       return n;
     }
+    case 'dataGuard.retainDays': {
+      const n = Number(value);
+      if (typeof value === 'boolean' || !Number.isInteger(n) || n < 1 || n > 3650) throw new Error(`${key} is a whole number of days from 1 to 3650`);
+      return n;
+    }
+    case 'dataGuard.pruneAtUsedPercent': {
+      // Not below where it starts compressing: the guard would raise it to that without a word.
+      const n = Number(value);
+      const floor = Math.max(10, cfg ? dataGuardSettings(cfg).gzipAtUsedPercent : 10);
+      if (!Number.isInteger(n) || n < floor || n > 98) throw new Error(`${key} is a whole percentage of the disk from ${floor} to 98`);
+      return n;
+    }
+    case 'dataGuard.deleteChats': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (chats past their retention are deleted) or false (none is)`);
+    }
+    case 'dataGuard.movePauseDays': {
+      const n = Number(value);
+      if (typeof value === 'boolean' || value === '' || !Number.isInteger(n) || n < 0 || n > 60) throw new Error(`${key} is 0 (no pause) or a whole number of days from 1 to 60`);
+      return n;
+    }
     case 'hostGuard.cleanup.softFreeGB':
     case 'machines.cleanup.softFreeGB': {
       // The portal's at or below its warn level is fine (w1101: its default is warnFreeGB); above its critical level.
@@ -1421,6 +1450,14 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     if (v === undefined) delete a[field];
     else a[field] = v as number;
     cfg.attachments = a;
+  }
+  // Live: the guard reads them at each pass (server/index.ts guardData).
+  else if (key === 'dataGuard.retainDays' || key === 'dataGuard.pruneAtUsedPercent' || key === 'dataGuard.deleteChats' || key === 'dataGuard.movePauseDays') {
+    const g: Record<string, unknown> = { ...cfg.dataGuard };
+    const field = key.slice('dataGuard.'.length);
+    if (v === undefined) delete g[field];
+    else g[field] = v;
+    cfg.dataGuard = g;
   }
   else if (key === 'claudeAccounts.dispatcher') {
     const accounts = { ...cfg.claudeAccounts };
