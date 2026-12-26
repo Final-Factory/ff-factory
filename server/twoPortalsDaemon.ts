@@ -213,15 +213,17 @@ async function main() {
     endTurn: ({ session }: { session: string }) => (me.entries.get(session)?.s as FakeAgent | undefined)?.end(),
     /** The computer's programs from now on. */
     programs: ({ list }: { list: FakeProgram[] }) => void (programs = list),
-    /** Two looks of the leftover reaper, further apart than any grace it gives a stopped worker's programs. */
+    /**
+     * Looks of the leftover reaper, the last two further from the first than any grace it gives a stopped worker's programs.
+     * Each is a minute on, as a look soon after the daemon's own is skipped; the first may only join one of those already going.
+     */
     reap: async ({ list }: { list: FakeProgram[] }) => {
       programs = list;
       ended.length = 0;
-      await me.leftovers.tick();
-      ahead += 3 * 60 * 60_000;
-      await me.leftovers.tick();
-      ahead += 60_000;
-      await me.leftovers.tick();
+      for (const on of [60_000, 60_000, 3 * 60 * 60_000, 60_000]) {
+        ahead += on;
+        await me.leftovers.tick();
+      }
       return ended;
     },
     /** Whether `session` would be given FFU slot `slot` now, judged on the facts this daemon wrote for its workers. */
