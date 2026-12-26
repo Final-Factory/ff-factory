@@ -1267,7 +1267,8 @@ worker carries on without asking anybody.
 own token that is write-restricted (`CreateRestrictedToken`, which needs no admin right and changes nothing on the system). Windows
 then allows a write only when the access list grants it to the user and also to one of the token's restricting SIDs. One of
 those is made from the own folder's path, and only that folder grants it. The launcher sets the access lists of the temp
-root and the own folder; nothing outside the worker root is touched. It keeps the integrity level workers have on that computer. Before
+root and the own folder; nothing outside the worker root is touched. An entry there for a Windows capability (`S-1-15-3-...`,
+which beast and LothDesktop have on several folders of the worker root) is kept when it only reads or passes through. It keeps the integrity level workers have on that computer. Before
 each start the worker's agent host tries it: a program behind it must write the own folder and the sandbox (`ownTempHolds`). When that fails,
 the host logs it and starts claude without it, and so does the daemon while the launcher is not built: a worker is never held up.
 
@@ -1290,6 +1291,8 @@ the host logs it and starts claude without it, and so does the daemon while the 
 - Windows: a folder made with an access list of its own (Python's `mkdtemp`) inside another worker's folder does not
   take the folder's list, so it stays writable to a process that knows its path.
 - Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
+- Windows: a worker's folder made before the setting was turned on stays writable to the others until its own worker starts
+  through the launcher, which is what sets the folder's list (measured on beast, 2026-12-26). It ends as those workers do.
 - Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
   change it; workers of other sandboxes can read, delete or replace it (a new file moved over it), but not change
   it in place. The delete is granted by name: Server 2025 asks a restricting SID for it, Windows 11 26300 does not. Agents that share a sandbox can for

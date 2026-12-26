@@ -36,7 +36,15 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   const boxA = path.join(root, 'sandboxes', 'a b'), boxB = path.join(root, 'sandboxes', 'b');
   for (const d of [MATE, boxA, boxB]) fs.mkdirSync(d, { recursive: true });
   const fenceOf = (o: string, low = true) => ({ exe: exe!, tempRoot: tmp, own: o, sandbox: o === SIB ? boxB : boxA, low });
+  // Two capability entries, as Windows puts one on an install folder: one passes through, one writes.
+  const PASS = 'S-1-15-3-1024-1-2-3-4-5-6-7-8', WRITES = 'S-1-15-3-1024-8-7-6-5-4-3-2-1';
+  sh('icacls', [tmp, '/grant', `*${PASS}:(S,X)`, `*${WRITES}:(M)`]);
+  const seeded = sh('icacls', [tmp]).out;
+  assert.ok(seeded.includes(PASS) && seeded.includes(WRITES), seeded);
   for (const o of [OWN, SIB, MATE]) assert.ok(ownTempHolds(fenceOf(o), (l) => rows.push(l)), rows.join('\n'));
+  const guarded = sh('icacls', [tmp]).out;
+  assert.equal(guarded.split(`${PASS}:(S,X)`).length, 2, `the entry that passes through stays, once after three starts: ${guarded}`);
+  assert.ok(!guarded.includes(WRITES), `the entry that writes goes: ${guarded}`);
   assert.ok(ownTempHolds(fenceOf(OWN, false), (l) => rows.push(l)), `with the Low fence off: ${rows.join('\n')}`);
   // A folder made after the launcher guarded the temp root, that nobody granted (another worker's own folder would be granted: its SID comes from its path).
   const noBox = path.join(tmp, 'nobox');

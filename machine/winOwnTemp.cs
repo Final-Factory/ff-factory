@@ -22,7 +22,9 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 
 static class OwnTemp {
@@ -68,11 +70,25 @@ static class OwnTemp {
     return "S-1-5-21-" + BitConverter.ToUInt32(h, 0) + "-" + BitConverter.ToUInt32(h, 4) + "-" + BitConverter.ToUInt32(h, 8) + "-" + (BitConverter.ToUInt32(h, 12) | 0x80000000u);
   }
 
+  // Windows gives packaged apps a way through a folder by an entry for a capability (S-1-15-3-...), on the worker root's folders
+  // too. Such an entry that only reads or passes through is kept; one that writes is not, and no worker's token holds one.
+  static string Capabilities(string dir) {
+    StringBuilder kept = new StringBuilder();
+    foreach (FileSystemAccessRule r in new DirectoryInfo(dir).GetAccessControl(AccessControlSections.Access).GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+      string who = r.IdentityReference.Value; int may = (int)r.FileSystemRights;
+      if (r.AccessControlType != AccessControlType.Allow || !who.StartsWith("S-1-15-3-", StringComparison.Ordinal) || (may & ~0x1200a9) != 0) continue;
+      string flags = ((r.InheritanceFlags & InheritanceFlags.ObjectInherit) != 0 ? "OI" : "") + ((r.InheritanceFlags & InheritanceFlags.ContainerInherit) != 0 ? "CI" : "")
+        + ((r.PropagationFlags & PropagationFlags.NoPropagateInherit) != 0 ? "NP" : "") + ((r.PropagationFlags & PropagationFlags.InheritOnly) != 0 ? "IO" : "");
+      kept.Append("(A;" + flags + ";0x" + may.ToString("x") + ";;;" + who + ")");
+    }
+    return kept.ToString();
+  }
+
   // This folder only: SetFileSecurity walks no children, so a temp root of a million files costs one call. What is made in
   // it from now on inherits. OW (owner rights) at read: the owner, which every worker is, could else rewrite the list.
   static void Guard(string dir, string more) {
     IntPtr sd;
-    string s = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)(A;OICI;0x1200a9;;;OW)" + more;
+    string s = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)(A;OICI;0x1200a9;;;OW)" + more + Capabilities(dir);
     Ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(s, 1, out sd, IntPtr.Zero), "the access list of " + dir);
     try { Ok(SetFileSecurityW(dir, unchecked((int)0x80000004), sd), "SetFileSecurity " + dir); } finally { LocalFree(sd); }
   }
