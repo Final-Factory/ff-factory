@@ -180,8 +180,8 @@ case "${1:-}" in
     [ "$4" = --undo ] || cat "$5"/*.list >"$CHATS_SEEN.list"
     case "$4" in
       --check) echo '{"toRestore": 1}' ;;
-      --plan) echo data/transcripts/s-gone.jsonl >"$5/0.names" ;;
-      --apply) (cd "$5/0" && find . -type f) >"$CHATS_SEEN.files"; cat "$5/0/data/transcripts/s-gone.jsonl" >"$CHATS_SEEN.text" ;;
+      --plan) printf '%s\n' data/transcripts/s-gone.jsonl data/uploads/s-gone/p1.png >"$5/0.names" ;;
+      --apply) (cd "$5/0" && find . -type f | sort) >"$CHATS_SEEN.files"; cat "$5/0/data/transcripts/s-gone.jsonl" >"$CHATS_SEEN.text" ;;
     esac
     ;;
   server/vaultCli.ts)
@@ -239,6 +239,8 @@ world() {
   printf '{"schema":1}\n' >"$r/data/unit-watchdog.json"
   mkdir -p "$r/data/transcripts"
   printf 'what it said\n' >"$r/data/transcripts/s-gone.jsonl"
+  mkdir -p "$r/data/uploads/s-gone"
+  echo picture >"$r/data/uploads/s-gone/p1.png"
   printf 'still there\n' >"$r/data/transcripts/s-kept.jsonl"
   printf 'secret-value\n' >"$r/secrets/token"
   printf 'session-data\n' >"$r/home/.claude/projects/s1.jsonl"
@@ -497,7 +499,8 @@ out=$(h4 check-chats) || fail "check-chats failed: $out"
 printf '%s\n' "$out" | matches -F '"toRestore": 1' || fail "check-chats prints no counts: $out"
 in_scope "$chats_js --check"
 matches -F data/transcripts/s-gone.jsonl "$W/chats.list" || fail "check-chats did not list the chats: $(cat "$W/chats.list")"
-! matches -vE ' data/transcripts/|^whole-archive$' "$W/chats.list" || fail "check-chats listed more than the chats: $(cat "$W/chats.list")"
+matches -F data/uploads/s-gone/p1.png "$W/chats.list" || fail "check-chats did not list the pictures: $(cat "$W/chats.list")"
+! matches -vE ' data/(transcripts|uploads)/|^whole-archive$' "$W/chats.list" || fail "check-chats listed more than the chats and pictures: $(cat "$W/chats.list")"
 h4 check-chats --missing >/dev/null || fail "check-chats --missing failed"
 ! matches -F -- ' -xzf ' "$W/ssh.log" || fail "check-chats took files out of the archive"
 for bad in 'check-chats x' 'restore-chats' 'restore-chats --by' 'restore-chats --by ben x' 'undo-restore-chats' 'undo-restore-chats --missing'; do
@@ -519,14 +522,14 @@ if out=$(h4 check-chats); then fail "check-chats took an odd path"; fi
 cp "$W/result.keep" "$W/srv/fff/data/migrate-h4.result.json"
 ! matches -E -- '--(apply|undo)' "$W/node.log" || fail "a check or a refused command restored: $(cat "$W/node.log")"
 out=$(h4 restore-chats --by lothsahn) || fail "restore-chats failed: $out"
-[ "$(cat "$W/chats.files")" = ./data/transcripts/s-gone.jsonl ] || fail "restore-chats fetched something else: $(cat "$W/chats.files")"
+[ "$(cat "$W/chats.files")" = "$(printf '%s\n' ./data/transcripts/s-gone.jsonl ./data/uploads/s-gone/p1.png)" ] || fail "restore-chats fetched something else: $(cat "$W/chats.files")"
 [ "$(cat "$W/chats.text")" = "what it said" ] || fail "restore-chats fetched another text: $(cat "$W/chats.text")"
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-chats does not say who asked: $out"
 h4 undo-restore-chats --by lothsahn >/dev/null || fail "undo-restore-chats failed"
 matches -F -- "$chats_js --undo" "$W/node.log" || fail "undo-restore-chats did not undo: $(cat "$W/node.log")"
 ! compgen -G "$W/srv/fff/.h4-dryrun.*" >/dev/null || fail "the chats commands left their scratch"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the chats commands touched a service: $(cat "$W/sc.log")"
-echo "ok: check-chats lists only the chats of the split's archive; restore-chats checks the archive, fetches only the named ones and needs a name"
+echo "ok: check-chats lists only the chats and pictures of the split's archive; restore-chats checks the archive, fetches only the named ones and needs a name"
 
 if out=$(FAKE_NODE_KILLED=1 h4 check-files 2>&1); then fail "a killed check-files passed"; fi
 printf '%s\n' "$out" | matches -F "node was killed: most likely it needed more than its 1G of memory" || fail "a killed check-files does not say why: $out"

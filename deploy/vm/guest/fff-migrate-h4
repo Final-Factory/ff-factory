@@ -57,9 +57,9 @@
 #   fff-migrate-h4 restore-chats --by LOGIN
 #   fff-migrate-h4 undo-restore-chats --by LOGIN
 #       All on a live portal (w11564, server/h4Chats.ts): the chats Final Factory's own portal deleted since the split, from
-#       the split's off-VM backup. Only that archive's data/transcripts are listed, and only the chats to restore are read
-#       out of it. check-chats counts them and writes nothing (--missing names them); restore-chats adds them, never over a
-#       chat that is there. It refuses while the cell's config.json does not turn its guard's deleting off
+#       the split's off-VM backup, with the pictures Final Factory's data names that neither portal has any more. Only that
+#       archive's data/transcripts and data/uploads are listed, and only the files to restore are read out of it. check-chats counts them and writes nothing (--missing names them); restore-chats adds them, never over a
+#       chat or a picture that is there. It refuses while the cell's config.json does not turn its guard's deleting off
 #       (dataGuard.deleteChats false), when the archive is not the one the split made (SHA-256), and when the disk is short.
 #       undo-restore-chats takes back the ones that say what they said then (the cell's data/h4-chats-restored.json).
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
@@ -926,8 +926,8 @@ cmd_chats() {
   DRY_RUN_SCRATCH=$(mktemp -d "$FFF_ROOT/.h4-dryrun.XXXXXX")
   for ((i = 0; i < count; i++)); do
     p=$(archive_part "$i")
-    # The names of its chats and no others leave that machine; the last line says the archive was read to its end.
-    ssh_as_fff "$target" "{ tar -tvzf $p && echo whole-archive; } | grep -e ' data/transcripts/' -e '^whole-archive\$'" >"$DRY_RUN_SCRATCH/$i.list" </dev/null ||
+    # The names of its chats and pictures and no others leave that machine; the last line says the archive was read to its end.
+    ssh_as_fff "$target" "{ tar -tvzf $p && echo whole-archive; } | grep -e ' data/transcripts/' -e ' data/uploads/' -e '^whole-archive\$'" >"$DRY_RUN_SCRATCH/$i.list" </dev/null ||
       die "$name: could not list $target:$p"
     [ "$(tail -n 1 "$DRY_RUN_SCRATCH/$i.list")" = whole-archive ] || die "$name: $target:$p could not be read to its end"
   done
@@ -948,7 +948,7 @@ cmd_chats() {
     log "$name: reading $(wc -l <"$DRY_RUN_SCRATCH/$i.names" | tr -d ' ') file(s) out of $target:$p"
     # Unpacked there into a folder of its own, removed at the end, as a Mac's tar and GNU tar both can.
     ssh_as_fff "$target" "umask 077; d=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$d\"' EXIT; trap 'exit 1' HUP INT TERM; mkdir \"\$d/o\" && cat >\"\$d/n\" && tar -xzf $p -C \"\$d/o\" -T \"\$d/n\" && tar -C \"\$d/o\" -cf - data" <"$DRY_RUN_SCRATCH/$i.names" |
-      tar -C "$DRY_RUN_SCRATCH/$i" --no-same-owner -xf - || die "$name: the chats did not come out of $target:$p: nothing was restored"
+      tar -C "$DRY_RUN_SCRATCH/$i" --no-same-owner -xf - || die "$name: the files did not come out of $target:$p: nothing was restored"
   done
   chats_js --apply "$DRY_RUN_SCRATCH" --by "$by"
   log "$name: done; undo-restore-chats --by LOGIN takes them back"

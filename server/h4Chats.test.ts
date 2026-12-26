@@ -26,6 +26,7 @@ const put = (root: string, rel: string, v: unknown) => {
 };
 const chat = (name: string) => path.join(cell, 'data/transcripts', name);
 const read = (name: string) => fs.readFileSync(chat(name), 'utf8');
+const noPictures = { picturesRemoved: 0, picturesChangedSince: 0, picturesGone: 0 };
 const refused = (re: RegExp) => (e: Error) => re.test(e.message);
 
 /** One part of the archive as the shell hands it over: the listing, and what it fetches of it. */
@@ -83,28 +84,28 @@ describe('w11564: chats back from the backup', () => {
     assert.equal(listedFile('drwx------ fff/fff 0 2026-12-25 21:00 data/transcripts/'), undefined);
   });
 
-  it('counts by name and writes nothing', () => {
+  it('counts by name and writes nothing', async () => {
     const before = fs.readdirSync(base, { recursive: true }).sort();
-    const { counts, names } = checkH4Chats(hub, cell, scratch);
-    assert.deepEqual(names, { toRestore: ['s-gz', 's-listed', 's-plain', 's-tail'], notInBackup: ['s-never'], unexplained: ['s-hand', 's-old'] });
+    const { counts, names } = await checkH4Chats(hub, cell, scratch);
+    assert.deepEqual(names, { toRestore: ['s-gz', 's-listed', 's-plain', 's-tail'], notInBackup: ['s-never'], unexplained: ['s-hand', 's-old'], picturesToRestore: [], picturesNotInBackup: [] });
     assert.deepEqual(
       { ...counts, bytes: undefined },
-      { chatsInBackup: 8, deletedSinceSplit: 4, listedWithoutChat: 1, alreadyThere: 0, toRestore: 4, bytes: undefined, notInBackup: 1, unexplained: 2, guardMayDelete: true },
+      { chatsInBackup: 8, deletedSinceSplit: 4, listedWithoutChat: 1, alreadyThere: 0, toRestore: 4, bytes: undefined, notInBackup: 1, unexplained: 2, picturesMissing: 0, picturesToRestore: 0, pictureBytes: 0, picturesNotInBackup: 0, guardMayDelete: true },
     );
     assert.deepEqual(fs.readdirSync(base, { recursive: true }).sort(), before);
   });
 
-  it('names for the archive only the chats to restore, from the last part that has each', () => {
-    planH4Chats(hub, cell, scratch, SAFE);
+  it('names for the archive only the chats to restore, from the last part that has each', async () => {
+    await planH4Chats(hub, cell, scratch, SAFE);
     assert.deepEqual(fs.readFileSync(path.join(scratch, '0.names'), 'utf8').trim().split('\n').sort(), ['s-gz.jsonl.gz', 's-listed.jsonl', 's-tail.jsonl.gz', 's-tail.jsonl.gz.tail'].map((f) => `data/transcripts/${f}`));
     assert.equal(fs.readFileSync(path.join(scratch, '1.names'), 'utf8'), 'data/transcripts/s-plain.jsonl\n');
   });
 
   it('refuses while the guard may delete, and on a short disk', async () => {
-    assert.throws(() => planH4Chats(hub, cell, scratch, { freeBytes: SAFE.freeBytes }), refused(/may still delete chats/));
+    await assert.rejects(planH4Chats(hub, cell, scratch, { freeBytes: SAFE.freeBytes }), refused(/may still delete chats/));
     await assert.rejects(restoreH4Chats(hub, cell, scratch, 'ben', { freeBytes: SAFE.freeBytes }), refused(/may still delete chats/));
     await assert.rejects(restoreH4Chats(hub, cell, scratch, 'ben', { ...SAFE, freeBytes: () => 2 * GB }), refused(/must stay free/));
-    assert.throws(() => planH4Chats(hub, cell, scratch, { ...SAFE, freeBytes: () => 2 * GB }), refused(/must stay free/));
+    await assert.rejects(planH4Chats(hub, cell, scratch, { ...SAFE, freeBytes: () => 2 * GB }), refused(/must stay free/));
     assert.deepEqual(fs.readdirSync(path.join(cell, 'data/transcripts')), ['s-here.jsonl']);
     assert.ok(!fs.existsSync(path.join(scratch, '0.names')));
   });
@@ -151,10 +152,53 @@ describe('w11564: chats back from the backup', () => {
     fs.writeFileSync(chat('s-plain.jsonl.gz'), zlib.gzipSync(read('s-plain.jsonl')));
     fs.rmSync(chat('s-plain.jsonl'));
     fs.rmSync(chat('s-gz.jsonl.gz'));
-    assert.deepEqual(await undoH4Chats(cell), { removed: 2, changedSince: 1, gone: 1 });
+    assert.deepEqual(await undoH4Chats(cell), { removed: 2, changedSince: 1, gone: 1, ...noPictures });
     assert.deepEqual(fs.readdirSync(path.join(cell, 'data/transcripts')).sort(), ['s-here.jsonl', 's-listed.jsonl']);
-    assert.deepEqual(await undoH4Chats(cell), { removed: 0, changedSince: 0, gone: 0 });
+    assert.deepEqual(await undoH4Chats(cell), { removed: 0, changedSince: 0, gone: 0, ...noPictures });
     assert.equal((await restoreH4Chats(hub, cell, scratch, 'ben', SAFE)).restored, 3);
+  });
+
+  describe('with the pictures neither portal has', () => {
+    const uploads = () => path.join(cell, 'data/uploads');
+    beforeEach(() => {
+      const img = (sid: string, id: string) => `{"text":"/api/uploads/${sid}/${id}"}\n`;
+      put(cell, 'data/transcripts/s-here.jsonl', ['here', 'hubhas', 'lost', 'one', 'two'].map((id) => img('s-here', id)).join('') + img('s-hub', 'own'));
+      put(cell, 'data/uploads/s-here/here.png', 'HERE');
+      put(hub, 'data/uploads/s-here/hubhas.png', 'HUB');
+      const files = { 's-here/here.png': 'OLD', 's-here/hubhas.png': 'HUB', 's-here/one.png': 'ONE', 's-here/two.jpg': 'TWO!', 's-here/unnamed.png': 'X', 's-hub/own.png': 'OWN' };
+      fs.appendFileSync(path.join(scratch, '0.list'), Object.entries(files).map(([f, v]) => `-rw------- fff/fff ${v.length} 2026-12-25 21:00 data/uploads/${f}\n`).join(''));
+      for (const [f, v] of Object.entries(files)) put(scratch, `0/data/uploads/${f}`, v);
+    });
+
+    it("names only Final Factory's missing ones, with counts", async () => {
+      const { counts, names } = await checkH4Chats(hub, cell, scratch, SAFE);
+      assert.deepEqual([counts.picturesMissing, counts.picturesToRestore, counts.pictureBytes, counts.picturesNotInBackup], [3, 2, 7, 1]);
+      assert.deepEqual(names.picturesToRestore, ['s-here/one.png', 's-here/two.jpg']);
+      assert.deepEqual(names.picturesNotInBackup, ['s-here/lost']);
+      await planH4Chats(hub, cell, scratch, SAFE);
+      const fetched = fs.readFileSync(path.join(scratch, '0.names'), 'utf8').trim().split('\n');
+      assert.deepEqual(fetched.filter((f) => f.startsWith('data/uploads/')), ['data/uploads/s-here/one.png', 'data/uploads/s-here/two.jpg']);
+    });
+
+    it('restores nothing when one did not come whole', async () => {
+      put(scratch, '0/data/uploads/s-here/two.jpg', 'T');
+      await assert.rejects(restoreH4Chats(hub, cell, scratch, 'ben', SAFE), refused(/two\.jpg did not come whole/));
+      assert.deepEqual(fs.readdirSync(path.join(cell, 'data/transcripts')), ['s-here.jsonl']);
+    });
+
+    it('adds them beside what is there, also with no chat left to restore, and takes them back', async () => {
+      await restoreH4Chats(hub, cell, scratch, 'ben', SAFE);
+      fs.rmSync(path.join(uploads(), 's-here/one.png'));
+      const again = await restoreH4Chats(hub, cell, scratch, 'ben', SAFE);
+      assert.deepEqual([again.restored, again.picturesRestored], [0, 1]);
+      assert.deepEqual(fs.readdirSync(path.join(uploads(), 's-here')).sort(), ['here.png', 'one.png', 'two.jpg']);
+      assert.equal(fs.readFileSync(path.join(uploads(), 's-here/here.png'), 'utf8'), 'HERE');
+      assert.ok(Date.now() - fs.statSync(path.join(uploads(), 's-here/one.png')).mtimeMs < 600_000);
+      fs.writeFileSync(path.join(uploads(), 's-here/two.jpg'), 'ANOTHER');
+      const u = await undoH4Chats(cell);
+      assert.deepEqual([u.picturesRemoved, u.picturesChangedSince, u.picturesGone], [1, 1, 1]);
+      assert.deepEqual(fs.readdirSync(path.join(uploads(), 's-here')).sort(), ['here.png', 'two.jpg']);
+    });
   });
 
   it('the portal stops calling a returned chat deleted', () => {
