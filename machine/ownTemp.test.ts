@@ -40,6 +40,7 @@ test("w11505: ff-leftovers on Windows, its walk up cut short: the claude behind 
 test("w11505: a person's own file in a system temp folder is counted, never named", () => {
   assert.equal(systemShape('Smith contract draft.docx'), '<other>');
   assert.equal(systemShape('ghost-story.txt'), '<other>');
+  assert.equal(systemShape('zeb_def_ipc_48213'), 'zeb_def_ipc*', "Zoom's updater, hourly on the Macs");
   assert.equal(systemShape('claude-501'), 'claude*');
   assert.equal(systemShape('node-compile-cache'), 'node*');
   assert.equal(systemShape('1b2c3d4e.x1z'), '<rand>.<rand>');
