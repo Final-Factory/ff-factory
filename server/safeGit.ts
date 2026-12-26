@@ -1058,11 +1058,15 @@ export interface GitLaunch {
   /** The git to start; default `git`, looked up on the call's PATH. */
   bin?: string;
   env?: Env;
-  /** Folders no run may write: what is in them is moved and deleted as it always was (workersReach). */
+  /** The folders a run can write (workersReach). Absent: anywhere. */
+  open?: string[];
+  /** Folders no run may write, inside those too. */
   shut?: string[];
 }
+/** Why nothing is started, and still where the runs write. */
+export type GitRefusal = { refuse: string } & Pick<GitLaunch, 'open' | 'shut'>;
 
-let gitLauncher: (() => GitLaunch | { refuse: string }) | undefined;
+let gitLauncher: (() => GitLaunch | GitRefusal) | undefined;
 /**
  * w11555: every git this process starts goes through this launcher, or is refused with its reason and never started. The scan
  * below reads a worker's config before git does, so a program put there in between ran as the daemon; a project's child daemon
@@ -1077,21 +1081,33 @@ export function setGitLauncher(launcher: typeof gitLauncher): void {
 export function workersReach(p: string): boolean {
   const l = gitLauncher?.();
   if (!l) return false;
-  const at = path.resolve(p);
-  return 'refuse' in l || !l.shut?.some((d) => at === d || at.startsWith(d + path.sep));
+  const at = spelled(p);
+  const within = (d: string, self: boolean) => (at === d ? self : at.startsWith(d + path.sep));
+  if (l.shut?.some((d) => within(spelled(d), true))) return false;
+  // The folder itself stands in one no run writes. Only Seatbelt's rule for it lets a run take it away and put a link there.
+  return !l.open || l.open.some((d) => within(spelled(d), process.platform === 'darwin'));
 }
+/** One spelling of a path, for the systems whose names differ in case alone and Windows' long form. */
+const spelled = (p: string): string => {
+  const at = path.resolve(process.platform === 'win32' ? p.replace(/^\\\\\?\\(?!UNC\\)/i, '') : p);
+  return process.platform === 'win32' || process.platform === 'darwin' ? at.toLowerCase() : at;
+};
 
 /**
  * The environment without this process's credentials (the daemon's own token for its calls first): a program a run planted
- * inherits what the fenced git or node was given. `login`: git keeps GH_TOKEN and GITHUB_TOKEN, which a fetch signs in with and
+ * inherits what the fenced git was given. It keeps GH_TOKEN and GITHUB_TOKEN, which a fetch signs in with and
  * the runs of a project that is lent a login have themselves; without one they hold no token (childOwnEnv). git's own
  * GIT_CONFIG_* are counted, so none of them is taken out.
  */
-function withoutCredentials(env: Env, login: boolean): Env {
+function withoutCredentials(env: Env): Env {
   const out = { ...env };
-  for (const k of [...secretEnvNames(env), 'FF_DAEMON_TOKEN', 'FF_DAEMON_RPC']) if (!/^GIT_CONFIG_/.test(k) && !(login && /^(?:GH|GITHUB)_TOKEN$/.test(k))) delete out[k];
+  for (const k of [...secretEnvNames(env), ...Object.keys(env).filter((n) => SECRET_NAME.test(n))]) if (!/^(?:GIT_CONFIG_\w+|GH_TOKEN|GITHUB_TOKEN)$/i.test(k)) delete out[k];
   return out;
 }
+const SECRET_NAME = /^FF_DAEMON_(?:TOKEN|RPC)$|(?:^|_)(?:pass|passwd|password|passphrase|pwd|secret|token|key|credentials?|auth)$|^PGPASS|^SSH_AUTH_SOCK$/i;
+/** What a program other than git gets at all: where things are, whose they are and the language. */
+const PLAIN_ENV = /^(?:PATH|PATHEXT|HOME|USER|LOGNAME|USERNAME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|OS|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|SHELL|LANG|LANGUAGE|LC_.*|TZ|TMPDIR|TMP|TEMP)$/i;
+const plainEnv = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([k]) => PLAIN_ENV.test(k)));
 
 /** The program and arguments that start a fenced call: `args` when the runner changed them, `bin` when it has its own git. */
 export function gitStart(f: Pick<Fenced, 'args' | 'launch'>, args: string[] = f.args, bin?: string): { cmd: string; args: string[] } {
@@ -1108,7 +1124,7 @@ export function launchedProgram(cmd: string, args: string[], env: Env = process.
   const l = gitLauncher?.();
   if (!l) return undefined;
   if ('refuse' in l) throw new Error(l.refuse);
-  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...withoutCredentials(env, false), ...l.env } };
+  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...l.env } };
 }
 
 /** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */
@@ -1116,7 +1132,7 @@ function launchOf(env: Env): { launch?: GitLaunch; env: Env } | Fenced {
   const l = gitLauncher?.();
   if (!l) return { env };
   if ('refuse' in l) return { args: [`--${l.refuse.replace(/\s+/g, '-')}`], env: withConfigFirst(env, FIXED_GIT_CONFIG), refused: l.refuse };
-  return { launch: l, env: { ...withoutCredentials(env, true), ...l.env } };
+  return { launch: l, env: { ...withoutCredentials(env), ...l.env } };
 }
 
 function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {

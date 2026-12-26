@@ -48,7 +48,8 @@ import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { gitExecFile, type GitLaunch, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
+import { guardFiles } from '../server/fenceGuard.ts';
+import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
@@ -96,7 +97,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, withGhToken, withGithubNote } from './childRuns.ts';
-import { childGitHomeDir, childGitLaunch, socketFenceProblem } from './childGit.ts';
+import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
 import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -9333,13 +9334,14 @@ export class Daemon {
   }
 
   /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
-  childGit(run?: LaunchSpec): GitLaunch | { refuse: string } {
+  childGit(run?: LaunchSpec): GitLaunch | GitRefusal {
     const root = this.cfg.root!;
     const enforced = this.readFenceEnforced();
     return childGitLaunch({
       platform: process.platform,
       root,
       appDir: appDirOfConfig(this.cfg),
+      work: [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])],
       held: this.socketGap(),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
@@ -10952,7 +10954,10 @@ export function useChildLogins(cfg: DaemonConfig): void {
     Object.assign(process.env, childOwnEnv(process.env, workerGhConfigDir(cfg.root)));
   }
   // w11555: no git from here on until the daemon stands and can say how it starts inside the fence (childGit).
-  if (fencesAll(cfg)) setGitLauncher(() => ({ refuse: "this project's daemon starts git only inside the worker fence, which is not set up yet (w11555)" }));
+  if (!fencesAll(cfg)) return;
+  const places = runPlaces({ root: cfg.root, appDir: appDirOfConfig(cfg), work: [cfg.tempDir, cfg.sandboxes?.root, cfg.unitySlotsDir, ...(cfg.extraRoots ?? []), ...(cfg.writeLockExtra ?? [])] });
+  setGitLauncher(() => ({ ...places, refuse: "this project's daemon starts git only inside the worker fence, which is not set up yet (w11555)" }));
+  guardFiles((line) => log(line));
 }
 
 // Run when started directly (not when imported by the tests).

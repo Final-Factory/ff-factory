@@ -9,12 +9,13 @@
  * `<root>\tools\low`, which workers cannot write) starts git, because a process takes its level from the file it is started from
  * and `<root>\tools\git`, though Low, is the workers' to write: a link put there could name a git at the daemon's own level.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { gitExePath } from '../server/agentGit.ts';
-import type { GitLaunch } from '../server/safeGit.ts';
+import type { GitLaunch, GitRefusal } from '../server/safeGit.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, LOCKED_CHILDREN } from './writeLock.ts';
-import { lowEnv } from './lowIntegrity.ts';
+import { lowEnv, openChildren } from './lowIntegrity.ts';
 
 /** Where the child daemon's git finds its home (childRuns.ts childGitHome): a folder its workers can read and not write, and Low too. */
 export const childGitHomeDir = (root: string): string => path.join(root, 'tools-medium', 'git-home');
@@ -30,6 +31,8 @@ export interface ChildGitFence {
   root: string;
   /** The daemon's own folder, when it is not `<root>/daemon`. */
   appDir?: string;
+  /** What the config opens to runs besides the root's own folders: temp, sandboxes, extra roots, the slots mailbox. */
+  work?: (string | undefined)[];
   /** Why no run is started here at all (the fence gate's reason): git is not either. */
   held?: string;
   mac?: WorkerFence;
@@ -44,28 +47,49 @@ export interface ChildGitFence {
   tmp?: string;
 }
 
+/** Where a light child's runs can write and where never, for this process's own work there (safeGit.ts workersReach). */
+export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'>): Required<Pick<GitLaunch, 'open' | 'shut'>> {
+  const root = path.resolve(f.root);
+  const work = (f.work ?? []).filter((w): w is string => !!w).map((w) => path.resolve(w));
+  const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d)]))];
+  return {
+    // A folder that holds the root (a sandboxes folder above it) opens nothing of it but these.
+    open: both([...openChildren(root, work).map((c) => path.join(root, c)), ...work.filter((w) => !root.startsWith(w + path.sep) && w !== root)]),
+    shut: both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])]),
+  };
+}
+/** The same place by its real name (/var and /private/var on a Mac); the root is there, a folder in it maybe not yet. */
+function real(p: string): string {
+  try {
+    const dir = path.dirname(p);
+    return path.join(fs.realpathSync.native(dir), path.basename(p));
+  } catch {
+    return p;
+  }
+}
+
 /** The launcher for one git call, or why none may start: with no fence there is no git, never one outside it. */
-export function childGitLaunch(f: ChildGitFence): GitLaunch | { refuse: string } {
-  const refuse = (why: string) => ({ refuse: `this project's daemon starts git only inside the worker fence, and ${why} (w11555)` });
+export function childGitLaunch(f: ChildGitFence): GitLaunch | GitRefusal {
+  const { open, shut } = runPlaces(f);
+  const refuse = (why: string): GitRefusal => ({ open, shut, refuse: `this project's daemon starts git only inside the worker fence, and ${why} (w11555)` });
   if (f.held) return refuse(f.held);
   // The daemon's own temp folder is shut to its workers, so to this git.
   const tmp = f.tmp ?? path.join(f.root, 'tmp');
-  const shut = [...LOCKED_CHILDREN.map((c) => path.join(f.root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])];
   const temp = { TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   if (f.platform === 'darwin') {
     if (!f.mac) return refuse('seatbelt is not on here');
     const [cmd, ...pre] = fencedArgv(f.mac, 'git', []);
-    return { cmd, pre: pre.slice(0, -1), env: temp, shut };
+    return { cmd, pre: pre.slice(0, -1), env: temp, open, shut };
   }
   if (f.platform === 'linux') {
     if (!f.linux) return refuse('landlock is not on here');
-    return { cmd: LOCK_PYTHON, pre: [FF_LANDLOCK, ...f.linux, '--'], env: temp, shut };
+    return { cmd: LOCK_PYTHON, pre: [FF_LANDLOCK, ...f.linux, '--'], env: temp, open, shut };
   }
   if (f.platform === 'win32') {
     if (!f.lowNode) return refuse('there is no Low node to start it with yet');
     const key = Object.keys(f.env).find((k) => k.toUpperCase() === 'PATH') ?? 'Path';
     // NODE_OPTIONS is for the daemon's node; the launcher takes nothing from it.
-    return { cmd: f.lowNode, pre: ['-e', LOW_GIT_SCRIPT, '--'], ...(f.lowGitDir ? { bin: gitExePath(f.lowGitDir) } : {}), env: { ...lowEnv(f.root, f.lowGitDir, key, f.env[key]), ...temp, NODE_OPTIONS: '' }, shut };
+    return { cmd: f.lowNode, pre: ['-e', LOW_GIT_SCRIPT, '--'], ...(f.lowGitDir ? { bin: gitExePath(f.lowGitDir) } : {}), env: { ...lowEnv(f.root, f.lowGitDir, key, f.env[key]), ...temp, NODE_OPTIONS: '' }, open, shut };
   }
   return refuse(`${f.platform} has none`);
 }

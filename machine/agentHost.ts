@@ -21,6 +21,7 @@
 // process ends the host closes, and the next message starts a new host that resumes the conversation.
 //
 //   node machine/agentHost.ts <host folder>      (started by the daemon; the start record comes on stdin)
+import { guardFiles } from '../server/fenceGuard.ts';
 import { setGitLauncher } from '../server/safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1765,6 +1766,7 @@ export function hostGit(spec: Pick<LaunchSpec, 'childFenced' | 'gitLaunch'>): vo
   if (!spec.childFenced) return;
   const launch = spec.gitLaunch ?? { refuse: "this project's agent host was given no way to start git inside the worker fence (w11555)" };
   setGitLauncher(() => launch);
+  guardFiles((line) => console.error(line));
 }
 
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */

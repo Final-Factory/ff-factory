@@ -12,6 +12,7 @@ import test from 'node:test';
 import { restoreBundle } from '../server/agyAccounts.ts';
 import { writePluginBridge } from '../server/agyQuery.ts';
 import { fencedCopy, fencedFiles, fencedFilesSync, fencedReadSync, safeRename, safeUnlink, type FencedOp } from '../server/fencedFiles.ts';
+import { guardFiles } from '../server/fenceGuard.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { removeTree as removeAway, renameAway } from '../server/renameAway.ts';
 import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, launchedProgram, setGitLauncher, workersReach, type GitLaunch } from '../server/safeGit.ts';
@@ -19,16 +20,10 @@ import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
 import { childGitHomeDir, childGitLaunch, LOW_GIT_SCRIPT, socketFenceProblem, SOCKET_FENCE_ABI, type ChildGitFence } from './childGit.ts';
 import { hostGit } from './agentHost.ts';
+import { base, F, fenced, launchOf, win } from './fencedTestKit.ts';
 import { LowCopies } from './lowIntegrity.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, writeLockArgs } from './writeLock.ts';
 
-const base = (over: Partial<ChildGitFence>): ChildGitFence => ({ platform: 'linux', root: path.resolve('/r'), env: { PATH: '/bin' }, ...over });
-const launchOf = (f: ChildGitFence): GitLaunch => {
-  const l = childGitLaunch(f);
-  assert.ok(!('refuse' in l), JSON.stringify(l));
-  return l;
-};
-const F: WorkerFence = { kind: 'seatbelt', root: '/r', home: '/h', darwinTemp: '/t', darwinCache: '/c' };
 
 test('git starts through the fence of each OS, and with no fence it does not start', () => {
   const linux = launchOf(base({ linux: ['--rw', '/r/tmp'] }));
@@ -141,7 +136,7 @@ const r = require('node:child_process').spawnSync(a[0], a.slice(1), { stdio: 'in
 });
 
 test("a fenced run's agent host starts git as its launch says, and none when it says nothing", (t) => {
-  t.after(() => setGitLauncher(undefined));
+  t.after(() => (setGitLauncher(undefined), guardFiles()())); // hostGit wraps fs too
   const git = () => gitSpawnSync(['--version'], { env: env(), encoding: 'utf8' });
   hostGit({});
   assert.equal(git().status, 0, 'any other run: as ever');
@@ -151,32 +146,6 @@ test("a fenced run's agent host starts git as its launch says, and none when it 
   assert.equal(git().stdout.trim(), 'git,--version');
 });
 
-const win = process.platform === 'win32';
-/** A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here. */
-function fenced(t: { after(fn: () => void): void }): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
-  const dir = fs.realpathSync.native(tmpDir('w11555-', t));
-  const root = path.join(dir, 'root');
-  const inside = path.join(root, 'sandboxes');
-  const outside = path.join(dir, 'outside');
-  for (const d of [inside, outside, path.join(root, 'tmp'), path.join(root, 'daemon')]) fs.mkdirSync(d, { recursive: true });
-  const f = base({ platform: process.platform, root, env: process.env });
-  if (process.platform === 'linux') {
-    if (!(Number(spawnSync(LOCK_PYTHON, [FF_LANDLOCK, '--abi'], { encoding: 'utf8' }).stdout) > 0)) return { skip: 'this kernel has no Landlock' };
-    f.linux = writeLockArgs({ root });
-  } else if (process.platform === 'darwin') {
-    if (spawnSync(SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true']).status !== 0) return { skip: 'already inside a sandbox: sandbox-exec cannot nest' };
-    f.mac = { ...F, root, home: os.homedir(), darwinTemp: path.join(root, 'no-t'), darwinCache: path.join(root, 'no-c') };
-  } else if (win) {
-    const said: string[] = [];
-    f.lowNode = new LowCopies(root, (l) => void said.push(l)).make(process.execPath);
-    if (!f.lowNode) return { skip: `no Low node could be made: ${said.join(' ')}` };
-    for (const d of [inside, path.join(root, 'tmp')]) {
-      const r = spawnSync('icacls', [d, '/setintegritylevel', '(OI)(CI)L'], { encoding: 'utf8' });
-      if (r.status !== 0) return { skip: `icacls: ${r.stderr}` };
-    }
-  } else return { skip: `${process.platform} has no fence` };
-  return { inside, outside, launch: launchOf(f) };
-}
 
 test('live: a config program written between the scan and git runs inside the fence only', async (t) => {
   const f = fenced(t);
@@ -341,8 +310,8 @@ test('a folder no run can write is deleted as ever, outside the fence', async (t
   const l = launchOf(base({ root, appDir: app, linux: [] }));
   setGitLauncher(() => ({ ...l, cmd: 'no-such-program' }));
   assert.equal(workersReach(path.join(root, 'sandboxes', 'a')), true);
-  assert.equal(workersReach(path.join(root, 'daemon-2')), true, 'only the folder itself');
-  for (const own of [path.join(root, 'daemon', 'x'), path.join(app, 'x'), path.join(root, 'secrets')]) {
+  assert.equal(workersReach(path.join(root, 'sandboxes')), process.platform === 'darwin', 'a run on a Mac can take the folder itself away');
+  for (const own of [path.join(root, 'daemon', 'x'), path.join(app, 'x'), path.join(root, 'secrets'), path.join(root, 'backups', 'x'), path.join(root, 'daemon-2')]) {
     assert.equal(workersReach(own), false, own);
     fs.mkdirSync(own, { recursive: true });
     assert.equal((await removeTree(own)).code, 0);
