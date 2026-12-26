@@ -469,3 +469,31 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   assert.match(packed()[0]!, /^ffa-b27e1b00-/);
   for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'notes.txt')), id);
 });
+
+test('w11563: a worker both portals have on record, closed in this one, loses its folder to no clean-up pass with every switch on', async (t) => {
+  const w = place(t);
+  const shared = w.folder('6bb027be');
+  const own = w.folder('b27e1b00');
+  const d = daemon(t, w.root, ['6bb027be', 'b27e1b00'], 'on');
+  const plan = (guard: CleanupGuard, over: object) =>
+    planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard, procs: [], settings: installLeftoverSettings({}), self: [1], ...over });
+  const passes = [{}, { low: true }, { low: true, critical: true }, { scope: 'cargo-cap' }];
+  assert.deepEqual(ids(d.closedSessionDirs()), ['6bb027be', 'b27e1b00'], 'the control: without the mark it counts as closed');
+
+  d.partKnown = new Set(['6bb027be']);
+  d.saidDone = new Set(['6bb027be']);
+  assert.deepEqual(ids(d.closedSessionDirs()), ['b27e1b00']);
+  const guard = d.cleanupGuard();
+  for (const over of passes) {
+    // Also when a list made before the mark still names it.
+    const p = await plan(guard, { closed: [shared, own], saidDone: [shared], ...over });
+    assert.deepEqual(p.items.filter((i) => i.path.startsWith(shared)), [], JSON.stringify(over));
+  }
+  for (const rule of ['closed-session-temp', 'stopped-session-temp', 'session-end-temp', 'ffclean-leftover']) {
+    const ran = await runCleanup([{ path: shared, why: 'x', rule, base: w.temp } as unknown as CleanupItem], guard);
+    assert.deepEqual(ran.removed, [], rule);
+  }
+  assert.ok(fs.existsSync(path.join(shared, 'notes.txt')));
+  const p = await plan(guard, { closed: d.closedSessionDirs() });
+  assert.deepEqual((await runCleanup(p.items, guard)).removed.map((r) => r.path), [own], 'the control: its own finished worker');
+});
