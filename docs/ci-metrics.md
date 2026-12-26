@@ -216,6 +216,28 @@ Single-PR repeats only; the 28 grouped ones are left out.
   had a batch that began 20 minutes or more before. FFBox's `ffcompilecache` cannot supply it today either: it lets only a `push` to main
   write, and main's batch has been a `workflow_dispatch` since w8666.
 
+**After the repair (24-hour check, read 12-26T18:00Z).** Source: `ci_steps`, the gate's test build step, successful single-PR repeats
+by job start. Median seconds of the step, and median minutes of the whole job. FFBox's cache was replaced at 12-24T22:50Z.
+
+| Computer | Before ffu#3166: runs | Build | Job | Cold cache (15:10Z to 22:50Z): runs | Build | Job | After repair: runs | Build | Job |
+|---|---|---|---|---|---|---|---|---|---|
+| FFBox (loth2400) | 51 | 397 | 9.7 | 8 | 805 | 17.1 | 52 | 422 | 10.3 |
+| LothLaptop | 30 | 365 | 8.0 | 13 | 506 | 11.0 | 55 | 527 | 10.9 |
+| BEAST | 17 | 764 | 17.6 | 7 | 958 | 36.5 | 48 | 435 | 10.0 |
+| biscuit | 13 | 240 | 5.9 | 0 | | | 18 | 224 | 4.4 |
+| LothDesktop | 0 | | | 0 | | | 19 | 470 | 9.6 |
+| All | 111 | 396 | 9.7 | 28 | 655 | 14.8 | 192 | 443 | 10.1 |
+
+- **The repair ended the cold builds, and did not take repeats below their earlier level.** The logs of 80 of the 192 (the slowest of
+  each computer, and most of LothLaptop's) show 2 cold builds: one on biscuit (947 s), and the first gate job of the new runner
+  `ffu-lothlaptop-2` (564 s). None was on FFBox. All 80 compiled `ffu-sim` again.
+- **FFBox has accepted every cache save since ffbox#117:** 8 of 8 in the rebuilds of 12-25 and 12-26.
+- **LothLaptop is slower partly because its gates now share it.** Before 12-24T15:10Z every repeat built there alone (356 s). A second
+  runner took its first job at 12-24T16:24Z: since then a repeat that shared the computer for at least a quarter of its build took
+  about 525 to 560 s (57 runs), and one that did not took 429 s (15 runs). The rest of the rise is not explained.
+- **BEAST's fall is not this change.** Its cause was not measured. ffu#3671 (build gate admission) and ffu#3703 (wide repeats also on
+  Linux) merged on 12-25.
+
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
