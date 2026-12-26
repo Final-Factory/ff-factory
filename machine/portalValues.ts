@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { ATTACHMENT_ID } from '../shared/attachments.ts';
 import type { SandboxPoolSettings } from '../shared/types.ts';
@@ -59,7 +58,8 @@ export function folderProblem(v: unknown, platforms: readonly NodeJS.Platform[])
   const bad = `${shown(v)} is not a folder's full path on this computer`;
   if (typeof v !== 'string' || !v || CONTROL.test(v)) return bad;
   const ok = platforms.some((p) => {
-    if (p !== 'win32') return v.startsWith('/') && !v.startsWith('//') && !v.split('/').includes('..');
+    // In a list for every OS a backslash would be one of Windows' separators there.
+    if (p !== 'win32') return v.startsWith('/') && !v.startsWith('//') && !v.split('/').includes('..') && !(platforms.includes('win32') && v.includes('\\'));
     if (!/^[A-Za-z]:[\\/]/.test(v) || v.slice(2).includes(':')) return false;
     // Windows drops dots and spaces at a name's end: `.. ` is `..`, and `x.` is x.
     return !v.slice(3).split(/[\\/]/).some((n) => n !== '.' && /[. ]$/.test(n));
@@ -96,6 +96,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
     const named = sandboxId(m.sandbox);
     if (named) return named;
     if (m.op === 'rename') return sandboxId(m.to);
+    if (m.op === 'delete') return ifSet(sessionId)(m.looseFor);
     if (m.op === 'adopt') return first(folderProblem(m.path, [platform]), gitRef(m.branch), gitRef(m.base), ifSet((v) => folderProblem(v, [platform]))(m.logPath));
     return undefined;
   },
@@ -113,11 +114,8 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   live: (m) => ifSet(sandboxId)(m.sandbox),
   lab_fixture: (m) => ifSet(sha256)(m.sha256),
   lab_fixture_upload: (m) => sha256(m.sha256),
-  // One list for every computer, so it names Windows and Unix folders; one that is not this OS's is not there.
-  cleanup_config: (m) => {
-    const roots = (m.config?.staleOutput as { nightlyRoots?: unknown } | undefined)?.nightlyRoots;
-    return Array.isArray(roots) ? each(roots, (r) => folderProblem(r, ['win32', 'linux'])) : undefined;
-  },
+  // Its folders are looked at one by one (withoutBadRoots): the clean-up's other settings never wait on a mistyped one.
+  cleanup_config: null,
   // Its lists of ids are only compared with the names of folders found here. Its pool is looked at apart (poolRootProblem):
   // refusing the whole message would take the computer away from its portal.
   welcome: null,
@@ -200,10 +198,40 @@ export function placeProblem(p: string, parent: string, platform: NodeJS.Platfor
   return inside(got, up, platform) && !inside(up, got, platform) ? undefined : `${p} leads to ${got}, outside ${parent}`;
 }
 
+/**
+ * Why `p`, a folder this daemon empties or deletes, is not itself right there in `root`: a link on the way to it, or in its
+ * place, leads elsewhere, another worker's folder in the same root included. `root` may be a link itself (a sandbox root on
+ * its Dev Drive).
+ */
+export function linkedProblem(p: string, root: string, platform: NodeJS.Platform = process.platform, real?: (p: string) => string): string | undefined {
+  const x = at(platform);
+  const [got, top] = [settled(p, platform, real), settled(root, platform, real)];
+  if (!got || !top) return `where ${p} leads cannot be told`;
+  const rel = x.relative(x.resolve(root), x.resolve(p));
+  if (!rel || rel.split(x.sep)[0] === '..' || x.isAbsolute(rel)) return `${p} is not in ${root}`;
+  // A Mac's disk takes `Slot1` for slot1.
+  const fold = (s: string) => (platform === 'darwin' ? s.normalize('NFC').toLowerCase() : s);
+  return samePath(fold(x.join(top, rel)), fold(got), platform) ? undefined : `${p} is a link, or in one, and leads to ${got}`;
+}
+
+/**
+ * The clean-up settings without the nightly folders no computer could have, and those. The list is one for every computer, so
+ * it names Windows and Unix folders; one that is not this OS's is not there.
+ */
+export function withoutBadRoots<T extends { staleOutput?: unknown }>(config: T): { config: T; refused: string[] } {
+  const stale = config?.staleOutput as { nightlyRoots?: unknown } | undefined;
+  if (!Array.isArray(stale?.nightlyRoots)) return { config, refused: [] };
+  const said = stale.nightlyRoots.map((r: unknown) => folderProblem(r, ['win32', 'linux']));
+  const refused = said.filter((s): s is string => s !== undefined);
+  return refused.length ? { config: { ...config, staleOutput: { ...stale, nightlyRoots: stale.nightlyRoots.filter((_, i) => said[i] === undefined) } }, refused } : { config, refused };
+}
+
 export interface RunPlaces {
   cwd: string;
   /** Where a run of its kind may work: its sandbox's root, or the standing agents' folders. Unset: looked at elsewhere (fencedPlaceProblem). */
   parents?: string[];
+  /** The sandbox it names, as this daemon has it: it works there and in no other. */
+  place?: string;
   /** The folders this daemon makes, fills and empties by the run's id, each with the folder it belongs in. */
   own: { dir: string; parent: string }[];
 }
@@ -214,8 +242,9 @@ export function runPlaceProblem(o: RunPlaces, platform: NodeJS.Platform = proces
     const said = o.parents.map((p) => placeProblem(o.cwd, p, platform, real));
     if (said.every((s) => s !== undefined)) return `it was to work in ${o.cwd}, which is not a folder of this computer's workers (${said.join('; ') || 'this computer has none'}) (w11566)`;
   }
+  if (o.place && !samePlace(o.cwd, o.place, platform, real)) return `it was to work in ${o.cwd}, and its sandbox is at ${o.place} (w11566)`;
   for (const { dir, parent } of o.own) {
-    const no = placeProblem(dir, parent, platform, real);
+    const no = linkedProblem(dir, parent, platform, real);
     if (no) return `its own folder is not where it belongs: ${no} (w11566)`;
   }
   return undefined;
@@ -224,11 +253,12 @@ export function runPlaceProblem(o: RunPlaces, platform: NodeJS.Platform = proces
 /**
  * Why the sandbox folder a portal names is not used: sandboxes are made, emptied and deleted in it. A worker root install keeps
  * its own (its portal learns it from this daemon's hello: server/machines.ts adoptLayout). An older install's portal decides it,
- * but never a drive, a home folder, or a folder that holds or is in the clone or the daemon's own.
+ * but never a drive, a home folder, or a folder in the clone, or in or around the daemon's own. One that holds the clone is fine: no sandbox is
+ * made over it (sandboxes.ts deletable).
  */
 export function poolRootProblem(
   sent: Pick<SandboxPoolSettings, 'root' | 'librarySeed'> | null | undefined,
-  o: { own?: string; root?: string; repoPath: string; appDir: string; home?: string; platform?: NodeJS.Platform; real?: (p: string) => string },
+  o: { own?: string; root?: string; repoPath: string; appDir: string; home: string; platform?: NodeJS.Platform; real?: (p: string) => string },
 ): string | undefined {
   if (!sent || !sent.root) return undefined;
   const platform = o.platform ?? process.platform;
@@ -241,7 +271,8 @@ export function poolRootProblem(
   const x = at(platform);
   if (x.dirname(got) === got) return `${sent.root} is a whole drive`;
   const holds = (p: string) => inside(settled(p, platform, o.real) ?? p, got, platform);
-  if (holds(o.home ?? os.homedir())) return `${sent.root} holds a person's home folder`;
-  for (const p of [o.repoPath, o.appDir]) if (holds(p) || inside(got, settled(p, platform, o.real) ?? p, platform)) return `${sent.root} and ${p} are one inside the other`;
+  if (holds(o.home)) return `${sent.root} holds a person's home folder`;
+  if (holds(o.appDir)) return `${sent.root} holds this daemon's own folder, ${o.appDir}`;
+  for (const p of [o.repoPath, o.appDir]) if (inside(got, settled(p, platform, o.real) ?? p, platform)) return `${sent.root} is in ${p}`;
   return undefined;
 }

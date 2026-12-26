@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { EventEmitter } from 'node:events';
 import { Daemon, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
-import { folderProblem, placeProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace } from './portalValues.ts';
+import { folderProblem, linkedProblem, placeProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, withoutBadRoots } from './portalValues.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import type { LaunchSpec } from '../server/launch.ts';
 import type { SessionHandle } from '../server/sessions.ts';
@@ -87,7 +87,8 @@ test('w11566: files, git refs and variables that reach outside are refused', () 
     assert.ok(said({ type: 'sandbox', op: 'adopt', sandbox: 'a', path: '/r/a', branch: 'x', base: ref }, 'linux'), ref);
   }
   for (const k of ['CLAUDE_CONFIG_DIR', 'claude_config_dir', 'FF_AGY_HOME']) assert.ok(said(send({ spec: { env: { [k]: '/x' } } })), k);
-  assert.ok(said({ type: 'cleanup_config', config: { staleOutput: { nightlyRoots: ['/home/ben/ffw/../..'] } } }));
+    assert.ok(said({ type: 'sandbox', id: 'q', op: 'delete', sandbox: 'agent1', looseFor: '../victim' }));
+    assert.ok(said({ type: 'sandbox', id: 'q', op: 'delete', sandbox: 'agent1', looseFor: 5 }));
 });
 
 test('w11566: a message that is not one is refused, and never throws', () => {
@@ -127,6 +128,7 @@ test('w11566: the sandbox folder a portal names is this computer\'s own, or on a
     // An install from before worker roots: its portal decides.
     const old = { root: undefined, own: undefined };
     assert.equal(no(x.join(x.dirname(root), 'ff-sandboxes'), old), undefined);
+    assert.equal(no(root, { ...old, appDir: x.join(x.dirname(root), 'app') }), undefined, 'one that holds the clone: no sandbox is made over it');
     for (const bad of [x.parse(root).root, x.dirname(root), x.dirname(x.dirname(root)), x.join(root, 'repo'), x.join(root, 'repo', 'in'), x.join(root, 'daemon'), root]) assert.ok(no(bad, old), `${os} old ${bad}`);
   }
 });
@@ -253,4 +255,68 @@ test('w11566: each refused message with an answer gets it', (t) => {
     c.intact();
   }
   c.x.onMessage(null);
+});
+
+test('w11566: a mistyped nightly folder is refused by itself, and the clean-up keeps its other settings', (t) => {
+  const good = ['F:\\ffw\\nightly', '/home/ben/ffw/nightly'];
+  const bad = ['~/nightly', 'nightly', '\\\\nas\\nightly', '/home/ben/ffw/../..', '/\\nas\\share\\x', '/x\\..\\..\\Users'];
+  const r = withoutBadRoots({ mode: 'on', staleOutput: { mode: 'on', nightlyRoots: [good[0], ...bad, good[1]] } });
+  assert.deepEqual(r.config, { mode: 'on', staleOutput: { mode: 'on', nightlyRoots: good } });
+  assert.equal(r.refused.length, bad.length);
+  const c = daemonIn(t);
+  c.x.onMessage({ type: 'cleanup_config', config: { everyMinutes: 77, staleOutput: { nightlyRoots: [c.victim, '~/nightly'] } } });
+  const kept = JSON.parse(fs.readFileSync(path.join(c.root, 'daemon', 'cleanup.json'), 'utf8'));
+  assert.equal(kept.everyMinutes, 77);
+  assert.deepEqual(kept.staleOutput.nightlyRoots, [c.victim]);
+});
+
+test('w11566: linkedProblem: a folder is itself in its root, whatever the root is reached by', (t) => {
+  const top = fs.realpathSync(tmpDir('w11566-', t));
+  const root = path.join(top, 'drive');
+  fs.mkdirSync(path.join(root, 'slot1'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'slot2'));
+  const alias = path.join(top, 'sandboxes');
+  fs.symlinkSync(root, alias, 'junction');
+  fs.symlinkSync(path.join(root, 'slot2'), path.join(root, 'slot3'), 'junction');
+  for (const r of [root, alias]) {
+    assert.equal(linkedProblem(path.join(r, 'slot1'), r), undefined);
+    assert.equal(linkedProblem(path.join(r, 'not-there', 'yet'), r), undefined);
+    assert.match(linkedProblem(path.join(r, 'slot3'), r) ?? '', /is a link/, 'another worker\'s folder in the same root');
+    assert.ok(linkedProblem(r, r));
+    assert.ok(linkedProblem(path.join(r, '..', 'x'), r));
+  }
+  assert.equal(linkedProblem(path.join(root, '..dots'), root), undefined);
+  assert.equal(linkedProblem('/w/slot1', '/w', 'darwin', (p) => p.replace('slot', 'Slot')), undefined, 'a Mac takes them for one');
+});
+
+test('w11566: a run works in the sandbox it names, not in another one', () => {
+  const real = (p: string) => p;
+  const at = (cwd: string) => runPlaceProblem({ cwd, parents: ['/w/sandboxes'], place: '/w/sandboxes/slot1', own: [] }, 'linux', real);
+  assert.equal(at('/w/sandboxes/slot1'), undefined);
+  assert.match(at('/w/sandboxes/slot2') ?? '', /its sandbox is at/);
+});
+
+test('w11566: light folders are neither made nor deleted through a link, their loose files neither copied through one', async (t) => {
+  const c = daemonIn(t);
+  const answer = async (m: object) => {
+    const had = c.sent.length;
+    c.x.onMessage({ type: 'sandbox', id: 'q', ...m });
+    for (let i = 0; i < 400 && !c.sent.slice(had).some((x) => x.type === 'sandbox_result'); i++) await new Promise((r) => setTimeout(r, 25));
+    return JSON.stringify(c.sent.slice(had).find((x) => x.type === 'sandbox_result'));
+  };
+  c.x.onMessage({ type: 'welcome', machineId: 'pc', maxSessions: 3, sessions: [], sandboxes: { root: path.join(c.root, 'sandboxes'), maxSandboxes: 1, maxAgentsPerSandbox: 1, maxUnity: 0, diskWarnGB: 1, diskCriticalGB: 1 } });
+  const work = path.join(c.root, 'sandboxes', 'agent-work');
+  fs.symlinkSync(c.victim, work, 'junction');
+  assert.match(await answer({ op: 'create', sandbox: 'agent1' }), /is a link/);
+  c.intact();
+  fs.unlinkSync(work);
+  assert.match(await answer({ op: 'create', sandbox: 'agent1' }), /Made light folder agent1/);
+  const temp = c.x.sessionTemp('56edf0bd');
+  fs.mkdirSync(path.dirname(temp), { recursive: true });
+  fs.symlinkSync(c.victim, temp, 'junction');
+  assert.match(await answer({ op: 'delete', sandbox: 'agent1', retire: true, looseFor: '56edf0bd', loose: 'on' }), /is a link.*nothing was deleted/);
+  assert.ok(fs.existsSync(path.join(work, 'agent1')));
+  fs.symlinkSync(c.victim, path.join(work, 'agent2'), 'junction');
+  assert.match(await answer({ op: 'delete', sandbox: 'agent2', force: true }), /is a link|no light folder/);
+  c.intact();
 });

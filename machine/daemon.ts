@@ -96,7 +96,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
-import { placeProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown } from './portalValues.ts';
+import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -2882,7 +2882,14 @@ export class Daemon {
       now: () => Date.now(),
       log: (line) => log(line),
     });
-    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers, ...(isLightChild(cfg) && cfg.root ? { check: (p) => assertNoLink((fencesAll(cfg) ? undefined : this.sandboxRoot()) ?? cfg.root!, p, process.platform) } : {}) });
+    // w11548 in a light child, w11566 in every other: a link in a light folder's place, or in agent-work's, is never followed.
+    const lightCheck = (p: string) => {
+      if (isLightChild(cfg) && cfg.root) return assertNoLink((fencesAll(cfg) ? undefined : this.sandboxRoot()) ?? cfg.root, p, process.platform);
+      const root = this.sandboxRoot();
+      const linked = root && linkedProblem(p, root);
+      if (linked) throw new Error(`${linked}; it was left alone (w11566)`);
+    };
+    this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers, check: lightCheck });
     if (cfg.root) {
       this.leavings = new SlotLeavings({
         root: cfg.root,
@@ -2977,7 +2984,7 @@ export class Daemon {
     });
     if (cfg.cleanup) this.cleanupSettings = { ...cfg.cleanup };
     try {
-      this.cleanupSettings = { ...this.cleanupSettings, ...JSON.parse(fs.readFileSync(cleanupConfigFile(appDirOfConfig(cfg)), 'utf8')) };
+      this.cleanupSettings = { ...this.cleanupSettings, ...withoutBadRoots(JSON.parse(fs.readFileSync(cleanupConfigFile(appDirOfConfig(cfg)), 'utf8'))).config };
     } catch {
       // never sent yet: the defaults
     }
@@ -10102,12 +10109,14 @@ export class Daemon {
     const sent = spec.guard?.workerRoot;
     if (sent && !(root && samePlace(sent, root))) return `it names the worker root ${shown(sent)}, and this computer's is ${root ?? 'none'} (w11566)`;
     const place = spec.sandbox ? (this.pool.list().find((s) => s.id === spec.sandbox) ?? this.light.list().find((s) => s.id === spec.sandbox)) : undefined;
-    const pool = place ? path.dirname(place.path) : this.sandboxRoot();
+    const pool = place && !isLightId(place.id) ? path.dirname(place.path) : this.sandboxRoot();
     const appDir = appDirOfConfig(this.cfg);
     // A standing agent made before this computer got its worker root keeps its folder in the home one's.
     const parents = fencesAll(this.cfg) ? undefined : spec.sandbox ? (pool ? [pool] : []) : [path.join(appDir, 'agents'), path.join(HOME, '.ff-factory', 'agents')];
+    const linked = place && parents && pool ? linkedProblem(place.path, pool) : undefined;
+    if (linked) return `its sandbox is not where it belongs: ${linked} (w11566)`;
     const temp = this.sessionTemp(id);
-    return runPlaceProblem({ cwd: spec.cwd, parents, own: [{ dir: path.join(this.hostsRoot, id), parent: this.hostsRoot }, { dir: temp, parent: path.dirname(temp) }] });
+    return runPlaceProblem({ cwd: spec.cwd, parents, ...(place ? { place: place.path } : {}), own: [{ dir: path.join(this.hostsRoot, id), parent: this.hostsRoot }, { dir: temp, parent: path.dirname(temp) }] });
   }
 
   /** prepareInbox for a session's folder, looked at once more in a light child (w11548). */
@@ -10225,11 +10234,13 @@ export class Daemon {
         return;
       }
       case 'cleanup_config': {
-        this.cleanupSettings = { ...msg.config };
+        const { config, refused } = withoutBadRoots(msg.config);
+        if (refused.length) log(`clean-up: ${refused.length} of its nightly folders refused, the rest of its settings taken: ${refused.join('; ')} (w11566)`);
+        this.cleanupSettings = { ...config };
         this.keepCheckoutPin();
         try {
           fs.mkdirSync(appDirOfConfig(this.cfg), { recursive: true });
-          fs.writeFileSync(cleanupConfigFile(appDirOfConfig(this.cfg)), JSON.stringify(msg.config, null, 2));
+          fs.writeFileSync(cleanupConfigFile(appDirOfConfig(this.cfg)), JSON.stringify(config, null, 2));
         } catch (e) {
           log(`clean-up: could not keep its settings: ${(e as Error).message}`);
         }
@@ -10459,7 +10470,7 @@ export class Daemon {
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.
         if (msg.sandboxes !== undefined && !(msg.sandboxes === null && this.cfg.root)) {
-          const no = poolRootProblem(msg.sandboxes, { own: this.cfg.sandboxes?.root, root: this.cfg.root, repoPath: this.cfg.repoPath, appDir: appDirOfConfig(this.cfg) });
+          const no = poolRootProblem(msg.sandboxes, { home: HOME, own: this.cfg.sandboxes?.root, root: this.cfg.root, repoPath: this.cfg.repoPath, appDir: appDirOfConfig(this.cfg) });
           if (no) log(`the sandbox settings the portal sent were refused, and the ones in force stay: ${no} (w11566)`);
           else {
             this.poolSettings = this.childPool(msg.sandboxes);
@@ -10706,6 +10717,10 @@ export class Daemon {
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
+            // w11566: its loose files are copied into this worker's temp folder, never through a link in its place.
+            const to = msg.looseFor ? this.sessionTemp(msg.looseFor) : undefined;
+            const linked = to && linkedProblem(to, path.dirname(to));
+            if (linked) return reply(Promise.reject(new Error(`delete refused: ${linked}; nothing was deleted`)));
             reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               return text;
@@ -10817,7 +10832,7 @@ export class Daemon {
         // value up to 5 minutes old removed a folder that had just become /tmp (w3559: every bash on LothDesktop, ffu's CI
         // runners included, lost /tmp at 2026-11-08 03:30Z until the 5-minute check made it again at 03:34Z).
         const temp = this.sessionTemp(msg.sessionId);
-        const out = placeProblem(temp, path.dirname(temp));
+        const out = linkedProblem(temp, path.dirname(temp));
         if (out) {
           log(`the temp folder of ${msg.sessionId} was not deleted: ${out} (w11566)`);
           return;
