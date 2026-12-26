@@ -3929,8 +3929,8 @@ with `review_card`:
 | outcome | what happens |
 |---|---|
 | `pass` | the person gets the card as it was asked |
-| `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. On what only a person decides the answers stay as they were |
-| `return` | who asked hears what is wrong and carries on; nobody saw the card. Refused when the text gives leave for what only a person decides. With `moot`, at most 2 times a day per asker and request |
+| `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. Refused when the text gives leave for what only a person decides; on a card about such a thing who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log. With `moot`, at most 2 times a day per asker and request |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
 | `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Its own person's card only, never on what only a person decides, and with the review on log, none |
 
@@ -3940,9 +3940,13 @@ is unknown there, it is the first of the request's other requesters, the project
 (`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that, and is named among the related ones only when everyone who sees the card may.
 
 **What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in a note of the person's on this or a related request and in a message they
-wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old); or, for its own person's cards only, `facts`
+wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old): whole sentences, no question, and about every question
+the card asks; or, for its own person's cards only, `facts`
 or `safe_undoable`. Those two take only a plain question: which, where, whether, or leave for a step on a short list of safe
-ones (`formProblem`). Any other step is refused, named or not, so a new way to say "delete" needs no new word in a list. The answer adds no note, sets no
+ones (`formProblem`); a question that asks leave in other words ("is it fine if", "does anyone still need", "who may") is
+refused too, and so is a step told only around the question. Any other step is refused, named or not, so a new way to say
+"delete" needs no new word in a list. A request whose title is about losing data has no card an orchestrator answers. The same
+question is answered for a person once a day at most: asked again, or once they took the answer back, it goes to them. The answer adds no note, sets no
 `humanAsked` and starts no turn of the person's, so no gate that needs their words opens with it. `server/cardGates.ts` also refuses
 an answer when the card, its report or the answer names something only a person decides, and the card must be passed on: data
 (delete, overwrite, discard), money, publishing or speaking in someone's name, releases and deploys, settings, machines,
@@ -3951,7 +3955,8 @@ question, or a picture to judge. It reads words, so it refuses too much rather t
 the message says so, and nothing in it can choose the outcome.
 
 **"Answered for you"** on the Waiting tab lists what was answered or closed for a person in the last 7 days: question, answer, reason
-and "Undo and ask me", which reopens the question and tells the worker.
+and "Undo and ask me", which reopens the question and tells the worker. The answer for a worker that is gone goes to the
+dispatcher, to start the work with. A gate the worker's report named is not opened by it.
 
 **Never stuck.** A review has 10 minutes, 4 for an urgent request; then the card goes to its person marked "Not reviewed" with
 why. (Measured on 157 turns of a busy orchestrator, 2026-12-26: median 25 s, nine in ten under 211 s, longest 731 s; about
@@ -3961,17 +3966,19 @@ in flight is sent once more.
 
 **A card a person has stays open until they answer**, however long (lothsahn: "If the card truly needs human input, leave it open
 even if an operator is slow to answer"). `WorkNeedsYou.standing` keeps it when its worker is woken for something else, stops
-or ends, when a gate comes after it and when a newer question comes (both stay). No timer closes one, answers it or picks a
+or ends, when a gate comes after it and when a newer, different question comes, the same worker's too: both stay, one on the tab at a
+time (it says how many come after), and the worker is told what it still has open. A message an orchestrator or the dispatcher
+sends that worker says it is not the person's answer. No timer closes one, answers it or picks a
 default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
 (`waiting_on_person` with `withdraw`), or the request closed. When its person writes in the worker's own chat, or the worker's
-next report no longer waits on it, the worker is asked once whether it still needs the answer. A question two requests share
+next report no longer waits on it, the worker is asked once whether it still needs the answer: these rules hold in every mode of the setting, `off` too. A question two requests share
 (w1812) is asked by the other when the first closes. A request reported done over an open question says so.
 
 **Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
 list in its own turn), a question a person handed to another, and a hand-up card.
 
 **The setting**, one per portal, owner-only, read live: `cardReview` `"on"`, `"log"` (cards shown as before; the review only
-recorded) or `"off"`. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
+recorded) or `"off"`. Turned down while a card is held, the card is shown at once. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
 
 **Reading it:** each outcome is one server log line, `ledger: [card review] <request> <state> after <s> s (mode …, reviewer …,
 for …): <reason>`. Tests: `server/cardReview.test.ts`.

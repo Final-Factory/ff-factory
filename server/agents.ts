@@ -2708,7 +2708,9 @@ export class Agents {
     const asks = checked?.asks;
     s.info.waitingOn = { who, what, at: new Date().toISOString(), ...(request ? { request } : {}), ...(asks ? { asks } : {}), ...(about ? { about } : {}), ...(after ? { after } : {}), ...(cardReviewMode(this.cfg.cardReview) === 'on' ? { review: 'pending' as const } : {}) };
     this.store.putSession(s.info);
-    return withWarnings(`Recorded: ${request ?? 'your requests'} wait on ${who} (${what})${asks ? `, with ${asks.length} question${asks.length > 1 ? 's' : ''} as buttons on ${who}'s card` : ''}; the ledger shows Waiting on input. End your turn now with your report, naming ${who} and what they must do.`, checked && 'warnings' in checked ? checked.warnings : []);
+    const open = this.orchestrators.otherQuestions(sessionId, { question: what, asks });
+    const still = open.length ? ` Still open besides: ${open.map((x) => `"${x.question}" on ${x.id} for ${x.who.join(', ')}`).join('; ')}. It stays open until it is answered; call waiting_on_person with withdraw (and its request) for one you no longer need.` : '';
+    return withWarnings(`Recorded: ${request ?? 'your requests'} wait on ${who} (${what})${asks ? `, with ${asks.length} question${asks.length > 1 ? 's' : ''} as buttons on ${who}'s card` : ''}; the ledger shows Waiting on input. End your turn now with your report, naming ${who} and what they must do.${still}`, checked && 'warnings' in checked ? checked.warnings : []);
   }
 
   /** The pending wake_me of `sessionId`, cancelled: what it was ("08:06 UTC: <note>"), or undefined when none was pending (w754). */
@@ -11381,7 +11383,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               // Another owner's worker (w677): whose work it stays, and that new scope is a request of its own.
               const whose = across ? `${crossOwnerLine(ctx.owner!, across)}\n` : '';
               // Sent for the sender (the sender line names them); the worker keeps its own requester and account.
-              await this.sendWithAttachments(session_id, `${line}${whose}${text}`, from, { requestedBy: ctx.owner, attachments: files });
+              await this.sendWithAttachments(session_id, `${line}${whose}${text}${this.orchestrators.notTheAnswer(session_id, this.orchestrators.turnOwnWords(this.sessions.get(ctx.sessionId!)).own)}`, from, { requestedBy: ctx.owner, attachments: files });
               if (across) this.orchestrators.followedUpAcross(ctx.owner!, w.info, about, across, text);
               return `Sent, for ${ctx.owner?.displayName}${sent(files.length)}.${across ? ` It is ${names(across)}'s work: ${names(across)}'s orchestrator is told, and the worker stays theirs.` : ''}${this.queuedLine(session_id)}`;
             }
@@ -11475,7 +11477,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // w4608: where a worker between turns was, and why its sandbox stays its, read before the send places it.
             const before = w.live ? undefined : { sandbox: w.info.machineSandbox, released: !!w.info.placeReleased, stay: this.placeAgain.stayWhy(w.info) };
             const rescueNote = fresh ? this.rescueNoticeFor(item, session_id) : '';
-            await this.sendWithAttachments(session_id, `${wrap}${text}${why ? `
+            await this.sendWithAttachments(session_id, `${wrap}${text}${this.orchestrators.notTheAnswer(session_id, false)}${why ? `
 
 [session] ${item!.id} came to this session, not a new one: ${why}` : ''}${rescueNote}${fresh ? requestAsFiled(item, text) : ''}${fresh && item.source ? workerRules(item, this.sandboxBranchOf({ machine: w.info.machineId, machineSandbox: w.info.machineSandbox })) : ''}${fresh ? requestLineRule(item) : ''}`, from, { requestedBy, attachments: files });
             // w8661: the same-sandbox route puts the old worker itself back beside a worker still on it: a rescue session too.
@@ -13528,13 +13530,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'review_card',
-        `Decide a card a [card review] message brought you, before its person sees it (w11569). pass: it needs its person as it is. correct: pass it with your wording (questions: every question with its answers, one marked recommended; or text for one without buttons). return: send it back to who asked, reason saying what is wrong, never leave to do something (with moot, at most twice a day per worker and request). answer: you know the answer and may give it: answer, plus basis. their_words needs quote, copied from the person's own earlier note on this or a related request; facts and safe_undoable are for your own person's cards only, and only a plain question or a step that changes nothing. It is recorded as yours under their standing delegation, never as their words, and they can undo it. Refused for what only a person decides (data loss, money, publishing, releases, settings, machines and holds, approvals, security, taste, another person's decision): pass those. moot: nothing is left to decide (answered elsewhere, overtaken); also for an open card already shown, never because its person is slow.`,
+        `Decide a card a [card review] message brought you, before its person sees it (w11569). pass: it needs its person as it is. correct: pass it with your wording (questions: every question with its answers, one marked recommended; or text for one without buttons; on what only a person decides, text alone, shown as your addition under the question as asked). return: send it back to who asked, reason or text saying what is wrong, never leave to do something; on what only a person decides give wrong instead, from its list (with moot, at most twice a day per worker and request). answer: you know the answer and may give it: answer, plus basis. their_words needs quote, whole sentences copied from the person's own earlier note about it, on this or a related request; facts and safe_undoable are for your own person's cards only, and only a plain question or a step that changes nothing. It is recorded as yours under their standing delegation, never as their words, and they can undo it. Refused for what only a person decides (data loss, money, publishing, releases, settings, machines and holds, approvals, security, taste, another person's decision): pass those. moot: nothing is left to decide (answered elsewhere, overtaken); also for an open card already shown, never because its person is slow.`,
         {
           request: z.string().min(2).max(16).describe('The card\'s request, e.g. "w5196".'),
           outcome: z.enum(['pass', 'correct', 'return', 'answer', 'moot']),
           reason: z.string().min(1).max(300).describe('One plain line on why; for return, what is wrong and what to do.'),
+          wrong: z.array(z.enum(['facts', 'one_decision', 'options', 'unclear', 'research', 'asked_before'])).max(6).optional().describe('With return, needed on a card only a person decides: facts wrong or unsourced, more than one decision, answers not real choices, not plain words, research could settle part of it, asked before.'),
           questions: z.unknown().optional().describe('With correct: every question of the card as it should read, [{question, options: [{label, description?, recommended?}]}], 2 to 4 options each.'),
-          text: z.string().max(2000).optional().describe('With correct: the wording of a card that has no buttons.'),
+          text: z.string().max(2000).optional().describe('With correct: the wording of a card that has no buttons, or your addition to one only a person decides. With return: what is wrong, at length.'),
           answer: z.string().max(2000).optional().describe('With answer: the answer itself, complete, as the worker should act on it.'),
           basis: z.enum(['their_words', 'facts', 'safe_undoable']).optional().describe('With answer: what gives you the right to it.'),
           quote: z.string().max(500).optional().describe("With basis their_words: the person's own words, copied exactly."),

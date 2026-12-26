@@ -363,6 +363,13 @@ test('intake: a design question goes to the reviewers, who join the request; the
   const loth = o.personalFor(LOTH);
   assert.equal(heard(loth.info.id, '[intake question]').length, 1);
   assert.match(o.intakeLine('lothsahn'), /1 design question\(s\) waiting on input from you/);
+  // w11569: his orchestrator's own note answers nothing: the question stays, and the request stays with it.
+  const own = await call(loth.info, 'update_work', { id: w.id, note: 'Probably evenly.' });
+  assert.match(own.text, /the design question stays open: a note outside Lothsahn's own turn answers nothing/);
+  assert.deepEqual([w.status, w.flag?.text], ['question', 'should splitters alternate outputs evenly?']);
+  assert.equal(heard(dispatcher().info.id, '[work update]').length, 0);
+  // The [intake question] had started a turn of the harness's; the answer comes in one of his own.
+  Object.defineProperties(loth, { turnFrom: { configurable: true, get: () => 'human' }, turnRelayed: { configurable: true, get: () => undefined } });
   const answer = await call(loth.info, 'update_work', { id: w.id, note: 'Yes, alternate evenly.' });
   assert.equal(answer.isError, false, answer.text);
   assert.deepEqual([w.status, w.flag], ['new', undefined]);

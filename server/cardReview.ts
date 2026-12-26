@@ -15,7 +15,8 @@
 import { CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import type { CardReviewState, Requester, WorkCardReview, WorkItem, WorkNeedsYou } from '../shared/types.ts';
-import { formProblem, gatedTexts, gateProblem, licenceProblem, quotedNote } from './cardGates.ts';
+import { formProblem, gatedTexts, gateProblem, licenceProblem, quotedNote, sameSubject, WRONG, type Wrong } from './cardGates.ts';
+import { asksSame } from './needsYou.ts';
 
 export const CARD_REVIEW_TAG = '[card review]';
 
@@ -29,6 +30,8 @@ export interface ReviewInput {
   answer?: string;
   basis?: 'their_words' | 'facts' | 'safe_undoable';
   quote?: string;
+  /** With return: what is wrong, from the fixed list; all that reaches the worker on a card only a person decides. */
+  wrong?: Wrong[];
 }
 
 export interface Card {
@@ -84,6 +87,12 @@ const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.t
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const line = (s: string, n: number) => clip(s.replace(/\s+/g, ' ').trim(), n);
 const names = (p: readonly Requester[]) => p.map((x) => x.displayName).join(', ') || 'nobody';
+const DAY_MS = 24 * 3_600_000;
+/** Whether card `n` asks what review `x` was about. */
+const sameQuestion = (n: WorkNeedsYou, x: WorkCardReview) => {
+  const was = x.card ?? { question: x.question, asks: undefined };
+  return (n.asks?.length ? n.asks : [{ question: n.question }]).some((a) => asksSame(a, was)) || asksSame({ question: n.question }, was);
+};
 const STATE_OF: Record<ReviewOutcome, CardReviewState> = { pass: 'passed', correct: 'corrected', return: 'returned', answer: 'answered', moot: 'moot' };
 
 export class CardReviews {
@@ -106,6 +115,15 @@ export class CardReviews {
   begin(w: WorkItem, card: Card): boolean {
     const mode = this.host.mode();
     if (mode === 'off') return false;
+    const n = card.kind === 'needsYou' ? w.needsYou : undefined;
+    // Its person took back an orchestrator's answer to this very question, or has it before them already: theirs, not reviewed again.
+    const took = n && (w.cardReviews ?? []).some((x) => x.state === 'undone' && sameQuestion(n, x));
+    if (n && (took || n.shown)) {
+      if (w.cardReview?.state === 'held' && w.cardReview.mode === 'log') this.finish(w, 'overtaken', 'asked again');
+      this.host.stamp(w, `card for ${names(card.to)} not reviewed again: ${took ? 'they took back an orchestrator\'s answer to the same question' : 'they have the same question already'} (w11569)`);
+      this.host.put(w);
+      return false;
+    }
     const old = w.cardReview?.state === 'held' ? w.cardReview : undefined;
     if (old) {
       // One review a request: a newer card of the same kind replaces the one in review; another kind's goes on unreviewed.
@@ -300,6 +318,7 @@ export class CardReviews {
       shows: !!n?.previews.length,
       flag: r.kind === 'flag' ? w.flag?.kind : undefined,
       approval: r.kind === 'approval',
+      title: w.title,
     });
   }
 
@@ -355,6 +374,11 @@ export class CardReviews {
     if (!held && input.outcome === 'moot') return this.mootLater(w, caller, reason);
     if (!held) throw new Error(r ? `${w.id}'s card is not in review: it was ${r.state === 'timed-out' ? 'shown to its person without a review' : r.state} at ${(r.doneAt ?? r.at).slice(11, 16)} UTC (${r.reason ?? ''})` : `${w.id} has no card in review`);
     if (!same(held.reviewer.userId, caller.userId)) throw new Error(`${w.id}'s card is reviewed by ${held.reviewer.displayName}'s orchestrator`);
+    const mode = this.host.mode();
+    if (mode === 'off' || (mode === 'log' && held.mode === 'on')) {
+      this.tick();
+      throw new Error(`the review is ${mode === 'off' ? 'off' : 'on log only'} now: ${w.id}'s card is before ${names(held.to)}, not reviewed`);
+    }
     if (!this.stands(w, held) && held.mode === 'on') {
       this.finish(w, 'overtaken', 'it was answered or replaced before the review');
       this.host.promote(w);
@@ -384,10 +408,14 @@ export class CardReviews {
     if (input.outcome === 'return') {
       if (held.kind === 'approval') throw new Error('an intake approval has nobody to go back to: pass it on');
       if (this.rounds(w, held) >= CARD_REVIEW_ROUNDS) throw new Error(`its cards on ${w.id} were sent back or closed ${CARD_REVIEW_ROUNDS} times in the last day already: pass it, correct it or answer it`);
-      const licence = licenceProblem([reason, input.text ?? ''].join('\n'));
+      const wrong = [...new Set(input.wrong ?? [])].filter((x) => x in WRONG).map((x) => WRONG[x]);
+      // Where only a person decides, whatever is written freely could decide it for them.
+      const fixed = !!this.gate(w, held);
+      if (fixed && !wrong.length) throw new Error(`it is on what only a person decides, so who asked hears only what is wrong with it, in fixed words: give wrong, one or more of ${Object.keys(WRONG).join(', ')}. Your reason goes to the log`);
+      const licence = fixed ? undefined : licenceProblem([reason, input.text ?? ''].join('\n'));
       if (licence) throw new Error(`what you send back tells who asked to do something: ${licence}. Say only what is wrong with the question, or pass it on`);
       if (log) return recorded();
-      const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${(input.text ?? '').trim().slice(0, 2000) || reason}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
+      const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${[...wrong, ...(fixed ? [] : [(input.text ?? '').trim().slice(0, 2000) || reason])].join(' ')}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
       const snapshot = { ...held };
       const problem = this.host.sendBack(w, held, text);
       if (problem) throw new Error(`it cannot be sent back: ${problem}. Pass it, correct it or answer it`);
@@ -411,14 +439,18 @@ export class CardReviews {
         console.log(`ledger: [card review] ${w.id} answer refused (mode ${held.mode}): ${form}`);
         throw new Error(`you cannot answer this one from ${input.basis === 'facts' ? 'facts' : 'its being safe'}: ${form}. Answer it with ${names(held.to)}'s own earlier words (basis their_words, with quote), or pass it on`);
       }
+      const n = w.needsYou?.key === held.key ? w.needsYou : held.card;
+      const before = n && (w.cardReviews ?? []).find((x) => x.state === 'answered' && x.mode === held.mode && Date.parse(x.doneAt ?? x.at) > this.host.now().getTime() - DAY_MS && sameQuestion(n, x));
+      if (before) throw new Error(`an orchestrator answered this same question at ${(before.doneAt ?? before.at).slice(11, 16)} UTC and it is asked again, so that answer did not settle it: pass it on`);
       const others = held.to.filter((p) => !same(p.userId, caller.userId));
       if (others.length && input.basis !== 'their_words') throw new Error(`it asks ${names(others)}, not your person: answer it only with their own earlier words (basis their_words, with quote), else pass it on`);
       if (input.basis === 'their_words') {
         const asked = others.length ? others : held.to;
         const items = [w, ...this.host.related(w, caller)];
+        if (n && !sameSubject(input.quote ?? '', n.asks?.length ? n.asks : [{ question: n.question }])) throw new Error('quote: those words are about something else than this question: quote what they said about it, or pass it on');
         for (const p of asked) {
           const notes = items.flatMap((x) => x.notes ?? []).filter((n) => same(n.by, p.displayName) || same(n.by, p.userId));
-          if (!quotedNote(input.quote, notes, (words) => this.host.said(p, words))) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (12 characters or more, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
+          if (!quotedNote(input.quote, notes, (words) => this.host.said(p, words))) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (whole sentences, 12 characters or more, no question, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
         }
       }
       const kept = { answer: clip(answer, 2000), basis: input.basis, ...(input.basis === 'their_words' ? { quote: line(input.quote!, 300) } : {}) };
@@ -492,15 +524,28 @@ export class CardReviews {
   private correction(w: WorkItem, r: WorkCardReview, input: ReviewInput): () => void {
     if (r.kind === 'approval') throw new Error('an intake approval has no wording of its own: pass it on');
     const text = (input.text ?? '').trim().slice(0, 2000);
-    if (r.kind === 'flag') {
-      if (!text) throw new Error('text: the question as it should read');
+    const gated = this.gate(w, r);
+    if (gated || r.kind === 'flag') {
+      // On what only a person decides (a design question and an escalated error too) they read it as it was asked: the
+      // orchestrator adds to it, and changes nothing in it.
+      if (input.questions !== undefined) throw new Error(`you cannot reword this one${gated ? `: ${gated}` : ''}. Give text alone: it is shown as your addition, under the question as asked; or return it`);
+      if (!text) throw new Error('text: what its person should know besides; it is added under the question as asked');
+      const added = `The project's orchestrator adds: ${text}`;
+      if (r.kind !== 'flag') {
+        return () => {
+          for (const x of [w, ...(w.needsYou!.also ?? []).map((id) => this.host.get(id)).filter((y): y is WorkItem => y?.needsYou?.sharedWith === w.id)]) {
+            x.needsYou!.added = text;
+            if (x !== w) this.host.put(x);
+          }
+          this.host.stamp(w, `added under the question by the project's orchestrator: "${line(text, 300)}" (w11569)`);
+        };
+      }
       return () => {
         const was = w.flag!.text;
-        // Both wordings, to its person and to who asked: an answer is to what was asked.
-        const both = `${text}\n\n(Reworded by the project's orchestrator. As asked: "${was}")`;
+        const both = `${was}\n\n${added}`;
         w.flag!.text = both;
         if (r.message) r.message = r.message.includes(was) ? r.message.replace(was, () => both) : `${r.message}\n\n${both}`;
-        this.host.stamp(w, `question reworded; as asked: "${line(was, 300)}" (w11569)`);
+        this.host.stamp(w, `added under the question by the project's orchestrator: "${line(text, 300)}" (w11569)`);
       };
     }
     const checked = input.questions === undefined ? undefined : checkAsks(input.questions);
@@ -508,7 +553,7 @@ export class CardReviews {
     const had = w.needsYou!.asks?.length ?? 0;
     if (!checked && (had || !text)) throw new Error('questions: every question of the card as it should read, each with its 2 to 4 answers');
     if (checked && had > 1 && checked.asks.length !== had) throw new Error(`questions: all ${had} of the card, in their order (it has ${had}, you gave ${checked.asks.length})`);
-    // What only a person decides: its wording may be put right, the answers they choose between may not.
+    // Nor may new answers bring in what only a person decides.
     const labels = (asks: NonNullable<WorkNeedsYou['asks']>) => asks.map((a) => a.options.map((o) => o.label.toLowerCase().replace(/\W+/g, ' ').trim()).sort().join('|')).join('||');
     if (checked && had && labels(checked.asks) !== labels(w.needsYou!.asks!)) {
       const gate = this.gate(w, r, checked.asks.flatMap((a) => [a.question, ...a.options.flatMap((o) => [o.label, o.description])]));

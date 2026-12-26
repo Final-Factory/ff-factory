@@ -491,6 +491,16 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
               Not reviewed by the project's orchestrator first: {notReviewedWhy(w)}.
             </p>
           )}
+          {w.needsYou?.added && !w.needsYou.answered && (
+            <p className="small" data-testid={`wait-added-${w.id}`}>
+              The project's orchestrator adds: {w.needsYou.added}
+            </p>
+          )}
+          {!!w.needsYouMore?.length && (
+            <p className="small dim" data-testid={`wait-more-${w.id}`}>
+              {w.needsYouMore.length === 1 ? 'One more question' : `${w.needsYouMore.length} more questions`} on this request {w.needsYouMore.length === 1 ? 'comes' : 'come'} after this one.
+            </p>
+          )}
           {w.needsYou?.asWritten && !w.needsYou.answered && (
             <details className="small dim" data-testid={`wait-as-written-${w.id}`}>
               <summary>Reworded by the project's orchestrator</summary>

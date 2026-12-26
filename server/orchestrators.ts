@@ -93,7 +93,7 @@ import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, h
 import { repoCi, type RepoCi } from './repoCi.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
-import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, parseCondition, type ConditionInput } from '../shared/conditional.ts';
+import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import {
   extractAskRequestId,
@@ -117,7 +117,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { verbatimParts } from './cardGates.ts';
+import { verbatimParts, wholeSentences } from './cardGates.ts';
 import { approvalKey, cardReviewMode, flagKey, questionKey, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -207,7 +207,7 @@ const ORCHESTRATOR_ANSWER_MARK = '[orchestrator answer] ';
  */
 const ANSWER_MARKS = [ANSWER_MARK, NOTE_MARK];
 const verbatimOf = (note: string, messages: readonly string[]) => {
-  const verbatim = verbatimParts(note, (words) => inPersonWords(words, messages));
+  const verbatim = verbatimParts(note, (words) => messages.some((m) => wholeSentences(words, personPart(m))));
   return verbatim.length ? { verbatim } : {};
 };
 const REVIEW_MARKS = [ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
@@ -1250,7 +1250,7 @@ export class Orchestrators {
         deliver: (w, r, skip) => {
           const to = r.to.filter((p) => !skip || !same(p.userId, skip.userId));
           if (r.kind === 'needsYou') {
-            for (const p of to) this.toPeople([p], needsYouText(w, w.needsYou!, p.displayName, this.titleOf));
+            for (const p of to) this.toPeople([p], needsYouText(w, w.needsYou!, p.displayName, this.titlesFor(p)));
             return;
           }
           const note = r.state === 'timed-out' ? `\n\n(Not reviewed before it came here: ${r.reason}.)` : '';
@@ -1258,9 +1258,9 @@ export class Orchestrators {
           this.onIntakeAttention?.(w, r.kind === 'approval' ? 'pending' : 'design');
         },
         howTo: (w, person) => (w.needsYou && !w.needsYou.answered ? howToAnswer(w, w.needsYou, person) : w.cardReview?.kind === 'needsYou' ? undefined : `Tell ${person} in a line that it waits on their Waiting tab; their answer goes back with update_work on ${w.id} (an approval is a click there).`),
-        block: (w, r) => (r.kind === 'needsYou' && w.needsYou ? needsYouBlock(w, w.needsYou, { report: true, titles: this.titleOf }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
+        block: (w, r) => (r.kind === 'needsYou' && w.needsYou ? needsYouBlock(w, w.needsYou, { report: true, titles: this.titlesFor(r.reviewer) }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
         related: (w, reviewer) => this.readableRelated(w, carriersOf(w), [reviewer.userId]),
-        said: (p, words) => this.chatsOf(p.userId).some((c) => inPersonWords(words, this.personMessages(c.info.id))),
+        said: (p, words) => this.chatsOf(p.userId).some((c) => this.personMessages(c.info.id).some((m) => wholeSentences(words, personPart(m)))),
         sendBack: (w, r, text) => {
           const problem = tell(w, r.worker, text);
           if (problem) return problem;
@@ -1276,12 +1276,14 @@ export class Orchestrators {
         answer: (w, r, answer, by) => {
           if (r.kind !== 'needsYou' || !w.needsYou) return { problem: 'only a question can be answered' };
           const forWhom = w.needsYou.who;
-          const done = this.answerNeedsYou(w, { ...by, displayName: orchestratorOf(by) }, answer, undefined, 'all', true);
-          const dispatcherToo = dispatchers(w, r.key);
+          const missed: string[] = [];
+          const done = this.answerNeedsYou(w, { ...by, displayName: orchestratorOf(by) }, answer, undefined, 'all', true, missed);
+          // A worker that is gone or could not be resumed: the dispatcher gets the answer to start the work with.
+          const dispatcherToo = dispatchers(w, r.key) || missed.length > 0;
           settle(w, by);
           carryOn(w, r.key);
-          if (dispatcherToo) this.toDispatcher(`[work update] ${ORCHESTRATOR_ANSWER_MARK}${w.id} "${clip(w.title, 100)}": ${orchestratorOf(by)} answered its question for ${forWhom.join(', ')}, under their standing delegation. These are not ${forWhom.join("'s or ")}'s own words and approve nothing that needs those: ${answer}`, by);
-          return { done };
+          const told = !dispatcherToo || this.toDispatcher(`[work update] ${ORCHESTRATOR_ANSWER_MARK}${w.id} "${clip(w.title, 100)}": ${orchestratorOf(by)} answered ${missed.length ? `the question "${clip(r.question, 300)}" of a worker that cannot be reached (${missed.join('; ')}): start the work with it. It answered` : 'its question'} for ${forWhom.join(', ')}, under their standing delegation. These are not ${forWhom.join("'s or ")}'s own words and approve nothing that needs those: ${answer}`, by);
+          return { done: `${done}${missed.length ? (told ? '; the dispatcher has the answer, to start the work with' : '; the dispatcher could not be reached either: say it with message_agent once a worker is on it') : ''}` };
         },
         close: (w, text) => {
           const r = { ...w.needsYou! };
@@ -1341,6 +1343,7 @@ export class Orchestrators {
     if (!first) return;
     const r = first.needsYou!;
     first.needsYou = { ...r, standing: true, also: rest.map((x) => x.id) };
+    if (!r.held) first.needsYou.shown = true;
     delete first.needsYou.sharedWith;
     delete first.needsYou.held;
     if (!rest.length) delete first.needsYou.also;
@@ -1353,12 +1356,12 @@ export class Orchestrators {
     this.store.putWork(first);
     const to = whoOf(r.who, this.d.identity.list(), first.requesters);
     if (this.cardReviews.begin(first, { kind: 'needsYou', key: r.key, to, question: r.question, ...(r.worker ? { worker: r.worker } : {}) })) return;
-    for (const p of to) this.toPeople([p], needsYouText(first, first.needsYou, p.displayName, this.titleOf));
+    for (const p of to) this.toPeople([p], needsYouText(first, first.needsYou, p.displayName, this.titlesFor(p)));
   }
 
   /** `w`'s related requests that every one of `viewers` may read: the portal's own ledger only with the portal grant (w8945). */
   private readableRelated(w: WorkItem, also: readonly WorkItem[], viewers: readonly string[]): WorkItem[] {
-    const all = !!this.d.cfg.cellMode || isPortalOnlyHub(this.d.cfg) || viewers.every((u) => this.holdsPortal(u));
+    const all = this.readsPortal(viewers);
     return relatedRequests(w, this.store.work.values(), also).filter((x) => x === w || x.ledger !== 'portal' || all);
   }
 
@@ -1913,7 +1916,7 @@ export class Orchestrators {
     const { r, to } = placed;
     // w11569: its project's orchestrator reviews it first; it goes on from there (CardReviews.release).
     if (this.cardReviews.begin(w, { kind: 'needsYou', key: r.key, to, question: r.question, ...(r.worker ? { worker: r.worker } : {}) })) return to;
-    for (const p of to) this.toPeople([p], needsYouText(w, w.needsYou ?? r, p.displayName, this.titleOf));
+    for (const p of to) this.toPeople([p], needsYouText(w, w.needsYou ?? r, p.displayName, this.titlesFor(p)));
     return to;
   }
 
@@ -1936,7 +1939,18 @@ export class Orchestrators {
     }
   }
 
-  private readonly titleOf = (id: string) => this.store.work.get(id.toLowerCase())?.title;
+  /** Request titles as `p` may read them: one of the portal's own ledger only with the portal grant (w8945, w11569). */
+  private titlesFor(p: Requester) {
+    const all = this.readsPortal([p.userId]);
+    return (id: string) => {
+      const x = this.store.work.get(id.toLowerCase());
+      return x && (all || x.ledger !== 'portal') ? x.title : undefined;
+    };
+  }
+
+  private readsPortal(viewers: readonly string[]): boolean {
+    return !!this.d.cfg.cellMode || isPortalOnlyHub(this.d.cfg) || viewers.every((u) => this.holdsPortal(u));
+  }
 
   /**
    * The other open requests worker `worker` holds that carry the same question as `wait` (w1812): their `[needs you]` is of
@@ -2048,20 +2062,48 @@ export class Orchestrators {
         per.set(k, e);
       }
     }
-    for (const { p, items } of per.values()) this.toPeople([p], needsYouDigestText(items, p.displayName, this.titleOf));
+    for (const { p, items } of per.values()) this.toPeople([p], needsYouDigestText(items, p.displayName, this.titlesFor(p)));
     return n;
   }
 
-  /** Whether open card `r` stays when `next` comes: another asker's does; the same asker's newer card replaces it. */
-  private keepsPlace(r: WorkNeedsYou, next: Pick<WorkNeedsYou, 'worker'>): boolean {
-    return !!r.standing && !r.answered && !r.sharedWith && r.worker !== next.worker;
+  /**
+   * Whether open card `r` stays when `next` comes: another asker's does, and so does the same worker's when the new one asks
+   * something else (w11569: it is told, and takes back what it no longer needs). The same question asked again replaces it.
+   */
+  private keepsPlace(r: WorkNeedsYou, next: Pick<WorkNeedsYou, 'worker' | 'kind' | 'question' | 'asks'>): boolean {
+    if (!r.standing || r.answered || r.sharedWith) return false;
+    return r.worker !== next.worker || (r.kind === 'declared' && next.kind === 'declared' && !this.sameCard(r, next));
+  }
+
+  /** Whether card `next` asks every question of card `r` (again). */
+  private sameCard(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>, next: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>): boolean {
+    const asks = r.asks?.length ? r.asks : [{ question: r.question }];
+    return asks.every((a) => asksSame(a, next) || asksSame({ question: next.question }, { question: a.question }) || !!r.asWritten?.split('\n').some((l) => (next.asks ?? [next]).some((n) => l === n.question || l.startsWith(`${n.question} (`))));
+  }
+
+  /** The questions worker `sid` has open that `next` does not ask again (w11569): its tool answers with them. */
+  otherQuestions(sid: string, next: Pick<WorkNeedsYou, 'question' | 'asks'>): { id: string; question: string; who: string[] }[] {
+    return [...this.store.work.values()].flatMap((w) => (isOpen(w) ? this.cardsOf(w, sid) : []).filter((r) => r.kind === 'declared' && !r.sharedWith && !this.sameCard(r, next)).map((r) => ({ id: w.id, question: clip(r.question.replace(/\s+/g, ' '), 160), who: r.who })));
+  }
+
+  /**
+   * What goes under a message an orchestrator or the dispatcher sends a worker whose question a person has not answered
+   * (w11569): that the message is not that answer. Empty when the turn is a person's own.
+   */
+  notTheAnswer(sid: string, own: boolean): string {
+    if (own) return '';
+    const open = [...this.store.work.values()].flatMap((w) => (isOpen(w) || w.status === 'stalled' ? this.cardsOf(w, sid).map((r) => ({ w, r })) : []));
+    if (!open.length) return '';
+    return `\n\n(FF Factory: your question on ${[...new Set(open.map((x) => x.w.id))].join(', ')} is still open for ${[...new Set(open.flatMap((x) => x.r.who))].join(', ')}. This message is not their answer and approves nothing it asks; their answer comes marked as theirs.)`;
   }
 
   private keepNeedsYou(w: WorkItem, r: WorkNeedsYou, told?: string) {
     const was = w.needsYou;
     if (was && this.keepsPlace(was, r)) this.displace(w, was);
     else if (was?.standing && !was.answered && !was.sharedWith) this.stamp(w, `[needs you] of ${was.at.slice(11, 16)} UTC replaced by ${was.worker ? `worker ${was.worker}'s` : "the dispatcher's"} newer question`);
-    w.needsYou = { ...r, standing: true };
+    // The same question its person has already: what the card says is new, that they have it is not.
+    const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && this.sameCard(r, was);
+    w.needsYou = { ...r, standing: true, ...(shown ? { shown } : {}) };
     // w2867: kept as sent without a message when the person already has the question (told says how).
     this.stamp(w, told ? `[needs you] kept for ${r.who.join(', ')}, not sent: ${told}` : `[needs you]${r.digest ? ' (digest)' : ''} ${cardReviewMode(this.d.cfg.cardReview) === 'on' ? `raised for ${r.who.join(', ')}` : `sent to ${r.who.join(', ')}'s orchestrator`}: ${clip(r.question.replace(/\s+/g, ' '), 160)}`);
     this.store.putWork(w);
@@ -2136,9 +2178,11 @@ It answers what you waited on: "${clip(wait.what, 300)}". Carry on with it.`
 
 It is for your part of the work, not an answer to another worker's question.`;
     if (!this.wakeNow(sid, text, w.id)) return `worker ${sid} could not be resumed: pass it on with message_agent`;
-    // w11569: its question kept behind another's is answered by this.
-    if (wait && w.needsYouMore?.some((r) => r.worker === sid)) {
-      w.needsYouMore = w.needsYouMore.filter((r) => r.worker !== sid);
+    // w11569: its question kept behind another is answered by this; a different one of the same worker stays open.
+    const kept = (w.needsYouMore ?? []).filter((r) => r.worker === sid);
+    const settled = kept.length > 1 || (w.needsYou?.worker === sid && !w.needsYou.answered) ? kept.filter((r) => this.sameCard(r, { question: wait?.what ?? '' })) : kept;
+    if (wait && w.needsYouMore && settled.length) {
+      w.needsYouMore = w.needsYouMore.filter((r) => !settled.includes(r));
       if (!w.needsYouMore.length) w.needsYouMore = undefined;
     }
     return `sent to worker ${sid}${wait ? ' as the answer to its own wait' : ' as a note'}, which resumes with it (nothing for you to pass on)`;
@@ -2150,7 +2194,7 @@ It is for your part of the work, not an answer to another worker's question.`;
    * Its declaration ends with that message, and the alert clears. A dispatcher question with no worker goes to the
    * dispatcher as before. Returns the line for the request's log and the dispatcher's [work update].
    */
-  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number | 'all', orch = false): string {
+  private answerNeedsYou(w: WorkItem, by: Requester, note: string, forWho?: string[], question?: number | 'all', orch = false, missed: string[] = []): string {
     const r = w.needsYou!;
     // w11569: the project's orchestrator's answer is said as that, to everyone it reaches: never the person's own words.
     const said = (on: string) =>
@@ -2259,14 +2303,18 @@ It is for your part of the work, not an answer to another worker's question.`;
         const a = this.store.sessions.get(to);
         if (!a) {
           out += `; its worker ${to} on ${ids} is gone`;
+          missed.push(`${to} on ${ids}`);
           continue;
         }
-        if (BUSY.includes(a.status)) {
+        if (BUSY.includes(a.status) && !orch) {
           out += `; its worker ${to} on ${ids} is mid-turn: pass it on there with message_agent`;
           continue;
         }
-        const gates = mine.map((x) => this.clearReportedGates(x, to)).join('');
-        out += this.wakeNow(to, textFor(to, mine), mine[0]!.id) ? `; its worker ${to} on ${ids} resumes with it there${gates}` : `; its worker ${to} on ${ids} could not be resumed: pass it on there with message_agent`;
+        // A gate the ledger read from its report is opened by its person's answer, never by an orchestrator's (w11569).
+        const gates = orch ? '' : mine.map((x) => this.clearReportedGates(x, to)).join('');
+        const woke = this.wakeNow(to, textFor(to, mine), mine[0]!.id);
+        if (!woke) missed.push(`${to} on ${ids}`);
+        out += woke ? `; its worker ${to} on ${ids} resumes with it there${gates}` : `; its worker ${to} on ${ids} could not be resumed: pass it on there with message_agent`;
       }
       return out;
     };
@@ -2274,11 +2322,14 @@ It is for your part of the work, not an answer to another worker's question.`;
     // its hand-off, which its next worker reads when it starts.
     if (inHandOff.includes(w) && carry(w)) return `answers the [needs you] question${both}: ${w.id} was handed back since worker ${asker} asked, so the answer goes with its hand-off to its next worker (nothing for you to pass on)${others()}`;
     const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s) missed.push(sid ?? asker ?? 'no worker');
     if (!sid || !s) return `answers the [needs you] question${both}${sid ? ` (its worker ${sid} is gone: start the work with it)` : asker ? ` (worker ${asker} asked it but is off ${w.id} now, and nobody is on it: start the work with it)` : ''}${others()}`;
     if (BUSY.includes(s.status) && !orch) return `answers the [needs you] question${both}; its worker ${sid} is mid-turn: pass it on with message_agent${others()}`;
     const main = groups.get(sid) ?? [w];
-    const cleared = main.map((x) => this.clearReportedGates(x, sid)).join('');
-    if (!this.wakeNow(sid, textFor(sid, main), w.id)) return `answers the [needs you] question${both}; its worker ${sid} could not be resumed: pass it on with message_agent${others()}`;
+    const cleared = orch ? '' : main.map((x) => this.clearReportedGates(x, sid)).join('');
+    const woke = this.wakeNow(sid, textFor(sid, main), w.id);
+    if (!woke) missed.push(sid);
+    if (!woke) return `answers the [needs you] question${both}; its worker ${sid} could not be resumed: pass it on with message_agent${others()}`;
     return `answers the [needs you] question${both}: sent to its worker ${sid}, which resumes with it (nothing for you to pass on)${cleared}${others()}`;
   }
 
@@ -4470,12 +4521,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // w3161: only the person's own words answer the question (ACTING above). A note outside their turn (their orchestrator's
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
       // with no question, so the w2217 bound offered it to the dispatcher again as undecided and it asked Ben again.
-      const held = !keeps && !w.humanAsked && !!w.question && !w.flag;
+      // w11569: a design question or an escalated error is held the same way (its own line is below).
+      const held = !keeps && !w.humanAsked && (!!w.question || !!w.flag);
       // w6925 (lothsahn: "Do one option per card, for all my cards please"): a wait's questions are a card each, and an answer
       // to some of them leaves the rest asked: the request stays Waiting on input, its question with it, until the last.
       const partOnly = !held && !keeps && w.humanAsked && !!w.needsYou && !w.needsYou.answered && (w.needsYou.asks?.length ?? 0) > 1 && asksANoteAnswers(w.needsYou, note, input.answers_question).left.length > 0;
-      if (held) what.push(`the question stays open: a note outside ${owner.displayName}'s own turn answers nothing, it waits on their answer`);
-      else if (!partOnly) {
+      if (held) {
+        if (w.question) what.push(`the question stays open: a note outside ${owner.displayName}'s own turn answers nothing, it waits on their answer`);
+      } else if (!partOnly) {
         if (w.status === 'question' && !keeps) w.status = 'new';
         // w3615: answered by someone it was not asked of (another requester): the asked people's cards about it go too.
         const settled = !keeps && w.humanAsked ? this.settleQuestion(w, owner.displayName, { except: owner, keepRecord: true }) : undefined;

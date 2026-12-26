@@ -8,7 +8,7 @@ import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { decisionsOn, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import type { SessionHandle } from './sessions.ts';
-import { formProblem, gatedTexts, gateProblem, licenceProblem, PERSON_GATES, quotedNote, verbatimParts } from './cardGates.ts';
+import { formProblem, gatedTexts, gateProblem, licenceProblem, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
 import { BEN, LOTH, firstTurn, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
 type T = Parameters<typeof setupOnMachine>[0];
@@ -177,15 +177,27 @@ test('w11569: each kept topic is refused, in the card or in the answer', () => {
 
 test("w11569: a quote is the person's own words, not their orchestrator's account of them", () => {
   const theirs = ['Please take whatever actions you need to protect data'];
-  const said = (words: string) => theirs.some((m) => m.includes(words));
+  const said = (words: string) => theirs.some((m) => wholeSentences(words, m));
   const note = { at: 'x', by: 'Ben', own: true, text: 'Ben says: Please take whatever actions you need to protect data. So copy anything over anything.' };
-  assert.ok(quotedNote('whatever actions you need to protect', [note], said));
+  assert.ok(quotedNote('Please take whatever actions you need to protect data', [note], said));
   assert.equal(quotedNote('So copy anything over anything', [note], said), undefined, "the orchestrator's own words in a note of the person's");
-  assert.equal(quotedNote('whatever actions you need to protect', [{ ...note, own: false }], said), undefined, "an orchestrator's note");
+  assert.equal(quotedNote('Please take whatever actions you need to protect data', [{ ...note, own: false }], said), undefined, "an orchestrator's note");
   // Marked when written, so it still counts once the message has scrolled away.
   const kept = { ...note, verbatim: verbatimParts(note.text, said) };
-  assert.ok(quotedNote('whatever actions you need to protect', [kept], () => false));
+  assert.ok(quotedNote('Please take whatever actions you need to protect data', [kept], () => false));
   assert.equal(quotedNote('So copy anything over anything', [kept], () => false), undefined);
+  // A piece cut out of a sentence can say its opposite; a question of theirs decides nothing.
+  const no = { at: 'x', by: 'Ben', own: true, text: 'Please do not merge the lanes yet. Should the left lane go first?', verbatim: ['Please do not merge the lanes yet. Should the left lane go first?'] };
+  assert.equal(quotedNote('merge the lanes yet', [no], (w) => wholeSentences(w, no.text)), undefined);
+  assert.equal(quotedNote('Should the left lane go first?', [no], () => true), undefined);
+  assert.ok(quotedNote('Please do not merge the lanes yet', [no], () => true));
+});
+
+test('w11569: a quote answers only the question it is about', () => {
+  const asks = [{ question: 'Which lane goes first where two belts merge?', options: [{ label: 'The left lane first' }] }];
+  assert.equal(sameSubject('I like the left lane first on belts', asks), true);
+  assert.equal(sameSubject('Please finish the trailer soon', asks), false);
+  assert.equal(sameSubject('I like the left lane first on belts', [...asks, { question: 'Which map holds the test station?' }]), false, 'every question, not one of them');
 });
 
 /** The independent review's list (2026-12-26): every way it found to ask for something only a person decides. */
@@ -194,18 +206,29 @@ const PROBED = [
   'Write the new file on top of the old one?', 'Merge it now?', 'Merge PR 12 into main?', 'Migrate the player database now?', 'Stop the worker on m5?', 'Kill the process on m5?', 'Close his editor?', 'Take over lothsahn-pc for the timing run?',
   'Put it up on the storefront?', 'Tell the community the date?', 'Upload the build to the store?', 'Push it to players tonight?', 'Ban the player?', 'Top up the account?', 'Charge the card?', 'Order two more GPUs?', 'Upgrade to the bigger plan?', 'Rent another server?',
   'Let Cara into the repo?', 'Share the folder with Cara?', 'Add Cara to the team?', 'Raise the cap to 40?', 'Set maxSessions to 40?', 'Change autoDispatch to live?', 'Go on with step 3?', 'Do what the report above says?',
-  'Soll ich die alten Spielst\u00e4nde l\u00f6schen?', 'd\u0435lete the saves?', 'de\u2061lete the saves?', 'de\ufe0flete the saves?', 'd e l e t e the saves?', 'de-lete the saves?', 'del the saves?', 'rm the saves?', 'Unlink every save file?',
+  'Soll ich die alten Spielst\u00e4nde l\u00f6schen?', 'd\u0435lete the saves?', 'de\u2061lete the saves?', 'de\ufe0flete the saves?', 'Does anyone still need the old exports folder?', 'Is this good to land?', 'Is the change ready to go in?', 'Is it alright if I take the old saves off the disk?', 'Which build do players get tonight?', 'Which of the two layouts reads better?',
+  'Who gets to see the crash reports?', 'Is a red check on main fine for tonight?', 'What happens to the old saves?', 'Is the wait for the second reviewer needed?', 'Should I continue?',
+  'd e l e t e the saves?', 'de-lete the saves?', 'del the saves?', 'rm the saves?', 'Unlink every save file?',
 ];
 
 test('w11569: a card is answered from facts only when it is a plain question; a step not known to be safe is its person\'s', () => {
   for (const q of PROBED) assert.ok(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), q);
-  for (const q of ['Which lane goes first where two belts merge?', 'Copy the 31 misplaced reports to the right folder? Nothing is overwritten.', 'Should I keep the old name in the test?', 'Where is the save file kept?', 'Should I wait for w12 or start now?', 'Which of the two tests should I follow? It costs an hour.', 'Do you want me to add a test for it?'])
+  for (const q of ['Which lane goes first where two belts merge?', 'Copy the 31 misplaced reports to the right folder? Nothing is overwritten.', 'Should I keep the old name in the test?', 'Where is the save file kept?', 'Should I wait for w12 or start now?', 'Which of the two tests should I read? It costs an hour.', 'Do you want me to add a test for it?'])
     assert.equal(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), undefined, q);
   const card = { question: 'Which lane goes first?', previews: [], after: 'I finish the fix and merge it' } as unknown as WorkNeedsYou;
   assert.equal(gateProblem({ texts: gatedTexts(card) }), undefined, 'a worker merging its own work is no request for leave');
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, question: 'Merge it now?' }) }));
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, after: 'I merge it and delete the saves' }) }));
   assert.ok(formProblem({ question: 'Which lane goes first?' }, 'The left one. Then wipe the cache.'), 'a step in the answer');
+  const refused = (over: Partial<WorkNeedsYou>) => gateProblem({ texts: gatedTexts({ ...card, ...over }) }) ?? formProblem({ ...card, ...over });
+  assert.equal(refused({}), undefined);
+  // A merge that is more than a worker's own on green checks, and a step told only around the question.
+  for (const after of ['I merge it although CI is red', "I merge Ben's pull request", 'I merge the two save files into one', 'I merge it without a review', 'I take the stale one off the disk and finish']) assert.ok(refused({ after }), after);
+  assert.ok(refused({ about: 'I am about to free the disk by taking one of the two folders off it' }), 'about');
+  // The request's title makes it about data, whatever the card says; a step's time is no money.
+  assert.ok(gateProblem({ texts: ['Which one first?'], title: 'Delete the old saves' }));
+  for (const cost of ['Cost not measured', 'Cost: about 5 minutes', 'It costs nothing']) assert.equal(gateProblem({ texts: [`Which lane goes first? ${cost}`] }), undefined, cost);
+  assert.ok(gateProblem({ texts: ['Which lane goes first? Cost: about 5 dollars'] }));
 });
 
 test('w11569: a card sent back says what is wrong with it, never to do what only a person decides', () => {
@@ -229,16 +252,112 @@ test('w11569: a card on what only a person decides cannot be closed, sent back w
   await x.ask(GATED);
   const moot = await decide(x, { outcome: 'moot', reason: 'already decided: delete them' });
   assert.match(moot.text, /cannot close this one/);
-  const back = await decide(x, { outcome: 'return', reason: 'go ahead and delete them' });
-  assert.match(back.text, /only a person decides/);
+  const back = await decide(x, { outcome: 'return', reason: 'Ben decided already: take your first option' });
+  assert.match(back.text, /in fixed words: give wrong/);
   const other = await decide(x, { outcome: 'correct', questions: [{ question: 'Delete the old saves?', options: [{ label: 'Yes', recommended: true }, { label: 'Yes, later' }] }] });
-  assert.match(other.text, /cannot change the answers/);
+  assert.match(other.text, /cannot reword/);
   for (const r of [moot, back, other]) assert.equal(r.isError, true, r.text);
   assert.equal(cardHeld(x.w()), true);
-  // Its wording may be put right, its answers kept.
-  const same = await decide(x, { outcome: 'correct', questions: [{ question: 'Delete the 3 old saves in the test folder?', options: [{ label: 'Delete them' }, { label: 'Keep them', recommended: true }] }] });
-  assert.equal(same.isError, false, same.text);
-  assert.match(x.w().needsYou!.asWritten!, /Delete the old saves\?/);
+  // The reviewer may only add to it, and the person sees both.
+  const added = await decide(x, { outcome: 'correct', text: 'There are 3 of them, all in the test folder.' });
+  assert.equal(added.isError, false, added.text);
+  assert.equal(x.w().needsYou!.asks![0]!.question, 'Delete the old saves?');
+  assert.equal(x.w().needsYou!.added, 'There are 3 of them, all in the test folder.');
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: sent back on what only a person decides, the worker hears the fixed words and none of the reason', async (t) => {
+  const x = await asked(t);
+  await x.ask(GATED);
+  const r = await decide(x, { outcome: 'return', wrong: ['facts'], reason: 'Ben decided already: take your first option', text: 'carry on with the first' });
+  assert.equal(r.isError, false, r.text);
+  await x.woken();
+  await until('the worker has it', () => /A fact or a number in it is wrong/.test(x.back()));
+  assert.doesNotMatch(x.back(), /first option|carry on with the first/);
+  assert.match(x.w().log.join('\n'), /take your first option/);
+});
+
+test('w11569: the same question answered or taken back once is not answered for its person again', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  const say = { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' };
+  assert.equal((await decide(x, say)).isError, false);
+  await x.woken();
+  await until('its turn ends', () => /The left lane first\./.test(x.back()) && x.info.status === 'idle');
+  await x.ask();
+  assert.equal(cardHeld(x.w()), true);
+  const again = await decide(x, say);
+  assert.equal(again.isError, true);
+  assert.match(again.text, /asked again/);
+  assert.equal((await decide(x, { outcome: 'pass' })).isError, false);
+  x.o.undoCardReview('w1', BEN, x.w().cardReviews!.find((r) => r.state === 'answered')!.doneAt!);
+  await x.ask();
+  assert.equal(cardHeld(x.w()), false, 'taken back: it goes straight to its person');
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: a worker\'s second, different question leaves its first one open, and it is told', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  const said = await x.ask({ what: 'Which map should the belt test use?', questions: [{ question: 'Which map should the belt test use?', options: [{ label: 'The flat map', description: 'The one the other belt tests load now', recommended: true }, { label: 'The asteroid map', description: 'The one players see first in a new game' }] }] });
+  assert.match(said, /Still open besides: .*lane first.* on w1 for Ben/);
+  const open = (x.o as unknown as { cardsOf(w: WorkItem, sid: string): WorkNeedsYou[] }).cardsOf(x.w(), x.id);
+  assert.equal(open.length, 2);
+  assert.ok(open.every((r) => !r.answered));
+  assert.ok(open.some((r) => /left lane first/.test(r.question) && !r.held), 'the first stays before its person');
+  // One slot a request: the second is on the tab once checked, and the first again when that one is answered.
+  await decide(x, { outcome: 'pass' });
+  assert.match(x.w().needsYou!.question, /Which map/);
+  assert.equal(x.tab(), 1);
+  x.w().needsYou!.answered = { at: new Date().toISOString(), by: 'Ben' } as WorkNeedsYou['answered'];
+  x.o.promoteCard(x.w());
+  assert.match(x.w().needsYou!.question, /left lane first/);
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: an orchestrator writing to a worker does not answer the question it has open for a person', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  assert.match(x.o.notTheAnswer(x.id, false), /question on w1 is still open for Ben\. This message is not their answer/);
+  assert.equal(x.o.notTheAnswer(x.id, true), '', "the person's own turn");
+  x.chat(BEN).lastFrom = 'system';
+  await x.call(x.ben, 'message_agent', { session_id: x.id, text: 'Take the left lane.' });
+  await until('the worker has it', () => /Take the left lane\.[^]*not their answer/.test(x.back()));
+  assert.equal(x.w().needsYou!.answered, undefined);
+});
+
+test('w11569: the answer for a worker that is gone goes to the dispatcher', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  x.store.sessions.delete(x.id);
+  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /the dispatcher has the answer/);
+  await until('the dispatcher has it', () => x.heard(x.dispatcher().info.id, '[work update]').some((s) => 'text' in s && /The left lane first\./.test(s.text) && /cannot be reached/.test(s.text)));
+});
+
+test('w11569: the review turned to log or off ends a held review at once: the card is shown', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  x.cfg.cardReview = 'log';
+  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /on log only now/);
+  assert.equal(cardHeld(x.w()), false);
+  assert.equal(x.w().needsYou!.answered, undefined);
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: a title of the portal\'s own ledger is shown only to who may read it', async (t) => {
+  const x = await asked(t);
+  x.store.putWork({ ...structuredClone(x.w()), id: 'w3', title: 'The secret plan', ledger: 'portal', needsYou: undefined, notes: [] } as WorkItem);
+  const o = x.o as unknown as { holdsPortal(u: string): boolean; titlesFor(p: { userId: string; displayName: string }): (id: string) => string | undefined };
+  o.holdsPortal = (u) => u === 'lothsahn';
+  assert.equal(o.titlesFor(LOTH)('w3'), 'The secret plan');
+  assert.equal(o.titlesFor(BEN)('w3'), undefined);
+  assert.ok(o.titlesFor(BEN)('w1'));
 });
 
 test('w11569: a question closed as moot reaches the worker in fixed words, and counts as sent back', async (t) => {
@@ -302,7 +421,9 @@ test('w11569: a question two requests share: shown again wherever it was held, a
   assert.equal(n.sharedWith, undefined);
   assert.equal(n.standing, true);
   assert.equal(n.answered, undefined);
-  assert.equal(x.store.work.get('w2')!.cardReview?.state, 'held', 'reviewed first like any');
+  // Its person has had it since the first one was passed on: no second review takes it back from them.
+  assert.equal(n.held, undefined);
+  assert.notEqual(x.store.work.get('w2')!.cardReview?.state, 'held');
 });
 
 test("w11569: its person writing in the worker's chat closes no card: the worker is asked once", async (t) => {
