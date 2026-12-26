@@ -138,7 +138,7 @@ export function linuxPartialWhy(links: OwnLink[]): string | undefined {
 const whoamiExe = (): string => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
 const windowsPartialWhy = (level: string | undefined): string | undefined =>
   level === 'medium' || level === 'high' || level === 'system' ? undefined : `at ${level ?? 'an unread'} integrity the process list is partial (w8544)`;
-function windowsIntegrity(): string | undefined {
+export function windowsIntegrity(): string | undefined {
   const whoami = whoamiExe();
   const r = spawnSync(whoami, ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
   return r.status === 0 ? integrityOf(r.stdout ?? '') : undefined;
