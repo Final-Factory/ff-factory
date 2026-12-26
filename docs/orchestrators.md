@@ -4530,6 +4530,10 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.
+- **`lose_words` on `delete_sandbox`** (w11600): deleting a sandbox's unsaved work with it takes a sentence of a person's own
+  message (`from` 'human', the last 72 hours, never a relay) that names the sandbox and says to delete it and lose the
+  files; a question or a "don't" does not pass (`loseWordsProblem`). Without it the work is saved first or the delete is
+  refused ([machines.md](machines.md#unsaved-work-and-the-log-of-deletes-w11600)).
 - **Every refusal says what passes** (w5896). `turnOwnWords` returns a hint that names why the turn is not the
   person's and exactly what would pass; `Orchestrators.ownWordsNeed` hands it to the gates outside `orchestrators.ts`
   (`personalSettingProblem`, `set_pool`, `approve_delegation`, the memory tools, and `ops_worker` through
