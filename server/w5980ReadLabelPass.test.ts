@@ -246,7 +246,7 @@ function fakeWindows(
         "utf16le",
       );
       const walk =
-        /\[FfWalk\]::Run\(.*, \$(?:true|false), '([^']*)', '([^']*)'\)$/.exec(
+        /\[FfWalk\]::Run\(.*, \$(?:true|false), '([^']*)', '([^']*)', \[string\[\]\]@\(.*\)\)$/.exec(
           script,
         );
       if (walk) {

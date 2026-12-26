@@ -934,7 +934,15 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `<root>\tools\git.json` (the version and the SHA-256 of `cmd\git.exe` and `bin\bash.exe` when `tools` put it
   there). A stamp that does not match is a Git put there again, from the pinned download unpacked into the run's own
   folder and labelled Low before the swap. The daemon's Low fence probe runs the agent bash with only `SystemRoot`,
-  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token.
+  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token; its version check
+  runs the agents' git and bash the same way (w11612).
+  Windows starts a program at the lower of the caller's level and the file's own label, so the installed Git runs at Low
+  even from the daemon. A worker can change which file that is (w11612, measured on a Windows CI runner by
+  `machine/agentGitProbeWin.test.ts`): a junction in place of `cmd` or `bin` to a Low folder that holds a Medium-labelled
+  program made a Medium caller start that program at Medium, and a Low worker could rename such a program into `cmd`. Windows
+  refused it a junction to a Medium folder, and to that runner's FAT volume. So the daemon runs neither unless
+  both are at their own path with no link on the way and match the stamp (`agentGitProblem`); its log and the machine's tool
+  list say when it refused. A worker could still swap one between that look and the start.
 - **`<root>\tools` is Medium; each folder in it but `node` is Low on its own** (w5717). Before, `tools` was Low, and a
   Low folder's FILE_DELETE_CHILD let a Low worker rename the Medium `tools\node` aside and put its own `node.exe` there,
   which Medium agents (their PATH), BEAST's instance portals, the updater task and the elevated `worker.ts tools` run.

@@ -449,8 +449,11 @@ High (elevated) process makes, with its explicit `S:(ML;;NW;;;HI)`, would stay r
 daemon that once ran elevated could leave such files. So after the labels, `relabelInside`
 (machine/lowIntegrity.ts) walks the closed folders and gives every path with an explicit label at Medium or above No-Read-Up
 too, keeping its level (`S:(ML;;NWNR;;;HI)`); in `off` and `warn`, after an `on`, it takes that NR off again. It never
-touches the label targets themselves, the read-back folders, reparse points (it does not follow them) or the system drive,
-and leaves explicit Low labels alone (workers' own files). A Medium daemon cannot relabel a High-labelled file (a guess from No-Write-Up, not measured:
+touches the label targets themselves, the read-back folders, reparse points (it does not follow them) or the system drive.
+An explicit label below Medium (w11615), other than on what `workerIntegrityAllow` names, is raised to Medium with No-Read-Up
+in `on`, and `off` and `warn` leave it Medium: a Low process's file keeps its Low label when it is moved into a closed folder, where
+every Low worker could otherwise read and rewrite it. The log names each one with its old label, owner and times (`was ...`).
+A Medium daemon cannot relabel a High-labelled file (a guess from No-Write-Up, not measured:
 keeps it out), so such a file is logged as `err 5 <path>` and `on` reports the labels not all set; the warn mirror runs the
 same walk, so its probe shows it first.
 

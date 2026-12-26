@@ -30,7 +30,7 @@ import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTransc
 import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelMadeLater, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { AGY_PATH_ENV, isAgyEnv } from '../server/agyQuery.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
-import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
+import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
 import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
@@ -2819,6 +2819,7 @@ export class Daemon {
     let watchedAt = 0;
     this.benchQuiet = new BenchQuiet({
       mode: !machineReal || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
+      workerRoot: cfg.root,
       holder: () => this.timedQuietHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
@@ -8630,6 +8631,14 @@ export class Daemon {
     void probeMaxEvents(fence, argv(file), file, env ? { env } : {}).then((r) => log(r.line));
   }
 
+  /** w5552 on Windows: through the agents' Git bash, when there is one the daemon may run (w11612). */
+  private checkMaxEventsAtLow(git: string | undefined): void {
+    if (!git) return;
+    const problem = agentGitProblem(git);
+    if (problem) return log(`max events: WARNING: could not check whether Low integrity refuses a worker's write: the daemon does not run the agents' Git: ${problem} (w11612)`);
+    this.checkMaxEventsFence('Low integrity', (file) => maxProbeArgv(gitBashPath(git), file), bareEnv());
+  }
+
   /**
    * The root's folders a fenced worker cannot write (w5569): said once when the Linux lock or the Mac fence comes on, so a
    * folder workers write that WORKER_CHILDREN (machine/lowIntegrity.ts) misses shows in the log at once.
@@ -9126,6 +9135,11 @@ export class Daemon {
     return agentNodePathDir(this.cfg.root, process.platform, fs.existsSync, this.pinnedToolParents().parentRoot);
   }
 
+  /** The Git for Low workers on Windows: the root's, else the main install's for a light project daemon (w11612). */
+  private agentGitDir(): string | undefined {
+    return agentGitPathDir(this.cfg.root, process.platform, fs.existsSync, this.pinnedToolParents().parentRoot);
+  }
+
   /** w11595: on Mac and Linux, the main install's git-lfs folder for a project's workers; a main daemon has it on its own PATH (unixTools.ts pinnedLfsDir). */
   private mainLfsDir(): string | undefined {
     const main = this.pinnedToolParents().parentAppDir;
@@ -9146,6 +9160,8 @@ export class Daemon {
       shellcheck: { found: this.pinnedShellcheckDecision() },
       gitleaks: { found: this.pinnedGitleaksDecision() },
     };
+    // w11612: the machine's own Git cannot start its shell at Low, so without this one they have no Git Bash, hooks or local clones.
+    if (win) looks.git = { found: this.agentGitDir(), why: "no agents' Git under the worker root" };
     if (!win) looks['git-lfs'] = { found: this.mainLfsDir() };
     if (this.cfg.sharedRoot && !this.cfg.compileCache?.off) looks.sccache = { found: this.compileEnv().find(([k]) => k === 'FF_SCCACHE')?.[1], why: 'the compile cache is on and its sccache is not ready under the worker root' };
     return looks;
@@ -9716,7 +9732,14 @@ export class Daemon {
       const s = this.fence.state.state;
       if (s === 'failed' || s === 'setting_up') return; // no sandbox agent starts here now
       const root = this.cfg.root;
-      const lowBash = s === 'on' && this.low?.git && root ? agentGitBash(root) : undefined;
+      const lowGit = s === 'on' ? this.low?.git : undefined;
+      const problem = lowGit && agentGitProblem(lowGit);
+      if (problem) {
+        this.fence.measured({ why: `the daemon does not run the agents' Git: ${problem}`.slice(0, 200) });
+        log(`WARNING: worker integrity: sandbox agents' level and unity-slot status not checked: the daemon does not run the agents' Git: ${problem}; no pre-w5297 pair run goes here (w11612)`);
+        return;
+      }
+      const lowBash = lowGit ? gitBashPath(lowGit) : undefined;
       if (s === 'on' && !lowBash) {
         this.fence.measured({ why: 'the Low fence is on, and agents have no Git bash at <root>\tools\git to measure by' });
         log("worker integrity: sandbox agents' level not measured: no agent Git bash; no pre-w5297 pair run goes here (w6003)");
@@ -10022,8 +10045,8 @@ export class Daemon {
       const own = await this.lowPrograms(sdkClaude);
       if (!own) return;
       const { claude, agy } = own;
-      const git = agentGitPathDir(root);
-      if (!git) log('worker integrity: no Git for Low workers at <root>\\tools\\git yet (worker.ts tools puts it there); Claude Code falls back to the machine\'s Git, which crashes at Low');
+      const git = this.agentGitDir();
+      if (!git) log('worker integrity: no Git for Low workers at <root>\\tools\\git yet, here or in the main install (worker.ts tools puts it there); Claude Code falls back to the machine\'s Git, whose bash and sh crash at Low');
       const read = (p: string) => fs.readFileSync(p, 'utf8');
       const listed = hubListedEditors('win32', process.env, HOME, read);
       const bases = [...(this.cfg.unityEditorRoot ? [this.cfg.unityEditorRoot] : []), ...hubEditorDirs('win32', process.env, HOME, read)];
@@ -10047,7 +10070,7 @@ export class Daemon {
       await this.lowGhSelfTest(root, gh, exec, say);
       // w5717: the agent Git sits in a folder Low workers write, so its bash runs here with nothing of the daemon's
       // environment (it starts at Low anyway, by its label).
-      if (git) this.checkMaxEventsFence('Low integrity', (file) => maxProbeArgv(agentGitBash(root), file), bareEnv());
+      this.checkMaxEventsAtLow(git);
       // w5402: Low agents run the Unity MCP server under the root's APPDATA (lowEnv), where uv resolves it again; fill
       // the cache for that too, or they get no bridge (BEAST: Python 3.10 from PATH needed packages the cache lacked).
       const mcp = this.unityMcpServer();
@@ -10141,13 +10164,13 @@ export class Daemon {
       }
       const own = await this.lowPrograms(this.lowClaudeSource());
       if (!own) return;
-      const git = agentGitPathDir(root);
+      const git = this.agentGitDir();
       const unity = fs.existsSync(lowUnityDir(root)) && fs.readdirSync(lowUnityDir(root)).length ? lowUnityDir(root) : undefined;
       const gh = ghConfigDirFor(process.env);
       const editor = unity && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
       this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
       log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor ? 'Low' : 'Medium'}), in the folders the main daemon labelled (w11579)`);
-      if (git) this.checkMaxEventsFence('Low integrity', (file) => maxProbeArgv(agentGitBash(root), file), bareEnv());
+      this.checkMaxEventsAtLow(git);
     } catch (e) {
       this.lowFail((e as Error).message);
     }
@@ -10196,7 +10219,7 @@ export class Daemon {
     for (const d of existingEditorStatusDirs(root)) addMcpStatusDir(d); // w5616: each sandbox's own, for an editor that kept running through a restart
     const user = process.env.USERNAME || process.env.USER || 'worker';
     // w6412: the workers' Git, for a Package Manager fetch from the daemon's git-package mirrors (machine/gitPackages.ts).
-    const gitDir = agentGitPathDir(root);
+    const gitDir = this.agentGitDir();
     return { launcher, unityDir: lowUnityDir(root), licensingIpc: `LicenseClient-${user}-low`, env: { APPDATA, LOCALAPPDATA, USERPROFILE: path.join(root, 'home'), UNITY_MCP_STATUS_DIR: status }, ...(gitDir ? { gitDir } : {}) };
   }
 
@@ -10576,7 +10599,7 @@ export class Daemon {
       if (stopped()) return;
       if (!labelled) throw new Error('not every read label could be set; Low workers may still read there (the daemon log says which)');
       // w5968: a file an elevated process made inside keeps its own High label, which the folder's NR does not override.
-      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) } });
+      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) }, low: this.cfg.workerIntegrityAllow });
       if (stopped()) return;
       if (!inside) throw new Error('not every explicitly labelled path inside the closed folders got No-Read-Up; Low workers may still read those (the daemon log says which)');
       log('worker integrity: the read fence is on: No-Read-Up labels set');
@@ -10709,7 +10732,7 @@ export class Daemon {
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
       lowNode: this.gitLowNode(), // from its making on: the rest of lowSetup works through it
-      lowGitDir: agentGitPathDir(root),
+      lowGitDir: this.agentGitDir(),
       env: process.env,
     });
   }
