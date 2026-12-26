@@ -141,6 +141,14 @@ test('w9564: FailedLeftoverCache skips ENOTEMPTY .ffclean-* folders while unchan
   const planned1 = await planCleanup({ rules: [rule], guard, now: now + 3_600_000, failedLeftovers: cache2 });
   assert.equal(planned1.length, 0, 'ENOTEMPTY leftover skipped within 24h while unchanged');
 
+  // w11194: the log says that it stays, once; other code (an update, which may be the fix) tries it again at once.
+  const said: string[] = [];
+  for (let i = 0; i < 2; i++) await planCleanup({ rules: [rule], guard, now: now + 3_600_000, failedLeftovers: cache2, log: (l) => said.push(l) });
+  assert.equal(said.length, 1, said.join('\n'));
+  assert.match(said[0]!, /the half removed folder .*ffa-abc.* stays for now/);
+  const updated = new FailedLeftoverCache(file, 24 * 3_600_000, 'other rules');
+  assert.equal(await updated.shouldSkip(stuck, now + 3_600_000), false);
+
   // After TTL expires, planCleanup picks it up again.
   const planned2 = await planCleanup({ rules: [rule], guard, now: now + 25 * 3_600_000, failedLeftovers: cache2 });
   assert.equal(planned2.length, 1);

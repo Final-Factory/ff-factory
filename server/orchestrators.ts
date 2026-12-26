@@ -10809,6 +10809,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const refused: string[] = [];
     const parts: string[] = [];
+    let recorded = 0;
     const live: string[] = [];
     const also = new Map<string, readonly Requester[]>();
     const report = clip(firstLine(text), 300);
@@ -10876,6 +10877,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         }
         const who = others.map((id) => this.workerLine(id)).join(', ');
         parts.push(`${id}: your part is recorded as done; ${id} stays open while ${who} ${others.length > 1 ? 'are' : 'is'} still on it, and closes once each has said DONE or ended with nothing pending. Nothing more is needed from you, and you are not told this again unless that changes`);
+        recorded++;
         this.stamp(w, `${speaker} said DONE for its part; still on it: ${still}`);
         this.store.putWork(w);
         continue;
@@ -10897,7 +10899,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (parts.length && ops) ops.tell(parts);
     // w8912: a report FF Factory files after a merge on green is not the worker's turn ending, and the pilot saves that turn
     // ("with no model turn"): its "part recorded" notice would start one (and raced the w2153 test's Blocked read on CI).
-    else if (parts.length && !mergedOnGreen) {
+    // w11194: nor does it start a turn alone: that turn, an "understood" with no DONE, took back the worker's word that its temp
+    // folder may go (bfe0742b on m5, 2026-12-26). It goes along with what else there is to say; the request's log has it anyway.
+    else if (parts.length > recorded && !mergedOnGreen) {
       try {
         this.sessions.send(s.id, `[ledger] ${parts.map((r) => `- ${r}`).join('\n')}`, 'system', undefined, { requestedBy: s.requestedBy });
       } catch {

@@ -74,6 +74,8 @@ on:
       - 'server/w11194CleanupTurns.test.ts'
       - 'server/w11194CleanupLastLook.test.ts'
       - 'server/w11194LockedTemp.test.ts'
+      - 'server/w11194ClosedTempPack.test.ts'
+      - 'machine/closedTempPack.ts'
       - 'server/w11194SaidDone.test.ts'
       - 'server/saidDone.ts'
       - 'server/installLeftovers.ts'

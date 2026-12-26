@@ -1341,6 +1341,17 @@ everything in that folder passes the same checks and no protected name is in it 
 git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `on` (the default)
 moves them, `warn` (or a value it does not know) only logs `clean-up: would set aside …`, `off` does neither.
 
+**What is left of a closed worker's temp folder is packed, then goes (w11194).** The rules above push a clone's work to rescue branches
+and delete what is safe. What they cannot push stayed for good: a repository with no GitHub remote, submodules, a sparse checkout, a
+clone whose lender is gone (28 folders on LothDesktop on 2026-12-26). When nothing wrote to such an `ffa-*` folder for 48 hours (24 while
+the disk is low), a pass saves all of it as one archive, `<root>/backups/closed-temp/<folder>-<time>.tar.gz`, reads that back and compares
+every file, looks at the folder again before and after its rename, and only then deletes it (`machine/closedTempPack.ts`, every OS).
+**To get it back:** `tar -xzf <archive> -C <root>/tmp`, on Windows in Git Bash. A folder stays, with its reason in the log, when a process names it, its
+worker was resumed, a clone outside borrows from it, it holds a worktree of a clone outside it, something in it cannot be read, or it is over 1 GB.
+Objects a clone in it borrows from outside are not in the archive. A worker that said DONE after being told that its folder is erased gets no archive, and an agent's work folder is never packed.
+Archives have no age limit, for they may hold the only copy of something; at 5 GB together no more are made, folders stay and the log says so. daemon.json
+`closedTempPackMode`: `on` (the default), `warn` (or a value it does not know) only logs `would pack and remove …`, `off` does neither.
+
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
 leg's copied Unity caches, a w2093 pair leg's checkout, w1851's revert clone), and the hold kept them whole while the

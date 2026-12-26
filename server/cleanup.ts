@@ -1295,6 +1295,16 @@ export const JUDGED_BY = (() => {
     return `start-${process.pid}-${Date.now()}`; // unknown rules: nothing an earlier start remembered counts
   }
 })();
+/** w11194: the same for the files that remove a folder: a leftover that failed under other ones is tried again at once. */
+const REMOVED_BY = (() => {
+  try {
+    const h = createHash('sha256').update(JUDGED_BY);
+    for (const f of ['./renameAway.ts', '../machine/shutFolders.ts', '../machine/winShutFolder.cs']) h.update(fs.readFileSync(new URL(f, import.meta.url)));
+    return h.digest('hex').slice(0, 12);
+  } catch {
+    return `start-${process.pid}-${Date.now()}`;
+  }
+})();
 /** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
 export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
 
@@ -1443,10 +1453,13 @@ export class FailedLeftoverCache {
   private dirty = false;
   private readonly file?: string;
   private readonly ttlMs: number;
+  private readonly rules: string;
 
-  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS) {
+  /** `rules`: the code the removals failed under. Other code tries them all again: it may be the fix (w11194). */
+  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS, rules = REMOVED_BY) {
     this.file = file;
     this.ttlMs = ttlMs;
+    this.rules = rules;
   }
 
   private load(): void {
@@ -1454,14 +1467,19 @@ export class FailedLeftoverCache {
     this.loaded = true;
     if (!this.file) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown }>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown; rules?: unknown }>;
       if (!raw || typeof raw !== 'object') return;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
+        if (v && v.rules === this.rules && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
       }
     } catch {
       // missing or unreadable: start fresh
     }
+  }
+
+  /** When a leftover that shouldSkip passes over is tried again. */
+  retryAt(p: string): number {
+    return (this.entries.get(norm(p))?.at ?? 0) + this.ttlMs;
   }
 
   /** `short`: disk space is short, so one that may only have been in use is tried again (w11194). */
@@ -1500,7 +1518,7 @@ export class FailedLeftoverCache {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.entries].map(([k, v]) => [k, { ...v, rules: this.rules }]))));
       fs.renameSync(tmp, this.file);
       this.dirty = false;
     } catch {
@@ -2620,6 +2638,17 @@ async function idlestProject(dirs: string[], rule: CleanupRule): Promise<string[
   return best ? [best.dir] : [];
 }
 
+/** The rules for a temp folder's old entries: one with a locked folder in it may be opened to be judged (CleanupGuard.openWhole). */
+const OLD_TEMP = new Set(['temp-old', 'temp-clones', 'temp-scratch']);
+const said = new Set<string>();
+/** One line for each reason, not one for each pass. */
+const sayOnce = (log: (line: string) => void, key: string, line: string) => {
+  if (said.has(key)) return;
+  if (said.size > 5000) said.clear();
+  said.add(key);
+  log(line);
+};
+
 /**
  * What a pass would remove now. Reads only, so it can be shown before anything goes. `low`: free space is
  * below the soft threshold, so the 'low' rules count too.
@@ -2715,7 +2744,11 @@ export async function planCleanup(opts: {
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
         // One whose worker's folder may not go (leftoverOf) is planned too: the run puts it back.
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
+        if (neverDelete(p, guard)) continue;
+        if (await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical)) {
+          const at = opts.failedLeftovers!.retryAt(p);
+          if (opts.log) sayOnce(opts.log, `${p} ${at}`, `clean-up: the half removed folder ${p} stays for now: its removal failed and nothing in it changed since; tried again after ${new Date(at).toISOString()} (w11194)`);
+        } else {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
@@ -2726,7 +2759,13 @@ export async function planCleanup(opts: {
       if (neverDelete(p, guard)) continue;
       if (fs.existsSync(path.join(p, 'Editor', 'Unity.exe')) || fs.existsSync(path.join(p, 'Unity.app'))) continue;
       if (rule.overBytes !== undefined && togetherBytes === undefined && (await sizeOf(p)) <= rule.overBytes) continue;
-      if (await touchedSince(p, cutoff)) continue;
+      let touched = await touchedWhy(p, cutoff);
+      // w11194: one locked folder kept the whole entry for good, with no word (LothDesktop's tmp/p5, for three weeks).
+      if (touched === 'unreadable' && OLD_TEMP.has(rule.id)) {
+        if (await guard.openWhole?.(p)) touched = await touchedWhy(p, cutoff);
+        if (touched === 'unreadable' && opts.log) sayOnce(opts.log, `${p} unreadable`, `clean-up: kept ${p}: a folder in it could not be read, so its age is unknown (w11194)`);
+      }
+      if (touched) continue;
       if (rule.repos !== 'any') {
         const { repos, unread } = await reposUnder(p);
         if (unread) {
