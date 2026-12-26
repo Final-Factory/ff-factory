@@ -88,6 +88,40 @@ export class ClaudeLending {
 }
 
 /**
+ * w10946: resolve which machines count for a project cell's Claude sign-in lending.
+ * Hub-known machines are `project.cell?.machine`, active entries in `project.machines` (not `lapsed`),
+ * and `project.approvedMachines`. Any machine name a remote cell reports on `{ probe: true }` counts only if
+ * the hub already ties it to the project; any other name is returned in `ignored` so the hub ignores and logs it.
+ */
+export function checkCellMachines(
+  project: { cell?: { machine?: string }; machines?: Record<string, { lapsed?: boolean }>; approvedMachines?: readonly string[] } | undefined,
+  reported: readonly string[],
+): { allowed: string[]; ignored: string[] } {
+  const knownLower = new Set<string>();
+  const allowed: string[] = [];
+  const addAllowed = (name: string) => {
+    const low = name.toLowerCase();
+    if (!low || knownLower.has(low)) return;
+    knownLower.add(low);
+    allowed.push(name);
+  };
+  if (project?.cell?.machine) knownLower.add(project.cell.machine.toLowerCase());
+  for (const [mid, share] of Object.entries(project?.machines ?? {})) {
+    if (!share?.lapsed) addAllowed(mid);
+  }
+  for (const m of project?.approvedMachines ?? []) addAllowed(m);
+  const ignored: string[] = [];
+  const ignoredLower = new Set<string>();
+  for (const r of reported) {
+    const low = r.toLowerCase();
+    if (!low || knownLower.has(low) || ignoredLower.has(low)) continue;
+    ignoredLower.add(low);
+    ignored.push(r);
+  }
+  return { allowed, ignored };
+}
+
+/**
  * w10805: What `cell` gets from the hub's authoritative account pool:
  * - If `cell.pool?.mode === 'off'`, returns `[]` (admin restricted this project; takes back any lent entries).
  * - Otherwise, default-ON for all portal-pool (`share === 'anyone'`) entries across every project regardless of which

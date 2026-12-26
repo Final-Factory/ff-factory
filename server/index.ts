@@ -180,7 +180,7 @@ import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { checkCellProvider } from './cellProvider.ts';
 import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
-import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
+import { ClaudeLending, checkCellMachines, checkLentBody, lentFor } from './claudeLending.ts';
 import {
   ACCOUNT_LEASE_TTL_MS,
   CellAccountBroker,
@@ -923,20 +923,20 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
       // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
       // polls that call this start below, once the notifier exists.
       relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
-      // w8926, w10803, w10805: default-ON portal pool accounts (respecting project pool restrictions & personal privacy).
+      // w8926, w10803, w10805, w10946: default-ON portal pool accounts (respecting project pool restrictions, hub-verified machine lists & personal privacy).
       claude: (cell) => {
         const proj = projects.list().find((p) => p.id === cell.id);
-        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        const cellMachines = checkCellMachines(proj, []).allowed;
         return lentFor({ id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines, pool: proj?.pool }, auth, claudeLending, (owner) => vault.lendable(owner));
       },
-      // w10805: hub-authoritative account state filtered to only the entries allowed for this cell (zero secrets, zero leaked personal/restricted metadata).
+      // w10805, w10946: hub-authoritative account state filtered to only the entries allowed for this cell (zero secrets, zero leaked personal/restricted metadata).
       accountState: (cell): HubAccountStatePayload | undefined => {
         const now = Date.now();
         const proj = projects.list().find((p) => p.id === cell.id);
         if (proj?.pool?.mode === 'off') {
           return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude: [], agy: [] };
         }
-        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        const cellMachines = checkCellMachines(proj, []).allowed;
         const allowedEntries = lentFor(
           { id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines, pool: proj?.pool },
           auth,
@@ -2915,7 +2915,8 @@ route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) 
   }
   try {
     const pool = body.pool === null ? null : body.pool !== undefined ? (body.pool as ProjectPoolPolicy) : undefined;
-    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined, ...(pool !== undefined ? { pool } : {}) });
+    const approvedMachines = Array.isArray(body.approvedMachines) ? (body.approvedMachines as string[]) : undefined;
+    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined, ...(pool !== undefined ? { pool } : {}), ...(approvedMachines !== undefined ? { approvedMachines } : {}) });
     if (!!p.archived !== !!before.archived) askCell(p.archived ? 'archive' : 'create', p, by);
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
@@ -3486,7 +3487,7 @@ const lendingView = (me: string) =>
     .flatMap((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
       if (!cell) return [];
-      const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
+      const cellMachines = checkCellMachines(p, []).allowed;
       const lent = lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) ?? [];
       const choice = claudeLending.choice(me, p.id);
       return { project: p.id, name: p.name, on: claudeLending.lends(me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
