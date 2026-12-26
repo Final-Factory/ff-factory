@@ -911,7 +911,7 @@ portal that is down, for example one the watchdog leaves alone. It is gated like
 
 The cap is the one asked for (refused when the server cannot spare it, warned about when the data needs more), else the
 recorded one raised to what the data needs and cut to what the server can spare. A start that fails puts the cap and the
-unit's enabling back. `ops_worker` `interrupt` or `stop` removes a grant that was not used yet.
+unit's enabling back, unless the cell's process still runs (up but not answering): then both stay as started. `ops_worker` `interrupt` or `stop` removes a grant that was not used yet.
 
 It never makes, repairs, wipes, moves or rolls back a cell, and never restarts a running one. There is no new sudoers entry or
 unit. The request folder is the portal account's own, as it is for `create` and `archive`: the grant binds the ops worker, not

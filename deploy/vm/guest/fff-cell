@@ -794,6 +794,13 @@ apply_one() {
   # Read before the checks, so a refused request's answer still says what it was for.
   action=$(printf '%s' "$raw" | jq -r '.action | select(. == "create" or . == "archive" or . == "start")' 2>/dev/null) || action=""
   [ -n "$p" ] || p=$(id_problem "$id")
+  case $action in
+    create | archive | start) ;;
+    *)
+      action=""
+      p=${p:-not one request}
+      ;;
+  esac
   if [ -z "$p" ] && [ "$action" = create ]; then
     port=$(printf '%s' "$raw" | jq -r .port)
     url=$(printf '%s' "$raw" | jq -r .publicUrl)

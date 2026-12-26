@@ -471,7 +471,8 @@ printf '%s' "$list" | matches -F "${ct2: -4}" || fail "the second token's last f
 printf '%s' "$list" | matches 'Claude token pools' || fail "fffctl vault list has no pool section: $list"
 printf '%s' "$list" | matches -E '^    vault-ci-second +…' || fail "the pool section does not list the second token: $list"
 printf '%s' "$list" | matches -E 'ok +5-hour' || fail "the pool section shows no state and meters: $list"
-if printf '%s' "$list" | matches 'bad'; then fail "the refused pool file went in"; fi
+# "bad" alone also turns up in the list's hex fingerprints.
+if printf '%s' "$list" | matches 'bad.\?name'; then fail "the refused pool file went in: $list"; fi
 if printf '%s' "$list" | matches '^vault-ci2'; then fail "the refused token went in"; fi
 [ "$(stat -c '%a %U' /etc/fff-vm/secrets/vault.key)" = "600 root" ] || fail "the key's spare copy is not 0600 root"
 # The file is named to sha256sum under sudo: a "<" redirect would be opened by the admin's own shell, which cannot read it.

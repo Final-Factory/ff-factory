@@ -49,8 +49,9 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /**
  * Whether a sentence proposes starting the portal of project `refs[0]` now (w11544): "start the legal project's portal",
  * "start the stopped portal of legal". Not a start of something else that names the project ("start a worker on the legal
- * page"), nor a sentence that says no, tells what was done, or waits for something. It says no when in doubt: the person
- * can still ask in words.
+ * page"), nor a sentence that says no, tells what was done, or waits for something. The offer ("shall I", "want me to")
+ * stands right before the verb and the sentence ends after the portal, so nothing else rides along ("... and wipe its
+ * data"). It says no when in doubt: the person can still ask in words.
  */
 function startsPortalOf(s: string, refs: readonly string[]): boolean {
   if (/\b(not|never|without|leave|instead|rather|once|after|until|unless|when|if|started|stop)\b|n['’]t\b/i.test(s)) return false;
@@ -58,10 +59,11 @@ function startsPortalOf(s: string, refs: readonly string[]): boolean {
   const id = `["'\u201c\u2018\`(]*(?<![\\w-])${esc(refs[0])}(?![\\w-])["'\u201d\u2019\`)]*`;
   const lead = '(?:(?:up|the|its|this|project|stopped|failed|own|cell)\\s+)*';
   const noun = '(?:portal|cell|server)';
-  const end = '(?=\\s*(?:$|[?.!,;:)]|(?:again|now|back|with|and|from)\\b))';
+  const end = '(?:\\s+(?:again|now|back|up))*(?:\\s+with\\s+an?\\s+(?:memory\\s+)?cap\\s+of\\s+[\\d.]+\\s*[GM]B?)?[\\s?.!)*"\u201d]*$';
   const named = `${id}(?:['\u2019]?s)?\\s+(?:project(?:['\u2019]?s)?\\s+)?(?:stopped\\s+|own\\s+)*${noun}`;
   const of = `${noun}\\s+(?:(?:of|for)\\s+)?(?:the\\s+)?(?:project\\s+|cell\\s+)?${id}(?:\\s+project)?`;
-  return new RegExp(`\\b(?:re-?)?start(?:ing)?\\s+${lead}(?:${named}|${of})${end}`, 'i').test(s);
+  const offer = '(?:^|[,;:.]\\s+(?:so\\s+)?)[*"\u201c(]*(?:(?:shall|should|can|could|may)\\s+i|(?:do\\s+you\\s+)?want\\s+me\\s+to|would\\s+you\\s+like\\s+me\\s+to|ok(?:ay)?\\s+to|i(?:[\'\u2019]ll|\\s+will|\\s+can))';
+  return new RegExp(`${offer}\\s+(?:(?:now|just|also)\\s+)?(?:re-?)?start\\s+${lead}(?:${named}|${of})${end}`, 'i').test(s);
 }
 
 /** Whether a sentence proposes the action: a bare "close" means done unless it says cancel, and cancel unless it says done. */

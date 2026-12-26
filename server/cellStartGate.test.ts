@@ -42,6 +42,9 @@ test("w11544: a 👍 starts a project's portal only on a sentence that offers ex
     "Do you want me to restart legal's portal now?",
     'Should I start the portal for `legal` again?',
     'Shall I start cell legal?',
+    "It gave up at 03:10, so shall I start the legal project's portal?",
+    "I can start the legal project's portal now.",
+    "**Shall I start the legal project's portal with a memory cap of 2G?**",
   ]) assert.ok(covers(text), text);
   assert.ok(covers("Shall I start the final-factory project's portal?", 'final-factory'));
   for (const text of [
@@ -56,6 +59,19 @@ test("w11544: a 👍 starts a project's portal only on a sentence that offers ex
     "Shall I start the shop project's portal, now that legal is up?",
     "Shall I start the legal-two project's portal?",
     'Shall I restart the hub portal now?',
+    'Shall I avoid starting the legal portal?',
+    'Shall I hold off starting the legal portal?',
+    'Shall I refuse to start the legal portal?',
+    'Shall I ask lothsahn to start the legal portal?',
+    'Shall I explain why nobody can start the legal portal?',
+    'Is it safe to start the legal portal?',
+    'Who should start the legal portal?',
+    'Should I merge w1 first? Then Ben can start the legal portal.',
+    'Shall I start the legal portal with a wiped database?',
+    'Shall I start the legal portal, with a wiped database?',
+    'Shall I start the legal portal from the backup?',
+    'Shall I start the legal portal and delete its old data?',
+    'Shall I start the legal portal; its old data goes?',
   ]) assert.ok(!covers(text), text);
   assert.ok(!covers('Ready to restart the final-factory build in the queue?', 'final-factory'));
   assert.ok(!covers("Shall I start the legal project's portal?", 'final-factory'));

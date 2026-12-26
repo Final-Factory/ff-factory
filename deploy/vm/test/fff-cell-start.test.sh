@@ -221,4 +221,14 @@ for at in 2020-01-01T00:00:00Z 2099-01-01T00:00:00Z yesterday ''; do
   printf '%s' "$out" | matches 'by lothsahn: failed: a start is good for 15 minutes' || fail "status does not show the refused start: $out"
   [ ! -e "$REQ/shop.json" ] || fail "a start from '$at' was kept"
 done
+# Two requests in one file name no single action: refused, never taken for the archive.
+fresh
+request "$(date -u +%FT%TZ)"
+twice=$(cat "$REQ/shop.json" "$REQ/shop.json")
+printf '%s\n' "$twice" >"$REQ/shop.json"
+before=$(cat "$ETC/shop/cell.json")
+cell apply >/dev/null || true
+[ "$(jq -c '[.action, .ok]' "$RES/shop.json")" = '["",false]' ] || fail "a file with two requests was answered: $(cat "$RES/shop.json")"
+[ "$(cat "$ETC/shop/cell.json")" = "$before" ] || fail "a file with two requests changed the cell"
+if started; then fail "a file with two requests started the cell"; fi
 echo "ok: apply acts on a start request once, refuses an old one, and status shows how the start went"
