@@ -525,6 +525,14 @@ export function heldSideKept(victim: PairRaise | undefined, waiter: PairRaise | 
   return !older;
 }
 
+/**
+ * This computer's RAM % for the slot rules, or undefined on a Mac: os.freemem() there leaves out the file cache, so a healthy
+ * Mac reads as full and `unity-slot serve` granted nothing (w11619). On Linux it is MemAvailable, on Windows its own number.
+ */
+export function ramUsedPct(platform: NodeJS.Platform = process.platform, total = os.totalmem(), free = os.freemem()): number | undefined {
+  return platform === 'win32' || platform === 'linux' ? Math.round((100 * (total - free)) / total) : undefined;
+}
+
 /** RAM % and swap: what holds every new Unity launch, whatever it is. */
 function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'swapFreeGB' | 'swapTotalGB'>): string | undefined {
   const cap = input.ramLimitPct ?? UNITY_RAM_PCT;
@@ -2309,7 +2317,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
       now: () => Date.now(),
       limit: () => limit,
       places: () => [],
-      ramPct: () => Math.round((100 * (os.totalmem() - os.freemem())) / os.totalmem()),
+      ramPct: () => ramUsedPct(),
       log: (line) => process.stdout.write(`${new Date().toISOString()} ${line}\n`),
       onEvent: (text) => process.stdout.write(`${new Date().toISOString()} EVENT ${text}\n`),
     });

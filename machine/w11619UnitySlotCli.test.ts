@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { leftoversMain } from './leftovers.ts';
 import { isSlotWrapper } from './unityReaper.ts';
-import { asksHelp, isAlive, jobFile, JOB_ID, KEEPER_SPAWN, KEPT_SPAWN } from './unitySlots.ts';
+import { asksHelp, isAlive, jobFile, JOB_ID, KEEPER_SPAWN, KEPT_SPAWN, ramUsedPct } from './unitySlots.ts';
 
 const SCRIPT = path.join(import.meta.dirname, 'unitySlots.ts');
 type T = { after: (fn: () => void) => void };
@@ -29,9 +29,9 @@ function cli(args: string[], env: NodeJS.ProcessEnv): { code: number | null; out
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
-async function until(what: string, ok: () => boolean, ms = 20_000): Promise<void> {
+async function until(what: string, ok: () => boolean, ms = 20_000, seen = () => ''): Promise<void> {
   for (const end = Date.now() + ms; !ok(); ) {
-    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what} ${seen()}`);
     await new Promise((r) => setTimeout(r, 100));
   }
 }
@@ -58,7 +58,7 @@ test('w11619: a detached run outlives the call that started it, holds its slot, 
   t.after(() => {
     if (isAlive(pid)) process.kill(pid, 'SIGTERM');
   });
-  await until('the command to start', () => fs.existsSync(log) && /w11619 started/.test(fs.readFileSync(log, 'utf8')));
+  await until('the command to start', () => fs.existsSync(log) && /w11619 started/.test(fs.readFileSync(log, 'utf8')), 20_000, () => cli(['status', '--dir', dir], env).out);
   await until('its slot in the status', () => /holds 1: "w11619-job"/.test(cli(['status', '--dir', dir], env).out));
   assert.ok(isAlive(pid), 'the job is alive with its starting call gone');
   fs.writeFileSync(go, '');
@@ -73,7 +73,7 @@ test('w11619: an acquired slot is still held once the acquire call is over, unti
   const { dir, env } = world(t);
   await serve(t, dir, env);
   const a = cli(['acquire', '--label', 'w11619-hold', '--ttl', '2', '--dir', dir], env);
-  assert.equal(a.code, 0, a.err);
+  assert.equal(a.code, 0, `${a.err}\n${cli(['status', '--dir', dir], env).out}`);
   // Longer than the arbiter's 3 s look: a holder that died with its call would be gone from the status by then.
   await new Promise((r) => setTimeout(r, 7_000));
   assert.match(cli(['status', '--dir', dir], env).out, /holds 1: "w11619-hold"/);
@@ -87,6 +87,12 @@ test('w11619, w11317: the keeper leaves the caller, the job under it gets a hidd
   assert.deepEqual(KEPT_SPAWN, { windowsHide: true });
   assert.equal(isSlotWrapper('node /x/machine/unitySlots.ts run -- make'), true);
   assert.equal(isSlotWrapper('node /x/machine/unitySlots.ts __keep run -- make'), false, 'the keeper is the owner, not a wrapper');
+});
+
+test('w11619: a Mac gives no RAM %, since its free memory leaves out the file cache; Windows and Linux do', () => {
+  assert.equal(ramUsedPct('darwin', 100, 2), undefined);
+  assert.equal(ramUsedPct('linux', 100, 40), 60);
+  assert.equal(ramUsedPct('win32', 100, 40), 60);
 });
 
 test('w11619: --help and -h ask for help anywhere before the --, and are the command\'s own after it', () => {
