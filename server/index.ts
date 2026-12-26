@@ -171,6 +171,7 @@ import { clientAddress, configureClientAddress, directAddress, useSignedPeer } f
 import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunningReason } from './tailscalePath.ts';
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
+import { checkCellProvider } from './cellProvider.ts';
 import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
@@ -2349,7 +2350,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
   lap('sessions');
   const delegations = [...store.delegations.values()];
   const app = appNow();
-  const provider = providers.summary();
+  const provider = providers.visibleTo(me.userId) ? providers.summary() : undefined;
   const maxSummary = max.summary();
   const hostNow = hostForUser({ ...host, drain: drainer.status }, me.userId);
   lap('summaries');
@@ -2374,7 +2375,7 @@ function appStateIn(me: NonNullable<ReturnType<typeof auth.userInfo>>, mine: Ret
     standingAgents,
     delegations,
     machines: machineList,
-    providers: providers.enabled || provider.tokenSet ? [provider] : [],
+    providers: provider && (provider.enabled || provider.tokenSet) ? [provider] : [],
     ffbox: provider,
     max: maxSummary,
     system: lastSystem,
@@ -4592,6 +4593,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         cellUpdate: (body) => cellUpdater!.trigger(body),
         notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
+        provider: () => checkCellProvider(providers.summary()),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
         logins: () => auth.preCellLogins(),
         // w8926, w10805: hub-authoritative pool entries; shared (`share: 'anyone'`) entries serve all projects,
@@ -5114,12 +5116,25 @@ auth.onSessionEnded = (key) => {
 /** A cell's live-view sockets with their person, so the hub taking a person away closes them (closeCellUser). Empty on the hub. */
 const liveUsers = new Map<WebSocket, string>();
 if (cellProxy) {
+  // w11558: FFBox links to Final Factory's own portal after the split; the main one shows what that says of it.
+  if (isPortalOnlyHub(cfg))
+    providers.home = {
+      project: HUB_PROJECT,
+      name: () => projects.list().find((p) => p.id === HUB_PROJECT)?.name ?? 'Final Factory',
+      report: () => cellProxy.providerOf(HUB_PROJECT),
+      sees: (user) => !!auth.roleIn(user, HUB_PROJECT),
+    };
+  const pollBadges = () =>
+    cellProxy.pollBadges().then(() => {
+      cellDown?.tick(watchedCells());
+      providers.homePolled();
+    });
   // Sockets whose grant went another way (a login deleted from the command line) close within 15 s; each cell hears its
   // people and settings when they change, and every ten minutes regardless (§4.5).
   setInterval(() => {
     cellProxy.sweep();
     void cellProxy.pushAll();
-    void cellProxy.pollBadges().then(() => cellDown?.tick(watchedCells()));
+    void pollBadges();
   }, 15_000).unref();
   setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
   // S2c (§4.9): each cell's notices reach the phones within a few seconds.
@@ -5463,6 +5478,11 @@ function toPages(e: ServerEvent) {
   }
   if (e.type === 'host') {
     for (const [c, user] of clients) if (c.readyState === c.OPEN) sendToPage(c, JSON.stringify({ ...e, host: hostForUser(e.host, user) } satisfies ServerEvent));
+    return;
+  }
+  if (e.type === 'provider') {
+    const provider = JSON.stringify(e);
+    for (const [c, user] of clients) if (c.readyState === c.OPEN && providers.visibleTo(user)) sendToPage(c, provider);
     return;
   }
   const data = JSON.stringify(e.type === 'work' ? ({ ...e, item: pageWork(e.item) } satisfies ServerEvent) : e);
@@ -6139,8 +6159,8 @@ agents.usagePollChanged = () => {
 agents.machineStatusLines = () => machines.list().map((m) => machineLoadLine(m, machines.statsOf(m.id), machines.isOnline(m.id), machines.protocolOf(m.id)));
 /** Each machine's own gh login as the warnings read it (w5932). */
 const ghLoginMachines = () => machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), ...(m.gh ? { gh: m.gh } : {}) }));
-agents.extraStatusLines = () => {
-  const ffbox = providers.statusLine();
+agents.extraStatusLines = (user) => {
+  const ffbox = providers.visibleTo(user) ? providers.statusLine() : undefined;
   const idle = liveIdleStatusLine(cfg.live?.enabled === true, cfg.live?.idleCloseMinutes ?? LIVE_IDLE_DEFAULT_MINUTES, machines.list(), liveIdle.keptOpen());
   return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...ghLoginStatusLines(ghLoginMachines()), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
 };

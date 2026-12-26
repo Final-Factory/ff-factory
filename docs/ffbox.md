@@ -965,9 +965,13 @@ The FFBox card shows the same reason.
 
 A connection the portal refused is said with its reason (w11558), in the server log and here: `last refused <time>: bad or
 missing token`, or, when the portal has nothing to check a token against, `enabled, but the connector token's hash file
-<path> is missing` (or `cannot be read (<code>)`, or `does not hold one SHA-256`). On the main portal after the Final
-Factory split the line reads `FFBox: moved to Final Factory's portal`: the connector is checked there, against the hash
-file in that project's own secrets folder. A project portal's start moves an inherited main-portal path to its own copy
+<path> is missing` (or `cannot be read (<code>)`, or `does not hold one SHA-256`). After the Final Factory
+split the connector is checked in that project's portal, against the hash file in that project's own secrets folder. The
+main portal has no link of its own (`providers.ffbox.enabled` stays false there) and shows what the project's portal says
+of FFBox in its badge answer, asked every 15 s (`server/cellProvider.ts`): `online, in Final Factory's portal`, `offline
+in Final Factory's portal` with when it was last seen, or `not known` when that portal does not answer, has not answered
+for two minutes, or runs a release that does not say. Only people with a grant to Final Factory see it; FFBox's
+conversations, reports and live answers are read in that portal. A project portal's start moves an inherited main-portal path to its own copy
 (`server/configMigration.ts` `repairCellConfig`) and keeps config.json as it was in its secrets folder.
 
 ## Asking FFBox
