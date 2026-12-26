@@ -311,9 +311,108 @@ test("w11175: a light folder's player slot goes by the slots' own rule: listed u
   assert.deepEqual(fs.readdirSync(slots).sort(), ['agent1-0', 'agentx']);
 });
 
-test('w11175: smallLeavingsMode warns until daemon.json says on; a mistyped value warns, and the start line says so', () => {
-  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'warn');
+test('w11175, w11366: smallLeavingsMode defaults to on everywhere except m5 (warn); daemon.json overrides, mistyped warns, and the start line says so', () => {
+  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'lothdesktop' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'biscuit' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ id: 'm5' }).smallLeavingsMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'M5' }).smallLeavingsMode, 'warn');
+  assert.equal(runnerFirstSettings({ id: 'm5', smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
+  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'warn' }).smallLeavingsMode, 'warn');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'off' }).smallLeavingsMode, 'off');
+  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'yes' }).smallLeavingsMode, 'warn');
+  assert.match(smallLeavingsModeLine({}), /: on \(the default\)/);
+  assert.match(smallLeavingsModeLine({ id: 'm5' }), /: warn \(the default on m5: Ben's hold\)/);
   assert.match(smallLeavingsModeLine({ smallLeavingsMode: 'yes' }), /: warn \(daemon\.json smallLeavingsMode "yes" is not/);
+});
+
+test('w11366: smallLeavingsMode skips timing/runs while a full-profile child daemon shares this root (childSlots)', async (t) => {
+  const root = made(t);
+  const runDir = path.join(root, 'timing', 'runs', 'tr_child1');
+  put(path.join(runDir, 'out.json'), '{}');
+  age(runDir, 10 * 24 * HOUR);
+  const base = {
+    root,
+    sandboxes: [] as string[],
+    tempRoots: [] as string[],
+    guard: guardOf(root),
+    procs: [{ pid: 1, ppid: 0, cmd: 'node other.js' }],
+    now: NOW,
+    timedBusy: () => undefined,
+    timedSent: new Set(['tr_child1']),
+    settings: { ...INSTALL_LEFTOVER_DEFAULTS, smallLeavingsMode: 'on' as const },
+  };
+  const withChild = await planInstallLeftovers({ ...base, childSlots: true });
+  assert.deepEqual(withChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')), []);
+  const withoutChild = await planInstallLeftovers(base);
+  assert.deepEqual(withoutChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')).map((i) => path.basename(i.path)), ['tr_child1']);
+});
+
+test('w11366: with no child connected or after a disconnect, all five smallLeavings kinds keep unknown-portal work (or only take rebuildable caches)', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11366-unknown-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const old = 10 * 24 * HOUR;
+  // 1. Sandbox home of an unknown sandbox whose folder still exists on disk
+  put(path.join(root, 'sandboxes', 'slot9', 'marker.txt'), 'ok');
+  put(path.join(root, 'claude', 'ff-slots', 'slot9', 'state.json'), '{}');
+  // 2. Request-named temp folder of a request unknown to the main portal (not in ctx.closed)
+  put(path.join(root, 'tmp', 'w99999-ff', 'notes.txt'), 'work');
+  // 3. Sccache socket folder: non-empty (in-use socket) vs empty (rebuildable socket dir)
+  const liveTag = tag('unknown-ff-session-live');
+  const emptyTag = tag('unknown-ff-session-empty');
+  put(path.join(root, 'sccache-sock', liveTag, 'sock'), 's');
+  fs.mkdirSync(path.join(root, 'sccache-sock', emptyTag), { recursive: true });
+  // 4. Light-folder player slot: leased (on-computer PID) vs unleased (refillable player copy)
+  put(path.join(root, 'players', 'agent9-0', 'player', 'game.bin'), 'bin');
+  put(path.join(root, 'players', 'agent8-0', 'player', 'game.bin'), 'bin');
+  // 5. Timed run whose results the main portal has not acknowledged (not in timedSent)
+  put(path.join(root, 'timing', 'runs', 'tr_unknown99', 'result.json'), '{}');
+  put(path.join(root, 'timing', 'runs', 'tr_unknown99.tar.gz'), 'tar');
+  age(root, old);
+  // Fresh live lease on agent9-0 (on-computer only, no portal state)
+  put(path.join(root, 'players', 'agent9-0', 'leases', 'l.json'), JSON.stringify({ host: 'h', pid: 77, time: NOW / 1000 }));
+
+  const base = {
+    root,
+    sandboxes: [] as string[],
+    tempRoots: [] as string[],
+    guard: guardOf(root),
+    procs: [{ pid: 1, ppid: 0, cmd: 'node other.js' }],
+    now: NOW,
+    timedBusy: () => undefined,
+    settings: { ...INSTALL_LEFTOVER_DEFAULTS, smallLeavingsMode: 'on' as const },
+  };
+
+  // Case A: no child daemon connected (childProjects: false, childSlots: false), main portal knows only slot1/w100/tr_known1
+  const noChild = await planInstallLeftovers({
+    ...base,
+    childProjects: false,
+    childSlots: false,
+    slotIds: () => ['slot1'],
+    sessions: () => [LIVE],
+    ctx: { at: new Date(NOW).toISOString(), open: [], closed: ['w100'] },
+    timedSent: new Set(['tr_known1']),
+  });
+  const noChildSmall = noChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE).map((i) => rel(root, i.path));
+  // Sandbox home (slot9), unknown request temp (w99999-ff), non-empty socket, and unknown timed run are all KEPT;
+  // only the completely empty sccache socket dir (>24 h, recreated on next sccache start) is taken.
+  assert.deepEqual(noChildSmall, [`sccache-sock/${emptyTag}`]);
+  assert.ok(noChild.listed.some((l) => rel(root, l.path) === 'timing/runs/tr_unknown99' && /does not say it holds/.test(l.why)));
+
+  // Player slots (on-computer only): leased agent9-0 is KEPT; unleased idle agent8-0 (refillable copy) is taken.
+  const slots = await planPlayerSlots({ roots: [path.join(root, 'players')], guard: guardOf(root), host: 'h', alive: (pid) => pid === 77, now: NOW, agentSlots: 'on' });
+  assert.deepEqual(slots.items.map((i) => path.basename(i.path)), ['agent8-0']);
+
+  // Case B: after a disconnect (slotIds/sessions/ctx/timedSent all undefined), even the empty sccache socket dir is KEPT.
+  const disconnected = await planInstallLeftovers({
+    ...base,
+    childProjects: false,
+    childSlots: false,
+    slotIds: () => undefined,
+    sessions: () => undefined,
+    ctx: undefined,
+    timedSent: undefined,
+  });
+  assert.deepEqual(disconnected.items.filter((i) => i.rule === SMALL_LEAVING_RULE), []);
 });
