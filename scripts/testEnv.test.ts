@@ -128,6 +128,27 @@ test('w6273: a git a test starts asks no credential helper the machine names and
   assert.equal(fs.existsSync(marker), false, 'the planted helper never ran');
 });
 
+test('w11575: a commit or a fetch in a test starts no background git that writes in the repository after it returned', { skip: spawnSync('git', ['--version']).status !== 0 }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'testenv-maint-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const started = (name: string, env: NodeJS.ProcessEnv) => {
+    const repo = path.join(dir, name);
+    const git = (...a: string[]) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { env: { ...env, GIT_TRACE: '1' }, encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stderr;
+    };
+    git('init', '-q', repo);
+    const said = git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'x') + git('-C', repo, 'fetch', '-q', repo);
+    return /(?:maintenance run|gc) .*--auto|gc --auto/.test(said);
+  };
+  // Control: with the guard's entries taken out git starts it (the check below is a real one).
+  const bare: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of Object.keys(TEST_GIT_ENV)) if (k.startsWith('GIT_CONFIG_')) delete bare[k];
+  assert.equal(started('bare', bare), true);
+  assert.equal(started('guarded', process.env), false);
+});
+
 test("w6895: on Windows a test's PowerShell keeps its module cache in a real cache file, not in the repo and not off", { skip: process.platform !== 'win32' && 'Windows only' }, () => {
   // 'nul' (w6864) made PowerShell 5.1 analyse every module again on each lookup: minutes per test on a GitHub runner.
   // A cache path already set is kept (a GitHub Windows runner sets its pre-warmed C:\PSModuleAnalysisCachePath\...);
