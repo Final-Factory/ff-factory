@@ -152,7 +152,7 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
   if (p.builtIn) return "runs on the portal's own server";
   if (c?.pending === 'archive') return 'stopping';
   if (p.archived) return 'archived';
-  if (c?.pending === 'create') return 'waiting for the server to start it';
+  if (c?.pending === 'create' || c?.pending === 'start') return 'waiting for the server to start it';
   if (c?.last && !c.last.ok) return `failed: ${c.last.error ?? 'no reason given'}`;
   if (c?.last?.ok) return 'started';
   if (p.cell?.url) return `on ${p.cell.machine ?? 'another computer'}${p.importLogins ? ', its logins not in yet' : ''}`;

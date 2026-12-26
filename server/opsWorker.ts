@@ -82,6 +82,8 @@ export const OPS_LIMITS = {
   deployGrantMs: 15 * 60_000,
   /** A restart grant (ops_worker restart, w974) is good for this long, once: fff-ops-priv refuses `fffctl restart` without one. */
   restartGrantMs: 15 * 60_000,
+  /** A cell start grant (ops_worker cell_start, w11544) is good for this long, once: fff-ops-priv refuses `fffctl cell start` without one. */
+  cellStartGrantMs: 15 * 60_000,
   /** After a deploy or a restart, the next portal start within this long tells the worker to report. */
   deployReportMs: 60 * 60_000,
   /** A verified portal deploy is attributed to a deploy asked for this long before it (build + drain + verify window). */
@@ -93,6 +95,17 @@ export const OPS_GRANT = 'ops-deploy.grant';
 
 /** Where the portal leaves a restart grant (ops_worker restart, w974): its own file, so neither grant opens the other command. */
 export const OPS_RESTART_GRANT = 'ops-restart.grant';
+
+/** Where the portal leaves a cell start grant (ops_worker cell_start, w11544). It names the one cell, and its memory cap when one was asked for. */
+export const OPS_CELL_START_GRANT = 'ops-cell-start.grant';
+
+/** Why `size` cannot be a cell's memory cap, or undefined: 256M to 3G, as fff-cell takes it. What the server can spare, fff-cell checks. */
+export function cellMemoryProblem(size: string): string | undefined {
+  const m = /^(\d{1,5}(?:\.\d{1,3})?)([MG])$/.exec(size);
+  if (!m) return 'memory_max is a size like 2G or 1500M';
+  const mb = Number(m[1]) * (m[2] === 'G' ? 1024 : 1);
+  return mb < 256 || mb > 3072 ? `memory_max ${size} is out of range (256M to 3G)` : undefined;
+}
 
 /** Why a caller may not use it (a refusal names who may). */
 export const OPS_REFUSED = `the orchestration worker takes messages only from Lothsahn's and Ben's own orchestrators (w597); not from the dispatcher, other people, standing agents, the intake, FFBox or /mcp`;
@@ -169,7 +182,12 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
-  cell: { allowed: ['list', 'status', 'help'], changes: ['create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for'] },
+  cell: {
+    allowed: ['list', 'status', 'help'],
+    grant: "start: one existing, stopped cell, as it is recorded, with a cell start grant (w11544: ops_worker cell_start, in the person's own turn)",
+    ops: ['start'],
+    changes: ['start', 'create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for'],
+  },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },
   logs: { allowed: ['', 'N', 'migrate-h4 [N]'], changes: ['-f'] },
@@ -795,6 +813,8 @@ export interface OpsDeps {
    * it. Optional: a portal without it takes only a typed turn.
    */
   reactionCovers?: (orchestratorId: string, need: GateNeed) => boolean;
+  /** w11544: the project cells this server runs, the ones `cell_start` may name. Unset: none. */
+  startableCells?: () => { id: string; name: string }[];
   /** Where the job record is kept (data/ops-worker.json). */
   file: string;
   /** Why a job cannot be sent for these ledger requests (no such request, or closed), or undefined (w631). Unset: none are taken. */
@@ -1884,17 +1904,17 @@ export class OpsWorker {
   }
 
   /**
-   * The gate both portal-changing actions share (deploy, restart): only Lothsahn's or Ben's own orchestrator, and only in a
+   * The gate the portal-changing actions share (deploy, restart, cell_start): only Lothsahn's or Ben's own orchestrator, and only in a
    * turn its person started with a message of their own, never a check-in, a timer, a relayed report or a job's follow-up.
    * Leaves the action's grant in the data folder, good once for `ms`, which fff-ops-priv checks and removes before it runs
    * the command: without it the worker cannot run it, whatever it is told.
    */
-  private grantFor(caller: SessionInfo | undefined, o: { noun: 'deploy' | 'restart'; file: string; ms: number }, workIds: readonly string[], words?: string) {
+  private grantFor(caller: SessionInfo | undefined, o: { noun: 'deploy' | 'restart' | 'cell start'; file: string; ms: number; cell?: { id: string; memoryMax?: string } }, workIds: readonly string[], words?: string) {
     const person = opsAllowedOrchestrator(caller);
     if (!person || !caller) throw new Error(OPS_REFUSED);
     // w5507: in a turn a relayed message joined, the deploy's text (their own words, as they said them) or words must be
     // found in their own message in it.
-    if (!this.d.personTurn(caller.id, words) && !this.d.reactionCovers?.(caller.id, { verb: o.noun })) throw new Error(`a portal ${o.noun} needs ${person.displayName}'s own words: ${this.d.personTurnNeed?.(caller.id, words) ?? 'a turn they started with a message of their own, or their words quoted in words'}`);
+    if (!this.d.personTurn(caller.id, words) && !this.d.reactionCovers?.(caller.id, o.noun === 'cell start' ? { verb: 'cell_start', refs: [o.cell!.id] } : { verb: o.noun })) throw new Error(`a ${o.noun === 'cell start' ? 'project portal start' : `portal ${o.noun}`} needs ${person.displayName}'s own words: ${this.d.personTurnNeed?.(caller.id, words) ?? 'a turn they started with a message of their own, or their words quoted in words'}`);
     const ids = this.workIdsOf(workIds);
     const at = new Date(this.now());
     const h = this.handle();
@@ -1902,7 +1922,7 @@ export class OpsWorker {
     if (this.job && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with ${this.job.by.userId.toLowerCase() === person.userId.toLowerCase() ? 'your' : `${this.job.by.displayName}'s`} job (${this.job.what}); wait for its turn to end (an [ops worker] report), or ops_worker interrupt it, then ask again`);
     }
-    const grant = { by: person.userId, name: person.displayName, at: at.toISOString(), expires: new Date(at.getTime() + o.ms).toISOString() };
+    const grant = { by: person.userId, name: person.displayName, at: at.toISOString(), expires: new Date(at.getTime() + o.ms).toISOString(), ...(o.cell ? { cell: o.cell.id, ...(o.cell.memoryMax ? { memoryMax: o.cell.memoryMax } : {}) } : {}) };
     fs.writeFileSync(path.join(path.dirname(this.d.file), o.file), `${JSON.stringify(grant)}\n`, { mode: 0o600 });
     return { person, ids, at, grant, h, callerSessionId: caller.id };
   }
@@ -1964,6 +1984,34 @@ Do not update the machines' daemons: a restart brings no new code. Do not run \`
 Report to ${person.displayName}: ${RESTART_REPORT} ${RESTART_PROOF_AFTER}${ids.length ? `${opsWorkRule(ids)} Only in the report after the restart, once the portal answers again: never in the turn that starts it.` : ''}`;
     this.d.sessions.send(OPS_ID, text, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Asked the orchestration worker (${OPS_ID}) to restart the portal: it may run fffctl restart once until ${grant.expires}. It is a soft restart like the deploy's (the machines' workers keep running; none is stopped or restarted). The worker's report (fffctl status, the /api/health sha, which Claude account each kind of agent is on, and its before-and-after list of the live worker sessions, PIDs and turn counts) comes back to you as an [ops worker] message after the restart.`;
+  }
+
+  /**
+   * Start one project's own portal that is stopped (w11544, lothsahn 2026-12-25), through grantFor's gate and a grant that
+   * names the cell. The start is fff-cell's (`fff-cell start`): an existing cell as it is recorded, never made, changed,
+   * wiped, moved or rolled back; only its memory cap may change. Then the worker watches it for 12 minutes and reports.
+   */
+  startCell(caller: SessionInfo | undefined, o: { cell?: string; memoryMax?: string; note?: string; workIds?: readonly string[]; words?: string }): string {
+    if (!opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
+    const id = (o.cell ?? '').trim();
+    const known = this.d.startableCells?.() ?? [];
+    const cell = known.find((c) => c.id === id);
+    if (!cell) throw new Error(`cell_start takes cell: the id of a project whose portal runs on this server (${known.map((c) => c.id).join(', ') || 'there is none'})`);
+    const memoryMax = o.memoryMax?.trim() || undefined;
+    const bad = memoryMax && cellMemoryProblem(memoryMax);
+    if (bad) throw new Error(bad);
+    const note = o.note ?? '';
+    const g = this.grantFor(caller, { noun: 'cell start', file: OPS_CELL_START_GRANT, ms: OPS_LIMITS.cellStartGrantMs, cell: { id, memoryMax } }, o.workIds ?? [], o.words ?? note);
+    const { person, ids, grant } = g;
+    this.openGrantedJob(g, `start the portal of project ${id} (fffctl cell start)`, 'a project portal start');
+    console.log(`ops-worker: ${person.userId} asked for a start of cell ${id} in a turn of their own; grant until ${grant.expires}`);
+    const text = `[cell start] ${person.displayName} asked, in a turn of their own, to start the stopped portal of the project "${cell.name}" (cell ${id})${memoryMax ? ` with a memory cap of ${memoryMax}` : ''}.${note.trim() ? ` Their words: ${note.trim()}` : ''}
+1. Run \`fffctl cell status ${id}\` and note its state, its memory line and its last start.
+2. Run \`fffctl cell start ${id}\`, once, with nothing more. It is allowed until ${grant.expires} and only once, for this cell only. It keeps the cell's data, config, port and key as they are, gives it ${memoryMax ? 'the cap asked for' : 'the cap its data needs and the server can spare'}, clears its failed state and starts it. If it is refused, do not look for another way (no create, no archive, no restart): report the refusal.
+3. Watch it for 12 minutes: \`fffctl cell status ${id}\` every 2 minutes. Its start line says whether the start answered or why it failed; a "running: since" that moves means it was restarted. If it fails, note the reason and stop watching; do not start it again.
+Report to ${person.displayName}, in plain words: whether the project's portal answers, its memory cap, its memory now and at its peak, how many times it restarted in the 12 minutes, and, if it failed, why.${ids.length ? `${opsWorkRule(ids)} Only once the 12 minutes are over and it still answers.` : ''}`;
+    this.d.sessions.send(OPS_ID, text, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
+    return `Asked the orchestration worker (${OPS_ID}) to start the portal of "${cell.name}" (cell ${id}): it may run fffctl cell start ${id} once until ${grant.expires}. It then watches it for 12 minutes; its report (memory cap, now and peak, restarts, whether it answers) comes back to you as an [ops worker] message.`;
   }
 
   /**

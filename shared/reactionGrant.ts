@@ -9,7 +9,7 @@ export const YES_EMOJI = ['👍', '✅'] as const;
 export const NO_EMOJI = ['👎', '❌'] as const;
 
 /** What a reaction can stand in for. Each is a gate that needs the person's own words. */
-export type GateVerb = 'approve' | 'decline' | 'close_done' | 'close_cancelled' | 'main_clone' | 'deploy' | 'restart' | 'job' | 'approve_delegation';
+export type GateVerb = 'approve' | 'decline' | 'close_done' | 'close_cancelled' | 'main_clone' | 'deploy' | 'restart' | 'cell_start' | 'job' | 'approve_delegation';
 
 /** What the call a gate is about to refuse is: the action, the things it names, and facts the proposal must mention. */
 export interface GateNeed {
@@ -54,6 +54,7 @@ const VERBS: Record<GateVerb, (sentence: string) => boolean> = {
   main_clone: (s) => /main[\s_-]?clone/i.test(s),
   deploy: (s) => /\bdeploy/i.test(s),
   restart: (s) => /\brestart/i.test(s),
+  cell_start: (s) => /\b(re-?)?start/i.test(s),
   job: () => true,
   approve_delegation: (s) => /\bapprov|\baccept|\bgo ahead/i.test(s),
 };

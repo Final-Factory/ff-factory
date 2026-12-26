@@ -54,7 +54,7 @@ export function describeDown(cell: WatchedCell, since: string, unit: UnitWatchdo
   const cause = unit?.why ? `Cause: "${unit.why}".` : 'The cause is not known yet.';
   const next =
     unit?.state === 'gave-up'
-      ? 'It is not started by itself: a person must look (sudo fffctl cell status on the server).'
+      ? `It is not started by itself. To have it started, an owner says to their orchestrator: "Start the ${cell.id} project's portal." Its data and settings stay as they are.`
       : unit?.state === 'backoff'
         ? `The server starts it again by itself${unit.nextTryAt ? `, next at ${when(unit.nextTryAt)}` : ''} (${unit.attempts} tried so far).`
         : unit?.state === 'paused' || unit?.state === 'held'

@@ -285,6 +285,6 @@ test('what is said of each case', () => {
   const since = new Date(T0).toISOString();
   assert.match(describeDown({ ...FF, machine: 'beast' }, since, undefined), /on beast has not answered .* its own supervisor starts a stopped portal again/);
   assert.match(describeDown(FF, since, undefined), /The cause is not known yet\.$/);
-  assert.match(describeDown(FF, since, row({ state: 'gave-up' })), /It is not started by itself: a person must look/);
+  assert.match(describeDown(FF, since, row({ state: 'gave-up' })), /It is not started by itself\. To have it started, an owner says to their orchestrator: "Start the final-factory project's portal\."/);
   assert.match(describeDown(FF, since, row({ state: 'held' })), /stopped on purpose/);
 });

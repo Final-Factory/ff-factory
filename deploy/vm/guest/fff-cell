@@ -31,7 +31,14 @@
 #   fff-cell free-port ID   read-only: ID's recorded port when it still passes the port check, else the lowest port in
 #                           7411-7499 no cell holds and nothing listens on (w9964).
 #   fff-cell list           one line per cell: id, port, state, unit, name.
-#   fff-cell status ID      the cell's record, unit, folder and health.
+#   fff-cell status ID      the cell's record, unit, folder, memory (cap, now, peak), restarts, last start and health.
+#   fff-cell start ID [--memory-max SIZE] [--check]
+#                           start a cell that exists and is stopped or failed (w11544), as it is recorded: its port, name,
+#                           config, data and key are not touched, and nothing is made, repaired or rolled back. Only its
+#                           memory cap may change: SIZE, or without it the recorded one raised to memory-for's. Clears
+#                           systemd's failed state and the watchdog's count for it, then waits for its /api/health. A
+#                           running cell is refused, never restarted. --check: only says whether it could start, and at
+#                           which cap; changes nothing.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
 #                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
 #   fff-cell restart-running
@@ -717,6 +724,7 @@ cmd_status() {
   echo "  folder:  $(stat -c '%U %a' "$PROJECTS/$id" 2>/dev/null || echo missing) $PROJECTS/$id"
   echo "  key:     $(stat -c '%U %a' "$FFF_CELLS_ETC/$id/vault.key" 2>/dev/null || echo missing) $FFF_CELLS_ETC/$id/vault.key"
   echo "  agents:  fff-$id-agent.socket $(sc is-active "fff-$id-agent.socket" 2>/dev/null || true), $(sc is-enabled "fff-$id-agent.socket" 2>/dev/null || true); views $(sc is-active "fff-$id-agent-views.service" 2>/dev/null || true); account fff-$id-agent $(id -u "fff-$id-agent" 2>/dev/null || echo missing)"
+  cell_memory_lines "$id"
   if h=$(curl -fsS -m 5 "http://127.0.0.1:$port/api/health" 2>/dev/null); then
     echo "  health:  answers ($(printf '%s' "$h" | jq -r '"sha \(.sha // "?")"' 2>/dev/null || echo '?'))"
   else
@@ -741,18 +749,20 @@ request_problem() {
   jq -r --arg id "$1" '
     if type != "object" then "not a JSON object"
     elif .v != 1 then "v is not 1"
-    elif (.action == "create" or .action == "archive") | not then "action is neither create nor archive"
+    elif (.action == "create" or .action == "archive" or .action == "start") | not then "action is not create, archive or start"
     elif .id != $id then "its id is not its file name"
     elif .action == "create" and ((.port | type) != "number" or .port != (.port | floor) or .port < 7411 or .port > 7499) then "port is not a whole number in 7411-7499"
     elif .action == "create" and (.publicUrl | type) != "string" then "publicUrl is not a string"
     elif (.name // "" | type) != "string" then "name is not a string"
     elif (.memoryMax // "" | type) != "string" then "memoryMax is not a string"
+    elif (.by // "" | type) != "string" then "by is not a string"
+    elif .action == "start" and ((.at | try fromdateiso8601 catch 0) as $t | $t < now - 900 or $t > now + 60) then "a start is good for 15 minutes, and this one is older"
     else "" end' 2>/dev/null || echo "not JSON"
 }
 
 # apply_one FILE: one request, answered, then removed (unless the hub replaced it meanwhile: the next run takes that one).
 apply_one() {
-  local f=$1 base id raw now p action="" port name url mem="" errf rc err extra=()
+  local f=$1 base id raw now p action="" port name url mem="" errf rc err="" extra=()
   base=${f##*/}
   id=${base%.json}
   if ! [[ $id =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]]; then
@@ -781,6 +791,10 @@ apply_one() {
       extra+=(--memory-max "$mem")
     fi
   fi
+  if [ -z "$p" ] && [ "$action" = start ]; then
+    mem=$(printf '%s' "$raw" | jq -r '.memoryMax // ""')
+    [ -z "$mem" ] || extra+=(--memory-max "$mem")
+  fi
   if [ -n "$p" ]; then
     log "cell request $base: refused: $p"
     answer "$id" "$action" no "malformed request: $p"
@@ -790,6 +804,8 @@ apply_one() {
     rc=0
     if [ "$action" = create ]; then
       "$SELF" create "$id" --port "$port" --name "$name" --public-url "$url" "${extra[@]}" 2>"$errf" || rc=$?
+    elif [ "$action" = start ]; then
+      "$SELF" start "$id" "${extra[@]}" 2>"$errf" || rc=$?
     else
       "$SELF" archive "$id" 2>"$errf" || rc=$?
     fi
@@ -799,6 +815,12 @@ apply_one() {
     else
       err=$(sed -n 's/.* fff: ERROR: //p' "$errf" | tail -n 1 | tr -cd '[:print:]' | cut -c1-300)
       answer "$id" "$action" no "${err:-fff-cell $action exited $rc}"
+    fi
+    # The hub takes its answer away within 5 s; root's own copy is what `status` shows whoever watches the start.
+    if [ "$action" = start ] && [ -f "$FFF_CELLS_ETC/$id/cell.json" ]; then
+      printf '%s' "$raw" | jq --argjson rc "$rc" --arg error "${err:-fff-cell start exited $rc}" --arg at "$(date -u +%FT%TZ)" \
+        '{at: $at, by: ((.by // "?") | gsub("[^A-Za-z0-9._@-]"; "") | .[0:64]), ok: ($rc == 0)} + (if $rc == 0 then {} else {error: $error} end)' |
+        write_file "$FFF_CELLS_ETC/$id/last-start.json" 0600 >/dev/null || warn "could not record the start of $id"
     fi
     rm -f "$errf"
   fi
@@ -817,6 +839,89 @@ cmd_apply() {
     apply_one "$f" || warn "cell request ${f##*/}: $?"
   done < <(find "$REQ_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.json' ! -name '.*' -print0 | sort -z)
   log "cell requests: $n answered"
+}
+
+# cell_memory_lines ID: status's lines on memory, restarts and the last start asked for (w11544), for whoever watches a start.
+cell_memory_lines() {
+  local id=$1 u=fff-cell@$1.service cg now="" peak="" last=$FFF_CELLS_ETC/$1/last-start.json
+  cg=$(unit_cgroup "$u")
+  if [ -n "$cg" ]; then
+    now=$(cat "$cg/memory.current" 2>/dev/null || true)
+    peak=$(cat "$cg/memory.peak" 2>/dev/null || true)
+  fi
+  [[ $now =~ ^[0-9]+$ ]] && now="$((now / 1048576)) MB" || now=unknown
+  [[ $peak =~ ^[0-9]+$ ]] && peak="$((peak / 1048576)) MB" || peak=unknown
+  echo "  memory:  cap $(cell_cap_mb "$id") MB; now $now, peak since it started $peak"
+  echo "  running: since $(unit_get "$u" ActiveEnterTimestamp | grep . || echo never); restarted by systemd $(unit_get "$u" NRestarts | grep . || echo '?') times"
+  if [ -f "$last" ]; then
+    echo "  start:   last asked for at $(jq -r '"\(.at) by \(.by): " + (if .ok then "it answered" else "failed: \(.error)" end)' "$last" 2>/dev/null || echo '?')"
+  fi
+}
+
+# start_problem ID [SIZE]: why the cell cannot be started as it is recorded, or nothing. Reads only.
+start_problem() {
+  local id=$1 mem=${2:-} p port active cap free
+  p=$(id_problem "$id")
+  [ -z "$p" ] || { echo "$p"; return; }
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || { echo "there is no cell $id"; return; }
+  [ "$(rec_get "$id" state)" = active ] || { echo "cell $id is recorded as $(rec_get "$id" state), not active: starting it is not a plain start"; return; }
+  active=$(unit_get "fff-cell@$id.service" ActiveState)
+  case $active in
+    failed | inactive) ;;
+    *) echo "cell $id is not stopped (its unit is ${active:-unknown}): nothing to start, and a start never restarts a running one"; return ;;
+  esac
+  [ ! -e "${FFF_RUN_DIR:-/run/fff}/portal.hold" ] || { echo "the server is held (a move or a shutdown is under way)"; return; }
+  port=$(rec_get "$id" port)
+  p=$(port_problem "$id" "$port")
+  [ -z "$p" ] || { echo "$p"; return; }
+  for p in "$PROJECTS/$id/config/config.json" "$FFF_CELLS_ETC/$id/vault.key"; do
+    [ -f "$p" ] || { echo "$p is missing: cell $id needs a repair by a person (sudo fffctl cell create), not a start"; return; }
+  done
+  if [ -n "$mem" ]; then
+    p=$(memory_max_problem "$mem")
+    [ -n "$p" ] || p=$(memory_room_problem "$id" "$mem")
+    [ -z "$p" ] || { echo "$p"; return; }
+    cap=$(size_mb "$mem")
+  else
+    mem=$(memory_raise "$id")
+    cap=$(size_mb "${mem:-1G}")
+  fi
+  # The watchdog's rule too: a start never takes memory the hub is using.
+  free=$(mem_mb MemAvailable)
+  [ "${free:-0}" -ge "$cap" ] || echo "the server has $free MB free and cell $id's cap would be $cap MB: ask for a lower cap, or free memory first"
+}
+
+cmd_start() {
+  local id=${1:-} mem="" check=0 p u port out
+  [ $# -ge 1 ] || die "fff-cell start ID [--memory-max SIZE] [--check]"
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --memory-max) mem=${2:-}; [ -n "$mem" ] || die "--memory-max takes a size (e.g. 2G)"; shift ;;
+      --check) check=1 ;;
+      *) die "fff-cell start ID [--memory-max SIZE] [--check]" ;;
+    esac
+    shift
+  done
+  [ "$check" = 1 ] || take_lock
+  p=$(start_problem "$id" "$mem")
+  [ -z "$p" ] || die "$p"
+  [ -n "$mem" ] || mem=$(memory_raise "$id")
+  if [ "$check" = 1 ]; then echo "cell $id can be started, with a memory cap of $(size_mb "${mem:-1G}") MB"; return 0; fi
+  u=fff-cell@$id.service
+  port=$(rec_get "$id" port)
+  if [ -n "$mem" ]; then
+    memory_dropin "$id" "$mem" >/dev/null || exit 1
+    [ "$mem" = "$(rec_get "$id" memoryMax)" ] || record "$id" "$port" "$(rec_get "$id" name)" active "$mem"
+  fi
+  # Its agents' own units as they are (create repairs them): without them the portal still answers, so only a warning.
+  sc start "fff-$id-agent-views.service" "fff-$id-agent.socket" >/dev/null 2>&1 || warn "cell $id: its agents' units did not start (fffctl cell status $id)"
+  rm -f "${FFF_RUN_DIR:-/run/fff}/watchdog/$u.json"
+  sc reset-failed "$u" >/dev/null 2>&1 || true
+  log "cell $id: starting it with a memory cap of $(size_mb "${mem:-1G}") MB"
+  out=$(sc enable --now "$u" 2>&1) || die "$u did not start: ${out##*$'\n'}"
+  wait_health "$id" "$port" || die "$(health_problem "$id" "$port")"
+  log "cell $id answers on 127.0.0.1:$port"
 }
 
 cmd_restart_running() {
@@ -870,6 +975,7 @@ case "${1:-help}" in
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
   apply) cmd_apply ;;
+  start) shift; cmd_start "$@" ;;
   restart-running) cmd_restart_running ;;
   agent-units)
     [ $# -eq 2 ] || die "fff-cell agent-units ID"
