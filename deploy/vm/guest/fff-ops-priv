@@ -291,12 +291,20 @@ case "${1:-help}" in
     # Read only (w8913 S2c): the project cells' table, one cell's state, the usage. Making or archiving a cell is the hub's
     # (its request files) or a person's (sudo fffctl cell create).
     case "${2:-}" in
-      list | help) [ $# -eq 2 ] || refuse "cell $2 takes nothing more"; exec "$FFFCTL" cell "$2" ;;
+      list | help | --help) [ $# -eq 2 ] || refuse "cell $2 takes nothing more"; exec "$FFFCTL" cell "$2" ;;
       status)
         [ $# -eq 3 ] && [[ $3 =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell status ID (an id: lower-case letters, digits and -)"
         exec "$FFFCTL" cell status "$3"
         ;;
-      *) refuse "cell list | cell status ID | cell help (create, archive and apply are a person's or the hub's)" ;;
+      logs)
+        # w11542: fff-cell knows the cells, redacts, and hands journalctl only times and counts it checked. Here: the words' shape.
+        [[ ${3:-} =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell logs ID [--since T] [--until T] [-n N] [--oom] (an id: lower-case letters, digits and -)"
+        for w in "${@:4}"; do
+          [[ $w =~ ^(--since|--until|--oom|-n|[0-9]{1,4}|[0-9]{4}-[0-9]{2}-[0-9]{2}[T\ ][0-9]{2}:[0-9]{2}(:[0-9]{2})?Z)$ ]] || refuse "cell logs ID [--since T] [--until T] [-n N] [--oom]: T is UTC, 2026-12-25T22:40Z; N is 1 to 2000"
+        done
+        exec "$FFFCTL" cell logs "${@:3}"
+        ;;
+      *) refuse "cell list | cell status ID | cell logs ID [--since T] [--until T] [-n N] [--oom] | cell help (create, archive and apply are a person's or the hub's)" ;;
     esac
     ;;
   fence-check)

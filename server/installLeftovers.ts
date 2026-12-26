@@ -1971,7 +1971,8 @@ export async function planInstallLeftovers(o: {
     // w11194: its worker said DONE. The folder goes whole or not at all: taken apart, a clone would go beside a program that
     // still writes its log in the next folder.
     if (erase) return (await agedWhole(p, base, now - (untouchedMs ?? 0))) ? undefined : { why: 'changed recently', list: false };
-    const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
+    let touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
+    if (touched === 'unreadable' && closedWork && (await o.guard.openWhole?.(p))) touched = await touchedWhy(p, now - untouchedMs!);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
     if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };

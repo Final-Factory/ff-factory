@@ -236,6 +236,28 @@ test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redact
   assert.ok(LOG_SOURCES.migrate_h4, 'migrate_h4 is listed');
 });
 
+test('w11542: cell_oom asks for the kernel lines and shows only the cells\' kills', async (t) => {
+  const at = '2026-12-25T22:45:01+00:00 fff kernel: ';
+  const cg = '/system.slice/system-fff\\x2dcell.slice/fff-cell@final-factory.service';
+  const lines = [
+    `${at}node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0`,
+    `${at}oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=x,mems_allowed=0,oom_memcg=${cg},task_memcg=${cg},task=node,pid=812,uid=990`,
+    `${at}Memory cgroup out of memory: Killed process 812 (node) total-vm:2400000kB, anon-rss:1500000kB, file-rss:0kB, shmem-rss:0kB, UID:990 pgtables:9000kB oom_score_adj:0`,
+    `${at}Drop: IN=eth0 SRC=203.0.113.9`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines: [...lines].reverse() };
+  });
+  const out = await readPortalLogs(d, { source: 'cell_oom', grep: 'final-factory' });
+  assert.equal(asked?.kernel, true);
+  assert.deepEqual(asked?.units, []);
+  assert.match(out, /2026-12-25T22:45:01Z cell final-factory: the kernel killed node \(pid 812, uid 990\): anon-rss 1500000 kB/);
+  assert.match(out, /limit hit: .*fff-cell@final-factory\.service/);
+  assert.ok(!out.includes('203.0.113.9'), 'another kernel line reached the answer');
+});
+
 test('w920: a page stops at its size cap, a window that holds more says so, and a journal that cannot be read says why', async (t) => {
   const fat = Array.from({ length: 200 }, (_, i) => `${i} ${'x'.repeat(990)}`);
   const d = deps(tmpData(t), journalOf(fat));

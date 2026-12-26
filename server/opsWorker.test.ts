@@ -54,6 +54,11 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl logs 300',
     'fffctl logs migrate-h4',
     'fffctl logs migrate-h4 100',
+    // w11542: a cell's journal and OOM kills, and the help forms people type
+    'fffctl cell logs final-factory',
+    'fffctl cell logs final-factory --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500 --oom',
+    'fffctl --help',
+    'fffctl cell --help',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
     'fffctl units',
     'fffctl units --check',

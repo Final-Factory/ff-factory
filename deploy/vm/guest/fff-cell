@@ -35,6 +35,11 @@
 #                           7411-7499 no cell holds and nothing listens on (w9964).
 #   fff-cell list           one line per cell: id, port, state, unit, name.
 #   fff-cell status ID      the cell's record, unit, folder and health.
+#   fff-cell logs ID [--since T] [--until T] [-n N] [--oom]
+#                           read-only (w11542): the last N (200; at most 2000) lines of the cell's journal, then the
+#                           kernel's out-of-memory kills in its cgroup and no other kernel line (the 7 days before
+#                           --until without --since); --oom: the kills alone. T is UTC, 2026-12-25T22:40Z. Redacted with
+#                           the cell's and the hub's vault values; nothing is printed when the release has no redactor.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
 #                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
 #   fff-cell restart-running
@@ -867,6 +872,63 @@ cmd_restart_running() {
   return 0
 }
 
+# log_time WORD: a --since or --until as journalctl reads it, built from the digits alone, or nothing when WORD is no UTC time.
+log_time() {
+  [[ $1 =~ ^(20[0-9]{2}-[01][0-9]-[0-3][0-9])[T\ ]([0-2][0-9]:[0-5][0-9])(:[0-5][0-9])?Z$ ]] || return 0
+  date -u -d "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}${BASH_REMATCH[3]:-:00} UTC" '+%F %T UTC' 2>/dev/null || true
+}
+
+# redact_with CONFIG KEY: stdin through the release's redactor, as `fffctl logs` does it (fff-ops-priv redact).
+redact_with() { (cd "$CURRENT" && FFSB_CONFIG=$1 FFF_VAULT_KEY_FILE=$2 node server/redactLogsCli.ts); }
+
+cmd_logs() {
+  local id=${1:-} n=200 oom=0 v p tmp cfg range=() ksince=(--since "7 days ago")
+  local use="fff-cell logs ID [--since 2026-12-25T22:40Z] [--until 2026-12-25T23:10Z] [-n 1-2000] [--oom]"
+  [ $# -ge 1 ] || die "$use"
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --oom) oom=1 ;;
+      --since | --until)
+        v=$(log_time "${2:-}")
+        [ -n "$v" ] || die "$1 takes a UTC time like 2026-12-25T22:40Z"
+        range+=("$1" "$v")
+        [ "$1" != --since ] || ksince=()
+        shift
+        ;;
+      -n)
+        if ! [[ ${2:-} =~ ^[1-9][0-9]{0,3}$ ]] || [ "$2" -gt 2000 ]; then die "-n takes 1 to 2000"; fi
+        n=$2
+        shift
+        ;;
+      *) die "$use" ;;
+    esac
+    shift
+  done
+  for p in redactLogsCli.ts cellOomCli.ts; do
+    [ -f "$CURRENT/server/$p" ] || die "the portal's release has no server/$p, so nothing is printed"
+  done
+  # The cell's own vault, from copies its account read: root follows no link the cell put in its folder.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # expanded now, on purpose: tmp is local
+  trap "rm -rf -- '$tmp'" EXIT
+  cfg=$tmp/config.json
+  as_cell "$id" cat "$PROJECTS/$id/config/config.json" 2>/dev/null | jq --arg d "$tmp" '.dataDir = $d' >"$cfg" 2>/dev/null || true
+  as_cell "$id" cat "$PROJECTS/$id/data/vault.json" >"$tmp/vault.json" 2>/dev/null || rm -f "$tmp/vault.json"
+  cell_redact() { redact_with "$cfg" "$FFF_CELLS_ETC/$id/vault.key" | redact_with "$FFF_ROOT/config/config.json" "$FFF_VAULT_KEY"; }
+  if [ "$oom" = 0 ]; then
+    echo "== journal of fff-cell@$id.service (UTC)"
+    journalctl -u "fff-cell@$id.service" -n "$n" --no-pager -o short-iso --utc "${range[@]}" | cell_redact
+  fi
+  if [ ${#ksince[@]} -gt 0 ] && [ ${#range[@]} -gt 0 ]; then ksince=(--since "$(date -u -d "${range[1]} 7 days ago" '+%F %T UTC')"); fi
+  # _TRANSPORT=kernel, not -k: -k reads the current boot alone.
+  echo "== the kernel's out-of-memory kills in fff-cell@$id.service (UTC)"
+  journalctl _TRANSPORT=kernel --no-pager -o short-iso --utc "${ksince[@]}" "${range[@]}" | (cd "$CURRENT" && node server/cellOomCli.ts "$id") | cell_redact
+}
+
 case "${1:-help}" in
   create) shift; cmd_create "$@" ;;
   check-port) shift; cmd_check_port "$@" ;;
@@ -891,6 +953,7 @@ case "${1:-help}" in
     ;;
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
+  logs) shift; cmd_logs "$@" ;;
   apply) cmd_apply ;;
   restart-running) cmd_restart_running ;;
   agent-units)
