@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { dataFile, realGit, type GitRun } from './lightFolders.ts';
-import { projectOpen } from '../server/cacheTrim.ts';
 import { within as pathIn } from '../server/cleanup.ts';
 import { unknownWorkerWhy } from '../server/knownWorker.ts';
 
@@ -94,7 +93,7 @@ interface Note {
   host?: string;
   /** When its daemon last saw it running (ms). */
   at: number;
-  /** A look since found none of its files there, only commits or stashes that a delete would lose: whoever works there may go on. */
+  /** A look since found none of its files there, only what a delete would lose (onlyIn): whoever works there may go on. */
   clean?: boolean;
 }
 
@@ -160,17 +159,16 @@ async function ignoredUnsaved(dir: string, file: string): Promise<string[]> {
 }
 
 /**
- * What of the checkout at `dir` would be lost or mixed with another worker's work, in words: uncommitted changes, untracked files, ignored
- * files nothing makes again, and commits no branch holds. What cannot be read counts as unsaved, and so does a submodule with anything in
- * it: git would read that repository's own config, which may name a program to run.
+ * What of the checkout at `dir` would be lost or mixed with another worker's work, in words: uncommitted changes, untracked files,
+ * and commits no branch holds. Ignored files stay where they are when the next worker starts, so only a delete counts them (onlyIn).
+ * What cannot be read counts as unsaved, and so does a submodule with anything in it: git would read that repository's own config,
+ * which may name a program to run.
  */
 export async function unsavedIn(dir: string, git: GitRun = realGit): Promise<string[]> {
   if (!fs.existsSync(dir)) return [];
-  const status = await git(dir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--no-renames', '--ignored', '--untracked-files=normal', '--ignore-submodules=dirty', '-z']);
+  const status = await git(dir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--no-renames', '--untracked-files=normal', '--ignore-submodules=dirty', '-z']);
   if (status.code !== 0) return ['git could not say what is unsaved there'];
-  const lines = status.stdout.split('\0').filter(Boolean);
-  const found = lines.filter((l) => !l.startsWith('!! ')).map((l) => l.slice(3));
-  for (const l of lines) if (l.startsWith('!! ')) found.push(...(await ignoredUnsaved(dir, l.slice(3))));
+  const found = status.stdout.split('\0').filter(Boolean).map((l) => l.slice(3));
   const flags = await git(dir, ['ls-files', '-v', '-s', '-z']);
   if (flags.code !== 0) found.push('files git could not list');
   else
@@ -198,10 +196,17 @@ async function listed(dir: string, git: GitRun, what: string, args: string[]): P
   return n ? [`${n} ${what}`] : [];
 }
 
-/** What only this checkout holds, which its deletion would lose and a switch would not: commits on no remote, and stashes. */
+/**
+ * What only this checkout holds, which its deletion would lose and a switch would not: ignored files nothing makes again (every used
+ * sandbox of the game has some: sound banks, screenshots, editor settings; w11545), commits on no remote, and stashes.
+ */
 export async function onlyIn(dir: string, git: GitRun = realGit): Promise<string[]> {
   if (!fs.existsSync(dir)) return [];
+  const status = await git(dir, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--no-renames', '--ignored', '--untracked-files=normal', '--ignore-submodules=dirty', '-z']);
+  const ignored = status.code === 0 ? [] : ['ignored files git could not list'];
+  if (status.code === 0) for (const l of status.stdout.split('\0')) if (l.startsWith('!! ')) ignored.push(...(await ignoredUnsaved(dir, l.slice(3))));
   return [
+    ...ignored,
     ...(await listed(dir, git, 'commit(s) on no remote', ['rev-list', '--max-count=50', 'HEAD', '--branches', '--not', '--remotes'])),
     ...(await listed(dir, git, 'stash(es)', ['stash', 'list', '--format=%H'])),
   ];
@@ -235,7 +240,7 @@ export class SandboxWorkers {
 
   /**
    * The unknown workers whose files may be in the sandbox, in words, or undefined when this portal knows everyone who was there.
-   * `gone`: those too who left nothing but commits or stashes. `but`: a worker not to count, the one that asks.
+   * `gone`: those too who left nothing but what a delete would lose (onlyIn). `but`: a worker not to count, the one that asks.
    */
   unknown(id: string, gone = false, but?: string): string | undefined {
     const p = this.place(id);
@@ -300,7 +305,6 @@ export class SandboxWorkers {
   }
 
   private async found(id: string, dir: string): Promise<string[]> {
-    if (projectOpen(dir)) return ['its Unity project is open in an editor or a build'];
     const process = await this.d.processIn(id, dir);
     return process ? [process] : unsavedIn(dir, this.d.git);
   }
@@ -313,7 +317,7 @@ export class SandboxWorkers {
 
   /**
    * Nothing of the unknown workers runs or is left at `dir`: forget them, but none that was noted again since the look began. `only`: they
-   * left commits or stashes, so they are kept in mind for a delete.
+   * left what a delete would lose, so they are kept in mind for one.
    */
   private settle(id: string, dir: string, since: number, only: boolean): void {
     if (!workersNoted(dir)) {
