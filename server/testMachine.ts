@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { Daemon, type Probes, type SessionFactory } from '../machine/daemon.ts';
 import type { LiveDeps } from '../machine/live.ts';
 import { SandboxPool, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
+import { writeWorkers } from '../machine/sandboxWorkers.ts';
 import { mergeSandboxes, type MachineManager } from './machines.ts';
 import { machineAttachment } from './attachments.ts';
 import { copyTree, removeTree, run, type RunResult } from './proc.ts';
@@ -245,6 +246,7 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
     if (bad) throw new Error(`test sandbox ${bad.id} failed: ${bad.statusDetail}`);
     return pool.list().every((s) => s.status === 'ready');
   });
+  for (const s of pool.list()) writeWorkers(s.path, []); // w11563: as the daemon notes a sandbox it makes; one with no note is kept until it was looked at
 
   let server: http.Server | undefined;
   let daemon: Daemon | undefined;
