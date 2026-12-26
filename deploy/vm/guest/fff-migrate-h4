@@ -865,16 +865,16 @@ cmd_files() {
 
 # cmd_free (w11564): the main portal's originals of what copy-files copied. Counts them; with --apply it deletes them.
 cmd_free() {
-  local flag=--originals
+  local mode=--originals
   if [ $# -gt 0 ]; then
     [ $# -eq 3 ] && [ "$1" = --apply ] && [ "$2" = --by ] && [[ $3 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "free-originals [--apply --by LOGIN]"
-    flag=--free-originals
+    mode=--free-originals
   fi
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
-  [ "$flag" = --originals ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
-  [ "$flag" = --originals ] || log "free-originals: deleting, by $3"
-  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$flag")
-  if [ "$flag" = --originals ]; then log "free-originals: nothing was deleted"; else log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"; fi
+  [ "$mode" = --originals ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
+  [ "$mode" = --originals ] || log "free-originals: deleting, by $3"
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$mode")
+  if [ "$mode" = --originals ]; then log "free-originals: nothing was deleted"; else log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"; fi
 }
 
 cmd_status() {
