@@ -3051,7 +3051,7 @@ export class Daemon {
         const appDir = appDirOfConfig(cfg);
         const repoCache = new RepoVerdictCache(path.join(appDir, 'repo-verdict-cache.json'));
         const failedLeftovers = new FailedLeftoverCache(path.join(appDir, 'failed-leftovers.json'));
-        this.dryPass = !!opts.dryRun; // its plans look for clones too
+        this.dryPass = !!opts.dryRun || settings.mode === 'dry-run'; // its plans look for clones too
         return await cleanupPass({
           opts: passOpts,
           guard,

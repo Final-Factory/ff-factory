@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHUT_MS, openShut, shutHelper, unlockDoomed } from '../machine/shutFolders.ts';
-import { runCleanup, touchedWhy, type CleanupGuard } from './cleanup.ts';
+import { hasRealCommits, runCleanup, touchedWhy, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
 
@@ -265,3 +265,84 @@ for (const remote of [true, false])
     assert.equal(plan.items.some((i) => them[0]!.startsWith(i.path)), remote, w.log.join('\n') + JSON.stringify(plan.closedKept));
     if (!remote) assert.match(JSON.stringify(plan.closedKept), /commits on no remote or a stash/);
   });
+
+/** Repositories by a real person, for what git says of files it may not read. `lock` answers false when this user reads every file. */
+const people = (w: ReturnType<typeof world>) => {
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=Ann', '-c', 'user.email=ann@users.noreply.github.com', '-c', 'protocol.file.allow=always', ...a], { windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const make = (dir: string) => {
+    git('init', '-q', dir);
+    fs.writeFileSync(path.join(dir, 'f'), dir);
+    git('-C', dir, 'add', 'f');
+    git('-C', dir, 'commit', '-qm', 'x');
+    return dir;
+  };
+  const push = (dir: string) => {
+    const bare = path.join(w.root, 'bare.git');
+    git('init', '-q', '--bare', bare);
+    git('-C', dir, 'remote', 'add', 'origin', bare);
+    git('-C', dir, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+    git('-C', dir, 'fetch', '-q', 'origin');
+  };
+  const lock = (them: string[]) => {
+    assert.ok(them.length);
+    w.lock(them.map((p) => [p, '']));
+    try {
+      fs.closeSync(fs.openSync(them[0]!, 'r'));
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const packed = (gitDir: string) => {
+    git('--git-dir', gitDir, 'repack', '-adq');
+    git('--git-dir', gitDir, 'commit-graph', 'write', '--reachable');
+    const at = path.join(gitDir, 'objects');
+    return [...fs.readdirSync(path.join(at, 'pack')).map((n) => path.join(at, 'pack', n)), path.join(at, 'info', 'commit-graph')];
+  };
+  return { git, make, push, lock, packed };
+};
+
+test('w11194: a folder named like a test\'s does not hide a commit in a locked pack', async (t) => {
+  const w = world(t);
+  const r = people(w);
+  const repo = r.make(path.join(w.dir, 'agent-tools-x', 'made'));
+  assert.equal(await hasRealCommits(repo), true);
+  const them = r.packed(path.join(repo, '.git'));
+  w.age();
+  if (!r.lock(them)) return t.skip('this user reads every file');
+  assert.equal(await hasRealCommits(repo), true);
+  const plan = await w.plan();
+  assert.deepEqual(plan.items.filter((i) => repo.startsWith(i.path) || i.path.startsWith(repo)), [], JSON.stringify(plan.closedKept));
+});
+
+test('w11194: the commit of a lost worktree in a loose object that may not be read is not "missing"', async (t) => {
+  const w = world(t);
+  const r = people(w);
+  const repo = r.make(path.join(w.dir, 'made'));
+  r.push(repo);
+  const tree = path.join(w.dir, 'tree');
+  r.git('-C', repo, 'worktree', 'add', '-q', '--detach', tree);
+  assert.equal(await unpushedWorkWhy(repo), undefined);
+  r.git('-C', tree, 'commit', '-qm', 'y', '--allow-empty');
+  const sha = r.git('-C', tree, 'rev-parse', 'HEAD');
+  await removeTree(tree);
+  if (!r.lock([path.join(repo, '.git', 'objects', sha.slice(0, 2), sha.slice(2))])) return t.skip('this user reads every file');
+  assert.ok(await unpushedWorkWhy(repo));
+});
+
+test('w11194: a locked pack is seen in a submodule named objects, and in the clone it is borrowed from', async (t) => {
+  const w = world(t);
+  const r = people(w);
+  const outer = r.make(path.join(w.dir, 'outer'));
+  r.push(outer);
+  const inner = r.make(path.join(w.root, 'inner'));
+  fs.cpSync(path.join(inner, '.git'), path.join(outer, '.git', 'modules', 'objects'), { recursive: true });
+  const kept = r.packed(path.join(outer, '.git', 'modules', 'objects'));
+  const lender = r.make(path.join(w.root, 'lender'));
+  const clone = path.join(w.dir, 'clone');
+  r.git('clone', '-q', '--shared', lender, clone);
+  r.git('-C', clone, 'remote', 'remove', 'origin');
+  if (!r.lock([...kept, ...r.packed(path.join(lender, '.git'))])) return t.skip('this user reads every file');
+  assert.ok(await unpushedWorkWhy(outer), 'the submodule');
+  assert.ok(await unpushedWorkWhy(clone), 'the borrowed pack');
+});

@@ -397,10 +397,10 @@ test('w11194: what a look met during a round has the next one, and a removal cle
 test('w11194: the daemon has what any look could not list opened, a dry run\'s apart, and says when its own steps begin', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   assert.match(src, /new Borrowers\(\{[^;]*onShut: \(dirs\) => void \(this\.dryPass \? undefined : this\.clearShutFolders\(dirs\)\)/);
-  assert.match(src, /this\.dryPass = !!opts\.dryRun;[^]*?!opts\.resume\?\.own|!opts\.resume\?\.own;[^]*?this\.dryPass = !!opts\.dryRun;/);
+  assert.match(src, /this\.dryPass = !!opts\.dryRun;[^]*?!opts\.resume\?\.own|!opts\.resume\?\.own;[^]*?this\.dryPass = !!opts\.dryRun \|\| settings\.mode === 'dry-run';/);
   assert.match(src, /if \(this\.welcomed && this\.owners\) opts\.ownBegun\?\.\(\);\s*passOpts\.step\?\.\('stray temp'/);
   assert.match(src, /opts\.dryRun \|\| settings\.mode === 'dry-run' \|\| !openWhole \? lookOnly/);
-  assert.match(src, /this\.dryPass = !!opts\.dryRun;[^\n]*\s*return await cleanupPass\([^]*?\.finally\(\(\) => \(this\.dryPass = false\)\)/);
+  assert.match(src, /this\.dryPass = !!opts\.dryRun \|\| settings\.mode === 'dry-run';[^\n]*\s*return await cleanupPass\([^]*?\.finally\(\(\) => \(this\.dryPass = false\)\)/);
 });
 
 test('w11194: a locked temp folder is looked into, and a clone found in it keeps the one it borrows from, no other', async (t) => {

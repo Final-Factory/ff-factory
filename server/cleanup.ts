@@ -571,7 +571,7 @@ async function byTestsOnly(dir: string, git: (...a: string[]) => Promise<string>
 
 /**
  * Whether a commit in the repository `dir` is by someone who is no test. A repository git cannot read shows none: on Windows a
- * test leaves its own half deleted. A git stopped at its time limit may have hidden one.
+ * test leaves its own half deleted. A git stopped at its time limit, or a file this account may not read, may have hidden one.
  */
 export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean> => {
   const git = askGit(dir, timeoutMs);
@@ -579,7 +579,7 @@ export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean
     const trees = await worktreeHeads(common, objectTypes(dir, timeoutMs));
     if (!trees.unread && !trees.heads.length && !(await git('log', '--all', '--reflog', '--max-count=1', '--format=%H'))) return false;
     return !(await byTestsOnly(dir, git, timeoutMs));
-  }).catch(gitWasStopped);
+  }).catch(gitWasStopped).then(async (real) => real || (await lockedGitFile(dir)));
 };
 
 /**
@@ -690,23 +690,34 @@ export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0
 }
 
 /**
- * w11194: whether a pack, or a file that names commits, in the git folder of `dir` may not be read by this account. Git calls a commit in
- * such a pack missing, and passes over such a branch, so "nothing unpushed" would only mean "nothing seen". A loose object it may
- * not read git names itself (NOT_ALLOWED). Asked last, only of a repository that would go.
+ * w11194: whether a pack, or a file that names commits, in the git folder of `dir`, or a pack it borrows, may not be read by this account.
+ * Git calls a commit in such a pack missing, and passes over such a branch, so "nothing unpushed" would only mean "nothing seen".
+ * Loose objects are left to git, which says so of each it may not read (objectTypes, NOT_ALLOWED). Asked last, only of a
+ * repository that would go.
  */
 async function lockedGitFile(dir: string): Promise<boolean> {
-  const shut = (e: unknown) => /^(?:EACCES|EPERM)$/.test((e as NodeJS.ErrnoException).code ?? '');
-  const stack = isBareRepo(dir) ? [dir] : rescueMarkDirs(dir);
+  // In use (EBUSY) or a disk fault hides it as well as a right does.
+  const shut = (e: unknown) => !/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '');
+  const stack = isBareRepo(dir) ? [dir] : [...rescueMarkDirs(dir)];
+  const seen = new Set<string>();
   while (stack.length) {
     const d = stack.pop()!;
     try {
+      const real = await fs.promises.realpath(d);
+      if (seen.has(real)) continue;
+      seen.add(real);
       for (const n of await fs.promises.readdir(d, { withFileTypes: true })) {
         const p = path.join(d, n.name);
-        if (n.isDirectory()) {
-          if (path.basename(d) !== 'objects' || n.name === 'pack' || n.name === 'info') stack.push(p);
-        } else if (n.isFile()) {
-          const e = await fs.promises.open(p, 'r').then((f) => f.close(), (x: unknown) => x);
-          if (shut(e ?? {})) return true;
+        const linked = n.isSymbolicLink() && (await fs.promises.stat(p).catch((e: unknown) => (shut(e) ? Promise.reject(e) : undefined)));
+        if (n.isDirectory() || (linked && linked.isDirectory() && /^(?:objects|pack|info|refs|logs|reftable)$/.test(n.name))) {
+          if (path.basename(d) !== 'objects' || !/^[0-9a-f]{2}$/.test(n.name)) stack.push(p);
+        } else if (n.isFile() || (linked && linked.isFile())) {
+          await fs.promises.open(p, 'r').then((f) => f.close());
+          if (n.name !== 'alternates' || path.basename(d) !== 'info') continue;
+          for (const l of (await fs.promises.readFile(p, 'utf8')).split(/\r?\n/)) {
+            if (l.startsWith('"')) return true; // a quoted path: not read here, so not known
+            if (l && !l.startsWith('#')) stack.push(...['pack', 'info'].map((x) => path.join(path.resolve(path.dirname(d), l), x)));
+          }
         }
       }
     } catch (e) {
@@ -1252,12 +1263,13 @@ const failedHow = (e: unknown) => {
   const { code, killed, signal, scanCut } = e as { code?: unknown; killed?: boolean; signal?: string | null; scanCut?: boolean };
   return { code, killed, signal, scanCut };
 };
-function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number): Promise<string> {
+/** `heed`: a git that ends well but says it may not read something fails: `cat-file --batch-check` calls such an object "missing" (w11194). */
+function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number, heed = false): Promise<string> {
   const once = () => new Promise<string>((resolve, reject) =>
     callGit(
       ['--no-optional-locks', '-C', dir, ...args],
       { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }, input },
-      (e, out, err) => (e ? reject(marked(Object.assign(new Error(err.trim() || e.message || `git ${args[0]} failed`), { ...failedHow(e), stderr: err }), args, err)) : resolve(String(out).trim())),
+      (e, out, err) => (!e && heed && err.split('\n').some((l) => !l.startsWith('warning:') && NOT_ALLOWED.test(l)) ? reject(Object.assign(new Error(err.trim()), { stderr: err })) : e ? reject(marked(Object.assign(new Error(err.trim() || e.message || `git ${args[0]} failed`), { ...failedHow(e), stderr: err }), args, err)) : resolve(String(out).trim())),
     ),
   );
   // Asked once more like askGit's, but for a remote on the network: its refusal costs a wait, and reads as no proof.
@@ -1982,7 +1994,7 @@ async function worktreeLost(record: string): Promise<boolean> {
 
 /** For worktreeHeads: what git says each object name or revision is, a line each, in the repository at `dir` (or with git folder `gitDir`). */
 const objectTypes = (dir: string, timeoutMs: number, gitDir?: string) => (names: string): Promise<string> =>
-  gitWithInput(dir, [...(gitDir ? ['--git-dir', gitDir] : []), 'cat-file', '--batch-check=%(objectname) %(objecttype)'], names, timeoutMs);
+  gitWithInput(dir, [...(gitDir ? ['--git-dir', gitDir] : []), 'cat-file', '--batch-check=%(objectname) %(objecttype)'], names, timeoutMs, true);
 
 /**
  * w11008: what the detached HEADs of a repository's worktrees hold that neither HEAD nor any remote does, in words, or undefined.
