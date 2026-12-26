@@ -15,6 +15,7 @@ import type { DaemonConfig } from './daemon.ts';
 import { fenceSpawner, SANDBOX_EXEC } from '../server/workerFence.ts';
 import { ownTempSpawner } from './ownTempWin.ts';
 import { childFenceFile, FULL_LEFT_OUT, fullChildConfig } from './childDaemons.ts';
+import { LOW_LABEL } from './lowIntegrity.ts';
 import { type PeerSandbox, type SharedRootFacts, sharedRootFactsFile } from './sharedRoot.ts';
 import { HOST_PROTOCOL, placeText } from './agentHost.ts';
 import { hostFiles } from './hostLook.ts';
@@ -358,6 +359,12 @@ test('w11580: clones are hard-linked only where the shared lock is not asked for
     const seed = path.join(c.root, 'cache', 'npm', '_cacache', 'content-v2', 'a1');
     fs.mkdirSync(path.dirname(seed), { recursive: true });
     fs.writeFileSync(seed, 'package');
+    if (process.platform === 'win32') {
+      // As the fence's setup labels it: without the label the Low copy of a file into it is refused (EPERM).
+      const slots = path.join(c.root, 'cache', 'slots');
+      fs.mkdirSync(slots, { recursive: true });
+      assert.equal(spawnSync('icacls', [slots, '/setintegritylevel', LOW_LABEL]).status, 0);
+    }
     const child = c.child();
     child.ownSandboxes = () => [{ id: 'slot1', path: path.join(c.root, 'sandboxes', 'slot1'), ready: true, editorRunning: false } as PeerSandbox];
     child.writeSharedRootFacts();
