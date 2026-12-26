@@ -5,7 +5,7 @@ import { unitySlotsLine } from '../../../shared/fleet';
 import { agyPlanView, type AgyPlanView } from '../../../shared/agyPlanView';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
 import { memUsed as memUsedOf } from '../../../shared/stats';
-import { fmtBytes, fmtClock, fmtCost, fmtRelative, lsGet, lsSet, useNow } from '../util';
+import { fmtBytes, fmtClock, fmtCost, fmtRelative, lsGet, lsSet, providerOffWord, useNow } from '../util';
 import { Icon } from './ui';
 import { api } from '../api';
 import { attempt, sessionIndex } from '../store';
@@ -54,8 +54,8 @@ export interface ProviderLoad {
 
 export function providerLoad(p: Provider, now: number): ProviderLoad {
   const m = p.metrics;
-  const marker = !m ? undefined : !p.online ? `offline · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : metricsStale(m, now) ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
-  return { p, m, cpu: m && cpuPct(m), ram: m && memPct(m), marker, title: `${p.name} (provider, CPU-only)\n${metricsLine(m, now)}${marker ? `\n${marker}` : ''}` };
+  const marker = !m ? undefined : !p.online ? `${providerOffWord(p)} · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : metricsStale(m, now) ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
+  return { p, m, cpu: m && cpuPct(m), ram: m && memPct(m), marker, title: `${p.name} (provider${p.home ? ` in ${p.home.name}'s portal` : ''}, CPU-only)\n${metricsLine(m, now)}${marker ? `\n${marker}` : ''}` };
 }
 
 export const ramPct = (s: HostStats) => (memUsedOf(s) / s.memTotalBytes) * 100;
@@ -394,7 +394,7 @@ function ProviderMiniBars({ l }: { l: ProviderLoad }) {
           ))}
         </span>
       ) : (
-        <span className="moff">{p.online ? '…' : 'off'}</span>
+        <span className="moff">{p.online ? '…' : p.home?.state === 'unknown' ? '?' : 'off'}</span>
       )}
     </span>
   );
@@ -535,7 +535,7 @@ function MachineTable({ computers, providers = [], health }: { computers: Comput
           return (
             <div key={p.id} className="mt-row mt-off" role="row" data-testid={`mrow-${p.name}`} title={l.title}>
               <span className="mt-name">{p.name}</span>
-              <span className="mt-note">{p.online ? 'no metrics from its connector' : 'offline'}</span>
+              <span className="mt-note">{p.online ? 'no metrics from its connector' : providerOffWord(p)}</span>
             </div>
           );
         // One disk, the root filesystem; the others are in its hover.

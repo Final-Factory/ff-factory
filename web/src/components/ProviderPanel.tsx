@@ -38,7 +38,9 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
 
   // Refetch when the summary moves (a new report, a conversation update, a reconnect); the socket carries only the summary.
   const version = `${p.counts.conversations}/${p.counts.active}/${p.counts.intake}/${p.lastIntakeAt}/${p.lastSeen}/${p.online}`;
+  const elsewhere = !!p.home;
   useEffect(() => {
+    if (elsewhere) return;
     let live = true;
     const t = setTimeout(() => {
       Promise.all([api.providerConversations(limits.conversations), api.providerIntake(limits.intake), api.providerSignatures()]).then(
@@ -56,7 +58,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
       live = false;
       clearTimeout(t);
     };
-  }, [version, limits]);
+  }, [version, limits, elsewhere]);
 
   const c = p.capacity;
   // Never connected and nothing reported: what it takes to switch it on, instead of empty lists.
@@ -93,7 +95,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
           <span className="fact">
             <Icon name="pulse" size={13} />
             <span>
-              {p.online ? `connected ${fmtRelative(p.connectedSince, now)}` : p.lastSeen ? `last seen ${fmtRelative(p.lastSeen, now)}` : 'never connected'}
+              {p.online ? `connected ${fmtRelative(p.connectedSince, now)}` : p.home?.state === 'unknown' ? 'not known' : p.lastSeen ? `last seen ${fmtRelative(p.lastSeen, now)}` : 'never connected'}
               {p.connector ? ` · connector ${p.connector.version}${p.connector.commit ? ` (${p.connector.commit.slice(0, 7)})` : ''}` : ''}
               {p.statusDetail && !p.online ? ` · ${p.statusDetail}` : ''}
             </span>
@@ -148,7 +150,14 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
         )}
       </header>
 
-      {setup ? (
+      {p.home ? (
+        <div className="sa-scroll pv-body">
+          <p className="small" data-testid="provider-home">
+            {p.home.state === 'unknown' ? `FFBox is linked to ${p.home.name}'s portal, which does not say how it is right now.` : `FFBox is linked to ${p.home.name}'s portal.`} Its conversations and reports are{' '}
+            <a href={`/p/${p.home.project}/#/provider/${p.id}`}>on its page there</a>.
+          </p>
+        </div>
+      ) : setup ? (
         <div className="sa-scroll pv-body">
           <Setup p={p} />
         </div>
@@ -190,7 +199,6 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
 
 /** Why FFBox is not connected here, with the refusal's own reason when there was one. */
 function offlineNote(p: Provider): string {
-  if (p.movedTo) return `FFBox moved to ${p.movedTo}.`;
   if (!p.enabled) return 'Switched off (providers.ffbox.enabled).';
   if (p.tokenProblem) return `The connector cannot connect: ${p.tokenProblem}.`;
   return p.refused ? `The connector is not connected; last refused ${p.refused.at}: ${p.refused.why}.` : 'The connector is not connected.';

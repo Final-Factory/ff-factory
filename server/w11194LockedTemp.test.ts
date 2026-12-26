@@ -13,6 +13,8 @@ import { removeTree } from './renameAway.ts';
 
 const win = process.platform === 'win32';
 const OLD = new Date(Date.now() - 2 * 3600_000);
+/** w11575: a commit's or fetch's background maintenance (git 2.56) deletes its lock in .git/objects after the command returned: after age(). */
+const NO_MAINTENANCE = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0'];
 
 /** What a delete that was refused left on BEAST: `.git/objects/ab` alone, under a private folder this account may read and no more. */
 function world(t: TestContext) {
@@ -215,7 +217,7 @@ const repoIn = (w: ReturnType<typeof world>, remote: boolean) => {
   fs.rmSync(path.dirname(w.git), { recursive: true });
   const repo = path.join(w.priv, 'made');
   const bare = path.join(w.root, 'bare.git');
-  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { windowsHide: true, stdio: 'ignore' });
+  const git = (...a: string[]) => execFileSync('git', [...NO_MAINTENANCE, '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { windowsHide: true, stdio: 'ignore' });
   git('init', '-q', repo);
   fs.writeFileSync(path.join(repo, 'f'), 'x');
   git('-C', repo, 'add', 'f');
@@ -285,7 +287,7 @@ test("w11194: another program's old temp folder with a locked folder in it is op
 
 /** Repositories by a real person, for what git says of files it may not read. `lock` answers false when this user reads every file. */
 const people = (w: ReturnType<typeof world>) => {
-  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=Ann', '-c', 'user.email=ann@users.noreply.github.com', '-c', 'protocol.file.allow=always', ...a], { windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const git = (...a: string[]) => execFileSync('git', [...NO_MAINTENANCE, '-c', 'user.name=Ann', '-c', 'user.email=ann@users.noreply.github.com', '-c', 'protocol.file.allow=always', ...a], { windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   const make = (dir: string) => {
     git('init', '-q', dir);
     fs.writeFileSync(path.join(dir, 'f'), dir);

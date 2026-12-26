@@ -29,7 +29,7 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
   const store = new Store(tmp);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  const agentDir = path.join(tmp, 'agent1');
+  const agentDir = path.join(tmp, 'agents', 'agent1');
   mm.hooks = {
     specFor: (info) => ({ cwd: agentDir, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: agentDir, protectedPaths: [], gameRepos: [] }, model: info.model }),
     handlersFor: () => ({}),

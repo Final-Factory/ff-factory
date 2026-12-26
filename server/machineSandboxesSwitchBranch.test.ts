@@ -62,7 +62,7 @@ test('switch_branch on a machine sandbox: the calling worker alone switches, thr
   mm.hooks = {
     specFor: (info, m) => {
       const sb = info.machineSandbox ? mm.requireSandbox(m.id, info.machineSandbox) : undefined;
-      return { cwd: sb?.path ?? r.main, sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
+      return { cwd: sb?.path ?? path.join(r.root, 'app', 'agents', 'x'), sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
     },
     handlersFor: () => ({}),
   };

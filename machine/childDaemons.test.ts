@@ -247,12 +247,14 @@ test("a child's environment names nothing of the parent's root or settings; its 
       HOME: path.resolve('/home/u'),
       LANG: 'en_US.UTF-8',
       FF_ABANDONED_GIT: 'off',
+      FF_ABANDONED_GIT_FILES: 'delete',
     },
     parentRoot,
     root,
     process.platform,
   );
   assert.equal(env.FF_ABANDONED_GIT, 'off', "the computer's off switch holds for its project daemons (w11147)");
+  assert.equal(env.FF_ABANDONED_GIT_FILES, 'delete');
   assert.equal(env.FF_WORKER_ROOT, undefined);
   assert.equal(env.FF_UNITY_SLOTS, undefined);
   assert.equal(env.CLAUDE_CONFIG_DIR, undefined, 'its entry point sets its own (<root>/claude)');
@@ -378,7 +380,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on' },
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],

@@ -219,10 +219,10 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
-    allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'status', 'help'],
-    changes: ['apply', 'rollback', 'restore-reports'],
-    ops: ['apply', 'rollback', 'restore-reports'],
-    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'status', 'help'],
+    changes: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files'],
+    ops: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files'],
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
@@ -1740,7 +1740,7 @@ export class OpsWorker {
     if (o.ffuTakeAdmission !== undefined && o.ffuTakeAdmission !== 'off' && o.ffuTakeAdmission !== 'warn' && o.ffuTakeAdmission !== 'on') throw new Error('ffu_take_admission: off, warn or on');
     // w8741: daemon.json `runnerTargetMode` (w6291, the FFU CI runners' cargo-target cap), every OS: off is the way back.
     if (o.runnerTargetCap !== undefined && o.runnerTargetCap !== 'off' && o.runnerTargetCap !== 'warn' && o.runnerTargetCap !== 'on') throw new Error('runner_target_cap: off, warn or on');
-    // w11366: daemon.json `smallLeavingsMode` (w11175) and `playerCacheMode` (w11176), every OS: warn is the default and way back.
+    // w11366: daemon.json `smallLeavingsMode` (w11175, warn default) and `playerCacheMode` (w11176, on default everywhere except m5 under Ben's hold), every OS: warn/off is the way back.
     if (o.smallLeavings !== undefined && o.smallLeavings !== 'off' && o.smallLeavings !== 'warn' && o.smallLeavings !== 'on') throw new Error('small_leavings: off, warn or on');
     if (o.playerCache !== undefined && o.playerCache !== 'off' && o.playerCache !== 'warn' && o.playerCache !== 'on') throw new Error('player_cache: off, warn or on');
     // w6913: the helper baseline report (daemon.json `helperHeal`), every OS can write it; Windows reads it.

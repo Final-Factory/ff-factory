@@ -45,7 +45,7 @@ interface PlanFile {
   size: number;
 }
 
-function splitTime(backupDir: string): number {
+export function splitTime(backupDir: string): number {
   const m = /^h4-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(path.basename(backupDir));
   if (!m) throw new H4JoinRefusal(`the split's backup folder ${path.basename(backupDir)} does not say when the split was`);
   return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
@@ -120,10 +120,10 @@ function plan(hubRoot: string, cellRoot: string) {
 export const planH4Reports = (hubRoot: string, cellRoot: string): H4ReportsCounts => plan(hubRoot, cellRoot).counts;
 
 /**
- * Runs `fn` as the account that owns the hub's reports: root reads the cell's files, but writes into the hub's folders,
+ * Runs `fn` as the account that owns `dir`: root reads one portal's files, but writes into the other's folders,
  * which that account could have put links in, only with that account's rights.
  */
-function ownerOf(dir: string): <T>(fn: () => T) => T {
+export function ownerOf(dir: string): <T>(fn: () => T) => T {
   const { uid, gid } = fs.statSync(dir);
   if (process.geteuid?.() !== 0 || uid === 0) return (fn) => fn();
   return (fn) => {

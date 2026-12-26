@@ -4,7 +4,7 @@ import type http from 'node:http';
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import type { UserInfo, UserRole } from '../shared/types.ts';
 import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
-import { fileStamps, forgetKey } from './fileStamps.ts';
+import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { clientAddress } from './clientAddress.ts';
 import { isProbeLogin } from './probeChat.ts';
 import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
@@ -622,8 +622,8 @@ export class Auth {
     const before = this.latest().users();
     const recs: UserRecord[] = people.map((p) => ({ username: p.userId, hash: '!', displayName: p.displayName, role: p.role, projects: { [this.project]: p.role } }));
     const removed = before.filter((u) => projectRole(u, this.project) && !people.some((p) => p.userId === u.username)).map((u) => u.username);
-    const raw = readJsonDurable<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
-    const peopleLeft = (readJsonDurable<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).length > 0;
+    const raw = readJsonCached<UserRecord[]>(this.usersFile, { check: checkUsers }) ?? [];
+    const peopleLeft = (readJsonCached<UserRecord[]>(this.peopleFile, { check: checkUsers }) ?? []).length > 0;
     const changed = JSON.stringify(raw) !== JSON.stringify(recs) || peopleLeft;
     if (changed) {
       writeJsonDurable(this.usersFile, recs, { indent: 2 });
@@ -642,8 +642,9 @@ export class Auth {
    * (scripts/instance/to-cell.ts --undo) puts them back. Nothing is written when no login there has a password.
    */
   private keepPreCellLogins() {
-    if (fs.existsSync(this.preCellFile)) return;
-    const read = (file: string) => readJsonDurable<UserRecord[]>(file, { check: checkUsers }) ?? [];
+    // The hub sends its people again and again: from the last look, not a file call each time (w11167: about 10 s on BEAST, three times).
+    if (fileKey(this.preCellFile) !== 'missing') return;
+    const read = (file: string) => readJsonCached<UserRecord[]>(file, { check: checkUsers }) ?? [];
     const users = read(this.usersFile);
     const people = read(this.peopleFile);
     if (![...users, ...people].some((u) => u.hash !== '!')) return;
@@ -651,6 +652,7 @@ export class Auth {
     const tmp = path.join(dir, `users.pre-cell.json.${process.pid}.tmp`);
     fs.writeFileSync(tmp, `${JSON.stringify({ users, people, at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(tmp, this.preCellFile);
+    forgetKey(this.preCellFile);
     console.log(`w8913: kept this portal's ${users.length + people.length} logins from before it became a cell in ${this.preCellFile}`);
   }
 
