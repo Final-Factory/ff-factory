@@ -1270,6 +1270,8 @@ export class MachineManager {
   cellSecretsFor?: (machineId: string) => { project: string; secret: string }[];
   /** w8913 S5a: what each machine last said of a remote cell's secret (cell_secret_saved), by "<machine>/<project>". */
   readonly cellSecretSaid = new Map<string, { ok: boolean; said: string }>();
+  /** w11545: a parent daemon carried out a project_unassign (project_unassigned). Wired by index.ts on the hub. */
+  onUnassigned?: (machineId: string, project: string) => void;
   /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
@@ -4544,6 +4546,10 @@ export class MachineManager {
       case 'project_rollout':
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
+        return;
+      case 'project_unassigned':
+        // w11545: nothing of the project runs there any more: its share and its credential can go.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.onUnassigned?.(id, msg.project);
         return;
       case 'cell_secret_saved':
         // w8913 S5a: whether the machine kept a remote cell's secret.

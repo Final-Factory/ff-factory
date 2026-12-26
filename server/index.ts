@@ -1044,6 +1044,20 @@ if (!cfg.cellMode) {
     projects.setMachine(project, mid, keep);
     console.log(`w11546: ${mid} has a new credential for "${project}", with the share it had (cap ${was.cap}, reserve ${was.reserve})`);
   };
+  // w11545: a full-profile share being ended goes once the computer says nothing of the project runs there. One assigned
+  // again meanwhile has no `leaving` mark, and stays.
+  machines.onUnassigned = (mid, project) => {
+    if (!cellProxy || !projects.isLeaving(project, mid)) return;
+    void shareTurns
+      .run(`${project} ${mid}`, async () => {
+        if (!projects.isLeaving(project, mid)) return;
+        const cell = projects.cellOf(project);
+        const said = cell ? await revokeCredential(cell, mid) : 'it has no cell to revoke a credential';
+        projects.setMachine(project, mid, null);
+        console.log(`w11545: ${mid} has let "${project}" go, its workers' work saved: it is no longer assigned; ${said}`);
+      })
+      .catch((e) => console.warn(`w11545: ${mid} let "${project}" go but the hub could not record it: ${(e as Error).message}; it is asked again at its next hello`));
+  };
   // w11546: a computer removed from the portal is nobody's, whatever enrols under its name later.
   machines.onRemoved = (mid) => {
     try {
@@ -2889,7 +2903,7 @@ function ownerProblem(id: string, mid: string, want: { cap: number; reserve: num
 function shareNow(id: string, mid: string) {
   const all = projects.list().find((p) => p.id === id)?.machines;
   const m = all && Object.hasOwn(all, mid) ? all[mid] : undefined;
-  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}) };
+  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}), ...(m.leaving ? { leaving: true as const } : {}) };
 }
 /** What an owner is told of their project after a change: its computers, never the record's other fields. */
 const projectFor = (a: MachineActor, p: ProjectRecord) => (a.admin ? p : { id: p.id, name: p.name, machines: p.machines ?? {} });
@@ -3079,6 +3093,21 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
         console.log(`w11546: refused ${by} unassigning machine ${mid} from "${id}": ${no}`);
         throw new HttpError(409, no);
       }
+    }
+    // w11545: a full-profile share holds game sandboxes, editors and files not saved yet: its workers finish first, still
+    // linked to their cell, and the share goes at the computer's project_unassigned. Offline, it is asked at its next hello.
+    // Asked a second time of a computer that cannot answer that (offline, or on an older program), it goes at once, below.
+    const share = shareNow(id, mid);
+    if (share?.profile === 'full' && !share.pendingAssign && !share.lapsed && (!share.leaving || machines.fullProfileShared(mid))) {
+      let p: ProjectRecord;
+      try {
+        p = projects.markLeaving(id, mid);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      machines.post(mid, { type: 'project_unassign', project: id }, false);
+      console.log(`w11545: ${by} is unassigning machine ${mid} from "${id}": ${machines.isOnline(mid) ? 'its workers there finish first' : 'it is offline, and is told when it connects'}`);
+      return { project: projectFor(actor, p), leaving: true };
     }
     // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
     machines.post(mid, { type: 'project_unassign', project: id }, false);

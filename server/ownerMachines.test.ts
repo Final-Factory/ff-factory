@@ -176,6 +176,8 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   // A computer named in `offline` has no link; one named in `hello` says hello again (and the file goes).
   const offline = path.join(base, 'offline');
   const hello = path.join(base, 'hello');
+  // "<computer> <project>": that computer says nothing of the project runs there any more (project_unassigned).
+  const gone = path.join(base, 'gone');
   const preload = path.join(base, 'links.mjs');
   fs.writeFileSync(
     preload,
@@ -183,12 +185,13 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
 import { MachineManager as M } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'machines.ts')).href)};
 const named = (f) => existsSync(f) ? readFileSync(f, 'utf8') : '';
 setInterval(() => { const id = named(process.env.TEST_HELLO); if (!id || !globalThis.mm) return; rmSync(process.env.TEST_HELLO); globalThis.mm.onChildDaemonsHello(id); globalThis.mm.onFullProfileHello(id); }, 20).unref();
+setInterval(() => { const said = named(process.env.TEST_GONE); if (!said || !globalThis.mm) return; rmSync(process.env.TEST_GONE); globalThis.mm.onUnassigned(...said.split(' ')); console.log('TEST-GONE ' + said); }, 20).unref();
 M.prototype.isOnline = function (id) { globalThis.mm = this; if (id === 'away' || id === named(process.env.TEST_OFFLINE)) return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
 M.prototype.post = function (id, msg, must = true) { if (id === named(process.env.TEST_OFFLINE)) { if (must) throw new Error('machine ' + id + ' is offline'); return; } console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
 `,
   );
 
-  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, TEST_GONE: gone, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -332,8 +335,39 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   assert.match(stuck.json.error, /cannot be disconnected safely now/);
   assert.deepEqual(machinesOf('final-factory').pc, full);
   fs.writeFileSync(fullSafe, '');
+  // w11545: its workers there finish and save first, linked to their cell: the share and the credential go when the computer
+  // says so, and not when it says so of a share given again meanwhile.
+  const sayGone = async (said: string) => {
+    const n = log.split('TEST-GONE').length;
+    fs.writeFileSync(gone, said);
+    await until('gone', () => log.split('TEST-GONE').length > n);
+  };
+  const revokes = () => calls.filter((c) => c.action === 'revoke').length;
+  const revoked = revokes();
+  const leaving = await ask('pat', 'DELETE', M('pc', 'final-factory'));
+  assert.equal(leaving.status, 200);
+  assert.equal(leaving.json.leaving, true);
+  assert.deepEqual(machinesOf('final-factory').pc, { ...full, leaving: true });
+  assert.equal(revokes(), revoked, 'its workers keep their credential');
+  assert.equal((await ask('pat', 'PUT', M('pc', 'final-factory'), full)).status, 200);
+  assert.deepEqual(machinesOf('final-factory').pc, full, 'assigned again: it stays');
+  await sayGone('pc final-factory');
+  await sayGone('pc nosuch');
+  assert.deepEqual(machinesOf('final-factory').pc, full);
+  assert.equal(revokes(), revoked);
   assert.equal((await ask('pat', 'DELETE', M('pc', 'final-factory'))).status, 200);
+  await sayGone('pc final-factory');
+  await until('let go', () => !machinesOf('final-factory').pc);
+  assert.equal(revokes(), revoked + 1);
+  // One that is offline is told at its next hello; asked again while it still cannot answer, the admin ends it now.
+  assert.equal((await ask('ada', 'PUT', M('pc', 'final-factory'), full)).status, 200);
+  fs.writeFileSync(offline, 'pc');
+  assert.equal((await ask('ada', 'DELETE', M('pc', 'final-factory'))).json.leaving, true);
+  assert.equal(revokes(), revoked + 1);
+  assert.equal((await ask('ada', 'DELETE', M('pc', 'final-factory'))).json.leaving, undefined);
   assert.deepEqual(machinesOf('final-factory'), {});
+  assert.equal(revokes(), revoked + 2);
+  fs.rmSync(offline);
   // The admin is not held to the owners' limits.
   assert.equal((await ask('ada', 'PUT', M('shared'), { cap: 6, reserve: 6 })).status, 200);
 
@@ -455,8 +489,9 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   await until('disconnect', () => !!other);
   assert.equal((await other!).status, 200);
   hold = undefined;
-  assert.deepEqual(machinesOf('final-factory'), {});
   assert.equal(lastTo('pc')?.type, 'project_unassign');
+  await sayGone('pc final-factory');
+  await until('let go', () => !machinesOf('final-factory').pc);
   assert.equal(calls.at(-1)?.action, 'revoke');
 
   // A project whose cell is not on the hub: the admin connects its computers; its owner may then change that share.
