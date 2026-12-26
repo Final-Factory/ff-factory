@@ -142,7 +142,7 @@ import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
 import { ensureGitBashTmp, keepGitBashTmp } from '../server/gitBashTmp.ts';
-import { makeSessionGit, probeSessionTmp, sessionGitParent, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
+import { LOOP_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, sessionGitParent, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
 import { PortalCalls } from './portalCalls.ts';
@@ -4226,15 +4226,18 @@ export class Daemon {
     if (!made) {
       const end = this.sharedWrites.begin([sessionGitParent(root)]);
       try {
-        made = makeSessionGit(root, git, id);
+        made = makeSessionGit(root, git, id, undefined, LOOP_RENAME);
       } finally {
         end();
       }
     }
     if (!made.dir) {
-      log(`WARNING session git (w8269, ${mode}): could not make ${id}'s own Git (${made.error}); it runs the shared ${git}, whose /tmp is shared`);
+      log(`WARNING session git (w8269, ${mode}): could not make ${id}'s own Git (${made.error}${made.refused ? `; tried ${made.refused} times` : ''}); it runs the shared ${git}, whose /tmp is shared`);
+      // Not awaited: the read takes seconds, and the start does not wait for it. The .part goes with the sweep once the session is closed.
+      if (made.held) void heldPartLine(made.held, openHoldersOf).then(log);
       return git;
     }
+    if (made.refused) log(`session git (w11594): ${id}'s own Git was moved into place after ${made.refused} refused rename(s)`);
     const first = !this.sessionGitSaid.has(id);
     this.sessionGitSaid.add(id);
     if (mode === 'on') {
