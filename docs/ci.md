@@ -158,6 +158,19 @@ Known causes, so a future failure can be named at once:
   replaces `process.stdout.write`, which node also reports through, so the end of the one before was lost.
   It went to six in w11484: on 2026-12-26 the five jobs took 335-601 s each over 7 runs (measured), and run 51878726880
   hit the watchdog twice on shard 3 with no test failing.
+  **The unit-test shards** (w11543): `scripts/test-shards.ts` deals the files out by the times recorded in
+  `.github/unit-test-times.json`. Node's `--test-shard` dealt them in turn: in run 51883625217 (six shards) one shard got
+  708 s of file time and another 1097 s, and they took 278-398 s (measured). A new file needs no entry; the coverage job
+  fails on a test file no shard ran and warns when the shards have grown uneven. Then record the times again from a few
+  green runs: each shard's times are its `unit-times-<shard>` artifact, one folder per run.
+
+      gh run download <run> -R Final-Factory/ff-factory -p 'unit-times-*' -D "$TMPDIR/times-<run>"
+      node scripts/test-shards.ts --record "$TMPDIR/times-<run>" ... -- server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts
+
+  The coverage merge at the end is not the cost: 3-5 s a shard (measured, same run). Node's compile cache
+  (`NODE_COMPILE_CACHE`) saved 14% CPU on 59 files, but line coverage read 52.5% instead of 54.5%, so it is not used.
+  Look at the slowest files first: `liveIdleDaemon` waited for two 30 s ticks (62 s, 7 s with the tick called), and
+  `prepush` ran shellcheck over every script twice (measured).
   A file that alone takes most of a shard is split by topic, since node shards whole files (w5826): orchestrators.test.ts
   (481.7 s on Windows) became nine `server/orchestrators*.test.ts` of 44-110 s and machineSandboxes.test.ts (199.2 s) three
   of 75-91 s (measured, Windows run 45700790046). The helpers go to an exported `*TestKit.ts`, which, as a non-test file,
