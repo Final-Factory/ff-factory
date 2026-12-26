@@ -64,6 +64,8 @@ Look at once, then at about 2, 5 and 10 minutes:
 | Agents running, both portals together | at most the agent limit |
 | The folders | every one on the list still there, the counts of unsaved files no lower |
 | Each CI runner's `_work/.ff-compile-cache.env` | there, and still there five minutes later: only the main daemon writes it |
+| `shared-root-facts.json` in both daemons' folders | written within the last 90 seconds, each with a `unity` part (w11584): so each daemon counts the other's Unity starts |
+| `<root>/daemon/bench.queue/priorities.json` | the sessions of both portals' workers, and it stays so |
 | Both daemons' logs | no removed folder whose worker is the other portal's or unknown; no program ended that is the other's |
 
 Only the main portal's daemon cleans the disk. A clean-up asked of the second portal's is refused, which is right.

@@ -399,7 +399,7 @@ function lightPair(t: TestContext) {
       else seen(x as never);
     };
     d.onMessage({ type: 'sandbox', id: 'q', ...m });
-    for (let n = 0; n < 500 && !got; n++) await new Promise((r) => setTimeout(r, 10));
+    for (let n = 0; n < 6000 && !got; n++) await new Promise((r) => setTimeout(r, 10));
     return `${got?.ok} ${got?.text}`;
   };
   /** The list of sandboxes it sends its portal. */

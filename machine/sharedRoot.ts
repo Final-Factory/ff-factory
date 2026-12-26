@@ -13,6 +13,8 @@ import { isLightId } from './lightFolders.ts';
 import type { SessionOwner } from '../server/resumable.ts';
 import type { WorkerFenceReport } from '../shared/types.ts';
 import type { StaleContext } from '../server/staleOutput.ts';
+import type { BenchWord } from './sharedBench.ts';
+import type { PeerUnity } from './unitySlots.ts';
 
 export const SHARED_ROOT = {
   /** How often each daemon writes its facts. */
@@ -67,6 +69,11 @@ export interface SharedRootFacts {
   known?: string[];
   partKnown?: string[];
   context?: StaleContext;
+  /** w11584: its Unity starts and its bench marks, for the limits that are one per computer. Absent: an older daemon, or none yet. */
+  unity?: PeerUnity;
+  bench?: BenchWord;
+  /** The requests its portal holds queued for an FFU slot (server/cleanupFolders.ts ffuQueued). */
+  ffuQueued?: number[];
   /** Its portal has never said anything to it, and it has run no worker here: it holds only what is listed above. */
   neverLinked?: boolean;
 }
@@ -75,7 +82,8 @@ export interface SharedRootFacts {
  * What a daemon's portal said last, for a daemon that has started again and not heard it yet: `last` is its own facts file
  * as it found it. Not linked, so nothing is judged finished by it; but where its workers work can still be told.
  */
-export function withLastWord(own: SharedRootFacts, last: SharedRootFacts | undefined): SharedRootFacts {
+export function withLastWord(said: SharedRootFacts, last: SharedRootFacts | undefined): SharedRootFacts {
+  const own = said.bench || !last?.bench ? said : { ...said, bench: last.bench };
   if (own.owners || !last) return own;
   return {
     ...own,
@@ -162,6 +170,12 @@ export interface PeerView {
   partKnown: Set<string>;
   open: Set<string>;
   closed: Set<string>;
+  /** w11584: the processes of the running ones that spoke lately, and their Unity starts. */
+  pids: number[];
+  unity: (PeerUnity & { project: string })[];
+  /** Their bench marks, however old: a daemon that restarts still has its workers. */
+  bench: BenchWord[];
+  ffuQueued: number[];
 }
 
 export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
@@ -181,6 +195,10 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     partKnown: new Set(),
     open: new Set(),
     closed: new Set(),
+    pids: [],
+    unity: [],
+    bench: [],
+    ffuQueued: [],
   };
   for (const p of peers) {
     const f = readSharedRootFacts(p.file);
@@ -227,6 +245,12 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     for (const id of f.partKnown ?? []) v.partKnown.add(id.toLowerCase());
     for (const id of f.context?.open ?? []) v.open.add(id);
     for (const id of f.context?.closed ?? []) v.closed.add(id);
+    if (f.bench) v.bench.push(f.bench);
+    if (now - Date.parse(f.at) <= SHARED_ROOT.MAX_AGE_MS) {
+      v.pids.push(f.pid);
+      v.ffuQueued.push(...(f.ffuQueued ?? []));
+      if (f.unity) v.unity.push({ ...f.unity, project: f.project });
+    }
     v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));
     v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
     const age = now - Date.parse(f.at);

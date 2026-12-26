@@ -534,9 +534,14 @@ export async function askPlayerToQuit(pid: number, platform: NodeJS.Platform, ru
 /** The guard's file of sandboxes a turn keeps closed: <root>/daemon/bench.queue/closed.json, {sandbox: refusal} (w5545: where no worker writes). */
 export const closedFile = (root: string) => path.join(root, 'daemon', 'bench.queue', 'closed.json');
 
-/** Write it whole (a reader never sees half a file); errors are logged by the caller's log, never thrown. */
-export function writeClosedFile(root: string, marks: Record<string, string>, log: (t: string) => void = () => undefined) {
+/**
+ * Write it whole (a reader never sees half a file); errors are logged by the caller's log, never thrown. w11584: `keep`, the
+ * sandboxes of the other daemon on this root: their marks are its own to change.
+ */
+export function writeClosedFile(root: string, own: Record<string, string>, log: (t: string) => void = () => undefined, keep: ReadonlySet<string> = new Set()) {
   const file = closedFile(root);
+  const others = keep.size ? Object.entries(readMarks(root)).filter(([id, t]) => keep.has(id) && typeof t === 'string') : [];
+  const marks = { ...Object.fromEntries(others), ...own };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
@@ -550,11 +555,14 @@ export function writeClosedFile(root: string, marks: Record<string, string>, log
 /** The refusal for a Unity MCP call into this sandbox's editor while a turn keeps it closed, or undefined. */
 export function closedRefusalFor(root: string | undefined, sandbox: string): string | undefined {
   if (!root) return undefined;
+  const t = readMarks(root)[sandbox];
+  return typeof t === 'string' && t ? t : undefined;
+}
+
+function readMarks(root: string): Record<string, unknown> {
   try {
-    const marks = JSON.parse(fs.readFileSync(closedFile(root), 'utf8')) as Record<string, unknown>;
-    const t = marks[sandbox];
-    return typeof t === 'string' && t ? t : undefined;
+    return (JSON.parse(fs.readFileSync(closedFile(root), 'utf8')) as Record<string, unknown> | null) ?? {};
   } catch {
-    return undefined;
+    return {};
   }
 }
