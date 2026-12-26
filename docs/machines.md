@@ -1911,11 +1911,13 @@ daemon's portal does not know, or nobody has a record of who was there:
 
 - While that worker runs (its host's process lives, or it was noted in the last 5 minutes), nobody starts there and nothing there is
   switched, saved, renamed, deleted or stopped.
-- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an open Unity project,
-  an uncommitted, untracked or ignored file Unity does not make again, or a commit on no branch keeps the sandbox (`kept`, shown as
-  "not free: ..."); a delete also stops at a stash and at a commit on no remote. What cannot be read counts as unsaved.
-- With nothing left there, the sandbox is free and the unknown worker's file goes. With only a stash or pushed-nowhere commits left, the
-  file is marked `clean`: others may work there, and a delete still keeps it.
+- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an
+  uncommitted or untracked file, or a commit on no branch keeps the sandbox (`kept`, shown as "not free: ..."). `Temp/UnityLockfile`
+  alone does not: a crashed editor leaves it behind, so it counts only while an editor runs that names no project (one that names this
+  project is a process there). A delete also stops at an ignored file Unity does not make again, a stash and a commit on no remote.
+  What cannot be read counts as unsaved.
+- With nothing left there, the sandbox is free and the unknown worker's file goes. With only what a delete would lose left, the file is
+  marked `clean`: others may work there, the ignored files stay where they are, and a delete still keeps the sandbox.
 
 A worker that was in the sandbox last may always come back to it. A light folder is not looked at with git, so while it holds anything of
 an unknown worker, no other worker starts there. Sandboxes without a note get one as soon as the daemon is linked, from its own memory of

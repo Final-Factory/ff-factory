@@ -92,7 +92,8 @@ import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, lingeringRefusal, 
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
-import { TRIM_DEFAULTS, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
+import { editorOfNoProject } from '../server/staleLock.ts';
+import { TRIM_DEFAULTS, projectOpen, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { isLightId, LightFolders } from './lightFolders.ts';
@@ -4410,18 +4411,22 @@ export class Daemon {
   private async processIn(sandbox: string, dir: string): Promise<string | undefined> {
     if (this.liveIn(sandbox)) return undefined;
     const flat = (x: string) => (process.platform === 'win32' ? x.replaceAll('\\', '/').toLowerCase() : x);
-    const at = flat(path.resolve(dir));
+    const real = await fs.promises.realpath(dir).catch(() => dir);
+    const ats = [...new Set([path.resolve(dir), real].map(flat))];
     const names = (cmd: string) => {
-      for (let i = cmd.indexOf(at); i >= 0; i = cmd.indexOf(at, i + 1)) if (!/[\w.-]/.test(cmd[i + at.length] ?? '')) return true;
+      for (const at of ats) for (let i = cmd.indexOf(at); i >= 0; i = cmd.indexOf(at, i + 1)) if (!/[\w.-]/.test(cmd[i + at.length] ?? '')) return true;
       return false;
     };
-    const p = (await (this.freshProcs ?? this.procs)()).find((x) => x.pid !== process.pid && x.ppid !== process.pid && names(flat(x.cmd)) && !/^"?([^"]*[\\/])?git(\.exe)?"? -C /i.test(x.cmd));
+    const procs = await (this.freshProcs ?? this.procs)();
+    const p = procs.find((x) => x.pid !== process.pid && x.ppid !== process.pid && names(flat(x.cmd)) && !/^"?([^"]*[\\/])?git(\.exe)?"? -C /i.test(x.cmd));
     if (p) return `a program there still runs (pid ${p.pid})`;
     const places = await this.procPlaces();
     if (!places) throw new Error('where the running processes run from could not be read');
-    const real = await fs.promises.realpath(dir).catch(() => dir);
     const in_ = places.find((x) => x.pid !== process.pid && [x.cwd, x.exe].some((f) => f && (pathIn(f, dir) || pathIn(f, real))));
-    return in_ && `a program there still runs (pid ${in_.pid})`;
+    if (in_) return `a program there still runs (pid ${in_.pid})`;
+    // w11545: a crashed editor leaves its lock file behind, so the file counts only while an editor that may have the project open runs.
+    const open = projectOpen(dir) ? editorOfNoProject(procs, places) : undefined;
+    return open && `its Unity project may be open: ${open} (Temp/UnityLockfile)`;
   }
 
   private procPlaces = procPlaces;

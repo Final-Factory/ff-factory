@@ -275,15 +275,13 @@ test('w11563 case 3: whose a program is: by the session that started it, else by
   assert.equal(i.sandboxActivity('slot1').busy, true, 'its editor is not closed as idle');
 });
 
-test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it holds an untracked, ignored or unpushed file, and nothing there is switched, saved or deleted', async (t) => {
+test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it holds an untracked, hidden or unpushed file, and nothing there is switched, saved or deleted', async (t) => {
   const root = folder(t);
   const dir = checkout(root);
   const { i, did, sent, ask } = daemon(t, root, dir);
   writeWorkers(dir, [OTHER]);
   const cases: [string, () => void, RegExp][] = [
     ['untracked', () => fs.writeFileSync(path.join(dir, 'Notes.md'), 'x'), /Notes\.md/],
-    ['ignored', () => fs.writeFileSync(path.join(dir, 'notes.local'), 'x'), /notes\.local/],
-    ['an ignored folder', () => (fs.mkdirSync(path.join(dir, 'Builds')), fs.writeFileSync(path.join(dir, 'Builds', 'game.bin'), 'x')), /Builds/],
     ['edited, and hidden from git', () => (git(dir, 'update-index', '--skip-worktree', '.gitignore'), fs.appendFileSync(path.join(dir, '.gitignore'), '# mine\n')), /\.gitignore/],
     ['a commit on no branch', () => (git(dir, 'checkout', '-q', '--detach'), git(dir, 'commit', '-q', '--allow-empty', '-m', 'mine')), /on no branch/],
   ];
@@ -316,10 +314,14 @@ test('w11563 case 4: what Unity makes again is no one\'s work; a data file saved
   fs.mkdirSync(path.join(dir, 'Library', 'Bee'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'Library', 'Bee', 'cache.json'), '{}');
   fs.writeFileSync(path.join(dir, 'Game.csproj'), 'x');
-  assert.deepEqual(await unsavedIn(dir), []);
+  git(dir, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+  assert.deepEqual(await onlyIn(dir), []);
   fs.writeFileSync(path.join(dir, 'Library', 'my-save.zip'), 'x');
-  assert.deepEqual(await unsavedIn(dir), ['Library/my-save.zip']);
-  assert.match((await unsavedIn(dir, async () => ({ code: 128, stdout: '', stderr: 'no' }))).join(), /git could not say/);
+  assert.deepEqual(await onlyIn(dir), ['Library/my-save.zip']);
+  assert.deepEqual(await unsavedIn(dir), [], 'a start leaves it where it is');
+  const broken = async () => ({ code: 128, stdout: '', stderr: 'no' });
+  assert.match((await unsavedIn(dir, broken)).join(), /git could not say/);
+  assert.match((await onlyIn(dir, broken)).join(), /ignored files git could not list/);
 });
 
 test('w11563 case 4: a delete also keeps commits on no remote and stashes; a switch does not need to', async (t) => {
@@ -494,9 +496,54 @@ test('w11563: a pause ends this portal\'s workers here, not one it does not know
 test('w11563: a git checkout inside Unity\'s own folders is someone\'s work', async (t) => {
   const dir = checkout(folder(t));
   fs.mkdirSync(path.join(dir, 'Temp', 'clone'), { recursive: true });
-  assert.deepEqual(await unsavedIn(dir), []);
+  git(dir, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+  assert.deepEqual(await onlyIn(dir), []);
   git(path.join(dir, 'Temp', 'clone'), 'init', '-q');
-  assert.deepEqual(await unsavedIn(dir), ['Temp/clone/ (a git checkout)']);
+  assert.deepEqual(await onlyIn(dir), ['Temp/clone/ (a git checkout)']);
+});
+
+test('w11545: ignored files an unknown worker left do not keep a sandbox from the next worker; they stay there, and a delete still keeps them', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, sent, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  fs.utimesSync(path.join(root, 'sandboxes', '.ff-workers', 'slot1', `${OTHER}.json`), new Date(0), new Date(0));
+  fs.writeFileSync(path.join(dir, 'notes.local'), 'x');
+  fs.mkdirSync(path.join(dir, 'Builds'));
+  fs.writeFileSync(path.join(dir, 'Builds', 'game.bin'), 'x');
+  await i.workersOf.look();
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  i.reportSandboxes();
+  assert.equal(sent.filter((s) => s.type === 'sandboxes').at(-1)!.list!.find((s) => s.id === 'slot1')!.kept, undefined);
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true);
+  for (const force of [false, true]) assert.match((await ask({ type: 'sandbox', op: 'delete', force })).text ?? '', new RegExp(`${OTHER}.*(notes\\.local|Builds)`));
+  assert.deepEqual(did, ['switch']);
+  assert.ok(fs.existsSync(path.join(dir, 'notes.local')) && fs.existsSync(path.join(dir, 'Builds', 'game.bin')));
+});
+
+test('w11545: a lock file a crashed editor left does not keep a sandbox; an editor that has or may have the project open does', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  fs.mkdirSync(path.join(dir, 'Temp'));
+  fs.writeFileSync(path.join(dir, 'Temp', 'UnityLockfile'), '');
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.2f1/Unity.app/Contents/MacOS/Unity';
+  const shell = { pid: 11, ppid: 1, cmd: '/bin/zsh' };
+  const kept = async (why: RegExp, what: string) => assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', why, what);
+  await kept(/could not be read/, 'an empty list of programs says nothing');
+  i.procs = async () => [shell, { pid: 12, ppid: 1, cmd: `${unity} -projectPath ${dir}` }];
+  await kept(/pid 12/, 'an editor on this project');
+  i.procs = async () => [shell, { pid: 13, ppid: 1, cmd: unity }];
+  await kept(/names no project \(pid 13\)/, 'an editor on no named project');
+  i.procs = async () => [shell, { pid: 14, ppid: 1, cmd: '' }];
+  i.procPlaces = async () => [{ pid: 14, exe: 'C:\\Unity\\Editor\\Unity.exe' }];
+  await kept(/pid 14/, 'an editor whose command line cannot be read');
+  i.procPlaces = async () => undefined;
+  await kept(/could not be read/, 'places that cannot be read');
+  i.procPlaces = async () => [];
+  i.procs = async () => [shell, { pid: 15, ppid: 1, cmd: `${unity} -projectPath /somewhere/else` }];
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true, 'only another project\'s editor runs');
 });
 
 test('w11563: a submodule with files in it, and a file git was told not to look at, count as unsaved', async (t) => {

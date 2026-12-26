@@ -18,6 +18,15 @@ export function openWithoutLock(project: string, cmds: string[] | undefined): st
   return cmds.some((c) => UNITY.test(c) && mentions(c, project)) ? 'a Unity process names the project' : undefined;
 }
 
+/** A Unity editor that names no project, or whose command line cannot be read, so it may have any project open; or that nothing says what runs. */
+export function editorOfNoProject(procs: { pid: number; cmd: string }[], places: { pid: number; exe?: string }[] = []): string | undefined {
+  if (!procs.length) return 'the running processes could not be read';
+  const cmd = new Map(procs.map((p) => [p.pid, p.cmd]));
+  const editors = [...procs.filter((p) => EDITOR.test(p.cmd)), ...places.filter((p) => p.exe && EDITOR.test(p.exe))];
+  const e = editors.find((p) => !NAMES_A_PROJECT.test(cmd.get(p.pid) ?? ''));
+  return e && `a Unity editor runs that names no project (pid ${e.pid})`;
+}
+
 /**
  * Whether the lock of `project` holds nothing: undefined when there is no lock, else `stale` with why. Every doubt keeps it
  * held: processes that could not be read (or read as none: a computer always runs some), a Unity process that names the

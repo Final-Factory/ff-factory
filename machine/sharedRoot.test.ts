@@ -318,3 +318,39 @@ test("w11545: a light folder where a disconnected project's worker was is taken 
   fs.writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), project: 'final-factory', pid: 1, connected: true, live: [], sessions: ['bbbbbbbb'], folders: [], resumable: [], wakes: [], owners: { bbbbbbbb: { requests: [], sandbox: 'agent7' }, cccccccc: { requests: [], sandbox: 'slot1' } } }));
   assert.deepEqual([...peerView([{ file, retired: true }]).folders], ['agent7'], 'a game sandbox is the main daemon\'s again');
 });
+
+test('w11545: neither daemon deletes a light folder the other made, with its worker stopped and no request open, forced or not', async (t) => {
+  const { root, parent, child } = pair(t);
+  const at = (id: string) => path.join(root, 'agent-work', id);
+  for (const id of ['agent1', 'agent2']) {
+    fs.mkdirSync(at(id), { recursive: true });
+    fs.writeFileSync(path.join(at(id), 'work.txt'), 'x');
+  }
+  type Wire = { onMessage(m: unknown): void; send(m: unknown): void; out(m: unknown): void; light: Record<string, unknown>; lightMade(): Set<string> };
+  const removed: string[] = [];
+  const ask = async (i: unknown, m: object) => {
+    const w = i as Wire;
+    const got: { id?: string; ok?: boolean; text?: string; error?: string }[] = [];
+    w.send = w.out = (x) => void got.push(x as (typeof got)[0]);
+    w.light.list = () => ['agent1', 'agent2'].map((id) => ({ id, path: at(id), status: 'ready' }));
+    w.light.has = () => true;
+    w.light.pathOf = at;
+    w.light.remove = async (id: string) => (removed.push(id), 'removed');
+    w.onMessage({ type: 'sandbox', id: 'q', ...m });
+    for (let n = 0; n < 500 && !got.some((x) => x.id === 'q'); n++) await new Promise((r) => setTimeout(r, 10));
+    const a = got.find((x) => x.id === 'q');
+    return `${a?.ok} ${a?.error ?? a?.text}`;
+  };
+  (child as unknown as Wire).lightMade().add('agent2');
+  child.writeSharedRootFacts();
+  parent.writeSharedRootFacts();
+  await later();
+  for (const op of ['delete', 'release']) for (const force of [false, true]) {
+    assert.match(await ask(child, { sandbox: 'agent1', op, force }), /^false .*was not made by this project/, `${op} ${force}`);
+    assert.match(await ask(parent, { sandbox: 'agent2', op, force }), /^false .*in use by another project's worker/, `${op} ${force}`);
+  }
+  assert.deepEqual(removed, []);
+  assert.ok(fs.existsSync(path.join(at('agent1'), 'work.txt')) && fs.existsSync(path.join(at('agent2'), 'work.txt')));
+  await ask(child, { sandbox: 'agent2', op: 'delete' });
+  assert.deepEqual(removed, ['agent2'], 'the control: its own folder it may delete');
+});
