@@ -48,7 +48,7 @@ function ShareForm({ m, name, busy, onSave, onCancel }: { m: ProjectComputer; na
  * portal's admin has it switched on; the server checks every change again.
  */
 export function OwnerComputers() {
-  const owner = useStore((s) => s.me?.role === 'owner');
+  const owner = useStore((s) => s.app?.me?.role === 'owner');
   const [view, setView] = useState<ProjectComputers>();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<string>();
@@ -151,8 +151,8 @@ export function OwnerComputers() {
 
 const MODES: { value: OwnerMachinesMode; label: string }[] = [
   { value: 'off', label: 'Only the admin' },
-  { value: 'own', label: "The project's owners, with their own computers" },
-  { value: 'all', label: "The project's owners, with any computer" },
+  { value: 'own', label: "Owners, their own computers" },
+  { value: 'all', label: "Owners, any computer" },
 ];
 
 /** w11546: the admin's switch for it, and whose each computer is. Only the admin's view carries the setting. */
