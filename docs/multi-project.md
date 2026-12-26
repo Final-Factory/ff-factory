@@ -819,7 +819,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   - Unassign sends `project_unassign` and asks the cell to revoke. If the cell does not answer, the unassign is still
     recorded, and the answer carries a warning.
   - **A full-profile share is let go in two steps (w11545).** The hub marks it `leaving`, keeps its credential, and sends
-    `project_unassign`. The computer starts nothing more of the project, waits until its workers' turns have ended, stops the
+    `project_unassign`. The computer starts nothing more of the project, waits until its workers' turns have ended (a job an
+    idle worker left running gets up to an hour, and a portal that is away up to 15 minutes to take their last words), stops the
     child, takes the game sandboxes back and answers `project_unassigned`; only then does the hub revoke and forget it. An
     offline computer is asked at its next hello (`project_sync` leaves the share out). Assigning it again meanwhile takes
     the mark away. The admin asking a second time, of a computer that is offline or whose program is too old to answer,

@@ -100,7 +100,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     const root = path.join(base, 'ffw');
     const appDir = path.join(root, 'daemon');
     fs.mkdirSync(appDir, { recursive: true });
-    const mockSandboxes = JSON.stringify({ sandboxes: [{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1'), status: 'ready' }] });
+    const mockSandboxes = JSON.stringify([{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1'), status: 'ready' }], null, 2);
     fs.writeFileSync(path.join(appDir, 'sandboxes.json'), mockSandboxes);
 
     const toggled: boolean[] = [];
@@ -141,7 +141,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
 
       const childDir = path.join(base, 'ff-final-factory');
       const cf = childFiles(childDir);
-      assert.equal(fs.readFileSync(path.join(cf.appDir, 'sandboxes.json'), 'utf8'), mockSandboxes);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cf.appDir, 'sandboxes.json'), 'utf8')), JSON.parse(mockSandboxes));
       const writtenCfg = JSON.parse(fs.readFileSync(cf.config, 'utf8'));
       assert.equal(writtenCfg.sharedRoot, true);
       assert.equal(writtenCfg.root, root);
@@ -152,7 +152,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
       assert.equal(sent.some((m) => m.type === 'project_rollout' && m.project === 'wingman' && m.ok === false), true);
 
       // Update child's sandboxes.json, then unassign: parent gets updated sandboxes.json back and resumes ownership
-      const updatedSb = JSON.stringify({ sandboxes: [{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1'), status: 'ready', branch: 'h4-test' }] });
+      const updatedSb = JSON.stringify([{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1'), status: 'ready', branch: 'h4-test' }], null, 2);
       const future = new Date(Date.now() + 5000);
       fs.writeFileSync(path.join(cf.appDir, 'sandboxes.json'), updatedSb);
       fs.utimesSync(path.join(cf.appDir, 'sandboxes.json'), future, future);
@@ -170,7 +170,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
       for (let i = 0; i < 200 && !sent.some((m) => m.type === 'project_unassigned'); i++) await new Promise((r) => setTimeout(r, 10));
       assert.equal(children.hasFullProfile(), false);
       assert.deepEqual(toggled, [true, false]);
-      assert.equal(fs.readFileSync(path.join(appDir, 'sandboxes.json'), 'utf8'), updatedSb);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(appDir, 'sandboxes.json'), 'utf8')), JSON.parse(updatedSb));
     } finally {
       await children.stopAll();
       fs.rmSync(base, { recursive: true, force: true });
@@ -209,7 +209,7 @@ describe('w11545: a full-profile project is disconnected', () => {
     const root = path.join(base, 'ffw');
     const appDir = path.join(root, 'daemon');
     fs.mkdirSync(appDir, { recursive: true });
-    fs.writeFileSync(path.join(appDir, 'sandboxes.json'), '{"sandboxes":[]}');
+    fs.writeFileSync(path.join(appDir, 'sandboxes.json'), '[]');
     const look = CHILDREN.HANDOVER_LOOK_MS;
     CHILDREN.HANDOVER_LOOK_MS = 10;
     const sent: { type: string; ok?: boolean }[] = [];
@@ -409,6 +409,69 @@ describe('w11545: a full-profile project is disconnected', () => {
     await r.assign();
     await r.until(() => r.o.seen.includes('child starts'));
     assert.deepEqual(r.o.seen, ['parent yields', 'child starts']);
+  });
+
+  it('its config cannot be written when the main daemon starts again: a disconnect under way still ends', async (t) => {
+    const r = rig(t);
+    const was = CHILDREN.BACKOFF_MS;
+    CHILDREN.BACKOFF_MS = 20;
+    t.after(() => void (CHILDREN.BACKOFF_MS = was));
+    const config = childFiles(path.dirname(r.childApp)).config;
+    await r.assign();
+    await r.children.unassign('final-factory');
+    await r.children.stopAll();
+    fs.rmSync(config, { force: true });
+    fs.mkdirSync(config);
+    r.o.hosts = true;
+    r.o.seen.length = 0;
+    r.sent.length = 0;
+    const again = r.make();
+    t.after(() => again.stopAll());
+    await again.start();
+    await r.waits();
+    assert.deepEqual(r.o.seen, ['parent yields'], 'a worker of it runs, so it is not given back, and it cannot start');
+    assert.equal(r.sent.filter((m) => m.type === 'project_rollout' && m.ok === false).length, 1, 'the hub is told once');
+    fs.rmdirSync(config);
+    await r.until(() => r.o.seen.includes('child starts'));
+    assert.ok(fs.statSync(config).isFile());
+    await again.unassign('final-factory');
+    r.o.hosts = false;
+    again.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
+    await r.until(() => !again.hasFullProfile());
+    assert.ok(r.sent.some((m) => m.type === 'project_unassigned'));
+  });
+
+  it('the list of sandboxes is on disk before it changes hands, either way, and an older one of the child is never read', async (t) => {
+    const r = rig(t);
+    const list = (...ids: string[]) => ids.map((id) => ({ id }));
+    const [main, its] = [r.appDir, r.childApp].map((d) => path.join(d, 'sandboxes.json')) as [string, string];
+    fs.writeFileSync(main, JSON.stringify(list('alpha', 'beta')));
+    fs.mkdirSync(r.childApp, { recursive: true });
+    for (const f of [its, `${its}.1`, `${its}.2`, `${its}.3`]) fs.writeFileSync(f, JSON.stringify(list('old')));
+    const synced: string[] = [];
+    const names = new Map<number, string>();
+    const { openSync, fsyncSync } = fs;
+    t.after(() => void Object.assign(fs, { openSync, fsyncSync }));
+    Object.assign(fs, {
+      openSync: (f: string, ...x: [string]) => {
+        const fd = openSync(f, ...x);
+        names.set(fd, String(f));
+        return fd;
+      },
+      fsyncSync: (fd: number) => {
+        synced.push(names.get(fd) ?? '');
+        fsyncSync(fd);
+      },
+    });
+    await r.assign();
+    assert.ok(synced.some((f) => f.startsWith(its)), 'synced for the child');
+    assert.deepEqual(JSON.parse(fs.readFileSync(its, 'utf8')), list('alpha', 'beta'));
+    for (const k of [1, 2, 3]) assert.ok(!fs.existsSync(`${its}.${k}`), `the older list ${k} is gone`);
+    fs.writeFileSync(its, JSON.stringify(list('alpha', 'beta', 'gamma')));
+    synced.length = 0;
+    await r.gone();
+    assert.ok(synced.some((f) => f.startsWith(main)), 'synced for the main daemon');
+    assert.deepEqual(JSON.parse(fs.readFileSync(main, 'utf8')), list('alpha', 'beta', 'gamma'));
   });
 
   it('a damaged list of children: the copy is read; with neither, the sandboxes are left alone until it can be', async (t) => {

@@ -6,6 +6,7 @@ import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts'
 import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type ChildReportReply, type MachineHolds } from './childAdmission.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
+import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
 import { addSecretValues } from '../server/secrets.ts';
 import { readSharedRootFacts, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { Turns } from '../shared/turns.ts';
@@ -385,6 +386,22 @@ interface Child {
   wait?: NodeJS.Timeout;
   waitSaid?: string;
   exited?: Promise<void>;
+  /** w11545: its config or channel could not be written at the parent's start: written before it is launched. */
+  unwritten?: boolean;
+}
+
+/**
+ * w11545: the list of game sandboxes, from one daemon's file to the other's, on disk before anything says that it changed
+ * hands: a plain copy could be read back as zeros after a power cut. False: there is no list to copy. In place, as the pool
+ * writes it (machine/sandboxes.ts save).
+ */
+function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
+  const rows = readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true });
+  // What an earlier assignment left is as old as that: never what a damaged file falls back to.
+  if (fresh) for (const file of [to, ...[1, 2, 3].map((k) => generationPath(to, k))]) fs.rmSync(file, { force: true });
+  if (!rows) return false;
+  writeJsonDurable(to, rows, { indent: 2, inPlace: true });
+  return true;
 }
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
@@ -594,18 +611,18 @@ export class ChildDaemons {
     }
     if (!this.children.size) return;
     if (this.hasFullProfile()) this.d.onFullProfileChange?.(true);
-    this.writeFences();
-    await this.ensureServer();
+    try {
+      this.writeFences();
+    } catch (e) {
+      this.d.log(`child daemons: could not write their fences: ${(e as Error).message}`);
+    }
+    await this.ensureServer().catch((e: Error) => this.d.log(`child daemons: the machine's admission could not listen: ${e.message}`));
     for (const c of this.children.values()) {
-      try {
-        this.writeConfig(c);
-        this.writeChannel(c);
-        if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
-        else this.launch(c);
-        if (c.rec.leaving) this.drain(c);
-      } catch (e) {
-        this.failRollout(c, `could not start its child daemon: ${(e as Error).message}`);
-      }
+      c.unwritten = true;
+      if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
+      else this.launchOrAgain(c);
+      // Whatever became of its start: one being unassigned is seen to its end.
+      if (c.rec.leaving) this.drain(c);
     }
   }
 
@@ -664,6 +681,7 @@ export class ChildDaemons {
       this.writeFences();
       await this.ensureServer();
       this.writeChannel(c);
+      c.unwritten = false;
       this.d.log(`child daemons: assigned to project ${project} (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''}); its root ${root}`);
       if (c.proc) {
         c.restart = true;
@@ -687,7 +705,7 @@ export class ChildDaemons {
     if (!c) return this.d.send({ type: 'project_unassigned', project });
     if (c.rec.handedOver) {
       // w11545: the sandboxes are its until nothing of it runs; only then do they come back and does it go.
-      if (c.rec.leaving) return;
+      if (c.rec.leaving) return this.drain(c);
       try {
         this.commit(c, { ...c.rec, leaving: true });
       } catch (e) {
@@ -768,9 +786,8 @@ export class ChildDaemons {
     try {
       const parentSb = path.join(this.d.appDir, 'sandboxes.json');
       const childSb = path.join(childFiles(c.root).appDir, 'sandboxes.json');
-      // Always the parent's: one left from an earlier assignment is as old as that.
-      if (fs.existsSync(parentSb)) fs.copyFileSync(parentSb, childSb);
-      else fs.rmSync(childSb, { force: true });
+      fs.mkdirSync(path.dirname(childSb), { recursive: true });
+      moveSandboxList(parentSb, childSb, true);
       const { holders: _waited, ...rec } = c.rec;
       this.commit(c, { ...rec, handedOver: true });
     } catch (e) {
@@ -823,8 +840,7 @@ export class ChildDaemons {
       this.launchOrAgain(c);
       return this.again(c, () => this.drain(c));
     }
-    const childSb = path.join(appDir, 'sandboxes.json');
-    if (fs.existsSync(childSb)) fs.copyFileSync(childSb, path.join(this.d.appDir, 'sandboxes.json'));
+    moveSandboxList(path.join(appDir, 'sandboxes.json'), path.join(this.d.appDir, 'sandboxes.json'), false);
     this.retire(project, appDir);
     this.drop(c);
     this.d.log(`child daemons: unassigned from project ${project}; its folder ${c.root} stays, and the game sandboxes are the hub's again`);
@@ -968,10 +984,16 @@ export class ChildDaemons {
       ...(this.d.reportReply ? { reportReply: (project) => this.d.reportReply!(project) } : {}),
       log: (line) => this.d.log(line),
       now: this.now,
-    }).then((s) => {
-      this.server = s;
-      this.d.log(`child daemons: the machine's admission listens at ${s.url}`);
-    });
+    }).then(
+      (s) => {
+        this.server = s;
+        this.d.log(`child daemons: the machine's admission listens at ${s.url}`);
+      },
+      (e: Error) => {
+        this.serving = undefined;
+        throw e;
+      },
+    );
     return this.serving;
   }
 
@@ -1024,10 +1046,20 @@ export class ChildDaemons {
 
   /** w11545: a start that fails at once (no log file, no more processes) is tried again as after any exit, never thrown from a timer. */
   private launchOrAgain(c: Child) {
+    if (this.stopped || c.stopping || c.proc) return;
     try {
+      if (c.unwritten) {
+        // Listened for again, for the next try.
+        if (!this.server) void this.ensureServer().catch(() => {});
+        this.writeConfig(c);
+        this.writeChannel(c);
+        c.unwritten = false;
+      }
       this.launch(c);
     } catch (e) {
-      this.d.log(`child daemons: project ${c.rec.project}'s daemon could not start: ${(e as Error).message}`);
+      const why = `could not start its child daemon: ${(e as Error).message}`;
+      if (c.failed) this.d.log(`child daemons: project ${c.rec.project}: ${why}`);
+      else this.failRollout(c, why);
       this.exited(c);
     }
   }

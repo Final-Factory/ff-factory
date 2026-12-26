@@ -1070,7 +1070,7 @@ if (!cfg.cellMode) {
         const cell = projects.cellOf(project);
         const said = cell ? await revokeCredential(cell, mid) : 'it has no cell to revoke a credential';
         projects.setMachine(project, mid, null);
-        console.log(`w11545: ${mid} has let "${project}" go, its workers' work saved: it is no longer assigned; ${said}`);
+        console.log(`w11545: ${mid} has let "${project}" go once nothing of it ran there: it is no longer assigned; ${said}`);
       })
       .catch((e) => console.warn(`w11545: ${mid} let "${project}" go but the hub could not record it: ${(e as Error).message}; it is asked again at its next hello`));
   };

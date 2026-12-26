@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Daemon } from './daemon.ts';
+import { Daemon, LEAVE_JOBS_MS, LEAVE_OUTBOX_MS } from './daemon.ts';
 import { peerView, readSharedRootFacts, SHARED_ROOT, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { AGENT_CAP_REFUSAL } from '../server/machines.ts';
 import { tmpDir } from '../server/testTmp.ts';
@@ -210,6 +210,49 @@ test('w11545: while the game sandboxes wait to change hands, no new worker is pl
   d.leavingRoot = true;
   d.fence.startGate = () => ({});
   assert.match(d.localStartRefusal({}, 'dddddddd')!, AGENT_CAP_REFUSAL);
+});
+
+test('w11545: a project being unassigned lets an idle worker\'s job end, and goes once its portal has its last words; neither holds it for ever', (t) => {
+  const { child } = pair(t);
+  const stops: [string, unknown[]][] = [];
+  const worker = (id: string, info: object) => {
+    const s = { live: true, info: { id, status: 'idle', ...info }, stop: (...a: unknown[]) => (stops.push([id, a]), (s.live = false)) };
+    return s;
+  };
+  const d = child as unknown as {
+    entries: Map<string, unknown>;
+    leaveRoot(on: boolean): void;
+    drained(): boolean;
+    nothingRuns(): boolean;
+    leavingSince: number;
+    quietSince?: number;
+    welcomed: boolean;
+    ws?: unknown;
+    outbox: string[];
+  };
+  const job = worker('job', { backgroundTasks: 1 });
+  d.entries = new Map(Object.entries({ idle: { s: worker('idle', {}) }, job: { s: job }, turn: { s: worker('turn', { status: 'running' }) } }));
+  d.leaveRoot(true);
+  d.leaveRoot(true);
+  assert.deepEqual(stops, [['idle', []]]);
+  d.leavingSince -= LEAVE_JOBS_MS;
+  d.leaveRoot(true);
+  assert.deepEqual(stops, [['idle', []], ['job', [false]]], 'not on purpose: it is told that its job ended');
+  assert.equal(d.drained(), false, 'a turn is under way');
+
+  d.nothingRuns = () => true;
+  d.outbox.push('its last report');
+  d.welcomed = false;
+  assert.equal(d.drained(), false, 'its portal has not got that');
+  d.quietSince! -= LEAVE_OUTBOX_MS;
+  assert.equal(d.drained(), true, 'a portal that stays away does not hold it');
+  d.quietSince = undefined;
+  d.welcomed = true;
+  d.ws = { readyState: 1, bufferedAmount: 0, close() {}, terminate() {}, removeAllListeners() {} };
+  assert.equal(d.drained(), false);
+  d.outbox.length = 0;
+  assert.equal(d.drained(), true);
+  d.ws = undefined;
 });
 
 test("w11545: a game sandbox that another project's worker has, or may have, is not deleted, released or renamed; none is renamed while they wait to change hands", async (t) => {

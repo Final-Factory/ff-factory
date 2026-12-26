@@ -1209,6 +1209,10 @@ const MID_TURN_STATUSES = new Set(['running', 'starting', 'waiting_permission'])
 /** How long the daemon waits for an interrupted turn to stop before it answers that it has not (w3673); tests shorten it. */
 export const INTERRUPT_WAIT = { MS: 20_000 };
 
+/** w11545: how long a project being unassigned waits for its idle workers' jobs, and for its portal to take their last words. */
+export const LEAVE_JOBS_MS = 60 * 60_000;
+export const LEAVE_OUTBOX_MS = 15 * 60_000;
+
 export class Daemon {
   private readonly cfg: DaemonConfig;
   /** The outside watchdog of the portal's host, when this machine is the watcher (machine/outsideWatch.ts). */
@@ -1691,15 +1695,46 @@ export class Daemon {
 
   /** w11545: told by its parent that the project is being unassigned here. */
   private leavingRoot = false;
-  /** w11545: idle workers are stopped (each keeps its files), a turn under way ends first; then nothing of this daemon runs. */
+  /** w11545: since when it is being unassigned, and since when nothing of it runs any more. */
+  private leavingSince = 0;
+  private quietSince?: number;
+  /**
+   * w11545: idle workers are stopped (each keeps its files), a turn under way ends first, and so does a job that an idle
+   * worker left running (a build, a test run), for up to LEAVE_JOBS_MS; one stopped after that keeps the marks by which it is
+   * told so. Then nothing of this daemon runs.
+   */
   private leaveRoot(on: boolean): void {
     if (on !== this.leavingRoot) log(on ? 'shared root: this project is being unassigned here: no worker starts, and each stops once its turn ends' : 'shared root: this project is assigned here again');
+    if (on && !this.leavingRoot) this.leavingSince = Date.now();
     this.leavingRoot = on;
-    if (!on) return;
+    if (!on) return void (this.quietSince = undefined);
     const timed = new Set(this.timed?.active() ?? []);
-    for (const [id, e] of this.entries) if (e.s.live && !isMidTurn(e.s.info) && !timed.has(id)) e.s.stop();
+    const jobsOver = Date.now() - this.leavingSince >= LEAVE_JOBS_MS;
+    for (const [id, e] of this.entries) {
+      if (!e.s.live || isMidTurn(e.s.info) || timed.has(id)) continue;
+      if (!e.s.info.backgroundTasks) e.s.stop();
+      else if (jobsOver) {
+        log(`shared root: worker ${id} is stopped with a job of it still running: this project has been leaving for ${Math.round(LEAVE_JOBS_MS / 60_000)} min`);
+        e.s.stop(false);
+      }
+    }
   }
+  /**
+   * w11545: nothing of it runs, and its portal has what its workers said last: what waits for a link goes with this process.
+   * A portal that stays away holds it for LEAVE_OUTBOX_MS at most.
+   */
   private drained(): boolean {
+    if (!this.nothingRuns()) {
+      this.quietSince = undefined;
+      return false;
+    }
+    this.quietSince ??= Date.now();
+    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) return true;
+    if (Date.now() - this.quietSince < LEAVE_OUTBOX_MS) return false;
+    log(`shared root: this project's portal has been away for ${Math.round(LEAVE_OUTBOX_MS / 60_000)} min: it leaves with ${this.outbox.length} messages not delivered`);
+    return true;
+  }
+  private nothingRuns(): boolean {
     return (
       ![...this.entries.keys()].some((id) => this.sessionLiveOwn(id)) &&
       ![...this.hostSessions.values()].some((h) => h.live) &&
