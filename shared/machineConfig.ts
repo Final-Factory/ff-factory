@@ -392,7 +392,7 @@ export function writersWords(writers: string, how = ''): string {
  */
 export const FENCE_DAEMON_KEYS: readonly string[] = ['workerIntegrity', 'workerFence', 'writeLock'];
 /** w11548: the rules for the projects connected to a computer, a fence too: a person sets them in daemon.json, and the write-back records them. */
-export const CHILD_RULE_KEYS: readonly string[] = ['childFenceMode', 'childGithubMode'];
+export const CHILD_RULE_KEYS: readonly string[] = ['childFenceMode', 'childGithubMode', 'closedCloneRepos'];
 
 export function workerFenceOf(platform: NodeJS.Platform): { key: string; want: unknown } {
   if (platform === 'win32') return { key: 'workerIntegrity', want: 'low' };

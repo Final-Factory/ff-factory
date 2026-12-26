@@ -91,6 +91,7 @@ export async function ownRepo(own: OwnPush, git: OwnPush['git'], scratch: string
   if (edges.length > EDGES_MAX) throw new Error(`the commits origin lacks hang on ${edges.length} others`);
 
   const repo = path.join(own.dir, 'push.git');
+  // Its HEAD names no commit, and must not: git-lfs would take the server it sends to from that commit's .lfsconfig, which a run wrote.
   ran('git init', await own.git(['init', '--bare', '-q', ...(tips[0]!.length === 64 ? ['--object-format=sha256'] : []), repo], own.dir));
   if (fs.existsSync(path.join(repo, 'reftable'))) throw new Error('git init made a repository without loose refs, which the rescue writes');
   const env = { ...NO_GIT_REWRITES, GIT_DIR: repo };

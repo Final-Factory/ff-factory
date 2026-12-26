@@ -898,6 +898,10 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
       !('url' in found) ? found
       : d.own && !d.own.mayPush(found.url) ? { error: `not pushed: its origin ${short(found.url).slice(0, 120)} is not in closedCloneRepos of this computer's daemon.json, the repositories a rescue may push to where runs are fenced` }
       : await privateOnly(d, found);
+    if (d.own && 'error' in remote) {
+      out.rescue!.error = remote.error;
+      return out;
+    }
     // The LFS objects of every tip origin lacks, for the push's pre-push and, if it goes to a bundle, for its archive (M-1).
     const lfsSources = [path.join(pin.commonDir, 'lfs', 'objects'), ...(t.stores ?? d.objectStores ?? []).map((o) => path.join(path.dirname(o), 'lfs', 'objects'))];
     const ownGit = d.own && 'url' in remote ? await ownRepo(d.own, d.git, repo, pin.commonDir, [...new Set(tips.map((x) => x.sha))], pinnedConfig(), d.deadline ?? Date.now() + RESCUE_BUDGET_MS) : undefined;
@@ -911,7 +915,7 @@ export async function rescueCheckout(d: MoveRescueDeps, t: RescueTarget): Promis
     // All at once, or each by itself (ownPush.ts: git cannot always settle with origin what it has for several branches). One that
     // lands before another fails is pushed again by the next pass, under the same name.
     const pushOwn = async (r: { url: string; args: string[] }): Promise<GitRan> => {
-      const run = (args: string[]) => d.own!.git([...pinnedConfig(fromLfs), '-c', 'push.negotiate=true', '-c', 'push.recurseSubmodules=no', '-c', 'pack.threads=1', ...r.args, '-c', `remote.origin.url=${r.url}`, ...args], from, { ...NO_GIT_REWRITES, ...NO_PROMPT, ...d.pushEnv, GIT_DIR: from });
+      const run = (args: string[]) => d.own!.git([...pinnedConfig(fromLfs), '-c', 'push.negotiate=true', '-c', 'push.recurseSubmodules=no', '-c', 'pack.threads=1', '-c', 'pack.windowMemory=256m', ...r.args, '-c', `remote.origin.url=${r.url}`, ...args], from, { ...NO_GIT_REWRITES, ...NO_PROMPT, ...d.pushEnv, GIT_DIR: from });
       let ran = await run(pushArgs);
       if (ran.code === 0 || tips.length === 1 || permanentRefusal(ran.err)) return ran;
       for (const x of tips) {

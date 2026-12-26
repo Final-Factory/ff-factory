@@ -316,7 +316,8 @@ attachment is written, always hold. The table is what `on` gives:
       has; if origin has lost one that the clone counts on, the push fails and the clone stays. No bundle is made in its place.
     - *Where they may go:* only to a private repository named in `closedCloneRepos` of `daemon.json` (`["owner/name"]`, none by
       default). The clone's own config says where its origin is, so a run could otherwise name any repository the computer's login
-      can write. And only while the daemon has that login: with `childGithubMode` `on` it has none, cannot tell that a repository is
+      can write. The list is the computer's, set by hand in its `daemon.json`, and holds for every project there: a run of one
+      project can have its commits pushed to another's listed repository, on a `rescue/` branch. And only while the daemon has that login: with `childGithubMode` `on` it has none, cannot tell that a repository is
       private, and pushes nothing. A clone that is not pushed stays until the packing takes its folder.
     - *What stays open:* a run that began before the read rules were on, or one after they were turned off, can read the archives
       (on macOS and Linux; on Windows the rule is on the folder). Archives made before, in `<root>/backups/closed-temp`, are not moved.
