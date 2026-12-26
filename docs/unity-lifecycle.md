@@ -158,7 +158,7 @@ it is (below). Tests: `server/unitySlots.test.ts` (`callerGone`, a real wrapper 
 `run_in_background`), and a run's time in the slot queue counts toward it: on LothDesktop, 2026-11-17, w4488's player
 build queued 1 h 50 min and its task was killed 10 min into the build (r290). `run --detach` starts the same `run` as a
 process of its own (`detached`: its own session and process group, so a kill of the task's group misses it, and no caller
-watch), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
+watch: a keeper process, w11619, is its parent until it ends), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
 The job writes `job-<id>.json` (pid, label, log, session) and, when it ends, `job-<id>.exit.json` (the command's exit
 code) in `<TMPDIR>/unity-slot-jobs` when `TMPDIR` is the agent's own `ffa-<session>` temp folder (w5616: a folder its slot
 owns), else in `jobs/` of the slot mailbox. `unity-slot wait <id>` looks in the session's folder first, then in `jobs/`
@@ -168,6 +168,13 @@ The job keeps the worker's environment (`FF_SESSION_ID`), so `ff-leftovers end` 
 process of the worker's; a bench ticket it holds still wants the worker busy (a background `wait`, or a turn: w3715).
 Test: `server/unitySlots.test.ts` ("w4740: run --detach survives its task being killed while it queues": a real queue,
 the task's process group SIGKILLed, then `wait` returns the command's output and exit code twice).
+
+**The keeper** (w11619): `run --detach` and `acquire` start `unity-slot __keep ...`, detached, which starts the real job and
+waits for it. On Windows node ends every child it did not start `detached` when it exits (libuv's kill-on-close job object;
+`unref()` does not change that), and a `detached` child has no console, so what it starts leaks `OpenConsole.exe` (w11317).
+From w11317's fix (#2722, 2026-12-25) to w11619 each detached run on Windows died with the call that started it. The keeper
+is also the live owner the build reaper looks for. Test: `machine/w11619UnitySlotCli.test.ts`, on all three OSes.
+`--help` or `-h` anywhere before the `--`, on any subcommand, prints the usage and takes no slot.
 
 **The queue** (`assess`):
 

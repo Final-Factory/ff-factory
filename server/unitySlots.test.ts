@@ -16,7 +16,6 @@ import {
   jobFile,
   countsLine,
   denyFile,
-  detachedSpawnOpts,
   gamePlayers,
   grantFile,
   isUnityBinary,
@@ -853,13 +852,7 @@ test('w6414: a grant hook that throws or would refuse changes nothing: the grant
   }
 });
 
-test('w11317: detachedSpawnOpts omits detached on win32 (CREATE_NO_WINDOW instead of DETACHED_PROCESS) and keeps it on POSIX', () => {
-  assert.deepEqual(detachedSpawnOpts('win32'), { windowsHide: true });
-  assert.deepEqual(detachedSpawnOpts('linux'), { detached: true, windowsHide: true });
-  assert.deepEqual(detachedSpawnOpts('darwin'), { detached: true, windowsHide: true });
-});
-
-test('w11317: run --detach + wait completes cleanly with detachedSpawnOpts (real processes)', { timeout: 30_000 }, async (t) => {
+test('w11317: run --detach + wait completes cleanly (real processes)', { timeout: 30_000 }, async (t) => {
   const dir = tmpDir('ff-slots-w11317-', t);
   const own = path.join(dir, 'temp', 'ffa-11317000');
   fs.mkdirSync(own, { recursive: true });
