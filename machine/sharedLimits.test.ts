@@ -81,6 +81,14 @@ async function look(d: Side): Promise<void> {
   d.writeSharedRootFacts();
 }
 
+/** A batch build of no sandbox, as this system lists it. */
+function unity(): Proc {
+  const exe = { win32: 'C:\\Unity\\Editor\\Unity.exe', darwin: '/Applications/Unity/Unity.app/Contents/MacOS/Unity' }[process.platform as string] ?? '/opt/unity/Editor/Unity';
+  const p: Proc = { pid: 900_001, ppid: 1, name: process.platform === 'win32' ? 'Unity.exe' : 'Unity', cmd: `${exe} -batchmode -projectPath /elsewhere` } as Proc;
+  assert.equal(unityProcesses([p], process.platform as 'linux').length, 1);
+  return p;
+}
+
 const build = (session: string): QuietBuild => ({ session, compiling: true, heldGB: 0 }) as QuietBuild;
 
 /** Who the main daemon makes wait of a build that began after its turn did. */
@@ -115,7 +123,7 @@ test('no build waits for a start of the project that has waited less, or that it
 for (const [who, other] of [['project', 'main'], ['main', 'project']] as const)
   test(`the ${other} daemon counts a slot the ${who} one granted before its Unity shows (w11584)`, async (t) => {
     const pc = computer(t);
-    pc.procs.push({ pid: 900_001, ppid: 1, name: 'Unity', cmd: '/Applications/Unity/Hub/Editor/6000.3.11f1/Unity.app/Contents/MacOS/Unity -batchmode -projectPath /elsewhere' } as Proc);
+    pc.procs.push(unity());
     assert.equal(await pc[other].slots.startRefusal('sandbox:slot9'), undefined, 'one of two in use: it fits');
     ask(pc[who], 'a1', 'slot1', 0);
     await look(pc[who]);
