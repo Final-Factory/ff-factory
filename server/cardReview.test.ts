@@ -1160,6 +1160,8 @@ test('w11569: which of several open questions words are about', () => {
   const gpu = q(true, 'May I rent a second GPU machine for the test runs, about $40 a month?', 'Yes', 'No');
   const fix = q(false, 'Which one do I fix first?', 'The save menu', 'The belt tool');
   const copies = q(true, 'Delete the old copies?', 'Delete them', 'Keep them');
+  const logs = q(true, 'Delete the noisy log lines from the belt test?', 'Yes', 'No');
+  const go = q(true, 'Release the new version to all players today?', 'Go ahead', 'Wait');
   // The card shown is the first one.
   for (const [text, cards, want] of [
     // About the one shown, or about nothing open: never the one behind that only a person decides.
@@ -1193,10 +1195,43 @@ test('w11569: which of several open questions words are about', () => {
     ['Yes', [mac, lane], 0],
     // For another one, or for either.
     ['Yes, delete them', [map, mac], undefined],
-    ['Keep them', [mac, copies], 1],
+    ['Keep them', [mac, copies], 0],
+    ['Delete them', [map, copies], 1],
+    ['Delete them', [logs, copies], undefined],
+    ['Go ahead', [fix, go], 0],
+    // Shown, but about something else: a new version, old players, a second machine.
+    ['Yes, new players always start there.', [release, start], undefined],
+    ['Yes, old players know that one.', [mac, start], 'note'],
+    ['Yes, run that test on the second machine.', [gpu, map], undefined],
+    ['No, I still need those', [mac, map], 0],
+    ['No, too expensive', [gpu, map], 0],
     ['Yes, delete the old player saves.', [pc, mac], undefined],
-    ['Yes, that will help us a lot this week.', [mac, map], undefined],
-  ] as const) assert.equal(whichAsked(text, cards, 0)?.at, want, text);
+    // A yes with words of its own counts only when the note names the same card.
+    ['Yes, that will help us a lot this week.', [mac, map], 'note'],
+    ['Yes, but back them up first', [mac, map], 'note'],
+    ['Yes, the new version works for me.', [release, start], 'note'],
+  ] as const) {
+    const got = whichAsked(text, cards, 0);
+    assert.equal(got?.unsure ? 'note' : got?.at, want, text);
+  }
+});
+
+test('w11569: a message answers one question: a second note on it leaves the other open', async (t) => {
+  const { x, note, open } = await both(t, false, SAVES, MAP);
+  await sayer(x)('Yes, cover the asteroid map too.');
+  assert.match((await note('Yes, cover the asteroid map too.')).text, /answers the \[needs you\] question/);
+  assert.match((await note('Ben wants the asteroid map in the belt test; add it to the test notes as well.')).text, /answered another question on w1 already/);
+  assert.match((await note('Yes, delete the old saves', { words: 'Yes, cover the asteroid map too.' })).text, /answered another question on w1 already/);
+  assert.deepEqual(open(), ['saves']);
+});
+
+test('w11569: words cut out of a sentence count as the whole of it', async (t) => {
+  const { x, note, open } = await both(t, false, MAP, SAVES);
+  await sayer(x)('Go ahead and cover the asteroid map too.');
+  await note('Yes, delete the old player saves', { words: 'Go ahead' });
+  assert.deepEqual(open(), ['asteroid', 'saves']);
+  assert.match((await note('Go ahead', { words: 'Go ahead' })).text, /answers the \[needs you\] question/);
+  assert.deepEqual(open(), ['saves']);
 });
 
 test('w11569: one message that answers two cards puts each part on its own', async (t) => {

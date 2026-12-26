@@ -359,6 +359,12 @@ export function wholeSentences(words: string, text: string): boolean {
   return q.length > 0 && t.some((_, i) => q.every((x, j) => t[i + j] === x));
 }
 
+/** The whole sentences of `text` that `words` were cut from: "Go ahead" of "Go ahead and start the tutorial" is about the tutorial. */
+export function sentenceOf(words: string, text: string): string {
+  const q = flat(words).replace(/^["'\s]+|["'\s.,;:!?]+$/g, '');
+  return (q && text.split(/(?<=[.!?]["'”’)]?)\s+|\n+/).find((s) => flat(s).includes(q))) || words;
+}
+
 /** Whether what a person said is about every one of these questions: it shares their content words (one is enough only when they have one). */
 export function sameSubject(quote: string, asks: readonly { question: string; options?: readonly { label: string }[] }[]): boolean {
   const said = settleStems(quote);
@@ -389,34 +395,47 @@ export function quotedCard(text: string, cards: readonly OpenCard[]): number | u
 
 /**
  * Which of several open cards a typed text answers (w11569), `front` being the place of the one shown (-1: none they had). The shown
- * one is what a reply is to, unless the text names another; `named` says it names the card, `sure` that no reading of it can differ.
+ * one is what a reply is to, unless the text names another; `named` says it names the card, `sure` that no reading of it can differ,
+ * `unsure` that it counts only when the orchestrator's note names the same card.
  * A card only a person decides is never picked from behind on some words in common ("new players always start there" is no yes to
  * releasing the new version to players): only by its question quoted, its answer word for word, or a text that says three or more of
  * its words and nothing else, none of them the shown one's when that is not one only a person decides. Undefined: not clear, so it answers none.
  */
-export function whichAsked(text: string, cards: readonly OpenCard[], front: number): { at: number; named: boolean; sure?: boolean } | undefined {
+export function whichAsked(text: string, cards: readonly OpenCard[], front: number): { at: number; named: boolean; sure?: boolean; unsure?: boolean } | undefined {
   const quoted = quotedCard(text, cards);
   if (quoted !== undefined) return { at: quoted, named: true, sure: true };
   const shown = cards[front];
   const mine = telling(text);
   const picked = cards.flatMap((c, i) => (c.asks.some((a) => a.options?.some((o) => bare(o.label) === bare(text))) ? [i] : []));
-  // An answer only one of them has, word for word. A yes or a no is to the one shown, whichever offers it.
-  if (picked.length === 1 && !/^(yes|no|ok|okay)$/.test(bare(text))) return { at: picked[0]!, named: true, sure: true };
-  if (plainReply(text) || !mine.size) return shown && (plainReply(text) || (startsAsReply(text) && !shown.kept)) ? { at: front, named: false } : undefined;
-  if (picked.includes(front)) return { at: front, named: false };
   const words = cards.map((c) => telling(c.asks.flatMap((a) => [a.question, ...(a.options ?? []).map((o) => o.label)]).join('\n')));
   const shared = words.map((q) => [...mine].filter((x) => q.has(x)).length);
   const here = shown ? shared[front]! : 0;
+  // An answer only one of them has, word for word. One that fits the card shown too ("Yes", "Go ahead", "Delete them") is to that one.
+  if (picked.length === 1 && (picked[0] === front || !shown || (!plainReply(text) && here < mine.size))) return { at: picked[0]!, named: true, sure: true };
+  if (plainReply(text) || !mine.size) return shown && (plainReply(text) || (startsAsReply(text) && !shown.kept)) ? { at: front, named: false } : undefined;
+  if (picked.includes(front)) return { at: front, named: false };
   // Those whose words it says and nothing else: "Yes, delete them", "The asteroid one".
   const all = cards.flatMap((_, i) => (shared[i] === mine.size ? [i] : []));
-  if (all.includes(front)) return all.length === 1 ? { at: front, named: true } : shown!.kept || all.some((i) => cards[i]!.kept) ? undefined : { at: front, named: false };
+  if (shown?.kept) {
+    // One only a person decides takes more than some words in common, shown or not: what it asks to do ("delete", "release"), nothing
+    // but its words while no other card has any of them, or a no.
+    const others = Math.max(0, ...shared.filter((_, i) => i !== front));
+    const act = shown.asks.some((a) => mine.has([...telling(a.question)][0] ?? ''));
+    const no = /^\W*(no|nope)\b/i.test(plain(text));
+    if (here > others && (act || no)) return { at: front, named: true };
+    if (!others && (no || here === mine.size)) return { at: front, named: here > 0 };
+    // A yes with words no card has: theirs only when the orchestrator reads it so too.
+    if (!others && startsAsReply(text)) return { at: front, named: false, unsure: true };
+  }
+  if (all.includes(front)) return shown!.kept ? undefined : all.length === 1 ? { at: front, named: true } : all.some((i) => cards[i]!.kept) ? undefined : { at: front, named: false };
   if (all.length) return all.length === 1 && (!cards[all[0]!]!.kept || (mine.size >= 3 && (!here || shown!.kept))) ? { at: all[0]!, named: true } : undefined;
   // Others have words of their own in them: a card behind only when it has more of them than the shown one.
   const more = cards.flatMap((_, i) => (i !== front && shared[i]! >= 2 && shared[i]! > here ? [i] : []));
   if (more.length) return more.length === 1 && !cards[more[0]!]!.kept ? { at: more[0]!, named: true } : undefined;
   if (!shown) return undefined;
+  if (shown.kept) return undefined;
   if (here >= 2) return { at: front, named: true };
-  return !shown.kept && (here || startsAsReply(text)) ? { at: front, named: false } : undefined;
+  return (here || startsAsReply(text)) ? { at: front, named: false } : undefined;
 }
 
 /** Whether a message begins as an answer to what was just shown: yes, no, or as you say. */

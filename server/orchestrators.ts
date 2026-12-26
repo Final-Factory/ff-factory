@@ -118,7 +118,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, quotedCard, sameCardText, sameSubject, sharesSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
+import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, quotedCard, sentenceOf, sameCardText, sameSubject, sharesSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
 import { allCards, approvalKey, cardReviewMode, copiesOf, flagHeld, flagKey, holding, openCards, questionKey, sameWait, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -1377,12 +1377,15 @@ export class Orchestrators {
     return cards.length || since === undefined ? cards : [{ since, asks: askedOn(w) }];
   }
 
+  /** Which card a person's message answered, and with what (w11569), by request and the message's time: the last 500. */
+  private readonly answeredWith = new Map<string, { key: string; said: string }[]>();
+
   /**
    * Which open question of `w` a person's messages answer (w11569). A click says so itself, and is the answer whatever the note
    * makes of it. Typed words go to the one question they had by then; of several, to the one their words, else the note, are
    * about, and a bare "yes" to the one shown. Undefined `on`: none, or it is not clear which, and `why` says what to do.
    */
-  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean } {
+  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean; spent?: () => void } {
     const open = this.openFor(w);
     const had = (o: OpenFor, at: string) => (earlier ? o.since < Date.parse(at) : o.since <= Date.parse(at));
     const said = heard.map((m) => ({ ...m, raw: m.text, text: personPart(m.text).trim(), click: clicked(personPart(m.text)) }));
@@ -1414,19 +1417,36 @@ export class Orchestrators {
     const msgs = quoted.length ? quoted : typed;
     const seen = open.filter((o) => msgs.some((m) => had(o, m.at)));
     if (!seen.length) return { stale: true };
-    if (seen.length === 1) return { on: seen[0]! };
+    // One message answers one question, unless a sentence of it is given for each: a second note on "Yes, cover the map too" is no
+    // answer to the question left over.
+    const keyOf = (o: OpenFor) => o.r?.key ?? '';
+    const at = (m: { at: string }) => `${w.id} ${m.at}`;
+    const before = msgs.flatMap((m) => this.answeredWith.get(at(m)) ?? []);
+    const whole = msgs.map((m) => m.text).join('\n');
+    const quote = quoted.length ? words! : before.length ? msgs.map((m) => m.text).find((x) => wholeSentences(note, x)) && note : undefined;
+    // The sentences quoted say which, never the rest of the message: "Yes to the map. Keep the old saves." is two answers.
+    const theirs = quote ? sentenceOf(quote, whole) : whole;
+    const spent = (o: OpenFor) => () => {
+      for (const m of msgs) this.answeredWith.set(at(m), [...(this.answeredWith.get(at(m)) ?? []), { key: keyOf(o), said: flat(theirs) }]);
+      for (const k of [...this.answeredWith.keys()].slice(0, -500)) this.answeredWith.delete(k);
+    };
+    const pick = (o: OpenFor) => ({ on: o, spent: spent(o) });
+    // A card of several questions takes a note for each.
+    const partly = seen.find((o) => before.some((b) => b.key === keyOf(o)));
+    if (partly) return pick(partly);
+    if (before.some((b) => b.said === flat(theirs) || !quote)) return { why: `${who}'s message answered another question on ${w.id} already, so this note does not answer the one left open (if another sentence of it does, quote that one in words)` };
+    if (seen.length === 1 && !before.length) return pick(seen[0]!);
     const cards = seen.map((o) => ({ asks: o.asks, kept: gatedOn(o.r ? { ...w, needsYou: o.r } : w) }));
     const front = seen.findIndex((o) => !o.r || o.r === w.needsYou);
-    // The words quoted say which, never the rest of the message: "Yes to the map. Keep the old saves." is two answers.
-    const theirs = quoted.length ? words! : msgs.map((m) => m.text).join('\n');
     // A reply that quotes the card it is under says which by that quote.
     const under = quotedCard(msgs.map((m) => m.raw).join('\n'), cards);
-    if (under !== undefined) return { on: seen[under]! };
+    if (under !== undefined && !before.length) return pick(seen[under]!);
     const named = whichAsked(theirs, cards, front);
     // The note is an orchestrator's reading: another card named there makes it unclear, and alone it never picks one only they decide.
     const read = whichAsked(note, cards, front);
-    if (named && (named.sure || !read?.named || read.at === named.at)) return { on: seen[named.at]! };
-    if (!named && read?.named && !cards[read.at]!.kept) return { on: seen[read.at]! };
+    const agreed = read?.named && read.at === named?.at;
+    if (named && (named.sure || agreed || (!read?.named && !named.unsure)) && (named.named || !before.length)) return pick(seen[named.at]!);
+    if (!named && read?.named && !cards[read.at]!.kept && !before.length) return pick(seen[read.at]!);
     return { why: `${w.id} has ${seen.length} open questions (${seen.map((o) => `"${clip(o.asks.map((a) => a.question).join(' / ').replace(/\s+/g, ' '), 100)}"`).join('; ')}) and it is not clear which this answers, so it answers none and no worker was told: if their words do answer one, give a note for each and quote in words the sentence that names it, else ask them which; anything else a worker should know goes with message_agent` };
   }
 
@@ -4666,6 +4686,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         if (from && !gatedOn(w) && !noAnswer(from, askedOn(w)) && sameSubject(input.words!, askedOn(w))) note = from;
         else refuse(`${askedSince(w) === Infinity ? 'a question on it is still being checked and' : 'the question on it came after their message:'} ${owner.displayName} has not seen it, so this note does not answer it (if they did, quote their own whole sentences about it in words)`);
       }
+      if (mine.own) to.spent?.();
     }
     this.markAsked(w, mine);
     if (needsLine) what.push(needsLine);
