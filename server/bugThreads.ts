@@ -43,8 +43,6 @@ export interface RawThread {
   message_count?: number;
   last_message_id?: string | null;
   thread_metadata?: { archived?: boolean; archive_timestamp?: string };
-  /** A bot opened it (FFBox says so; from Discord the owner_id is compared with the bot's id). */
-  by_bot?: boolean;
 }
 
 /**
@@ -631,17 +629,20 @@ export class BugThreadWatch {
     const convs = this.d.conversations?.() ?? [];
     const dc = this.d.discord!;
     const named = namedThreads(this.d.store.work.values());
-    const rows: ThreadRow[] = threads
-      .filter((t) => !(t.by_bot || (dc.botId && t.owner_id === dc.botId)))
-      .map((t) => ({
-        threadId: t.id,
-        channel: t.channel,
-        title: clip((t.name ?? 'Untitled').replace(/\s+/g, ' ').trim(), 100),
-        ...(dc.guildId ? { url: `https://discord.com/channels/${dc.guildId}/${t.id}` } : {}),
-        createdAt: new Date(timeOf(t.id)).toISOString(),
-        lastAt: new Date(timeOf(t.last_message_id && /^\d+$/.test(t.last_message_id) ? t.last_message_id : t.id)).toISOString(),
-        owner: ownerOfThread(t.id, this.d.store.work.values(), prs ?? [], convs, named),
-      }));
+    // Only our own bot's threads are nobody's report. Another bot's is a player's: the in-game reporter posts every
+    // report through its "Bug Bot" webhook, and leaving those out hid each crash sent from the game (w11574).
+    const reports = threads.filter((t) => !(dc.botId && t.owner_id === dc.botId));
+    const ownBot = threads.length - reports.length;
+    let unread = 0;
+    const rows: ThreadRow[] = reports.map((t) => ({
+      threadId: t.id,
+      channel: t.channel,
+      title: clip((t.name ?? 'Untitled').replace(/\s+/g, ' ').trim(), 100),
+      ...(dc.guildId ? { url: `https://discord.com/channels/${dc.guildId}/${t.id}` } : {}),
+      createdAt: new Date(timeOf(t.id)).toISOString(),
+      lastAt: new Date(timeOf(t.last_message_id && /^\d+$/.test(t.last_message_id) ? t.last_message_id : t.id)).toISOString(),
+      owner: ownerOfThread(t.id, this.d.store.work.values(), prs ?? [], convs, named),
+    }));
     const unowned = rows.filter((r) => !r.owner);
     if (prs && s.coverage.file) {
       const now = this.now();
@@ -667,6 +668,7 @@ export class BugThreadWatch {
           }
           // the title still makes a report
           read = false;
+          unread++;
         }
         const r = parseBugThread(t, starter, { guildId: dc.guildId, channel: `#${t.channel.replace(/_/g, '-')}` });
         const stop = gameStop(r);
@@ -713,13 +715,14 @@ export class BugThreadWatch {
         }
       }
     }
+    if (unread) notes.push(`${unread} opening post(s) could not be read: judged by the title alone, read again next pass`);
     // Filed threads drop out of the record once they leave the window (a thread back in it is checked afresh).
     const live = new Set(threads.map((t) => t.id));
     for (const kept of [this.data.covFiled, this.data.covLeft]) for (const id of Object.keys(kept)) if (!live.has(id)) delete kept[id];
     const result: CoverageResult = { at: new Date(this.now()).toISOString(), since: new Date(since).toISOString(), threads: rows.length, owned: rows.length - unowned.length, unowned, notes };
     this.data.coverage = result;
     this.data.coverageAt = this.now();
-    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned, ${unowned.filter((u) => u.filed).length} filed, ${unowned.filter((u) => u.left).length} left for lothsahn${unowned.some((u) => u.ffbox) ? `, ${unowned.filter((u) => u.ffbox).length} with FFBox now` : ''}${notes.length ? ` (${notes.join('; ')})` : ''}`);
+    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned, ${unowned.filter((u) => u.filed).length} filed, ${unowned.filter((u) => u.left).length} left for lothsahn${unowned.some((u) => u.ffbox) ? `, ${unowned.filter((u) => u.ffbox).length} with FFBox now` : ''}${ownBot ? `, ${ownBot} more opened by our own bot and left out` : ''}${notes.length ? ` (${notes.join('; ')})` : ''}`);
     for (const u of unowned) this.log(`bug threads: unowned: ${u.channel} ${u.threadId} "${u.title}" (opened ${u.createdAt.slice(0, 10)}, last ${u.lastAt.slice(0, 16)}Z)${u.filed ? `: filed as ${u.filed}` : u.left ? ': no crash, hang or desync in its report, left for lothsahn' : u.ffbox ? `: FFBox conversation ${u.ffbox} is working on it, looked at again next pass` : ''}`);
     return result;
   }

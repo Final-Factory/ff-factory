@@ -276,8 +276,8 @@ attachment is written, always hold. The table is what `on` gives:
   - *A full-profile child, a parent daemon, and a light child whose fence rule only warns* still run `git` outside the fence.
     `server/safeGit.ts` puts aside the programs a clone's config names, but one written between that look and the call runs as
     the daemon.
-  - *What the daemon reads in a run's folder* goes through no fence. A link can show the daemon another file of the computer's
-    user. What it changes there is fenced.
+  - *What the daemon reads in a run's folder* goes through no fence, but for the two clean-ups below that keep or send what they
+    read (w11561). A link can show the daemon another file of the computer's user. What it changes there is fenced.
   - *Programs and worker threads.* The guard below covers the daemon's and the agent hosts' own file calls, and those of their
     two check threads, which get the fence with each piece of work. A program they start, or another thread of theirs, that
     writes in a run's folder is outside it. The known ones are fenced, or off in a light child. A new program has to be
@@ -305,9 +305,23 @@ attachment is written, always hold. The table is what `on` gives:
   - *Why not open folder handles:* Node can work from one only on Linux (`/proc/self/fd`), not on macOS or Windows.
   - *What it costs:* on Linux about 85 ms a `git` call (measured on biscuit, 40 calls: 86 ms against 1 ms), and a call that looks
     at the config first pays it twice. A file call pays the start of the small node only when none is up.
-  - *What a light child does without:* the rescue of commits from closed clones, whose `git` writes in the daemon's own folder
-    (the clone stays where it is), the packing of closed temp folders, whose archive every run can read and is made outside
-    the fence (the folder stays), setting closed test repositories aside, FFU slots and their ports, per-sandbox copies of the
+  - *The two clean-ups that save work first* (w11561), the rescue of commits from closed clones and the packing of closed temp
+    folders, read the closed worker's folder inside the fence too, so a link swapped in while they work shows them no more than a
+    run could read itself. What they read comes out through a pipe:
+    - *The archive* of a temp folder is written by the daemon to `<root>/tmp-daemon/closed-temp`, which no run can read. This
+      needs the read rules on and proven on the computer (`readFence` in `daemon.json`); without them the folder stays, and the log
+      says so once.
+    - *The commits* go as a `git` pack into a repository of the daemon's own that no run can write (`machine/ownPush.ts`). It has
+      no config, hook or link of the clone's, and only the push from there has the GitHub token. It asks origin which commits it
+      has; if origin has lost one that the clone counts on, the push fails and the clone stays. No bundle is made in its place.
+    - *Where they may go:* only to a private repository named in `closedCloneRepos` of `daemon.json` (`["owner/name"]`, none by
+      default). The clone's own config says where its origin is, so a run could otherwise name any repository the computer's login
+      can write. The list is the computer's, set by hand in its `daemon.json`, and holds for every project there: a run of one
+      project can have its commits pushed to another's listed repository, on a `rescue/` branch. And only while the daemon has that login: with `childGithubMode` `on` it has none, cannot tell that a repository is
+      private, and pushes nothing. A clone that is not pushed stays until the packing takes its folder.
+    - *What stays open:* a run that began before the read rules were on, or one after they were turned off, can read the archives
+      (on macOS and Linux; on Windows the rule is on the folder). Archives made before, in `<root>/backups/closed-temp`, are not moved.
+  - *What a light child does without:* setting closed test repositories aside, FFU slots and their ports, per-sandbox copies of the
     tool caches, a cargo cache filled from the user's own, the Unity bridge, packed game players and timed runs.
 - **Linux before 7.1** (Landlock ABI 9). Landlock there cannot keep a run from the user's `systemd` socket, which starts
   programs outside the fence. With `childFenceMode` `on`, a light child on such a kernel starts no run and no `git`, and says
@@ -749,8 +763,13 @@ Final Factory's cell, or the one portal of an install that has no such cell (`ow
 portal beside that cell, another project's cell and another project's own portal do not poll them. Polling was not harmless:
 the trunk watch acts on what it reads, so two portals would each have filed a red trunk's fix.
 
-**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good fetch for an hour,
-and once when it fetches again (`BaseFetchAlert`, server/baseRefresh.ts; kept in `<dataDir>/base-fetch.json`).
+**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good refresh for an hour
+(the fetch failed, or HEAD could not move), and once when it works again (`BaseFetchAlert`, server/baseRefresh.ts; kept in
+`<dataDir>/base-fetch.json`). A cell whose clone is its own (`base/` beside its `data/`) does not stop at modified files:
+it keeps them, staged and not, as a commit under `refs/ff-saved/<time>-<commit>` in that clone, logs the ref, puts them
+back and moves HEAD. `git -C <base> show <ref>` reads one; nothing deletes them. Anywhere else modified files hold HEAD, since
+a person may be working there. Final Factory's cell needed it: the move copied the clone with `fs.cpSync`, which makes
+relative links absolute, so git read `AGENTS.md` as modified and HEAD never moved. The move now copies links as they are.
 
 One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
 that none of the "off" rows runs.

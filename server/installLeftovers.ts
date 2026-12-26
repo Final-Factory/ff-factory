@@ -3111,6 +3111,9 @@ export async function planInstallLeftovers(o: {
   // timing/runs (the results) is the runner's own: it keeps 10.
   const timing = path.join(root, 'timing');
   const timingWhy = timingHeld(root, o.timedBusy?.(), o.alive);
+  // w11576: a project's daemon keeps its runs in timing/projects/<project> (timedRunner.ts timingDirOf). Whether it plays one now is not known
+  // here; it trims its own cache and runs.
+  await keptBig(path.join(timing, 'projects'), "the timed runs' cache, builds and results of this computer's projects kept: each project's own daemon trims them");
   if (timingWhy) {
     await keptBig(path.join(timing, 'cache'), `the timed runs' build cache kept: ${timingWhy}`);
     await keptBig(path.join(timing, 'builds'), `the timed runs' laid-out builds kept: ${timingWhy}`);

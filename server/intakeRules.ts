@@ -277,6 +277,22 @@ function attachmentsOf(m?: DiscordMessage): BugReport['attachments'] {
 
 const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || a?.username || '', 60);
 
+/** The in-game reporter's webhook name (DiscordBugReporter.cs `BotName`). */
+const BUG_BOT = 'Bug Bot';
+
+/**
+ * The in-game reporter's post as FFBox stores it (w11574): the embed folded into plain text, "🐛 title", the player's
+ * description, then the form's fields as "Name: value" from Game Version on. The fields (an encrypted email, the attached
+ * files' names) are not the player's words, so they are split off. A long report is cut before its fields: all text then.
+ */
+function foldedReport(starter: DiscordMessage | undefined): { text: string; version?: string; platform?: string } | undefined {
+  if (!starter?.author?.bot || starter.author.username !== BUG_BOT || !starter.content) return undefined;
+  const at = [...starter.content.matchAll(/^Game Version: /gm)].at(-1)?.index;
+  const fields = at === undefined ? '' : starter.content.slice(at);
+  const field = (name: string) => new RegExp(`^${name}: (.+)$`, 'm').exec(fields)?.[1];
+  return { text: starter.content.slice(0, at).replace(/^\s*🐛[^\n]*\n?/u, '').trim(), version: field('Game Version'), platform: field('Platform') };
+}
+
 /**
  * A new #bug-reports thread: the in-game reporter's webhook post (an embed with the description and the Game Version
  * and Platform fields, the log and save attached; docs/intake.md) or a player's own post. `starter` is the thread's
@@ -284,12 +300,13 @@ const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || 
  */
 export function parseBugThread(thread: DiscordThread, starter: DiscordMessage | undefined, o: { guildId?: string; channel: string }): BugReport {
   const embed = starter?.embeds?.find((e) => e.description || e.fields?.length || e.title);
-  const viaBugBot = !!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed;
+  const folded = embed ? undefined : foldedReport(starter);
+  const viaBugBot = !!folded || (!!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed);
   const field = (name: RegExp) => embed?.fields?.find((f) => name.test(f.name ?? ''))?.value;
-  const text = viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
+  const text = folded ? folded.text : viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
   const title = cleanLine((thread.name || embed?.title || 'Untitled report').replace(/^\s*🐛\s*/u, ''), 100) || 'Untitled report';
-  const version = cleanLine(field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
-  const platform = cleanLine(field(/platform/i), 40) || undefined;
+  const version = cleanLine(folded?.version ?? field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
+  const platform = cleanLine(folded?.platform ?? field(/platform/i), 40) || undefined;
   const reporter = viaBugBot ? cleanLine(embed?.author?.name, 60) || 'the in-game reporter' : authorName(starter?.author) || 'a player';
   return {
     threadId: thread.id,
