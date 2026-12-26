@@ -71,7 +71,8 @@ import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
 import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type CellTarget, type ProjectRecord } from './projects.ts';
 import { assignRefusal, fullAssignmentsLine } from './projectAssign.ts';
-import { CellRequests } from './cellRequests.ts';
+import { CellRequests, cellStartView } from './cellRequests.ts';
+import type { CellStartView } from '../shared/types.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
 import { AGY_PAGE_PATH, agySignInPage } from './agySignInPage.ts';
 import { Identity, asRequester } from './identity.ts';
@@ -1184,8 +1185,8 @@ if (cellRequests) {
  * (w8925) the All projects router, which names only the projects the caller holds. */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 /** w8944 (docs/multi-project.md §8.1 H2): the hub's routes a portal owner reaches without a Final Factory grant: Portal
- * settings' vault and devices, and their own notifications. Each route checks the portal grant itself. */
-const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access)$/;
+ * settings' vault and devices, their own notifications, and a stopped project's Start button (w11544). Each route checks the portal grant itself. */
+const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access|projects\/[^/]+\/start)$/;
 /** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
 const openWithoutProject = (username: string, path: string) =>
   OPEN_WITHOUT_PROJECT.test(path) || voiceOpenWithoutProject(path, !!cfg.cellMode) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));
@@ -2797,6 +2798,26 @@ route('POST', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/update-cell', async
     detail = r.body;
   }
   return { ok: true, project: id, result: detail };
+});
+// w11544: the Start button on the page of a project that is not running. Only an owner's own click (as w10946's): an
+// orchestrator asks the ops worker instead, in its person's own turn. Root checks the rest and starts it as it is recorded.
+function stoppedCell(req: http.IncomingMessage, id: string): { requests: CellRequests; view: () => CellStartView } {
+  const refusal = auth.ownClickRefusal(req);
+  if (refusal) throw new HttpError(403, refusal);
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  const here = watchedCells().some((c) => c.id === id && !c.machine);
+  const requests = cellRequests;
+  return { requests, view: () => cellStartView(here, cellProxy.answering(id), requests.states()[id]) };
+}
+route('GET', '/api/projects/([a-z0-9][a-z0-9-]{1,31})/start', async (req, [id]) => stoppedCell(req, id).view());
+route('POST', '/api/projects/([a-z0-9][a-z0-9-]{1,31})/start', async (req, [id]) => {
+  const { requests, view } = stoppedCell(req, id);
+  const v = view();
+  if (!v.canStart) throw new HttpError(409, v.why ?? 'it cannot be started from here');
+  const by = auth.user(req)!;
+  if (!requests.start(id, by)) throw new HttpError(409, 'the server is still acting on another request for this project: try again in a minute');
+  console.log(`w11544: ${by} asked for a start of cell ${id} with the Start button`);
+  return view();
 });
 route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) => {
   const by = adminOf(req);
