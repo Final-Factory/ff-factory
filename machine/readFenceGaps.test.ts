@@ -10,6 +10,7 @@ import path from 'node:path';
 import { DAEMON_READ_ALLOW, FENCE_FILE_WRITERS, FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { generationPath, readJsonDurable, writeFileDurable, writeJsonDurable } from '../server/durable.ts';
 import { appendCleanupLog } from '../server/cleanup.ts';
+import { lowRunner } from '../server/lowRunTest.ts';
 import { removePrivileges } from '../server/winPrivileges.fixtures.ts';
 import { seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { readLockArgs } from './writeLock.ts';
@@ -277,7 +278,7 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   const sys = (p: string) => p.startsWith('C:');
   // The script: the walk's arguments in PowerShell, and no `$` in the C# (it sits in an expanding here-string).
   const s = relabelScript(['D:\\w\\daemon'], ['D:\\w\\daemon\\logs'], t.map((x) => x.path), true);
-  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true, '', '')"), s.slice(-300));
+  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true, '', '', [string[]]@())"), s.slice(-300));
   const cs = s.slice(s.indexOf('@"') + 2, s.indexOf('"@'));
   assert.ok(!cs.includes('$') && !cs.includes('`'), 'nothing in the C# that PowerShell would expand');
   assert.ok(!/^"@/m.test(cs.slice(1)), 'nothing that ends the here-string early');
@@ -288,8 +289,13 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   assert.ok(script.includes("Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'),"), 'roots: the closed folders off the system drive; skipped: the read-back folders');
   assert.match(said.at(-1)!, /No-Read-Up added to 1 explicitly labelled path\(s\) inside the closed folders \(9 looked at\)/);
   assert.equal(await relabelInside(t, 'open', fake('err 5 D:\\w\\daemon\\y.json\r\ndone 9 0 1\r\n'), (l) => void said.push(l), { systemDrive: sys }), false);
-  assert.ok(script.endsWith("$false, '', '')"), 'open never takes a stop file (w6120)');
+  assert.ok(script.endsWith("$false, '', '', [string[]]@())"), 'open never takes a stop file (w6120)');
   assert.ok(said.some((l) => l.includes('err 5 D:\\w\\daemon\\y.json')));
+  // w11615: each path that was below Medium is named with where it came from; the allowed ones reach the walk.
+  const was = 'was (ML;;NW;;;LW) owner=S-1-5-18 made=a written=b D:\\w\\daemon\\z.json';
+  assert.equal(await relabelInside(t, 'close', fake(`${was}\r\nset D:\\w\\daemon\\z.json\r\ndone 9 1 0\r\n`), (l) => void said.push(l), { systemDrive: sys, low: ['D:\\w\\daemon\\box'] }), true);
+  assert.ok(said.some((l) => l.endsWith(was)), said.join('\n'));
+  assert.ok(script.endsWith("[string[]]@('D:\\w\\daemon\\box'))"), script.slice(-200));
   // No answer from PowerShell: not done.
   assert.equal(await relabelInside(t, 'close', fake(''), (l) => void said.push(l), { systemDrive: sys }), false);
   // Nothing closed off the system drive: nothing to walk.
@@ -343,8 +349,16 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     const held = (priv.stdout ?? '').split(/\r?\n/).filter((l) => /^Se(Backup|Restore)Privilege\b/.test(l.trim())).map((l) => l.trim().replace(/\s+/g, ' '));
     assert.deepEqual(held, [], `the Low child still holds: ${held.join('; ')}`);
     // What the mirror's labels are once set, for the failure message (icacls names each path's mandatory label).
+    // w11615: a mirror file once carried an explicit Low label nobody was found to set, so one that is Low before the
+    // labels are set is said with every process running then.
     const w = await probeReadFenceWin({ ...deps, mode: 'warn', setLabels: async (l: readonly LabelTarget[]) => {
+      const built = spawnSync('icacls', [deps.mirrorDir, '/T', '/C'], { encoding: 'utf8', windowsHide: true }).stdout ?? '';
+      if (/Low Mandatory Level/i.test(built)) {
+        const running = spawnSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) <$($_.ParentProcessId) $($_.CommandLine)" }'], { encoding: 'utf8', windowsHide: true, timeout: 60_000 }).stdout ?? '';
+        tc.diagnostic(`w11615: Low before any label was set:\n${built}\nrunning:\n${running.split(/\r?\n/).map((x) => x.slice(0, 300)).join('\n')}`);
+      }
       const ok = await deps.setLabels(l);
+      for (const x of lines.filter((y) => y.includes(': was '))) tc.diagnostic(`w11615: ${x}`);
       const seen = spawnSync('icacls', [deps.mirrorDir, '/T', '/C'], { encoding: 'utf8', windowsHide: true });
       lines.push(`icacls of the mirror after setLabels: ${(seen.stdout ?? '').split(/\r?\n/).filter((x) => /Mandatory|^\S/.test(x)).join(' || ')}`);
       return ok;
@@ -374,6 +388,57 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     // (and an antivirus scan of a new .exe) can hold its image a moment after the child exits, so its delete is pending
     // and the folder's rmdir answers EPERM (CI run 47288847221 at 48d5c8cc, w6898's on 2026-11-29). rmSync's own retry
     // waits for that handle to close.
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('w11615 (Windows): a file with a Low label of its own inside a closed folder is closed too, and named; an allowed one stays Low', { skip: process.platform !== 'win32' ? 'not Windows' : lowSelf() ? 'this process is Low (a fenced worker): a Medium label cannot be set from Low' : false }, async () => {
+  const d = tmp('lowfile');
+  try {
+    const app = path.join(d, 'app');
+    const file = (...p: string[]) => path.join(app, ...p);
+    for (const p of ['sub', 'box', 'logs']) fs.mkdirSync(file(p), { recursive: true });
+    const closed = [file('daemon.json'), file('sub', 'moved.json')];
+    const open = [file('box', 'mail.json'), file('logs', 'a.log')];
+    const icacls = (...a: string[]) => {
+      const r = spawnSync('icacls', a, { encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+      return r.stdout.split(/\r?\n/).find((l) => /Mandatory Label/i.test(l)) ?? '';
+    };
+    for (const f of [...closed, ...open]) {
+      fs.writeFileSync(f, 'planted');
+      icacls(f, '/setintegritylevel', 'low');
+    }
+    const exec = async (cmd: string, args: string[], o?: { timeoutMs?: number }) => {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: o?.timeoutMs ?? 120_000, windowsHide: true });
+      return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+    };
+    const { labelNoReadUp } = await import('./lowIntegrity.ts');
+    const t: LabelTarget[] = [{ path: app, sddl: NO_READ_UP.dir }, { path: file('logs'), sddl: READ_BACK.dir }];
+    const said: string[] = [];
+    const say = (l: string) => void said.push(l);
+    const o = { systemDrive: () => false, low: [file('box')] };
+    const low = lowRunner(path.join(d, 'bin'));
+    const reads = (f: string) => {
+      const r = low(`type "${f}"`);
+      assert.equal(r.launch, undefined, `the Low launcher ran: ${r.launch}`);
+      return r.out.includes('planted');
+    };
+    assert.ok(await labelNoReadUp(t, exec, say, o), said.join('\n'));
+    assert.ok(reads(closed[0]), 'the folder label alone leaves a Low file readable: what the walk is for');
+    assert.ok(await relabelInside(t, 'close', exec, say, o), said.join('\n'));
+    for (const f of closed) {
+      assert.match(icacls(f), /Medium Mandatory Level:.*\bNR\b/, f);
+      assert.ok(!reads(f), `a Low process reads ${f}`);
+      assert.ok(said.some((l) => /: was \(ML;;NW;;;LW\) owner=S-1-\S+ made=\d{4}-\S+ written=\d{4}-\S+ /.test(l) && l.endsWith(f)), said.join('\n'));
+    }
+    for (const f of open) {
+      assert.match(icacls(f), /Low Mandatory Level/, f);
+      assert.ok(reads(f), `a Low process no longer reads ${f}`);
+    }
+    assert.ok(await relabelInside(t, 'open', exec, say, o), said.join('\n'));
+    assert.match(icacls(closed[0]), /Medium Mandatory Level:(?!.*\bNR\b)/, 'opened, and not writable by Low');
+  } finally {
     fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

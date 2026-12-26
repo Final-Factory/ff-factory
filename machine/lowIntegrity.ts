@@ -1973,7 +1973,9 @@ export async function openNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (
 /**
  * The C# of relabelInside: walks each root, never into a reparse point nor below a skipped (read-back) folder, leaves the
  * label targets themselves alone (but walks into them), and on every other path with an EXPLICIT label at Medium or above
- * adds No-Read-Up (close) or takes it off (open), keeping the label's level, flags and other rights. Prints `set <path>`,
+ * adds No-Read-Up (close) or takes it off (open), keeping the label's level, flags and other rights. A path with an explicit
+ * label below Medium (w11615) is raised to Medium with No-Read-Up on close, except at or under a `low` path; open leaves it
+ * Medium. Prints `was <its old label, owner and times> <path>` before raising one, `set <path>`,
  * `err <code> <path>`, `stopped <looked at>` once the stop file no longer holds the wanted mode (w6120; checked every 256
  * paths, an empty stop file name never), and last `done <looked at> <changed> <failed>`. No `$` or backtick inside: it sits in a PowerShell
  * here-string.
@@ -2006,7 +2008,17 @@ public static class FfWalk {
     if (stopFile.Length == 0) return true;
     try { return File.ReadAllText(stopFile).Trim() == wantMode; } catch { return false; }
   }
-  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close, string stopFile, string wantMode) {
+  static bool Under(string p, string[] tops) {
+    foreach (var t in tops) { string q = t.TrimEnd('\\'); if (p.Equals(q, StringComparison.OrdinalIgnoreCase) || p.StartsWith(q + "\\", StringComparison.OrdinalIgnoreCase)) return true; }
+    return false;
+  }
+  static string Origin(string p, bool dir) {
+    string owner = "?", t = "?";
+    try { owner = (dir ? (System.Security.AccessControl.FileSystemSecurity)Directory.GetAccessControl(p, System.Security.AccessControl.AccessControlSections.Owner) : File.GetAccessControl(p, System.Security.AccessControl.AccessControlSections.Owner)).GetOwner(typeof(System.Security.Principal.SecurityIdentifier)).Value; } catch { }
+    try { t = "made=" + File.GetCreationTimeUtc(p).ToString("o") + " written=" + File.GetLastWriteTimeUtc(p).ToString("o"); } catch { }
+    return "owner=" + owner + " " + t;
+  }
+  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close, string stopFile, string wantMode, string[] low) {
     var o = new List<string>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     var sk = new HashSet<string>(skip, StringComparer.OrdinalIgnoreCase); var tg = new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
     var rx = new Regex(@"\(ML;([A-Z]*);([A-Z]*);;;([A-Z0-9-]+)\)");
@@ -2023,7 +2035,12 @@ public static class FfWalk {
         if (l == null) { failed++; o.Add("err " + err + " " + p); }
         else {
           Match m = rx.Match(l);
-          if (m.Success && !Inherited(m.Groups[1].Value) && Level(m.Groups[3].Value) >= 0x2000) {
+          int level = m.Success && !Inherited(m.Groups[1].Value) ? Level(m.Groups[3].Value) : -1;
+          if (close && level >= 0 && level < 0x2000 && !Under(p, low)) {
+            o.Add("was " + m.Value + " " + Origin(p, (a & FileAttributes.Directory) != 0) + " " + p);
+            uint se = Set(p, "S:(ML;" + m.Groups[1].Value + ";NWNR;;;ME)"); if (se == 0) { changed++; o.Add("set " + p); } else { failed++; o.Add("err " + se + " " + p); }
+          }
+          if (level >= 0x2000) {
             string f = m.Groups[1].Value, rights = m.Groups[2].Value, lv = m.Groups[3].Value, want = null;
             bool nr = rights.Contains("NR");
             if (close && !nr) want = "S:(ML;" + f + ";" + rights + "NR;;;" + lv + ")";
@@ -2042,9 +2059,9 @@ public static class FfWalk {
 }`;
 
 /** The PowerShell that runs RELABEL_CS on these roots. Exported for tests. */
-export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean, stop?: { file: string; want: string }): string {
+export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean, stop?: { file: string; want: string }, low: readonly string[] = []): string {
   const arr = (a: readonly string[]) => `@(${a.map(psq).join(', ')})`;
-  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close}, ${psq(stop?.file ?? '')}, ${psq(stop?.want ?? '')})`].join('\n');
+  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close}, ${psq(stop?.file ?? '')}, ${psq(stop?.want ?? '')}, [string[]]${arr(low)})`].join('\n');
 }
 
 /**
@@ -2052,22 +2069,26 @@ export function relabelScript(roots: readonly string[], skip: readonly string[],
  * EXPLICIT label keeps it, and the first label wins, so a file a High (elevated) process made inside a closed folder,
  * which gets `S:(ML;;NW;;;HI)` of its own, would stay readable by Low under the folder's No-Read-Up (suspected on the
  * Windows CI runner; there the cause was the child's enabled SeBackupPrivilege, docs/worker-fence.md, but a daemon that
- * once ran elevated can leave such files). Medium creators give no explicit label, Low ones an explicit Low label, which this leaves
- * alone (workers write there). So after labelNoReadUp (`close`) every explicitly labelled path at Medium or above inside the
+ * once ran elevated can leave such files). Medium creators give no explicit label. So after labelNoReadUp (`close`) every explicitly labelled path at Medium or above inside the
  * closed folders gets NR too, keeping its level; `open` takes that NR off again. Read-back folders, the label targets
  * themselves, reparse points and the system drive are never touched. Returns whether every path that needed it was set;
  * never throws.
+ *
+ * w11615: a Low creator's file carries an explicit Low label, and keeps it when it is moved in, so inside a closed folder
+ * every Low worker could read and rewrite it (seen once, on the Windows CI runner: a mirror's daemon.json, by a labeller
+ * not found). `close` raises it to Medium with No-Read-Up and says its old label, owner and times, which name where it came
+ * from; `open` leaves it Medium. `low` is what the config lets workers write there (workerIntegrityAllow): kept Low.
  *
  * `stopUnless` (w6120, close only): the read fence's mode file and the mode this pass sets; the walk stops once the file
  * holds another (checked every 256 paths), and false is returned, said as a stop. Stopping leaves fewer paths closed,
  * never more. `open` always walks to the end: it is the way back.
  */
-export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
+export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; stopUnless?: { file: string; want: string; onStop?: () => void }; low?: readonly string[] } = {}): Promise<boolean> {
   const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
   const roots = t.filter((x) => x.sddl === NO_READ_UP.dir && !sys(x.path)).map((x) => x.path);
   if (!roots.length) return true;
   const skip = t.filter((x) => x.sddl === READ_BACK.dir).map((x) => x.path);
-  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close', mode === 'close' ? o.stopUnless : undefined);
+  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close', mode === 'close' ? o.stopUnless : undefined, o.low);
   const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeoutMs: 10 * 60_000 });
   const lines = r.stdout.split(/\r?\n/).map((l) => l.trim());
   const done = lines.map((l) => /^done (\d+) (\d+) (\d+)$/.exec(l)).find(Boolean);
@@ -2077,6 +2098,9 @@ export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | '
   }
   const errs = lines.filter((l) => l.startsWith('err '));
   for (const e of errs.slice(0, 20)) say(`worker integrity: explicit label inside a closed folder: ${e}`);
+  const raised = lines.filter((l) => l.startsWith('was '));
+  for (const w of raised.slice(0, 20)) say(`worker integrity: explicit label below Medium inside a closed folder, which Low workers could read: ${w}`);
+  if (raised.length > 20) say(`worker integrity: ... and ${raised.length - 20} more below Medium inside the closed folders`);
   const [looked, changed, failed] = done.slice(1).map(Number);
   const stopped = lines.some((l) => /^stopped \d+$/.test(l));
   if (stopped) o.stopUnless?.onStop?.();
