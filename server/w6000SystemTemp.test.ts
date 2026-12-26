@@ -176,6 +176,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/licenseHeal.ts': [1, "reader: Unity's licensing client's socket is /tmp/<namedPipe>.sock whatever TMPDIR says; the check only lstat()s it (w6902)"],
   'machine/playersLaunch.ts': [1, 'writer: the players-broker player (systemTempEnv), as the timed-run player: a Low player on Windows and the fenced player elsewhere cannot write the daemon-only tmp-daemon (w5615)'],
   'server/saveWork.ts': [2, 'writer: the save pathspec file (w7089), in a mkdtemp of the daemon own os.tmpdir() (<root>/tmp-daemon, daemon-only), never in a git folder a worker .git file may name; removed after the add'],
+  'server/buildTemp.ts': [2, 'writer: the three versions git merge-file reads (w11620), in a mkdtemp of the daemon own os.tmpdir() (<root>/tmp-daemon, daemon-only); removed after the merge'],
   'server/reaper.ts': [1, 'reads: the browser reaper looks for the profiles browsers keep in the system temp (systemTempDir())'],
   'server/gitBashTmp.ts': [1, 'asks cygpath where Git Bash maps /tmp (reads; w603 re-makes only the folder Git Bash itself uses)'],
   'server/guard.ts': [1, 'a comment of the guard\'s path rules'],

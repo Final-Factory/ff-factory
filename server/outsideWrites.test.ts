@@ -106,6 +106,7 @@ const KNOWN: Record<string, [number, string]> = {
   'machine/daemonTemp.ts': [13, 'w6000: moves the daemon\'s own temp into <root>/tmp-daemon; reads os.tmpdir() only to keep it in FF_SYSTEM_TMPDIR (server/w6000SystemTemp.test.ts census)'],
   'machine/lfsUnlink.ts': [1, "w8365 (w8387 point 2): the LFS unlink sweep's scratch copy: os.tmpdir() is the daemon own <root>/tmp-daemon (machine/daemonTemp.ts), inside the root and closed to workers, removed after each sweep"],
   'server/saveWork.ts': [1, 'the save pathspec file (w7089): os.tmpdir() is the daemon own <root>/tmp-daemon (machine/daemonTemp.ts), inside the root, removed after the add'],
+  'server/buildTemp.ts': [1, 'the versions git merge-file reads (w11620): os.tmpdir() is the daemon own <root>/tmp-daemon (machine/daemonTemp.ts), inside the root, removed after the merge'],
   'machine/ownerSecrets.ts': [3, 'the owner secret paths (gh login, ~/.ssh, browsers, Keychain) the fences close to reads (w5548, w5553): names them, writes nothing there'],
   'machine/lowIntegrity.ts': [2, "reads: where the daemon user's gh keeps its login, for a Low worker's GH_CONFIG_DIR (w5430)"],
   'machine/prFlow.ts': [1, 'names APPDATA in the gh refusal (w5430, reads)'],

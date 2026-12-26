@@ -4205,6 +4205,14 @@ LothDesktop and Beast, not just when BEAST is full").
     dynamic TMP font atlas growth (`fontAtlasNoise`, w5067) are restored the same way. Auto-save commit messages list the
     saved files so a resuming worker sees what the commit holds (w10063). All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
     rule; of 799 in other master commits it flagged 28, each itself editor noise or a revert of it (measured).
+    Tracked files a build changes for its own use are taken out too (w11620, `server/buildTemp.ts`): the game's
+    `scripts/nightly/build_player.sh` declares them in `ff-build-temp` in the worktree's own git dir (its pid, the folders
+    it rewrites, and each file's blob before and after its change) and removes that once they are back. A file that holds
+    just what the build wrote is left out: put back to HEAD when the build's process is gone, untouched while it runs. A
+    file a worker edited too is saved with only the build's change taken out; where the two overlap, or the build was
+    killed before it declared a file in its folders, the file goes to the side branch `ff-saved/<branch>-build-<id>`,
+    which the commit message and the notes name. A save that finds only a running build's settings is refused, so the
+    sandbox stays held and is tried again. A branch whose build script predates the declaration is saved as before.
     GitHub refuses a file over 100 MiB and warns from 50 MiB ("About large files on GitHub"), and a worker's new
     scripts and `.meta` files are a few kB each; on the M3 on 2026-10-07 slot1 held 41,491 untracked files, about
     10 GB of builds, clips and audit runs (measured), which belong in the temp folder, not on a branch. A daemon from
