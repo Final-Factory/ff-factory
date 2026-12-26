@@ -56,7 +56,8 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
-import { openWorkBySession, slotLineRank, slotSleepers, slotTurn, slotWaitsOf, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
+import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
@@ -101,7 +102,7 @@ import { ownerDeviceApprovalAnswer } from './devices.ts';
 import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
-import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
+import { gameSandboxes, isLight, lightFolders, lightUseText, ownLightFolders } from '../shared/sandboxKind.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
@@ -1227,6 +1228,8 @@ export class Agents {
     this.ticks.push(buildTick);
     // w1128: a gate's resume that waited while its request was blocked again is kept for the new gates, not delivered.
     sessions.staleResume = (work, sid, note) => this.orchestrators?.staleResume(work, sid, note);
+    sessions.resumeNow = (work, sid, note) => this.orchestrators?.resumeNow(work, sid, note);
+    sessions.resumeRefused = (work, sid) => this.orchestrators?.resumeRefused(work, sid);
     sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
@@ -1549,6 +1552,11 @@ export class Agents {
           ...(t.nextFireAt ? { nextFireAt: t.nextFireAt } : {}),
         })),
       slotGranted: () => this.machines.tellOwnersSoon(),
+      slotStands: (machine, session, slot) => {
+        if (slotUnconfirmed(this.machines.statsOf(machine)?.ffuSlots, session, Date.parse(slot.at) || 0, Date.now())) return 'unsure';
+        const turn = this.ffuSlotTurn(machine, session, slot);
+        return turn.ready && !turn.why.startsWith(NO_SLOT_COMING);
+      },
       restoreWake: (id, note, resumeOf) => {
         try {
           // w2417: a resume carries a quoted report and the files its request published: 2000 characters cut the ids off.
@@ -1589,7 +1597,7 @@ export class Agents {
       // A job sent for ledger requests (w631): open or stalled ones only; its DONE lines for them close them.
       workProblem: (ids) => {
         const bad = ids.map((id) => ({ id, w: this.store.work.get(id) })).find((x) => !x.w || !(isOpen(x.w) || x.w.status === 'stalled'));
-        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : `no request ${bad.id}`) : undefined;
+        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : missingWork(this.store, bad.id, `no request ${bad.id}`)) : undefined;
       },
       workTurnEnded: (info, text, job) => this.orchestrators.opsTurnEnded(info, text, job),
       // A machine update or installer rerun (w855) runs for one of the person's own open requests.
@@ -1599,7 +1607,7 @@ export class Agents {
       },
       ownRequestProblem: (id, personId) => {
         const w = store.work.get(id);
-        if (!w) return `no request ${id}`;
+        if (!w) return missingWork(store, id, `no request ${id}`);
         if (!(isOpen(w) || w.status === 'stalled')) return `${id} is ${w.status}`;
         return w.requesters.some((r) => r.userId.toLowerCase() === personId.toLowerCase()) ? undefined : `${id} is not one of their own requests`;
       },
@@ -2001,13 +2009,13 @@ export class Agents {
    * ciReleaseWhy), and it is resumed when the checks finish (Orchestrators.unblock).
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
-  ffuSlotTurn(machine: string, session: string): { ready: boolean; why: string } {
+  ffuSlotTurn(machine: string, session: string, standing?: { since: string; at: string }): { ready: boolean; why: string } {
     // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
     const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
     const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
-    if (off) return { ready: true, why: `no slot is coming: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
+    if (off) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
     const ranks = new Map<string, number>();
     const rankOf = (sid: string) => {
@@ -2015,14 +2023,25 @@ export class Agents {
       if (r === undefined) ranks.set(sid, (r = slotLineRank(bySession.get(sid) ?? [], sid)));
       return r;
     };
+    const report = this.machines.statsOf(machine)?.ffuSlots;
+    const waits = [...slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })), ...this.slotsElsewhere(machine, report)];
+    // Its set-aside ran out before it could start: it stands in line as it did before it.
+    const m = machine.toLowerCase();
+    if (standing && !waits.some((w) => w.session === session && w.machine === m)) waits.push({ session, machine: m, since: standing.since, rank: rankOf(session) });
     return slotTurn({
       machine,
       session,
-      waits: slotWaitsOf(this.store.openWork.values(), Date.now(), bySession).map((w) => ({ ...w, rank: rankOf(w.session) })),
-      report: this.machines.statsOf(machine)?.ffuSlots,
+      standing: !!standing,
+      waits,
+      report,
       ...(disk ?? {}),
       rankOf,
     });
+  }
+
+  /** w11593: the set-asides of the other portals' workers on a computer they share with this one. */
+  private slotsElsewhere(machine: string, r: FfuSlotsReport | undefined): SlotWait[] {
+    return slotsSetAsideElsewhere(r, machine, Date.now(), (sid) => this.store.sessions.has(sid));
   }
 
   ciWait(i: SessionInfo): string | undefined {
@@ -3365,7 +3384,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none)), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none), { whose: (id) => this.store.whose?.(id), usedTwice: (id) => this.store.usedTwice?.(id) }), warnings);
   }
 
   /**
@@ -5993,7 +6012,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   /** w10894: machine `id`'s folder limit read back beside its agent limit: the folders kept on disk, which stop no start. */
   folderLimitLine(id: string): string {
     const m = this.machines.require(placeId(id));
-    const folders = lightFolders(m.sandboxes).length;
+    const folders = ownLightFolders(m.sandboxes).length;
     if (!this.machines.offersLight(m.id) && this.machines.isOnline(m.id) && !folders) return 'folder limit: none, it makes no light agent folders';
     const c = lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m));
     const own = Object.entries(this.cfg.lightFolderCap?.machines ?? {}).some(([k, v]) => placeId(k) === m.id && typeof v === 'number');
@@ -6069,7 +6088,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const id = workId?.trim().toLowerCase();
     const w = id ? this.store.work.get(id) : undefined;
-    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (no request ${id} here)` : ''}. Nothing was changed.`);
+    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (${missingWork(this.store, id, `no request ${id} here`)})` : ''}. Nothing was changed.`);
     if (!isOpen(w)) throw new Error(`${rule}: ${w.id} is ${w.status}; pass an open request of an owner's. Nothing was changed.`);
     const owner = [w.requestedBy, ...w.requesters].find((r) => this.orchestrators.isOwnerRole(r.userId));
     if (!owner) throw new Error(`${rule}: no owner asked for ${w.id}. Nothing was changed.`);
@@ -6094,7 +6113,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (id) {
       const w = findWork(this.store, id);
       // w11534: taken when the other ledger cannot be read now; it ends once that ledger says the request closed or has none.
-      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: no such request here`);
+      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: ${missingWork(this.store, id, 'no such request here')}`);
       if (w && !isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
       out.untilRequest = w?.id ?? id;
     }
@@ -10466,7 +10485,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return sb.status !== 'ready' || this.sessionsOf(sb.sessionIds).some((s) => this.agentAtWork(s, true));
   }
 
+  /** lightUseText of a machine's light folders, another portal's apart (w11587). */
+  private lightUse(lights: MachineSandbox[], offers: boolean): string {
+    const own = lights.filter((x) => !x.otherPortal);
+    return lightUseText(own.map((x) => this.lightBusy(x)), offers, lights.length - own.length);
+  }
+
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
+    if (sb.otherPortal) return `- ${m.id}/${sb.id} (light folder of another portal on this computer: no worker of this portal starts in it, and this portal does not delete it): ${sb.path}`;
     const kept = this.placeAgain.lightKept(m.id, sb);
     return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');
   }
@@ -10695,7 +10721,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const legsHere = legs.filter((w) => w.legs!.some((l) => l.needs.includes(m.id.toLowerCase()))).map((w) => ({ id: w.id, since: w.legs!.find((l) => l.needs.includes(m.id.toLowerCase()))!.at }));
       // w5924: light agent folders are no game sandboxes; where its daemon makes them, agent work's seats are the agent cap.
       const sbs = gameSandboxes(m.sandboxes);
-      const lights = lightFolders(m.sandboxes);
+      const lights = ownLightFolders(m.sandboxes);
       const offersLight = this.machines.offersLight(m.id);
       const mine = placed.get(m.id) ?? [];
       const waiting = this.machines.queueWaiting(m.id);
@@ -10715,7 +10741,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w10898: started seconds ago counts too, before its daemon reports the turn (turnComing).
       const ffuNext = st?.ffuSlots ? ffuComing(st.ffuSlots, mine.filter((x) => this.machines.turnComing(x) && Date.parse(x.info.createdAt) > ffuAt - FFU_PLACED_GRACE_MS && [...this.workOfIndexed(x.info.id)].some((w) => isOpen(w) && w.sessionIds.includes(x.info.id) && isFfuCargoWork(w))).map((x) => x.info)) : [];
       // w10898: and those asleep in its slot line, or just resumed for a slot: a free slot there is theirs first.
-      if (st?.ffuSlots) for (const sid of slotSleepers((slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
+      if (st?.ffuSlots) for (const sid of slotSleepers([...(slotWaits ??= slotWaitsOf(this.store.openWork.values(), Date.now())), ...this.slotsElsewhere(m.id, st.ffuSlots)], m.id, st.ffuSlots)) if (!ffuNext.includes(sid)) ffuNext.push(sid);
       const ffuPlaced = ffuNext.length + this.ffuStartingOn(m.id);
       // w10825: compute free() once per sandbox in placesWork instead of twice (freeSandboxes + idleEditors).
       const freeSbs = new Set<string>();
@@ -11089,7 +11115,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       parts.push('', `## ${m.id} (${noun}, ${state}; ${this.agentsOf(m)}; ${limits}${diskPart}${ciPart})`, ...(sbs.length ? sbs.map((s) => this.describeMachineSandbox(m, s, detail)) : ['(none yet)']));
       // w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, made when it starts.
       const offers = this.machines.offersLight(m.id);
-      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${lightUseText(lights.map((x) => this.lightBusy(x)), offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
+      if (lights.length || offers) parts.push(`Light agent folders (w5924; agent-only work, no editor): ${this.lightUse(lights, offers)}`, ...lights.map((x) => this.describeLightFolder(m, x)));
       const left = this.machines.leavingsOf(m.id);
       if (left.length) parts.push(`Left by deleted light folders and still on disk (w10895; looked at again every 10 min): ${left.map((l) => `${l.path}: ${l.why}`).join('; ')}`);
       // Its ffu build slots (w5912), a set of their own beside the game sandboxes: who holds each, and which holds are stale.
@@ -12243,7 +12269,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const pool = poolSettingsOf(m);
     const sbs = gameSandboxes(m.sandboxes);
     const lights = lightFolders(m.sandboxes);
-    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${lightUseText(lights.map((x) => this.lightBusy(x)), this.machines.offersLight(m.id))}` : '';
+    const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${this.lightUse(lights, this.machines.offersLight(m.id))}` : '';
     const sandboxes = pool
       ? `  sandboxes: ${sandboxUseText(sbs.filter((s) => !this.free(s, m.id)).length, pool.maxSandboxes, sbs.length)}${lightPart} in ${pool.root} (${pool.maxUnity} editors at once; disk guard ${pool.diskWarnGB}/${pool.diskCriticalGB} GB${pool.librarySeed ? `; Library seed ${pool.librarySeed}${pool.librarySeedCopy === 'clone' ? ' (block clone)' : ''}` : ''}${pool.belowNormal ? '; editors below normal priority' : ''}${pool.playerMaxFps ? `; timed legs' players capped at ${pool.playerMaxFps} fps (w7026)` : ''}${pool.playerRefusedArgs?.length ? `; players never started with ${pool.playerRefusedArgs.join(' ')} (w7026)` : ''}${pool.slotRepos ? `; slot repos (${pool.slotRepos})` : ''}${pool.commitCheck === 'off' ? '; commit check off' : ''}): ${sbs.map((s) => s.id).join(', ') || 'none yet'} (list_sandboxes for details)`
       : '  sandboxes: none (no sandbox_root)';
@@ -14774,7 +14800,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
     if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
-    const nextId = `w${this.store.workSeq + 1}`;
+    const nextId = this.store.nextWorkId();
     if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
     const requestedBy = actor(a.for_user, a.work_id);
     const files = this.attachmentsFor(a.attachments, w);

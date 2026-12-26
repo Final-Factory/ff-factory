@@ -17,6 +17,7 @@ import { EXCLUSION_MODES, placeId, type ExclusionMode } from './placement.ts';
 import { MIN_PRIORITIES, type MinPriority } from '../shared/capacity.ts';
 import { DEV_DEFAULTS, type DevRequestsConfig } from './devRequests.ts';
 import { MAX_ATTACHMENTS_RANGE } from '../shared/attachments.ts';
+import { STOP_KINDS } from './intakeRules.ts';
 import { STALE_OUTPUT_DEFAULTS, staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { poolLimits, poolSettingProblem, weeklyCapsProblem, type PoolConfigKey } from './tokenPool.ts';
 import { AUTO_COMPACT_LIMITS, EARLY_COMPACT_MIN_TOKENS } from './autoCompact.ts';
@@ -522,7 +523,17 @@ export function checkFfboxIntake(value: unknown): NonNullable<IntakeConfig['ffbo
     }
     if (out.match.high !== undefined && out.match.medium !== undefined && out.match.medium > out.match.high) throw new Error('intake.ffbox.match.medium is at most match.high');
   }
-  if (r.autoApprove !== undefined) out.autoApprove = enabledPerDay('autoApprove', r.autoApprove, '{ "enabled": false, "maxPerDay": 3 }');
+  if (r.autoApprove !== undefined) {
+    // `kinds` (w11586): which reports may start without a person; the rest of the block is checked as desync's and crash's.
+    const a = r.autoApprove;
+    const isObject = typeof a === 'object' && a !== null && !Array.isArray(a);
+    const { kinds, ...rest } = isObject ? (a as Record<string, unknown>) : {};
+    out.autoApprove = enabledPerDay('autoApprove', isObject ? rest : a, '{ "enabled": false, "maxPerDay": 3, "kinds": ["crash", "hang", "desync"] }', ', kinds');
+    if (kinds !== undefined) {
+      if (!Array.isArray(kinds) || kinds.some((k) => !STOP_KINDS.includes(k))) throw new Error(`intake.ffbox.autoApprove.kinds is a list of ${STOP_KINDS.map((k) => `"${k}"`).join(', ')} (absent: all of them; []: none)`);
+      out.autoApprove.kinds = STOP_KINDS.filter((k) => kinds.includes(k));
+    }
+  }
   // The FFBox desync PR policy (w358): on unless switched off.
   if (r.desync !== undefined) out.desync = enabledPerDay('desync', r.desync, '{ "enabled": true, "maxPerDay": 10 }');
   // The FFBox crash-fix policy (w1827): on unless switched off.
@@ -531,11 +542,11 @@ export function checkFfboxIntake(value: unknown): NonNullable<IntakeConfig['ffbo
 }
 
 /** An intake.ffbox sub-block of the form { enabled, maxPerDay } (autoApprove, desync, crash), checked. */
-function enabledPerDay(name: string, a: unknown, example: string): { enabled?: boolean; maxPerDay?: number } {
+function enabledPerDay(name: string, a: unknown, example: string, alsoKnown = ''): { enabled?: boolean; maxPerDay?: number } {
   if (typeof a !== 'object' || a === null || Array.isArray(a)) throw new Error(`intake.ffbox.${name} is an object: ${example}`);
   const aa = a as Record<string, unknown>;
   const bad = Object.keys(aa).filter((k) => k !== 'enabled' && k !== 'maxPerDay');
-  if (bad.length) throw new Error(`intake.ffbox.${name}: unknown key(s) ${bad.map((k) => JSON.stringify(k.slice(0, 40))).join(', ')}; known: enabled, maxPerDay`);
+  if (bad.length) throw new Error(`intake.ffbox.${name}: unknown key(s) ${bad.map((k) => JSON.stringify(k.slice(0, 40))).join(', ')}; known: enabled, maxPerDay${alsoKnown}`);
   const out: { enabled?: boolean; maxPerDay?: number } = {};
   if (aa.enabled !== undefined) {
     if (typeof aa.enabled !== 'boolean') throw new Error(`intake.ffbox.${name}.enabled is true or false`);

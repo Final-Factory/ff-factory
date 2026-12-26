@@ -315,6 +315,15 @@ test('w11574: the coverage check files a crash, a hang and a desync; every other
   assert.ok(watch.summary().coverage!.unowned.some((u) => u.threadId === crash));
 });
 
+test('w11586: the coverage check starts only the kinds intake.ffbox.autoApprove names', async (t) => {
+  const { discord, watch, forThread, cfg } = setup(t);
+  cfg.intake!.ffbox = { ...cfg.intake!.ffbox, autoApprove: { ...cfg.intake!.ffbox?.autoApprove, kinds: ['desync'] } };
+  const crash = discord.thread(-60, 'Docking', 'The game crashes to desktop every time I dock.');
+  const desync = discord.thread(-58, 'Co-op trouble', 'We desynced twice tonight.');
+  await watch.sweep({ coverage: true });
+  assert.deepEqual([crash, desync].map((th) => forThread(th).map((w) => w.approval?.state)), [['pending'], ['approved']]);
+});
+
 test('w11574: a crash thread FFBox is working on waits for the next pass; one it left blocked or with a fix branch waits for a reviewer', async (t) => {
   const { discord, watch, convs, forThread, lines } = setup(t);
   const conv = (id: string, threadId: string, over: Partial<ProviderConversation>) => {

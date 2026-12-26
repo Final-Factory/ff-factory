@@ -199,6 +199,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       const ffKeys = JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'api-keys.json'), 'utf8'));
       assert.deepEqual(ffKeys.map((k: any) => k.name), ['nightly']);
 
+      // w11590: Final Factory's portal goes on with numbers of its own; the hub's counter and every old id stay.
+      assert.deepEqual(record.requestNumbers, { from: 100_000, to: 199_999, usedBefore: 9000 });
+      assert.equal(JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'work.json'), 'utf8')).seq, 9000);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'work.json'), 'utf8')).seq, 99_999, 'its next request is w100000');
+      assert.equal(applied.ff.workSeq, 99_999);
+
       // Verify hub config & projects.json updated
       const hubCfg = JSON.parse(fs.readFileSync(path.join(hubRoot, 'config', 'config.json'), 'utf8'));
       assert.equal(hubCfg.hub.finalFactoryCell, true);

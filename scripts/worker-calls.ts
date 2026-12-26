@@ -85,7 +85,7 @@ export function kindOf(t: Tool): string {
  */
 const REQUEST_ID = /(?:\bRequest(?: id)?:?|\[about|\[work request\])\s+(w\d+)/;
 /** The request id of a session's first message (see REQUEST_ID). */
-export const requestOf = (text: string): string | undefined => (REQUEST_ID.exec(text) ?? /\b(w\d{2,5})\b/.exec(text))?.[1];
+export const requestOf = (text: string): string | undefined => (REQUEST_ID.exec(text) ?? /\b(w\d{2,9})\b/.exec(text))?.[1];
 
 function readCalls(file: string): { calls: Call[]; turns: number; waitsUnder30: number; blockedSleeps: number; request?: string } {
   const calls = new Map<string, Call>();

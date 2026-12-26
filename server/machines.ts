@@ -217,6 +217,16 @@ export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
  */
 export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
 
+/**
+ * w11587: the daemon's refusals of a folder that a later try there does not cure (machine/daemon.ts sharedStartRefusal,
+ * machine/sandboxWorkers.ts startRefusal): it is another portal's, another project's worker is in it, or an unknown worker's
+ * files may be. The worker is placed in another one. Not while the other daemon is only silent ("or may be: ..."): every folder
+ * is refused then, for a minute or two, and its own is as good as any.
+ */
+export const PEER_FOLDER_REFUSAL = /belongs to another portal on this machine|in use by another project's worker on this machine(?! or may be)|^sandbox \S+ is not free: /;
+/** A light folder's create refused as another portal's. */
+const PEER_MADE = /belongs to another portal on this machine|in use by another project's worker on this machine/;
+
 /** What the send queue takes of a kept message. */
 const messageOf = (m: Pick<UnreportedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>) => ({ uuid: m.uuid, text: m.text, from: m.from, images: m.images, requestedBy: m.requestedBy, attachments: m.attachments });
 
@@ -526,6 +536,9 @@ export function mergeSandboxes(prev: MachineSandbox[] | undefined, list: DaemonS
     return { ...d, purpose: d.id, sessionIds: was?.sessionIds ?? [], ...(was?.madeHere && was.createdAt === d.createdAt ? { madeHere: true } : {}) };
   });
 }
+
+/** Whether `branch`, checked out in `sb`, has nothing there that GitHub does not. */
+const wholeOnGitHub = ({ git: g }: Pick<MachineSandbox, 'git'>, branch: string): boolean => !!g && g.branch === branch && !g.dirty && !g.untracked && g.ahead === 0;
 
 /** "lothdesktop/sb1" as a machine sandbox reference, or undefined for a plain (host) sandbox id. */
 export function parseSandboxRef(ref: string): { machine: string; sandbox: string } | undefined {
@@ -4224,15 +4237,29 @@ export class MachineManager {
       const sb = s.machineId === m.id && s.machineSandbox ? gone.get(s.machineSandbox) : undefined;
       if (!sb || s.kind !== 'worker' || s.placeReleased || this.sessions.sessions.get(s.id)?.live) continue;
       const branch = workerBranch(s, sb);
-      const g = sb.git;
-      const whole = neverRan(s) || (!!g && g.branch === branch && !g.dirty && !g.untracked && g.ahead === 0);
-      if (!branch || !whole) {
+      if (!branch || !(neverRan(s) || wholeOnGitHub(sb, branch))) {
         console.warn(`machine ${m.id}: worker ${s.id} was in ${sb.id}, which is project ${project}'s now; its branch ${branch ?? '(none)'} may not be whole on GitHub, so it is not placed elsewhere by itself (w11545)`);
         continue;
       }
       s.placeReleased = { at: new Date().toISOString(), sandbox: sb.id, branch, why: `the game sandboxes of ${m.id} are project ${project}'s now` };
       this.store.putSession(s);
     }
+  }
+
+  /**
+   * w11587: worker `s` leaves the folder its daemon refused it (PEER_FOLDER_REFUSAL): it is placed in another one when its
+   * message goes (server/placeAgain.ts). False: a game sandbox whose branch may not be whole on GitHub, or a session that is
+   * no worker: another sandbox would start that branch without its commits, so it is asked for again.
+   */
+  private leaveRefused(m: Machine, s: SessionInfo, why: string): boolean {
+    if (s.placeReleased) return true;
+    const sb = m.sandboxes?.find((x) => x.id === s.machineSandbox);
+    const light = isLightId(s.machineSandbox);
+    const branch = light ? '' : sb && workerBranch(s, sb);
+    if (s.kind !== 'worker' || branch === undefined || (!light && !(branch && (neverRan(s) || wholeOnGitHub(sb!, branch))))) return false;
+    s.placeReleased = { at: new Date().toISOString(), sandbox: s.machineSandbox!, branch, why, ...(sb ? { path: sb.path } : {}), refused: true };
+    this.store.putSession(s);
+    return true;
   }
 
   private handle(sessionId: string) {
@@ -4439,6 +4466,12 @@ export class MachineManager {
         this.starting.delete(msg.sessionId);
         // Back in the send queue below, or said to have failed: either way not lost (w10691).
         this.unreported.dropAll(msg.sessionId);
+        // w11587: that folder is not for it: its message goes in another one on that computer.
+        if (sent && s.info.machineSandbox && PEER_FOLDER_REFUSAL.test(msg.error)) {
+          const moves = this.leaveRefused(m, s.info, msg.error);
+          this.sessions.requeueRefused(msg.sessionId, messageOf(sent), `${id}/${s.info.machineSandbox} is not free for it (${msg.error})${moves ? '; it is placed in another folder' : '; it waits for that one, as its branch may not be whole on GitHub'}`, Date.now(), 'machine');
+          return;
+        }
         // w3597: refused at an agent cap (a slot the portal counted free was not): the message waits for a slot in the
         // send queue, Queued, instead of the worker ending in error with nothing to retry it.
         if (sent && AGENT_CAP_REFUSAL.test(msg.error)) {
@@ -5096,10 +5129,11 @@ export class MachineManager {
     if (!this.offersLight(m.id)) throw new Error(`${m.id}'s daemon makes no light agent folders yet (w5924): it is updated once no agent runs there`);
     const making = this.lightMaking.get(m.id) ?? new Set<string>();
     this.lightMaking.set(m.id, making);
+    const others = new Set<string>();
     for (let attempt = 1; ; attempt++) {
       // w10895: a folder still being deleted is listed until it is gone, so its number is taken until then.
       const live = this.lightSessions(m.id).filter((s) => this.sessions.sessions.get(s.id)?.live);
-      const id = lightName([...lightFolders(this.store.machines.get(m.id)?.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making]);
+      const id = lightName([...lightFolders(this.store.machines.get(m.id)?.sandboxes).map((s) => s.id), ...live.map((s) => s.machineSandbox!), ...making, ...others]);
       making.add(id);
       try {
         const text = await this.sandboxCall(m.id, { op: 'create', sandbox: id, branch: '', base: '' }, 60_000);
@@ -5117,6 +5151,11 @@ export class MachineManager {
         if (now) this.store.putMachine(now);
         console.log(`light folder: ${m.id}/${id} made for ${why}`);
         return sb;
+      } catch (e) {
+        // w11587: the other portal on that computer took this number a moment ago, and it is not listed yet.
+        if (attempt >= 3 || !PEER_MADE.test((e as Error).message)) throw e;
+        others.add(id);
+        console.log(`light folder: ${m.id}/${id} is another portal's; another number is taken for ${why}`);
       } finally {
         making.delete(id);
       }

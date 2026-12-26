@@ -169,7 +169,7 @@ test('w8936: a cell answers /internal/ask and /internal/ask-answer through its d
     project: 'wingman',
     writePeople: () => ({ removed: [], changed: false }),
     closeUser: () => {},
-    applySettings: () => {},
+    applySettings: () => undefined,
     readJson: async (r: http.IncomingMessage) => (r as unknown as { body: unknown }).body,
     send: (res: http.ServerResponse, status: number, body: unknown) => got.push([status, body]),
     ask: (b: unknown) => ({ status: 200, body: { asked: b } }),

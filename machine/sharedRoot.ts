@@ -51,7 +51,7 @@ export interface SharedRootFacts {
   sessions: string[];
   /** Sandboxes and light folders a live session works in. */
   folders: string[];
-  /** The light folders it made: only it deletes them, whoever works in them. */
+  /** The light folders that are its own (w11587: the main daemon's too, every one no project made): only its workers start there, and only it deletes them. Absent: an older daemon, which cannot say. */
   made?: string[];
   /** w11579, a project's daemon: the light folders it waits for the main daemon to make caches for. */
   clones?: string[];
@@ -136,6 +136,9 @@ export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
   fs.renameSync(tmp, file);
 }
 
+/** w11587: said of a light folder of another portal's; the portal goes by it (server/machines.ts, PEER_FOLDER_REFUSAL). */
+export const PEER_OWNS = 'belongs to another portal on this machine (its daemon made it)';
+
 /** What the other daemons on this root hold, as one view. */
 export interface PeerView {
   /** Why it cannot be said what they hold, or undefined when every one is known. */
@@ -149,6 +152,9 @@ export interface PeerView {
   sessions: Set<string>;
   /** Lower case. */
   folders: Set<string>;
+  /** w11587: the light folders that are theirs, lower case; `madeUnknown`: why one of them cannot say which, so any not known as this daemon's own may be. */
+  made: Set<string>;
+  madeUnknown?: string;
   resumable: Set<string>;
   owners: Record<string, SessionOwner>;
   wakes: Map<string, number>;
@@ -177,6 +183,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     live: new Set(),
     sessions: new Set(),
     folders: new Set(),
+    made: new Set(),
     resumable: new Set(),
     owners: {},
     wakes: new Map(),
@@ -198,14 +205,21 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     if (!f) {
       v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
       // Of one unassigned nothing runs any more: it uses no folder now, whatever is finished.
-      if (!p.retired) v.silent ??= v.unknown;
+      if (!p.retired) {
+        v.silent ??= v.unknown;
+        v.madeUnknown ??= v.unknown;
+      }
       v.poolUnknown ??= v.unknown;
       continue;
     }
     v.places.push(...(f.pool ?? []).map((s) => s.path));
     if (!f.pool) v.poolUnknown ??= `project ${f.project}'s daemon has not said which sandboxes it has`;
     // A light folder it made is its own to delete, used or not, connected or not.
-    for (const id of f.made ?? []) v.folders.add(id.toLowerCase());
+    for (const id of f.made ?? []) {
+      v.folders.add(id.toLowerCase());
+      v.made.add(id.toLowerCase());
+    }
+    if (!f.made && !p.retired) v.madeUnknown ??= `project ${f.project}'s daemon does not say which light folders are its own (older code)`;
     if (p.retired) {
       // Its processes are gone, and nobody says any more which of its sessions are done: each keeps its folders. The game
       // sandboxes they worked in are the parent's again, whose portal saves what a worker left there (w2358).

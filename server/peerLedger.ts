@@ -218,6 +218,8 @@ export class PeerLedger {
 export interface SplitLedger {
   work: ReadonlyMap<string, WorkItem>;
   peer?: PeerLedger;
+  /** w11590: whose number an id is, when this portal does not hand it out (server/requestNumbers.ts). */
+  whose?: (id: string) => string | undefined;
 }
 
 /** A request by id: this ledger's, else the other's as it last answered. Only for reading: never change or store the result. */
@@ -233,9 +235,10 @@ export function unreadWork(s: SplitLedger, id: string): string | undefined {
 /** What to tell someone who named `id`, which is not in this ledger: the other has it, could not be read, or has none either. */
 export function missingWork(s: SplitLedger, id: string, none: string): string {
   const unread = unreadWork(s, id);
-  if (unread) return `${id} is not in this ledger, and ${unread}: whether it exists is not known; ask again in a minute`;
+  const whose = s.work.has(id.trim().toLowerCase()) ? undefined : s.whose?.(id);
+  if (unread) return `${id} is not in this ledger, and ${unread}: whether it exists is not known; ask again in a minute${whose ? `. ${whose}` : ''}`;
   const t = s.peer?.get(id);
-  return t ? `${t.id} is a request of ${s.peer!.name}, not of this one (${t.status}${t.mergedInto ? ` into ${t.mergedInto}` : ''} there): read or change it there` : none;
+  return t ? `${t.id} is a request of ${s.peer!.name}, not of this one (${t.status}${t.mergedInto ? ` into ${t.mergedInto}` : ''} there): read or change it there` : whose ? `${none}. ${whose}` : none;
 }
 
 function answerOf(q: Want, own: OwnLedger): Answer | undefined {

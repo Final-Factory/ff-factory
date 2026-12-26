@@ -197,6 +197,8 @@ export interface CellProxyDeps {
   machineLinkMode: () => MachineLinkMode;
   /** The hub's publicUrl, for the cell's (§3.3: <hub URL>/p/<id>). */
   publicUrl: () => string | undefined;
+  /** w11590: a cell took its request numbers (from `from`), and used numbers up to `usedBefore` before. */
+  tookNumbers?(id: string, from: number, usedBefore: number): void;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   now?: () => number;
@@ -702,7 +704,8 @@ export class CellProxy {
       const link = linkOf(m);
       return link === 'none' ? [] : [[mid, link] as const];
     }));
-    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null, machines };
+    const n = p?.requestNumbers;
+    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null, machines, ...(n ? { requestNumbers: { from: n.from, to: n.to, ...(n.both ? { both: n.both } : {}) } } : {}) };
   }
 
   /**
@@ -884,6 +887,10 @@ export class CellProxy {
         this.sent.set(key, { at: now, body: text });
         if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
         if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
+        if (p === '/internal/project') {
+          const n = (parsed(r.body) as { requestNumbers?: { from?: unknown; usedBefore?: unknown } } | undefined)?.requestNumbers;
+          if (typeof n?.from === 'number' && typeof n.usedBefore === 'number') this.d.tookNumbers?.(cell.id, n.from, n.usedBefore);
+        }
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
