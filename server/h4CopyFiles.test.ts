@@ -10,9 +10,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { AttachmentStore, type AttachmentRecord } from './attachments.ts';
-import { applyH4CopyFiles, checkH4CopyFiles } from './h4CopyFiles.ts';
+import { applyH4CopyFiles, checkH4CopyFiles, freeH4Originals } from './h4CopyFiles.ts';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
-import { COPIED_FILE, copyH4Files, undoH4Files } from './h4Files.ts';
+import { COPIED_FILE, FREED_SUFFIX, copyH4Files, undoH4Files } from './h4Files.ts';
 import { KEEP_RECORD, KEEP_REQUEST, keepCellFiles, releaseCellFiles, takeKeepRequest } from './h4KeepSettings.ts';
 import { setAppConfig } from './appConfig.ts';
 import { joinH4Cell } from './h4Join.ts';
@@ -181,13 +181,13 @@ describe('w11564: files a finished split left behind', () => {
     await applyH4CopyFiles(hub, cell);
     await store.takeImports();
     put(cell, 'data/uploads/s-ff/p2.png', 'changed by the cell since');
-    assert.deepEqual(undoH4Files(cell), { pictures: 3, attachments: 3, changedSince: 1 });
+    assert.deepEqual(undoH4Files(hub, cell), { pictures: 3, attachments: 3, changedSince: 1, onlyCopy: 0 });
     await store.takeImports();
     await store.pruneSoon();
     assert.equal(store.usage().files, 0);
     assert.ok(!has(cell, blob('bytes of work')));
     assert.deepEqual(tree(at(cell, 'uploads')), { ...was, [path.join('s-ff', 'p2.png')]: 'changed by the cell since' });
-    assert.deepEqual(undoH4Files(cell), { pictures: 0, attachments: 0, changedSince: 0 });
+    assert.deepEqual(undoH4Files(hub, cell), { pictures: 0, attachments: 0, changedSince: 0, onlyCopy: 0 });
     assert.deepEqual((await applyH4CopyFiles(hub, cell)).copied, { pictures: 3, attachments: 3 }, 'and it can be done again');
   });
 
@@ -223,7 +223,7 @@ describe('w11564: files a finished split left behind', () => {
       const left = (await checkH4CopyFiles(hub, into)).counts;
       assert.deepEqual([left.pictures.toCopy, left.attachments.toCopy, left.attachments.waiting], [0, 0, 0]);
 
-      undoH4Files(into);
+      undoH4Files(hub, into);
       await store.takeImports();
       await store.pruneSoon();
       assert.deepEqual([tree(at(into, 'uploads')), store.usage().files], [own, 0], `undo after a kill at step ${n}`);
@@ -261,32 +261,131 @@ describe('w11564: files a finished split left behind', () => {
     assert.ok(got.grew < 200 * MB, `grew by ${Math.round(got.grew / MB)} MB`);
   });
 
+  /** Frees the originals beside a running main portal. */
+  async function freeBeside(portal: AttachmentStore) {
+    const timer = setInterval(() => void portal.takeImports(), 20);
+    try {
+      return await freeH4Originals(hub, cell, { apply: true, pollMs: 5 });
+    } finally {
+      clearInterval(timer);
+    }
+  }
+  const NONE = { notInCell: 0, differs: 0, sharedSession: 0, portalNames: 0, gamePlayer: 0 };
+
+  it('frees the originals the cell has too: only counts unless told to, and never what the portal has or names', async () => {
+    const store = new AttachmentStore(path.join(cell, 'data'));
+    await applyH4CopyFiles(hub, cell);
+    await store.takeImports();
+    put(hub, 'data/transcripts/s-hub.jsonl', shows('h1'));
+    const was = tree(base);
+    const list = await freeH4Originals(hub, cell);
+    assert.deepEqual(tree(base), was, 'the list writes nothing');
+    assert.deepEqual([list.freed, list.pictures.files, list.pictures.kept, list.attachments.records, list.attachments.files, list.attachments.kept], [false, 2, { ...NONE, sharedSession: 1 }, 3, 3, NONE]);
+    assert.equal(list.bytes, 'picture onenobody names me'.length + 'bytes of workbytes of oldbytes of person'.length);
+
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const done = await freeBeside(portal);
+    assert.deepEqual({ ...done, freed: false }, list, 'it does what the list said');
+    await portal.pruneSoon();
+    for (const f of ['s-ff/p1.png', 's-ff/p2.png']) assert.ok(!has(hub, `uploads/${f}`) && has(cell, `uploads/${f}`), f);
+    for (const f of ['s-both/b1.png', 's-hub/h1.png', 's-nobody/n1.png', `s-ff/${TOMBSTONE}`]) assert.ok(has(hub, `uploads/${f}`), f);
+    for (const n of ['work', 'old', 'person']) assert.ok(!portal.get(id(n)) && !has(hub, blob(`bytes of ${n}`)) && store.get(id(n)) && has(cell, blob(`bytes of ${n}`)), n);
+    for (const n of ['other', 'hubs', 'hidden']) assert.ok(portal.get(id(n)) && has(hub, blob(`bytes of ${n}`)), n);
+
+    const again = await freeBeside(portal);
+    assert.deepEqual([again.bytes, again.pictures.gone, again.attachments.gone], [0, 2, 3]);
+    // The cell's copy is the only one now.
+    const cellWas = tree(at(cell, 'uploads'));
+    assert.deepEqual(undoH4Files(hub, cell), { pictures: 2, attachments: 0, changedSince: 0, onlyCopy: 5 });
+    await store.takeImports();
+    await store.pruneSoon();
+    assert.deepEqual(Object.keys(cellWas).filter((f) => !has(cell, `uploads/${f}`)).sort(), [path.join('s-both', 'b1.png'), path.join('s-ff', TOMBSTONE)].sort());
+    for (const n of ['work', 'old', 'person']) assert.equal(fs.readFileSync(store.pathOf(store.get(id(n))!), 'utf8'), `bytes of ${n}`);
+  });
+
+  it('keeps an original whose copy is gone, differs by a byte or was undone, and one the main portal names or shares', async () => {
+    const store = new AttachmentStore(path.join(cell, 'data'));
+    const index = JSON.parse(read(hub, 'attachments/index.json')) as { records: AttachmentRecord[] };
+    // A record of the portal's own with the same content.
+    index.records.push({ ...index.records.find((r) => r.id === id('old'))!, id: id('twin'), source: undefined, session: 's-hub' });
+    put(hub, 'data/attachments/index.json', index);
+    put(hub, 'data/uploads/s-ff/p3.png', 'copied, then lost');
+    put(hub, 'data/uploads/s-ff/p4.png', 'the portal shows me');
+    await applyH4CopyFiles(hub, cell);
+    assert.equal((await freeH4Originals(hub, cell)).attachments.kept.notInCell, 3, 'copies the cell has not taken in yet do not count');
+    await store.takeImports();
+    put(cell, 'data/uploads/s-ff/p1.png', 'picture onE');
+    fs.rmSync(at(cell, 'uploads/s-ff/p3.png'));
+    put(cell, `data/${blob('bytes of work')}`, 'bytes of wOrk');
+    put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: `/api/uploads/s-ff/p4.png and ${id('person')}` })}\n`);
+    const linked = path.join(base, 'snapshot');
+    fs.linkSync(at(hub, 'uploads/s-ff/p2.png'), linked);
+
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const done = await freeBeside(portal);
+    assert.deepEqual([done.pictures.files, done.pictures.bytesLinkedElsewhere, done.pictures.kept], [1, 'nobody names me'.length, { ...NONE, differs: 1, notInCell: 1, sharedSession: 1, portalNames: 1 }]);
+    assert.deepEqual([done.attachments.records, done.attachments.files, done.attachments.kept], [1, 0, { ...NONE, differs: 1, portalNames: 1 }], 'the twin keeps the file');
+    await portal.pruneSoon();
+    for (const f of ['p1', 'p3', 'p4']) assert.ok(has(hub, `uploads/s-ff/${f}.png`), f);
+    for (const n of ['work', 'person', 'twin']) assert.ok(fs.existsSync(portal.pathOf(portal.get(id(n))!)), n);
+
+    put(hub, 'data/uploads/s-ff/p2.png', 'nobody names me');
+    undoH4Files(hub, cell);
+    const undone = await freeH4Originals(hub, cell);
+    assert.deepEqual([undone.bytes, undone.pictures.kept, undone.attachments.kept], [0, NONE, NONE], 'an undone copy frees nothing');
+  });
+
+  it('frees nothing beside a history it cannot read, and leaves no list behind when the main portal does not answer', async () => {
+    const store = new AttachmentStore(path.join(cell, 'data'));
+    await applyH4CopyFiles(hub, cell);
+    await store.takeImports();
+    put(hub, 'data/transcripts/s-hub.jsonl.gz', 'not a gz');
+    const was = tree(hub);
+    assert.equal((await freeH4Originals(hub, cell)).unreadableHistories, 1);
+    await assert.rejects(freeH4Originals(hub, cell, { apply: true }), /do not unpack/);
+    assert.deepEqual(tree(hub), was);
+    fs.rmSync(at(hub, 'transcripts/s-hub.jsonl.gz'));
+    await assert.rejects(freeH4Originals(hub, cell, { apply: true, waitMs: 30, pollMs: 5 }), /is it running/);
+    assert.deepEqual(fs.readdirSync(at(hub, 'attachments/import')), []);
+    assert.ok(new AttachmentStore(path.join(hub, 'data')).get(id('work')));
+    // While the list waits, neither an undo nor a rollback runs.
+    put(hub, `data/attachments/import/x${FREED_SUFFIX}/list.json`, { forget: [] });
+    assert.throws(() => undoH4Files(hub, cell), /in a few minutes/);
+    assert.throws(() => joinH4Cell(hub, cell, { onCopy: true }), /has not yet dropped/);
+  });
+
   it('refuses, writing nothing, without a marked split; the command prints counts, and names only when asked', () => {
     const run = (...a: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'h4CopyFiles.ts'), hub, cell, ...a], { encoding: 'utf8' });
     const plain = run();
     assert.equal(JSON.parse(plain.stdout).pictures.missing, 2, plain.stderr);
     assert.ok(!plain.stdout.includes('s-ff'));
     assert.ok(JSON.parse(run('--missing').stdout).missing.pictures.includes('s-ff/lost'));
+    const originals = JSON.parse(run('--originals').stdout);
+    assert.deepEqual([originals.action, originals.freed, originals.bytes], ['free-originals', false, 0]);
     assert.equal(run('--apply', '--undo').status, 2);
     assert.ok(!has(cell, COPIED_FILE));
     fs.rmSync(at(hub, H4_REPORT));
     const was = tree(base);
-    for (const flag of ['--apply', '--undo']) assert.equal(run(flag).status, 1);
+    for (const flag of ['--apply', '--undo', '--originals', '--free-originals']) assert.equal(run(flag).status, 1);
     assert.deepEqual(tree(base), was);
   });
 
   it('tells recent files that are nowhere from old ones', async () => {
-    const event = (t: string, text: string, ...images: string[]) => `${JSON.stringify({ seq: 1, t, kind: 'user', text, images: images.map((i) => ({ id: i, mediaType: 'image/png' })) })}\n`;
+    const event = (t: string, text: string, ...images: string[]) => `${JSON.stringify({ kind: 'user', text, images: images.map((i) => ({ id: i, mediaType: 'image/png' })), seq: 1, t })}\n`; // as store.ts writes it
     const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
-    put(cell, 'data/transcripts/s-ff.jsonl', event(day(40), `old ${id('ancient')}`, 'p1', 'oldpic') + event(day(5), `new ${id('new')} /api/uploads/s-ff/newurl`, 'p1', 'newpic'));
+    put(cell, 'data/transcripts/s-ff.jsonl', event(day(40), `old ${id('ancient')}`, 'p1', 'oldpic') + event(day(5), `new ${id('new')} /api/uploads/s-ff/newurl`, 'p1', 'newpic') + `${JSON.stringify({ seq: 9, t: day(3), text: id('first') })}\n`);
     const { items } = JSON.parse(read(cell, 'work.json')) as { items: object[] };
-    put(cell, 'data/work.json', { items: [...items, { id: 'w92', status: 'active', brief: id('open') }, { id: 'w93', status: 'done', brief: id('closed') }] });
+    put(cell, 'data/work.json', { items: [...items, { id: 'w92', title: 'belts', status: 'active', brief: id('open') }, { id: 'w93', status: 'done', brief: id('closed') }] });
     const state = JSON.parse(read(cell, 'state.json')) as { sessions: object[] };
-    put(cell, 'data/state.json', { ...state, sessions: [...state.sessions, { id: 's-wait', waitingOn: { who: 'x', about: '/api/uploads/s-ff/card' } }] });
-    const { counts, missing } = await checkH4CopyFiles(hub, cell);
-    assert.deepEqual(missing.recent, [id('new'), id('open'), 's-ff/card', 's-ff/newpic', 's-ff/newurl']);
+    put(cell, 'data/state.json', { ...state, sessions: [...state.sessions, { id: 's-wait', status: 'idle', waitingOn: { at: '2026-11-20T00:00:00Z', who: 'x', about: '/api/uploads/s-ff/card' } }] });
+    const mock = path.join('review', 'w5475-mocks', `map-${id('open')}-1080.png`);
+    put(cell, mock, 'a copy');
+    put(cell, 'review/w5475-mocks/other-att_zzzzzzzzzzzz.png', 'not missing');
+    const { counts, missing, copiesInReview } = await checkH4CopyFiles(hub, cell);
+    assert.deepEqual(copiesInReview, { [id('open')]: path.join(cell, mock) });
+    assert.deepEqual(missing.recent, [`${id('first')}: chat s-ff`, `${id('new')}: chat s-ff`, `${id('open')}: request w92 (active: belts), in its brief`, 's-ff/card: waiting card of s-wait (idle, since 2026-11-20T00:00:00Z)', 's-ff/newpic: chat s-ff', 's-ff/newurl: chat s-ff']);
     assert.equal(counts.recent.picturesMissing, 3);
-    assert.equal(counts.recent.attachmentsMissing, 2);
+    assert.equal(counts.recent.attachmentsMissing, 3);
     for (const x of [id('ancient'), id('closed')]) assert.ok(missing.attachments.includes(x), x);
     assert.ok(missing.pictures.includes('s-ff/oldpic'));
   });
@@ -395,9 +494,31 @@ describe('w11564: a new split and its rollback', () => {
     assert.deepEqual(Object.keys(JSON.parse(read(hub, `uploads/s-ff/${TOMBSTONE}`))).sort(), ['gone.png', 'later.png']);
   });
 
+  it('a rollback after the originals were freed has every file again', async () => {
+    await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+    const before = tree(at(hub, 'uploads'));
+    const past = new Date(Date.now() - 60_000);
+    for (const rel of Object.keys(tree(hub, cell))) if (!rel.endsWith(H4_REPORT)) fs.utimesSync(path.join(hub, rel), past, past);
+    const store = new AttachmentStore(path.join(cell, 'data'));
+    await store.takeImports();
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const timer = setInterval(() => void portal.takeImports(), 20);
+    const done = await freeH4Originals(hub, cell, { apply: true, pollMs: 5 }).finally(() => clearInterval(timer));
+    assert.ok(done.pictures.files >= 2 && done.attachments.records === 3, JSON.stringify(done));
+    await portal.pruneSoon();
+    fileWrites.settleSync();
+    assert.ok(!has(hub, 'uploads/s-ff/p1.png') && !has(hub, blob('bytes of work')));
+
+    joinH4Cell(hub, cell, { onCopy: true });
+    assert.deepEqual(tree(at(hub, 'uploads')), before);
+    const joined = new AttachmentStore(path.join(hub, 'data'));
+    await joined.takeImports();
+    for (const n of ['work', 'old', 'person', 'other', 'hubs', 'hidden']) assert.equal(fs.readFileSync(joined.pathOf(joined.get(id(n))!), 'utf8'), `bytes of ${n}`);
+  });
+
   it('a rollback before the cell took them in, or after an undo, loses none', async () => {
     await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
-    undoH4Files(cell);
+    undoH4Files(hub, cell);
     joinH4Cell(hub, cell, { onCopy: true });
     const joined = new AttachmentStore(path.join(hub, 'data'));
     await joined.takeImports();

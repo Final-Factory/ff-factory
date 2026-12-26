@@ -740,8 +740,8 @@ export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4
   }
   copyIfExists(path.join(hubData, 'spend-days.json'), path.join(ffData, 'spend-days.json'));
 
-  // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies: its
-  // clean-up removes them in time, and a rollback finds them there. The cell takes the attachments in when it starts.
+  // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies
+  // until `fffctl migrate-h4 free-originals --apply`; a rollback's join brings back what the hub has no more. The cell takes the attachments in when it starts.
   const files = await copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
 
   // 11. Update hub config.json, ff config.json, and hub projects.json
