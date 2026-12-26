@@ -9,6 +9,7 @@ import { mirror, realSessionGitFs, removeSessionGit } from '../server/sessionGit
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
 import { childGitLaunch, type ChildGitFence } from './childGit.ts';
+import { windowsIntegrity } from './procView.ts';
 import { LowCopies, NO_READ_UP, labelScript } from './lowIntegrity.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, readLockArgs, writeLockArgs } from './writeLock.ts';
 
@@ -22,6 +23,13 @@ export const F: WorkerFence = { kind: 'seatbelt', root: '/r', home: '/h', darwin
 
 export const ELEVATED = 'this elevated token passes integrity labels';
 export const win = process.platform === 'win32';
+/**
+ * Why this process cannot stand in for a daemon, or undefined: a worker's session on Windows runs at Low, and Windows lets
+ * no process give a child a higher label than its own, so the Medium run of testsAsDaemon cannot start (w11579, on BEAST).
+ */
+export function fencedSession(level = win ? windowsIntegrity() : undefined): string | undefined {
+  return level === 'low' || level === 'untrusted' ? `already inside the worker fence (${level} integrity): no daemon's Medium run can start from here; CI runs it` : undefined;
+}
 const CLOSED = ['secrets', 'tmp-daemon'];
 /**
  * Windows: a Git whose shell starts at Low, as a computer's `<root>\tools\git` is: msys tells its installs apart by where they are, and

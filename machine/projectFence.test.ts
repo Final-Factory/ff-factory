@@ -12,6 +12,7 @@ import type { LaunchSpec } from '../server/launch.ts';
 import { testsAsDaemon } from '../server/lowRunTest.ts';
 import { removeTmp, tmpDir } from '../server/testTmp.ts';
 import type { DaemonConfig } from './daemon.ts';
+import { fencedSession } from './fencedTestKit.ts';
 import { fenceSpawner, SANDBOX_EXEC } from '../server/workerFence.ts';
 import { ownTempSpawner } from './ownTempWin.ts';
 import { childFenceFile, FULL_LEFT_OUT, fullChildConfig } from './childDaemons.ts';
@@ -162,6 +163,8 @@ const LIVE = 'a project daemon on a shared root starts its workers inside the ma
 test(LIVE, { timeout: 290_000 }, async (t) => {
   const none = noFence();
   if (none) return t.skip(none);
+  const fenced = fencedSession();
+  if (fenced) return t.skip(fenced);
   if (process.platform === 'win32' && !process.env[AS_DAEMON]) {
     // A GitHub runner's elevated token passes every integrity label.
     const { status, out, err } = testsAsDaemon(tmpDir('w11579-win-', t), [import.meta.filename], [`"--test-name-pattern=${LIVE}"`], { [AS_DAEMON]: '1' });
