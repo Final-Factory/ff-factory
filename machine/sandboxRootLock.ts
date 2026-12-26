@@ -73,25 +73,30 @@ export interface RootLockDeps {
   reach: LowReach;
   log: (line: string) => void;
   isLink?: (p: string) => boolean;
+  /** w11592: another folder closed the same way (`sandboxRoot` then names it): what the log calls the lock, the folders it closes, and what `on` makes first. */
+  name?: string;
+  places?: readonly string[];
+  make?: () => void;
 }
 
 /**
- * Brings the two folders' labels in line with the mode. "on" is proven before it stays: a Low program must be refused in both
- * folders and still write in a folder the daemon makes in each; otherwise the old label goes back. Answers whether "on" holds.
+ * Brings the folders' labels in line with the mode. "on" is proven before it stays: a Low program must be refused in each
+ * folder and still write in a folder the daemon makes in each; otherwise the old label goes back. Answers whether "on" holds.
  * Never throws.
  */
 export async function applySandboxRootLock(d: RootLockDeps): Promise<boolean> {
   const isLink = d.isLink ?? ((p: string) => fs.lstatSync(p).isSymbolicLink());
+  const name = d.name ?? 'sandbox root lock';
   try {
     if (!fs.existsSync(d.sandboxRoot)) {
-      if (d.mode === 'on') d.log(`sandbox root lock: ${d.sandboxRoot} is not there, nothing closed`);
+      if (d.mode === 'on') d.log(`${name}: ${d.sandboxRoot} is not there, nothing closed`);
       return false;
     }
-    if (d.mode === 'on') fs.mkdirSync(path.join(d.sandboxRoot, LIGHT_DIR), { recursive: true });
-    const there = lockedPlaces(d.sandboxRoot).filter((p) => fs.existsSync(p));
+    if (d.mode === 'on') (d.make ?? (() => void fs.mkdirSync(path.join(d.sandboxRoot, LIGHT_DIR), { recursive: true })))();
+    const there = (d.places ?? lockedPlaces(d.sandboxRoot)).filter((p) => fs.existsSync(p));
     const linked = there.filter(isLink);
     if (linked.length) {
-      d.log(`sandbox root lock: WARNING: ${linked.join(', ')} is a link, so no label was changed`);
+      d.log(`${name}: WARNING: ${linked.join(', ')} is a link, so no label was changed`);
       return false;
     }
     const locked: string[] = [];
@@ -103,21 +108,21 @@ export async function applySandboxRootLock(d: RootLockDeps): Promise<boolean> {
     }
     if (d.mode !== 'on') {
       const bad = await setLabels(locked, OPEN_SDDL, d.exec);
-      if (bad) d.log(`sandbox root lock: WARNING: ${d.mode}, but the old label could not be put back: ${bad}`);
-      else if (locked.length) d.log(`sandbox root lock: ${d.mode}: the old label is back on ${locked.join(', ')}`);
+      if (bad) d.log(`${name}: WARNING: ${d.mode}, but the old label could not be put back: ${bad}`);
+      else if (locked.length) d.log(`${name}: ${d.mode}: the old label is back on ${locked.join(', ')}`);
       return false;
     }
     const bad = await setLabels(open, LOCKED_SDDL, d.exec);
     const checked = bad ? { ok: false, why: bad } : await inMadeFolders(there, (made) => d.reach({ closed: there, open: made })).catch((e: Error) => ({ ok: false, why: e.message }));
     if (checked.ok) {
-      d.log(`sandbox root lock: on: only the daemon makes files and folders in ${there.join(' and ')} (checked at Low)`);
+      d.log(`${name}: on: only the daemon makes files and folders in ${there.join(' and ')} (checked at Low)`);
       return true;
     }
     const back = await setLabels(there, OPEN_SDDL, d.exec);
-    d.log(`sandbox root lock: WARNING: NOT on: ${checked.why ?? 'the check failed'}; ${back ? `and the old label could not be put back: ${back}` : 'the old label is back and workers run as before'}`);
+    d.log(`${name}: WARNING: NOT on: ${checked.why ?? 'the check failed'}; ${back ? `and the old label could not be put back: ${back}` : 'the old label is back and workers run as before'}`);
     return false;
   } catch (e) {
-    d.log(`sandbox root lock: WARNING: not applied: ${(e as Error).message}`);
+    d.log(`${name}: WARNING: not applied: ${(e as Error).message}`);
     return false;
   }
 }
@@ -142,7 +147,7 @@ export interface RootAuditDeps {
 const LIGHT_NAME = /^(agent\d{1,3}|\.trash-agent\d{1,3}-\d+|own-.+|.+\.ffclean-\d+)$/;
 const SLOT_NAME = /^slot\d+$/;
 /** The daemon's worker notes (sandboxWorkers.ts), what a move to a new root or a dev drive sets aside, a clean-up's aside name. */
-const DAEMON_NAME = /^(\.ff-workers|\.ffw-rehome|.+\.before-dev-drive(-\d+)?|.+\.ffclean-\d+)$/;
+export const DAEMON_NAME = /^(\.ff-workers|\.ffw-rehome|.+\.before-dev-drive(-\d+)?|.+\.ffclean-\d+)$/;
 const shown = (n: string): string => JSON.stringify(n.slice(0, 80));
 
 /**

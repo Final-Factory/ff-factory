@@ -56,6 +56,7 @@
 # --slot-fence off|warn|on (w5616) sets the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"): warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing, on is the enforcing fence (not built yet: the daemon runs it as warn), off (the default) stops the watch;
 # --own-temp off|warn|on (w11505) sets daemon.json ownTemp, every OS: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"): warn logs what on would refuse, on refuses it, off (the default) is the way back; applies to workers started after it;
 # --sandbox-root-lock off|warn|on (w11589) sets daemon.json sandboxRootLock, which acts on Windows only: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts): warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit;
+# --ffu-slots-lock off|warn|on (w11592) sets daemon.json ffuSlotsLock, which acts on Windows only: whether a worker may make files and folders right in <root>/ffu-sandboxes, beside the ffu slots (machine/ffuSlotsLock.ts): warn (the default) changes no label and the ffu slots audit counts what on would refuse; on (needs ffuSlotLease; warn without it) labels that folder so that only the daemon makes things in it, and puts the old label back if its own check fails; off is the way back and stops the audit;
 # --editor-tmpdir on|off (macOS and Linux, w5833) gives each sandbox's Unity editor its own temp folder under the root;
 # --editor-fence true|false (w6340) sets daemon.json editorFence, every OS: true enforces the sandbox editors' fence (macOS Seatbelt, Linux Landlock), false turns it off; left out: daemon.json's own, else the OS's default; turning it on needs lothsahn's go;
 # --worker-pref-fence true|false (macOS only, w6340, w5659) sets daemon.json workerPrefFence: true refuses fenced workers' and sandbox editors' preference writes (cfprefsd), false is the recovery;
@@ -123,6 +124,7 @@ while [ $# -gt 0 ]; do
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --own-temp) case "${2:-}" in off|warn|on) OWNTEMP=$2 ;; *) echo "--own-temp is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --sandbox-root-lock) case "${2:-}" in off|warn|on) SANDBOXROOTLOCK=$2 ;; *) echo "--sandbox-root-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
+    --ffu-slots-lock) case "${2:-}" in off|warn|on) FFUSLOTSLOCK=$2 ;; *) echo "--ffu-slots-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --slot-claude-home) case "${2:-}" in off|warn|on) SLOTHOME=$2 ;; *) echo "--slot-claude-home is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-slot-lease) case "${2:-}" in off|on|start) FFULEASE=$2 ;; *) echo "--ffu-slot-lease is off, on or start, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-cache-share) case "${2:-}" in off|cargo|on) FFUCACHESHARE=$2 ;; *) echo "--ffu-cache-share is off, cargo or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
@@ -358,6 +360,7 @@ if [ "$UPDATE" = 1 ]; then
   [ -z "${SLOTFENCE:-}" ] || UARGS+=(--slot-fence "$SLOTFENCE")
   [ -z "${OWNTEMP:-}" ] || UARGS+=(--own-temp "$OWNTEMP")
   [ -z "${SANDBOXROOTLOCK:-}" ] || UARGS+=(--sandbox-root-lock "$SANDBOXROOTLOCK")
+  [ -z "${FFUSLOTSLOCK:-}" ] || UARGS+=(--ffu-slots-lock "$FFUSLOTSLOCK")
   [ -z "${SLOTHOME:-}" ] || UARGS+=(--slot-claude-home "$SLOTHOME")
   [ -z "${FFULEASE:-}" ] || UARGS+=(--ffu-slot-lease "$FFULEASE")
   [ -z "${FFUCACHESHARE:-}" ] || UARGS+=(--ffu-cache-share "$FFUCACHESHARE")

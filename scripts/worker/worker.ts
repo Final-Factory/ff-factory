@@ -3139,6 +3139,8 @@ export interface UpdateFlags {
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11589, Windows: daemon.json sandboxRootLock: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Left out: daemon.json as it is. */
   sandboxRootLock?: 'off' | 'warn' | 'on';
+  /** w11592, Windows: daemon.json ffuSlotsLock: whether a worker may make files and folders right in <root>/ffu-sandboxes, beside the ffu slots (machine/ffuSlotsLock.ts). warn (the default) changes no label and the ffu slots audit counts what on would refuse; on (needs ffuSlotLease; warn without it) labels that folder so that only the daemon makes things in it, and puts the old label back if its own check fails; off is the way back and stops the audit. Left out: daemon.json as it is. */
+  ffuSlotsLock?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
@@ -3640,9 +3642,21 @@ export function sandboxRootLockFlag(v: string | undefined): 'off' | 'warn' | 'on
   return v;
 }
 
+/** `--ffu-slots-lock off|warn|on` (w11592): anything else is refused, never guessed at. Exported for tests. */
+export function ffuSlotsLockFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--ffu-slots-lock is off, warn or on, not "${v}"`);
+  return v;
+}
+
 /** daemon.json with sandboxRootLock set (w11589); every platform. Exported for tests. */
 export function applySandboxRootLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, sandboxRootLock: setting } : config;
+}
+
+/** daemon.json with ffuSlotsLock set (w11592); every platform. Exported for tests. */
+export function applyFfuSlotsLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, ffuSlotsLock: setting } : config;
 }
 
 /** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
@@ -3757,7 +3771,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applySandboxRootLock(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.sandboxRootLock), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applyFfuSlotsLock(applySandboxRootLock(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.sandboxRootLock), f.ffuSlotsLock), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -4227,6 +4241,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.ownTemp) say(`own temp: ${f.ownTemp}`);
   if (f.sandboxRootLock) say(`sandbox root lock: ${f.sandboxRootLock}`);
+  if (f.ffuSlotsLock) say(`ffu slots lock: ${f.ffuSlotsLock}`);
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
   if (f.ffuCacheShare) say(`ffu cache share: ${f.ffuCacheShare}`);
@@ -5807,6 +5822,9 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--sandbox-root-lock off|warn|on] (w11589, acts on Windows: whether a worker may make files and folders right in <root>/sandboxes
              and its agent-work; warn, the default, changes no label and counts what on would refuse; on refuses it; off is the way
              back; applies at the daemon's start; daemon.json sandboxRootLock; default: as daemon.json has it, warn if it has none)
+            [--ffu-slots-lock off|warn|on] (w11592, acts on Windows: whether a worker may make files and folders right in
+             <root>/ffu-sandboxes; warn, the default, changes no label and counts what on would refuse; on (needs ffuSlotLease) refuses it; off is the way
+             back; applies at the daemon's start; daemon.json ffuSlotsLock; default: as daemon.json has it, warn if it has none)
             [--slot-claude-home off|warn|on] (w5616, every OS: warn makes each sandbox slot's own Claude
              Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
              plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
@@ -6027,6 +6045,7 @@ export async function main(argv = process.argv.slice(2)) {
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const ownTemp = flags.has('own-temp') ? ownTempFlag('') : ownTempFlag(opts['own-temp']);
     const sandboxRootLock = flags.has('sandbox-root-lock') ? sandboxRootLockFlag('') : sandboxRootLockFlag(opts['sandbox-root-lock']);
+    const ffuSlotsLock = flags.has('ffu-slots-lock') ? ffuSlotsLockFlag('') : ffuSlotsLockFlag(opts['ffu-slots-lock']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
     const rustBuildJobs = flags.has('rust-build-jobs') ? rustBuildJobsFlag('') : rustBuildJobsFlag(opts['rust-build-jobs']);
@@ -6084,6 +6103,7 @@ export async function main(argv = process.argv.slice(2)) {
       ...(slotFence ? { slotFence } : {}),
       ...(ownTemp ? { ownTemp } : {}),
       ...(sandboxRootLock ? { sandboxRootLock } : {}),
+      ...(ffuSlotsLock ? { ffuSlotsLock } : {}),
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(ffuSlotLease ? { ffuSlotLease } : {}),
       ...(ffuCacheShare ? { ffuCacheShare } : {}),

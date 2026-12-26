@@ -49,6 +49,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   resendBaseline: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
   sandboxRootAudit: 'skip-when-paused',
+  ffuSlotsAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
   'runnerUnits.tick': 'skip-when-paused',

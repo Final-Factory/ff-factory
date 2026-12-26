@@ -24,6 +24,7 @@ import {
   whereCargoHome,
   FFU_SLOT_LEASE_VAR,
   brokeredSlotArgs,
+  DAEMON_BACK_MS,
   brokerWanted,
   cargoHomeFor,
   envLines,
@@ -227,6 +228,33 @@ test("w5616: a brokered take writes the daemon's slot with the worker's own line
     assert.equal(r.code, 3, e.message);
     assert.equal(r.locals, 0, `${e.message}: not run here as well`);
   }
+  // w11592: where only the daemon may write in the slots' folder, a local run cannot work: the ask is repeated until it is back.
+  const away = async (answers: (BrokeredAnswer | Error)[], argv = ['take', '--branch', 'feat']) => {
+    let at = NOW;
+    const d = { ...deps(root, 'aaaa1111', { lease: true }), now: () => at };
+    let asked = 0;
+    const code = await ffuSlotBrokered(
+      argv,
+      d,
+      async () => {
+        const a = answers[Math.min(asked++, answers.length - 1)]!;
+        if (a instanceof Error) throw a;
+        return a;
+      },
+      () => assert.fail('not run here'),
+      async (ms) => void (at += ms),
+      () => true,
+    );
+    return { code, asked, said: d.said.join(''), waited: at - NOW };
+  };
+  const gone = new RpcUnavailable('no daemon rpc');
+  const back = await away([gone, new RpcRefused('no such call', 404), { code: 0, slot: 'slot3', say: '' }]);
+  assert.deepEqual([back.code, back.asked], [0, 3]);
+  assert.equal(back.said.match(/only it may write in/g)?.length, 1, 'said once');
+  assert.deepEqual([(await away([gone, { code: 0, say: '' }], ['release'])).code, (await away([new RpcRefused('bad', 400)])).code], [0, 3]);
+  const never = await away([gone]);
+  assert.deepEqual([never.code, never.waited], [3, DAEMON_BACK_MS]);
+  assert.match(never.said, /Nothing was changed; run the same command again later/);
   const lost = await run(['take'], new RpcTimedOut('the daemon dropped ffu/slot before answering'));
   assert.match(lost.d.said.join(''), /ffu-slot where/, 'a lost answer says how to find the slot it may have given');
 });

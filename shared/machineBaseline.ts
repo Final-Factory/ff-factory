@@ -98,6 +98,7 @@ export const FEATURE_KEYS = [
   'slotFence',
   'ownTemp',
   'sandboxRootLock',
+  'ffuSlotsLock',
   'slotClaudeHome',
   'ffuSlotLease',
   'ffuCacheShare',

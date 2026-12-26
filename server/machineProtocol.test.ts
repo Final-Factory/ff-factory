@@ -342,6 +342,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
 // w11589 (no bump): `sandboxRootLock`, optional, in the update flags (portal to daemon). An older daemon ignores it and its sandboxes
 // root stays as it is; an older portal never sends it, and the daemon keeps its own setting (warn when unset).
+// w11592 (no bump): `ffuSlotsLock`, optional, in the update flags (portal to daemon): the same for `<root>/ffu-sandboxes`.
 // w11545 (no bump): `partKnown?` on `welcome` (portal to daemon, optional): workers whose requests are partly in another portal. An
 // older daemon ignores it and judges them as before; an older portal omits it, and this daemon then takes each worker it names as known.
 // w11545 (no bump): `project_unassigned` (daemon to portal): the project is off this computer. An older portal ignores it (it forgot
