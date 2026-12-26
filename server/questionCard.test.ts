@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, clickedAnswer, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
+import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, clicked, clickedOn, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
 import { asksANoteAnswers, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 
@@ -178,8 +178,9 @@ test('w9197: asksANoteAnswers("all") answers every remaining question even when 
 
 test('w11569: the answer in a click message is read without the question it quotes', () => {
   const w = { id: 'w7', title: 'Belts', question: { text: 'Delete the old belts?', at: '2026-12-14T10:00:00Z' } } as unknown as WorkItem;
-  assert.equal(clickedAnswer('w7', answerMessage(w, 'Keep them.\n\nAll of them.')), 'Keep them.\n\nAll of them.');
-  assert.equal(clickedAnswer('w7', ownerAnswerMessage(w, 'Keep them.', ['Ben'])), 'Keep them.');
-  assert.equal(clickedAnswer('w8', answerMessage(w, 'Keep them.')), undefined);
-  assert.equal(clickedAnswer('w7', 'Please put this on w7 as my answer: keep them'), undefined);
+  assert.deepEqual(clicked(answerMessage(w, 'Keep them.\n\nAll of them.')), { id: 'w7', asked: 'Delete the old belts?', answer: 'Keep them.\n\nAll of them.' });
+  assert.equal(clicked(ownerAnswerMessage(w, 'Keep them.', ['Ben']))?.answer, 'Keep them.');
+  assert.equal(clicked('Please put this on w7 as my answer: keep them'), undefined);
+  assert.equal(clickedOn('Delete the old belts?', w), true);
+  assert.equal(clickedOn('Delete the old saves?', w), false);
 });

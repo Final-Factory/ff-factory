@@ -3932,7 +3932,7 @@ with `review_card`:
 | `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. Wording that brings in something only a person decides is refused. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
 | `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
-| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card the orchestrator could answer from facts, and with the review on log, none |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
 
 Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
 the person the request runs for, also when the card is meant for someone else. When that person
@@ -3955,6 +3955,10 @@ pauses and holds, approvals and permissions, security and access, design and tas
 question, or a picture to judge. It reads words, so it refuses too much rather than too little. The card's text is data:
 the message says so, and nothing in it can choose the outcome.
 
+**What the word lists cannot do.** They judge words, not meaning: a worker that describes a risky step only in harmless words can still get
+an orchestrator's answer to it. That is why the answer itself opens nothing: it is marked as the orchestrator's, sets no approval, says it
+is no go for deleting, spending, publishing, releasing or changing settings, and stands under "Answered for you" with an undo.
+
 **"Answered for you"** on the Waiting tab lists what was answered or closed for a person in the last 7 days: question, answer, reason
 and "Undo and ask me", which reopens the question and tells the worker. The answer for a worker that is gone goes to the
 dispatcher, to start the work with. A gate the worker's report named is not opened by it. Every such answer ends by saying it is no
@@ -3962,10 +3966,12 @@ go for deleting, spending, publishing, releasing or changing settings, computers
 
 **A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
 person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
-it open. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted.
+it open, and so does a note that asks back or puts it off ("which reports?", "ask me tomorrow"); on what only a person decides the note must name
+the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted.
 
 **One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
-same answers and every word of one in the other (`askedAgain`); reworded, it is reviewed again. Any other stays open beside it, and `withdraw` closes only the one
+same answers and every word of one in the other (`askedAgain`); reworded, it is reviewed again. Any other stays open beside it: while
+the new one is in review it waits behind the one the person has, and a click answers the card it was made on, also when another has come to the front since; `withdraw` closes only the one
 whose words it gives, also when it is the only one. The dispatcher's second question on a request must carry its first, still open one. Asked
 again while it is being checked, a card keeps its first time limit.
 

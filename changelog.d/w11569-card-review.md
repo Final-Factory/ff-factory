@@ -6,4 +6,5 @@
   reviewed". A card a person has stays open until they answer or it is moot, whatever its worker or request does meanwhile;
   a worker's second, different question no longer replaces its first, a dispatcher's is asked together with it, and a note
   about something else no longer answers it.
-  Setting `cardReview`: "off", "log" (the default for now) or "on". Docs: orchestrators.md, "Every card is reviewed first".
+  Setting `cardReview`: "off", "log" (the default for now) or "on". A card its person already has is never closed by an orchestrator, and a click answers the card it was made on.
+  Docs: orchestrators.md, "Every card is reviewed first".

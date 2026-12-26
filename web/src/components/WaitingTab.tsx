@@ -417,6 +417,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
   if (ask === 'approve') return <ApproveCard app={app} w={w} mine={mine} reviewers={reviewers} details={details} testId={`wait-${w.id}`} summary={summary} />;
   if (handUpCardOf(w)) return <HandUpCard w={w} mine={mine} details={details} testId={`wait-${w.id}`} summary={summary} />;
   const r = w.needsYou;
+  const more = (w.needsYouMore ?? []).filter((x) => !x.held).length;
   const cq = cardQuestions(w);
   // A wait with no question of its own (a worker's permission, a report that ends asking): the summary's question.
   const question = cq.asks.length ? '' : cq.text || sum.question || plainQuestion(item.text);
@@ -496,9 +497,9 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
               The project's orchestrator adds: {w.needsYou.added}
             </p>
           )}
-          {!!w.needsYouMore?.length && (
+          {more > 0 && (
             <p className="small dim" data-testid={`wait-more-${w.id}`}>
-              {w.needsYouMore.length === 1 ? 'One more question' : `${w.needsYouMore.length} more questions`} on this request {w.needsYouMore.length === 1 ? 'comes' : 'come'} after this one.
+              {more === 1 ? 'One more question' : `${more} more questions`} on this request {more === 1 ? 'comes' : 'come'} after this one.
             </p>
           )}
           {w.needsYou?.asWritten && !w.needsYou.answered && (

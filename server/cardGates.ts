@@ -112,26 +112,31 @@ const RISKY = /\b(only|anyway|regardless|without|away|backups?|copies|archives?|
 const KNOWN_WORDS = new Set(
   (
     'a an of the this that these those it its their i we in on at to for from by with into as or and is are do does be too also both same other another each which what where how when should you want me ' +
-    'one two three four five six seven eight nine ten first second third new existing found here there then instead now go goes going back between per many much long ' +
-    'fix write rerun re-run run use used cover say says include add read look check test measure try wait compare search find investigate reproduce note document log sort group split copy update rename mean means ' +
+    'one two three four five six seven eight nine ten first second third new found here there then instead now between per many much long ' +
+    'fix write rerun re-run run use used cover say says include add read look check test measure try wait compare search find investigate reproduce note document log sort group split mean means ' +
     'tests checks doc docs documentation comment comments helper helpers function functions class classes method methods changelog notes type types lint typecheck case cases fixture fixtures report reports ' +
-    'variable variables bug bugs error errors message messages logs line lines file files folder folders pull request requests branch build main version unity map asteroid belt station crash crashes desync misplaced ' +
-    'failing failed fails fail passing passes pass module value argument parameter return returns code name names word words language ' +
+    'variable variables bug bugs error errors message messages logs line lines file files folder folders pull request requests branch version unity map asteroid belt station crash crashes desync misplaced ' +
+    'failing failed fails fail module value argument parameter return returns code name names word words language ' +
     'python typescript javascript rust c# english markdown json yaml tmp'
   ).split(' '),
 );
+/** What a question answered from facts is about: "Which one is it?" could be about anything. */
+const ABOUT_WORK = /\b(tests?|checks?|docs?|documentation|comments?|helpers?|functions?|class(es)?|methods?|changelog|notes|types?|lint|typecheck|cases?|fixtures?|reports?|variables?|bugs?|errors?|logs?|lines?|files?|folders?|requests?|branch|version|maps?|crash(es)?|desync|modules?|values?|arguments?|parameters?|names?|code|w\d+)\b/i;
+/** Words a card's own account of itself and of its answers may use besides: they say why, and name nothing to be done. */
+const WHY_WORDS = new Set('every in run runs order go goes most more less nothing no not none only everything stays stay same change changes changed extra cost costs until later before after because since evidence measured sourced guess point points covers covered shows shown needs need nobody already easier simpler faster slower shorter longer small smaller large larger one-line lines minutes minute seconds hours hour about can has have was were if but so than'.split(' '));
+const COPY_WORDS = new Set(['copy', 'back']);
 /** The same for its answers, which may say yes or no. */
 const ANSWER_WORDS = new Set('yes no not none neither done'.split(' '));
 /** A thing named exactly: a request, a number, a version, a path, a file, a name in code. */
 const IDENTIFIER = /^(w\d+|#?\d+|v?\d+(\.\d+)+|[a-z][\w-]*(\/[\w.-]+)+|[\w-]+\.(ts|tsx|js|cs|py|md|json|rs|sh|ya?ml)|[A-Z][a-z0-9]+([A-Z][a-z0-9]*)+)$/;
 /** The first word of a text that is not on the list. */
-function unknownWord(text: string, answer = false): string | undefined {
+function unknownWord(text: string, more?: ReadonlySet<string>): string | undefined {
   return plain(text)
     .replace(NO_LOSS, ' ')
     .replace(NO_COST, ' ')
     .split(/[\s,;:!?"'()]+/)
     .map((w) => w.replace(/^\.+|\.+$/g, ''))
-    .find((w) => /[\p{L}\p{N}\p{S}@&%]/u.test(w) && !IDENTIFIER.test(w) && !KNOWN_WORDS.has(w.toLowerCase()) && !(answer && ANSWER_WORDS.has(w.toLowerCase())));
+    .find((w) => /[\p{L}\p{N}\p{S}@&%]/u.test(w) && !IDENTIFIER.test(w) && !KNOWN_WORDS.has(w.toLowerCase()) && !more?.has(w.toLowerCase()));
 }
 
 const same = (s: string) => plain(s).toLowerCase().replace(/[.!\s]+/g, ' ').trim();
@@ -249,7 +254,9 @@ export function formProblem(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' 
     }
   }
   const labels = (r.asks ?? []).flatMap((a) => a.options.map((o) => o.label));
-  const word = asks.map((q) => unknownWord(q)).find(Boolean) ?? labels.map((l) => unknownWord(l, true)).find(Boolean);
+  // A copy, or a thing put back, is a harmless step only where the question says nothing is lost by it.
+  const word = asks.map((q) => unknownWord(q, q.search(NO_LOSS) >= 0 ? COPY_WORDS : undefined)).find(Boolean) ?? labels.map((l) => unknownWord(l, ANSWER_WORDS)).find(Boolean) ?? [r.question, ...(r.asks ?? []).flatMap((a) => a.options.map((o) => o.description))].map((t) => unknownWord(t ?? '', (t ?? '').search(NO_LOSS) >= 0 ? new Set([...WHY_WORDS, ...COPY_WORDS]) : WHY_WORDS)).find(Boolean);
+  if (!asks.every((q) => ABOUT_WORK.test(plain(q)))) return 'it does not say what it is about';
   if (word) return `its "${word}" is not among the words known to be about a worker's own tests, notes and code`;
   const said = labels.map((l) => answerProblem(l, labels, step, safe)).find(Boolean);
   if (said) return `one of its answers ${said}`;
@@ -265,12 +272,21 @@ const clipped = (s: string) => s.slice(0, 40);
  * Why a text that sends a card back may not go: it tells the worker to do what only a person decides. Saying what is wrong
  * with the question is what it is for, so a kept topic alone is fine.
  */
-export function licenceProblem(text: string): string | undefined {
+export function licenceProblem(text: string, card?: { labels?: readonly string[]; people?: readonly string[] }): string | undefined {
+  // Naming one of its answers, or who was asked, tells which one it is to be.
+  const said = ` ${flat(text).replace(/[^\p{L}\p{N}']+/gu, ' ')} `;
+  const named = [...(card?.people ?? []), ...(card?.labels ?? [])].find((x) => {
+    const t = flat(x).replace(/[^\p{L}\p{N}']+/gu, ' ').trim();
+    return t.length > 3 || card?.people?.includes(x) ? !!t && said.includes(` ${t} `) : false;
+  });
+  if (named) return `it names "${named}"`;
+  const nth = /\b(first|second|third|fourth|former|latter|recommended|other) (one|option|answer|choice|way|folder|file)\b|\b(former|latter)\b/.exec(said)?.[0];
+  if (nth) return `it names an answer ("${nth.trim()}")`;
   for (const s of sentences(text)) {
     // Telling that it is decided, or what to go on with, is an answer: it goes through that door, with its checks.
     const decides = /\b((has|have|already|just) (said|decided|agreed|chose|chosen|told)|said (yes|no)|(is|was|were|been) (decided|settled|agreed|covered)|decided (this|that|it)|settled in|the answer is|wants?|no need to ask|nothing to ask|go on|carry on|do (it|that|so)|finish|within your|yours to|take (the|your))\b/.exec(s)?.[0];
     if (decides) return `it gives an answer ("${decides}"), which only the outcome answer may`;
-    for (const v of [/^[a-z-]+/.exec(s)?.[0] ?? '', ...[...s.matchAll(/(?:\b(?:and|then|so)\b|[,;:])\s+(?:(?:and|then|also|just|so)\s+)*([a-z-]+)/g)].map((m) => m[1]!)]) if (DO_WORDS.has(v)) return `it says to "${v}"`;
+    for (const v of [/^[a-z-]+/.exec(s)?.[0] ?? '', ...[...s.matchAll(/(?:\b(?:and|then|so)\b|[,;:])\s+(?:(?:and|then|also|just|so)\s+)*([a-z-]+)/g)].map((m) => m[1]!)]) if (DO_WORDS.has(v) || /^(use|pick|choose|select|keep|prefer|assume|start|run)$/.test(v)) return `it says to "${v}"`;
     const gate = gateProblem({ texts: [s] });
     if (!gate) continue;
     const atStart = PERSON_GATES.some((g) => g.words.exec(s)?.index === 0) && !/^\S+ (is|are|was|were|has|have)\b/.test(s);
@@ -352,6 +368,24 @@ export function sameSubject(quote: string, asks: readonly { question: string; op
   });
 }
 
+/** Small words a bare reply is made of: which one, yes or no, as you say. It names nothing, so it can only be about what was asked. */
+const REPLY = new Set("yes yeah yep no nope ok okay sure please thanks thank you the a it that this is as your my first second third fourth last former latter one option answer choice go with for i i'd i'll take pick choose recommend recommended recommendation agree agreed fine good fairer better best sounds do keep leave way they are both neither none and".split(' '));
+/** Whether a message is only such a reply: "Yes please, do that for the trailer" is about a trailer. */
+export function plainReply(text: string): boolean {
+  const words = plain(text).toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+  return words.length > 0 && words.every((w) => REPLY.has(w) || /^\d$/.test(w));
+}
+
+const ASKS_BACK = /^(so |but |and |hm+,? |wait,? )?(what|why|which|who|whose|when|where|how|is|are|was|were|does|do|did|has|have)\b(?! about\b| not\b| don't we\b)/;
+const PUTS_OFF = /^((let me|i will|i'll|i need to|i have to|i want to|i'm going to|give me (a |some )?(minute|moment|time|day)|wait (for|until|till)|hold on|not (now|yet)|later)\b.*\b(think|look|check|see|ask|read|decide|answer|back to (you|this|it)|for me|minute|moment|time|day|later|now|yet|on)\b|(wait|hold on|later|not (now|yet)|not sure( yet)?)$)/;
+/** Whether a message of theirs asks something back or puts the question off, and picks nothing: it is no answer to it. */
+export function noAnswer(text: string, asks: readonly { options?: readonly { label: string }[] }[]): boolean {
+  const said = flat(text);
+  if (asks.some((a) => a.options?.some((o) => flat(o.label).length > 3 && said.includes(flat(o.label))))) return false;
+  const all = text.split(/(?<=[.!?])\s+|\n+/).map((s) => flat(s)).filter(Boolean);
+  return all.length > 0 && all.every((s) => (s.endsWith('?') && ASKS_BACK.test(s)) || PUTS_OFF.test(s.replace(/[.!,;]+$/, '')));
+}
+
 /** Whether an answer goes where a quote with a "no" in it does not: "Never archive them without asking me" carries no yes. */
 export function againstQuote(quote: string, answer: string): boolean {
   const no = /\b(no|not|never|none|nothing|\w+n't|cannot|dont|without|unless|until|before|stop|ask(ing)? me|check(ing)? with me|let me|tell me|i('ll| will| want to| need to))\b/;
@@ -424,7 +458,7 @@ export function verbatimParts(note: string, said: (words: string) => boolean): s
  * Whether `quote` is the person's own words in a note of theirs: in a part known to be verbatim, or, for a note without
  * that record, in the note and in a message of theirs (`said`).
  */
-export function quotedNote(quote: string | undefined, notes: readonly { at: string; by: string; text: string; own?: boolean; verbatim?: string[] }[], said: (words: string) => boolean): { at: string; by: string; verbatim?: string[] } | undefined {
+export function quotedNote(quote: string | undefined, notes: readonly { at: string; by: string; text: string; own?: boolean; verbatim?: string[] }[], said: (words: string) => boolean): { at: string; by: string; text: string; verbatim?: string[] } | undefined {
   const raw = (quote ?? '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
   const q = flat(raw);
   // A question of theirs decides nothing.

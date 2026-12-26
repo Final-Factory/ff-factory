@@ -94,7 +94,7 @@ import { repoCi, type RepoCi } from './repoCi.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
-import { clickedAnswer } from '../shared/questionCard.ts';
+import { clicked, clickedOn } from '../shared/questionCard.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import {
   extractAskRequestId,
@@ -118,7 +118,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { askedAgain, sameCardText, sameSubject, sharesSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, sameCardText, sameSubject, sharesSubject, verbatimParts, wholeSentences } from './cardGates.ts';
 import { approvalKey, cardReviewMode, flagKey, holding, questionKey, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -214,9 +214,11 @@ const verbatimOf = (note: string, messages: readonly string[]) => {
 /** When the person of `w`'s open question had it before them (w11569): never yet while it is in review. Undefined: nothing is open. */
 const askedSince = (w: WorkItem): number | undefined => {
   const n = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
-  const at = n?.at ?? w.flag?.at ?? w.question?.at;
+  const at = n?.since ?? n?.at ?? w.flag?.at ?? w.question?.at;
   if (!at) return undefined;
-  if (n?.held || holding(w)) return Infinity;
+  // Another card in review behind the one they have (CardReviews.park) hides nothing of this one.
+  const review = holding(w);
+  if (n?.held || (review && (!n || review.key === n.key))) return Infinity;
   const shown = w.cardReview?.mode === 'on' && w.cardReview.doneAt && (!n || w.cardReview.key === n.key) ? Date.parse(w.cardReview.doneAt) : 0;
   return Math.max(Date.parse(at), shown);
 };
@@ -225,6 +227,13 @@ const asksOfCard = (r: Pick<WorkNeedsYou, 'question' | 'asks'>) => (r.asks?.leng
 /** What is open on `w` for a person, to see whether words of theirs are about it (w11569). */
 const askedOn = (w: WorkItem): { question: string; options?: readonly { label: string }[] }[] =>
   w.needsYou && !w.needsYou.answered ? asksOfCard({ question: w.needsYou.question, asks: openAsksOf(w.needsYou) }) : w.flag ? [{ question: w.flag.text }] : w.question ? asksOfCard({ question: w.question.text, asks: w.question.asks }) : [];
+/** The open card of `w` with this key, the one shown or one that waits behind it. */
+const cardIn = (w: WorkItem, key: string) => [w.needsYou, ...(w.needsYouMore ?? [])].find((r) => r?.key === key);
+/** Whether what is open on `w` is for a person alone to decide (w11569). */
+const gatedOn = (w: WorkItem): boolean => {
+  const n = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
+  return !!gateProblem({ texts: n ? [...gatedTexts(n), w.question?.text, w.flag?.text] : askedOn(w).map((a) => a.question), shows: !!n?.previews?.length, flag: w.flag?.kind, title: w.title });
+};
 const REVIEW_MARKS = [ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
 const carriesAnswer = (note: string) => ANSWER_MARKS.some((m) => note.startsWith(m));
 /**
@@ -1273,9 +1282,9 @@ export class Orchestrators {
           this.onIntakeAttention?.(w, r.kind === 'approval' ? 'pending' : 'design');
         },
         howTo: (w, person) => (w.needsYou && !w.needsYou.answered ? howToAnswer(w, w.needsYou, person) : w.cardReview?.kind === 'needsYou' ? undefined : `Tell ${person} in a line that it waits on their Waiting tab; their answer goes back with update_work on ${w.id} (an approval is a click there).`),
-        block: (w, r) => (r.kind === 'needsYou' && w.needsYou ? needsYouBlock(w, w.needsYou, { report: true, titles: this.titlesFor(r.reviewer) }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
+        block: (w, r) => (r.kind === 'needsYou' && cardIn(w, r.key) ? needsYouBlock(w, cardIn(w, r.key)!, { report: true, titles: this.titlesFor(r.reviewer) }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
         related: (w, reviewer) => this.readableRelated(w, carriersOf(w), [reviewer.userId]),
-        said: (p, words) => this.chatsOf(p.userId).some((c) => this.personMessages(c.info.id).some((m) => wholeSentences(words, personPart(m)))),
+        said: (p, words) => this.chatsOf(p.userId).flatMap((c) => this.personMessages(c.info.id)).map((m) => personPart(m).trim()).findLast((m) => wholeSentences(words, m)),
         sendBack: (w, r, text) => {
           const problem = tell(w, r.worker, text);
           if (problem) return problem;
@@ -1332,16 +1341,34 @@ export class Orchestrators {
   private displace(w: WorkItem, r: WorkNeedsYou) {
     // One still in review goes to its people first: it would otherwise wait unseen behind the newer one.
     this.cardReviews.letGo(w, 'another card came on the same request before its review');
+    // That may have put another one in front.
+    r = w.needsYou ?? r;
     const kept = { ...r };
     delete kept.held;
     w.needsYouMore = [...(w.needsYouMore ?? []).filter((x) => x.key !== r.key), kept];
     this.stamp(w, `[needs you] of ${r.worker ? `worker ${r.worker}` : 'the dispatcher'} kept open behind a newer one: it comes back when that is answered (w11569)`);
   }
 
+  /**
+   * Whether the person's click quoting `asked` was on an open card of `w` they had; one that waits behind the card shown is
+   * put in front, so the answer goes to it.
+   */
+  private bringClicked(w: WorkItem, asked: string): boolean {
+    if (!w.needsYou?.held && clickedOn(asked, w)) return true;
+    const r = w.needsYouMore?.find((x) => !x.held && clickedOn(asked, { ...w, question: undefined, flag: undefined, needsYou: x }));
+    if (!r) return false;
+    const more = [...(w.needsYouMore ?? []).filter((x) => x !== r), ...(w.needsYou && !w.needsYou.answered ? [w.needsYou] : [])];
+    w.needsYouMore = more.length ? more : undefined;
+    w.needsYou = r;
+    return true;
+  }
+
   /** The oldest card kept behind another takes the free slot. */
   promoteCard(w: WorkItem) {
     if (!w.needsYouMore?.length || (w.needsYou && !w.needsYou.answered) || !(isOpen(w) || w.status === 'stalled')) return;
-    const [next, ...rest] = w.needsYouMore;
+    // The oldest its person may see; one still in review only when there is no other.
+    const next = w.needsYouMore.find((x) => !x.held) ?? w.needsYouMore[0]!;
+    const rest = w.needsYouMore.filter((x) => x !== next);
     w.needsYou = next;
     w.needsYouMore = rest.length ? rest : undefined;
     this.stamp(w, `[needs you] of ${next.worker ? `worker ${next.worker}` : 'the dispatcher'} for ${next.who.join(', ')} is its open question again (asked ${next.at.slice(0, 16).replace('T', ' ')} UTC)`);
@@ -1997,6 +2024,16 @@ export class Orchestrators {
    * person (recorded as shared with that one). Otherwise the record, kept, and whom to send it to.
    */
   private placeNeedsYou(w: WorkItem, wait: NeedsYouWait, opts: { also?: readonly WorkItem[]; digest?: boolean; at?: string; told?: string }): { r: WorkNeedsYou; to: Requester[] } | undefined {
+    // A card in review behind another (CardReviews.park) is weighed as the newest one it is, and goes back if it stays.
+    this.cardReviews.unpark(w);
+    try {
+      return this.placeCard(w, wait, opts);
+    } finally {
+      this.cardReviews.park(w);
+    }
+  }
+
+  private placeCard(w: WorkItem, wait: NeedsYouWait, opts: { also?: readonly WorkItem[]; digest?: boolean; at?: string; told?: string }): { r: WorkNeedsYou; to: Requester[] } | undefined {
     if (!isOpen(w) || alreadySent(w, wait.key) || w.needsYouMore?.some((x) => x.key === wait.key)) return undefined;
     // w9238 (w9675): never let a bare report status line overwrite an unanswered declared card with structured options
     // from the same worker (e.g. when a system notice cleared waitingOn and the worker restated its status line).
@@ -2129,7 +2166,9 @@ export class Orchestrators {
     else if (was?.standing && !was.answered && !was.sharedWith) this.stamp(w, `[needs you] of ${was.at.slice(11, 16)} UTC replaced by ${was.worker ? `worker ${was.worker}'s` : "the dispatcher's"} newer question`);
     // The same question its person has already: what the card says is new, that they have it is not.
     const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && sameCardText(r, was);
-    w.needsYou = { ...r, standing: true, ...(shown ? { shown } : {}) };
+    // An answer they gave between the two asks is still their answer.
+    const since = shown ? askedSince(w) : undefined;
+    w.needsYou = { ...r, standing: true, ...(shown ? { shown } : {}), ...(since && Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}) };
     // w2867: kept as sent without a message when the person already has the question (told says how).
     this.stamp(w, told ? `[needs you] kept for ${r.who.join(', ')}, not sent: ${told}` : `[needs you]${r.digest ? ' (digest)' : ''} ${cardReviewMode(this.d.cfg.cardReview) === 'on' ? `raised for ${r.who.join(', ')}` : `sent to ${r.who.join(', ')}'s orchestrator`}: ${clip(r.question.replace(/\s+/g, ' '), 160)}`);
     this.store.putWork(w);
@@ -2317,7 +2356,7 @@ It is for your part of the work, not an answer to another worker's question.`;
       const ids = mine.map((x) => x.id).join(' and ');
       const what = to !== asker ? `worker ${asker} asked before ${ids} moved to you` : 'you waited on';
       const where = mine.length > 1 ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids}: it answers it on all of them` : mine[0] !== w ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids} as well: it answers it there` : '';
-      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}". If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
+      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}"${(r.asks ?? []).map((a) => `\n${a.question === r.question ? '' : `"${clip(a.question, 600)}" `}with the answers ${a.options.map((o) => `"${o.label}"${o.description ? ` (${clip(o.description, 300)})` : ''}`).join(' or ')}`).join('')}. An answer means what it meant there, not in your own wording. If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
     };
     // The other workers (not `w`'s), each resumed with the answer tagged with a request it holds; what became of each is said.
     const others = (): string => {
@@ -4506,24 +4545,35 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const what: string[] = [];
     // w11569: words from an earlier message of theirs answer an open question only when they were written after its person
     // had it, and then the answer is those words, never this note's account of them.
-    if (note && mine.earlier) {
+    // Their click on a card says which question it answers: that one and no other, also one that waits behind the card shown.
+    const clicks = !note || askedSince(w) === undefined ? [] : (mine.earlier ? [mine.message!] : mine.own ? this.turnPersonMessages(chat) : []).map((m) => clicked(personPart(m)));
+    if (clicks.length && clicks.every((c) => !!c)) {
+      const hit = clicks.filter((c) => c!.id === w.id && this.bringClicked(w, c!.asked)).at(-1);
+      if (!hit) {
+        mine.own = false;
+        what.push(`${owner.displayName} clicked an answer to another question than the one open here, so it does not answer this one`);
+      } else if (mine.earlier && Date.parse(mine.at!) > askedSince(w)!) note = hit.answer;
+    }
+    const click = clicks.some((c) => !!c);
+    if (note && mine.own && mine.earlier) {
       const since = askedSince(w);
       const theirs = personPart(mine.message!).trim();
-      // Their click on the card says which request it is on; the message around it is the page's, so only its answer counts.
-      const click = clickedAnswer(w.id, theirs);
       if (since !== undefined && Date.parse(mine.at!) <= since) {
         mine.own = false;
         what.push(`the words quoted are from before ${owner.displayName} had the question, so they do not answer it`);
-      } else if (since !== undefined && !(click ? click.toLowerCase().includes(input.words!.trim().toLowerCase()) : sameSubject(input.words!, askedOn(w)))) {
+      } else if (since !== undefined && !click && noAnswer(theirs, askedOn(w))) {
         mine.own = false;
-        what.push(`the words quoted are about something else than the open question, so they do not answer it`);
-      } else if (since !== undefined) note = click ?? theirs;
+        what.push(`${owner.displayName} asked something back or put it off there, so it does not answer the question`);
+      } else if (since !== undefined && !click && gatedOn(w) && !sameSubject(input.words!, askedOn(w)) && !plainReply(theirs)) {
+        mine.own = false;
+        what.push(`the words quoted do not say they are about the open question, which only a person decides, so they do not answer it`);
+      } else if (since !== undefined && !click) note = theirs;
     }
     // Nor does a note of their own turn answer a question they have not seen, unless their very words are about it.
     let unseen = false;
     if (note && mine.own && !mine.earlier && askedSince(w) === Infinity) {
       const from = input.words ? this.turnPersonMessages(chat).map((m) => personPart(m).trim()).find((m) => wholeSentences(input.words!, m)) : undefined;
-      if (from && sameSubject(input.words!, askedOn(w))) note = from;
+      if (from && !gatedOn(w) && !noAnswer(from, askedOn(w)) && sameSubject(input.words!, askedOn(w))) note = from;
       else {
         unseen = true;
         mine.own = false;

@@ -12,7 +12,7 @@
 // setting turned off, another card in its place) it goes on to its person, marked "not reviewed". The review's own limit
 // only ever does that: it never answers and never closes. The state is on the request (WorkItem.cardReview), so a restart
 // keeps it. Pure parts: shared/cardReview.ts; what only a person may decide: server/cardGates.ts.
-import { CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
+import { holding, CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import type { CardReviewState, Requester, WorkCardReview, WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, pickedAnswer, QUOTE_MAX, quotedNote, sameQuestionAs, sameSubject, wholeSentences, WRONG, type Wrong } from './cardGates.ts';
@@ -67,7 +67,7 @@ export interface CardReviewHost {
   /** The requests related to it that `reviewer` may read. */
   related(w: WorkItem, reviewer: Requester): WorkItem[];
   /** Whether `words` are in a message `person` wrote themselves. */
-  said(person: Requester, words: string): boolean;
+  said(person: Requester, words: string): string | undefined;
   /** Take the card off and resume who asked with `text`; why it could not be, else undefined. */
   sendBack(w: WorkItem, r: WorkCardReview, text: string): string | undefined;
   /** Give the card this answer; what became of it, or why it could not be. */
@@ -86,6 +86,8 @@ const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.t
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const line = (s: string, n: number) => clip(s.replace(/\s+/g, ' ').trim(), n);
 const names = (p: readonly Requester[]) => p.map((x) => x.displayName).join(', ') || 'nobody';
+/** The longest message of a person's that goes whole with a quote from it. */
+const WHOLE_MAX = 4000;
 const DAY_MS = 24 * 3_600_000;
 /** Whether card `n` asks what review `x` was about. */
 const sameQuestion = (n: WorkNeedsYou, x: WorkCardReview) => {
@@ -160,6 +162,7 @@ export class CardReviews {
     if (mode === 'on') this.hold(w, true);
     this.host.stamp(w, mode === 'on' ? `card for ${names(r.to)} held: ${r.reviewer.displayName}'s orchestrator reviews it first, until ${r.due.slice(11, 16)} UTC at the latest (w11569)` : `card for ${names(r.to)} shown; ${r.reviewer.displayName}'s orchestrator is asked what its review would do (cardReview "log", w11569)`);
     this.host.put(w);
+    if (mode === 'on') this.park(w);
     this.open.add(w.id);
     this.arm();
     return mode === 'on';
@@ -168,10 +171,17 @@ export class CardReviews {
   /** The held mark on the card itself and on the requests that share it, so every view of any of them skips it. */
   private hold(w: WorkItem, on: boolean) {
     if (w.cardReview?.kind !== 'needsYou') return;
-    if (w.needsYou) {
-      if (on) w.needsYou.held = true;
-      else delete w.needsYou.held;
+    const n = this.cardOf(w, w.cardReview);
+    if (n) {
+      if (on) n.held = true;
+      else delete n.held;
     }
+    this.sharers(w);
+  }
+
+  /** The requests that share the card `w` shows are held as it is. */
+  private sharers(w: WorkItem) {
+    const on = !!w.needsYou?.held && !w.needsYou.answered;
     // Every request that says it shares this one's card, not only those the card names: a newer card in its place names others.
     for (const x of this.host.items()) {
       if (x === w || x.needsYou?.sharedWith !== w.id || !!x.needsYou.held === on) continue;
@@ -186,7 +196,8 @@ export class CardReviews {
     if (!this.host.isOpen(w)) return false;
     if (r.kind === 'flag') return !!w.flag && flagKey(w.flag) === r.key;
     if (r.kind === 'approval') return w.approval?.state === 'pending' && approvalKey(w) === r.key;
-    return w.needsYou?.key === r.key && !w.needsYou.answered;
+    const n = this.cardOf(w, r);
+    return !!n && !n.answered;
   }
 
   /** End a review and record it: the request's log, its history and the console line the 24 h check counts. */
@@ -209,6 +220,7 @@ export class CardReviews {
 
   /** The card goes on to its people. `skip`: a person whose orchestrator has it already (the reviewer's own). */
   private release(w: WorkItem, state: 'passed' | 'corrected' | 'timed-out', reason: string, skip?: Requester) {
+    this.unpark(w);
     const r = w.cardReview!;
     const live = r.mode === 'on' && this.stands(w, r);
     if (state === 'timed-out' && live && r.kind === 'needsYou') w.needsYou!.notReviewed = line(reason, 200);
@@ -219,6 +231,38 @@ export class CardReviews {
   /** A card in review whose place on the request another takes: shown to its people first, unreviewed. */
   letGo(w: WorkItem, why: string) {
     if (w.cardReview?.state === 'held' && w.cardReview.kind === 'needsYou') this.release(w, 'timed-out', why);
+  }
+
+  /** The card a review is about, shown or parked. */
+  private cardOf(w: WorkItem, r: WorkCardReview): WorkNeedsYou | undefined {
+    return [w.needsYou, ...(w.needsYouMore ?? [])].find((n) => n?.key === r.key);
+  }
+
+  /**
+   * A card its person has already keeps its place, and can be answered, while a newer one on the same request is in review:
+   * the newer one waits behind it, and comes in front when its review ends (unpark). Not the dispatcher's own question, nor
+   * one other requests share: those are read together with the request itself.
+   */
+  park(w: WorkItem) {
+    const r = holding(w);
+    const n = w.needsYou;
+    if (!r || r.kind !== 'needsYou' || !n?.held || n.key !== r.key || n.answered || n.kind === 'question' || n.also?.length) return;
+    const back = w.needsYouMore?.filter((x) => !x.held).at(-1);
+    if (!back) return;
+    w.needsYou = back;
+    w.needsYouMore = [...w.needsYouMore!.filter((x) => x !== back), n];
+    this.sharers(w);
+    this.host.put(w);
+  }
+
+  unpark(w: WorkItem) {
+    const r = holding(w);
+    const n = r?.kind === 'needsYou' && w.needsYou?.key !== r.key ? w.needsYouMore?.find((x) => x.key === r.key) : undefined;
+    if (!n) return;
+    const more = [...w.needsYouMore!.filter((x) => x !== n), ...(w.needsYou && !w.needsYou.answered ? [w.needsYou] : [])];
+    w.needsYouMore = more.length ? more : undefined;
+    w.needsYou = n;
+    this.sharers(w);
   }
 
   /** Send what is not sent, pass on what is overdue, drop what ended meanwhile. */
@@ -255,6 +299,7 @@ export class CardReviews {
         console.log(`ledger: [card review] ${id} failed: ${(e as Error).message}`);
         // Whatever broke, the card is shown rather than kept back.
         this.open.delete(id);
+        this.unpark(w);
         this.hold(w, false);
         if (w.cardReview?.state === 'held') w.cardReview = { ...w.cardReview, state: 'timed-out', reason: 'the review failed', doneAt: this.host.now().toISOString() };
         this.host.put(w);
@@ -367,13 +412,24 @@ export class CardReviews {
   review(caller: Requester, input: ReviewInput): string {
     const id = input.request.trim().toLowerCase();
     const w = this.host.get(id);
+    if (w) this.unpark(w);
+    try {
+      return this.decide(caller, input);
+    } finally {
+      if (w) this.park(w);
+    }
+  }
+
+  private decide(caller: Requester, input: ReviewInput): string {
+    const id = input.request.trim().toLowerCase();
+    const w = this.host.get(id);
     if (!w) throw new Error(`no request ${input.request}`);
     const reason = line(input.reason ?? '', 300);
     if (!reason) throw new Error('reason: one line on why');
     const r = w.cardReview;
     const held = r?.state === 'held' ? r : undefined;
-    // An open card its person already has can still turn out to need nobody (its request moved on): closed with the reason shown.
-    if (!held && input.outcome === 'moot') return this.mootLater(w, caller, reason);
+    // One its person has stays until they answer or who asked takes it back: no orchestrator closes it.
+    if (!held && input.outcome === 'moot' && w.needsYou && !w.needsYou.answered) throw new Error(`${w.needsYou.who.join(', ')} has ${w.id}'s card already: it stays open until they answer. If nothing is left to decide, tell who asked with message_agent, who can take it back`);
     if (!held) throw new Error(r ? `${w.id}'s card is not in review: it was ${r.state === 'timed-out' ? 'shown to its person without a review' : r.state} at ${(r.doneAt ?? r.at).slice(11, 16)} UTC (${r.reason ?? ''})` : `${w.id} has no card in review`);
     if (!same(held.reviewer.userId, caller.userId)) throw new Error(`${w.id}'s card is reviewed by ${held.reviewer.displayName}'s orchestrator`);
     const mode = this.host.mode();
@@ -420,7 +476,7 @@ export class CardReviews {
       const cardText = gatedTexts((w.needsYou?.key === held.key ? w.needsYou : held.card) ?? ({ question: held.question } as WorkNeedsYou));
       const at = fixed && part && cardText.some((c) => c.replace(/\s+/g, ' ').includes(part.replace(/\s+/g, ' '))) ? ` The part meant, in your own words: "${clip(part, 300)}".` : '';
       if (fixed && part && !at) throw new Error('text: on a card you may not answer it is only the part that is wrong, copied exactly from the card. What else you know goes in reason, for the log');
-      const licence = fixed ? undefined : licenceProblem([reason, input.text ?? ''].join('\n'));
+      const licence = fixed ? undefined : licenceProblem([reason, input.text ?? ''].join('\n'), { people: held.to.map((p) => p.displayName), labels: (this.cardOf(w, held)?.asks ?? []).flatMap((a) => a.options.map((o) => o.label)) });
       if (licence) throw new Error(`what you send back tells who asked to do something: ${licence}. Say only what is wrong with the question, or pass it on`);
       if (log) return recorded();
       const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${[...wrong, ...(fixed ? [] : [(input.text ?? '').trim().slice(0, 2000) || reason])].join(' ')}${at}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
@@ -465,9 +521,13 @@ export class CardReviews {
         if (input.quote!.length > QUOTE_MAX) throw new Error(`quote: at most ${QUOTE_MAX} characters, since who asked gets it whole`);
         for (const p of asked) {
           const notes = items.flatMap((x) => x.notes ?? []).filter((n) => same(n.by, p.displayName) || same(n.by, p.userId));
-          const from = quotedNote(input.quote, notes, (words) => this.host.said(p, words));
+          const from = quotedNote(input.quote, notes, (words) => !!this.host.said(p, words));
           if (!from) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (whole sentences, 12 characters or more, no question, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
-          for (const v of from.verbatim ?? []) if (!rest.includes(v) && !wholeSentences(v, input.quote!)) rest.push(v);
+          // All they wrote there goes with it: what the quote leaves out may limit it.
+          const whole = this.host.said(p, input.quote!);
+          if (whole && whole.length > WHOLE_MAX) throw new Error(`quote: it is from a message of ${whole.length} characters, too long to go whole with it, and part of it could change what it says: pass it on`);
+          if (whole && !wholeSentences(whole, input.quote!)) rest.push(whole);
+          else if (!whole) for (const v of from.verbatim ?? []) if (!rest.includes(v) && !wholeSentences(v, input.quote!)) rest.push(v);
         }
         // Who asked reads what they wrote, never this orchestrator's reading of it: that is for the log and the person.
         if (againstQuote(input.quote!, answer)) throw new Error(`quote: it says no, or asks to be asked first, and the answer goes on all the same: pass it on`);
@@ -476,7 +536,7 @@ export class CardReviews {
       if (log) return recorded(kept);
       const snapshot = { ...held, ...(w.needsYou?.key === held.key ? { card: structuredClone({ ...w.needsYou, held: undefined }) } : {}) };
       this.hold(w, false);
-      const said = input.basis === 'their_words' ? `What ${names(others.length ? others : held.to)} wrote earlier: "${input.quote!.trim()}"${rest.length ? `\n\nAlso in what they wrote there: ${rest.map((x) => `"${clip(x, 500)}"`).join(' ')}` : ''}\n\nThe orchestrator holds that this decides your question. If it does not, ask again and say why.` : answer;
+      const said = input.basis === 'their_words' ? `What ${names(others.length ? others : held.to)} wrote earlier: "${input.quote!.trim()}"${rest.length ? `\n\nAll they wrote there: ${rest.map((x) => `"${x}"`).join(' ')}` : ''}\n\nThe orchestrator holds that this decides your question. If it does not, ask again and say why.` : answer;
       const done = this.host.answer(w, held, `${said}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller);
       if ('problem' in done) {
         w.cardReview = held;
@@ -519,27 +579,6 @@ export class CardReviews {
   /** What who asked hears of a closed question: fixed words. The reviewer's reason is for the person, never an answer in disguise. */
   private mootText(w: WorkItem, question: string, to: readonly Requester[]) {
     return `Your question on ${w.id} is closed without an answer from ${names(to)}: the project's orchestrator found nothing left to decide in it.\n\nThe question was: "${clip(question, 300)}"\n\nIf that is wrong and you still need ${names(to)}, ask again and say why. This is the project's orchestrator speaking: it is not ${names(to)}'s answer and approves nothing.`;
-  }
-
-  /** A card already before its person that no longer needs them: only its reviewer's or its own person's orchestrator, and only a question. */
-  private mootLater(w: WorkItem, caller: Requester, reason: string): string {
-    if (this.host.mode() !== 'on') throw new Error(`${w.id} has no card in review, and with the review ${this.host.mode() === 'log' ? 'on log only' : 'off'} you close none that its person has`);
-    const n = w.needsYou;
-    if (!n || n.answered || !this.host.isOpen(w)) throw new Error(`${w.id} has no open question`);
-    if (n.sharedWith) throw new Error(`its question is ${n.sharedWith}'s: close it there`);
-    const mine = n.to.some((u) => same(u, caller.userId)) || same(this.host.reviewerOf(w)?.userId, caller.userId);
-    if (!mine) throw new Error(`${w.id}'s question is for ${n.who.join(', ')}: their orchestrator or this request's reviewer closes it`);
-    const at = this.host.now().toISOString();
-    const to = n.to.map((u, i) => ({ userId: u, displayName: n.who[i] ?? u }));
-    const review: WorkCardReview = { key: n.key, kind: 'needsYou', mode: 'on', state: 'held', at, due: at, reviewer: caller, to, ...(n.worker ? { worker: n.worker } : {}), question: line(n.question, 600), card: structuredClone(n) };
-    this.mayMoot(w, review, caller);
-    w.cardReview = review;
-    const snapshot = { ...review };
-    const done = this.host.close(w, this.mootText(w, n.question, to));
-    w.cardReview = snapshot;
-    this.finish(w, 'moot', reason);
-    this.host.promote(w);
-    return `${w.id}'s card is closed: ${reason}. ${done}`;
   }
 
   /** The corrected wording checked, and what puts it on the card. */

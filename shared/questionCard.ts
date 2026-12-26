@@ -210,13 +210,29 @@ export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'f
   return `Answer on ${w.id} (${w.title}). It asked: “${asked.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer (update_work note).`;
 }
 
-/** The answer alone in a message ownerAnswerMessage or answerMessage made for request `id`: never the question it quotes (w11569). */
-export function clickedAnswer(id: string, message: string): string | undefined {
+/**
+ * What a message ownerAnswerMessage or answerMessage made says: its request, the question it quotes and the answer alone,
+ * never the page's words around them (w11569). Undefined for a message a person typed.
+ */
+export function clicked(message: string): { id: string; asked: string; answer: string } | undefined {
   const m = message.trim();
-  if (!m.startsWith(`Answer on ${id} (`)) return undefined;
-  const from = m.indexOf('\u201d\n\n');
+  const id = /^Answer on (w\d+) \(/.exec(m)?.[1];
+  const head = 'It asked: \u201c';
+  const start = m.indexOf(head);
   const to = m.lastIndexOf('\n\n');
-  return from > 0 && to > from + 3 && m.slice(to).includes(`Please put this on ${id} as my answer`) ? m.slice(from + 3, to).trim() || undefined : undefined;
+  if (!id || start < 0 || !m.slice(to).includes(`Please put this on ${id} as my answer`)) return undefined;
+  const from = m.indexOf('\u201d\n\n', start);
+  const answer = from > 0 && to > from + 3 ? m.slice(from + 3, to).trim() : '';
+  return answer ? { id, asked: m.slice(start + head.length, from), answer } : undefined;
+}
+
+/** Whether a click quoting `asked` was on the card `w` shows: all its questions, or one of them that is a card of its own. */
+export function clickedOn(asked: string, w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>): boolean {
+  const { asks, text } = cardQuestions(w);
+  const each = asks.map((a) => splitMedia(a.question).text);
+  const list = [...(w.needsYou?.asks ?? w.question?.asks ?? [])].map((a) => splitMedia(a.question).text);
+  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+  return [each.length ? each.join(' / ') : text, ...list].some((q) => flat(q.slice(0, 300)) === flat(asked));
 }
 
 /** The stills and clips a card previews: the question's own media first, then the review files the wait names. */

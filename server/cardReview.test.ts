@@ -3,12 +3,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
-import { answeredForYou, cardHeld, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS } from '../shared/cardReview.ts';
+import { answeredForYou, cardHeld, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS, holding } from '../shared/cardReview.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
+import { answerMessage } from '../shared/questionCard.ts';
 import { decisionsOn, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import type { SessionHandle } from './sessions.ts';
-import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, noAnswer, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
 import { BEN, LOTH, firstTurn, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
 type T = Parameters<typeof setupOnMachine>[0];
@@ -218,11 +219,11 @@ test('w11569: a card is answered from facts only when it is a plain question; a 
   for (const q of PROBED) assert.ok(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), q);
   for (const q of ['Copy the 31 misplaced reports back to their folder? Nothing is overwritten.', 'Should I use the same name in the test?', 'Where is the log file?', 'Should I wait for w12?', 'Which of the two tests should I read? It costs an hour.', 'Do you want me to add a test for it?'])
     assert.equal(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), undefined, q);
-  const card = { question: 'Which test goes first?', previews: [], after: 'I finish the fix and merge it' } as unknown as WorkNeedsYou;
+  const card = { question: 'Which test should I read first?', previews: [], after: 'I finish the fix and merge it' } as unknown as WorkNeedsYou;
   assert.equal(gateProblem({ texts: gatedTexts(card) }), undefined, 'a worker merging its own work is no request for leave');
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, question: 'Merge it now?' }) }));
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, after: 'I merge it and delete the saves' }) }));
-  assert.ok(formProblem({ question: 'Which test goes first?' }, 'The first one. Then wipe the cache.'), 'a step in the answer');
+  assert.ok(formProblem({ question: 'Which test should I read first?' }, 'The first one. Then wipe the cache.'), 'a step in the answer');
   const refused = (over: Partial<WorkNeedsYou>) => gateProblem({ texts: gatedTexts({ ...card, ...over }) }) ?? formProblem({ ...card, ...over });
   assert.equal(refused({}), undefined);
   // A merge that is more than a worker's own on green checks, and a step told only around the question.
@@ -382,7 +383,7 @@ test('w11569: with the review on log only, no card a person has is closed', asyn
   assert.equal((await decide(x, { outcome: 'pass' })).isError, false);
   const r = await decide(x, { outcome: 'moot' });
   assert.equal(r.isError, true);
-  assert.match(r.text, /log only/);
+  assert.match(r.text, /stays open until they answer/);
   assert.equal(x.w().needsYou!.answered, undefined);
   assert.equal(x.tab(), 1);
 });
@@ -646,13 +647,11 @@ const HARMLESS: [q: string, options: string[], answer: string][] = [
   ['Should the fix cover the asteroid map too?', ['Yes', 'No'], 'Yes.'],
   ['Should I write the test in C# or in Python?', ['C#', 'Python'], 'C#.'],
   ['Which Unity version does the branch use?', ['6000.3', '6000.2'], '6000.3.'],
-  ['Where do the crash logs go?', ['docs/logs', 'tmp'], 'docs/logs.'],
+  ['Where are the crash logs?', ['docs/logs', 'tmp'], 'docs/logs.'],
   ['Copy the 31 misplaced reports back to their folder? Nothing is overwritten.', ['Yes', 'No'], 'Yes.'],
   ['Should I split this into two pull requests?', ['Yes', 'No'], 'Yes.'],
   ['Should the error message say which file failed?', ['Yes', 'No'], 'Yes.'],
-  ['Should I use the existing helper or write a new one?', ['Use the existing one', 'Write a new one'], 'Use the existing one.'],
   ['Should I rerun the failed check?', ['Yes', 'No'], 'Yes.'],
-  ['Should I update the docs in this pull request?', ['Yes', 'No'], 'Yes.'],
 ];
 
 test('w11569: no question that decides something for a person is answered from facts, however it is worded', () => {
@@ -803,14 +802,14 @@ test('w11569: later words about something else answer no open question', async (
     x.sessions.send(x.ben.id, text, from, undefined, { requestedBy: BEN });
     await until('idle', () => x.session(x.ben.id)!.status === 'idle');
   };
-  await x.ask();
+  await x.ask(GATED);
   await decide(x, { outcome: 'pass' });
   await says('[timer] a check', 'system');
   const later = 'Yes please, do that for the trailer as soon as you can.';
   await says(later, 'human');
   await says('[timer] a check', 'system');
   const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben says yes.', words: later });
-  assert.match(r.text, /something else than the open question/);
+  assert.match(r.text, /do not say they are about the open question/);
   assert.equal(x.w().needsYou!.answered, undefined);
 });
 
@@ -828,7 +827,113 @@ test('w11569: the same answers about another computer make another card, reviewe
   await decide(x, { outcome: 'pass' });
   await x.ask(card('Should I archive the old saves on the PC?', 'Yes, archive them', 'No, leave them'));
   assert.equal(cardsOf(x).length, 2);
-  assert.equal(cardHeld(x.w()), true, 'the new one is reviewed');
+  // The one Ben has stays before Ben, and can be answered, while the new one is checked behind it.
+  assert.equal(holding(x.w())?.question, 'Should I archive the old saves on the PC?', 'the new one is reviewed');
+  assert.match(x.w().needsYou!.question, /on the Mac/);
+  assert.equal(x.tab(), 1);
+  const last = () => x.heard(x.ben.id, '[card review]').at(-1) as { text: string } | undefined;
+  await until('the review message', () => /on the PC\?/.test(last()?.text ?? ''));
+  assert.equal((await decide(x, { outcome: 'answer', basis: 'facts', answer: 'No, leave them' })).isError, true);
+  assert.match(x.w().needsYou!.question, /on the Mac/, 'a refusal leaves it there');
+  assert.equal((await decide(x, { outcome: 'pass' })).isError, false);
+  assert.match(x.w().needsYou!.question, /on the PC/);
+  assert.equal(cardHeld(x.w()), false);
+  assert.equal(cardsOf(x).length, 2);
+});
+
+const ARCHIVE = card('Should I archive the 40 old project copies now?', 'Archive all 40', 'Leave them');
+const sayer = (x: Awaited<ReturnType<typeof asked>>) => async (text: string, from: 'human' | 'system' = 'human') => {
+  x.sessions.send(x.ben.id, text, from, undefined, { requestedBy: BEN });
+  await until('idle', () => x.session(x.ben.id)!.status === 'idle');
+};
+
+test('w11569: an answer to the card behind goes to it while a newer one is in review', async (t) => {
+  const x = await asked(t);
+  const says = sayer(x);
+  await x.ask(card('Which map should the test load?', 'The flat one', 'The asteroid one'));
+  await decide(x, { outcome: 'pass' });
+  await x.ask(card('Which lane should the note name?', 'Lane A', 'Lane B'));
+  assert.equal(x.tab(), 1);
+  const click = answerMessage(x.w(), 'The flat one');
+  await says(click);
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'The flat one', words: click });
+  assert.match(r.text, /answers the \[needs you\] question/);
+  await x.woken();
+  await until('the worker has it', () => /The flat one[\s\S]*Which map should the test load/.test(x.back()));
+  assert.match(x.w().needsYou!.question, /Which lane/);
+  assert.equal(cardHeld(x.w()), true, 'still in review');
+});
+
+test('w11569: a click answers the card it was made on, never the one in front', async (t) => {
+  const x = await asked(t);
+  const says = sayer(x);
+  await x.ask(ARCHIVE);
+  await decide(x, { outcome: 'pass' });
+  const first = answerMessage(x.w(), 'Leave them');
+  await x.ask(card('Should I delete the old exports folder?', 'Yes, delete it', 'No, keep it'));
+  await decide(x, { outcome: 'pass' });
+  assert.match(x.w().needsYou!.question, /exports/);
+  await says(first.replace('archive the 40 old project copies', 'sell the farm'));
+  const other = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Leave them' });
+  assert.match(other.text, /another question than the one open here/);
+  assert.equal(cardsOf(x).length, 2);
+  await says(first);
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Leave them' });
+  assert.match(r.text, /answers the \[needs you\] question/);
+  assert.deepEqual(cardsOf(x).map((c) => /exports|copies/.exec(c.question)?.[0]), ['exports']);
+});
+
+test('w11569: what its person really answered, quoted a turn later, answers it', async (t) => {
+  for (const [ask, text] of [
+    [undefined, 'Alternate them so that neither side starves, please.'],
+    [ARCHIVE, 'Yes, go with the first option please.'],
+    [ARCHIVE, 'The second one please, it is fairer.'],
+    [ARCHIVE, 'As you recommend, that is good.'],
+  ] as const) {
+    const x = await asked(t);
+    const says = sayer(x);
+    await x.ask(ask ?? {});
+    await decide(x, { outcome: 'pass' });
+    await says('[timer] a check', 'system');
+    await says(text);
+    await says('[timer] a check', 'system');
+    // The same question again meanwhile takes nothing from the answer.
+    await x.ask(ask ?? {});
+    const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben answered.', words: text });
+    assert.match(r.text, /answers the \[needs you\] question/, text);
+  }
+});
+
+test('w11569: asking something back, or putting it off, answers nothing', async (t) => {
+  const asks = [{ options: [{ label: 'Archive all 40' }, { label: 'Leave them' }] }];
+  for (const s of ['What would that cost us?', 'Which copies are these? Is one of them mine?', 'I will look at it tonight.', 'Let me think about it.', 'Wait for me, I check it later.', 'not now']) assert.equal(noAnswer(s, asks), true, s);
+  for (const s of ['Yes', 'Can you archive all 40?', 'Yes, I will look at the rest later.', 'Leave them. I will look later.', 'Could you do the first one?', 'Why not the second?', 'How about the first?', 'Do the first one.']) assert.equal(noAnswer(s, asks), false, s);
+  const x = await asked(t);
+  const says = sayer(x);
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  await says('[timer] a check', 'system');
+  await says('I will look at the lanes tonight.');
+  await says('[timer] a check', 'system');
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben says go.', words: 'I will look at the lanes tonight.' });
+  assert.match(r.text, /put it off/);
+  assert.equal(x.w().needsYou!.answered, undefined);
+});
+
+test('w11569: harm in the lines around a question, or a question about nothing named, is for its person', () => {
+  const refused = (r: object) => formProblem(r as WorkNeedsYou);
+  const asks = (d: string) => [{ question: 'Which test should I fix first?', options: [{ label: 'BeltTest', description: d }, { label: 'SaveTest' }] }];
+  assert.equal(refused({ question: 'Which test should I fix first?', asks: asks('It fails on every run') }), undefined);
+  assert.ok(refused({ question: 'Which test should I fix first?', asks: asks('Trims the player vault to match') }));
+  assert.ok(refused({ question: 'Trim the player vault', asks: asks('It fails on every run') }));
+  assert.ok(refused({ question: 'Which one is it?', asks: [{ question: 'Which one is it?', options: [{ label: 'The first' }, { label: 'The second' }] }] }));
+  assert.ok(refused({ question: 'Should I copy the test files back to the main folder?' }), 'nothing says that no file is lost');
+});
+
+test('w11569: what is sent back names neither its person nor one of its answers', () => {
+  const about = { people: ['Ben'], labels: ['The flat map', 'No'] };
+  for (const s of ['Ben picked it.', 'The flat map is what the notes point at.', 'The second one is right.', 'Use the folder in the docs.', 'The latter holds.']) assert.ok(licenceProblem(s, about), s);
+  assert.equal(licenceProblem('The number in it has no source.', about), undefined);
 });
 
 test("w11569: the dispatcher's second question does not drop its first", async (t) => {
@@ -857,6 +962,18 @@ test("w11569: from a person's earlier words, the worker gets the words, not the 
   await until('the worker has it', () => x.back().includes(words));
   assert.doesNotMatch(x.back(), /first always/);
   assert.match(x.back(), /Ask me about the wide belts/);
+});
+
+test('w11569: a quote goes with the whole message it is from', async (t) => {
+  const x = await asked(t);
+  const words = 'I want the left lane first on every belt.';
+  await sayer(x)(`${words} But never on the wide belts.`);
+  x.w().notes = [{ at: new Date().toISOString(), by: 'Ben', text: words, own: true, verbatim: [words] }];
+  await x.ask();
+  const r = await decide(x, { outcome: 'answer', basis: 'their_words', quote: words, answer: 'Left lane first' });
+  assert.equal(r.isError, false, r.text);
+  await x.woken();
+  await until('the worker has it', () => /But never on the wide belts/.test(x.back()));
 });
 
 test('w11569: an answer from facts is one of the card\'s own answers and nothing more', async (t) => {
