@@ -345,3 +345,16 @@ test('the folders Windows keeps Medium in tools are no place the runs write; els
   for (const p of ['tools/low', 'tools/unity-low', 'tools/git-session', 'tools/shims']) assert.deepEqual([at('win32', p), at('linux', p), at('darwin', p)], [true, false, false], p);
   assert.ok(!at('win32', 'tools') && !at('win32', 'tools/git'), 'the rest of tools is theirs');
 });
+
+test('a link at the name of a tool Windows keeps Medium takes no run folder out of the fence', (t) => {
+  const root = path.join(fs.realpathSync.native(tmpDir('w11555-kept-', t)), 'root');
+  const runs = path.join(root, 'sandboxes');
+  fs.mkdirSync(runs, { recursive: true });
+  fs.mkdirSync(path.join(root, 'tools', 'low'), { recursive: true });
+  const shut = () => runPlaces({ root, platform: 'win32' }).shut;
+  fs.symlinkSync(runs, path.join(root, 'tools', 'shims'), 'junction');
+  assert.deepEqual([path.join(root, 'tools', 'low'), path.join(root, 'tools', 'shims'), runs].map((p) => shut().includes(p)), [true, false, false]);
+  fs.renameSync(path.join(root, 'tools'), path.join(root, 'old'));
+  fs.symlinkSync(runs, path.join(root, 'tools'), 'junction');
+  assert.ok(!shut().some((p) => p.startsWith(runs) || p.startsWith(path.join(root, 'tools') + path.sep)), shut().join());
+});

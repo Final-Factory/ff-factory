@@ -81,11 +81,20 @@ export class LaneLost extends Error {
   unstarted = false;
 }
 
+/** Tests: stop every lane's thread; one that works in the fence ends its helper there, which runs from the test's own folder on Windows. */
+export const stopLanesForTests = async (): Promise<void> => void (await Promise.all([...stops].map((s) => s())));
+const stops = new Set<() => Promise<void>>();
+
 /** A lane running `file` (a module that calls serveChecks). `name` and `tag` word its errors. */
 export function checkLane<T extends Table>(file: URL, name: string, tag: string): CheckLane<T> {
   let worker: { w: Worker; port: MessagePort; state: Int32Array; since: number; lost: (why: string) => void } | undefined;
   let nextId = 1;
   const pending = new Map<number, Waiting>();
+  const stopForTests = async (): Promise<void> => {
+    if (worker) await worker.w.terminate();
+    await new Promise((r) => setImmediate(r));
+  };
+  stops.add(stopForTests);
 
   const answered = (m: Answer) => {
     const p = pending.get(m.id);
@@ -169,10 +178,7 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string)
       }
       return false;
     },
-    async stopForTests() {
-      if (worker) await worker.w.terminate();
-      await new Promise((r) => setImmediate(r));
-    },
+    stopForTests,
   };
 }
 

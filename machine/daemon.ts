@@ -27,7 +27,7 @@ import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { ShellGroupTracker, installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
-import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
+import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { AGY_PATH_ENV, isAgyEnv } from '../server/agyQuery.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
@@ -8799,6 +8799,8 @@ export class Daemon {
       if (!(await labelLow(targets, exec, say))) {
         return this.lowFail('not every folder could be labelled Low');
       }
+      const openTools = fencesAll(this.cfg) ? await openKeptTools(root, exec) : [];
+      if (openTools.length) return this.lowFail(`Low workers could still change ${openTools.join(', ')}, where this daemon works outside the fence (w11555)`);
       // w5614 (w5764's review): "store lock: on" was logged before the labels; say so when the Medium label did not take.
       const sl = this.storeLock;
       if (sl.locked && sl.gitDir) {
@@ -9444,7 +9446,7 @@ export class Daemon {
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
-      lowNode: this.low && this.gitLowNode(),
+      lowNode: this.gitLowNode(), // from its making on: the rest of lowSetup works through it
       lowGitDir: agentGitPathDir(root),
       env: process.env,
     });

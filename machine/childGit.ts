@@ -52,15 +52,17 @@ export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'> & {
   const root = path.resolve(f.root);
   const work = (f.work ?? []).filter((w): w is string => !!w).map((w) => path.resolve(w));
   // Windows labels what the daemon keeps in `tools` Medium (lowTargets): a Low helper could not write there, and its own node is
-  // made in one of them. On the others the runs may write there while the shared lock is off.
-  const kept = (f.platform ?? process.platform) === 'win32' ? [...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(root, 'tools', c)) : [];
+  // made in one of them. On the others the runs may write there while the shared lock is off. A link at such a name (left from
+  // before the label) keeps nothing: where it leads may be a run's own folder.
+  const kept = (f.platform ?? process.platform) === 'win32' ? [...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(root, 'tools', c)).filter((d) => !linked(path.dirname(d)) && !linked(d)) : [];
   const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d), whole(d)]))];
   return {
     // A folder that holds the root (a sandboxes folder above it) opens nothing of it but these.
     open: both([...openChildren(root, work).map((c) => path.join(root, c)), ...work.filter((w) => !root.startsWith(w + path.sep) && w !== root)]),
-    shut: both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...kept, ...(f.appDir ? [path.resolve(f.appDir)] : [])]),
+    shut: [...both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])]), ...kept.flatMap((d) => [...new Set([d, real(d)])])],
   };
 }
+const linked = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
 /** The same place by its real name (/var and /private/var on a Mac); the root is there, a folder in it maybe not yet. */
 function real(p: string): string {
   try {

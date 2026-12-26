@@ -297,6 +297,8 @@ async function copyIn(c: Passed): Promise<void> {
     const child = spawn(p.cmd, p.args, { env: p.env, stdio: [fd, 'ignore', 'pipe'], windowsHide: true, timeout: ASYNC_MS, killSignal: 'SIGKILL' });
     let err = '';
     child.stderr!.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-4000)));
+    // On Windows what it started may outlive it and keep this pipe open: its end is waited for a moment only.
+    child.on('exit', () => setTimeout(() => child.stderr!.destroy(), 1000).unref());
     const code = await new Promise<number | null>((resolve, reject) => child.on('error', reject).on('close', resolve));
     copied(c, code, err);
   } finally {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs, { writeFileSync as named } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { stopLanesForTests } from '../server/checkLane.ts';
 import { guardFiles } from '../server/fenceGuard.ts';
 import { offLoop, quickLook } from '../server/fsChecks.ts';
 import { pinnedOps } from '../server/fsLink.ts';
@@ -140,6 +141,12 @@ test('with no fence to be had nothing is changed where the runs write; without a
     for (let i = 0; i < 3; i++) assert.equal(code(() => fs.writeFileSync(path.join(dir, 'x'), '2')), 'EIO', cmd);
     assert.equal(await later(fs.promises.writeFile(path.join(dir, 'x'), '2')), 'EIO', cmd);
   }
+  // A copy whose program ended is over, though one it started still holds its pipe (Windows' Low node leaves such).
+  const stay = "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { detached: true, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true }).unref()";
+  setGitLauncher(() => ({ ...l, cmd: process.execPath, pre: ['-e', stay, '--'] }));
+  const t0 = Date.now();
+  await fs.promises.copyFile(path.join(root, 'daemon', 'x'), path.join(dir, 'y'));
+  assert.ok(Date.now() - t0 < 12_000, `${Date.now() - t0} ms`);
   setGitLauncher(undefined);
   assert.equal(fs.readFileSync(path.join(dir, 'x'), 'utf8'), '1');
   fs.rmSync(dir, { recursive: true });
@@ -220,7 +227,12 @@ test("a check thread's file calls go into the fence as well (w10397, w11127)", a
   fs.symlinkSync(out, path.join(f.inside, 'evil', 'ffu-sandboxes', 'build-gate'), 'junction');
   fs.symlinkSync(out, path.join(f.inside, 'way'), 'junction');
   const undo = guardFiles();
-  t.after(() => (setGitLauncher(undefined), undo()));
+  // The threads' helpers would run on for a minute, and Windows removes no folder whose node still runs.
+  t.after(async () => {
+    setGitLauncher(undefined);
+    undo();
+    await stopLanesForTests();
+  });
   setGitLauncher(() => f.launch);
   assert.equal(await quickLook('writeClaim', path.join(f.inside, 'good'), 7, 12, Date.now()), true);
   assert.deepEqual(fs.readdirSync(path.join(f.inside, 'good', 'ffu-sandboxes', 'build-gate')), ['claim-7']);

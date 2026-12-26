@@ -674,6 +674,22 @@ export async function labelLow(t: LowTargets, exec: Exec, say: (line: string) =>
 }
 
 /**
+ * w11555: `<root>/tools` and what the daemon keeps in it, as far as Low workers can still change it: a link, or a label below
+ * Medium (or unread) after labelling. A light child's daemon works there outside the fence, so it starts no run with one left.
+ */
+export async function openKeptTools(root: string, exec: Exec): Promise<string[]> {
+  const tools = path.join(root, 'tools');
+  const open: string[] = [];
+  for (const p of [tools, ...[...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(tools, c))]) {
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st) continue;
+    const now = st.isSymbolicLink() ? undefined : await exec('icacls', [p], { timeoutMs: 60_000 });
+    if (now?.code !== 0 || isLabelledBelowMedium(now.stdout)) open.push(p);
+  }
+  return open;
+}
+
+/**
  * The CI runners whose job process would start at Low (w5440): each `<root>/<CI child>/<runner>/bin/Runner.Worker.exe`
  * that icacls says is labelled Low. The daemon checks this after labelling and says it loudly, since such a runner fails
  * every Windows job before its first step. Exported for tests.
