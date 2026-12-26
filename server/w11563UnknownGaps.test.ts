@@ -86,7 +86,7 @@ interface Inner {
   removedHere: Set<string>;
   hostsRoot: string;
   hosted: boolean;
-  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string): string | undefined; startRefusal(id: string, session: string): string | undefined };
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined };
   hostStranger(id: string): string | undefined;
   unknownWork(sandbox: string | undefined, session?: string): string | undefined;
   sandboxActivity(id: string): { busy: boolean };
@@ -461,6 +461,13 @@ test('w11563: a delete of a light folder an unknown worker was in is never force
   writeWorkers(at, [OTHER], { at: Date.now() });
   assert.match((await ask(every)).text ?? '', /runs there/);
   assert.equal(asked.length, 3);
+  const bare = path.join(root, 'agent-work', 'agent2');
+  fs.mkdirSync(bare);
+  i.light.list = () => [{ id: 'agent2', path: bare }];
+  i.light.pathOf = () => bare;
+  i.cfg.sharedRoot = true;
+  await ask({ ...every, sandbox: 'agent2' });
+  assert.deepEqual(asked[3], { over: 'warn' }, 'nobody is noted there, so it may be the other portal\'s');
 });
 
 test('w11563: a pause ends this portal\'s workers here, not one it does not know', (t) => {
@@ -655,8 +662,9 @@ test('w11563: ff-leftovers keeps the build output of an unknown worker: its ffu 
   const build = path.join(sb, 'cicd', 'builds', 'b1');
   const clone = `${sb}_clone_0`;
   const incremental = path.join(slot, 'target', 'debug', 'incremental');
-  for (const d of [build, incremental, path.join(clone, 'Library')]) fs.mkdirSync(d, { recursive: true });
-  fs.writeFileSync(path.join(slot, 'target', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
+  const extra = path.join(slot, 'target-mine');
+  for (const d of [build, incremental, extra, path.join(clone, 'Library')]) fs.mkdirSync(d, { recursive: true });
+  for (const d of ['target', 'target-mine']) fs.writeFileSync(path.join(slot, d, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
   fs.writeFileSync(path.join(clone, '.clone'), '');
   const later = Date.now() + 60 * 86_400_000;
   const facts = { ...i.cleanupFacts(), at: new Date(later).toISOString(), connected: true, owners: {}, root };
@@ -664,8 +672,45 @@ test('w11563: ff-leftovers keeps the build output of an unknown worker: its ffu 
   const verdicts = async (holder: string, kept?: string) => {
     fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', holder }] }));
     const f = { ...facts, sandboxes: [{ id: 'slot1', path: sb, ...(kept ? { kept } : {}) }] } as CleanupFacts;
-    return [await judgeFfuSlotPath(incremental, f, later, ctx), await judgeSandboxCicdPath(build, f, later, ctx), await judgeParrelClonePath(path.join(clone, 'Library'), f, later, ctx)].map((r) => r?.verdict);
+    return [await judgeFfuSlotPath(incremental, f, later, ctx), await judgeFfuSlotPath(extra, f, later, ctx), await judgeSandboxCicdPath(build, f, later, ctx), await judgeParrelClonePath(path.join(clone, 'Library'), f, later, ctx)].map((r) => r?.verdict);
   };
-  assert.deepEqual(await verdicts(KNOWN), ['delete', 'delete', 'delete'], 'the control');
-  assert.deepEqual(await verdicts(OTHER, 'an unknown worker left files'), ['keep', 'keep', 'keep']);
+  assert.deepEqual(await verdicts(KNOWN), ['delete', 'delete', 'delete', 'delete'], 'the control');
+  assert.deepEqual(await verdicts(OTHER, 'an unknown worker left files'), ['keep', 'keep', 'keep', 'keep']);
+});
+
+test('w11563: a start that is refused leaves no fresh note of its worker', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER], { at: Date.now() });
+  assert.ok(i.workersOf.ran('slot1', KNOWN, true));
+  assert.deepEqual(workersNoted(dir), [OTHER]);
+  writeWorkers(dir, [KNOWN], { at: 7 });
+  assert.ok(i.workersOf.ran('slot1', KNOWN, true));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'sandboxes', '.ff-workers', 'slot1', `${KNOWN}.json`), 'utf8')).at, 7);
+});
+
+test('w11563: a claim a crash left goes stale though another program has its pid now, and a held one does not', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  writeWorkers(dir, [KNOWN]);
+  const claim = path.join(root, 'sandboxes', '.ff-workers', 'slot1.claim');
+  fs.writeFileSync(claim, String(process.ppid));
+  await assert.rejects(i.workersOf.alone('slot1', async () => 1), /is changing it/);
+  const old = (Date.now() - 31 * 60_000) / 1000;
+  fs.utimesSync(claim, old, old);
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  assert.equal(await i.workersOf.alone('slot1', async () => 1), 1);
+});
+
+test('w11563: in an empty light folder the note of an unknown worker that starts right now stays', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const dir = path.join(root, 'sandboxes', 'agent-work', 'agent1');
+  fs.mkdirSync(dir, { recursive: true });
+  i.light.list = () => [{ id: 'agent1', path: dir }];
+  writeWorkers(dir, [OTHER], { at: Date.now() });
+  assert.match(i.workersOf.ran('agent1', KNOWN, true) ?? '', /runs there/);
+  assert.deepEqual(workersNoted(dir), [OTHER]);
 });

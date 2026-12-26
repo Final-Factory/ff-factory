@@ -439,6 +439,8 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const slot = path.join(base, id);
   const stray = rel[1] === 'ffu' && rel[2] === 'target';
   const top = rel[1] ? path.relative(slot, p).split(/[\\/]/)[0]! : undefined; // its own case: norm lowers it
+  const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
+  if (holder && !knowsWorker(f, holder)) return row('keep', `ffu ${id}'s build output: ${unknownWorkerWhy(holder)}`);
   if (top && GONE_SLOT_TARGET.test(top) && isGoneSlotTarget(path.join(slot, top))) return goneSlotTargetRow(p, id, slot, top, now, ctx);
   if (top && rel[1] !== 'target' && rel[1] !== 'ffu' && isCargoTarget(path.join(slot, top))) return otherSlotTargetRow(p, id, slot, top, now, ctx);
   if (rel[1] !== 'target' && !stray) return row('keep', `ffu ${id}'s checkout or own files: never deleted (it may hold a worker's work); only its target/, a stray ffu/target/ cargo made and another cargo target idle ${INSTALL_LEFTOVER_DEFAULTS.idleCacheHours} h are candidates`);
@@ -447,9 +449,7 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   // w10337: the slot's own target counts without the tag too, as in the daemon's rule by default.
   const own = !stray && INSTALL_LEFTOVER_DEFAULTS.ffuUntaggedTargetMode === 'on' && isSlotCargoTarget(target);
   if (!isCargoTarget(target) && !own && !(stray && strayCargoOutput(slot))) return row('keep', `${what} has no CACHEDIR.TAG written by cargo: not provably build output`);
-  const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
   const is = (list: string[]) => !!holder && list.some((s) => s.toLowerCase() === holder.toLowerCase());
-  if (holder && !knowsWorker(f, holder)) return row('keep', `${what}: ${unknownWorkerWhy(holder)}`);
   const up = is([...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx?.hosts ?? []), ...(ctx?.self ? [ctx.self] : [])]);
   // w5240: a holder that is stopped but has a request not closed keeps its warm target, but not the debug/incremental cache of it:
   // the daemon's sweep trims that over the slot cap (installLeftovers.ts; a rebuild is 22 s longer, w3426), and without this row

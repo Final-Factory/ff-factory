@@ -17,6 +17,9 @@ export const UNRECORDED = 'unrecorded';
 const LOOK_MS = 10 * 60_000;
 /** Each daemon notes its running workers again every 30 s; one noted this lately may still run, or be about to start. */
 const LIVE_MS = 5 * 60_000;
+/** A held claim's file is touched every CLAIM_TOUCH_MS; one this old was left by a crash, and its pid is another program's now. */
+const CLAIM_STALE_MS = 30 * 60_000;
+const CLAIM_TOUCH_MS = 30_000;
 
 export interface Place {
   id: string;
@@ -343,13 +346,14 @@ export class SandboxWorkers {
    * nobody has a record of is noted as that. Returns why it may not start after all: another daemon took the sandbox meanwhile, or would
    * not learn of the worker.
    */
-  ran(id: string, session: string): string | undefined {
+  ran(id: string, session: string, starting = false): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
     const host = this.d.hostDir(session);
+    const before = readNote(p.path, session);
     try {
       this.note(p);
-      if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (this.strange(w) && w !== session) fs.rmSync(noteFile(p.path, w), { force: true });
+      if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (this.strange(w) && w !== session && !this.notedRunning(p.path, w)) fs.rmSync(noteFile(p.path, w), { force: true });
       writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
       this.unwritten.delete(id);
     } catch (e) {
@@ -358,7 +362,13 @@ export class SandboxWorkers {
       this.unwritten.add(id);
       return why;
     }
-    return this.claimedBy(p.path) ?? this.running(id, session);
+    const why = this.claimedBy(p.path) ?? this.running(id, session);
+    if (why && starting) {
+      // It did not start: its fresh note would refuse the other daemon's worker, and pass for the last one there.
+      if (before) writeNote(noteFile(p.path, session), before);
+      else fs.rmSync(noteFile(p.path, session), { force: true });
+    }
+    return why;
   }
 
   private note(p: Place, clean?: boolean): void {
@@ -384,7 +394,7 @@ export class SandboxWorkers {
     try {
       const pid = Number(fs.readFileSync(file, 'utf8'));
       if (pid === process.pid || (pid && !this.d.alive(pid))) return undefined;
-      if (!pid && this.now() - fs.statSync(file).mtimeMs > LIVE_MS) return undefined;
+      if (this.now() - fs.statSync(file).mtimeMs > (pid ? CLAIM_STALE_MS : LIVE_MS)) return undefined;
       return `another FF Factory daemon on this computer (pid ${pid || 'not written yet'}) is changing it; ask again in a minute (w11563)`;
     } catch (e) {
       return codeOf(e) === 'ENOENT' ? undefined : `whether another daemon is changing it could not be read (${(e as Error).message})`;
@@ -402,9 +412,12 @@ export class SandboxWorkers {
     const n = this.held.get(file) ?? 0;
     if (!n) this.claim(id, p.path, file);
     this.held.set(file, n + 1);
+    const touch = setInterval(() => fs.utimes(file, new Date(), new Date(), () => {}), CLAIM_TOUCH_MS);
+    touch.unref();
     try {
       return await op();
     } finally {
+      clearInterval(touch);
       const left = this.held.get(file)! - 1;
       if (left) this.held.set(file, left);
       else {
@@ -447,7 +460,7 @@ export class SandboxWorkers {
       throw e;
     }
     const pid = Number(fs.readFileSync(aside, 'utf8'));
-    if (pid && pid !== process.pid && this.d.alive(pid)) fs.renameSync(aside, file);
+    if (pid && pid !== process.pid && this.d.alive(pid) && this.now() - fs.statSync(aside).mtimeMs <= CLAIM_STALE_MS) fs.renameSync(aside, file);
     else fs.rmSync(aside, { force: true });
   }
 

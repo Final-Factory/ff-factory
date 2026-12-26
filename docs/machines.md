@@ -1928,7 +1928,8 @@ such a worker keeps its place in the slot line. With a shared worker
 root (`sharedRoot`), a request number this portal has closed is no reason to delete a folder: the other portal may use the same number.
 A daemon that changes a sandbox holds `.ff-workers/<name>.claim` meanwhile, so another one starts nobody there. The
 pool's own repair, reset and cache trimming hold it too. A reinstall or uninstall refuses while `children.json` in the daemon's folder
-lists a project that shares this install (`uninstall --force` goes on), as its workers are not in this portal's list.
+lists a project, as its workers run on this install and are not in this portal's list; and, also once that project is gone, while a sandbox
+or light folder that holds anything has a file of a worker missing from `cleanup-facts.json` (`uninstall --force` goes on).
 
 **Settings** (`add_machine`, kept on the record and in `daemon.json`, and sent to the daemon in every `welcome`, so a
 change applies on the next reconnect; omitted on a redeploy: kept):

@@ -2524,7 +2524,9 @@ export async function planInstallLeftovers(o: {
             if (await runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
-            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+            if (holder && o.guard.workerTemps && !o.guard.workerTemps.known(holder)) continue;
+            const isHeld = holderUp(holder);
             const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
             if (!newest || newest > now - keepMs) continue;
             const bytes = await sizeOf(stray);

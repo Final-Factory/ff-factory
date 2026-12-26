@@ -193,7 +193,7 @@ import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.t
 import { installEvalShim } from './evalCli.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
-import { SandboxWorkers, UNRECORDED } from './sandboxWorkers.ts';
+import { SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -10653,7 +10653,7 @@ export class Daemon {
               lease?.refused();
               throw new Error(why);
             }
-            const taken = msg.spec.sandbox && this.workersOf.ran(msg.spec.sandbox, id); // before anything here records the worker there
+            const taken = msg.spec.sandbox && this.workersOf.ran(msg.spec.sandbox, id, !this.entries.get(id)?.s.live); // before anything here records the worker there
             if (taken && !this.entries.get(id)?.s.live) {
               lease?.refused();
               throw new Error(`sandbox ${msg.spec.sandbox} is not free: ${taken}`);
@@ -10853,7 +10853,8 @@ export class Daemon {
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
             // w11563: nobody may give up, or pack, work of a worker this portal does not know: only a delete whose checks find nothing unsaved.
-            const given = this.workersOf.unknown(msg.sandbox)
+            // Where two portals share the root, one nobody is noted in may be the other portal's, so it is not forced either.
+            const given = this.workersOf.unknown(msg.sandbox) || (this.rootShared() && !workersNoted(this.light.pathOf(msg.sandbox) ?? msg.sandbox)?.length)
               ? msg.retire === true ? { retire: true } : { over: 'warn' as const }
               : {
                   force: msg.force === true,
