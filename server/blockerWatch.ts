@@ -29,6 +29,7 @@ import { evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceV
 import { pairDelivers, partOfIdsIn, reportDelivers, requestIdsIn, stillOpenIn } from './ledgerRules.ts';
 import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
+import { findWork, unreadWork, type OwnLedger } from './peerLedger.ts';
 import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf, type WorkLive } from '../shared/workState.ts';
 import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
@@ -201,6 +202,9 @@ export interface BlockerWatchDeps {
 /** w2422: how old a worker's report may be for the ledger to record the wait it names (older ones are a person's to look at). */
 export const REPORTED_WAIT_MS = 3 * 24 * 3600_000;
 /** A worker that is not in a turn. */
+/** w11534: a follow-up filed for `w`'s hand-up that cannot be read now: whether every one has closed is not known. */
+const unreadHandUp = (store: Store, w: WorkItem) => !!w.handedUp?.filed.some((id) => unreadWork(store, id));
+
 const STOPPED: ReadonlySet<string> = new Set(['idle', 'stopped', 'error']);
 /** w2457: how long a waited-on request's worker sits idle with nothing to wake it before the wait is flagged. */
 const DEAD_WAIT_MS = 30 * 60_000;
@@ -334,9 +338,9 @@ export class BlockerWatch {
           if (l && personWaitOn(l.line, team)) continue;
           // w6397: a wait on its own handed-up follow-up, named by no id (it was never told one): the follow-up filed for it.
           // w7433: or, when every follow-up filed for it has closed, the newest of them (handUpClosedRef): resumed below with its outcome.
-          const lookup = (id: string) => this.d.store.work.get(id.toLowerCase());
+          const lookup = (id: string) => findWork(this.d.store, id);
           const named = l ? requestWaitOf(l.line, w.id) : undefined;
-          const handUp = l && !named ? (handUpWaitRef(w, l.line, lookup) ?? handUpClosedRef(w, l.line, lookup)) : undefined;
+          const handUp = l && !named ? (handUpWaitRef(w, l.line, lookup) ?? (unreadHandUp(this.d.store, w) ? undefined : handUpClosedRef(w, l.line, lookup))) : undefined;
           const ref = named ?? handUp;
           const portal = !!l && portalWaitIn(l.line, team);
           // w3338: a worker that stopped for low disk on its machine ("paused for low disk"), never a disk clean-up's own worker (w3328).
@@ -375,7 +379,7 @@ export class BlockerWatch {
           }
           if (ref) {
             // One the request it names waits on in turn is a wait cycle: the cycle break (w2357, below) resumes a side of it.
-            const other = this.d.store.work.get(ref);
+            const other = lookup(ref);
             if (other && gatesOf(other).some((g) => g.kind === 'request' && g.ref?.toLowerCase() === w.id.toLowerCase())) continue;
             const onReport = new RegExp(`\\b${ref}\\b[^;.]{0,40}\\breport`, 'i').test(l.line);
             if (record(w.id, s.id, { ref, onReport, line: l.line, at, key })) {
@@ -401,9 +405,9 @@ export class BlockerWatch {
           const l = lastOpenLine(w, { id: sid, lastResult: undefined }, now);
           const line = l?.line ?? (w.outcome ? stillOpenIn(w.outcome).get(w.id) : undefined);
           if (line && !personWaitOn(line, team)) {
-            const lookup = (id: string) => this.d.store.work.get(id.toLowerCase());
+            const lookup = (id: string) => findWork(this.d.store, id);
             const named = requestWaitOf(line, w.id);
-            const handUp = !named ? (handUpWaitRef(w, line, lookup) ?? handUpClosedRef(w, line, lookup)) : undefined;
+            const handUp = !named ? (handUpWaitRef(w, line, lookup) ?? (unreadHandUp(this.d.store, w) ? undefined : handUpClosedRef(w, line, lookup))) : undefined;
             const at = l?.at ?? (Date.parse(w.handedUp.at) || now);
             const key = `${sid}@${at}`;
             if (handUp && w.waitRecorded !== key && (!w.gateEndedAt || at > w.gateEndedAt)) {
@@ -824,6 +828,9 @@ export class BlockerWatch {
         if (!gates.length || !gates.every((g) => g.kind === 'request')) continue;
         const verdicts = gates.map((g) => blockerVerdict(g, facts, w.id));
         if (verdicts.some((v) => v.state === 'stuck' || v.state === 'decide')) continue;
+        // w11534: a ledger that cannot be read says nothing moved, so the stall stands. But one an older portal set only because
+        // it could not find the request in its own half of the ledger was never true: that wait is put back at once.
+        if (verdicts.some((v) => v.unread) && !/ is not in the ledger$/.test(w.stalled.reason)) continue;
         if (this.d.orchestrators.blockerMoving(w.id, verdicts.map((v) => v.why).join('; '))) did.set(w.id, `moving: ${verdicts.map((v) => v.why).join('; ')}`);
       }
       await breathe();
@@ -940,7 +947,7 @@ export class BlockerWatch {
       // Conditional decisions (w830): a person's "close it once #1314 merges", carried out or dropped when the fact is met.
       const decided = [...this.d.store.work.values()].filter((w) => w.conditional?.length);
       for (const w of decided) for (const c of w.conditional!) if (c.when.kind !== 'request_done' && !pr.has(c.when.ref)) pr.set(c.when.ref, await this.prOf(c.when.ref));
-      const cfacts = { now: this.now(), work: (id: string) => this.d.store.work.get(id.toLowerCase()), pr: (ref: string) => this.mergedThisLook.get(ref.toLowerCase()) ?? pr.get(ref) };
+      const cfacts = { now: this.now(), work: (id: string) => findWork(this.d.store, id), unread: (id: string) => unreadWork(this.d.store, id), pr: (ref: string) => this.mergedThisLook.get(ref.toLowerCase()) ?? pr.get(ref) };
       for (const w of decided) {
         await breathe();
         for (const c of [...(this.d.store.work.get(w.id)?.conditional ?? [])]) {
@@ -1260,19 +1267,27 @@ export class BlockerWatch {
     return actedSince ? undefined : on;
   }
 
+  /** w11534: this ledger as it answers the other half's questions (server/peerLedger.ts): by the same facts a wait here is judged by. */
+  ownLedger(): OwnLedger {
+    const f = this.facts(new Map(), new Map(), new Map());
+    return { work: this.d.store.work, delivered: (w, since, waiter) => f.deliveredSince!(w, since, waiter), reported: (w, since) => f.reportedSince!(w, since) };
+  }
+
   private facts(ci: ReadonlyMap<string, CiState | undefined>, pr: ReadonlyMap<string, PrState | undefined>, health: ReadonlyMap<string, PrHealth | undefined>): BlockerFacts {
     const store = this.d.store;
     return {
       now: this.now(),
-      work: (id) => store.work.get(id.toLowerCase()),
+      work: (id) => findWork(store, id),
+      ...(store.peer ? { unread: (id: string) => unreadWork(store, id) } : {}),
       // w6309 (the w6329 review): only a worker on it (onRequest) reports for it; a merged-back moved-off one clears no gate.
       reportedSince: (w: WorkItem, since: number, o?: { notCheckIn?: boolean }) =>
-        w.sessionIds.filter((sid) => onRequest(w, sid)).some((sid) => {
+        store.peer?.has(w) ? store.peer.reported(w, since) : w.sessionIds.filter((sid) => onRequest(w, sid)).some((sid) => {
           const s = store.sessions.get(sid);
           if (o?.notCheckIn && this.d.checkInPending?.(sid)) return false;
           return !!s && !BUSY.has(s.status) && !!s.lastResult && (Date.parse(s.lastActivityAt) || 0) > since;
         }),
       deliveredSince: (w: WorkItem, since: number, waiter?: string) => {
+        if (store.peer?.has(w)) return store.peer.delivered(w, since, waiter);
         // w2426: a pair run delivers through its host leg's result or every leg's DONE, never one client leg's turn end.
         if (w.pair) {
           const legs = (w.pair.started?.legs ?? []).map((l) => store.sessions.get(l.session));

@@ -1097,6 +1097,10 @@ are Final Factory's, and every portal right is a Final Factory grant. Each step 
   - `deploy/vm/test/fff-migrate-h4.test.sh` forces a failure at every stage and checks the hub is unchanged, the portal runs, the watchdog is resumed and no hold is left.
   - A stray `/srv/fff/secrets/cells/final-factory` left by a failed run is reused if it is valid, and refused if it is not.
   - A live retry needs lothsahn's and Ben's go.
+- **One request looked up from the other ledger (`server/peerLedger.ts`, w11534):** after the split the portal's requests are in the hub's `work.json` and Final Factory's in its cell's, and requests on each side wait on requests of the other.
+  - Every lookup by id (`findWork`, `unreadWork`, `missingWork`) has three outcomes: the request, "that ledger answered: no such request", or not read. Not read (the cell is down, not linked yet after a restart, an older release, or its last answer is over 2 minutes old) keeps the wait, the decision or the setting as it is, and it is looked at again. Only an answered "no such request" stalls a wait ("is not in the ledger (both ledgers were read)").
+  - The hub calls the cell every 5 seconds (`POST /internal/ledger`). One call carries both directions: the ids each side asks for, and the answers. An answer has the request's status, merge target, outcome, waits and whether its worker delivered; none of it is stored. Someone who names the id here is told only which ledger has it and its status, since their access to the other project is not checked; a wait that ends passes the outcome to the request that waited.
+  - An id in both ledgers means this side's own request.
 
 ## 9. Rollout: each stage shippable and reversible
 

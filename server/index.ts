@@ -187,6 +187,7 @@ import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
+import { PeerLedger } from './peerLedger.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
@@ -341,6 +342,9 @@ const loopWatch = new LoopWatch().start();
 const stallProfiler = isDryRun ? undefined : new StallProfiler({ dataDir: cfg.dataDir, worstLagSince: (t) => loopWatch.worstLagSince(t), blocksSince: (t) => loopWatch.blocksSince(t) }).start();
 
 const store = new Store(cfg.dataDir);
+// w11534: since H4 the portal's requests are here on the hub and Final Factory's in its cell; each looks up the other's by id.
+if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger');
+else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -4467,6 +4471,12 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           return { status: 200, body: { snapshot: snap ?? null } };
         },
         // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
+        // w11534 (server/peerLedger.ts): the hub's questions about this ledger, and its answers to this one's.
+        ledger: (body) => {
+          if (!store.peer) return { status: 404, body: { error: 'this ledger has no other half' } };
+          const bad = store.peer.take(body);
+          return bad ? { status: 400, body: { error: bad } } : { status: 200, body: store.peer.message(blockerWatch.ownLedger()) };
+        },
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
         masterReply: async (body) => {
           const b = checkMasterReplyBody(body);
@@ -4861,6 +4871,9 @@ if (cellProxy) {
   setInterval(() => void cellProxy.pollMasterOutbox(), 5_000).unref();
   // w10805: poll cell account events (markOut, markRefused, rateLimit) and live occupancy every 5 s.
   setInterval(() => void cellProxy.pollAccountEvents(), 5_000).unref();
+  // w11534: the waits between the portal's ledger and Final Factory's: what each asks of the other, and the answers.
+  const peer = store.peer;
+  if (peer) setInterval(() => void cellProxy.exchangeLedger(peer, () => blockerWatch.ownLedger()), 5_000).unref();
 }
 /** One log line per page socket opening and closing, and each person's drops for /api/health (w4723, server/pageSockets.ts). */
 const pageSockets = new PageSockets<WebSocket>();

@@ -121,7 +121,7 @@ export type LiveOf = ReadonlyMap<string, WorkLive> | ((of: readonly WorkItem[]) 
  * read_work for worker session `sessionId`: one request in full (`id`), the worker's own and named requests, or, with a
  * grant, the open and stalled ones (`all`), filtered and paged. Throws the refusal for anything outside its scope.
  */
-export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: LiveOf, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => '', declined: (w: WorkItem) => string[] = () => []): string {
+export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadWorkArgs, live: LiveOf, cost: (id: string) => string = () => '', published: (w: WorkItem) => string = () => '', declined: (w: WorkItem) => string[] = () => [], missing: Missing = (_, none) => none): string {
   const liveOf = typeof live === 'function' ? live : () => live;
   const scope = readScope(items, sessionId);
   const byId = new Map(items.map((w) => [w.id.toLowerCase(), w]));
@@ -131,12 +131,12 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
     const w = byId.get(id);
     const mine = scope.own.some((x) => x.toLowerCase() === id) || scope.named.includes(id) || scope.awaits.includes(id);
     if (!mine && !(scope.grantedBy.length && w && openOrStalled(w))) throw new Error(refusal(id, scope, w));
-    if (!w) throw new Error(`no request ${id} in the ledger (it keeps every open request and the recently closed ones)`);
+    if (!w) throw new Error(missing(id, `no request ${id} in the ledger (it keeps every open request and the recently closed ones)`));
     // w2417: the files its workers published come first after the header, so no clip of a long entry drops them.
     const files = published(w);
     // w3105: a hand-off's newest report whole (a timed leg's run table), next, so no clip of a long entry cuts it.
     const report = w.handoff ? `\n\n${lastReport(w)}` : '';
-    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, liveOf([w]).get(w.id), cost(w.id), declined(w), (x) => byId.get(x))}`);
+    return clipAnswer(`${HEADER}${files ? `\n\n${files}` : ''}${report}\n\n${full(w, liveOf([w]).get(w.id), cost(w.id), declined(w), (x) => byId.get(x), missing)}`);
   }
   const statuses = statusFilter(a.status ?? (a.all ? 'open_and_stalled' : 'any'));
   const states = a.state === undefined ? undefined : new Set(Array.isArray(a.state) ? a.state : [a.state]);
@@ -170,7 +170,7 @@ export function readWork(items: readonly WorkItem[], sessionId: string, a: ReadW
   const page = matching.slice(offset, offset + limit);
   const pageLive = inState ?? liveOf(page);
   for (const w of page) {
-    const b = brief(w, pageLive.get(w.id), cost(w.id), (x) => byId.get(x));
+    const b = brief(w, pageLive.get(w.id), cost(w.id), (x) => byId.get(x), missing);
     if (blocks.length && size + b.length + 2 > READ_MAX_CHARS - 200) break;
     blocks.push(b);
     size += b.length + 2;
@@ -220,25 +220,27 @@ function prLines(w: WorkItem, max: number): string[] {
 }
 
 type Lookup = (id: string) => WorkItem | undefined;
+/** w11534: what to say of an id this ledger lacks, given what to say when no ledger has it (server/peerLedger.ts missingWork). */
+type Missing = (id: string, none: string) => string;
 
 /**
  * w7433: the follow-ups its worker handed up (hand_up_requests, w2969), each with its id and state once filed: w5616's worker
  * 2e0b7acb said its review "isn't in the ledger yet" at 09:34 UTC on 2026-12-01, though it was filed as w7406 at 09:20 and
  * closed as done at 09:30, and waited on it 2 h. Undefined when it handed up none.
  */
-export function handedUpLine(w: WorkItem, work: Lookup): string | undefined {
+export function handedUpLine(w: WorkItem, work: Lookup, missing: Missing = (_, none) => none): string | undefined {
   const h = w.handedUp;
   if (!h) return undefined;
   const filed = h.filed.map((id) => {
     const t = work(id.toLowerCase());
-    return t ? `${t.id} [${t.status}] "${cleanLine(t.title, 100)}"` : `${id} (not in the ledger)`;
+    return t ? `${t.id} [${t.status}] "${cleanLine(t.title, 100)}"` : missing(id, `${id} (not in the ledger)`);
   });
   const left = handUpsPending(w);
   const settled = h.dropped ? `; the rest dropped by ${cleanLine(h.dropped.by, 60)}` : '';
   return `Handed-up follow-ups (w2969; read_work each by id): ${filed.length ? `filed ${filed.join(', ')}` : 'none filed yet'}${left ? `; ${left} still to file (handed up ${h.at.slice(0, 16).replace('T', ' ')})` : ''}${settled}.`;
 }
 
-function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
+function facts(w: WorkItem, work: Lookup = () => undefined, missing?: Missing): string[] {
   const tag = sourceTag(w);
   return [
     `For ${names(w.requesters)}; filed ${w.createdAt.slice(0, 16).replace('T', ' ')}, updated ${w.updatedAt.slice(0, 16).replace('T', ' ')}.`,
@@ -248,7 +250,7 @@ function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
     w.delegation ? `From standing agent "${cleanLine(w.delegation.agentName, 80)}" (delegation ${w.delegation.id}).` : '',
     w.sessionIds.length ? `Workers: ${w.sessionIds.join(', ')}` : 'Workers: none yet',
     w.relatedIds?.length ? `Related: ${w.relatedIds.map((r) => cleanLine(r, 60)).join(', ')}` : '',
-    handedUpLine(w, work) ?? '',
+    handedUpLine(w, work, missing) ?? '',
     w.ledgerRead ? `Grants ledger reading to its workers (set by ${w.ledgerRead.by} ${w.ledgerRead.at.slice(0, 16).replace('T', ' ')}).` : '',
     w.report ? (w.report.asked === false ? `Marked ${w.report.kind} by ${w.report.by} with no person asking: no report for people; findings go in the final message.` : `Its result is a ${w.report.kind} report (marked by ${w.report.by}): file it with file_report.`) : '',
     w.reports?.length ? `Reports: ${w.reports.map((r) => `${r.id} "${r.title}"`).join(', ')} (read_report).` : '',
@@ -262,13 +264,13 @@ function facts(w: WorkItem, work: Lookup = () => undefined): string[] {
 }
 
 /** One request in full: its facts, PRs, brief, constraints, notes, latest report and log. */
-function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[] = [], work?: Lookup): string {
+function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[] = [], work?: Lookup, missing?: Missing): string {
   const notes = (w.notes ?? []).map((n) => `${n.at.slice(0, 16).replace('T', ' ')} ${n.by}: ${n.text}`).join('\n');
   const done = Object.entries(w.done ?? {}).map(([sid, d]) => `${sid} said DONE ${d.at.slice(0, 16).replace('T', ' ')}: ${d.report}`).join('\n');
   const decided = [...new Set([...(w.declined ?? []), ...declined])];
   return [
     headLine(w, now),
-    ...facts(w, work),
+    ...facts(w, work, missing),
     // w7316: what a person decided against that its title matches, with their words: check before proposing or building it.
     ...(decided.length ? ["Decided against earlier (people's words; check before you propose or build it):", fence(w, decided.join('\n'), 3_000, 10)] : []),
     ...(w.declineOverride ? [`Filed anyway with its person's words: ${cleanLine(w.declineOverride, 300)}`] : []),
@@ -290,10 +292,10 @@ function full(w: WorkItem, now?: WorkLive, cost = '', declined: readonly string[
 }
 
 /** One request in a list: its facts, the start of its brief, its latest report and its last log lines. */
-function brief(w: WorkItem, now?: WorkLive, cost = '', work?: Lookup): string {
+function brief(w: WorkItem, now?: WorkLive, cost = '', work?: Lookup, missing?: Missing): string {
   return [
     `- ${headLine(w, now)}`,
-    ...facts(w, work),
+    ...facts(w, work, missing),
     ...(cost ? [cost.trim()] : []),
     ...(w.prs?.length ? ['PRs:', ...prLines(w, 5)] : []),
     'Brief (start):',

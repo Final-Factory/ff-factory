@@ -12,6 +12,7 @@ import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
 import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
 import { clientAddress } from './clientAddress.ts';
+import type { OwnLedger, PeerLedger } from './peerLedger.ts';
 import { BADGE_MAX_AGE_MS, checkBadgeAnswer, checkNoticesAnswer, NOTICE_MAX_AGE_MS, relayedNotice } from './cellNotices.ts';
 import { checkMasterOutboxAnswer, type OutboxMasterMessage } from '../shared/masterMessage.ts';
 import type { Notice } from './notify.ts';
@@ -938,7 +939,7 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts' | 'ledger', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
       this.d.projects.cells().map(async (cell) => {
         const key = `${cell.id} ${kind}`;
@@ -1018,6 +1019,23 @@ export class CellProxy {
       this.accountEventsAt.set(cell.id, { boot: a.boot, seq: a.seq });
       this.d.onAccountEvents?.(cell.id, a);
       return undefined;
+    });
+  }
+
+  /**
+   * w11534: one exchange between the hub's ledger and the Final Factory cell's (server/peerLedger.ts), with no other cell:
+   * their ids are their own. A cell that is down, or of a release without the call, leaves its requests not read here.
+   */
+  exchangeLedger(peer: PeerLedger, own: () => OwnLedger): Promise<void> {
+    return this.poll('ledger', async (cell) => {
+      if (cell.id !== 'final-factory') return undefined;
+      const r = await this.call(cell, 'POST', '/internal/ledger', peer.message(own()), true);
+      if (r.status !== 200) {
+        peer.failed(r.status === 404 ? 'its release has no such call yet' : r.status ? `it answered ${r.status}` : 'it is unreachable');
+        return `POST /internal/ledger failed (${r.status || 'unreachable'})`;
+      }
+      const bad = peer.take(parsed(r.body));
+      return bad ? `POST /internal/ledger: a bad answer: ${bad}` : undefined;
     });
   }
 

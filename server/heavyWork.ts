@@ -14,11 +14,16 @@ const open = (w: Req) => WORK_OPEN.includes(w.status) || w.status === 'stalled';
  * with that one. One reopened after the setting was made had closed in between: that ended it, and a reopen never puts it
  * back on by itself.
  */
-export function heavyEndOf(e: Pick<WorkSettingEntry, 'at' | 'until' | 'untilRequest'>, get: (id: string) => Req | undefined, now: number): string | undefined {
+export function heavyEndOf(e: Pick<WorkSettingEntry, 'at' | 'until' | 'untilRequest'>, get: (id: string) => Req | undefined, now: number, unread?: (id: string) => string | undefined): string | undefined {
   if (e.until && Date.parse(e.until) <= now) return `its time came (${e.until.slice(0, 16).replace('T', ' ')} UTC)`;
   if (!e.untilRequest) return undefined;
   let w = get(e.untilRequest);
-  for (const seen = new Set<string>(); w?.mergedInto && !open(w) && !seen.has(w.id); w = get(w.mergedInto)) seen.add(w.id);
+  let last = e.untilRequest;
+  for (const seen = new Set<string>(); w?.mergedInto && !open(w) && !seen.has(w.id); w = get(last)) {
+    seen.add(w.id);
+    last = w.mergedInto;
+  }
+  if (!w && unread?.(last)) return undefined; // w11534: its ledger could not be read, so nothing says it closed
   if (!w) return `${e.untilRequest} is not in the ledger any more`;
   const name = w.id === e.untilRequest ? w.id : `${w.id} (${e.untilRequest} was merged into it)`;
   if (!open(w)) return `${name} closed`;
