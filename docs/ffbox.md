@@ -963,6 +963,13 @@ Offline, the line says when FFBox was last seen and why the link closed: the cod
 not read a frame (the contract's [envelope](ffbox-connector-contract.md#the-envelope-what-is-fatal-and-what-is-not)).
 The FFBox card shows the same reason.
 
+A connection the portal refused is said with its reason (w11558), in the server log and here: `last refused <time>: bad or
+missing token`, or, when the portal has nothing to check a token against, `enabled, but the connector token's hash file
+<path> is missing` (or `cannot be read (<code>)`, or `does not hold one SHA-256`). On the main portal after the Final
+Factory split the line reads `FFBox: moved to Final Factory's portal`: the connector is checked there, against the hash
+file in that project's own secrets folder. A project portal's start moves an inherited main-portal path to its own copy
+(`server/configMigration.ts` `repairCellConfig`) and keeps config.json as it was in its secrets folder.
+
 ## Asking FFBox
 
 `ffbox_activity` with `show: "config"`, `"board_log"`, `"status"`, `"conversation"` (with `id`, and `limit` and

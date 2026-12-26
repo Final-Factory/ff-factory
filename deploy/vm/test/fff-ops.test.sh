@@ -163,7 +163,7 @@ if [ "$(id -u)" -ne 0 ]; then
 else
   plib=$tmp/plib
   mkdir -p "$plib" "$tmp/fffroot/data"
-  printf 'load_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
+  printf '. %s/lib.sh\nload_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$PWD/$G" "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
   printf '#!/bin/sh\nprintf "MSSH HOME=%%s:" "$HOME"; printf " [%%s]" "$@"; echo\n' >"$plib/fff-machine-ssh"
   printf '#!/bin/sh\necho Linux\n' >"$plib/fff-ops-ssh"
   chmod +x "$plib/fff-machine-ssh" "$plib/fff-ops-ssh"
@@ -412,6 +412,54 @@ EOF
   rc=0; out=$(upriv restart) || rc=$?
   if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'no restart was asked for'; then fail "priv: a restart grant worked twice (exit $rc): $out"; fi
   echo "ok: fff-ops-priv restart needs the restart grant (not a deploy's), uses it up once, takes no option, and runs fffctl restart --no-wait"
+  # cell start (w11544): only with a cell-start grant, once, for the cell it names; it leaves root's fff-cell-apply a request.
+  cg=$tmp/fffroot/data/ops-cell-start.grant
+  creq=$tmp/fffroot/data/cell-requests/shop.json
+  mkdir -p "${creq%/*}"
+  chown "$(stat -c %U:%G "$tmp/fffroot/data")" "${creq%/*}"
+  # cell_grant CELL EXPIRES [MEM]
+  cell_grant() { printf '{"by":"lothsahn","expires":"%s","cell":"%s","memoryMax":"%s"}\n' "$2" "$1" "${3:-}" >"$cg"; }
+  # no_start WORDS ARGS...: a cell start that must be refused, saying WORDS, before anything is asked of root.
+  no_start() {
+    local words=$1
+    shift
+    rc=0; out=$(upriv cell start "$@") || rc=$?
+    if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches -- "$words"; then fail "priv: cell start $*: not refused with '$words' (exit $rc): $out"; fi
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: a refused cell start $* reached fffctl: $out"; fi
+    [ ! -e "$creq" ] || fail "priv: a refused cell start $* left a request"
+  }
+  printf '{"by":"lothsahn","expires":"%s"}\n' "$later" >"$rg"
+  no_start 'no cell start was asked for' shop
+  [ -e "$rg" ] || fail "priv: a cell start used up the restart grant"
+  rm -f "$rg"
+  cell_grant shop 2020-01-01T00:00:00Z
+  no_start 'ran out' shop
+  [ ! -e "$cg" ] || fail "priv: an expired cell-start grant was kept"
+  cell_grant shop "$later"
+  no_start 'nothing more' shop --memory-max 3G
+  no_start 'nothing more' '../shop'
+  no_start 'nothing more'
+  [ -e "$cg" ] || fail "priv: a refused form used up the cell-start grant"
+  no_start 'the grant is for cell shop' legal
+  [ ! -e "$cg" ] || fail "priv: a grant for another cell was kept"
+  cell_grant shop "$later" '2G --wipe'
+  no_start 'not a size' shop
+  cell_grant shop "$later" 2G
+  echo '{}' >"$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'still acting on another request'; then fail "priv: a cell start over a waiting request (exit $rc): $out"; fi
+  [ "$(cat "$creq")" = '{}' ] || fail "priv: a cell start replaced a waiting request"
+  [ -e "$cg" ] || fail "priv: a cell start that had to wait used up its grant"
+  rm -f "$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  [ "$rc" -eq 0 ] || fail "priv: cell start with a fresh grant exited $rc: $out"
+  printf '%s' "$out" | matches -F 'FFFCTL [cell] [start] [shop] [--check] [--memory-max] [2G]' || fail "priv: cell start did not check first: $out"
+  [ "$(jq -c '[.v, .action, .id, .by, .memoryMax]' "$creq")" = '[1,"start","shop","lothsahn","2G"]' ] || fail "priv: cell start's request: $(cat "$creq")"
+  [ ! -e "$cg" ] || fail "priv: the cell-start grant was not used up"
+  [ "$(find "${creq%/*}" -type f | wc -l)" -eq 1 ] || fail "priv: cell start left more than its request: $(ls -A "${creq%/*}")"
+  rm -f "$creq"
+  no_start 'no cell start was asked for' shop
+  echo "ok: fff-ops-priv cell start needs a grant that names that cell, uses it up once, and only leaves root a checked request"
   echo "ok: fff-ops-priv passes vault list [--names], vault help, machine-credential list and migrate --help to fffctl, and refuses every other vault, machine-credential and migrate form"
   # ---- apikey (w1415): a member login's API key. fffctl (a fake that logs its words and writes a key to --out) mints it;
   # the machine (a fake ssh that runs the command in a home of its own) stores it. The key reaches that file and no output.
@@ -527,7 +575,7 @@ EOF
   [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe (with --browser) and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
   # ---- migrate-h4 (w8946): dry-run, status, help; apply and rollback (--join) asynchronously (--no-wait) for Ben only.
-  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 status extra' 'migrate-h4 help extra' \
+  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 rehearse-rollback extra' 'migrate-h4 check-reports extra' 'migrate-h4 restore-reports' 'migrate-h4 restore-reports --by kyled' 'migrate-h4 status extra' 'migrate-h4 help extra' \
     'migrate-h4 apply' 'migrate-h4 apply --by lothsahn' 'migrate-h4 apply --port 80 --by ben' \
     'migrate-h4 apply --agy-owner other --by ben' 'migrate-h4 apply --backup-target -oProxyCommand=sh --by ben' \
     'migrate-h4 apply --backup-dir ../escape --by ben' 'migrate-h4 apply --public-url https://evil --by ben' \
@@ -544,9 +592,12 @@ EOF
   kpriv migrate-h4 dry-run >/dev/null || fail "priv: migrate-h4 dry-run failed"
   kpriv migrate-h4 dry-run --port 7411 --agy-owner hub >/dev/null || fail "priv: migrate-h4 dry-run opts failed"
   kpriv migrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20 >/dev/null || fail "priv: migrate-h4 dry-run backup opts failed"
+  kpriv migrate-h4 rehearse-rollback >/dev/null || fail "priv: migrate-h4 rehearse-rollback failed"
+  kpriv migrate-h4 check-reports >/dev/null || fail "priv: migrate-h4 check-reports failed"
+  kpriv migrate-h4 restore-reports --by lothsahn >/dev/null || fail "priv: migrate-h4 restore-reports failed"
   kpriv migrate-h4 status >/dev/null || fail "priv: migrate-h4 status failed"
   kpriv migrate-h4 apply --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
   kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 rehearse-rollback\nmigrate-h4 check-reports\nmigrate-h4 restore-reports --by lothsahn\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

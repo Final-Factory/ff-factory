@@ -7,7 +7,9 @@ import path from 'node:path';
 import { checkState } from './store.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { Vault } from './vault.ts';
-import { H4_REPORT, applyH4Split, h4CountsProblem, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
+import { H4_REPORT, applyH4Split, h4CountsProblem, planH4Split } from './h4FinalFactoryCell.ts';
+import { joinH4Cell } from './h4Join.ts';
+import { ReportStore } from './reports.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
 function tmpDir(prefix: string): string {
@@ -19,8 +21,6 @@ function makeFixture(hubRoot: string) {
   const cfgDir = path.join(hubRoot, 'config');
   const secrets = path.join(hubRoot, 'secrets');
   fs.mkdirSync(path.join(data, 'transcripts'), { recursive: true });
-  fs.mkdirSync(path.join(data, 'reports', 'r10'), { recursive: true });
-  fs.mkdirSync(path.join(data, 'reports', 'r11'), { recursive: true });
   fs.mkdirSync(path.join(data, 'orchestrator-memory', 'portal-person-ben'), { recursive: true });
   fs.mkdirSync(path.join(data, 'orchestrator-memory', 'person-ben'), { recursive: true });
   fs.mkdirSync(cfgDir, { recursive: true });
@@ -93,9 +93,11 @@ function makeFixture(hubRoot: string) {
   fs.writeFileSync(path.join(data, 'timers.json'), JSON.stringify({ timers: [{ id: 't1', owner: 's-p-hub' }, { id: 't2', owner: 's-p-ff' }] }));
   fs.writeFileSync(path.join(data, 'wakes.json'), JSON.stringify({ 's-hub-w1': { at: 1 }, 's-ff-w1': { at: 2 } }));
 
-  // Reports
-  fs.writeFileSync(path.join(data, 'reports', 'r10', 'meta.json'), JSON.stringify({ id: 'r10', request: 'w8946' }));
-  fs.writeFileSync(path.join(data, 'reports', 'r11', 'meta.json'), JSON.stringify({ id: 'r11', request: 'w8950' }));
+  // Reports r1 to r4, filed by the real store (w11551: a file no report has was made up here, and read by the split).
+  const reports = new ReportStore(data);
+  for (const [id, title] of [['w8946', 'H4'], ['w8950', 'Game'], ['w1', 'FF Factory: closed long ago'], ['w2', 'Belts, closed long ago']]) {
+    reports.file({ title: `About ${id}`, kind: 'investigation', body: `Text of ${id}.` }, { id, title, requesters: [] }, undefined);
+  }
 
   // API keys: 1 user MCP key + 1 nightly scoped key
   fs.writeFileSync(
@@ -207,7 +209,7 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.equal(joined.mergedWork, 6);
       assert.equal(joined.mergedSessions, 8);
       assert.equal(joined.mergedVault, 3);
-      assert.equal(joined.mergedReports, 2);
+      assert.equal(joined.mergedReports, 4);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-post-ff.jsonl')), true);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
 
@@ -229,5 +231,23 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
     const zero = { ...c, work: 0, sessions: 0 };
     const problems = h4CountsProblem(c, c, zero, [], ['s-missing'], [], [], [], []);
     assert.ok(problems.some((p) => p.includes('dangling hub sessionIds: s-missing')));
+  });
+});
+
+describe('w11551: the split and the reports', () => {
+  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', () => {
+    const base = tmpDir('ff-w11551-');
+    const [hub, ff] = [path.join(base, 'hub'), path.join(base, 'ff-cell')];
+    try {
+      makeFixture(hub);
+      const r = applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true });
+      assert.deepEqual(r.problems, []);
+      const list = (root: string) => new ReportStore(path.join(root, 'data')).list().map((x) => `${x.id} ${x.workId}`).sort();
+      assert.deepEqual(list(hub), ['r1 w8946', 'r3 w1']);
+      assert.deepEqual(list(ff), ['r2 w8950', 'r4 w2']);
+      assert.match(fs.readFileSync(path.join(hub, 'data', 'reports', 'r1', 'rev-1.md'), 'utf8'), /Text of w8946/);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });

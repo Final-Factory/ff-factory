@@ -7,12 +7,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PROJECT_ID } from './auth.ts';
 
-export type CellAction = 'create' | 'archive';
+export type CellAction = 'create' | 'archive' | 'start';
 
 /** What the hub asks root for: the contract with deploy/vm/guest/fffctl `cell apply`. */
 export interface CellRequest {
   v: 1;
-  action: CellAction;
+  /** A `start` is written by fff-ops-priv alone (w11544), never by the hub. */
+  action: Exclude<CellAction, 'start'>;
   id: string;
   name: string;
   port: number;
@@ -99,7 +100,7 @@ export class CellRequests {
         const st = fs.statSync(file);
         if (!st.isFile() || st.size > MAX_RESULT_BYTES) throw new Error('not a small file');
         const r = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<CellResult>;
-        if (r.id !== m[1] || (r.action !== 'create' && r.action !== 'archive') || typeof r.ok !== 'boolean') throw new Error('not a cell result');
+        if (r.id !== m[1] || (r.action !== 'create' && r.action !== 'archive' && r.action !== 'start') || typeof r.ok !== 'boolean') throw new Error('not a cell result');
         const res: CellResult = { v: 1, action: r.action, id: r.id, ok: r.ok, at: typeof r.at === 'string' ? r.at : new Date().toISOString(), ...(typeof r.error === 'string' ? { error: r.error.slice(0, 300) } : {}) };
         this.last.set(res.id, res);
         out.push(res);
@@ -129,8 +130,8 @@ export class CellRequests {
       const m = /^([a-z0-9][a-z0-9-]{1,31})\.json$/.exec(name);
       if (!m) continue;
       try {
-        const r = JSON.parse(fs.readFileSync(path.join(this.reqDir, name), 'utf8')) as Partial<CellRequest>;
-        if (r.action === 'create' || r.action === 'archive') out[m[1]] = { ...out[m[1]], pending: r.action };
+        const r = JSON.parse(fs.readFileSync(path.join(this.reqDir, name), 'utf8')) as { action?: CellAction };
+        if (r.action === 'create' || r.action === 'archive' || r.action === 'start') out[m[1]] = { ...out[m[1]], pending: r.action };
       } catch {
         // Half written or taken by root as we read: no pending request to show.
       }

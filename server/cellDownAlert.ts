@@ -63,7 +63,7 @@ export function describeDown(cell: WatchedCell, since: string, unit: UnitWatchdo
   const cause = unit?.why ? `Cause: "${unit.why}".` : 'The cause is not known yet.';
   const next =
     unit?.state === 'gave-up'
-      ? `The server started it again ${unit.attempts} time${unit.attempts === 1 ? '' : 's'} and it did not stay up, so it has stopped trying: a person must look (sudo fffctl cell status on the server).`
+      ? `The server started it again ${unit.attempts} time${unit.attempts === 1 ? '' : 's'} and it did not stay up, so it has stopped trying. To have it started again, an owner says to their orchestrator: "Start the ${cell.id} project's portal." Its data and settings stay as they are. If it stops again, a person must look (sudo fffctl cell status on the server).`
       : loop
         ? 'The server starts it again by itself each time.'
       : unit?.state === 'backoff'

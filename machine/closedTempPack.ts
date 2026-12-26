@@ -31,9 +31,12 @@ import { reason } from './pausedClones.ts';
  */
 export type ClosedTempPackMode = 'off' | 'warn' | 'on';
 
-/** daemon.json `closedTempPackMode`: "on" (unset) packs and removes, "warn" (or a value it does not know) only logs, "off" does neither. */
+/**
+ * daemon.json `closedTempPackMode`: "on" packs and removes, "warn" (unset, or a value it does not know) only logs, "off" does neither.
+ * Unset was "on" until a worker that moved to another portal was seen to read as closed (w11545).
+ */
 export function closedTempPackMode(v: unknown): ClosedTempPackMode {
-  if (v === undefined) return 'on';
+  if (v === undefined) return 'warn';
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
   return s === 'on' || s === 'off' ? s : 'warn';
 }

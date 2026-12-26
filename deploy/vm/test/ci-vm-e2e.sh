@@ -471,7 +471,8 @@ printf '%s' "$list" | matches -F "${ct2: -4}" || fail "the second token's last f
 printf '%s' "$list" | matches 'Claude token pools' || fail "fffctl vault list has no pool section: $list"
 printf '%s' "$list" | matches -E '^    vault-ci-second +…' || fail "the pool section does not list the second token: $list"
 printf '%s' "$list" | matches -E 'ok +5-hour' || fail "the pool section shows no state and meters: $list"
-if printf '%s' "$list" | matches 'bad'; then fail "the refused pool file went in"; fi
+# "bad" alone also turns up in the list's hex fingerprints.
+if printf '%s' "$list" | matches 'bad.\?name'; then fail "the refused pool file went in: $list"; fi
 if printf '%s' "$list" | matches '^vault-ci2'; then fail "the refused token went in"; fi
 [ "$(stat -c '%a %U' /etc/fff-vm/secrets/vault.key)" = "600 root" ] || fail "the key's spare copy is not 0600 root"
 # The file is named to sha256sum under sudo: a "<" redirect would be opened by the admin's own shell, which cannot read it.
@@ -862,6 +863,33 @@ res=$(cell_result e2e-bad "$seen")
 echo "MEASURE the refused answer: $res"
 [ "$(jq -r .ok <<<"$res")" = false ] && [ -n "$(jq -r '.error // empty' <<<"$res")" ] || fail "a request for port 80 was not refused with an error: $res"
 if g 'id fff-e2e-bad' >/dev/null 2>&1 || g 'sudo test -e /srv/fff/projects/e2e-bad'; then fail "the refused request made an account or a folder"; fi
+# Its start once it is down (w11544): the worker's fffctl, in the worker's own sandbox (its unit cannot write /etc), only with
+# the portal's grant for this cell; root's fff-cell-apply starts it.
+cell_start() { g "sudo systemd-run --quiet --wait --pipe -p User=fff-ops -p ProtectSystem=strict -p 'ReadWritePaths=/srv/fff -/run/fff -/var/lib/sudo' /usr/local/lib/fff/ops-bin/fffctl cell start $1 2>&1"; }
+cgrant() { g "echo $(printf '{"by":"ci","name":"CI","at":"%s","expires":"%s","cell":"%s"}' "$(date -u +%FT%TZ)" "$(date -u -d '+10 min' +%FT%TZ)" "$1" | base64 -w0) | base64 -d | sudo -u fff tee /srv/fff/data/ops-cell-start.grant >/dev/null"; }
+before=$(g 'sudo sha256sum /srv/fff/projects/e2e-cell/config/config.json /etc/fff/cells/e2e-cell/vault.key')
+if out=$(cell_start e2e-cell); then fail "a cell start with no grant was taken: $out"; fi
+printf '%s' "$out" | matches 'no cell start was asked for' || fail "a cell start with no grant: $out"
+cgrant e2e-cell
+if out=$(cell_start e2e-cell); then fail "a running cell was started: $out"; fi
+printf '%s' "$out" | matches 'is not stopped' || fail "a start of a running cell: $out"
+g 'sudo test ! -e /srv/fff/data/ops-cell-start.grant' || fail "a refused cell start kept its grant"
+# Dead as a crash leaves it: systemd's failed state, with no restart of its own.
+g 'd=/run/systemd/system/fff-cell@e2e-cell.service.d; sudo mkdir -p $d; printf "[Service]\nRestart=no\n" | sudo tee $d/e2e.conf >/dev/null; sudo systemctl daemon-reload; sudo systemctl kill -s KILL fff-cell@e2e-cell.service'
+wait_for 30 "the killed cell is failed" g 'systemctl is-failed --quiet fff-cell@e2e-cell.service'
+g 'sudo rm -f /run/systemd/system/fff-cell@e2e-cell.service.d/e2e.conf; sudo systemctl daemon-reload'
+cgrant e2e-cell
+seen=$(cell_answers e2e-cell | wc -l)
+out=$(cell_start e2e-cell) || fail "the cell start was refused: $out"
+res=$(cell_result e2e-cell "$seen")
+echo "MEASURE the start answer: $res"
+[ "$(jq -r '[.action, .ok] | map(tostring) | join(" ")' <<<"$res")" = "start true" ] || fail "the start answer is not ok: $res; fff-cell-apply's journal: $(cell_log)"
+g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the started cell does not answer its /api/health"
+[ "$(g 'sudo sha256sum /srv/fff/projects/e2e-cell/config/config.json /etc/fff/cells/e2e-cell/vault.key')" = "$before" ] || fail "the start changed the cell's config or key"
+out=$(g 'sudo -u fff-ops /usr/local/lib/fff/ops-bin/fffctl cell status e2e-cell') || fail "the worker's cell status: $out"
+printf '%s' "$out" | matches 'memory:  cap [0-9]* MB; now [0-9]* MB, peak since it started [0-9]* MB' || fail "cell status shows no memory: $out"
+printf '%s' "$out" | matches 'by ci: it answered' || fail "cell status does not show the start: $out"
+echo "ok: a stopped project cell is started by the worker's fffctl from its own sandbox, only with a grant for it, and its config and key stay"
 seen=$(cell_answers e2e-cell | wc -l)
 cell_request archive e2e-cell 7411
 res=$(cell_result e2e-cell "$seen")

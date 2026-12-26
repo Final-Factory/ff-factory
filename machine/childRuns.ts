@@ -51,7 +51,7 @@ export const lendsNoLogin = (cfg: ChildCfg & ChildRuleCfg): boolean => isChild(c
 /** The start-up line that says which rules hold; undefined in a daemon that is no child. */
 export function childRulesLine(cfg: ChildCfg & ChildRuleCfg): string | undefined {
   if (!isChild(cfg)) return undefined;
-  const say = (v: unknown) => `${childRuleMode(v)}${v === undefined ? ' (the default)' : ''}`;
+  const say = (v: unknown) => `${childRuleMode(v)}${v === undefined ? ' (the default)' : childRuleMode(v) === 'warn' && v !== 'warn' ? ` (daemon.json says ${JSON.stringify(v)}, which is not "on" or "warn")` : ''}`;
   return `project rules: every run fenced: ${isLightChild(cfg) ? say(cfg.childFenceMode) : 'not for a full-profile project'}; the computer's GitHub login never lent: ${say(cfg.childGithubMode)} (w11548)`;
 }
 

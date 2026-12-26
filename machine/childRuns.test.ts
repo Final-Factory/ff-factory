@@ -21,7 +21,7 @@ import { runPlaces } from './childGit.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, childRulesLine, fencedChildSpec, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
 import { Daemon, useChildLogins, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { FenceGate, fenceWanted } from './fenceGate.ts';
-import { HOST_PROTOCOL, HostedSession, type HostStart } from './agentHost.ts';
+import { credsOf, HOST_PROTOCOL, HostedSession, type HostStart } from './agentHost.ts';
 import { lsRemoteRefs } from '../server/guard.ts';
 import { hostFiles } from './hostLook.ts';
 import { ownerRunWiring } from './ownerSecrets.ts';
@@ -317,6 +317,9 @@ test("a child daemon's own git finds none of the user's logins: netrc, headers, 
   t.after(() => s.detach());
   s.send('go');
   assert.deepEqual(start?.gitEnv, own);
+  // A host started before the rule was turned on (or off) is not kept for the next message: its guard has the other logins.
+  assert.notEqual(credsOf({ GH_TOKEN: 'a' }, own), credsOf({ GH_TOKEN: 'a' }));
+  assert.equal(fs.readFileSync(hostFiles(path.join(dir, 'hosts', 'sess')).creds, 'utf8').trim(), credsOf(undefined, own));
   const kept = (k: string) => gitSpawnSync(['config', '--get-all', k], { cwd: dir, env: base, encoding: 'utf8' }).stdout.trim().split(/\r?\n/);
   assert.deepEqual([kept('user.name'), kept('core.longpaths'), kept('safe.directory')], [['A "B" C'], ['true'], ['/a', '/b']]);
   assert.match(fs.readFileSync(childGitHome(path.join(dir, 'ca'), 'http.sslcainfo\n~/ca.pem\0').GIT_CONFIG_GLOBAL!, 'utf8'), new RegExp(`sslcainfo = "(?!~).*/ca\\.pem"`));
@@ -484,6 +487,7 @@ test('each rule only warns until this computer turns it on, for a light child, a
   assert.match(String(childRulesLine({ ...light, ...on } as never)), /fenced: on;.*lent: on/);
   assert.match(String(childRulesLine({ ...light, ...on, sharedRoot: true } as never)), /not for a full-profile project/);
   assert.equal(childRulesLine(on as never), undefined);
+  assert.match(String(childRulesLine({ ...light, childFenceMode: 'enforce' } as never)), /fenced: warn \(daemon\.json says "enforce", which is not "on" or "warn"\)/);
 });
 
 test("the two rules come from the computer's own file, for both kinds of child on each OS", () => {
@@ -518,6 +522,19 @@ test('a real light child with neither rule turned on: every run as before, and t
   assert.equal(s.env?.PATH, 'theirs');
   assert.notEqual(s.env?.GH_TOKEN, NO_GITHUB_TOKEN);
   assert.equal(s.childFenced, undefined);
+  assert.equal(start('s-claims', specOf({ sandbox: 'agent1', cwd: outside, childFenced: true, env: { GH_TOKEN: 'a' } })).childFenced, undefined, "the mark is never a portal's word");
+  // Its portal's own sandbox folder, outside the root, is still followed; a link planted inside it still is not.
+  const y = c.x as unknown as { childPool(p: SandboxPoolSettings): SandboxPoolSettings; light: { o: { check(p: string): void } }; sandboxRoot(): string | undefined; leftoverWouldSay(id: string, p: object | undefined): void };
+  const theirs = path.join(outside, 'their-boxes');
+  fs.mkdirSync(path.join(theirs, 'agent-work'), { recursive: true });
+  const pool = { root: theirs } as SandboxPoolSettings;
+  assert.equal(y.childPool(pool), pool);
+  y.sandboxRoot = () => theirs;
+  y.light.o.check(path.join(theirs, 'agent-work', 'agent1'));
+  fs.symlinkSync(c.root, path.join(theirs, 'agent-work', 'agent2'), 'junction');
+  assert.throws(() => y.light.o.check(path.join(theirs, 'agent-work', 'agent2')), /a link leads out/);
+  y.leftoverWouldSay('s-left', {});
+  y.leftoverWouldSay('s-marked', { childFenced: true });
   start('s-standing', sent);
   start('s-out', specOf({ sandbox: 'agent1', cwd: outside, env: { GH_TOKEN: 'SECRET-VALUE' } }));
   start('s-vars', specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1'), env: { LD_PRELOAD: 'SECRET-VALUE' } }));
@@ -529,6 +546,23 @@ test('a real light child with neither rule turned on: every run as before, and t
   one(/s-standing: it runs outside the worker fence today/);
   one(/s-out: childFenceMode "on" would refuse it/);
   one(/s-vars: childFenceMode "on" would drop these variables its portal set: LD_PRELOAD/);
+  one(/its portal named the sandbox folder .*their-boxes/);
+  one(/s-left: it carries no mark of the fence/);
+  assert.ok(!said.some((l) => /s-marked/.test(l)));
   one(/no_such_message: childFenceMode "on" would refuse it/);
   assert.ok(!said.some((l) => /s-out: childGithubMode|SECRET-VALUE/.test(l)), 'a project with its own token is not named, and no value is logged');
+});
+
+test("a real child's own git keeps the project's token when another run is sent without one", (t) => {
+  const c = childDaemon(t, {});
+  const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const was = process.env.GH_TOKEN;
+  t.after(() => void (was === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = was)));
+  process.env.GH_TOKEN = NO_GITHUB_TOKEN;
+  x.ownGitEnv = true;
+  x.childSpec(specOf({}), 's-1');
+  assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
+  x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
+  x.childSpec(specOf({}), 's-3');
+  assert.equal(process.env.GH_TOKEN, 'the-projects');
 });

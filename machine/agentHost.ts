@@ -316,10 +316,14 @@ export function takeSignalPos(s: unknown, name: SignalName): SignalPos | undefin
 
 const CREDENTIAL_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN'] as const;
 
-/** The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. */
-export function credsOf(env: Record<string, string | undefined> | undefined): string {
+/**
+ * The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. `gitEnv`
+ * (w11548): its host's git is kept from the computer's logins; none leaves the hash as it was.
+ */
+export function credsOf(env: Record<string, string | undefined> | undefined, gitEnv?: Record<string, string | undefined>): string {
   const h = createHash('sha256');
   for (const k of CREDENTIAL_ENV) h.update(`${k}=${env?.[k] ?? ''};`);
+  if (gitEnv) h.update(`git=${JSON.stringify(gitEnv)};`);
   return h.digest('hex').slice(0, 32);
 }
 
@@ -773,7 +777,7 @@ export class HostedSession implements SessionHandle {
    */
   private otherThanHost(): string | undefined {
     const spec = this.deps.spec(true);
-    if (this.creds !== credsOf(spec.env)) return 'other credentials than its host started with (w1745)';
+    if (this.creds !== credsOf(spec.env, ownGitEnvNow())) return 'other credentials than its host started with (w1745)';
     const rec = readJson<HostRecord>(this.files.host);
     if (!rec) return undefined;
     if (rec.code !== LOADED_CODE) return `FF Factory code ${LOADED_CODE.slice(0, 7) || 'from a checkout'}, while its host runs ${rec.code === undefined ? 'code from before w2625' : rec.code.slice(0, 7) || 'a checkout'} (w2625)`;
@@ -883,7 +887,7 @@ export class HostedSession implements SessionHandle {
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
     const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
-    this.creds = credsOf(spec.env);
+    this.creds = credsOf(spec.env, ownGitEnvNow());
     this.restaged = undefined;
     this.n = 0;
     this.savedOffset = 0;
