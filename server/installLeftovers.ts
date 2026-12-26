@@ -3170,9 +3170,7 @@ export async function planInstallLeftovers(o: {
   const sharedWould = new Map<string, string>();
   if (s.playerCacheMode !== 'off') {
     const playerCache = path.join(root, 'player-cache');
-    // w11366: when a full-profile child daemon shares this root (childSlots), o.sessions only holds the parent portal's sessions,
-    // so leave sessions undefined (daemonPlayerCacheAsk returns undefined and no cached player is deleted).
-    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.childSlots ? undefined : o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
+    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
     for (const v of ask ? await judgePlayerCache(ask) : []) {
       if (v.verdict !== 'delete') continue;
       const why = `cached player ${v.key}: ${v.why} (w11176)`;
