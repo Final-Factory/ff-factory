@@ -158,7 +158,8 @@ test('w11566: links and junctions are followed: what leads out is refused, what 
 
 /** A real Daemon with no portal, in a worker root of this test's; `victim` stands for a person's own folder beside it. */
 function daemonIn(t: Parameters<typeof tmpDir>[1] & { after(fn: () => void): void }, over: Partial<DaemonConfig> = {}) {
-  const top = fs.realpathSync(tmpDir('w11566-', t));
+  // Removed when this file's process exits: the daemon still writes for a moment after its test ends.
+  const top = fs.realpathSync(tmpDir('w11566-'));
   const root = path.join(top, 'ffw');
   const victim = path.join(top, 'victim');
   fs.mkdirSync(path.join(root, 'sandboxes'), { recursive: true });
