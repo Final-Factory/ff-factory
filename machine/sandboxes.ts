@@ -10,7 +10,7 @@ import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLoc
 import { switchBranch } from '../server/switchBranch.ts';
 import { restoreCommittedBytes } from '../server/committedBytes.ts';
 import type { CheckoutPinMode } from '../server/checkoutPin.ts';
-import { recordForeign, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
+import { recordForeign, SAVE_SKIPS, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
 import { bridgeUpSince } from '../server/unityHang.ts';
@@ -23,7 +23,7 @@ import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../ser
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
 import { checkArray, readJsonDurable, writeJsonDurable, UnreadableNow } from '../server/durable.ts';
-import { armScriptReimport } from './scriptReimport.ts';
+import { armScriptReimport, REIMPORT_FOLDER } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
@@ -33,6 +33,9 @@ import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type P
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 import { linkedProblem, placeProblem } from './portalValues.ts';
+import { lastCommits } from './deleteLog.ts';
+import type { GitRun } from './lightFolders.ts';
+import { ignoredIn, unsavedIn } from './sandboxWorkers.ts';
 import type { BenchTicket } from './benchQueue.ts';
 import type { IdleCloseResult } from './liveIdle.ts';
 import { isPersonTicket, priorityOf, setPriorityOf, treeOf } from './personPlay.ts';
@@ -75,6 +78,21 @@ export interface MachineSandboxBenchClosed {
 /** A sandbox as sandboxes.json keeps it; the editor's state is found again at every look. */
 /** keepSlotBranches could not put a slot repo's branches into the clone: the delete stops before it deletes anything. */
 class KeepFailed extends Error {}
+/** w11600: it holds work saved nowhere else, or that could not be looked at: the delete stops before it deletes anything. */
+class UnsavedWork extends Error {}
+
+/** How long one git call of the look before a delete may take: a cold checkout of the game takes minutes on Windows. */
+const LOOK_GIT_MS = 10 * 60_000;
+
+export interface RemoveOptions {
+  /** A person's own word (w11600): delete it with what it holds, saved or not. */
+  lose?: boolean;
+  /** For the push of what is saved first, as saveWork's. */
+  env?: NodeJS.ProcessEnv;
+  holdPush?: string;
+  /** Told, once it is gone, what was checked and found, and its last commit with where that is held (w11600). */
+  report?: (r: { checked: string; last: string }) => void;
+}
 
 interface Rec {
   id: string;
@@ -95,6 +113,10 @@ interface Rec {
   memWait?: { since: string };
   /** remakeGone is making it again: kept so a daemon restart that cuts the remake off (an update) makes it again (w1918). */
   remaking?: boolean;
+  /** w11600: its creation has not ended yet, so no worker was ever in it. */
+  unmade?: boolean;
+  /** w11600: a delete that began: what it was before, and `cleared` once every check passed, so that one cut short goes on without them. */
+  removal?: { from: SandboxStatus; cleared?: boolean };
 }
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
@@ -148,6 +170,8 @@ export interface PoolOptions {
   onChange(): void;
   /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
   storeLocked?: () => boolean;
+  /** w11600: where the files git ignores go before a delete. Unset: `backups/sandbox-files` beside the sandboxes' root. */
+  keepFiles?: () => string;
   /**
    * w7744: how often the main clone fetches origin by itself (machine/storeFetch.ts), ms; unset or 0: never (tests). Slot
    * repos' fetches no longer move the store's refs, so without it the store is fetched only when a sandbox is made.
@@ -723,6 +747,8 @@ export class SandboxPool {
       // A remake a daemon restart cut off (LothLaptop's slot1, w1918: the update that followed the fix landed mid-checkout):
       // ready again, so remakeGone makes it again in this run, picking up the worktree it had added.
       if (r.status === 'creating' && r.remaking) Object.assign(r, { status: 'ready', statusDetail: undefined });
+      // w11600: a delete cut off while it still looked for unsaved work deleted nothing.
+      else if (r.status === 'deleting' && r.removal?.from === 'ready' && !r.removal.cleared) Object.assign(r, { status: 'ready', statusDetail: undefined, removal: undefined });
       // A create or delete a daemon restart cut off: say so; delete_sandbox finishes it.
       else if (r.status === 'creating' || r.status === 'deleting') Object.assign(r, { status: 'error', statusDetail: `interrupted while ${r.status} (the daemon restarted); delete it and create it again` });
       // A trim a restart cut off: the caches are intact or partly trimmed, both fine; the sandbox is free again.
@@ -1014,7 +1040,7 @@ export class SandboxPool {
     const holder = this.slotMode() ? this.slotBranchHolder(id, req.branch, true) : undefined;
     if (holder) throw new Error(`branch ${req.branch} is checked out in sandbox ${holder}: one sandbox holds a branch at a time`);
     if (this.recs.has(id)) throw new Error(`sandbox "${id}" already exists on this machine`); // raced another create
-    const r: Rec = { id, branch: req.branch, base: req.base, path: dir, createdAt: new Date(this.d.now()).toISOString(), status: 'creating', statusDetail: 'queued' };
+    const r: Rec = { id, branch: req.branch, base: req.base, path: dir, createdAt: new Date(this.d.now()).toISOString(), status: 'creating', statusDetail: 'queued', unmade: true };
     this.recs.set(id, r);
     this.changed();
     const abort = new AbortController();
@@ -1154,7 +1180,7 @@ export class SandboxPool {
       }
       step();
       this.git.set(r.id, await this.d.gitStatus(r.path));
-      this.changed(r, { status: 'ready', statusDetail: undefined, remaking: undefined });
+      this.changed(r, { status: 'ready', statusDetail: undefined, remaking: undefined, unmade: undefined });
       if (startUnity) await this.unity(r.id, 'start').catch((e) => this.changed(r, { statusDetail: `ready, but Unity did not start: ${(e as Error).message}` }));
     } catch (e) {
       if (signal.aborted) return; // remove() owns it now
@@ -1206,8 +1232,121 @@ export class SandboxPool {
     }
   }
 
-  /** Stop its editor, remove the Library, the worktree and the folder; the branch stays unless deleteBranch. */
-  async remove(id: string, deleteBranch = false): Promise<string> {
+  /**
+   * w11600: what a delete of the checkout at `dir` would lose, in words. Commits on branches and stashes are not in it: the
+   * main clone has them, or takes them before the delete (keepSlotBranches). Build output is left out, as the save leaves it.
+   */
+  private async wouldLose(r: Rec, git: GitRun, deleteBranch: boolean): Promise<{ work: string[]; ignored: string[] }> {
+    const dir = r.path;
+    if (!fs.existsSync(dir)) return { work: [], ignored: [] };
+    if (!fs.existsSync(path.join(dir, '.git'))) return { work: fs.readdirSync(dir).length ? ['it has no git folder, so nobody can say what in it is saved'] : [], ignored: [] };
+    const built = (f: string) => SAVE_SKIPS.some((s) => f.replace(/\\/g, '/').toLowerCase().startsWith(s));
+    const ours = (f: string) => f.startsWith(REIMPORT_FOLDER) || (f.endsWith('/') && fs.readdirSync(path.join(dir, f)).every((n) => `${f}${n}`.startsWith(REIMPORT_FOLDER)));
+    const found = (await unsavedIn(dir, git)).filter((f) => !built(f));
+    const ignored: string[] = [];
+    for (const f of (await ignoredIn(dir, git)).filter((x) => !built(x))) {
+      // What is no path (a failed look, a checkout inside Library) cannot be moved.
+      if (!fs.lstatSync(path.join(dir, f), { throwIfNoEntry: false })) found.push(f);
+      else if (!ours(f)) ignored.push(f);
+    }
+    for (const at of ['rebase-merge/autostash', 'rebase-apply/autostash']) {
+      const p = await git(dir, ['rev-parse', '--git-path', at]);
+      if (p.code !== 0) found.push('whether a rebase is unfinished could not be read');
+      else if (fs.existsSync(path.resolve(dir, p.stdout.trim()))) found.push('the changes an unfinished rebase set aside');
+    }
+    if (deleteBranch) {
+      const only = await git(dir, ['rev-list', '--max-count=50', r.branch, '--not', '--remotes']);
+      const n = only.stdout.split('\n').filter(Boolean).length;
+      if (only.code !== 0 || n) found.push(only.code !== 0 ? `the commits of ${r.branch} could not be listed` : `${n} commit(s) of ${r.branch} on no remote, and the branch goes too`);
+    }
+    return { work: found, ignored };
+  }
+
+  /**
+   * w11600: the files git ignores and nothing makes again (screenshots, captures, local settings; every used game sandbox has some, and no
+   * commit takes them) are moved out of the sandbox before its delete. A move on one disk copies nothing. All of them, or none and a throw.
+   */
+  private async moveAside(r: Rec, files: string[]): Promise<string> {
+    const to = path.join(this.o.keepFiles?.() ?? path.join(path.dirname(this.need().root), 'backups', 'sandbox-files'), `${r.id}-${new Date(this.d.now()).toISOString().replace(/[:.]/g, '-')}`);
+    const real = fs.realpathSync(r.path);
+    const done: [string, string][] = [];
+    try {
+      for (const f of files) {
+        const from = path.join(r.path, f);
+        // Behind a link: the delete takes the link and leaves what it leads to.
+        const place = path.relative(real, fs.realpathSync(path.dirname(from)));
+        if (place.split(path.sep)[0] === '..' || path.isAbsolute(place)) continue;
+        const at = path.join(to, f);
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        try {
+          fs.renameSync(from, at);
+          done.push([from, at]);
+        } catch (e) {
+          // Another disk: a copy, and the delete takes the first one.
+          if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+          await fs.promises.cp(from, at, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+        }
+      }
+    } catch (e) {
+      const stuck: string[] = [];
+      for (const [from, at] of done.reverse()) {
+        try {
+          fs.renameSync(at, from);
+        } catch {
+          stuck.push(at);
+        }
+      }
+      if (!stuck.length && fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true });
+      throw new UnsavedWork(`its files that git ignores (${someFiles(files)}) could not be moved to ${to}: ${(e as Error).message}${stuck.length ? `; still there: ${someFiles(stuck)}` : ''}`);
+    }
+    return to;
+  }
+
+  /**
+   * w11600: before anything of a sandbox is deleted: what it holds that is saved nowhere else is saved by the portal's own save
+   * route (saveWork), and looked at again. Throws UnsavedWork while something is left. Returns what was checked, in words.
+   */
+  private async savedBeforeDelete(r: Rec, from: SandboxStatus, deleteBranch: boolean, o: RemoveOptions): Promise<{ checked: string; ignored: string[] }> {
+    const only = (checked: string, ignored: string[] = []) => ({ checked, ignored });
+    if (!fs.existsSync(r.path)) return only('its folder was gone already');
+    if (r.unmade) return only('nothing: its creation never ended, so no worker was in it');
+    if (from === 'error' && r.removal?.cleared) return only('nothing now: an earlier delete passed every check and was cut short');
+    const git: GitRun = (cwd, args) => this.d.git(['-C', cwd, ...args], { timeoutMs: LOOK_GIT_MS });
+    const words = (l: string[]) => `${someFiles(l)}`;
+    const look = () => this.wouldLose(r, git, deleteBranch).catch((e: Error) => ({ work: [`the look for unsaved work failed (${e.message})`], ignored: [] as string[] }));
+    let { work: found, ignored } = await look();
+    const stashes = await git(r.path, ['stash', 'list', '--format=%gd']);
+    const kept = `its branches${stashes.code !== 0 ? '' : ` and ${stashes.stdout.split('\n').filter(Boolean).length} stash(es)`} stay in the main clone`;
+    if (o.lose && found.length + ignored.length) return only(`a person said to delete it and lose what it holds: ${words([...found, ...ignored.map((f) => `${f} (git ignores it)`)])}; ${kept}`);
+    if (!found.length) return only(`nothing unsaved in it; ${kept}`, ignored);
+    let saved = '';
+    const why = await (async () => {
+      // A checkout that is not whole would be saved as if a worker had deleted the rest of it.
+      if (from !== 'ready') return `it was not saved: the sandbox was ${from}, not ready`;
+      // Added to a commit, a repository inside is only a pointer to its commit: what it holds would not be saved.
+      const inside = await git(r.path, ['ls-files', '--others', '--exclude-standard', '-z']);
+      const repos = inside.stdout.split('\0').filter((f) => f.endsWith('/'));
+      if (inside.code !== 0 || repos.length) return inside.code !== 0 ? 'it was not saved: git could not list its new files' : `it was not saved: there are git repositories inside it: ${words(repos)}`;
+      const head = await git(r.path, ['symbolic-ref', '--short', '-q', 'HEAD']);
+      if (head.code !== 0) return 'it was not saved: it is on no branch';
+      const branch = head.stdout.trim();
+      this.changed(r, { statusDetail: 'saving its unsaved work' });
+      try {
+        const res = await saveWork({ dir: r.path, branch, message: `Unsaved work of sandbox ${r.id}, saved before its delete (w11600)`, env: o.env, holdPush: o.holdPush, ...(await this.saveLayout()) });
+        saved = res.notes.join('; ');
+      } catch (e) {
+        return `it could not be saved: ${(e as Error).message}`;
+      }
+      const left = await look();
+      ignored = left.ignored;
+      return left.work.length ? `the save (${saved}) could not take all of it, and this is left: ${words(left.work)}` : undefined;
+    })();
+    if (why) throw new UnsavedWork(`it holds work saved nowhere else: ${words(found)}; ${kept}; ${why}`);
+    return only(`unsaved work was found (${words(found)}) and saved first: ${saved}; ${kept}`, ignored);
+  }
+
+  /** Stop its editor, remove the Library, the worktree and the folder; the branch stays unless deleteBranch. What is unsaved in it is saved first, or it stays (w11600). */
+  async remove(id: string, deleteBranch = false, o: RemoveOptions = {}): Promise<string> {
     const r = this.require(id);
     if (r.status === 'deleting') throw new Error(`sandbox ${id} is already being deleted`);
     const s = this.need();
@@ -1224,12 +1363,16 @@ export class SandboxPool {
     if (linked) throw new Error(`refusing to delete ${r.path}: ${linked}`); // its status stays: a drive that is away comes back
     this.warnLiveRun(id, r.path, 'delete');
     const prov = this.provisioning.get(id);
-    this.changed(r, { status: 'deleting', statusDetail: prov ? 'cancelling creation' : 'stopping' });
+    // A trim leaves it ready.
+    const from: SandboxStatus = r.status === 'cleanup' ? 'ready' : r.status;
+    this.changed(r, { removal: { from, ...(from === 'error' && r.removal?.cleared ? { cleared: true } : {}) }, status: 'deleting', statusDetail: prov ? 'cancelling creation' : 'stopping' });
     if (prov) {
       prov.abort();
       for (let i = 0; i < 600 && this.busy.has(id); i++) await new Promise((res) => setTimeout(res, 100));
     }
     const problems: string[] = [];
+    let checked = '';
+    let last = '';
     try {
       const ed = this.editors.get(id);
       if (ed && ed.unity.editors(await this.d.procs()).length) {
@@ -1237,13 +1380,25 @@ export class SandboxPool {
         ed.watch?.expectExit();
         await ed.unity.stop({ force: false }).catch((e) => problems.push(`Unity: ${(e as Error).message}`));
       }
+      this.changed(r, { statusDetail: 'looking for unsaved work' });
+      inPlace();
+      const look = await this.savedBeforeDelete(r, from, deleteBranch, o);
+      checked = look.checked;
+      last = fs.existsSync(path.join(r.path, '.git')) ? await lastCommits(r.path, (cwd, args) => this.d.git(['-C', cwd, ...args], { timeoutMs: 60_000 })) : 'no git folder in it';
       // A slot repo's branches exist only in its own .git (w5614): they go into the clone first, or nothing is deleted.
       const slot = isSlotRepo(r.path);
       if (slot) {
         this.changed(r, { statusDetail: 'keeping its branches in the main clone' });
         const lost = await withBaseRepoLock(() => keepSlotBranches(this.d.git, r.id, r.path, r.branch));
-        if (lost) throw new KeepFailed(lost);
+        if (lost && !o.lose) throw new KeepFailed(lost);
+        if (lost) checked += `; ${lost}`;
       }
+      if (look.ignored.length) {
+        inPlace();
+        const to = await this.moveAside(r, look.ignored);
+        checked += `; ${look.ignored.length} file(s) or folder(s) git ignores (${someFiles(look.ignored)}) moved to ${to}`;
+      }
+      this.changed(r, { removal: { from, cleared: true } });
       this.changed(r, { statusDetail: 'removing Library' });
       const lib = path.join(r.path, 'Library');
       if (fs.existsSync(lib)) {
@@ -1266,6 +1421,11 @@ export class SandboxPool {
       }
       await withBaseRepoLock(() => this.d.git(['worktree', 'prune']));
     } catch (e) {
+      if (e instanceof UnsavedWork) {
+        const detail = `delete refused: ${e.message}; nothing was deleted`;
+        this.changed(r, { status: from === 'creating' ? 'error' : from, statusDetail: detail, removal: undefined });
+        throw new Error(detail);
+      }
       if (e instanceof KeepFailed) {
         const detail = `delete refused: ${e.message}; nothing was deleted`;
         this.changed(r, { status: 'error', statusDetail: detail });
@@ -1290,7 +1450,8 @@ export class SandboxPool {
     this.git.delete(id);
     this.endBoot(id);
     this.changed();
-    return `Deleted sandbox ${id} (${r.path})${note}.${problems.length ? ` Warnings: ${problems.join('; ')}` : ''}`;
+    o.report?.({ checked, last });
+    return `Deleted sandbox ${id} (${r.path})${note}. Checked first: ${checked}.${problems.length ? ` Warnings: ${problems.join('; ')}` : ''}`;
   }
 
   /**
