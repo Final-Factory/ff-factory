@@ -7,6 +7,7 @@
 #       it takes the free one; apply refuses the held port before anything stops.
 #  4.   the two-pass apply: the first backup pass while the portal runs, the final pass (what changed) while it is
 #       stopped; both parts restore to the hub as it was at the stop; the downtime is recorded.
+#  4b.  the computers: refused until each is named; the result and status name those not connected yet (w11545).
 #  5.   a failure forced at every stage of run-request: the portal runs again, the watchdog is resumed, the hub's
 #       config/ and data/ are as before, a cell this run made is archived, the result names the stage. Real failures
 #       too: errexit deep in a function (w9964's "started: unbound variable"), a half-done split, a port taken mid-run,
@@ -19,6 +20,8 @@ set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=deploy/vm/guest
 REAL_CELL=$PWD/$G/fff-cell
+REAL_NODE=$(command -v node) || { echo "FAIL: node is required"; exit 1; }
+REAL_COMPUTERS=$PWD/server/h4Computers.ts
 fail() { echo "FAIL: $*"; exit 1; }
 matches() { grep "$@" >/dev/null; }
 tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fff-migrate-h4-test.XXXXXX")" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
@@ -129,6 +132,7 @@ cat >"$tmp/bin/node" <<'EOF'
 set -euo pipefail
 echo "$*" >>"$NODE_LOG"
 case "${1:-}" in
+  server/h4Computers.ts) shift; exec "$REAL_NODE" "$REAL_COMPUTERS" "$@" ;; # the real one: it only reads
   server/h4FinalFactoryCell.ts)
     if [ "${2:-}" = --join-undo ]; then rm -rf "$3"/.h4-join-*; exit 0; fi
     if [ "${2:-}" = --join ]; then
@@ -152,6 +156,8 @@ case "${1:-}" in
     mkdir -p "$cell/config" "$cell/data"
     [ ! -f "$hub/data/ff-only.json" ] || cp "$hub/data/ff-only.json" "$cell/data/ff-only.json"
     rm -f "$hub/data/ff-only.json"
+    # $FAKE_PROJECTS: the project record the real split writes for --computers.
+    [ -z "${FAKE_PROJECTS:-}" ] || printf '%s\n' "$FAKE_PROJECTS" >"$hub/data/projects.json"
     if [ "$copy" = 0 ] && [ "${FAKE_SPLIT_FAIL:-}" = partial ]; then echo "fake split died half way" >&2; exit 1; fi
     if [ "$copy" = 0 ] && [ -n "${FAKE_SPLIT_HANG:-}" ]; then # DIR: say so, wait for DIR/split-release, then fail
       touch "$FAKE_SPLIT_HANG/split-started"
@@ -211,6 +217,7 @@ world() {
     "$r/app/current/server" "$W/etc/legal" "$W/run" "$W/lib" "$W/remote" "$W/units"
   : >"$r/app/current/server/h4FinalFactoryCell.ts"
   : >"$r/app/current/server/vaultCli.ts"
+  : >"$r/app/current/server/h4Computers.ts"
   printf '{"port":7410,"publicUrl":"https://fff.example.ts.net"}\n' >"$r/config/config.json"
   printf '{"entries":{}}\n' >"$r/data/vault.json"
   printf '{"ff":1}\n' >"$r/data/ff-only.json"
@@ -250,7 +257,7 @@ h4() {
     FFF_OPS_SSH_WRAPPER=${SSH_WRAPPER:-$tmp/bin/fake-ops-ssh} FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=2 \
     FFF_H4_WATCH_SEC=1 FFF_H4_WATCH_AFTER_SEC=1 FFF_H4_WATCH_STEP_SEC=1 FFF_H4_WATCH_MISS_SEC=2 FFF_MEMINFO=$W/meminfo FFF_CGROUP_ROOT=$W/cgroup \
     FFF_H4_LEGACY_SCRATCH=$W/legacy-var-tmp \
-    UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
+    REAL_NODE=$REAL_NODE REAL_COMPUTERS=$REAL_COMPUTERS UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
     REMOTE=$W/remote CELLS_ETC=$W/etc CELL_ROOT_BASE=$W/srv/fff/projects \
     bash "$G/fff-migrate-h4" "$@" 2>&1
 }
@@ -474,6 +481,32 @@ matches -F "server/h4FinalFactoryCell.ts --join $W/srv/fff $W/srv/fff/projects/f
 [ "$(res .ok)" = true ] && [ "$(res .action)" = rollback ] || fail "rollback result: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
 [ "$(jq -r .state "$W/etc/final-factory/cell.json")" = archived ] || fail "cell not archived by rollback"
 echo "ok: rollback runs --join, archives the cell, restarts the portal and resumes the watchdog"
+
+# ---- 4b. the computers (w11545) ----
+world computers
+printf '{"machines":[{"id":"beast"},{"id":"lothlaptop"}]}\n' >"$W/srv/fff/data/state.json"
+if out=$(h4 dry-run); then fail "dry-run passed though nothing says what happens to the computers: $out"; fi
+printf '%s\n' "$out" | matches -F "check: FAIL computers: say what happens to each computer Final Factory has (beast, lothlaptop)" || fail "dry-run did not name the computers: $out"
+for bad in "" beast=12/6 beast=12/6,lothlaptop=out,m9=1/1 beast=1/2,lothlaptop=out; do
+  if out=$(h4 apply --no-wait --computers "$bad" --backup-target biscuit --by ben); then fail "apply --computers '$bad' was accepted: $out"; fi
+  [ ! -e "$W/srv/fff/data/migrate-h4.request" ] || fail "apply --computers '$bad' wrote a request"
+done
+! matches -F "fff-migrate-h4.service" "$W/sc.log" 2>/dev/null || fail "a refused apply started the service"
+out=$(h4 dry-run --computers beast=12/6,lothlaptop=out --backup-target biscuit) || fail "dry-run with the computers named failed: $out"
+printf '%s\n' "$out" | matches -F "connected after the split: beast (at most 12 agents, 6 kept); left with the main portal: lothlaptop" || fail "dry-run did not list the computers: $out"
+out=$(h4 apply --no-wait --computers beast=12/6,lothlaptop=out --backup-target biscuit --by ben) || fail "apply with the computers named failed: $out"
+share='"cap":12,"reserve":6,"profile":"full"'
+out=$(FAKE_PROJECTS="{\"projects\":[{\"id\":\"final-factory\",\"machines\":{\"beast\":{$share,\"pendingAssign\":true}}}]}" h4 run-request) || fail "run-request with computers failed: $out"
+no_unbound "$out" "run-request with computers"
+[ "$(grep -c -- '--apply.* --computers beast=12/6,lothlaptop=out' "$W/node.log")" -ge 2 ] || fail "the split was not told of the computers: $(cat "$W/node.log")"
+[ "$(res .ok)" = true ] && [ "$(res .complete)" = false ] && [ "$(res '.computers.waiting[0].id')" = beast ] || fail "the result calls the move complete with a computer missing: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
+out=$(h4 status) || fail "status failed: $out"
+printf '%s\n' "$out" | matches -F "computers now: 0 of 1 connected; NOT COMPLETE, waiting for beast (queued" || fail "status does not name the missing computer: $out"
+printf '{"projects":[{"id":"final-factory","machines":{"beast":{%s}}}]}\n' "$share" >"$W/srv/fff/data/projects.json"
+printf '{"machines":[{"id":"beast","online":true}]}\n' >"$W/srv/fff/projects/final-factory/data/state.json"
+out=$(h4 status) || fail "status failed: $out"
+printf '%s\n' "$out" | matches -x "computers now: 1 of 1 connected" || fail "status does not say the computer is connected: $out"
+echo "ok: every computer is named before the move, and the result and status say which are still missing"
 
 # ---- 5. a failure at every stage ----
 # expect_put_back NAME STAGE [ENV...]: run-request fails at STAGE; everything is as before the run.

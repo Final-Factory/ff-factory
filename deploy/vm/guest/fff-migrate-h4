@@ -3,7 +3,7 @@
 # /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
-#                          [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
+#                          [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
 #       Safe on a live portal (changes no live file). Runs every check the apply makes before it changes anything
 #       (the same function the apply's pre-flight runs, w9964): options, public URL, tools, `fff-cell check` (the
 #       port no other cell holds, the URL, an existing cell config's port), leftover cell data, the hub secret, the
@@ -17,7 +17,11 @@
 #       Read-only: the last result (data/migrate-h4.result.json), any pending request, fff-migrate-h4.service /
 #       fff-portal.service / fff-cell@final-factory.service states, and the watchdog pause state.
 #   fff-migrate-h4 apply [--port N] [--public-url URL] [--agy-owner hub|final-factory]
-#                        [--backup-target TARGET] [--backup-dir DIR] [--by LOGIN] [--no-wait]
+#                        [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--by LOGIN] [--no-wait]
+#       --computers (w11545): what happens to each computer the project had, every one named: "beast=12/6,lothlaptop=out"
+#       is at most 12 agents with 6 kept for it, and one left with the main portal; "none" leaves them all there. The dry
+#       run and the apply refuse without it and name the computers. The split queues them for the cell, and the portal
+#       connects each at its next hello. The result and status name those still missing ("complete": false until then).
 #       Without --port: the cell's recorded port, else the lowest port no cell holds (`fff-cell free-port`). A --port
 #       another cell holds is refused with the free one named.
 #       --no-wait: runs the pre-flight checks, writes data/migrate-h4.request and starts fff-migrate-h4.service (the
@@ -333,13 +337,30 @@ check_fail() {
 
 # preflight_checks PORT URL TARGET DIR: every check the apply can fail on that needs no change, each logged PASS or
 # FAIL, counted in CHECK_FAILS. PORT and URL are already resolved (URL may be empty: that is a FAIL here).
+# check_computers LIST: what happens to each computer the project had; refuses a list that leaves one out (w11545).
+check_computers() { (cd "$CURRENT" && node server/h4Computers.ts check "$FFF_ROOT" "$1" 2>&1); }
+
+# computers_now: JSON of which computers given to the project have reached its portal, or null when it cannot be read.
+computers_now() {
+  local out
+  if out=$(cd "$CURRENT" && node server/h4Computers.ts now "$FFF_ROOT" "$FF_CELL_ROOT" 2>/dev/null) && jq -e . >/dev/null 2>&1 <<<"$out"; then printf '%s\n' "$out"; else echo null; fi
+}
+
+# computers_line JSON: the same in a line.
+computers_line() {
+  jq -r 'if . == null then "unknown (the records could not be read)"
+    elif .given == 0 then "none was given to the project: its agents have no computer (assign them on the Projects page)"
+    else "\(.connected | length) of \(.given) connected" + (if (.waiting | length) > 0 then "; NOT COMPLETE, waiting for " + ([.waiting[] | "\(.id) (\(.why))"] | join(", ")) else "" end) end' <<<"$1"
+}
+
 preflight_checks() {
-  local port=$1 url=$2 target=$3 dir=$4 out f sec probe free_kb need_kb parts=()
+  local port=$1 url=$2 target=$3 dir=$4 computers=$5 out f sec probe free_kb need_kb parts=()
   # Tools the apply runs.
-  for f in "$CURRENT/server/h4FinalFactoryCell.ts" "$CURRENT/server/vaultCli.ts"; do
+  for f in "$CURRENT/server/h4FinalFactoryCell.ts" "$CURRENT/server/h4Computers.ts" "$CURRENT/server/vaultCli.ts"; do
     if [ -f "$f" ]; then check_pass "release has ${f#"$CURRENT"/}"; else check_fail "release lacks $f"; fi
   done
   if command -v node >/dev/null 2>&1; then check_pass "node on PATH"; else check_fail "node is not on PATH"; fi
+  if out=$(check_computers "$computers"); then check_pass "$out"; else check_fail "computers: $out"; fi
   for f in fff-cell fff-agent-views; do
     if [ -x "$FFF_LIB/$f" ]; then check_pass "$FFF_LIB/$f"; else check_fail "$FFF_LIB/$f is missing"; fi
   done
@@ -488,7 +509,7 @@ rollback_trial() {
 COPY_SPLIT_SEC=0
 COPY_VERIFY_SEC=0
 copy_check() {
-  local port=$1 agy_owner=$2 t0 cell_kb free_kb rc
+  local port=$1 agy_owner=$2 computers=$3 t0 cell_kb free_kb rc
   rm -rf "${FFF_H4_LEGACY_SCRATCH:-/var/tmp/fff-h4-dryrun}"
   # Scratch lives under $FFF_ROOT (main /srv disk and inside fff-ops@.service's ReadWritePaths), never /var/tmp
   # (a 16 MB tmpfs under fff-ops@.service).
@@ -499,7 +520,7 @@ copy_check() {
   snapshot_copy "$FFF_ROOT" "$DRY_RUN_SCRATCH/hub" || return 0
   t0=$(now_epoch)
   rc=0
-  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner") || rc=$?
+  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner" --computers "$computers") || rc=$?
   COPY_SPLIT_SEC=$(($(now_epoch) - t0))
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the split failed on the copy (exit $rc)"; return 0; fi
   check_pass "copy check: split on the copy (${COPY_SPLIT_SEC}s, writes capped)"
@@ -674,12 +695,13 @@ release_portal() { rm -f "$HOLD_FILE" "$MARK_FILE"; }
 # ---- commands ----
 
 cmd_dry_run() {
-  local port="" url_given="" agy_owner=hub target="" dir="fff-h4-backups" measure_min=0 url t_start snar0="" w
+  local port="" url_given="" agy_owner=hub computers="" target="" dir="fff-h4-backups" measure_min=0 url t_start snar0="" w
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --public-url) url_given=${2:-}; shift ;;
       --agy-owner) agy_owner=${2:-}; shift ;;
+      --computers) computers=${2:-}; shift ;;
       --backup-target) target=${2:-}; shift ;;
       --backup-dir) dir=${2:-}; shift ;;
       --measure-minutes) measure_min=${2:-}; shift ;;
@@ -710,8 +732,8 @@ cmd_dry_run() {
     low_prio tar -C "$FFF_ROOT" ${tar_warn[@]+"${tar_warn[@]}"} --listed-incremental="$snar0" "${BACKUP_EXCLUDES[@]}" -cf /dev/null ${parts[@]+"${parts[@]}"} || true
   fi
   log "dry-run: checks the apply makes before it changes anything (port $port, agy-owner $agy_owner, backup ${target:-fff-backup})"
-  preflight_checks "$port" "$url" "$target" "$dir"
-  copy_check "$port" "$agy_owner"
+  preflight_checks "$port" "$url" "$target" "$dir" "$computers"
+  copy_check "$port" "$agy_owner" "$computers"
 
   measure_downtime "$t_start" "$measure_min" "$snar0" "$target"
   if [ "$CHECK_FAILS" -gt 0 ]; then
@@ -845,6 +867,7 @@ cmd_status() {
   else
     echo "last result: none"
   fi
+  [ ! -d "$FF_CELL_ROOT/data" ] || echo "computers now: $(computers_line "$(computers_now)")"
 }
 
 # resolve_apply_port PORT: PORT, or the picked one; refuses a port another cell holds, naming the free one.
@@ -861,7 +884,7 @@ resolve_apply_port() {
 
 # apply_core PORT URL AGY: the cut-over itself, portal stopped. Sets the trap's state as it goes.
 apply_core() {
-  local port=$1 public_url=$2 agy_owner=$3 sec mem
+  local port=$1 public_url=$2 agy_owner=$3 computers=$4 sec mem
   STAGE=provision
   rm -f "$DATA/alive.json"
   [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ] || CELL_REC_NEW=1
@@ -884,7 +907,7 @@ apply_core() {
   hold_portal apply
   SPLIT_STARTED=1
   STAGE="split"
-  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner")
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner" --computers "$computers")
   STAGE=verify
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
@@ -896,12 +919,13 @@ apply_core() {
 }
 
 cmd_apply() {
-  local port="" url_given="" public_url agy_owner=hub backup_target="" backup_dir="fff-h4-backups" by="" no_wait=0
+  local port="" url_given="" public_url agy_owner=hub computers="" out backup_target="" backup_dir="fff-h4-backups" by="" no_wait=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --public-url) url_given=${2:-}; shift ;;
       --agy-owner) agy_owner=${2:-}; shift ;;
+      --computers) computers=${2:-}; shift ;;
       --backup-target) backup_target=${2:-}; shift ;;
       --backup-dir) backup_dir=${2:-}; shift ;;
       --by) by=${2:-}; shift ;;
@@ -920,12 +944,12 @@ cmd_apply() {
 
   if [ "$no_wait" = 1 ]; then
     # The checks that need no copy run here too, so a bad request is refused before the service ever starts.
-    preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir"
+    preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir" "$computers"
     [ "$CHECK_FAILS" -eq 0 ] || die "apply refused: $CHECK_FAILS check(s) failed, the first: $CHECK_FIRST (run fffctl migrate-h4 dry-run)"
     jq -n --arg action "apply" --argjson port "$port" --arg publicUrl "$public_url" \
-      --arg agyOwner "$agy_owner" --arg backupTarget "$backup_target" --arg backupDir "$backup_dir" \
+      --arg agyOwner "$agy_owner" --arg computers "$computers" --arg backupTarget "$backup_target" --arg backupDir "$backup_dir" \
       --arg by "${by:-root}" --arg requestedAt "$(date -u +%FT%TZ)" \
-      '{action: $action, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, backupTarget: $backupTarget, backupDir: $backupDir, by: $by, requestedAt: $requestedAt}' |
+      '{action: $action, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, computers: $computers, backupTarget: $backupTarget, backupDir: $backupDir, by: $by, requestedAt: $requestedAt}' |
       data_write migrate-h4.request
     sc start --no-block fff-migrate-h4.service
     echo "H4 apply requested (port=$port, agy_owner=$agy_owner, backup_target=${backup_target:-fff-backup}, by=${by:-root}): fff-migrate-h4.service will re-run the checks and the split on a copy, send the first backup pass while the portal runs, then pause the watchdog, stop the portal, send the final pass, split into /p/$FF_CELL_ID, start fff-cell@$FF_CELL_ID.service and fff-portal.service, and resume the watchdog. Check progress with: fffctl migrate-h4 status"
@@ -933,11 +957,12 @@ cmd_apply() {
   fi
 
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before running fff-migrate-h4 apply"
+  out=$(check_computers "$computers") || die "computers: $out"
   if [ -n "$backup_target" ]; then
     backup_first "$backup_target" "$backup_dir"
     backup_final "$backup_target" "$backup_dir"
   fi
-  apply_core "$port" "$public_url" "$agy_owner"
+  apply_core "$port" "$public_url" "$agy_owner" "$computers"
   DONE_OK=1
 }
 
@@ -1159,7 +1184,7 @@ cmd_after_stop() {
 cmd_run_request() {
   [ ! -L "$REQ_FILE" ] || { rm -f "$REQ_FILE"; die "migrate-h4.request is a symbolic link: refused"; }
   [ -f "$REQ_FILE" ] || { log "run-request: no $REQ_FILE; nothing to do"; return 0; }
-  local req_json port public_url agy_owner backup_target backup_dir out
+  local req_json port public_url agy_owner computers backup_target backup_dir out
   req_json=$(cat "$REQ_FILE")
   rm -f "$REQ_FILE"
   REQ_STARTED=$(date -u +%FT%TZ)
@@ -1174,6 +1199,7 @@ cmd_run_request() {
       port=$(jq -r '.port // empty' <<<"$req_json")
       public_url=$(jq -r '.publicUrl // ""' <<<"$req_json")
       agy_owner=$(jq -r '.agyOwner // "hub"' <<<"$req_json")
+      computers=$(jq -r '.computers // ""' <<<"$req_json")
       backup_target=$(jq -r '.backupTarget // ""' <<<"$req_json")
       backup_dir=$(jq -r '.backupDir // "fff-h4-backups"' <<<"$req_json")
       [ -z "$port" ] || [[ $port =~ ^[0-9]{2,5}$ ]] || fail_req "invalid port in request: $port"
@@ -1184,10 +1210,10 @@ cmd_run_request() {
       public_url=$(public_url_for "$public_url")
 
       # 1. While the portal still runs: every check, then the split on a copy (zero downtime when either fails).
-      preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir"
+      preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir" "$computers"
       [ "$CHECK_FAILS" -eq 0 ] || fail_req "pre-flight: $CHECK_FAILS check(s) failed, the first: $CHECK_FIRST"
       STAGE=copy-check
-      copy_check "$port" "$agy_owner"
+      copy_check "$port" "$agy_owner" "$computers"
       [ "$CHECK_FAILS" -eq 0 ] || fail_req "pre-flight: $CHECK_FIRST"
       rm -rf "$DRY_RUN_SCRATCH"
       DRY_RUN_SCRATCH=""
@@ -1216,7 +1242,7 @@ cmd_run_request() {
       STAGE="port-recheck"
       out=$("$FFF_LIB/fff-cell" check "$FF_CELL_ID" --port "$port" --public-url "$public_url" 2>&1) || fail_req "port re-check: ${out##*ERROR: }"
 
-      apply_core "$port" "$public_url" "$agy_owner"
+      apply_core "$port" "$public_url" "$agy_owner" "$computers"
 
       STAGE=start-cell
       log "run-request: enabling and starting fff-cell@$FF_CELL_ID.service"
@@ -1251,12 +1277,15 @@ cmd_run_request() {
       WATCHING_LIVE=0
       STAGE="done"
       DONE_OK=1
-      local extra
-      extra=$(jq -nc --argjson peak "$WATCH_PEAK_MB" --argjson cap "$WATCH_CAP_MB" --argjson watched "$WATCH_TOTAL" --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
+      # w11545: a computer can take hours (one asleep, or on a version that cannot yet), so the ones still missing are no
+      # failure, but the move is not complete without them.
+      local extra comps
+      comps=$(computers_now)
+      extra=$(jq -nc --argjson computers "$comps" --argjson peak "$WATCH_PEAK_MB" --argjson cap "$WATCH_CAP_MB" --argjson watched "$WATCH_TOTAL" --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
         --arg cellHealth "$cell_health" --arg hubHealth "$hub_health" \
-        '{port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellWatch: {seconds: $watched, peakMb: $peak, capMb: $cap, restarts: 0}, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
+        '{complete: ($computers != null and ($computers.waiting | length) == 0), computers: $computers, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellWatch: {seconds: $watched, peakMb: $peak, capMb: $cap, restarts: 0}, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
       write_result true "done" "" "$extra"
-      log "run-request: H4 apply complete and healthy (portal down $((PORTAL_BACK_EPOCH - PORTAL_STOPPED_EPOCH))s)"
+      log "run-request: H4 apply done and healthy (portal down $((PORTAL_BACK_EPOCH - PORTAL_STOPPED_EPOCH))s); computers: $(computers_line "$comps")"
       ;;
 
     rollback)

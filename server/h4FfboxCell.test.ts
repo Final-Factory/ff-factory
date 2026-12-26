@@ -50,7 +50,7 @@ function split() {
   write(path.join(hub, 'data', 'projects.json'), { projects: [] });
   const original = { port: 7410, publicUrl: 'https://hub.example', dataDir: path.join(hub, 'data'), hostDiskPaths: [hub], providers: { ffbox: { enabled: true, tokenSha256File: hubHash } } };
   write(path.join(hub, 'config', 'config.json'), original);
-  applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true });
+  applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
   return { hub, cell, token, hubHash, original, cellConfig: path.join(cell, 'config', 'config.json'), cellSecrets: path.join(cell, 'secrets'), ownHash: path.join(cell, 'secrets', FFBOX_HASH_FILE) };
 }
 

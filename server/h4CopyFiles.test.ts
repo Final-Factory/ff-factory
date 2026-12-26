@@ -299,7 +299,7 @@ describe('w11564: a new split and its rollback', () => {
   });
 
   it('the split copies them and says so; the rollback has each once, with both portals’ own', async () => {
-    const res = applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true });
+    const res = applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
     assert.deepEqual([res.problems, res.files?.copied], [[], { pictures: 5, attachments: 3 }]);
     assert.match(read(hub, H4_REPORT), /Chat pictures copied to the cell: 5; named there and found nowhere: 1/);
     const past = new Date(Date.now() - 60_000);
@@ -324,7 +324,7 @@ describe('w11564: a new split and its rollback', () => {
   });
 
   it('a rollback before the cell took them in, or after an undo, loses none', async () => {
-    applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true });
+    applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
     undoH4Files(cell);
     joinH4Cell(hub, cell, { onCopy: true });
     const joined = new AttachmentStore(path.join(hub, 'data'));
