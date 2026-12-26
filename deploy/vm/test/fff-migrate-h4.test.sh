@@ -21,9 +21,10 @@ G=deploy/vm/guest
 REAL_CELL=$PWD/$G/fff-cell
 fail() { echo "FAIL: $*"; exit 1; }
 matches() { grep "$@" >/dev/null; }
-tmp=$(cd "$(mktemp -d)" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
+tmp=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fff-migrate-h4-test.XXXXXX")" && pwd -P) # the real path: data_write refuses a path through a link (macOS: /var -> /private/var)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin"
+mkdir -p "$tmp/bin" "$tmp/tmp"
+export TMPDIR=$tmp/tmp # what a run cut off by SIGKILL leaves goes with this test
 
 # GNU tar: the two-pass backup needs --listed-incremental. CI (ubuntu) has it as tar; on a Mac set FFF_TEST_GNU_TAR.
 gnu_tar=""
