@@ -380,7 +380,7 @@ const D = 24;
 export { LIBRARY_CACHES };
 
 /** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that

@@ -127,6 +127,12 @@ export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: s
   };
 }
 
+/** What a daemon counts its first day with; 'set' only when its own environment says `end`. Without a root nothing is kept: every start is a first day. */
+export function firstDayCount(cfg: { root?: string; sharedRoot?: boolean; project?: string }, env: NodeJS.ProcessEnv = process.env): LookCount | 'set' {
+  if (env.FF_ABANDONED_GIT === 'end') return 'set';
+  return cfg.root ? lookCount({ ...cfg, root: cfg.root }) : { read: () => 0, write: () => {} };
+}
+
 export interface AbandonedGitDeps {
   platform: UnityPlatform;
   /** This daemon's mark (gitMark). */
@@ -134,8 +140,8 @@ export interface AbandonedGitDeps {
   self: number;
   mode(): AbandonedGitMode;
   filesMode(): 'log' | 'delete';
-  /** Given: `end` only logs until this many looks are FIRST_DAY_LOOKS. Absent: `end` ends from the first look (somebody set it so). */
-  count?: LookCount;
+  /** `end` only logs until these looks are FIRST_DAY_LOOKS. 'set': somebody set the mode, so it holds from the first look. */
+  count: LookCount | 'set';
   procs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
@@ -178,16 +184,16 @@ export class AbandonedGitFinder {
   }
 
   private firstDay(): boolean {
-    if (!this.d.count) return false;
+    if (this.d.count === 'set') return false;
     this.counted ??= this.d.count.read();
     return this.counted < FIRST_DAY_LOOKS;
   }
 
   private countLook(): void {
-    if (!this.firstDay()) return;
+    if (this.d.count === 'set' || !this.firstDay()) return;
     this.counted!++;
     try {
-      this.d.count!.write(this.counted!);
+      this.d.count.write(this.counted!);
     } catch (e) {
       if (!this.countFailed) this.d.log(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
       this.countFailed = true;
