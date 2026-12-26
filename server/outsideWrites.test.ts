@@ -95,7 +95,7 @@ test('outside writes: a batch Unity run without -logFile gets one in the worker\
  * the write into it if it can (rootEnv, sharedCaches.ts), else add it to docs/worker-root.md 2.6 and raise the count here.
  */
 const KNOWN: Record<string, [number, string]> = {
-  'machine/fencedTestKit.ts': [1, "tests only (w11555): each live test's root is made in the test's own temp folder; no daemon imports it"],
+  'machine/fencedTestKit.ts': [1, "tests only (w11555): names the home folder in the macOS fence a live test builds; no daemon imports it"],
   'machine/childRuns.ts': [1, "read only: spells out the `~/` of a path in the user's git settings, for the copy a project's daemon keeps in its own folder (w11548)"],
   'server/ghFanOut.ts': [2, 'w9813: reads HOME/USERPROFILE only to resolve a ~/ script path the fan-out guard reads; writes nothing'],
   'server/agyQuery.ts': [5, "w8912: an agy session's sign-in copy goes in the run's own TMPDIR/TEMP (inside the root for workers); the system temp only for a run with neither; removed on close. HOME/USERPROFILE: reads the Claude plugin marketplaces' .agents/plugins.json when CLAUDE_CONFIG_DIR is unset (marketplacePluginLists), writes nothing there"],
