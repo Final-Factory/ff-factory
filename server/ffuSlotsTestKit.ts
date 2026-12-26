@@ -71,6 +71,9 @@ export function world(t: { after: (fn: () => void) => void }) {
   return { root, remote };
 }
 
+/** The workers these tests' portal knows (w11545): a slot of any other id is never judged finished. */
+export const KNOWN = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444', 'eeee5551', 'eeee5552', 'eeee5555', 'gone0002', 'gone0005', 'stop0003', 'free0004', 'down0001'];
+
 export function deps(root: string, session: string, o: { live?: string[]; max?: number; freeGB?: number; factsAt?: number } = {}): FfuSlotDeps & { out: string[]; said: string[] } {
   const out: string[] = [];
   const said: string[] = [];
@@ -82,7 +85,7 @@ export function deps(root: string, session: string, o: { live?: string[]; max?: 
     partialView: undefined, // w8597: a whole view unless a test says otherwise (this worker itself runs at Low)
     max: o.max ?? 2,
     readMax: undefined, // w10899: the count a test sets holds; a test of the file sets it
-    facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
+    facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [], known: KNOWN } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
     write: (s) => void out.push(s),
     say: (s) => void said.push(s),

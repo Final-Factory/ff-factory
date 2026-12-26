@@ -3,7 +3,7 @@ import { hasCleanSuffix, packUnchecked, withoutCleanSuffix } from './renameAway.
 import os from 'node:os';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, closedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -737,9 +737,9 @@ export function anyBusyNow(...checks: ((it: CleanupItem) => Promise<string | und
  */
 export const ffuSlotMark = (s: { holder?: string; takenAt?: string; usedAt?: string } | undefined) => `${s?.holder ?? ''}@${s?.takenAt ?? ''}@${s?.usedAt ?? ''}`;
 
-/** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>). */
+/** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>); one this portal does not know counts as up (w11545). */
 export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
-  !!holder && (guard.waitersUnknown || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
+  !!holder && (guard.waitersUnknown || (guard.workerTemps && !guard.workerTemps.known(holder)) || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
 
 /**
  * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker a sweep freed it from. A worker
@@ -1784,6 +1784,8 @@ export async function planInstallLeftovers(o: {
   localWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /** Whether a repo holds commits on no remote or a stash (tests; default cleanup.ts unpushedWorkWhy). */
   unpushedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
+  /** Tests: what of a finished worker's clone is nowhere else (default cleanup.ts closedWorkWhy; unpushedWork when only that is given). */
+  closedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /**
    * Session folders of stopped workers whose requests all closed (w3656: no open, stalled or paused request is on them and
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
@@ -1868,6 +1870,8 @@ export async function planInstallLeftovers(o: {
   const now = o.now ?? Date.now();
   const localWork = o.localWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
   const unpushedWork = o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone));
+  /** What keeps a finished worker's clone (w11545): uncommitted and untracked files too, not only commits and stashes. */
+  const closedWorkOf = o.closedWork ?? o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => closedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
   const saidDone = new Set((o.saidDone ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
@@ -1980,7 +1984,7 @@ export async function planInstallLeftovers(o: {
     const { repos, unread } = await reposUnder(p);
     for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
       if (await isFixture(r, base)) continue;
-      const work = await (closedWork ? unpushedWork : localWork)(r, p);
+      const work = await (closedWork ? closedWorkOf : localWork)(r, p);
       if (typeof work === 'string' && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) return { why: `holds a git repo that could not be judged on this pass (${work.includes(GIT_NOT_RUN) ? GIT_NOT_RUN : GIT_REFUSED}: ${r})`, list: true, split: true };
       if (work) return { why: closedWork ? `holds a git repo with work that may be nowhere else (${typeof work === 'string' ? `${work}: ` : ''}${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
@@ -2018,8 +2022,8 @@ export async function planInstallLeftovers(o: {
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
    * doesn't its temp directory get cleaned up?"): it goes whole once nothing in it was written for closedSessionMinutes,
-   * on every pass, hourly ones included. Only a clone with commits on no remote or a stash stays, listed; uncommitted
-   * changes and an unreadable git do not keep it (cleanup.ts unpushedWorkWhy). A live session, a process naming the folder,
+   * on every pass, hourly ones included. A clone with commits on no remote, a stash, uncommitted or untracked files (w11545),
+   * or one git cannot judge stays, listed (cleanup.ts closedWorkWhy). A live session, a process naming the folder,
    * or an unknown process list keeps it all; Windows' rename before the delete skips a folder with a file open in it.
    * True when the folder was judged here.
    */
@@ -3272,13 +3276,20 @@ export async function planInstallLeftovers(o: {
     }
   }
 
-  // ---- stale scratch: named after an open request it stays; the rest goes by age
+  // ---- stale scratch: named after a request it goes by age only once the portal said that one closed (w11545: an id it does not
+  // know may be another portal's open request); the rest goes by age
+  const closedHere = new Set(ctx?.closed ?? []);
   const scratch = path.join(root, 'scratch');
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
     if (ids.some((id) => open.has(id))) continue;
-    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} not open` : ''}`, s.scratchDays * DAY);
+    const unsure = ids.filter((id) => !closedHere.has(id));
+    if (unsure.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);
   }
 
   // ---- sessions' temp folders: stopped ones go; an oversize task output goes with the process still writing it

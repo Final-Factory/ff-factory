@@ -731,6 +731,12 @@ function joinConfig(base: Baseline, hub: Record<string, any>, cell: Record<strin
     mine[k] = orig[k]?.[f] === undefined ? rest : { ...rest, [f]: orig[k][f] };
     if (!Object.keys(mine[k]).length && orig[k] === undefined) delete mine[k];
   }
+  // The split moved these two off the main portal's paths (configMigration.ts ownCellPaths).
+  if (orig.hostDiskPaths === undefined) delete mine.hostDiskPaths;
+  else mine.hostDiskPaths = orig.hostDiskPaths;
+  if (isObj(mine.providers?.ffbox) && orig.providers?.ffbox?.tokenSha256File !== undefined) {
+    mine.providers = { ...mine.providers, ffbox: { ...mine.providers.ffbox, tokenSha256File: orig.providers.ffbox.tokenSha256File } };
+  }
   const was = stripUndefined(orig);
   for (const k of Object.keys({ ...mine, ...was })) if (JSON.stringify(mine[k]) !== JSON.stringify(was[k])) fromCell.push(k);
   const out = rejoin(was, stripUndefined(splitHubConfig(orig)), was, hub, stripUndefined(mine), 'config.json', 'hub', { conflicts }) as Record<string, any>;

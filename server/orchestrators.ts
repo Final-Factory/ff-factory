@@ -11,7 +11,7 @@ import { crashHoldLine, crashHoldNote, liveCrashHolds } from './crashHolds.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
-import { LOOP_GUARD_RANGE, type Config } from './config.ts';
+import { LOOP_GUARD_RANGE, isPortalOnlyHub, type Config } from './config.ts';
 import type { Store } from './store.ts';
 import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
@@ -1208,7 +1208,7 @@ export class Orchestrators {
       Object.assign(h.info, { orchestratorRole: 'dispatcher', title: 'Dispatcher', requestedBy: undefined });
       this.store.putSession(h.info);
       for (const u of this.d.identity.list()) {
-        const p = this.personalFor(u);
+        const p = this.homeFor(u);
         this.store.append(p.info.id, {
           kind: 'system',
           text: 'This is your own orchestrator now: only you write here. It files work with the dispatcher, which owns the sandboxes and agents and keeps two people from starting the same work. The conversation you had here before continues as the Dispatcher (in the sidebar), with the ledger of everyone’s requests.',
@@ -1256,9 +1256,28 @@ export class Orchestrators {
     return !!id && this.store.work.get(id)?.ledger === 'portal';
   }
 
-  /** w8945: the chat a person hears about request `w` in: their portal orchestrator for a portal request, else their own. */
+  /**
+   * w11559: a person's main chat on this portal, where its notices, timers and alerts go. On a portal-only hub (w8946) that
+   * is their All projects chat: the project chat it still keeps is from before the project moved to its cell. Everywhere
+   * else (a legacy hub, a cell) it is their project's chat. Who holds no portal grant has no All projects chat and keeps
+   * the one chat they have here, the one their page on this hub opens.
+   */
+  homeFor(r: Requester): SessionHandle {
+    return this.personalFor(r, isPortalOnlyHub(this.d.cfg));
+  }
+
+  /** homeFor's chat if the person has it already; makes none. */
+  homeOf(userId: string): SessionHandle | undefined {
+    return this.personalOf(userId, isPortalOnlyHub(this.d.cfg) && this.holdsPortal(userId));
+  }
+
+  /**
+   * w8945: the chat a person hears about request `w` in: their portal orchestrator for a portal request, else their own.
+   * w11559: a portal-only hub's ledger holds portal requests only, whether or not one carries the mark (a pair run that
+   * FF Factory files itself does not).
+   */
   chatAbout(r: Requester, w: Pick<WorkItem, 'ledger'> | undefined): SessionHandle {
-    return this.personalFor(r, w?.ledger === 'portal');
+    return w?.ledger === 'portal' ? this.personalFor(r, true) : this.homeFor(r);
   }
 
   /**
@@ -1373,7 +1392,7 @@ export class Orchestrators {
     const max = loopGuards(this.d.cfg).messages;
     if (!owners && n >= max) throw new Error(`${max} messages to ${to.displayName} since ${owner.displayName} or ${to.displayName} last wrote to their orchestrator; ask ${owner.displayName} before sending more`);
     const answered = answers ?? this.answersFor(chat.info.id, to, input.reply_to);
-    const target = this.personalFor(to, !!chat.info.portal);
+    const target = chat.info.portal ? this.personalFor(to, true) : this.homeFor(to);
     const id = `pm-${this.now().getTime().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     // Sent as the harness's (a turn it starts is not the recipient's own), about the sender.
     // w5896: another person's words, relayed: they never pass as the recipient's own (turnRelayed).
@@ -2712,10 +2731,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * to their portal orchestrator, its new home, for who holds the portal grant.
    * w10800: callers that already know whether the notice belongs to the portal ledger pass `portalOverride` explicitly
    * instead of relying on regex-scanning the first 240 chars.
+   * w11559: on a portal-only hub every notice is the portal's (a project's come from its own cell), so it goes to homeFor.
    */
   toPeople(people: readonly Requester[], text: string, existing = false, portalOverride?: boolean) {
     const seen = new Set<string>();
-    const portal = portalOverride ?? this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]);
+    const portal = isPortalOnlyHub(this.d.cfg) || (portalOverride ?? this.inPortalLedger(/\bw\d+\b/.exec(text.slice(0, 240))?.[0]));
     // w9224: shared no-wake rule for EVERY personal orchestrator (every person, every project, hub and cells).
     const route = classifyOrchestratorNotice(text);
     for (const r of people) {

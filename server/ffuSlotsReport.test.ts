@@ -45,7 +45,7 @@ function world(t: { after: (fn: () => void) => void }) {
 
 type Facts = { live?: string[]; resumable?: string[]; at?: number };
 const factsOf = (root: string, f: Facts) =>
-  ({ at: new Date(f.at ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: f.live ?? [], resumable: f.resumable ?? [], open: [], closed: [] }) as NonNullable<FfuSlotDeps['facts']>;
+  ({ at: new Date(f.at ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: f.live ?? [], resumable: f.resumable ?? [], open: [], closed: [], known: ['live0001', 'gone0002', 'stop0003', 'free0004'] }) as NonNullable<FfuSlotDeps['facts']>;
 
 function deps(root: string, session: string, f: Facts = {}, now = NOW): FfuSlotDeps & { out: string[] } {
   const out: string[] = [];

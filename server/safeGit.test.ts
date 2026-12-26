@@ -146,7 +146,8 @@ const NOT_GIT: Record<string, string> = {
   'machine/daemon.ts|cmd[0]': 'caffeinate or powershell (keepAwakeCommand)',
   'machine/playerCache.ts|tarCommand(': 'tar',
   'machine/unitySlots.ts|c': 'taskkill or kill (stopTree)',
-  "machine/writeLock.ts|o.python ?? 'python3'": 'python',
+  'machine/writeLock.ts|o.python ?? LOCK_PYTHON': 'python (/usr/bin/python3 where there is one)',
+  'machine/daemon.ts|LOCK_PYTHON': 'python running the path fence and Landlock probes',
 };
 
 /** The names a file imports from node:child_process (aliases resolved), and its namespace imports. */

@@ -112,7 +112,7 @@ test('w8936: ask_project sends to a project the person holds, polls until its tu
   let now = 0;
   let polls = 0;
   const asks = new ProjectAsks({
-    tabs: (u) => (u === 'ben' ? [{ id: 'final-factory', name: 'Final Factory' }, { id: 'wingman', name: 'Wingman' }] : [{ id: 'final-factory', name: 'Final Factory' }]),
+    tabs: (u) => (u === 'ben' ? [{ id: 'final-factory', name: 'Final Factory', builtIn: true }, { id: 'wingman', name: 'Wingman' }] : [{ id: 'final-factory', name: 'Final Factory', builtIn: true }]),
     call: async (project, p, body) => {
       calls.push([project, p, body]);
       if (p === '/internal/ask') return { status: 200, body: '{"ok":true}' };
@@ -189,7 +189,7 @@ test('w8936: a cell answers /internal/ask and /internal/ask-answer through its d
 test("w8936: the person's own orchestrator has ask_project, runs it as its person, and its brief says to answer portal questions itself", async (t) => {
   const { o, call, agents } = setup(t);
   const ben = o.personalFor(BEN);
-  assert.match((await call(ben.info, 'ask_project', { project: 'wingman', question: 'q' })).text, /runs at the hub \(Final Factory\) only/);
+  assert.match((await call(ben.info, 'ask_project', { project: 'wingman', question: 'q' })).text, /runs at the hub \(the All projects chat\) only/);
   const seen: unknown[] = [];
   agents.askProject = async (a) => {
     seen.push(a);

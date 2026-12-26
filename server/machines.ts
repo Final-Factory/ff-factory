@@ -525,7 +525,10 @@ export function limitOptions(opts: SandboxLimits, prev: SandboxLimits | undefine
  */
 export function mergeSandboxes(prev: MachineSandbox[] | undefined, list: DaemonSandbox[]): MachineSandbox[] {
   const old = new Map((prev ?? []).map((s) => [s.id, s]));
-  return list.map((d) => ({ ...d, purpose: d.id, sessionIds: old.get(d.id)?.sessionIds ?? [] }));
+  return list.map((d) => {
+    const was = old.get(d.id);
+    return { ...d, purpose: d.id, sessionIds: was?.sessionIds ?? [], ...(was?.madeHere && was.createdAt === d.createdAt ? { madeHere: true } : {}) };
+  });
 }
 
 /** "lothdesktop/sb1" as a machine sandbox reference, or undefined for a plain (host) sandbox id. */
@@ -653,6 +656,9 @@ export class RemoteSession implements SessionHandle {
     this.link.forget(this);
   }
 }
+
+/** w11545: how many removed sessions a machine's record names, newest last (`Machine.removedSessions`). */
+const REMOVED_KEPT = 200;
 
 export interface MachineHooks {
   /** The launch spec for a session on a machine (worker or standing agent). */
@@ -2903,7 +2909,7 @@ export class MachineManager {
   register(m: Omit<Machine, 'online' | 'sessionIds' | 'createdAt'> & Partial<Pick<Machine, 'sessionIds' | 'createdAt'>>): { machine: Machine; token: string } {
     if (!MACHINE_ID.test(m.id)) throw new Error(`machine id "${m.id}" must be lower-case letters, digits and dashes`);
     const prev = this.store.machines.get(m.id);
-    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.ciMemory ? { ciMemory: prev.ciMemory } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...(prev?.limitSettings ? { limitSettings: prev.limitSettings } : {}), ...m };
+    const machine: Machine = { online: this.isOnline(m.id), sessionIds: prev?.sessionIds ?? [], ...(prev?.removedSessions ? { removedSessions: prev.removedSessions } : {}), createdAt: prev?.createdAt ?? new Date().toISOString(), ...(prev?.drain ? { drain: prev.drain } : {}), ...(prev?.ffuSlotCount ? { ffuSlotCount: prev.ffuSlotCount } : {}), ...(prev?.ciMemory ? { ciMemory: prev.ciMemory } : {}), ...(prev?.workSettings ? { workSettings: prev.workSettings } : {}), ...(prev?.ciRunnerCounts ? { ciRunnerCounts: prev.ciRunnerCounts } : {}), ...(prev?.limitSettings ? { limitSettings: prev.limitSettings } : {}), ...m };
     // A new record gets its limit here, so the next start's migrateAgentLimit (for records from before w10894) leaves it.
     if (!this.cfg.cellMode) pinAgentLimit(machine);
     const token = stageMachineToken(this.cfg.dataDir, m.id);
@@ -3613,6 +3619,7 @@ export class MachineManager {
     const m = this.store.machines.get(s.info.machineId ?? '');
     if (m) {
       m.sessionIds = m.sessionIds.filter((x) => x !== s.info.id);
+      m.removedSessions = [...(m.removedSessions ?? []).filter((x) => x !== s.info.id), s.info.id].slice(-REMOVED_KEPT);
       for (const sb of m.sandboxes ?? []) sb.sessionIds = sb.sessionIds.filter((x) => x !== s.info.id);
       this.store.putMachine(m);
     }
@@ -3834,7 +3841,12 @@ export class MachineManager {
     const { ids: resumable, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
     const timedSent = this.timedSent?.(m.id);
-    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    // w11545: whichever computer they are recorded on, so one that is moved needs no new welcome.
+    const split = this.store.split;
+    const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
+    const named = new Set(sessions.map((s) => s.id));
+    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id));
+    return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -5051,6 +5063,9 @@ export class MachineManager {
           continue;
         }
         this.leaveLightFolder(m.id, sb);
+        sb.madeHere = true;
+        const now = this.store.machines.get(m.id);
+        if (now) this.store.putMachine(now);
         console.log(`light folder: ${m.id}/${id} made for ${why}`);
         return sb;
       } finally {

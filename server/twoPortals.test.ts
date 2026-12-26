@@ -12,24 +12,10 @@ import path from 'node:path';
 import { Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
-const CLEANUP = "needs w11545's clean-up fix (PR #2809)";
 const HANDOVER = "needs w11545's hand-over between the two daemons";
 const NOBODY = 'no change for it yet';
 const OPEN: Record<string, string> = {
-  "the main portal's clean-up removes its own finished worker's folder only": CLEANUP,
-  "the main portal's clean-up keeps its own finished worker's uncommitted and untracked work": CLEANUP,
-  "the second portal's clean-up removes its own finished worker's folder only": CLEANUP,
-  "the second portal's clean-up keeps its own finished worker's uncommitted and untracked work": CLEANUP,
-  "the clean-up while the project daemon has just crashed": CLEANUP,
-  "a daemon update in the middle of a clean-up": CLEANUP,
-  "the clean-up after the second portal is disconnected": CLEANUP,
-  "neither portal's worker is given an FFU slot the other's worker holds": CLEANUP,
-  "no clean-up takes the other portal's worker's slot or build": CLEANUP,
-  "each portal shows the slot the other one's worker holds as in use": CLEANUP,
-  "the main portal's clean-up keeps the cached builds of both portals' workers": CLEANUP,
-  "the second portal's clean-up keeps the cached builds of both portals' workers": CLEANUP,
-  "connecting again finds the same folders": CLEANUP,
-  "a restart of the computer's daemon brings the project daemon back, with every folder": CLEANUP,
+  "the main portal's clean-up keeps the cached builds of both portals' workers": HANDOVER,
   "connecting takes no game sandbox or editor from the main portal's worker": HANDOVER,
   "the second portal starts no editor past the computer's limit while the main portal's runs": HANDOVER,
   "the main portal starts no editor past the computer's limit while the second portal's runs": HANDOVER,
@@ -367,8 +353,8 @@ computer('shared build caches', { limit: 20, config: { playerCacheMode: 'on' } }
       await r.cleanup(one ? 'hub' : side);
       const kept = [0, 1, 2].filter((i) => has(players[i], 'player', 'game.bin'));
       assert.deepEqual(kept.filter((i) => i < 2), [0, 1], "the two workers' builds stay");
-      // Where the running programs' folders cannot be read, no cached build goes at all; a CI computer's can be.
-      if (process.env.CI) assert.ok(!kept.includes(2), 'the build nobody at work made went: the pass did look at them');
+      // A project's daemon leaves every cached build alone. Where running programs' folders cannot be read, so does the main one.
+      if (side === 'hub' && process.env.CI) assert.ok(!kept.includes(2), 'the build nobody at work made went: the pass did look at them');
     });
   }
 });

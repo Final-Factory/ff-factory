@@ -9,6 +9,7 @@ import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
 import { isObject, readJsonDurable, type Check } from './durable.ts';
 import { fileWrites } from './writeLane.ts';
+import { isLink } from './fsLink.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -122,6 +123,8 @@ export class AttachmentStore {
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
   keep: () => Iterable<string> = () => [];
+  /** w11545: records made up to then (ms) are never too old, but for a packed player, which is built again: the portal was split, and one may belong to a request or report that moved. */
+  keepBefore?: number;
 
   constructor(dataDir: string, config: () => Partial<AttachmentConfig> | undefined = () => undefined, now: () => number = Date.now) {
     this.root = path.join(dataDir, 'attachments');
@@ -463,6 +466,7 @@ export class AttachmentStore {
       for (const r of [...this.records.values()]) {
         // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
         const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
+        if (this.keepBefore !== undefined && !playerAttachmentOf(r.name) && !(Date.parse(r.createdAt) > this.keepBefore)) continue;
         if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
           this.records.delete(r.id);
           records++;
@@ -658,8 +662,13 @@ export async function prepareInbox(folder: string, ref: { id: string; name: stri
   if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
   const dir = path.join(folder, INBOX_DIR);
   await fs.promises.mkdir(dir, { recursive: true });
+  // The agent can write in its folder, and this process may write where the agent may not (w11548): never through a link.
+  // isLink: lstat alone calls a junction a Low worker made a plain folder on Windows.
+  if (isLink(dir) || !(await fs.promises.lstat(dir)).isDirectory()) throw new Error(`${dir} is a link, not a folder: nothing was written there`);
   const ignore = path.join(dir, '.gitignore');
-  if (!fs.existsSync(ignore)) await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n');
+  await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n', { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EEXIST') throw e;
+  });
   return path.join(dir, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
 }
 

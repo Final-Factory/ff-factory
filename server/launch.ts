@@ -234,6 +234,8 @@ export interface LaunchSpec {
   /** Commit as this identity in every clone (gitIdentityEnv on the machine, w3093); `repos` are the public ones the guard holds to it. */
   publicGit?: { name: string; email: string; repos: string[] };
   claudeExecutable?: string;
+  /** Set by a project's light child daemon alone, on a launch it saw carry this OS's fence (w11548; the host's place file keeps it). */
+  childFenced?: true;
   /** Run claude inside the worker write fence (server/workerFence.ts, w5333; daemon.json `workerFence`, off by default). */
   fence?: WorkerFence;
   /** ff-landlock.py's arguments: claude starts under the Linux write lock (machine/writeLock.ts, w5333). */

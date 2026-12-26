@@ -1098,9 +1098,21 @@ const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0'
  */
 export const lfsConfigEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_NO_LAZY_FETCH: '1' });
 
+let ownGitEnv: Env | undefined;
+/**
+ * w11548: what every git this process starts itself gets, over whatever its caller gave: a project's child daemon asks remotes
+ * that a worker names, so its git finds none of the computer's logins (machine/childRuns.ts childGitHome). Undefined: as it was.
+ */
+export function setOwnGitEnv(env: Env | undefined): void {
+  ownGitEnv = env;
+}
+/** What setOwnGitEnv set: a daemon hands it to its agent hosts, whose guard asks remotes a worker names too. */
+export const ownGitEnvNow = (): Env | undefined => ownGitEnv;
+const callEnv = (env: Env | undefined): Env => (ownGitEnv ? { ...(env ?? process.env), ...ownGitEnv } : (env ?? process.env));
+
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
 export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
-  const env = opts.env ?? process.env;
+  const env = callEnv(opts.env);
   if (!needsScan(args)) return unscanned(args, env);
   let out = '';
   try {
@@ -1140,7 +1152,7 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
 export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
-  const env = opts.env ?? process.env;
+  const env = callEnv(opts.env);
   if (!needsScan(args)) return Promise.resolve(unscanned(args, env));
   return new Promise((resolve) => {
     // w6554: started from the spawn thread in the daemon (server/spawnThread.ts); BEAST's loop held 48.8 s in this spawn.
@@ -1197,7 +1209,7 @@ export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: st
  * guard's trusted git), `pre` the settings that go before the fenced arguments (TRUSTED_GIT).
  */
 export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[] } = {}): Promise<RunResult> {
-  const env = opts.env ?? process.env;
+  const env = callEnv(opts.env);
   let f: Fenced;
   if (!needsScan(args)) f = unscanned(args, env);
   else {

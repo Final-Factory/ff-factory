@@ -1586,6 +1586,8 @@ export interface Machine {
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];
+  /** w11545: the newest sessions the portal removed here, told to its daemon at each welcome: a `remove` reaches only a computer that is online. Not sent to the page. */
+  removedSessions?: string[];
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
   info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport; terminalWindows?: number };
@@ -1626,6 +1628,11 @@ export interface MachineSandbox {
   createdAt: string;
   unity: MachineSandboxUnity;
   sessionIds: string[];
+  /**
+   * w11545: a light folder this portal made, so every worker it ever had is in this portal's books. Set and kept by the portal; without
+   * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
+   */
+  madeHere?: boolean;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
@@ -1921,6 +1928,12 @@ export interface Provider {
   enabled: boolean;
   /** Whether a connector token is configured (its hash; the token itself is never kept). */
   tokenSet: boolean;
+  /** Why no token can be checked: none set, or its hash file is missing, unreadable or damaged (never what it holds). */
+  tokenProblem?: string;
+  /** FFBox's connector belongs to another portal now: the main portal after the Final Factory split. */
+  movedTo?: string;
+  /** The newest refused connection while none is up. */
+  refused?: { at: string; why: string };
   online: boolean;
   connectedSince?: string;
   lastSeen?: string;

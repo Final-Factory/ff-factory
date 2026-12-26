@@ -177,9 +177,15 @@ export class Rig {
   static async start(o: RigOptions = {}): Promise<Rig> {
     const server = http.createServer((_q, res) => void res.writeHead(404).end());
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    const rig = new Rig(o, `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server);
-    await rig.startParent();
-    return rig;
+    try {
+      const rig = new Rig(o, `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server);
+      await rig.startParent();
+      return rig;
+    } catch (e) {
+      // An open server would keep the test's process from ending.
+      server.close();
+      throw e;
+    }
   }
 
   /** The computer's own daemon, up and (unless the portals are down) welcomed by the hub. */
@@ -374,6 +380,7 @@ export class Rig {
     await until('it stopped', async () => !(await this.look(w.side)).live.includes(w.id));
     p.store.putWork({ ...p.store.work.get(w.request)!, status: 'done' } as WorkItem);
     this.tellWork(w.side);
+    await until('its daemon told that its request is closed', async () => !(await this.look(w.side)).owned.includes(w.id));
   }
   /** What the portal says of its workers, told to its daemon now rather than at the next heartbeat. */
   tellWork(side: Side): void {

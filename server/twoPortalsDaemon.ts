@@ -127,6 +127,9 @@ async function main() {
   const now = () => Date.now() + ahead;
   let free = 500 * 1024 ** 3;
   const { d: poolDeps } = fakePoolDeps(cfg.repoPath, { free: () => free });
+  // The clean-up and the sandboxes read this list too, beside the made-up editors.
+  const editors = poolDeps.procs.bind(poolDeps);
+  poolDeps.procs = async () => [...(await editors()), ...programs.map((p) => ({ pid: p.pid, ppid: 1, cmd: p.cmd }))];
   const started = Date.now() - 60 * 60_000;
   // The host guard on a made-up disk: the real one ends this computer's CI runners for a Dev Drive's grow.
   const guard: MachineGuardEffects = {
