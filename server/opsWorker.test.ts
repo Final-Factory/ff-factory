@@ -57,6 +57,10 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     // w11542: a cell's journal and OOM kills, and the help forms people type
     'fffctl cell logs final-factory',
     'fffctl cell logs final-factory --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500 --oom',
+    // w11564: what a cell keeps, and the chats its portal deleted
+    'fffctl cell files final-factory --deleted',
+    'fffctl cell files final-factory --find review/w1-look/pair-battery.png',
+    'fffctl migrate-h4 check-chats --missing',
     'fffctl --help',
     'fffctl cell --help',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)

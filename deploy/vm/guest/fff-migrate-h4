@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7; made safe to retry by w9964): root VM wrapper for the Final Factory ->
-# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|free-originals|help> [options]`.
+# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|free-originals|check-chats|restore-chats|undo-restore-chats|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 #                          [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
@@ -53,6 +53,15 @@
 #       On a live portal (w11564, server/h4FreeOriginals.ts): the main portal's originals of what copy-files copied, which
 #       are on the disk twice. Alone it reads both files of each, compares their SHA-256, says how much would be freed and
 #       what stays and why, and writes nothing. --apply DELETES them, each checked again first; only the cell has them then.
+#   fff-migrate-h4 check-chats [--missing]
+#   fff-migrate-h4 restore-chats --by LOGIN
+#   fff-migrate-h4 undo-restore-chats --by LOGIN
+#       All on a live portal (w11564, server/h4Chats.ts): the chats Final Factory's own portal deleted since the split, from
+#       the split's off-VM backup, with the pictures Final Factory's data names that neither portal has any more. Only that
+#       archive's data/transcripts and data/uploads are listed, and only the files to restore are read out of it. check-chats counts them and writes nothing (--missing names them); restore-chats adds them, never over a
+#       chat or a picture that is there. It refuses while the cell's config.json does not turn its guard's deleting off
+#       (dataGuard.deleteChats false), when the archive is not the one the split made (SHA-256), and when the disk is short.
+#       undo-restore-chats takes back the ones that say what they said then (the cell's data/h4-chats-restored.json).
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
@@ -877,6 +886,74 @@ cmd_free() {
   if [ "$mode" = --originals ]; then log "free-originals: nothing was deleted"; else log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"; fi
 }
 
+# archive_part N: the path of the split's off-VM backup part N on its machine, under the home there; checked, as it goes into
+# the command that machine's shell runs.
+archive_part() {
+  local p
+  p=$(jq -r --argjson n "$1" '.backup.parts[$n].path // empty' "$RES_FILE")
+  [[ $p == \~/* ]] || die "the split's backup part $1 has no path under the home of its machine"
+  (validate_backup_dir "${p#\~/}") >/dev/null 2>&1 || die "the split's backup part $1 has an odd path"
+  echo "$p"
+}
+
+# cmd_chats check|restore|undo (w11564): Final Factory's chats its own portal deleted, from the split's off-VM backup.
+cmd_chats() {
+  local what=$1 name=$1-chats by="" flag=() target="" count=0 i p sha got
+  shift
+  [ "$what" != undo ] || name=undo-restore-chats
+  if [ "$what" = check ]; then
+    [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --missing ]; } || die "check-chats [--missing]"
+    flag=("$@")
+  else
+    [ $# -eq 2 ] && [ "$1" = --by ] && [[ $2 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$name --by LOGIN"
+    by=$2
+  fi
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run $name after it"
+  chats_js() { (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Chats.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$@"); }
+  if [ "$what" = undo ]; then
+    log "$name: by $by"
+    chats_js --undo
+    return 0
+  fi
+  if [ "$(jq -r '.backup.kind // empty' "$RES_FILE" 2>/dev/null)" = ssh-tar-incremental ]; then
+    target=$(jq -r '.backup.target // empty' "$RES_FILE")
+    count=$(jq -r '.backup.parts | length' "$RES_FILE")
+  fi
+  [ -n "$target" ] && [ "$count" -gt 0 ] || die "$RES_FILE names no off-VM backup of the split"
+  validate_backup_target "$target"
+  # Root's own, 0700, on the disk the chats go to; on_exit removes it.
+  DRY_RUN_SCRATCH=$(mktemp -d "$FFF_ROOT/.h4-dryrun.XXXXXX")
+  for ((i = 0; i < count; i++)); do
+    p=$(archive_part "$i")
+    # The names of its chats and pictures and no others leave that machine; the last line says the archive was read to its end.
+    ssh_as_fff "$target" "{ tar -tvzf $p && echo whole-archive; } | grep -e ' data/transcripts/' -e ' data/uploads/' -e '^whole-archive\$'" >"$DRY_RUN_SCRATCH/$i.list" </dev/null ||
+      die "$name: could not list $target:$p"
+    [ "$(tail -n 1 "$DRY_RUN_SCRATCH/$i.list")" = whole-archive ] || die "$name: $target:$p could not be read to its end"
+  done
+  if [ "$what" = check ]; then
+    chats_js --check "$DRY_RUN_SCRATCH" ${flag[@]+"${flag[@]}"}
+    log "check-chats: nothing was written"
+    return 0
+  fi
+  log "$name: by $by"
+  chats_js --plan "$DRY_RUN_SCRATCH"
+  for ((i = 0; i < count; i++)); do
+    [ -e "$DRY_RUN_SCRATCH/$i.names" ] || continue
+    p=$(archive_part "$i")
+    sha=$(jq -r --argjson n "$i" '.backup.parts[$n].sha256 // empty' "$RES_FILE")
+    got=$(ssh_as_fff "$target" "sha256sum $p 2>/dev/null || shasum -a 256 $p" </dev/null | awk '{print $1}') || got=""
+    [ -n "$sha" ] && [ "$got" = "$sha" ] || die "$name: $target:$p is not the archive the split made (sha256 ${got:-unread}): nothing was restored"
+    install -d -m 0700 "$DRY_RUN_SCRATCH/$i"
+    log "$name: reading $(wc -l <"$DRY_RUN_SCRATCH/$i.names" | tr -d ' ') file(s) out of $target:$p"
+    # Unpacked there into a folder of its own, removed at the end, as a Mac's tar and GNU tar both can.
+    ssh_as_fff "$target" "umask 077; d=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$d\"' EXIT; trap 'exit 1' HUP INT TERM; mkdir \"\$d/o\" && cat >\"\$d/n\" && tar -xzf $p -C \"\$d/o\" -T \"\$d/n\" && tar -C \"\$d/o\" -cf - data" <"$DRY_RUN_SCRATCH/$i.names" |
+      tar -C "$DRY_RUN_SCRATCH/$i" --no-same-owner -xf - || die "$name: the files did not come out of $target:$p: nothing was restored"
+  done
+  chats_js --apply "$DRY_RUN_SCRATCH" --by "$by"
+  log "$name: done; undo-restore-chats --by LOGIN takes them back"
+}
+
 cmd_status() {
   [ $# -eq 0 ] || die "status takes no options"
   echo "service: $(unit_get fff-migrate-h4.service ActiveState) (result=$(unit_get fff-migrate-h4.service Result))"
@@ -1401,6 +1478,9 @@ case "${1:-help}" in
   copy-files) shift; cmd_files copy "$@" ;;
   undo-copy-files) shift; cmd_files undo "$@" ;;
   free-originals) shift; cmd_free "$@" ;;
+  check-chats) shift; cmd_chats check "$@" ;;
+  restore-chats) shift; cmd_chats restore "$@" ;;
+  undo-restore-chats) shift; cmd_chats undo "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
   after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;
