@@ -1110,7 +1110,7 @@ cmd_logs() {
 }
 
 cmd_files() {
-  local id=${1:-} p use="fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
+  local id=${1:-} p out use="fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
   [ $# -ge 1 ] || die "$use"
   p=$(id_problem "$id")
   [ -z "$p" ] || die "$p"
@@ -1123,7 +1123,9 @@ cmd_files() {
     *) die "$use" ;;
   esac
   [ -f "$CURRENT/server/cellFilesCli.ts" ] || die "the portal's release has no server/cellFilesCli.ts"
-  as_cell "$id" node "$CURRENT/server/cellFilesCli.ts" "$PROJECTS/$id" "$@"
+  out=$(as_cell "$id" node "$CURRENT/server/cellFilesCli.ts" "$PROJECTS/$id" "$@") || exit $?
+  [ -n "$out" ] || die "server/cellFilesCli.ts printed nothing: that is no answer about $id"
+  printf '%s\n' "$out"
 }
 
 case "${1:-help}" in
