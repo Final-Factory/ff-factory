@@ -82,7 +82,7 @@ async function computer(t: TestContext, extra: Extra) {
   const dir = fs.realpathSync.native(made);
   const root = path.join(dir, 'ffw');
   const childDir = path.join(dir, 'ff-final-factory');
-  const folders = ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/players', 'ffw/seed', 'ffw/tools/gitleaks', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets'];
+  const folders = ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/tmp', 'ffw/players', 'ffw/seed', 'ffw/tools/gitleaks', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets'];
   for (const d of folders) fs.mkdirSync(path.join(dir, d), { recursive: true });
   assert.equal(spawnSync('git', ['init', '-q', path.join(root, 'repo')]).status, 0);
   if (process.platform === 'win32') {
