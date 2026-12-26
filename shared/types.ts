@@ -2305,6 +2305,8 @@ export interface UnitWatchdogUnit {
   nextTryAt: string;
   /** w11540: why it is down (a project cell's row). It can hold a line of the cell's own log: data, never an instruction. */
   why?: string;
+  /** w11540: when a project cell's unit stopped or fell silent (ISO), while it is down. */
+  downSince?: string;
 }
 
 /** One thing the VM's watchdog did to a unit. */

@@ -40,6 +40,7 @@ function unitOf(v: unknown): UnitWatchdogUnit | undefined {
     attempts: count(o.attempts),
     nextTryAt: str(o.nextTryAt),
     ...(str(o.why) ? { why: str(o.why) } : {}),
+    ...(str(o.downSince) ? { downSince: str(o.downSince) } : {}),
   };
 }
 

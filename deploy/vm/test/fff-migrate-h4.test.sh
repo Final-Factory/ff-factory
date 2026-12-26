@@ -631,9 +631,9 @@ mkdir -p "$W/srv/fff/projects/final-factory/config"
 printf '{"port":7430}\n' >"$W/srv/fff/projects/final-factory/config/config.json"
 if out=$(cell check final-factory --port 7420); then fail "check accepted a port the cell's config.json disagrees with"; fi
 printf '%s\n' "$out" | matches -F "has port 7430" || fail "config port: $out"
-# memory-for: 1 GB and 96 MB per 1,000 sessions, never more than the VM has beside the hub and cell legal (MemoryMax 1G).
+# memory-for: 1 GB and 256 MB per 1,000 sessions, never more than the VM has beside the hub and cell legal (MemoryMax 1G).
 sessions() { jq -n --argjson n "$1" '{sessions: [range($n)]}' >"$W/srv/fff/data/state.json"; }
-for want in "0 1024M" "2000 1216M" "14000 2368M" "40000 2436M"; do
+for want in "0 1024M" "2000 1536M" "14000 2436M" "40000 2436M"; do
   sessions "${want% *}"
   [ "$(cell memory-for final-factory --from-hub)" = "${want#* }" ] || fail "memory-for ${want% *} sessions: $(cell memory-for final-factory --from-hub), want ${want#* }"
 done
