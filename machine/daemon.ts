@@ -248,6 +248,7 @@ import {
   type TaskRestartRow,
 } from './runnerListenerHeal.ts';
 import { ensureSshRefuse, sshRefuseDir, workerSshLine, workerSshMode, workerSshSpecEnv } from '../server/workerSsh.ts';
+import { RUNNER_RIG, ownsCiRunners } from './ciRunnerOwner.ts';
 import { RunnerPlace, isFfuRunner, quietRunner, readRegistrationOffLoop, runnerPlaceMode, type PlaceState } from './runnerPlace.ts';
 import { LOOK_EVERY_MS as LICENSE_LOOK_EVERY_MS, LicenseHeal, licenseHealMode, realLicenseHealDeps } from './licenseHeal.ts';
 import { darwinStartedAt, hookRestartMode, linuxStartedAt } from './hookRestart.ts';
@@ -1608,7 +1609,8 @@ export class Daemon {
 
   /** w7100 (w7321's M1): write the mode where ffu-slot reads it on every run, so a flip reaches agents already running. */
   private keepCheckoutPin(): void {
-    if (!this.cfg.root) return;
+    // w11583: the shared slots' mode files follow the computer's own portal, never a project's
+    if (!this.cfg.root || !this.cleansRoot()) return;
     this.keepModeFile('checkout pin', 'writeCheckoutPinFile', () => this.checkoutPinMode());
     // w11177: beside it, and as often: whether a rescue push GitHub refuses for good is settled (every ffu-slot run reads the file)
     this.keepModeFile('rescue refusals', 'writeRescueRefusals', () => this.rescueRefusals());
@@ -2267,7 +2269,10 @@ export class Daemon {
     // sees the machine's processes; a test hands it deps.
     const real = !makeSession && !poolDeps && !testRun;
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
-    const machineReal = real && !cfg.parentAdmission;
+    // w11583: that is every one of them, and the state files they keep in the worker root, which a full-profile child shares.
+    const runnersMine = ownsCiRunners(cfg);
+    const machineReal = real && runnersMine;
+    const runnerStateRoot = runnersMine ? cfg.root : undefined;
     this.realRun = real;
     if (machineReal) this.freshProcs = () => realUnityDeps(platform).procs();
     if (machineReal && platform === 'win32' && cfg.root && RunnerAdopt.offered(cfg.id)) {
@@ -2540,7 +2545,8 @@ export class Daemon {
     if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
-    if (cfg.root) {
+    // w11583: both files are the root's, so its own daemon's: a full-profile child's "off" would switch them for every worker here.
+    if (cfg.root && this.cleansRoot()) {
       try {
         writeTakeSweepFile(cfg.root, takeSweepModeOf(cfg));
       } catch (e) {
@@ -2550,7 +2556,7 @@ export class Daemon {
     // w8726: the same three places for the take's admission by disk: the daemon's brokered takes, the start line, the file.
     process.env[ADMISSION_VAR] = admissionModeOf(cfg);
     log(admissionModeLine(cfg));
-    if (cfg.root) {
+    if (cfg.root && this.cleansRoot()) {
       try {
         writeAdmissionFile(cfg.root, admissionModeOf(cfg));
       } catch (e) {
@@ -2599,8 +2605,8 @@ export class Daemon {
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
       // w9960: a CI job that starts inside the turn marks its ticket, which bench_queue.py timed warns its holder of
       flag: (ticket, mark) => (machineReal && cfg.root ? writeCiStarted(cfg.root, ticket, mark) : 'not a real daemon'),
-      read: () => (cfg.root ? readRunnersFile(cfg.root) : undefined),
-      write: (st) => cfg.root && writeRunnersFile(cfg.root, st, log),
+      read: () => (runnerStateRoot ? readRunnersFile(runnerStateRoot) : undefined),
+      write: (st) => runnerStateRoot && writeRunnersFile(runnerStateRoot, st, log),
       log: (line) => log(line),
       now: () => Date.now(),
       platform: process.platform,
@@ -2635,7 +2641,7 @@ export class Daemon {
     });
     let watchedAt = 0;
     this.benchQuiet = new BenchQuiet({
-      mode: !real || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
+      mode: !machineReal || cfg.benchQuiet === 'off' ? 'off' : cfg.benchQuiet === 'warn' ? 'warn' : 'enforce',
       holder: () => this.timedQuietHolderHere() ?? this.nightlyQuietHolderHere() ?? editorTurn.holder(ciMemory.holder()),
       procs: () => pd.procs(),
       freshProcs: () => realUnityDeps(platform).procs(),
@@ -2651,13 +2657,13 @@ export class Daemon {
         if (err) log(`bench quiet: quiet-watch.json not written: ${err}`);
       },
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
-      ...(real ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
+      ...(machineReal ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
     });
     // w3305: a gated machine's CI runners take jobs only while its CPU has room. LOAD_GATES is empty since w7010 (no machine
     // is gated): this keeps a person's hold (w5916) and resumes what an old gate left suspended.
     // w9551: the ci_runners setting (machine/ciRunnerScale.ts): before the load gate, which drains the runners it scales down
     const winStart =
-      real && process.platform === 'win32'
+      machineReal && process.platform === 'win32'
         ? async (root: string) => {
             const taken = this.guard?.runnerTaken(root);
             if (taken) throw new Error(taken);
@@ -2700,7 +2706,7 @@ export class Daemon {
         const p = this.pause.current();
         return p.paused ? { why: p.detail, since: p.since ?? '' } : undefined;
       },
-      follow: (root) => (real ? followListenerLog(root) : undefined),
+      follow: (root) => (machineReal ? followListenerLog(root) : undefined),
       every: (look) => {
         const t = setInterval(loopLabel('drain loadGate.lookAtEnds', look), DRAIN_LOOK_MS);
         t.unref();
@@ -2718,9 +2724,9 @@ export class Daemon {
         const kept = await winSuspender!.call(pid, resume);
         return kept === null ? winSuspend(pid, resume) : kept || undefined;
       },
-      diag: (root) => (real ? readListenerLog(root) : undefined),
+      diag: (root) => (machineReal ? readListenerLog(root) : undefined),
       // w5916: a person's hold drains every runner but an operations runner, and leaves a turn's paused ones to the turn
-      opsRunner: (root) => real && isOpsRunner(root),
+      opsRunner: (root) => machineReal && isOpsRunner(root),
       othersPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
       // w9551: the runners the ci_runners setting scaled down drain like a hold's
       scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
@@ -2738,8 +2744,8 @@ export class Daemon {
             },
           }
         : {}),
-      read: () => (cfg.root ? readLoadGateFile(cfg.root, log) : undefined),
-      write: (st) => cfg.root && writeLoadGateFile(cfg.root, st, log),
+      read: () => (runnerStateRoot ? readLoadGateFile(runnerStateRoot, log) : undefined),
+      write: (st) => runnerStateRoot && writeLoadGateFile(runnerStateRoot, st, log),
       log: (line) => log(line),
       now: () => Date.now(),
     });
@@ -2789,8 +2795,9 @@ export class Daemon {
       }));
       // w8242: the same program, fence and slot addresses stop every server while the machine is paused. Its program is the
       // daemon's own whether or not the cache is on now (a server started before it was turned off still listens).
+      // w11583: the slots and the runners it stops are the root's, so a full-profile child's own pause stops none of them.
       const pauseOwn = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: a pause stops sccache servers by process only until an update places the daemon's own sccache at ${exe} (w8242)`);
-      this.pauseSccache = new PauseSccache({
+      if (runnersMine) this.pauseSccache = new PauseSccache({
         servers: async () => {
           // only ports already written down: a key with none never had a server (review w8250: port() would write one)
           const peek = (k: string) => compilePorts.peek?.(k);
@@ -2843,7 +2850,7 @@ export class Daemon {
       },
       startedTmpdir: (pid) => procEnvValue(pid, 'TMPDIR'),
       startedDiag: (pid) => procEnvValue(pid, 'DOTNET_EnableDiagnostics'),
-      opsRunner: (root) => real && isOpsRunner(root),
+      opsRunner: (root) => machineReal && isOpsRunner(root),
       healMode: () => runnerEnvHealMode(cfg),
       // w8413: a machine that runs no CI runner restarts none for its hook either (Linux; the ban's look is Windows only)
       held: () => !!this.loadGate.hold() || !!noCiRunnersWhy(cfg.id),
@@ -3010,15 +3017,16 @@ export class Daemon {
     // (stage 1), and re-made there while idle under daemon.json runnerPlace "move" (stage 2, machine/runnerPlace.ts and
     // runnerMove.ts). Found as runnerUnits (Linux) and runnerEnv (macOS, Windows) do.
     const placeOps =
-      real && (process.platform === 'darwin' || process.platform === 'win32')
+      machineReal && (process.platform === 'darwin' || process.platform === 'win32')
         ? runnerEnvOps({ platform: process.platform, workerRoot: cfg.root, home: os.homedir(), uid: process.getuid?.() ?? 0, exec: runnerEnvExec })
         : undefined;
     const placeRunners = async () => {
+      if (RUNNER_RIG.runners) return RUNNER_RIG.runners();
       if (placeOps) return (await placeOps.runners(runnerCensus(await pd.procs()))).map((r) => ({ name: r.name, root: r.root, ...(r.plist ? { unitFile: r.plist } : {}) }));
-      if (!real || process.platform !== 'linux') return [];
+      if (!machineReal || process.platform !== 'linux') return [];
       return findRunnerUnits(userUnits).map((u) => ({ name: u.unit.replace(/\.service$/, ''), root: u.root, unitFile: path.join(userUnits, u.unit) }));
     };
-    if (real && cfg.root) {
+    if ((machineReal || (RUNNER_RIG.runners && runnersMine)) && cfg.root) {
       // w8117: a runner is given the daemon's own checked sccache, never <root>/tools' (which a fenced worker can write)
       const runnerSccache = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, (exe) => `compile cache: the CI runners get no compile cache until an update places the daemon's own sccache at ${exe} (worker.ts tools); a runner is never given the one under the worker root's tools (w8117)`);
       const runnerPorts = new Map<string, number>();
@@ -3030,6 +3038,7 @@ export class Daemon {
         // w8066: none where a fenced worker could still reach a runner's server (runnerCacheSafe): the file is then removed
         // w8297: on Linux with the fence the job's server and stop step run in (withRunnerFence)
         env: async (root) => {
+          if (RUNNER_RIG.pairs) return RUNNER_RIG.pairs(appDirOfConfig(cfg));
           if (!this.runnerCacheSafe()) return [];
           const pairs = withRunnerFence(await runnerPairs(compileEnv(), runnerSccache), process.platform, FF_LANDLOCK);
           // w10397: the registry is read off the loop (its realpath held LothDesktop's daemon 23.5 s, 2026-12-24 08:29Z). A read
@@ -3045,7 +3054,7 @@ export class Daemon {
     }
     this.runnerPlace = new RunnerPlace({
       platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
-      workerRoot: real ? cfg.root : undefined,
+      workerRoot: machineReal ? cfg.root : undefined,
       runners: placeRunners,
       // the rule alone, never warn mode's "all of them"; under the caller name whose once-only lines are already said here
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
@@ -3059,7 +3068,7 @@ export class Daemon {
       },
       // w8413: nor carries on a move under way
       never: () => noCiRunnersWhy(cfg.id),
-      ...(real && cfg.root
+      ...(machineReal && cfg.root
         ? {
             move: (() => {
               const wr = cfg.root!;
@@ -3112,7 +3121,7 @@ export class Daemon {
     // w7115, w7181: the standard start file in the host folder (hostFolderOf: root.json's devDrive.host, else the root, BEAST
     // F:\ffw) and, per ffu runner this install owns, its logon start entry pointed at it while the runner listens idle
     // (machine/runnerStart.ts), the original kept in <root>/tmp/runner-start; root.json and daemon.json read at each look.
-    const startRoot = real ? cfg.root : undefined;
+    const startRoot = machineReal ? cfg.root : undefined;
     // async: a synchronous realpath took 55.8 s on BEAST (w6486). The running daemon's own folder first (LothDesktop
     // D:\work\ffw\daemon, BEAST F:\ffw\daemon), else <root>/daemon
     const daemonReal = async (root: string) => {
@@ -3191,7 +3200,7 @@ export class Daemon {
     );
     // w6847: the runners' ci-park hook copies kept as the game repo's origin/master has them (machine/hookRefresh.ts)
     this.hookRefresh = new HookRefresh({
-      mode: hookRefreshMode(real, cfg.ciHookRefresh),
+      mode: hookRefreshMode(machineReal, cfg.ciHookRefresh),
       root: cfg.root,
       source: async () => {
         const git = (args: string[]) =>
@@ -3222,7 +3231,7 @@ export class Daemon {
       // w7315: the first install on a runner with no hook; daemon.json read at each look, unreadable or broken: warn
       installMode: () => {
         const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
-        return hookInstallMode(real, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
+        return hookInstallMode(machineReal, file ? file.ciHookInstall : cfg.configFile ? 'warn' : cfg.ciHookInstall);
       },
       platform: process.platform,
       envChanged: () => this.runnerEnv?.recheck(),
@@ -3283,7 +3292,7 @@ export class Daemon {
       setPriority: (pid, priority) => setPriorityOf(pid, priority),
       setIoPriority: real && process.platform === 'win32' ? (pids, level) => winProcs()?.setIoPriority(pids, level) ?? Promise.resolve([]) : undefined,
       // no worker root, no record: enforce then lowers nothing (nothing a restart could undo)
-      record: cfg.root ? { read: () => readLowered(cfg.root!, log), write: (l) => writeLoweredOffLoop(cfg.root!, l) } : undefined,
+      record: runnerStateRoot ? { read: () => readLowered(runnerStateRoot, log), write: (l) => writeLoweredOffLoop(runnerStateRoot, l) } : undefined,
       now: () => Date.now(),
       log: (line) => log(line),
       onEvent: (e) => this.recordThrottle(e),
@@ -3292,7 +3301,7 @@ export class Daemon {
     // RUNNER_PRIORITY_ENFORCE set them (LothDesktop, since step 2), every other Windows machine only logs them (BEAST
     // stays so: Ben's hold on its system settings)
     this.runnerPriority = new RunnerPriority({
-      mode: runnerPriorityMode(cfg.id, process.platform, real, cfg.runnerPriority),
+      mode: runnerPriorityMode(cfg.id, process.platform, machineReal, cfg.runnerPriority),
       procs: () => pd.procs(),
       census: (procs) => runnerCensus(procs),
       priorityOf: (pid) => priorityOf(pid),
@@ -3918,12 +3927,12 @@ export class Daemon {
    * w8726: an `ffu-slot take` the disk could not admit asks for the ffu first clean-up step (the released slots' targets,
    * w6044/w8603) before it waits. Only under daemon.json ffuTakeAdmissionMode "on"; at most one every
    * ADMISSION_CLEANUP_EVERY_MS, and askers during one wait for that one. It removes what the step removes on a low tick,
-   * by the same rules and guard (nothing of a live holder's, nothing with the stale-output mode off). Answers a line for the
-   * taker, and whether the take should look again.
+   * by the same rules and guard (nothing of a live holder's, nothing with the stale-output mode off). Never on a full-profile
+   * child (w11583): the parent frees the shared slots. Answers a line for the taker, and whether the take should look again.
    */
   private takeFirstCleanup(session: string): Promise<{ again: boolean; say: string }> {
     const root = this.cfg.root;
-    if (!root || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
+    if (!root || !this.cleansRoot() || liveAdmissionMode(root, { [ADMISSION_VAR]: admissionModeOf(this.cfg) }) !== 'on') return Promise.resolve({ again: false, say: '' });
     // Second review: only for a take the disk refused (its session in line marked `disk`, which the refusal wrote), so no
     // other caller can run the step (and only while it still asks: seen within WAITER_ACTIVE_MS).
     if (!readSlotState(root).waiters?.some((w) => w.session === session && w.disk && Date.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS)) return Promise.resolve({ again: false, say: '' });
@@ -6841,6 +6850,7 @@ export class Daemon {
       .then((max) => readFfuSlotsReport({ root, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max, sizes: this.ffuSizes, log }))
       .then(async (r) => {
         this.ffuReport = r;
+        if (!this.cleansRoot()) return; // w11583: the shared slots are swept and kept up by the root's own daemon alone
         void this.ffuUpkeep.look();
         // w6484: a stale slot is freed here (or, warn-only, said), not only by the next worker's take; then read again.
         if ((await this.ffuAutoSweep.onReport(r)).length && staleOutputSettings(this.cleanupSettings.staleOutput).ffuSlotSweep === 'on') this.ffuReportAt = 0;

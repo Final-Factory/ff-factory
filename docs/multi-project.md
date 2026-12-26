@@ -970,6 +970,13 @@ Departures from the plan above:
 - **Machine-wide jobs are the parent's alone.** The child's leftover reaper, clean-up, tray, runner and bench-quiet are
   off, so a child's orphaned processes are not reaped yet. Its plugins and Claude login are what a fresh daemon gets;
   nothing of the parent's is copied.
+- **The CI runners are always the parent's (w11583),** a full-profile child's computer included: the two share one worker
+  root, so both would find the same runners. The parent alone writes each runner's `.ff-compile-cache.env`, temp folder, hook
+  copy, start entry and priority; pauses, holds, moves, heals, scales and starts them; keeps their state files in the root
+  (`tmp-daemon/ci-load-gate.json`, `daemon/bench.queue/runners.json`, `quiet.json` and its lock); and sweeps the shared FFU
+  slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
+  `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
+  gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
 - **A parent without a root install refuses children.** It says so to the hub in `project_rollout`.
 - **A failed rollout is told to the hub's admin only.** The cell is not told. It sees the machine offline.
 
