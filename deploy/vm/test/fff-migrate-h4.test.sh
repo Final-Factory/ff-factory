@@ -175,6 +175,15 @@ case "${1:-}" in
     [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
     echo '{"toRestore": 3}'
     ;;
+  server/h4Chats.ts) # the archive's own rules are server/h4Chats.test.ts's; here: what is listed and fetched
+    [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
+    [ "$4" = --undo ] || cat "$5"/*.list >"$CHATS_SEEN.list"
+    case "$4" in
+      --check) echo '{"toRestore": 1}' ;;
+      --plan) echo data/transcripts/s-gone.jsonl >"$5/0.names" ;;
+      --apply) (cd "$5/0" && find . -type f) >"$CHATS_SEEN.files"; cat "$5/0/data/transcripts/s-gone.jsonl" >"$CHATS_SEEN.text" ;;
+    esac
+    ;;
   server/vaultCli.ts)
     file=${*: -1}
     [ -z "${FAKE_VERIFY_FAIL:-}" ] || { echo "fake vault verify failed" >&2; exit 1; }
@@ -228,6 +237,9 @@ world() {
   printf 'ephemeral-token\n' >"$r/data/agy-home/s1/antigravity-oauth-token"
   printf 'old-backup\n' >"$r/data/backups/old.json"
   printf '{"schema":1}\n' >"$r/data/unit-watchdog.json"
+  mkdir -p "$r/data/transcripts"
+  printf 'what it said\n' >"$r/data/transcripts/s-gone.jsonl"
+  printf 'still there\n' >"$r/data/transcripts/s-kept.jsonl"
   printf 'secret-value\n' >"$r/secrets/token"
   printf 'session-data\n' >"$r/home/.claude/projects/s1.jsonl"
   printf '{"id":"legal","port":7411,"state":"active"}\n' >"$W/etc/legal/cell.json"
@@ -258,7 +270,7 @@ h4() {
     FFF_OPS_SSH_WRAPPER=${SSH_WRAPPER:-$tmp/bin/fake-ops-ssh} FFF_PATH_PREFIX=$tmp/bin FFF_H4_HEALTH_TIMEOUT_SEC=2 \
     FFF_H4_WATCH_SEC=1 FFF_H4_WATCH_AFTER_SEC=1 FFF_H4_WATCH_STEP_SEC=1 FFF_H4_WATCH_MISS_SEC=2 FFF_MEMINFO=$W/meminfo FFF_CGROUP_ROOT=$W/cgroup \
     FFF_H4_LEGACY_SCRATCH=$W/legacy-var-tmp \
-    REAL_NODE=$REAL_NODE REAL_COMPUTERS=$REAL_COMPUTERS UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CELL_LOG=$W/cell.log \
+    REAL_NODE=$REAL_NODE REAL_COMPUTERS=$REAL_COMPUTERS UNITS=$W/units SC_LOG=$W/sc.log SSH_LOG=$W/ssh.log NODE_LOG=$W/node.log CHATS_SEEN=$W/chats CELL_LOG=$W/cell.log \
     REMOTE=$W/remote CELLS_ETC=$W/etc CELL_ROOT_BASE=$W/srv/fff/projects \
     bash "$G/fff-migrate-h4" "$@" 2>&1
 }
@@ -475,6 +487,46 @@ matches -F -- "$files_js --free-originals" "$W/node.log" || fail "free-originals
 in_scope "$files_js --free-originals"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
 echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name, wait for no migration to be pending, and stop nothing"
+
+# check-chats, restore-chats and undo-restore-chats (w11564): beside the running portals, from the archive this apply made.
+: >"$W/sc.log"
+: >"$W/node.log"
+: >"$W/ssh.log"
+chats_js="server/h4Chats.ts $W/srv/fff $W/srv/fff/projects/final-factory"
+out=$(h4 check-chats) || fail "check-chats failed: $out"
+printf '%s\n' "$out" | matches -F '"toRestore": 1' || fail "check-chats prints no counts: $out"
+in_scope "$chats_js --check"
+matches -F data/transcripts/s-gone.jsonl "$W/chats.list" || fail "check-chats did not list the chats: $(cat "$W/chats.list")"
+! matches -vE ' data/transcripts/|^whole-archive$' "$W/chats.list" || fail "check-chats listed more than the chats: $(cat "$W/chats.list")"
+h4 check-chats --missing >/dev/null || fail "check-chats --missing failed"
+! matches -F -- ' -xzf ' "$W/ssh.log" || fail "check-chats took files out of the archive"
+for bad in 'check-chats x' 'restore-chats' 'restore-chats --by' 'restore-chats --by ben x' 'undo-restore-chats' 'undo-restore-chats --missing'; do
+  # shellcheck disable=SC2086 # the words are the arguments
+  if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
+done
+for f in migrate-h4.mutating migrate-h4.request; do
+  touch "$W/srv/fff/data/$f"
+  if out=$(h4 restore-chats --by lothsahn); then fail "restore-chats ran beside $f"; fi
+  if out=$(h4 undo-restore-chats --by lothsahn); then fail "undo-restore-chats ran beside $f"; fi
+  rm -f "$W/srv/fff/data/$f"
+done
+cp "$W/srv/fff/data/migrate-h4.result.json" "$W/result.keep"
+jq '.backup.parts[0].sha256 = "0000"' "$W/result.keep" >"$W/srv/fff/data/migrate-h4.result.json"
+if out=$(h4 restore-chats --by lothsahn); then fail "restore-chats took another archive"; fi
+printf '%s\n' "$out" | matches -F "is not the archive the split made" || fail "restore-chats does not say why: $out"
+jq '.backup.parts[0].path = "~/x; touch y"' "$W/result.keep" >"$W/srv/fff/data/migrate-h4.result.json"
+if out=$(h4 check-chats); then fail "check-chats took an odd path"; fi
+cp "$W/result.keep" "$W/srv/fff/data/migrate-h4.result.json"
+! matches -E -- '--(apply|undo)' "$W/node.log" || fail "a check or a refused command restored: $(cat "$W/node.log")"
+out=$(h4 restore-chats --by lothsahn) || fail "restore-chats failed: $out"
+[ "$(cat "$W/chats.files")" = ./data/transcripts/s-gone.jsonl ] || fail "restore-chats fetched something else: $(cat "$W/chats.files")"
+[ "$(cat "$W/chats.text")" = "what it said" ] || fail "restore-chats fetched another text: $(cat "$W/chats.text")"
+printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-chats does not say who asked: $out"
+h4 undo-restore-chats --by lothsahn >/dev/null || fail "undo-restore-chats failed"
+matches -F -- "$chats_js --undo" "$W/node.log" || fail "undo-restore-chats did not undo: $(cat "$W/node.log")"
+! compgen -G "$W/srv/fff/.h4-dryrun.*" >/dev/null || fail "the chats commands left their scratch"
+! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the chats commands touched a service: $(cat "$W/sc.log")"
+echo "ok: check-chats lists only the chats of the split's archive; restore-chats checks the archive, fetches only the named ones and needs a name"
 
 if out=$(FAKE_NODE_KILLED=1 h4 check-files 2>&1); then fail "a killed check-files passed"; fi
 printf '%s\n' "$out" | matches -F "node was killed: most likely it needed more than its 1G of memory" || fail "a killed check-files does not say why: $out"

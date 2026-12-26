@@ -222,6 +222,7 @@ import type { SpendSummaryReply } from '../shared/spend.ts';
 import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
+import { markReturnedChats } from './returnedChats.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { PAGE_BACKLOG_BYTES, guardSocket } from './socketGuard.ts';
@@ -1669,6 +1670,7 @@ const guardData = async () => {
   if (isDryRun) return;
   try {
     spend.syncWork();
+    markReturnedChats(store.transcriptsDir, spend);
     const run = await runDataGuard({ dir: store.transcriptsDir, spend, store, config: dataGuardSettings(cfg) });
     if (run.gzipped || run.pruned) console.log(`data guard: ${run.level} at ${run.usedPercent?.toFixed(0)}% used; compressed ${run.gzipped} transcript(s) (${(run.gzippedFrom / 1048576).toFixed(0)} MB to ${(run.gzippedTo / 1048576).toFixed(0)} MB), deleted ${run.pruned} past their retention (${(run.prunedBytes / 1048576).toFixed(0)} MB)`);
     if (run.error) console.warn(`data guard: ${run.error}`);
