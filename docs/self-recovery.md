@@ -1096,7 +1096,9 @@ Git, `<root>\tools\git-session\<session>` (`server/sessionGit.ts`: hard links of
 the rest, about 0.25 s and no disk), and with daemon.json `sessionGitBash: "on"` gives it to the session as Claude Code's Git
 Bash and first on PATH: its `/tmp` is then its own `ffa-<session>`. That is the default (absent or `"on"`); the daemon logs
 `session git (w8269, on): <session> runs its own Git at ...` once per session, and a WARNING with the shared Git when the
-copy cannot be made. `"warn"` only makes and checks it; `"off"` does nothing.
+copy cannot be made. A refused rename of the finished `<session>.part` into place is tried 5 times over 2.5 s (w11594); after
+the last, the daemon also logs which workers' processes hold the folder (it cannot see a virus scanner), and the `.part` stays
+until that session's next start or, once the session is closed, the clean-up pass. `"warn"` only makes and checks it; `"off"` does nothing.
 The clean-up pass removes a closed session's Git without entering its junctions. macOS and Linux have one `/tmp` per machine
 and no way to give a process another without a mount namespace: TMPDIR is each session's own, and the fence below refuses
 writes in `/tmp`.
