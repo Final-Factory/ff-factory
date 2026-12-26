@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
@@ -10171,8 +10172,22 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return s ? `${id} (${s.status})` : `${id} (gone)`;
   }
 
+  /** w11194: whether the turn that ended said DONE itself (server/saidDone.ts), kept on the session for its temp folder's clean-up. */
+  private noteSaidDone(s: SessionInfo, text: string, began: number, merged?: true) {
+    if (s.kind !== 'worker') return;
+    for (const w of doubtDones(s.id, [...this.store.work.values()], text, began, merged)) this.store.putWork(w);
+    // A report left for the merge was written turns ago: it says nothing of what the worker did since.
+    if (merged) return;
+    const said = saidDoneNow(s.id, this.store.work.values(), began);
+    if (!said && !s.saidDone) return;
+    if (said) s.saidDone = said;
+    else delete s.saidDone;
+    this.store.putSession(s);
+  }
+
   /** A worker finished a turn: the requests it works on record its last word. */
   workerTurnEnded(s: SessionInfo, text: string, o: { mergedOnGreen?: true } = {}) {
+    const began = this.now().getTime();
     // What this turn was on, before its markers close any of it.
     const served = servedBy(s.id, [...this.store.work.values()]);
     // w3281: each held request's latest word before this report replaces it (a report on another request overwrites it).
@@ -10199,6 +10214,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.supersededMarkers(s, text);
     this.doneMarkers(s, text, undefined, o.mergedOnGreen);
     this.legDoneMarkers(s, text);
+    this.noteSaidDone(s, text, began, o.mergedOnGreen);
     this.mergedMentions(s, text);
     const wrapped = this.wrapUpAnswers(s, text);
     const open = stillOpenIn(text);
@@ -10906,6 +10922,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   private refuseDone(w: WorkItem, s: SessionInfo, problem: string, refused: string[]) {
     refused.push(`${w.id}: ${problem}`);
     this.stamp(w, `worker ${s.id} said DONE, refused: ${problem}`);
+    // w11194: no word that its temp folder may go. Its next DONE, or recheckDone, takes this back.
+    const said = w.done?.[s.id];
+    if (said) said.refused = true;
     this.store.putWork(w);
   }
 
@@ -11038,6 +11057,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // A worker turn that ended in an error or an interrupt after that DONE (w1870): the ledger cleanup resumes or escalates it.
     const tr = this.lastTurnTrouble(w);
     if (tr && (Date.parse(tr.t.turnAt) || 0) > (Date.parse(last.at) || 0)) return false;
+    delete last.refused;
     this.closeOnDone(w, sid, last.report, `worker ${sid} said DONE at ${last.at.slice(11, 16)} UTC and was refused then; ${why}`);
     return true;
   }

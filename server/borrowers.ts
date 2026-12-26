@@ -286,6 +286,8 @@ const WALK_MS = 10 * 60_000;
 const FRESH_MS = 60_000;
 /** One look serves the items a pass removes in this time; clones made since are looked for at each (`fresh`). */
 const LOOK_MS = 2 * 60_000;
+/** How long the walk for clones made since the look serves the next said-DONE worker's folder (w11194, Borrowers.freshWalk). */
+const SHARE_MS = 60_000;
 /** Where workers make their clones: <root>/tmp/<session>/<clone>, <root>/sandboxes/agent-work/<agent>/<clone>, and Claude Code's scratchpad in a session's folder. */
 const FRESH_DEPTH = 7;
 
@@ -445,8 +447,25 @@ export class Borrowers {
     return { roots, dirs, borrowers, cut, shut, other };
   }
 
-  /** Why the folder `p` must stay: a clone outside it needs commits in it, or it cannot be told whether one does. `was`: where it lay before it moved here. */
-  async of(p: string, was?: string): Promise<Borrowed | undefined> {
+  /**
+   * The walk for clones made since the look. w11194: with `share` one that ended under SHARE_MS ago serves again, for a
+   * first answer only: the one that counts is asked after the folder's rename, with a walk of its own (cleanup.ts runCleanup).
+   */
+  private async freshWalk(roots: string[], share: boolean): Promise<Awaited<ReturnType<typeof gitWalk>>> {
+    const now = this.d.now ?? Date.now;
+    const k = roots.map(key).join('|');
+    if (share && this.fresh?.key === k && now() - this.fresh.at < SHARE_MS) return this.fresh.walk;
+    const walk = await gitWalk(roots, { depth: FRESH_DEPTH, ms: FRESH_MS, noClone: this.noClone, readdir: this.d.readdir });
+    this.fresh = walk.cut ? undefined : { at: now(), key: k, walk };
+    return walk;
+  }
+  private fresh?: { at: number; key: string; walk: Awaited<ReturnType<typeof gitWalk>> };
+
+  /**
+   * Why the folder `p` must stay: a clone outside it needs commits in it, or it cannot be told whether one does. `was`: where it
+   * lay before it moved here. `share`: freshWalk's.
+   */
+  async of(p: string, was?: string, o: { share?: boolean } = {}): Promise<Borrowed | undefined> {
     try {
       const st = await fs.promises.lstat(p).catch((e) => {
         if (absent(e)) return undefined;
@@ -477,7 +496,10 @@ export class Borrowers {
           for (const l of await lenders(b)) {
             const r = await real(l);
             const far = wasAt.length ? await realUp(l) : l;
-            if (!wasAt.some((d) => inside(l, d) || inside(far, d)) && (r === undefined || !(inP(l) || inP(r)))) continue;
+            const old = wasAt.flatMap((d) => [l, far].filter((x) => inside(x, d)).map((x) => path.join(p, path.relative(d, x))))[0];
+            // What it borrowed from may be gone from the copy already: keeping the rest does not help it.
+            const lent = old !== undefined && (await fs.promises.stat(old).then(() => true, (e) => !absent(e)));
+            if (!lent && (r === undefined || !(inP(l) || inP(r)))) continue;
             by.push(b);
             break;
           }
@@ -486,7 +508,7 @@ export class Borrowers {
       // About to go: a clone made since the look, or made again where another was, is looked for now.
       let missed = cut;
       if (!by.length && !missed) {
-        const fresh = await gitWalk(roots, { depth: FRESH_DEPTH, ms: FRESH_MS, noClone: this.noClone, readdir: this.d.readdir });
+        const fresh = await this.freshWalk(roots, !!o.share);
         const asked = new Set(borrowers.map(key));
         await ask(fresh.dirs.filter((d) => !asked.has(key(d))));
         missed = fresh.cut;
@@ -508,14 +530,14 @@ export const AFTER_BORROWERS = Symbol('after the clones that borrow from it');
  * `each` asks `kept` last, right before the removal: why the item must stay, or AFTER_BORROWERS, when it does nothing and is
  * called again later.
  */
-export async function borrowersFirst<T extends { path: string }>(items: readonly T[], borrowers: Borrowers | undefined, each: (it: T, kept: () => Promise<string | typeof AFTER_BORROWERS | undefined>) => Promise<void>): Promise<void> {
+export async function borrowersFirst<T extends { path: string; saidDone?: true }>(items: readonly T[], borrowers: Borrowers | undefined, each: (it: T, kept: () => Promise<string | typeof AFTER_BORROWERS | undefined>) => Promise<void>): Promise<void> {
   let left = [...items];
   let stuck = false;
   while (left.length) {
     const later: T[] = [];
     for (const [i, it] of left.entries())
       await each(it, async () => {
-        const b = await borrowers?.of(it.path);
+        const b = await borrowers?.of(it.path, undefined, { share: it.saidDone });
         const pending = [...left.slice(i + 1), ...later];
         if (stuck || !b?.by.length || !b.by.every((c) => pending.some((x) => inside(c, x.path)))) return b?.why;
         later.push(it);

@@ -1789,6 +1789,11 @@ export async function planInstallLeftovers(o: {
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
    */
   closed?: string[];
+  /**
+   * w11194: those of `closed` whose worker was told that its temp folder is erased after its DONE and said DONE itself on every
+   * request (server/saidDone.ts): they go with no check for unsaved work. Absent: none, and every folder keeps the check.
+   */
+  saidDone?: string[];
   /** 'sandboxes': only each sandbox's own build and capture output (the sandbox release sweep, w913). 'cargo-cap': only the
    * cargo-target-cap rule over the sessions' temp folders, for the passes the stale-output rules skip (w3471); since w3674 it
    * covers the Unity Library copy cap (library-copy-cap) too. 'ffu-slots': only the released ffu slots' cargo targets, the
@@ -1864,6 +1869,7 @@ export async function planInstallLeftovers(o: {
   const localWork = o.localWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
   const unpushedWork = o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
+  const saidDone = new Set((o.saidDone ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
   const held: NonNullable<InstallPlan['held']> = [];
@@ -1934,14 +1940,37 @@ export async function planInstallLeftovers(o: {
     plan.closedKept = kept.map(([p, why]) => ({ path: p, why }));
   };
 
+  /** w11194: whether takeApart can judge the entries of `p` one by one: a folder, no repo, above SPLIT_DEPTH, with entries that can be listed. */
+  const splits = async (p: string, base: string): Promise<boolean> => {
+    if (norm(p).slice(norm(base).length).split('/').filter(Boolean).length > SPLIT_DEPTH || isRepoAt(p)) return false;
+    return !!(await fs.promises.lstat(p).catch(() => undefined))?.isDirectory() && (await children(p)).length > 0;
+  };
+  /** w11194: whether `p`, an entry at its top or one in its .git was written since `at`: the age of a folder too big, or locked, to read whole. */
+  const topTouched = async (p: string, at: number): Promise<boolean> => {
+    const tops = [p, ...(await children(p)).map((e) => path.join(p, e.name)), ...(await children(path.join(p, '.git'))).map((e) => path.join(p, '.git', e.name))];
+    for (const x of tops) if ((await mtimeOf(x)) >= at) return true;
+    return false;
+  };
+  /** w11194: whether nothing in `p` was written since `at`: a folder too big, or locked, to read whole is asked part by part, and at last by its top. */
+  const agedWhole = async (p: string, base: string, at: number): Promise<boolean> => {
+    const touched = await touchedWhy(p, at);
+    if (!touched) return true;
+    if (touched === 'changed') return false;
+    if (!(await splits(p, base))) return !(await topTouched(p, at));
+    for (const e of await children(p)) if (!(await agedWhole(path.join(p, e.name), base, at))) return false;
+    return true;
+  };
   /** Why `p` must stay, or undefined; `list`: worth showing a person; `split`: the rest of what is in it may still go. */
-  const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
+  const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false, erase = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
     if (!within(p, root)) return { why: 'outside the install folder', list: false };
     if (norm(p) === norm(root) || norm(p) === norm(base)) return { why: 'the install folder or a place itself', list: false };
     const rel = norm(p).slice(norm(base).length).split('/').filter(Boolean);
     if (rel.some((seg) => NEVER_SEGMENT.test(seg))) return { why: 'a Library, Assets, .git or similar folder', list: false };
     const no = neverDelete(p, relaxed(base));
     if (no) return { why: no, list: false };
+    // w11194: its worker said DONE. The folder goes whole or not at all: taken apart, a clone would go beside a program that
+    // still writes its log in the next folder.
+    if (erase) return (await agedWhole(p, base, now - (untouchedMs ?? 0))) ? undefined : { why: 'changed recently', list: false };
     const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
     if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
@@ -1967,10 +1996,10 @@ export async function planInstallLeftovers(o: {
    * A stopped session's folder, or (when it cannot go whole) its entries one by one, down to SPLIT_DEPTH (w1575): a clone with
    * work on no remote stays and is listed, what changed lately stays, the rest goes. A repo is never taken apart.
    */
-  const takeApart = async (p: string, base: string, why: string, untouchedMs: number, depth: number, closedWork = false): Promise<void> => {
+  const takeApart = async (p: string, base: string, why: string, untouchedMs: number, depth: number, closedWork = false, erase = false): Promise<void> => {
     if (items.has(p)) return;
-    const b = await blocked(p, base, untouchedMs, false, closedWork);
-    if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base });
+    const b = await blocked(p, base, untouchedMs, false, closedWork, erase);
+    if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base, ...(erase ? { saidDone: true as const } : {}) });
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || isRepoAt(p)) {
       if (closedWork) closedKept.set(p, b.why);
@@ -1983,7 +2012,7 @@ export async function planInstallLeftovers(o: {
       closedKept.set(p, b.why);
       if (b.list) listed.set(p, b.why);
     }
-    for (const e of kids) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
+    for (const e of kids) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork, erase);
   };
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
@@ -2009,7 +2038,9 @@ export async function planInstallLeftovers(o: {
       return true;
     }
     const mins = s.closedSessionMinutes || 15;
-    await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
+    // w11194: it was told that its folder is erased, and said DONE itself: nothing in it is asked about unsaved work.
+    const erase = saidDone.has(norm(dir));
+    await takeApart(dir, t, erase ? `the temp folder of a worker that said DONE itself, erased as it was told, untouched for ${mins} min (w11194)` : `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true, erase);
     return true;
   };
   /** The player builds under `dir`: a folder holding UnityPlayer.dll or .so, or an .app holding UnityPlayer.dylib. */

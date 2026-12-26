@@ -253,6 +253,13 @@ export interface SessionInfo {
    */
   ranAs?: string;
   /**
+   * w11194: its last turn said DONE itself (or LEG DONE): when, and every request it was or had been on then. Cleared when
+   * its next turn starts. With `eraseTold`, its machine erases its temp folder unchecked once they all closed (server/saidDone.ts).
+   */
+  saidDone?: { at: string; on: string[] };
+  /** w11194: its current process started with the instruction that its temp folder is erased after its DONE (server/saidDone.ts). */
+  eraseTold?: true;
+  /**
    * The person whose own Claude tokens (their vault pool or their own token) its current process was started on (w1076);
    * absent when it ran on the machine's account. A live process whose requests now name another person is restarted at
    * its next turn boundary (SessionManager.accountMove), so the next turn runs on theirs.
@@ -2966,8 +2973,10 @@ export interface WorkItem {
    * the full text of that worker's DONE reports on it, newest last (the last 4000 characters), which a refused DONE is
    * checked against again when its PRs change (w515; absent on DONEs recorded before). `leg`: a `LEG DONE: <id>` (w2972), one
    * leg of a fan-out finished: that worker is no longer on it, but nothing closes the request on it (requestDonesOf).
+   * `refused`: it was not accepted, and the request may close later on somebody else's word (w11194, server/saidDone.ts).
+   * `doubt`: the worker's own words make it no last word on its temp folder (doubtDones there); only a new DONE clears it.
    */
-  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true }>;
+  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true; refused?: true; doubt?: true }>;
   /**
    * A hand-off request's last worker report in full (w3105): a timed leg, a pair run's leg, one another request is Blocked on
    * the report of, or one whose report has a `For wNNN:` line. A session's `lastResult` keeps only 1200 characters

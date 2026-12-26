@@ -1501,6 +1501,8 @@ export class Daemon {
   private owners?: Record<string, SessionOwner>;
   /** w11174: sessions that may start again though no request or check-in names them; undefined: this portal does not say. */
   private mayReturn?: Set<string>;
+  /** w11194: closed workers that said DONE themselves, told that their temp folder is erased then (server/saidDone.ts); empty: this portal names none. */
+  private saidDone = new Set<string>();
   /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
@@ -3079,6 +3081,7 @@ export class Daemon {
                 finished: this.finishedSessionDirs(),
                 // Stopped workers whose requests all closed: their whole folder goes (w3656).
                 closed: this.closedSessionDirs(),
+                saidDone: this.erasedSessionDirs(),
                 published: readPublished(publishedFile(appDirOfConfig(this.cfg))),
                 // The timed runner's folders stay while one of its runs is in flight (w3502).
                 timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
@@ -3108,6 +3111,7 @@ export class Daemon {
                 scope: 'cargo-cap',
                 skipFfuSlots: runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on',
                 closed: this.closedSessionDirs(),
+                saidDone: this.erasedSessionDirs(),
                 ffuSized: this.ffuSized,
                 repoCache,
                 settings: runnerFirstSettings(this.cfg),
@@ -3306,7 +3310,7 @@ export class Daemon {
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return anyBusyNow(...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow((it) => this.saidDoneBusyNow(it), ...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */
@@ -3840,6 +3844,30 @@ export class Daemon {
     });
   }
 
+  /** w11194: those of closedSessionDirs that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
+  private erasedSessionDirs(): string[] {
+    if (!this.saidDone.size) return [];
+    return this.closedSessionDirs().filter((d) => !this.notErasable(path.basename(d).replace(/^ffa-/i, '')));
+  }
+
+  /** Why worker `id`'s temp folder is not to be erased unchecked, or undefined. */
+  private notErasable(id: string): string | undefined {
+    return this.saidDone.has(id) ? this.sessionNotClosed(id) : 'the portal does not say that its worker said DONE itself';
+  }
+
+  /** w11194: asked right before a said-DONE worker's folder is renamed, and again before its delete (it.movedTo). */
+  private async saidDoneBusyNow(it: CleanupItem): Promise<string | undefined> {
+    if (!it.saidDone) return undefined;
+    const of = workerFolderOf(it.path, this.agentTempRoots());
+    if (!of) return 'it is in no temp folder of a worker';
+    const why = this.notErasable(of.id);
+    if (why) return why;
+    const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
+    return (it.movedTo ? await procNaming(await cmds(), it.path) : undefined) ?? (await this.folderUser(it.movedTo ?? it.path))
+      // Reading the processes took up to seconds: its worker may be back since.
+      ?? this.notErasable(of.id);
+  }
+
   private readonly closedKeptLog = new ClosedKeptLog((line) => log(line));
 
   /** w10985: worker folders untouched for days that closedSessionDirs leaves out though no open request owns them, with why. */
@@ -3989,7 +4017,8 @@ export class Daemon {
     const done = await sweepClosedClones({
       root,
       tempRoots: this.agentTempRoots(),
-      closed: this.closedSessionDirs(),
+      // w11194: a said-DONE worker's folder is erased, so no work of its is judged or pushed first.
+      closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
       low,
       still: (dir) => this.sessionClosed(idOf(dir)),
       user: (dir) => this.folderUser(dir),
@@ -10052,6 +10081,7 @@ export class Daemon {
         this.lightLimit = msg.lightLimit;
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
         this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
+        this.saidDone = new Set(msg.saidDone);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
@@ -10068,6 +10098,7 @@ export class Daemon {
         if (msg.resumable) this.resumable = new Set(msg.resumable);
         if (msg.wakes) this.wakes = wakesOf(msg.wakes);
         this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
+        this.saidDone = new Set(msg.saidDone);
         if (msg.owners) {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();

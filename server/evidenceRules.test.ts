@@ -225,6 +225,7 @@ test('w1196, w1197: every worker hears to end what it started before DONE, how (
   assert.match(PROCESS_HYGIENE, /Nothing you start may outlive your work: a game player left running holds a machine's cores and fans for days/);
   assert.match(PROCESS_HYGIENE, /-ffSoloQuitAfterSeconds <n>/);
   assert.match(PROCESS_HYGIENE, /run `ff-leftovers list`, then `ff-leftovers end`/);
+  assert.match(PROCESS_HYGIENE, /Before you report DONE \(what must be kept is pushed: your temp folder is erased then\)/);
   // w4047: a program a person goes on using has its own route, or the sweep ends it (the Epic Games Launcher on Ben's m5).
   assert.match(PROCESS_HYGIENE, /you start with `ff-leftovers launch <program> \[args\]` \(on a Mac `ff-leftovers launch open -a "<app>"`\): the sweep and `ff-leftovers end` never end it/);
   assert.match(PROCESS_HYGIENE, /say in your report what it ended, or that nothing was left/);
@@ -237,7 +238,7 @@ test("w913: workers are told to leave their temp files, not to clean up; the one
   assert.match(DISK_HYGIENE, /Delete the big things you made once you are done with them, and before DONE or a long wait: a clone/);
   assert.match(DISK_HYGIENE, /Check with `du -sh "\$TMPDIR"`/);
   assert.doesNotMatch(DISK_HYGIENE, /do not clean up after yourself|no clean-up step before DONE/);
-  assert.match(DISK_HYGIENE, /The harness removes it: your temp folder a few minutes after no request waits for you any more \(it closed, or moved to another worker; a wait for CI or a person, a stop or a pause keeps it whole\), your git clones six hours after that \(unless one holds work nothing else has\)/);
+  assert.match(DISK_HYGIENE, /Your temp folder is ERASED about 30 minutes after your DONE, unpushed work in it too, and nothing checks it for you: before DONE, push what must be kept to your branch, and hand a file that belongs in no repo to `mcp__machine__publish_attachment` \(a wait for CI or a person, a stop or a pause keeps the folder whole\)/);
   assert.match(DISK_HYGIENE, /Never `player_slots\.py prune`/);
   assert.match(DISK_HYGIENE, /publish the proofs your report links .* before you end/);
   assert.match(DISK_HYGIENE, /a delete whose every path is written out under \$TMPDIR is answered by the session itself with no approval, alone or inside a longer command, and so is a path through a folder you named once at the start of the command .*; anything else .* still asks a person/);
