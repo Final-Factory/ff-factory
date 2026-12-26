@@ -112,6 +112,7 @@ on:
       - 'server/junctionRmWarn.test.ts'
       - 'server/junctionRmWarn.ts'
       - 'server/leftovers.test.ts'
+      - 'server/nodeOrphans.test.ts'
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
       - 'server/machineDeployWinInstall.test.ts'
