@@ -136,6 +136,7 @@ test('w9684: squash-merged PR with [gone] remote branch is DELETE for closed req
     open: [],
     closed: ['w8158'],
     owners: {},
+    known: ['cd35b9c6'],
   };
   const openFacts: CleanupFacts = {
     ...closedFacts,
