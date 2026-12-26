@@ -480,6 +480,7 @@ export class StandingAgents {
 
   private startRun(a: StandingAgent, trigger: StandingRunTrigger, dueAt: string, capUsd: number, text?: string, requestedBy?: Requester, pending?: NonNullable<StandingAgent['pending']>): string {
     const now = this.now();
+    this.followFolder(a);
     if (!this.hasSession(a.sessionId)) a.sessionId = this.newSession(a).info.id;
     const s = this.sessions.get(a.sessionId);
     // A run's process must start fresh: its options (budget cap, tools, charter) are fixed at start.
@@ -830,6 +831,18 @@ export class StandingAgents {
     const machine = this.deps.machines?.get(m);
     if (!machine) throw new Error(`no machine "${m}"`);
     return m;
+  }
+
+  /**
+   * w11566: its folder after its machine's daemon folder moved (a root made or put on its Dev Drive takes the agents' folders along):
+   * the daemon runs a standing agent only in its own agents folder, or the home folder's of before the machine had a root.
+   */
+  private followFolder(a: StandingAgent) {
+    const m = a.machineId ? this.deps.machines?.get(a.machineId) : undefined;
+    if (!m) return;
+    const key = (p: string) => p.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+    const now = this.folderFor(a.id, m.id);
+    if (key(a.folder) !== key(now) && key(a.folder) !== key(`${m.home}/.ff-factory/agents/${a.id}`)) a.folder = now;
   }
 
   private folderFor(id: string, machineId: string | undefined) {

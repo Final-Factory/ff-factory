@@ -339,45 +339,52 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   unity: false,
 };
 
+/** The answer the sender of `msg` waits for when it is refused for `why`; undefined when it waits for none (w11548, w11566). */
+export function refusalReply(msg: ToDaemon, why: string): Record<string, unknown> | undefined {
+  switch (msg.type) {
+    case 'send':
+      return msg.info?.id ? { type: 'failed', sessionId: msg.info.id, error: why } : undefined;
+    case 'fs':
+      return { type: 'fs_result', id: msg.id, ok: false, error: why };
+    case 'timed_run':
+      return msg.order?.id ? { type: 'timed_run_done', id: msg.order.id, ok: false, error: why, summary: '', legs: [] } : undefined;
+    case 'steam_start':
+      return { type: 'steam_start_result', id: msg.id, ok: false, state: 'refused', text: why };
+    case 'steam_upload':
+      return { type: 'steam_upload_state', id: msg.id, state: 'failed', error: why };
+    case 'claude_smoke':
+      return { type: 'claude_smoke_result', id: msg.id, ok: false, error: why };
+    case 'unity':
+      return { type: 'unity_result', id: msg.id, ok: false, text: why };
+    case 'switch':
+      return { type: 'switch_result', id: msg.id, ok: false, error: why };
+    case 'save_work':
+      return { type: 'save_result', id: msg.id, ok: false, error: why };
+    case 'lab_fixture':
+      return { type: 'lab_fixture_result', id: msg.id, ok: false, error: why };
+    case 'lab_fixture_upload':
+      return { type: 'lab_fixture_sent', id: msg.id, error: why };
+    case 'ffu_runner_adopt':
+      return { type: 'ffu_runner_adopt_result', id: msg.id, ok: false, state: 'refused', text: why };
+    case 'sandbox':
+      return { type: 'sandbox_result', id: msg.id, ok: false, text: why };
+    case 'live':
+      return { type: 'live_result', id: msg.id, ok: false, text: why };
+    case 'move_rescue':
+      return { type: 'move_rescue_result', id: msg.id, ok: false, error: why };
+    case 'remove_gone_now':
+      return { type: 'remove_gone_result', id: msg.id, ok: false, output: '', error: why };
+    default:
+      return undefined;
+  }
+}
+
 /** Why a light child does not act on `msg`, and the answer its sender waits for; undefined when it does. */
 export function lightChildRefusal(msg: ToDaemon): { refuse: string; reply?: Record<string, unknown> } | undefined {
   const why = "this is a project's daemon with light agent folders only: it runs no game, editor, Steam or test build (w11548)";
-  const no = (reply?: Record<string, unknown>) => ({ refuse: why, ...(reply ? { reply } : {}) });
-  switch (msg.type) {
-    case 'timed_run':
-      return no(msg.order?.id ? { type: 'timed_run_done', id: msg.order.id, ok: false, error: why, summary: '', legs: [] } : undefined);
-    case 'timed_run_upload':
-      return no();
-    case 'steam_start':
-      return no({ type: 'steam_start_result', id: msg.id, ok: false, state: 'refused', text: why });
-    case 'steam_upload':
-      return no({ type: 'steam_upload_state', id: msg.id, state: 'failed', error: why });
-    case 'claude_smoke':
-      return no({ type: 'claude_smoke_result', id: msg.id, ok: false, error: why });
-    case 'unity':
-      return no({ type: 'unity_result', id: msg.id, ok: false, text: why });
-    case 'switch':
-      return no({ type: 'switch_result', id: msg.id, ok: false, error: why });
-    case 'save_work':
-      return no({ type: 'save_result', id: msg.id, ok: false, error: why });
-    case 'lab_fixture':
-      return no({ type: 'lab_fixture_result', id: msg.id, ok: false, error: why });
-    case 'lab_fixture_upload':
-      return no({ type: 'lab_fixture_sent', id: msg.id, error: why });
-    case 'ffu_runner_adopt':
-      return no({ type: 'ffu_runner_adopt_result', id: msg.id, ok: false, state: 'refused', text: why });
-    case 'sandbox':
-      return isLightId(msg.sandbox) ? undefined : no({ type: 'sandbox_result', id: msg.id, ok: false, text: why });
-    case 'remove':
-      // Its temp folder is deleted by its id.
-      return SESSION_ID.test(msg.sessionId) ? undefined : { refuse: 'the session id is not one it can keep files under (w11548)' };
-    case 'live':
-      return no({ type: 'live_result', id: msg.id, ok: false, text: why });
-    case 'move_rescue':
-      return no({ type: 'move_rescue_result', id: msg.id, ok: false, error: why });
-    case 'remove_gone_now':
-      return no({ type: 'remove_gone_result', id: msg.id, ok: false, output: '', error: why });
-    default:
-      return LIGHT_CHILD_DOES[msg.type] === true ? undefined : no();
-  }
+  // Its temp folder is deleted by its id.
+  if (msg.type === 'remove') return SESSION_ID.test(msg.sessionId) ? undefined : { refuse: 'the session id is not one it can keep files under (w11548)' };
+  if (msg.type === 'sandbox' ? isLightId(msg.sandbox) : LIGHT_CHILD_DOES[msg.type] === true) return undefined;
+  const reply = refusalReply(msg, why);
+  return { refuse: why, ...(reply ? { reply } : {}) };
 }
