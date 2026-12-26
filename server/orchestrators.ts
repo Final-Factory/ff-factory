@@ -5499,6 +5499,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w11600: why `words` do not let `sandbox` be deleted with the unsaved work in it, or undefined when they do: a person typed them,
+   * naming it and saying to lose what is there, to the dispatcher or, for request `workId`, to their own orchestrator.
+   */
+  loseWordsProblem(sandbox: string, words?: string, workId?: string): string | undefined {
+    const pass = `a person's own words, quoted verbatim, that name ${sandbox} and say to lose what is in it, e.g. "delete ${sandbox} and lose these files" (typed or picked on a card in the last ${DECISION_WORDS_HOURS} hours, in the dispatcher's chat or, with work_id, to that request's person's orchestrator)`;
+    const q = words?.trim();
+    if (!q) return `lose_words: what passes is ${pass}`;
+    // Asked of the quote, then of the person's whole sentences: a piece of "don't delete slot5 and lose ..." or of a question is no order.
+    const says = (s: string) => s.toLowerCase().split(/[^\w-]+/).includes(sandbox.toLowerCase()) && /\b(delete|remove)\b/i.test(s) && /\b(lose|anyway)\b/i.test(s);
+    const orders = (text: string) => text.split(/(?<=[.!?])\s+|\n+/).some((s) => says(s) && !s.trim().endsWith('?') && !/\b(don['’]?t|not|never|cannot|can['’]?t)\b/i.test(s));
+    if (!says(q)) return `lose_words "${clip(q, 120)}" do not say to delete ${sandbox} and "lose" or "anyway": what passes is ${pass}`;
+    const w = workId ? this.store.work.get(workId.trim().toLowerCase()) : undefined;
+    const chats = [this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined, ...(w ? [this.personalOf(w.requestedBy.userId, false), this.personalOf(w.requestedBy.userId, true)] : [])];
+    const wrote = chats.map((c) => (c ? this.earlierPersonWords(c, q)?.text : undefined)).filter((x) => x !== undefined);
+    if (wrote.some(orders)) return undefined;
+    if (wrote.length) return `lose_words "${clip(q, 120)}" are from a message that asks about it or says not to: what passes is ${pass}`;
+    return `lose_words "${clip(q, 120)}" are in no message a person wrote there: what passes is ${pass}`;
+  }
+
+  /**
    * w5896: whether `quoted` is in a message of the person's own in this chat in the last DECISION_WORDS_HOURS (from
    * 'human' only: their typed messages and their FFBox operator turns). `at` is the newest such message's time; `short`
    * says it was found but has fewer than DECISION_WORDS_MIN words, too short to stand for a decision out of its turn.

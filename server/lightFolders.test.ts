@@ -101,7 +101,7 @@ test('w5924: a light folder whose clone holds unpushed commits, uncommitted file
     assert.deepEqual([...scan.repos].sort(), [build, deep, inCache].sort(), 'the clone 4 levels down, the one named build and target/ffr');
     assert.deepEqual(scan.unsure, [path.join(a3, 'x', 'y', 'z', 'w')], 'past the depth with folders inside: unsure; a folder of files only is not');
     // As git answers in a clone with no commit yet.
-    const none: GitRun = async (_cwd, args) => ({ code: args[0] === 'rev-parse' ? 1 : 0, stdout: '', stderr: '' });
+    const none: GitRun = async (_cwd, args) => ({ code: args[0] !== 'rev-parse' ? 0 : args.includes('--quiet') ? 1 : 128, stdout: '', stderr: '' });
     assert.deepEqual(await unsavedWork(a3, none), [`${path.join('x', 'y', 'z', 'w')}: could not be searched to the end for clones (too deep or unreadable)`]);
     await assert.rejects(new LightFolders({ root: () => root, git: none }).remove('agent3'), /delete refused: light folder agent3/, 'unsure: never deleted');
     assert.ok(fs.existsSync(deep));
