@@ -942,7 +942,10 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   program made a Medium caller start that program at Medium, and a Low worker could rename such a program into `cmd`. Windows
   refused it a junction to a Medium folder, and to that runner's FAT volume. So the daemon runs neither unless
   both are at their own path with no link on the way and match the stamp (`agentGitProblem`); its log and the machine's tool
-  list say when it refused. A worker could still swap one between that look and the start.
+  list say when it refused. A worker could still swap one between
+  that look and the start, so the daemon starts them through its Low node (`<root>\tools\low`, `server/lowStart.ts`,
+  w11616): the same swapped-in Medium program then starts at Low (the same test). Without a Low node it runs neither and says
+  so. The check of a session's own Git (`sessionGitBash: "warn"`) starts that Git's `cygpath` the same way, with a bare environment.
 - **`<root>\tools` is Medium; each folder in it but `node` is Low on its own** (w5717). Before, `tools` was Low, and a
   Low folder's FILE_DELETE_CHILD let a Low worker rename the Medium `tools\node` aside and put its own `node.exe` there,
   which Medium agents (their PATH), BEAST's instance portals, the updater task and the elevated `worker.ts tools` run.

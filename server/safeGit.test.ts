@@ -72,7 +72,7 @@ const NOT_GIT: Record<string, string> = {
   'server/agyAccounts.ts|cmd': "tar, `tar -xzf` of the pinned Antigravity CLI download into the portal's data folder (AgyRunner.agy, w8013)",
   'server/agyQuery.ts|agy': "the Antigravity CLI, `agy acp` (FF_AGY_PATH or agy on PATH) for a session on agy (agyQuery, w8912, w9154)",
   'server/agyAccounts.ts|c': "the portal's pinned agy, or python3 running its pty relay around it (AgyRunner.run and pty, w8013)",
-  'server/sessionGit.ts|path.join(dir': "the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269)",
+  'server/sessionGit.ts|node': "the Low node (<root>/tools/low) starting the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269, w11616)",
   'machine/diskUsage.ts|cmd': "ionice by full path (/usr/bin/ionice or /bin/ionice), `ionice -c 3 -p <pid>` on the disk breakdown's walker (realWalk, w8091)",
   'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',

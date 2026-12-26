@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExePath } from '../server/agentGit.ts';
+import { LOW_START_SCRIPT } from '../server/lowStart.ts';
 import type { GitLaunch, GitRefusal } from '../server/safeGit.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, LOCKED_CHILDREN } from './writeLock.ts';
@@ -20,11 +21,8 @@ import { lowEnv, MEDIUM_TOOLS, OLD_TOOLS_SHIMS, openChildren } from './lowIntegr
 /** Where the child daemon's git finds its home (childRuns.ts childGitHome): a folder its workers can read and not write, and Low too. */
 export const childGitHomeDir = (root: string): string => path.join(root, 'tools-medium', 'git-home');
 
-/** Starts the program its first argument names with the rest, on this process's own stdio, and ends as it did. */
-export const LOW_GIT_SCRIPT = `const [bin, ...args] = process.argv.slice(1);
-const r = require('node:child_process').spawnSync(bin, args, { stdio: 'inherit', windowsHide: true });
-if (r.error) process.stderr.write('fatal: git could not be started inside the worker fence: ' + r.error.message + '\\n');
-process.exit(r.error || r.status === null ? 127 : r.status);`;
+/** What the Low node runs (server/lowStart.ts, which the daemon's own checks use too). */
+export const LOW_GIT_SCRIPT = LOW_START_SCRIPT;
 
 export interface ChildGitFence {
   platform: NodeJS.Platform;

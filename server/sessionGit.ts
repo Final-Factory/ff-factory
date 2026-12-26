@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { bareEnv } from '../machine/maxEventsFence.ts';
 import { retrySync } from './durable.ts';
+import { lowStart } from './lowStart.ts';
 
 /**
  * w8269: each Windows worker session's own Git Bash, so its `/tmp` is its own temp folder.
@@ -188,10 +190,14 @@ function sameFiles(dir: string, gitDir: string): boolean {
  * warn mode's check: what `/tmp` the session Git maps for a process whose TEMP is `temp` (its own cygpath, with only TEMP
  * and TMP set to the session's), run once per session. Never in "on" mode, where the session's own msys must be the first
  * of its install (w5333: an msys of another integrity that came first refuses the worker's).
+ *
+ * w11616: that cygpath is a hard link of the shared Git's own file, which workers write. So it is started by the Low node
+ * `lowNode` (server/lowStart.ts), and gets nothing of the daemon's environment.
  */
-export function probeSessionTmp(dir: string, temp: string): string | undefined {
-  const r = spawnSync(path.join(dir, 'usr', 'bin', 'cygpath.exe'), ['-w', '/tmp'], {
-    env: { ...process.env, TEMP: temp, TMP: temp },
+export function probeSessionTmp(dir: string, temp: string, lowNode: string): string | undefined {
+  const [node, ...args] = lowStart(lowNode, [path.join(dir, 'usr', 'bin', 'cygpath.exe'), '-w', '/tmp']);
+  const r = spawnSync(node, args, {
+    env: { ...bareEnv(), TEMP: temp, TMP: temp },
     encoding: 'utf8',
     timeout: 15_000,
     windowsHide: true,

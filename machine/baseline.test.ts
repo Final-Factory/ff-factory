@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AGENT_GIT_REFUSED, agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { AGENT_GIT_NO_NODE, AGENT_GIT_REFUSED, agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { lowStart } from '../server/lowStart.ts';
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
@@ -451,6 +452,23 @@ test("w11555, w11612: the agents' own git and bash are asked for their versions 
     if (kept === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = kept;
   }
+});
+
+test("w11616: the agents' git and bash start as agentGitStart says, or not at all; no other tool does", async () => {
+  const probe = async (agentGitStart: (argv: string[]) => string[] | undefined) => {
+    const ran: string[][] = [];
+    const run = async (cmd: string, args: string[]) => (ran.push([cmd, ...args]), { code: 0, stdout: '1.2.3', stderr: '' });
+    const { tools } = await probeBaseline({ run, agentGitStart, cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true } as never);
+    return { ran, tools };
+  };
+  const low = await probe((argv) => lowStart('LOW', argv));
+  const through = low.ran.filter((a) => a[0] === 'LOW').map((a) => a.slice(4));
+  assert.deepEqual(through.map((a) => [path.basename(a[0].replaceAll('\\', '/')), ...a.slice(1)]).sort(), [['bash.exe', '--version'], ['git.exe', '--version']]);
+  assert.deepEqual([low.tools.git, low.tools.bash], ['1.2.3', '1.2.3']);
+  assert.ok(!low.ran.some((a) => a[0] !== 'LOW' && /(git|bash)\.exe$/.test(a[0])));
+  const none = await probe(() => undefined);
+  assert.deepEqual([none.tools.git, none.tools.bash], [AGENT_GIT_NO_NODE, AGENT_GIT_NO_NODE]);
+  assert.ok(!none.ran.some((a) => /(git|bash)\.exe$/.test(a[0])));
 });
 
 test("w11612: the agents' Git with a problem is not run, only named; a light project daemon probes the main install's", () => {

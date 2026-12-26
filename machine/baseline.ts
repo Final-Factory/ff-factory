@@ -168,6 +168,8 @@ export function isMusl(opts?: {
 
 /** The baseline's git and bash when the agents' own Git is not the one installed there (w11612, server/agentGit.ts agentGitProblem). */
 export const AGENT_GIT_REFUSED = 'refused (not the installed one)';
+/** A Windows machine whose workers are Low, where the daemon has no Low node to start their Git with (w11616). */
+export const AGENT_GIT_NO_NODE = 'not checked (no Low node)';
 
 /** The baseline's python when the daemon has no trusted one and only a Microsoft Store alias was found (w6899). */
 export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
@@ -355,8 +357,11 @@ function cfgUnity(cfg: Record<string, unknown>): EditorWhere {
   return { ...(editorRoot ? { editorRoot } : {}), ...(unityPath ? { unityPath } : {}) };
 }
 
+/** w11616: how the daemon starts a program of the agents' Git (its argv), or undefined where it may not. */
+export type AgentGitStart = (argv: string[]) => string[] | undefined;
+
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; agentGitStart?: AgentGitStart; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   // w11127: the stamp and link checks of the pinned tools run on a thread; a test's `exists` cannot go there.
   const { root, appDir, claude, agentPython, rust, node, env } = o;
   const { cmds, files } = o.exists ? probeTools(o) : await startCheck('soon', 'probeTools', { root, appDir, ...parentsOf(o), claude, agentPython, rust, node, env: env && { ...env }, platform: o.platform });
@@ -368,7 +373,10 @@ export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; cfg:
       if (!cmd) return [name, args[0] ?? 'missing'] as const;
       // w11555, w11612: the agents' own Git is theirs to write, so its git and bash get none of this daemon's tokens.
       const bare = (name === 'git' || name === 'bash') && path.win32.isAbsolute(cmd) ? { env: bareEnv() } : {};
-      const r = await o.run(cmd, args, { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+      // w11616: and they start as `agentGitStart` says, so never above the workers' own level.
+      const start = bare.env && o.agentGitStart ? o.agentGitStart([cmd, ...args]) : [cmd, ...args];
+      if (!start) return [name, AGENT_GIT_NO_NODE] as const;
+      const r = await o.run(start[0], start.slice(1), { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
       if (r.code === 0) return [name, versionOf(`${r.stdout}\n${r.stderr}`)] as const;
       const why = `${r.stderr || r.stdout}`.trim().split(/\r?\n/)[0] ?? '';
       return [name, /ENOENT|not found|not recognized/i.test(why) || (r.code === -1 && !why) ? 'missing' : `failed (exit ${r.code})`] as const;
