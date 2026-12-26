@@ -1,0 +1,1 @@
+- Linux CI's unit tests load `scripts/testEnv.ts`, the guard `npm test` and Windows CI already load: no credentials, no session settings, no real ssh, no background git maintenance. A test fails when the CI step and `npm run test:coverage` differ (w11577).

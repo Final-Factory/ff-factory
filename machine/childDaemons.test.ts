@@ -380,7 +380,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on' },
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],

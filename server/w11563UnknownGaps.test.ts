@@ -12,7 +12,10 @@ import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
-import { onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
+import { SandboxWorkers, onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
+import { fenced } from '../machine/fencedTestKit.ts';
+import { guardFiles } from './fenceGuard.ts';
+import { setGitLauncher } from './safeGit.ts';
 import { neverDelete, type CleanupGuard } from './cleanup.ts';
 import { judgeFfuSlotPath, judgeParrelClonePath, judgeSandbox, judgeSandboxCicdPath, type CleanupFacts } from './cleanupFolders.ts';
 import { MachineManager } from './machines.ts';
@@ -740,4 +743,45 @@ test('w11563: a start in an empty light folder nobody has a record of leaves no 
   i.light.list = () => [{ id: 'agent1', path: dir }];
   assert.equal(i.workersOf.ran('agent1', KNOWN, true), undefined);
   assert.deepEqual(workersNoted(dir), [KNOWN]);
+});
+
+test("a project's fenced daemon, which opens no file for writing where its runs write (w11555), still notes, claims and gives back a folder", async (t) => {
+  const real = fenced(t);
+  const inside = 'skip' in real ? path.join(folder(t), 'sandboxes') : real.inside;
+  if ('skip' in real && process.platform === 'win32') return t.skip(real.skip);
+  // Where the OS's fence cannot nest, a launcher that only passes the call on: the guard's own refusals are the same.
+  const launch = 'skip' in real ? { cmd: '/usr/bin/env', pre: [], open: [inside] } : real.launch;
+  const dir = path.join(inside, 'agent1');
+  fs.mkdirSync(dir, { recursive: true });
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => launch);
+  assert.throws(() => fs.openSync(path.join(inside, 'x'), 'wx'), { code: 'EPERM' }, 'the guard is on');
+
+  let alive = true;
+  const mine = new SandboxWorkers({
+    places: () => [{ id: 'agent1', path: dir, light: true }],
+    stranger: () => undefined,
+    remembered: () => new Map(),
+    running: () => undefined,
+    processIn: async () => undefined,
+    hostDir: () => undefined,
+    alive: () => alive,
+    changed: () => {},
+    log: () => {},
+  });
+  mine.made(dir);
+  assert.equal(mine.ran('agent1', KNOWN), undefined);
+  assert.deepEqual(workersNoted(dir), [KNOWN]);
+  const claim = path.join(inside, '.ff-workers', 'agent1.claim');
+  await mine.alone('agent1', async () => {
+    assert.equal(fs.readFileSync(claim, 'utf8'), String(process.pid));
+  });
+  assert.equal(fs.existsSync(claim), false);
+
+  fs.writeFileSync(claim, String(process.ppid));
+  await assert.rejects(mine.alone('agent1', async () => assert.fail('two daemons hold it at once')), /another FF Factory daemon/);
+  alive = false;
+  assert.equal(await mine.alone('agent1', async () => 'taken over'), 'taken over', "a dead daemon's claim");
+  assert.equal(fs.existsSync(claim), false);
 });

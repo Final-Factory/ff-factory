@@ -431,17 +431,12 @@ export class SandboxWorkers {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     for (let n = 0; ; n++) {
       try {
-        const fd = fs.openSync(file, 'wx');
-        try {
-          fs.writeSync(fd, String(process.pid));
-        } catch (e) {
-          // On a full disk the empty file is there, and holds the sandbox for LIVE_MS: a delete that frees space may go on.
-          if (codeOf(e) !== 'ENOSPC') throw e;
-        } finally {
-          fs.closeSync(fd);
-        }
+        // One whole call: a project's fenced daemon passes it into its fence, and refuses a plain open for writing there (w11555).
+        fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
         return;
       } catch (e) {
+        // On a full disk the empty file may be there, and holds the sandbox for LIVE_MS: a delete that frees space may go on.
+        if (codeOf(e) === 'ENOSPC' && fs.existsSync(file)) return;
         if (codeOf(e) !== 'EEXIST') throw e;
         const by = this.claimedBy(dir);
         if (by || n) throw new Error(`sandbox ${id}: ${by ?? 'its claim file could not be replaced'}`);

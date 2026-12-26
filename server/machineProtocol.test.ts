@@ -348,7 +348,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
 // w11563 (no bump): `split?` on `remove` (portal to daemon, optional): the worker has requests in another portal too, so what it left stays.
 // An older daemon ignores it and removes as before; an older portal omits it, and `partKnown` of the welcome still names such a worker.
-const DECIDED = { protocol: 9, fingerprint: '4bdca00a183918b9' };
+// w11555 (no bump): `gitLaunch`, optional, in LaunchSpec (daemon to its own agent host only). A daemon refuses one a cell sends
+// (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a daemon that fences its runs adopts no such host.
+const DECIDED = { protocol: 9, fingerprint: 'c3f99aee0705c1af' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

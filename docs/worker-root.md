@@ -1540,7 +1540,8 @@ signalable from a locked worker. Now:
 - `--deny-unix $XDG_RUNTIME_DIR/bus` and `.../systemd` (`writeLockArgs`) refuse `connect()` to the user bus and the
   systemd user manager's sockets with `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, so `systemd-run --user` and `systemctl --user`
   cannot reach it. That right is **ABI 9 (Linux 7.1)**: on biscuit's 7.0 kernel (ABI 8) the option is a no-op that says
-  so on stderr, and the escape stays open until the kernel is 7.1 or newer. seccomp cannot tell one socket path from
+  so on stderr, and the escape stays open until the kernel is 7.1 or newer. (A project's light child daemon with
+  `childFenceMode` `on` therefore starts nothing there: docs/multi-project.md §3.2.) seccomp cannot tell one socket path from
   another, and a mount namespace to hide the socket is refused here (Ubuntu's `apparmor_restrict_unprivileged_userns`,
   above). Other pathname sockets stay reachable: the rule grants each sibling of the denied paths and of their parents
   (`/`, `/run`, `/run/user`, `/run/user/<uid>`), like `--except`, so a socket an outside server makes later directly in

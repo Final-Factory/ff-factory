@@ -70,6 +70,7 @@ import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
 import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
+import type { GitLaunch } from './safeGit.ts';
 import { isAgyEnv, markFencedSpawner } from './agyQuery.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
 
@@ -236,6 +237,8 @@ export interface LaunchSpec {
   claudeExecutable?: string;
   /** Set by a project's light child daemon alone, on a launch it saw carry this OS's fence (w11548; the host's place file keeps it). */
   childFenced?: true;
+  /** w11555: how that run's agent host starts git, and its own file work in the run's folders: inside the run's fence (machine/childGit.ts). Set by the daemon alone. */
+  gitLaunch?: GitLaunch;
   /** Run claude inside the worker write fence (server/workerFence.ts, w5333; daemon.json `workerFence`, off by default). */
   fence?: WorkerFence;
   /** ff-landlock.py's arguments: claude starts under the Linux write lock (machine/writeLock.ts, w5333). */
