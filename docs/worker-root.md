@@ -1959,7 +1959,9 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   tree, as `switch_branch` judges it (`switchHold`: a `unity-slot run` holding slots for it, a batchmode Unity with its
   project open, a night running in it). The holds are read once per tick (`idleForRefresh`, machine/slotCaches.ts); a read
   that fails or takes over 90 s counts every sandbox busy (review w6281), and a tick whose sandbox list takes over 120 s
-  gives up until the next one, so a hung read never stops later refreshes. A first clone is made idle or not (its folder is
+  gives up until the next one, so a hung read never stops later refreshes. Idle is asked again right before each cache is
+  swapped (w11580): the copy takes minutes on a disk without block clones, and a worker of this daemon or of a project's
+  that started, or is starting, meanwhile keeps the cache it has; the copy is dropped. A first clone is made idle or not (its folder is
   renamed in and named only in the next run's environment).
 - **Light agent folders get their clones too** (w6393): `agent1`, `agent2`, ... are in the tick's list beside the game
   sandboxes, and a light folder's create makes its clones before it answers (`SlotCaches.ensure`, `lightClones` in

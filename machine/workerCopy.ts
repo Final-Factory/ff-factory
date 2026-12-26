@@ -202,7 +202,10 @@ export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
     const r = await d.run(cmd, argv);
     if (r.code !== 0) {
       await d.removeTree(dst).catch(() => undefined);
-      throw new Error(`copying ${s} failed (${r.code}): ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`);
+      const lines = (r.stderr || r.stdout).trim().split('\n');
+      // The Low node's own error stands above its stack; its last lines are only `}` and node's version (w11580).
+      const why = lines.find((l) => /^\w*Error: /.test(l)) ?? lines.slice(-3).join(' ');
+      throw new Error(`copying ${s} failed (${r.code}): ${why.trim().slice(0, 300)}`);
     }
     if (o.links === 'refuse' && fs.existsSync(dst)) {
       const l = linkIn(dst);
