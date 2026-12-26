@@ -1,5 +1,4 @@
-import { runOffThread } from './hostProbe.ts';
-import { trustedGh } from '../machine/evidenceGate.ts';
+import { ghOffThread } from './guardGh.ts';
 import { simpleCommands } from './waitGuard.ts';
 
 /**
@@ -428,7 +427,7 @@ type Maybe<T> = T | Promise<T>;
  * Its output, or a throw carrying gh's stderr (what readJobLog and why() read).
  */
 async function gh(args: string[], cwd: string | undefined, env?: Record<string, string | undefined>, timeoutMs = 20_000, maxBuffer?: number): Promise<string> {
-  const r = await runOffThread(trustedGh(), args, timeoutMs, { ...(cwd ? { cwd } : {}), env: { ...process.env, ...env } as NodeJS.ProcessEnv, ...(maxBuffer ? { maxBuffer } : {}) });
+  const r = await ghOffThread(args, timeoutMs, { ...(cwd ? { cwd } : {}), env: { ...process.env, ...env } as NodeJS.ProcessEnv, ...(maxBuffer ? { maxBuffer } : {}) });
   if (r.code !== 0) throw Object.assign(new Error(r.stderr.trim() || `gh exited ${r.code}`), { stderr: r.stderr });
   return r.stdout;
 }

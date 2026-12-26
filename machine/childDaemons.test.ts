@@ -247,12 +247,14 @@ test("a child's environment names nothing of the parent's root or settings; its 
       HOME: path.resolve('/home/u'),
       LANG: 'en_US.UTF-8',
       FF_ABANDONED_GIT: 'off',
+      FF_ABANDONED_GIT_FILES: 'delete',
     },
     parentRoot,
     root,
     process.platform,
   );
   assert.equal(env.FF_ABANDONED_GIT, 'off', "the computer's off switch holds for its project daemons (w11147)");
+  assert.equal(env.FF_ABANDONED_GIT_FILES, 'delete');
   assert.equal(env.FF_WORKER_ROOT, undefined);
   assert.equal(env.FF_UNITY_SLOTS, undefined);
   assert.equal(env.CLAUDE_CONFIG_DIR, undefined, 'its entry point sets its own (<root>/claude)');
@@ -312,7 +314,7 @@ test('no project assigned: start() writes nothing, starts nothing and listens on
   assert.deepEqual(fs.readdirSync(root), [], 'nothing in the parent root, not even its daemon folder');
   assert.equal(made.length, 0);
   assert.deepEqual(logs, []);
-  assert.deepEqual(sent, []);
+  assert.deepEqual(sent, [{ type: 'project_unassigned', project: 'wingman' }], 'an unassign of what is not here is answered, so the hub can finish (w11545)');
   assert.equal(kids.active(), false);
   assert.equal(kids.admission.parentRefusal(99, 1, Date.now()), undefined);
 });
@@ -378,7 +380,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on' },
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],
@@ -506,7 +508,8 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }]);
   assert.deepEqual(kids.projects().map((r) => [r.project, r.cap, r.reserve]), [['wingman', 2, 2]]);
   assert.equal(made[1].stdinEnded, true, "gizmo's child stopped");
-  assert.match((sent.at(-1) as { why?: string }).why ?? '', /assign it again/);
+  assert.ok(sent.some((m) => m.type === 'project_rollout' && m.project === 'newone' && /assign it again/.test(m.why ?? '')));
+  assert.ok(sent.some((m) => m.type === 'project_unassigned' && m.project === 'gizmo'));
 
   // The parent stops: its children with it. It starts again (an update): its children again, from children.json, with a
   // new admission token.

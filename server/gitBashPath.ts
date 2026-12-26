@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Borrowers } from './borrowers.ts';
 import { sizeOf } from './cleanup.ts';
+import { removeTree } from './proc.ts';
+import { workersReach } from './safeGit.ts';
 
 /**
  * w3700 (lothsahn, 2026-11-08: "There's also a v:/v/ffw folder that looks like workers used the wrong path. Please have it
@@ -98,7 +100,8 @@ export async function sweepGitBashStray(stray: string, top: string, closed: (sid
     const bytes = await sizeOf(p).catch(() => 0);
     if (!dryRun) {
       try {
-        await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+        if (workersReach(p)) await removeTree(p);
+        else await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
       } catch (e) {
         out.kept.push({ path: p, why: `could not be removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
         continue;

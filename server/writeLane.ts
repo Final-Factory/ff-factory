@@ -84,8 +84,12 @@ export class WriteLane {
   /** Whether writes go to the thread. Off (a CLI, most tests): each write is done, by the same code, before its call returns. */
   private threaded = process.env.FF_WRITE_THREAD === 'on';
 
-  constructor(thread: URL = new URL('./fileWriteThread.ts', import.meta.url)) {
-    this.lane = checkLane<FileWrites>(thread, 'the file-write thread', 'w11167');
+  private readonly refusedMs: number;
+
+  /** `limits`: a test's shorter ones, so it need not wait out the real ones. */
+  constructor(thread: URL = new URL('./fileWriteThread.ts', import.meta.url), limits: { refusedMs?: number; startMs?: number } = {}) {
+    this.refusedMs = limits.refusedMs ?? REFUSED_MS;
+    this.lane = checkLane<FileWrites>(thread, 'the file-write thread', 'w11167', limits.startMs);
   }
 
   /** The portal's start: from here on nothing it saves holds its event loop. */
@@ -299,7 +303,7 @@ export class WriteLane {
         const now = performance.now();
         const left = from + maxMs - now;
         if (!this.queue.some((e) => e.posted)) refused = this.queue.every((e) => this.queue.find((x) => x.key === e.key)!.tries > 0) ? (refused ?? now) : undefined;
-        if (left <= 0 || (refused !== undefined && now - refused > REFUSED_MS && !this.queue.some((e) => e.posted))) {
+        if (left <= 0 || (refused !== undefined && now - refused > this.refusedMs && !this.queue.some((e) => e.posted))) {
           console.error(`file writes: ${names()} did not reach the disk in ${Math.round((now - from) / 1000)} s (w11167)`);
           return false;
         }
@@ -478,4 +482,9 @@ export function linesNow(file: string): string | undefined {
 /** A small file's text as this process last asked it to be, on disk already or not. Throws when there is none, as readFileSync does. */
 export function readTextNow(file: string): string {
   return fileWrites.pending(file)?.whole ?? fs.readFileSync(file, 'utf8');
+}
+
+/** readTextNow, a file read off the main thread (w11167). */
+export async function readTextLater(file: string): Promise<string> {
+  return fileWrites.pending(file)?.whole ?? (await fs.promises.readFile(file, 'utf8'));
 }

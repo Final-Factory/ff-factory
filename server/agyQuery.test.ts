@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
+import { agyCleanups, AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
 import { toolsOf } from './toolManifest.ts';
@@ -25,6 +25,9 @@ const BUNDLE = JSON.stringify({
     '.config/antigravity/credential-user-scope': Buffer.from('user').toString('base64'),
   },
 });
+
+/** Every session's clean-up so far has ended. */
+const cleaned = async () => void (await Promise.all([...agyCleanups.values()].map((c) => c.done)));
 
 function inputQueue() {
   const items: SDKUserMessage[] = [];
@@ -292,13 +295,13 @@ test("the Claude plugin marketplaces' Antigravity plugin lists reach agy's globa
   fs.mkdirSync(path.join(claude, 'plugins', 'marketplaces', 'claude-only'), { recursive: true });
   const list = path.join(claude, 'plugins', 'marketplaces', 'wingman-agents', '.agents', 'plugins.json');
   fs.writeFileSync(list, '{"entries":[{"path":"../plugins"}]}');
-  assert.deepEqual(marketplacePluginLists({ CLAUDE_CONFIG_DIR: claude }), [list]);
-  assert.deepEqual(marketplacePluginLists({}), []);
+  assert.deepEqual(await marketplacePluginLists({ CLAUDE_CONFIG_DIR: claude }), [list]);
+  assert.deepEqual(await marketplacePluginLists({}), []);
   const gem = path.join(root, '.gemini');
-  assert.equal(writePluginBridge(gem, []), undefined);
-  const file = writePluginBridge(gem, [list])!;
+  assert.equal(await writePluginBridge(gem, []), undefined);
+  const file = (await writePluginBridge(gem, [list]))!;
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { inherits: [{ path: list.replace(/\\/g, '/') }] });
-  writePluginBridge(gem, [list]);
+  await writePluginBridge(gem, [list]);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inherits.length, 1, 'no duplicate on a second write');
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -355,6 +358,7 @@ test("w8996: a coordinator's agy home (FF_AGY_HOME) keeps its conversations afte
   r.input.push('home');
   assert.equal(textOf(await r.until(isResult)), 'saved');
   r.q.close();
+  await cleaned();
   assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'conversations', 'acp-1.pb')));
   assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
   assert.ok(!fs.existsSync(path.join(home, '.config', 'antigravity', 'credential-user-scope')));
@@ -627,4 +631,48 @@ test('w9509: an empty turn without a permission refusal is also nudged once and 
   } finally {
     narratedEmpty.q.close();
   }
+});
+
+test("w11167: a coordinator's next session in its home waits for the last one's clean-up, which would take its sign-in away", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const env = { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' };
+  const a = run({ env });
+  await a.until((m) => m.type === 'system');
+  a.q.close();
+  assert.ok(agyCleanups.has(home), 'the clean-up runs beside the event loop');
+  const b = run({ env });
+  await b.until((m) => m.type === 'system');
+  assert.ok(fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')), 'its own sign-in is there');
+  b.q.close();
+  await cleaned();
+  assert.ok(!agyCleanups.has(home));
+  assert.ok(!fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'oauth_token.json')));
+});
+
+test('w11167: a process that ends before a clean-up does removes the sign-in on its way out', async () => {
+  const r = run();
+  await r.until((m) => m.type === 'system');
+  const token = () => (fs.readdirSync(r.dir, { recursive: true }) as string[]).filter((f) => f.endsWith('oauth_token.json'));
+  assert.equal(token().length, 1);
+  r.q.close();
+  for (const c of agyCleanups.values()) c.now(); // what the exit handler calls
+  assert.equal(token().length, 0);
+  await cleaned();
+});
+
+test("w11167: at the portal's exit a session stopped before its start does not hide the last one in its home, still being ended", async () => {
+  const home = path.join(tmpDir('agyhome-'), 'coord');
+  const env = { FF_AGY_BUNDLE: BUNDLE, FF_AGY_HOME: home, PATH: process.env.PATH ?? '' };
+  const a = run({ env });
+  await a.until((m) => m.type === 'system');
+  a.q.close();
+  const first = agyCleanups.get(home)!;
+  let ended = 0;
+  const now = first.now;
+  first.now = () => (ended++, now());
+  run({ env }).q.close(); // waits for the first one's clean-up: no process yet
+  assert.notEqual(agyCleanups.get(home), first);
+  agyCleanups.get(home)!.now();
+  assert.equal(ended, 1);
+  await cleaned();
 });

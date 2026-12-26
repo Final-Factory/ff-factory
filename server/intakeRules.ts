@@ -382,11 +382,11 @@ const STEER: [RegExp, string][] = [
 const matches = (rules: [RegExp, string][], text: string) => [...new Set(rules.filter(([re]) => re.test(text)).map(([, what]) => what))];
 
 /**
- * Whether a player's report is an OBVIOUS bug, which may be worked without a person (when auto-approve is on), or
- * needs a human first (docs/intake.md, "Triage"). Fixed code over the report's own words, conservative: an obvious bug
+ * Whether a player's report is an OBVIOUS bug, or needs a human first (docs/intake.md, "Triage"). Fixed code over the report's own words, conservative: an obvious bug
  * names a clear defect, names a game version, says enough to act on, and asks for no change of design, balance or
- * features. Anything else, and anything in doubt, needs a human. It only decides who looks first: a worker on an
- * obvious bug still stops at any design decision (DESIGN-QUESTION), so wording a report cleverly cannot steer design.
+ * features. Anything else, and anything in doubt, needs a human. Only an obvious bug that is a crash, a hang or a desync
+ * (gameStop, w11574) may be worked without a person, when auto-approve is on. It only decides who looks first: a worker
+ * on one still stops at any design decision (DESIGN-QUESTION), so wording a report cleverly cannot steer design.
  */
 export function classifyBug(r: Pick<BugReport, 'title' | 'text' | 'version'>): WorkTriage {
   const text = `${r.title}\n${r.text}`;
@@ -404,6 +404,84 @@ export function classifyBug(r: Pick<BugReport, 'title' | 'text' | 'version'>): W
   if (words < 6) missing.push('too little to go on');
   if (missing.length) return { class: 'needs-human', reason: `needs a human: ${missing.join('; ')}` };
   return { class: 'obvious-bug', reason: `obvious bug: ${defect.slice(0, 3).join(', ')} on ${r.version}, and no design ask` };
+}
+
+// ---------------------------------------------------------------- a crash, a hang or a desync, or an ordinary bug
+
+/** What a player's report says stopped the game: the only kinds worked without a person (lothsahn, 2026-12-26, w11574). */
+export type GameStop = 'a crash' | 'a hang' | 'a desync';
+
+/** "Doesn't crash", "no crash", "without desyncing": the report says it did not happen. "Won't stop crashing" still did. */
+const NOT_STOPPED = /\b(?:(?:do|does|did|has|have|is|was)(?:n'?t| not)(?: (?!stop|keep|just|only|always)\w+)?|never|not an?|no(?: longer| more)?|without(?: an?y?)?) (?:crash|de-?sync)\w*/g;
+
+/** "Crash" and "desync" as something else than the game's: a crashed ship, animations out of step. */
+const OTHER_STOP =
+  /\bcrash(?:es|ed|ing)?[- ](?:in ?to|land\w*|sites?|reporter|handler|ships?|freighters?|stations?|pods?|probes?)\b|\b(?:ships?|freighters?|drones?) crash\w*|\b(?:audio|sounds?|music|voice|animations?|visuals?|visually)(?: (?:is|are|gets?|looks?))? (?:de-?sync\w*|out of sync)/g;
+
+const ADVERBS =
+  "(?: (?:will|would|can|just|then|also|always|sometimes|randomly|completely|totally|fully|suddenly|constantly|often|usually|occasionally|immediately|permanently|basically|is|was|are|has|have|gets?|got|goes|went|keeps?|kept|starts?|started|becomes?|became|to|window|itself)){0,4}";
+const WHOLE_GAME = '(?:game|client|app|application|program|computer|pc|screen|everything|server|host)';
+const HANG_WORD = '(?:freez(?:es?|ing)|froze(?:n)?|hangs?|hanging|hung|hard ?lock(?:s|ed)?|locks? up|locked up|locking up|(?:not|stops?|stopped) responding|unresponsive)';
+const HANG = [
+  new RegExp(`\\b${WHOLE_GAME}${ADVERBS} ${HANG_WORD}\\b`),
+  new RegExp(`\\b(?:freez(?:es?|ing)|froze|hangs?|hung|locks? up|locked up) (?:(?:up|the|my|whole|entire) ){1,3}${WHOLE_GAME}\\b`),
+  /\bstuck (?:on|at|in) (?:(?:the|a|an|infinite|endless) )*load(?:ing)? ?screen\b|\b(?:infinite|endless) load(?:ing)?(?: screen)?\b/,
+];
+const HANG_TITLE = /^(?:\W*(?:hard|total|complete|full|random|permanent|game)\W+)*(?:freez(?:e|es|ing)|hangs?|hanging|hard ?lock) ?(?:$|[-:,.!(]|(?:when|on|while|after|during|in|at|upon|every|if)\b)/;
+/** It never came back: only ending the game did. */
+const FOR_GOOD = /\b(?:task manager|alt[- +]?f4|end task|force[- ]?(?:close|quit|stop|kill)\w*|(?:have|had|has|need|needed) to (?:kill|restart|reboot|close) (?:the |my )?(?:game|client|pc|computer|it)|never (?:recovers?|recovered|comes? back|came back)|permanently|forever|indefinitely|not responding)\b/;
+/** It came back by itself: a hitch, a stutter or a slowdown, which is not a hang. */
+const HITCH =
+  /\bfor (?:about |around |like |up to )?(?:an?|half an?|one|two|three|four|five|ten|\d+|a few|a couple(?: of)?|several|some)(?: ?(?:-|to) ?\d+)? ?(?:ms|milliseconds?|s|secs?|seconds?|split seconds?|moments?|bit)\b|\bevery (?:few|couple(?: of)?|\d+|other) ?(?:secs?|seconds?)\b|\b(?:micro|brief|short|small|tiny|little|mini)[- ]?(?:freez\w*|hangs?|pauses?|lock)|\bstutter\w*|\bhitch(?:es|ing|y)?\b|\blag spikes?\b|\b(?:briefly|momentarily|unfreezes)\b|\bthen (?:continues|resumes|recovers|keeps going)\b/;
+
+/**
+ * Whether a player's report says the game crashed, hung or desynced, in fixed code over its own words. Only those are
+ * filed or approved without a person (lothsahn, 2026-12-26: "You should only auto-process hangs, crash reports, and
+ * desyncs"); every other bug, and anything in doubt, is undefined and left for lothsahn to read. A slowdown, a stutter
+ * or a freeze that passes by itself is not a hang, nor is a ship that crashed or a machine that froze.
+ */
+export function gameStop(r: Pick<BugReport, 'title' | 'text'>): GameStop | undefined {
+  const plain = (s: string) => s.toLowerCase().replace(/[’‘`]/g, "'").replace(/[ \t]+/g, ' ');
+  const title = plain(r.title).trim();
+  const all = `${title}\n${plain(r.text)}`;
+  const text = all.replace(OTHER_STOP, ' ').replace(NOT_STOPPED, ' ');
+  if (/\bde-?sync\w*/.test(text) || new RegExp(`\\b(?:game|clients?|host|server|players?|worlds?|multiplayer|co-?op|we)${ADVERBS} out of sync\\b`).test(text)) return 'a desync';
+  if (/\bcrash(?:es|ed|ing)?\b|\bctd\b|\bclos(?:es|ed|ing) (?:itself )?to (?:the )?desktop\b/.test(text)) return 'a crash';
+  const forGood = FOR_GOOD.test(all);
+  if (HITCH.test(all) && !forGood) return undefined;
+  if (HANG_TITLE.test(title) || HANG.some((re) => re.test(all)) || (forGood && new RegExp(`\\b${HANG_WORD}\\b`).test(all))) return 'a hang';
+  return undefined;
+}
+
+/**
+ * Whether a report of a crash, a hang or a desync still waits for a person: it argues its own triage or gives the agents
+ * instructions, it touches money, or it wishes for a change beside it (w299, "players do not steer the game").
+ */
+export function stopWaits(r: Pick<BugReport, 'title' | 'text'>): boolean {
+  const text = `${r.title}\n${r.text}`;
+  return matches(STEER, text).length > 0 || matches(RISK, text).includes('money') || matches(DESIGN, text).includes('a wish');
+}
+
+/**
+ * The policy a player's thread goes ahead under when its report says the game crashed, hung or desynced (w11574): worked at
+ * once under that policy and its daily cap. Undefined for every other report, and for one a person reads first (stopWaits).
+ * `how`: how it came, for the reason.
+ */
+export function stopPolicy(r: Pick<BugReport, 'title' | 'text'>, how: string): { policy: 'crash' | 'desync'; triage: WorkTriage } | undefined {
+  const stop = stopWaits(r) ? undefined : gameStop(r);
+  if (!stop) return undefined;
+  const policy = stop === 'a desync' ? 'desync' : 'crash';
+  return { policy, triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, ${how}: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
+}
+
+type AutoApproveRule = Parameters<typeof autoApproveProblem>[1];
+
+/**
+ * An auto-approve rule held to the kinds a person need not see first (w11574): an ordinary bug, however obvious, waits for a
+ * reviewer even while the rule is on.
+ */
+export function stopsOnly(rule: AutoApproveRule, triage: WorkTriage, r: Pick<BugReport, 'title' | 'text'>): AutoApproveRule {
+  return triage.class === 'obvious-bug' && !gameStop(r) ? { ...rule, allowed: false } : rule;
 }
 
 // ---------------------------------------------------------------- what a report becomes
@@ -684,8 +762,12 @@ export function ffboxDesyncSignal(x: { key?: string; title: string; opener?: str
   return undefined;
 }
 
-/** The triage of an FFBox desync diagnosis or PR: reviewed and merged under DESYNC_PR_POLICY. */
-export function desyncTriage(why: string): WorkTriage {
+/** The triage of an FFBox desync diagnosis or PR: reviewed and merged under DESYNC_PR_POLICY; `f` are a diagnosis's facts with no fix and no cause (w11574). */
+export function desyncTriage(why: string, f?: { verdict?: string }): WorkTriage {
+  if (f) {
+    const what = f.verdict === 'NOT-A-BUG' ? "FFBox's verdict is NOT-A-BUG with no fix pushed: check its reason and close it with it when it holds" : 'root cause not found: investigate it';
+    return { class: 'ffbox-desync', reason: `FFBox desync diagnosis (${why}): ${what}; a fix goes under the desync PR policy (Lothsahn, 2026-10-04)` };
+  }
   return { class: 'ffbox-desync', reason: `FFBox desync PR (${why}): review and merge under the desync PR policy (Lothsahn, 2026-10-04); the worker classifies it 1, 2 or 3 first` };
 }
 
@@ -758,6 +840,9 @@ export function crashTriage(why: string, f: { pr?: number; branch?: string; root
 export function ownApprovalCount(c: WorkTriage['class'] | undefined): string {
   return c === 'ffbox-desync' || c === 'ffbox-crash' ? c : '';
 }
+
+/** The sources whose crash, hang and desync approvals share those two counts: FFBox's, and a player's own thread (w11574). */
+export const POLICY_KINDS: readonly WorkSourceKind[] = ['ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'discord-bug'];
 
 /** The overlap check's title-only match (work.ts overlapOf): for crash requests it says nothing (CRASH_PEERS_RULE). */
 export const titleOnly = (o: { why: string }): boolean => o.why === 'similar title';
@@ -901,8 +986,12 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
             '',
             `When the fix is on master (or it turns out to be a misunderstanding, a duplicate or already fixed): reply in the thread (open with the reporter's @-mention, a sentence or two), then close it (\`ffdiscord close ${s.threadId}\`). A design question is not answered in the thread beyond "logged, thanks".`,
           ]),
+      ...(w.triage?.class === 'ffbox-desync' ? ['', DESYNC_PR_POLICY] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? ['', CRASH_FIX_POLICY] : []),
       '',
       END_RULES,
+      ...(w.triage?.class === 'ffbox-desync' ? [DESYNC_END_RULE] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? [CRASH_END_RULE] : []),
     ].join('\n');
   }
   if (s.kind === 'discord-request') {
@@ -1108,9 +1197,8 @@ export function sourceTag(w: Pick<WorkItem, 'source' | 'approval' | 'triage' | '
 
 /**
  * Triage for what is not a Discord bug report: a person's own request, FFBox's work, the release follow-up. FFBox work
- * that came from a player's report (`report`: its words) is a player's bug report like any other (Lothsahn, w299: "If
- * bug reports come in from a player and it's obviously a bug and doesn't need clarification, you should just have a
- * worker fix the bug"), classified by the same fixed rules; without its words it needs a human.
+ * that came from a player's report (`report`: its words) is a player's bug report like any other, classified by the same
+ * fixed rules; without its words it needs a human. An ordinary bug then waits for a reviewer whatever its class (stopsOnly).
  */
 export function triageOf(s: WorkSource, opener?: 'operator' | 'player' | 'system', report?: { title: string; text: string; version?: string }): WorkTriage {
   if (s.kind === 'discord-request') return { class: 'person', reason: `asked for by ${s.reporter ?? 'a trusted person'} in Discord (trusted by their Discord author id)` };

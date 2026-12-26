@@ -45,7 +45,7 @@ test('publish_review from a machine: chunked over HTTP, lands in its topic on th
   fs.writeFileSync(path.join(work, 'Temp', 'w283', 'attack.mp4'), clip);
   fs.writeFileSync(path.join(work, 'shot.PNG'), still);
   const text = await publishFromMachine(url, 'tok-ld', work, { topic: 'w283 enemy attacks', files: ['Temp/w283/attack.mp4', path.join(work, 'shot.PNG')], note: 'the signal cloud' }, async (a) =>
-    JSON.stringify({ ...store.plan('lothdesktop', a as { topic: unknown; files: unknown }), host: 'BEAST' }),
+    JSON.stringify({ ...await store.plan('lothdesktop', a as { topic: unknown; files: unknown }), host: 'BEAST' }),
   );
   const topic = path.join(root, 'w283-enemy-attacks');
   assert.equal(sha(fs.readFileSync(path.join(topic, 'attack.mp4'))), sha(clip));
@@ -64,7 +64,7 @@ test('publish_review: a name already in the topic gets "-2"; nothing is overwrit
   fs.writeFileSync(path.join(root, 'other', 'shot.png'), 'someone else');
   const publish = async (bytes: Buffer) => {
     fs.writeFileSync(path.join(work, 'shot.png'), bytes);
-    return publishFromMachine(url, 'tok-ld', work, { topic: 'w309', files: ['shot.png'] }, async (a) => JSON.stringify({ ...store.plan('lothdesktop', a as { topic: unknown; files: unknown }), host: 'BEAST' }));
+    return publishFromMachine(url, 'tok-ld', work, { topic: 'w309', files: ['shot.png'] }, async (a) => JSON.stringify({ ...await store.plan('lothdesktop', a as { topic: unknown; files: unknown }), host: 'BEAST' }));
   };
   const first = randomBytes(1000);
   const second = randomBytes(1000);
@@ -77,8 +77,8 @@ test('publish_review: a name already in the topic gets "-2"; nothing is overwrit
   // The same on this host (a copy), and for notes.
   const local = await store.publishLocal({ topic: 'w309', files: [path.join(work, 'shot.png')] });
   assert.equal(local.files[0].path, path.join(root, 'w309', 'shot-3.png'));
-  assert.equal(path.basename(store.writeNote('w309', 'x', 'a', [])), 'note.md');
-  assert.equal(path.basename(store.writeNote('w309', 'x', 'b', [])), 'note-2.md');
+  assert.equal(path.basename(await store.writeNote('w309', 'x', 'a', [])), 'note.md');
+  assert.equal(path.basename(await store.writeNote('w309', 'x', 'b', [])), 'note-2.md');
   assert.equal(nthName('clip.tar.zip', 3), 'clip.tar-3.zip');
 });
 
@@ -99,32 +99,32 @@ test('publish_review: path traversal in topics and names stays inside the review
   assert.ok(!fs.existsSync(path.join(dir, 'escape')));
   // Upload ids are checked before any path is made of them, and only their machine may use one.
   const url = await portal(t, store);
-  const plan = store.plan('lothdesktop', { topic: 'w309', files: [{ name: 'a.png', size: 3, sha256: sha(Buffer.from('png')) }] });
+  const plan = await store.plan('lothdesktop', { topic: 'w309', files: [{ name: 'a.png', size: 3, sha256: sha(Buffer.from('png')) }] });
   const id = plan.uploads[0].uploadId;
   assert.equal((await fetch(`${url}/machine/review/${id}`, { headers: { authorization: 'Bearer tok-m3' } })).status, 404, "another machine's upload");
   assert.equal((await fetch(`${url}/machine/review/${id}`)).status, 401, 'no token');
   assert.equal((await fetch(`${url}/machine/review/rv_..%2F..%2Fx`)).status, 404, 'not an upload id');
-  assert.throws(() => store.status('lothdesktop', '../../x'), /no such upload/);
+  await assert.rejects(() => store.status('lothdesktop', '../../x'), /no such upload/);
 });
 
 test('publish_review: the per-file, per-call and file-count caps hold; a chunk past the announced size or a bad hash is refused', async (t) => {
   const { root, work, store } = setup(t, { maxFileMB: 1, maxCallMB: 1.5, maxFiles: 3 });
   const MB = 1024 * 1024;
   const f = (name: string, size: number) => ({ name, size, sha256: 'a'.repeat(64) });
-  assert.throws(() => store.plan('ld', { topic: 'x', files: [f('big.mp4', MB + 1)] }), (e: ReviewError) => e.status === 413 && /limit per file is 1\.0 MB/.test(e.message));
-  assert.throws(() => store.plan('ld', { topic: 'x', files: [f('a.mp4', MB), f('b.mp4', MB)] }), (e: ReviewError) => e.status === 413 && /review\.maxCallMB/.test(e.message));
-  assert.throws(() => store.plan('ld', { topic: 'x', files: [f('a.png', 1), f('b.png', 1), f('c.png', 1), f('d.png', 1)] }), (e: ReviewError) => e.status === 413 && /limit is 3/.test(e.message));
-  assert.throws(() => store.plan('ld', { topic: 'x', files: [f('a.png', 0)] }), (e: ReviewError) => e.status === 400);
-  assert.throws(() => store.plan('ld', { topic: 'x', files: [{ name: 'a.png', size: 1, sha256: 'nope' }] }), /sha256/);
+  await assert.rejects(() => store.plan('ld', { topic: 'x', files: [f('big.mp4', MB + 1)] }), (e: ReviewError) => e.status === 413 && /limit per file is 1\.0 MB/.test(e.message));
+  await assert.rejects(() => store.plan('ld', { topic: 'x', files: [f('a.mp4', MB), f('b.mp4', MB)] }), (e: ReviewError) => e.status === 413 && /review\.maxCallMB/.test(e.message));
+  await assert.rejects(() => store.plan('ld', { topic: 'x', files: [f('a.png', 1), f('b.png', 1), f('c.png', 1), f('d.png', 1)] }), (e: ReviewError) => e.status === 413 && /limit is 3/.test(e.message));
+  await assert.rejects(() => store.plan('ld', { topic: 'x', files: [f('a.png', 0)] }), (e: ReviewError) => e.status === 400);
+  await assert.rejects(() => store.plan('ld', { topic: 'x', files: [{ name: 'a.png', size: 1, sha256: 'nope' }] }), /sha256/);
   fs.writeFileSync(path.join(work, 'big.mp4'), Buffer.alloc(MB + 1));
   await assert.rejects(store.publishLocal({ topic: 'x', files: [path.join(work, 'big.mp4')] }), /limit per file/);
   // The daemon is refused before anything is sent.
-  await assert.rejects(publishFromMachine('http://127.0.0.1:9', 't', work, { topic: 'x', files: ['big.mp4'] }, async (a) => JSON.stringify(store.plan('ld', a as { topic: unknown; files: unknown }))), /limit per file/);
+  await assert.rejects(publishFromMachine('http://127.0.0.1:9', 't', work, { topic: 'x', files: ['big.mp4'] }, async (a) => JSON.stringify(await store.plan('ld', a as { topic: unknown; files: unknown }))), /limit per file/);
   // A chunk that would go past the announced size is cut back; a wrong offset says where to resume.
   const body = Buffer.from('12345');
-  const [u] = store.plan('ld', { topic: 'x', files: [{ name: 'a.txt', size: 5, sha256: sha(body) }] }).uploads;
+  const [u] = (await store.plan('ld', { topic: 'x', files: [{ name: 'a.txt', size: 5, sha256: sha(body) }] })).uploads;
   await assert.rejects(store.append('ld', u.uploadId, 0, [Buffer.from('1234567')]), (e: ReviewError) => e.status === 413 && e.received === 0);
-  assert.equal(store.status('ld', u.uploadId).received, 0);
+  assert.equal((await store.status('ld', u.uploadId)).received, 0);
   // w10825: refusing a chunk closes only its own file. One opened while the body ends got the same number, and was closed.
   let other = -1;
   const tooLong = async function* () {
@@ -141,7 +141,7 @@ test('publish_review: the per-file, per-call and file-count caps hold; a chunk p
   await assert.rejects(store.append('ld', u.uploadId, 0, [Buffer.from('45')]), (e: ReviewError) => e.status === 409 && e.received === 3);
   assert.equal((await store.append('ld', u.uploadId, 3, [Buffer.from('45')])).path, path.join(root, 'x', 'a.txt'));
   // Damaged on the way: refused, nothing placed.
-  const [v] = store.plan('ld', { topic: 'x', files: [{ name: 'b.txt', size: 5, sha256: sha(body) }] }).uploads;
+  const [v] = (await store.plan('ld', { topic: 'x', files: [{ name: 'b.txt', size: 5, sha256: sha(body) }] })).uploads;
   await assert.rejects(store.append('ld', v.uploadId, 0, [Buffer.from('54321')]), (e: ReviewError) => e.status === 422);
   assert.ok(!fs.existsSync(path.join(root, 'x', 'b.txt')));
 });

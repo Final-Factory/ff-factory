@@ -18,6 +18,9 @@
 // The machine credential (the `ffm_<id>_…` token the portal issued for this machine) is read from stdin, kept only in
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
+import type { ChildRecord } from '../../machine/childDaemons.ts';
+import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
+import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
@@ -36,7 +39,7 @@ import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitF
 import * as win from '../../server/machineDeployWin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSettings } from '../../shared/types.ts';
 import { slotsPointer } from '../../machine/unitySlots.ts';
-import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, ffuServerExes, FFU_SLOTS_DIR, readSlotsOrNone } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
@@ -51,7 +54,7 @@ import { ensureAgentRust } from '../../server/agentRust.ts';
 import { ensureAgentSccache, sccacheCacheDir } from '../../server/agentSccache.ts';
 import { ensureAgentAgy, ensureAgentGh, ensureAgentGitleaks, ensureAgentShellcheck, ensureAgentUv } from '../../server/agentUvGh.ts';
 import { ensureAgentPython } from '../../server/agentPython.ts';
-import { gitFence, gitFenceEnv, isGit, NO_GIT_REWRITES, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
+import { type Fenced, gitFence, gitFenceEnv, gitStart, isGit, NO_GIT_REWRITES, REFUSED_EXIT, refusedStderr } from '../../server/safeGit.ts';
 import { NOT_FROM_HUB, cellRefusalNote } from '../../server/machineProtocol.ts';
 import { daemonNodePinLine, featureFlags } from '../../shared/machineBaseline.ts';
 import { HEAL, healFlag, healKeep, healPortalToStandard, healToStandard, healTurnsConfigOn, machineStandardMode, withKeep, standardGaps, standardLine, type HealResult, type MachineStandardMode } from '../../shared/machineStandard.ts';
@@ -494,10 +497,11 @@ interface Ran {
 /** Run a program, its output captured; `live` streams its stderr (git's own progress) instead. */
 export async function exec(cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; live?: boolean; timeoutMs?: number; onLine?: (line: string) => void } = {}): Promise<Ran> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
+  const f: Pick<Fenced, 'args' | 'env' | 'refused' | 'launch'> = isGit(cmd) ? await gitFence(args, { cwd: o.cwd, env: o.env }) : { args, env: o.env ?? process.env };
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
   return new Promise((resolve) => {
-    const child = spawn(cmd, f.args, { cwd: o.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', o.live ? 'inherit' : 'pipe'] });
+    const g = isGit(cmd) ? gitStart(f, f.args, cmd) : { cmd, args: f.args };
+    const child = spawn(g.cmd, g.args, { cwd: o.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', o.live ? 'inherit' : 'pipe'] });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -916,8 +920,9 @@ export function daemonJson(o: InstallOptions, l: Layout, id: string, claude: str
     ...(o.unitySlotsDir ? { unitySlotsDir: o.unitySlotsDir } : {}),
     ...(o.unityEditorRoot ? { unityEditorRoot: o.unityEditorRoot } : {}),
     ...(o.unityPath ? { unityPath: o.unityPath } : {}),
-    // A test install beside a computer's real one (--no-cleanup, w1596): it cleans nothing, ends no process (the leftover
-    // reaper reads every process here and the shared player slots) and starts no tray.
+    // A test install beside a computer's real one (--no-cleanup, w1596): it cleans nothing, runs no leftover reaper
+    // (which reads every process here and the shared player slots) and starts no tray. The git programs its own daemon left behind it
+    // does end (machine/abandonedGit.ts, w11147): the 23.5 GB of them on BEAST were such an install's.
     ...(o.noCleanup ? { cleanup: { everyMinutes: 0, softFreeGB: 0 }, leftovers: false, tray: false } : {}),
     ...(o.env ? { env: { ...(carried.env && typeof carried.env === 'object' ? (carried.env as Record<string, string>) : {}), ...o.env } } : {}),
     sandboxes,
@@ -2071,8 +2076,60 @@ interface ReinstallCarry {
  * instead of importing for an hour), deletes the old drive and its tasks, puts the clone, the nightly lab, tmp and scratch
  * aside in <root>\.reinstall, and deletes everything else of the old install. Everything it deletes is inside the root.
  */
+/**
+ * w11563: the projects whose own daemon this install runs (machine/childDaemons.ts): this portal knows none of their workers, and a stop
+ * of the install ends them all. Exported for tests.
+ */
+export function otherPortals(daemonDir: string): string[] {
+  const file = path.join(daemonDir, 'children.json');
+  try {
+    return (JSON.parse(fs.readFileSync(file, 'utf8')) as ChildRecord[]).map((r) => r.project);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? [] : [`${file} could not be read: ${(e as Error).message}`];
+  }
+}
+
+/**
+ * w11563: the sandboxes, light folders and ffu slots that hold something of a worker this portal has no record of, its project gone from
+ * this computer or not. What cannot be read counts. Exported for tests.
+ */
+export function strangersLeft(root: string, sandboxes: string, daemonDir: string): string[] {
+  let known: string[] = [];
+  try {
+    const facts = JSON.parse(fs.readFileSync(path.join(daemonDir, 'cleanup-facts.json'), 'utf8')) as Pick<CleanupFacts, 'known' | 'lastKnown'>;
+    known = [...(facts.known ?? []), ...(facts.lastKnown?.ids ?? [])];
+  } catch {}
+  const mine = new Set([UNRECORDED, ...known].map((w) => w.toLowerCase()));
+  const strange = (w: string) => !mine.has(w.toLowerCase());
+  const inside = (dir: string) => {
+    try {
+      return fs.readdirSync(dir);
+    } catch (e) {
+      return ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') ? [] : undefined;
+    }
+  };
+  const folders = [sandboxes, path.join(sandboxes, 'agent-work')].flatMap((dir) =>
+    (inside(dir) ?? []).flatMap((n) => {
+      const at = path.join(dir, n);
+      const theirs = n.startsWith('.') || inside(at)?.length === 0 ? [] : (workersNoted(at) ?? []).filter(strange);
+      if (!inside(path.join(dir, '.ff-workers', n))) return [`${at} (who used it could not be read)`];
+      return theirs.length ? [`${at} (worker ${theirs.join(', ')})`] : [];
+    }),
+  );
+  try {
+    const { slots, rescues = [] } = readSlotsOrNone(root);
+    return [
+      ...folders,
+      ...slots.flatMap((s) => [s.holder ?? s.freedFrom].flatMap((w) => (w && strange(w) ? [`ffu ${s.id} (worker ${w})`] : []))),
+      ...rescues.flatMap((r) => ((!r.pushed || r.leftOut?.some((f) => !f.build)) && strange(r.holder) ? [`branch ${r.branch} in ${path.join(root, FFU_SLOTS_DIR, 'repo')}, not all of it on a remote (worker ${r.holder})`] : [])),
+    ];
+  } catch (e) {
+    return [...folders, `the ffu slots (slots.json could not be read: ${(e as Error).message})`];
+  }
+}
+
 /** What stops a reinstall (nothing changes then), and whether the Library seed fits beside the new drive meanwhile. Exported for tests. */
-export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] }; leftover?: string[]; underDaemon?: boolean }): { problems: string[]; keepSeed: boolean } {
+export function reinstallProblems(i: { root: string; windows: boolean; elevated: boolean; manifest?: Manifest; agents?: { id: string; sandbox?: string; midTurn?: boolean }[]; processes: string[]; risks: SandboxRisk[]; seedBytes: number; freeBytes: number; home?: { path: string; entries: string[] }; leftover?: string[]; underDaemon?: boolean; others?: string[]; strangers?: string[] }): { problems: string[]; keepSeed: boolean } {
   const problems: string[] = [];
   if (i.home && i.home.entries.length) problems.push(`${i.home.path}, where the drive, the daemon and the credential go, already holds ${i.home.entries.slice(0, 5).join(', ')}: give an empty or new folder`);
   // w6919: a Mac or Linux install is made again in place (reinstallPosix.ts); only Windows' Dev Drive needs an elevated session.
@@ -2081,6 +2138,8 @@ export function reinstallProblems(i: { root: string; windows: boolean; elevated:
   if (i.windows && i.manifest?.devDrive?.rootOnDrive) problems.push(`${i.root}'s root is on its Dev Drive already`);
   if (!i.agents) problems.push('the portal could not be asked which agents run here: it must say none do');
   else if (i.agents.length) problems.push(`${i.agents.length} agent(s) run here: ${i.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}; let them finish their turns`);
+  if (i.others?.length) problems.push(`workers of another portal run on this install (${i.others.join(', ')}), and a reinstall would end them: take the project off this computer first`);
+  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them; for an ffu slot or branch, push it, then take its entry out of ffu-sandboxes/slots.json. If the workers are this portal's own, let the daemon connect once first; where it cannot, and nothing there is worth keeping, delete the folder's notes in .ff-workers beside it`);
   if (i.processes.length) problems.push(`${i.processes.length} process(es) use the install or its drive (Unity, a player, a build, the nightly lab?): ${i.processes.slice(0, 6).join('; ')}`);
   if (i.underDaemon) problems.push("this runs under the install's own daemon (an agent's shell or the daemon's update link), which the reinstall stops: run it over ssh or from a terminal");
   for (const l of i.leftover ?? []) problems.push(`${l} holds an earlier reinstall's old install, which never finished or went back: look at it (move it back or delete it) first`);
@@ -2101,7 +2160,7 @@ async function reinstallPrepare(o: InstallOptions, l: Layout): Promise<Reinstall
   const seedLib = oldDrive ? path.join(oldDrive.seed, 'Library') : path.join(l.seed, 'Library');
   const seedBytes = fs.existsSync(seedLib) ? bytesUnder(seedLib, SEED_REBUILT) : 0;
   const home = o.driveHome && path.resolve(o.driveHome) !== path.resolve(l.root) ? { path: path.resolve(o.driveHome), entries: fs.existsSync(o.driveHome) ? fs.readdirSync(o.driveHome) : [] } : undefined;
-  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
+  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -3946,7 +4005,7 @@ async function reinstallInPlace(l: Layout, m: Manifest, config: Record<string, u
   const procs = processesNaming(ps.stdout, [l.root], process.pid, isDaemon);
   const underDaemon = ancestorsRun(ps.stdout, process.pid, isDaemon);
   const risks = await sandboxRisks(l.sandboxes);
-  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
+  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -5333,7 +5392,13 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
     for (const c of r.unpushed) say(`- unpushed commit ${c}`);
     if (r.dirty.length) say(`- ${r.dirty.length} uncommitted file(s): ${r.dirty.slice(0, 8).join(', ')}${r.dirty.length > 8 ? ', …' : ''}`);
   }
-  if ((busy.length || risks.length) && !o.force) {
+  const others = otherPortals(l.daemon);
+  if (others.length) say(`
+Workers of another portal run on this install (${others.join(', ')}): they would be ended.`);
+  const strangers = strangersLeft(l.root, l.sandboxes, l.daemon);
+  if (strangers.length) say(`
+These folders were used by workers this portal does not know, and would be deleted: ${strangers.join('; ')}.`);
+  if ((busy.length || risks.length || others.length || strangers.length) && !o.force) {
     say('\nNot uninstalling: the work above would be lost. Push it or let the agents finish, then run this again, or pass --force to discard it.');
     process.exitCode = 3;
     return;

@@ -73,3 +73,87 @@ function isIn(ids: string[]) {
   const set = new Set(ids);
   return (s: SplitWorker) => set.has(s.id);
 }
+
+/**
+ * What the hub tells Final Factory's portal of the split, on each ledger exchange (server/peerLedger.ts): when it was, and the workers in
+ * both; `ids` left out: it cannot say who, and every worker from before `at` counts. Null: its data was never split.
+ */
+export type SplitWord = { at?: number; ids?: string[] } | null;
+
+/** More than this is not the few that served both sides but "could not be read": said as that. */
+const WORD_IDS_MAX = 300;
+
+/** The hub's word: the workers it still has that also had requests on the other side. */
+export function splitWord(at: number | undefined, split: ((s: SplitWorker) => boolean) | undefined, sessions: Iterable<SplitWorker>): SplitWord {
+  if (at === undefined || !split) return null;
+  const ids = [...sessions].filter((s) => split(s)).map((s) => s.id);
+  return { ...(Number.isFinite(at) ? { at } : {}), ...(ids.length <= WORD_IDS_MAX ? { ids } : {}) };
+}
+
+/** The hub's word as Final Factory's portal keeps it. */
+const WORD = 'h4-shared-workers.json';
+
+/**
+ * w11545: the same knowledge in Final Factory's portal, which has neither the split's marker nor its backup. Until the hub has said,
+ * every worker counts as one of both portals and every file as from before the split: nothing is judged finished on half the books.
+ */
+export class PeerSplit {
+  private word: SplitWord | undefined;
+  private ids = new Set<string>();
+  private readonly file: string;
+  private readonly log: (line: string) => void;
+
+  constructor(dataDir: string, log: (line: string) => void = console.log) {
+    this.file = path.join(dataDir, WORD);
+    this.log = log;
+    try {
+      const w = checkWord(JSON.parse(fs.readFileSync(this.file, 'utf8')));
+      if (w !== undefined) this.set(w);
+    } catch {
+      // not told yet, or not readable: everything counts until the hub's next word
+    }
+    if (!this.word) log('split workers: the hub has not said yet which workers are in both portals: every worker counts as one (w11545)');
+  }
+
+  /** The hub's word came. One id it named stays named: a worker gone from the hub's list still did what it did there. */
+  take(v: unknown): void {
+    const w = checkWord(v);
+    if (w === undefined || (w === null && this.word)) return;
+    const next: SplitWord = w && w.ids && this.word?.ids ? { ...w, ids: [...new Set([...this.word.ids, ...w.ids])].sort() } : w;
+    if (this.word !== undefined && JSON.stringify(next) === JSON.stringify(this.word)) return;
+    // Its list, once known, is not given up for "cannot say".
+    if (this.word?.ids && next && !next.ids) return;
+    this.set(next);
+    this.log(`split workers: ${next === null ? 'the hub was never split' : next.ids ? `${next.ids.length} worker(s) are in both portals` : 'the hub cannot say which workers are in both portals: every one from before the split counts'} (w11545)`);
+    try {
+      fs.writeFileSync(`${this.file}.tmp`, JSON.stringify(next), { mode: 0o600 });
+      fs.renameSync(`${this.file}.tmp`, this.file);
+    } catch (e) {
+      this.log(`split workers: ${this.file} could not be written: ${(e as Error).message}: asked again after a restart (w11545)`);
+    }
+  }
+
+  private set(w: SplitWord): void {
+    this.word = w && w.ids ? { ...w, ids: [...w.ids].sort() } : w;
+    this.ids = new Set(w?.ids ?? []);
+  }
+
+  readonly part = (s: SplitWorker): boolean => {
+    if (this.word === undefined) return true;
+    if (this.word === null) return false;
+    if (this.word.ids) return this.ids.has(s.id);
+    return !(Date.parse(s.createdAt ?? '') > (this.word.at ?? Infinity));
+  };
+
+  /** As splitTime: files from before it may be named by a request of the other portal. */
+  readonly at = (): number | undefined => (this.word === null ? undefined : (this.word?.at ?? Infinity));
+}
+
+/** A word as sent or kept; undefined: none (an older hub leaves it out). */
+function checkWord(v: unknown): SplitWord | undefined {
+  if (v === null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const { at, ids } = v as { at?: unknown; ids?: unknown };
+  if (ids !== undefined && !(Array.isArray(ids) && ids.every((x) => typeof x === 'string'))) return undefined;
+  return { ...(typeof at === 'number' && Number.isFinite(at) ? { at } : {}), ...(ids ? { ids: ids as string[] } : {}) };
+}

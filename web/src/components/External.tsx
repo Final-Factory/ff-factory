@@ -10,7 +10,7 @@ import { updaterHealth } from '../../../shared/updaterHealth';
 /** FFBox in a word or two: off, no token, offline, draining, or its free slots. */
 export function ffboxShort(p: Provider, now: number): { tone: Glance['tone']; text: string } {
   const g = providerGlance(p, now);
-  if (p.movedTo) return { tone: 'grey', text: 'moved' };
+  if (p.home) return { tone: g.tone, text: g.label.toLowerCase() };
   if (!p.enabled) return { tone: 'grey', text: 'off' };
   if (!p.tokenSet) return { tone: g.tone, text: 'no token' };
   if (!p.online) return { tone: g.tone, text: 'offline' };
@@ -52,7 +52,7 @@ export const ExternalStrip = memo(function ExternalStrip({ app, route, onNavigat
         <button
           className={`ext-cell${route.view === 'provider' && route.providerId === 'ffbox' ? ' active' : ''}`}
           onClick={() => go({ view: 'provider', providerId: 'ffbox' })}
-          title={`FFBox: ${providerGlance(f, now).label}${f.lastSeen && !f.online ? ` (seen ${fmtRelative(f.lastSeen, now)})` : ''}${f.online && updaterHealth(f.updater, now) ? `\n${updaterHealth(f.updater, now)!.line}` : ''}`}
+          title={`FFBox: ${providerGlance(f, now).label}${f.home ? ` (${providerGlance(f, now).detail})` : f.lastSeen && !f.online ? ` (seen ${fmtRelative(f.lastSeen, now)})` : ''}${f.online && updaterHealth(f.updater, now) ? `\n${updaterHealth(f.updater, now)!.line}` : ''}`}
           data-testid="external-ffbox"
         >
           <Dot tone={fs.tone} pulse={fs.tone === 'blue'} />

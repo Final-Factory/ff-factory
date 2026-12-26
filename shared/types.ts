@@ -1639,6 +1639,8 @@ export interface MachineSandbox {
    * until they are gone. Sent by daemons from w799 on; an older portal ignores it.
    */
   lingering?: { sessionId: string; pid: number; since: string }[];
+  /** w11563: why the sandbox is not free: it may hold unsaved work of a worker its portal does not know (machine/sandboxWorkers.ts). An older portal ignores it. */
+  kept?: string;
   /**
    * Its editor was closed because its Live view sat idle (w1746, docs/live-view.md "Idle editors close"): when, after how
    * many idle minutes, and the scenes saved first. It starts again at the next message to a worker there. Cleared when the
@@ -1930,8 +1932,11 @@ export interface Provider {
   tokenSet: boolean;
   /** Why no token can be checked: none set, or its hash file is missing, unreadable or damaged (never what it holds). */
   tokenProblem?: string;
-  /** FFBox's connector belongs to another portal now: the main portal after the Final Factory split. */
-  movedTo?: string;
+  /**
+   * On the main portal once FFBox is linked to a project's own portal (w11558): that project, and its state as that
+   * portal last said. unknown: it did not say, so nothing is claimed. Everything else here is then that portal's word.
+   */
+  home?: { project: string; name: string; state: 'online' | 'offline' | 'unknown' };
   /** The newest refused connection while none is up. */
   refused?: { at: string; why: string };
   online: boolean;
@@ -3701,6 +3706,11 @@ export interface WorkBlocker {
     rechecks?: number;
     /** w10234: this head is an in-flight pre-merge freshness recheck; the CI queue never cancels/re-queues it. */
     recheck?: boolean;
+    /**
+     * w11565: FF Factory asked GitHub to merge `head`, on disk before it asked. A portal that is killed before it reads the
+     * answer finds the pull request merged at its next start, and files the report as after any merge of its own.
+     */
+    merging?: { head: string; at: string };
   };
   /**
    * deploy (w2140): the portal's automatic deploy is held because CI failed on the head of its main, so this gate cannot

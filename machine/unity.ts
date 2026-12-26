@@ -9,7 +9,7 @@ import { ensureBurstPrefOn, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
 import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';
-import { DOTNET_DIR, FF_LANDLOCK, makeDotnetShm } from './writeLock.ts';
+import { DOTNET_DIR, FF_LANDLOCK, LOCK_PYTHON, makeDotnetShm } from './writeLock.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
 import { editorTempEnv } from './sharedCaches.ts';
 import type { GitPackages } from './gitPackages.ts';
@@ -350,7 +350,7 @@ export async function seedEditorHomeFenced(home: string, realHome: string, runne
   // w6358: a worker can chmod the shared home (it writes it) to fail every fenced start; the owner's rights come back first.
   fs.chmodSync(home, (fs.statSync(home).mode & 0o7777) | 0o700);
   const node = process.execArgv.filter((a) => /^--(experimental-strip-types|experimental-transform-types|disable-warning|no-warnings)/.test(a));
-  const r = await runner('python3', [FF_LANDLOCK, '--rw', home, '--', process.execPath, ...node, EDITOR_HOME_SEED, home, realHome, ...(preferHome ? [preferHome] : [])], { timeoutMs: 60_000 });
+  const r = await runner(LOCK_PYTHON, [FF_LANDLOCK, '--rw', home, '--', process.execPath, ...node, EDITOR_HOME_SEED, home, realHome, ...(preferHome ? [preferHome] : [])], { timeoutMs: 60_000 });
   const line = r.stdout.trim().split('\n').pop() ?? '';
   if (r.code !== 0 || !line.startsWith('{')) throw new Error(`seeding the editor's home failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
   return JSON.parse(line) as SeedResult & { burst?: string };
@@ -1082,7 +1082,7 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
         // The .NET runtime's IPC folder the rules grant; the agents' spawner makes it too (writeLock.ts).
         const dotnet = fence.args.find((a, i) => (fence.args[i - 1] === '--rw' || fence.args[i - 1] === '--rw-nofollow') && path.posix.basename(a) === DOTNET_DIR);
         if (dotnet) makeDotnetShm(dotnet);
-        return launch('python3', [FF_LANDLOCK, ...fence.args, '--', bin, ...args], cwd, { ...fence.env, ...env });
+        return launch(LOCK_PYTHON, [FF_LANDLOCK, ...fence.args, '--', bin, ...args], cwd, { ...fence.env, ...env });
       },
       // w5631: a client of this user already up (the Hub's or an editor's) serves a fenced editor; none, and the fenced
       // editor would start one under its moved home, unlicensed (as on macOS, w5630), so it starts unfenced.
@@ -1179,7 +1179,7 @@ export function macProcs(stdout: string): Proc[] {
 function realDepsMac(): UnityDeps {
   return {
     procs: async () => {
-      const r = await run('ps', ['-axo', 'pid=,ppid=,pgid=,command='], { timeoutMs: 15_000 });
+      const r = await run('ps', ['-axwwo', 'pid=,ppid=,pgid=,command='], { timeoutMs: 15_000 });
       // A ps cut off by its time limit still returns the lines it had: part of a list is no list (w10378), as on Windows below.
       if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
       return macProcs(r.stdout);

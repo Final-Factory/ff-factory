@@ -48,7 +48,7 @@ import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
-import { liveLostNote, movedNote, savedNote } from './placeAgain.ts';
+import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
 import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
@@ -69,6 +69,7 @@ import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh
 import { decideSshRegistration, heldText, keyFingerprint, sshChangeId, sshDeviceOf, sshHolder, sshResolve, sshUnchanged, type SshDevice, type SshEvidence } from './machineSshOwn.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
+import { drainHold, drainOf } from './machineDrain.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
 import { DiskRefusals } from './diskRefusals.ts';
@@ -82,13 +83,8 @@ const RUNNER_HOLD_REPEAT_MS = 10 * 60_000;
 const DEAD_MS = 45_000;
 /** How far back a machine's CPU use is averaged for placement (w2054): four of its daemon's 15 s reports. */
 export const CPU_WINDOW_MS = 60_000;
-/** Sessions whose last seq a daemon's connect looks up in one loop turn (w2026). */
-const ATTACH_SLICE = 200;
-/**
- * w3855: and at most this long. On 2026-11-09 the portal VM's first minute after a restart spent 5.4 s in these lookups, several
- * daemons' slices of 200 in one loop turn (they connect together), inside a 1.7 s block at 15:11:10 UTC.
- */
-const ATTACH_SLICE_MS = 25;
+/** Sessions whose last seq a daemon's connect reads at the same time, off the main thread (w2026, w3855, w11167). */
+const ATTACH_SLICE = 8;
 /** w1894: a daemon's person-play report older than this holds nothing (its stats come every 15 s). */
 export /** w4589: a guess with a margin: a daemon sends stats every few seconds and the sweep looks once a minute; older is a daemon gone quiet. */
 const BUSY_JOB_STALE_MS = 5 * 60_000;
@@ -652,7 +648,7 @@ export class RemoteSession implements SessionHandle {
 
   dispose() {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -733,6 +729,7 @@ export class MachineManager {
       Object.assign(m, { status: 'error', statusDetail: `a portal restart interrupted its deploy${m.statusDetail ? ` (at: ${m.statusDetail})` : ''}` });
       store.putMachine(m);
     }
+    for (const m of store.machines.values()) this.forgetRestored(m);
     // max_agents went with main-clone workers (w536): an old record's is dropped, and said once, after index.ts has
     // wired report.
     const dropped: string[] = [];
@@ -1273,6 +1270,8 @@ export class MachineManager {
   cellSecretsFor?: (machineId: string) => { project: string; secret: string }[];
   /** w8913 S5a: what each machine last said of a remote cell's secret (cell_secret_saved), by "<machine>/<project>". */
   readonly cellSecretSaid = new Map<string, { ok: boolean; said: string }>();
+  /** w11545: a parent daemon carried out a project_unassign (project_unassigned). Wired by index.ts on the hub. */
+  onUnassigned?: (machineId: string, project: string) => void;
   /** w8913 S3: a parent daemon's word on one of its children (project_rollout): told to the admin. Wired by index.ts. */
   childAlert?: (machineId: string, project: string, ok: boolean, why: string | undefined) => void;
   /** When linkRefusedAlert last told about each machine (once an hour per machine). */
@@ -1672,6 +1671,7 @@ export class MachineManager {
   syncRunnerHolds(only?: string, now = Date.now()) {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
+      this.syncAgentsHold(id, false, now);
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1679,6 +1679,20 @@ export class MachineManager {
       if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold on its CI runners (none, or one of agents only, w11510): they take jobs'} (w5916)`);
       this.post(id, { type: 'runner_hold', why }, false);
     }
+  }
+
+  private agentsHoldSent = new Map<string, { key: string; at: number }>();
+
+  /** w11545: tell `id`'s daemon the hold on new agents there, for the other portals' daemons under it. `again`: whatever it was last told. */
+  syncAgentsHold(id: string, again = false, now = Date.now()) {
+    if (!this.links.has(id)) return;
+    const d = drainOf(this.store.machines.get(id), now);
+    const why = d ? drainHold(d) : (this.runnerHoldFor?.(id) ?? null);
+    const key = JSON.stringify([why, d?.until]);
+    const last = this.agentsHoldSent.get(id);
+    if (!again && last?.key === key && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) return;
+    this.agentsHoldSent.set(id, { key, at: now });
+    this.post(id, { type: 'agents_hold', why, ...(d?.until ? { until: d.until } : {}) }, false);
   }
 
   /** w9551: GitHub's runner lists, read by index.ts every few minutes (server/ciRunners.ts); absent: no plan is sent. */
@@ -3614,6 +3628,11 @@ export class MachineManager {
     this.store.putSession(s.info);
   }
 
+  /** w11563: some of the worker's requests are in another portal. */
+  isSplit(info: SessionInfo): boolean {
+    return !!this.store.split?.(info);
+  }
+
   forget(s: RemoteSession) {
     this.liveRemoteIds.delete(s.info.id);
     const m = this.store.machines.get(s.info.machineId ?? '');
@@ -3646,6 +3665,7 @@ export class MachineManager {
       if (must) throw new Error(`machine ${machineId} is offline`);
       return;
     }
+    if (msg.type === 'project_assign') this.syncAgentsHold(machineId, true); // w11545: before its first agent can start
     link.ws.send(JSON.stringify(msg));
   }
 
@@ -3828,6 +3848,13 @@ export class MachineManager {
     return m.id;
   }
 
+  /** w11563: a removed session the store has again was restored: forgotten as removed, so it is not stopped once it moves to another portal. */
+  private forgetRestored(m: Machine) {
+    if (!m.removedSessions?.some((id) => this.store.sessions.has(id))) return;
+    m.removedSessions = m.removedSessions.filter((id) => !this.store.sessions.has(id));
+    this.store.putMachine(m);
+  }
+
   /** The welcome a daemon gets on connecting, and again when its hello moved its pool (w513). */
   private welcomeOf(m: Machine, sessions = m.sessionIds.filter((sid) => this.store.sessions.has(sid)).map((sid) => ({ id: sid, lastSeq: this.store.lastSeq(sid) }))) {
     // w2313: every session the machine has NOW. The daemon stops each one the welcome does not name, and attach's list is
@@ -3845,7 +3872,8 @@ export class MachineManager {
     const split = this.store.split;
     const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
     const named = new Set(sessions.map((s) => s.id));
-    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id));
+    this.forgetRestored(this.store.machines.get(m.id) ?? m);
+    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id) && !split?.({ id }));
     return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
@@ -4004,31 +4032,22 @@ export class MachineManager {
     Object.assign(m, { online: true, lastSeen: new Date().toISOString() });
     this.store.putMachine(m);
     const ids = m.sessionIds.filter((sid) => this.store.sessions.has(sid));
-    // At most ATTACH_SLICE sessions' last seqs (and ATTACH_SLICE_MS) a loop turn: a machine lists every session it ever ran, and after a start none is
-    // remembered (w2026: 738ed3ad2's first minute spent 12.8 s in this lookup, so the daemons' 8 s handshakes timed out and each
-    // machine reconnected up to 8 times before it stayed).
-    const seqs: (number | undefined)[] = [];
-    const slice = () => {
-      const until = performance.now() + ATTACH_SLICE_MS;
-      const end = Math.min(ids.length, seqs.length + ATTACH_SLICE);
-      while (seqs.length < end) {
-        seqs.push(this.store.lastSeqNow(ids[seqs.length]));
-        if (performance.now() >= until) break;
-      }
-    };
-    slice();
-    if (seqs.length === ids.length && seqs.every((n) => n !== undefined)) return this.welcome(id, ws, m, ids.map((sid, i) => ({ id: sid, lastSeq: seqs[i]! })));
-    // w2026: a compressed transcript without its tail file is unzipped off the main thread first (Store.lastSeqAsync), one at a
-    // time, and the welcome waits for it; the loop answers /api/health and the other daemons meanwhile.
+    // A machine lists every session it ever ran, and after a start no last seq is remembered (w2026: 738ed3ad2's first minute spent
+    // 12.8 s in this lookup, so the daemons' 8 s handshakes timed out and each machine reconnected up to 8 times before it stayed).
+    // So those not remembered are read off the main thread, ATTACH_SLICE at a time (a compressed transcript without its tail file is
+    // unzipped there, one at a time), and the welcome waits for them; the loop answers /api/health and the other daemons meanwhile.
+    const known = () => ids.map((sid) => ({ id: sid, lastSeq: this.store.lastSeqKnown(sid) }));
+    const all = known();
+    if (all.every((s): s is { id: string; lastSeq: number } => s.lastSeq !== undefined)) return this.welcome(id, ws, m, all);
     void (async () => {
-      while (seqs.length < ids.length) {
-        await new Promise((r) => setImmediate(r));
-        if (this.links.get(id) !== link) return;
-        slice();
-      }
-      const sessions: { id: string; lastSeq: number }[] = [];
-      for (const [i, sid] of ids.entries()) sessions.push({ id: sid, lastSeq: seqs[i] ?? (await this.store.lastSeqAsync(sid)) });
-      if (this.links.get(id) === link) this.welcome(id, ws, m, sessions);
+      const read = new Map<string, number>();
+      const left = all.filter((s) => s.lastSeq === undefined).map((s) => s.id);
+      const next = async () => {
+        for (let sid = left.shift(); sid && this.links.get(id) === link; sid = left.shift()) read.set(sid, await this.store.lastSeqAsync(sid));
+      };
+      await Promise.all(Array.from({ length: ATTACH_SLICE }, next));
+      // Those that got events meanwhile, as they are now.
+      if (this.links.get(id) === link) this.welcome(id, ws, m, known().map((s) => ({ id: s.id, lastSeq: s.lastSeq ?? read.get(s.id) ?? 0 })));
     })().catch((e) => console.warn(`machine ${id}: the welcome failed:`, (e as Error).message));
   }
 
@@ -4049,6 +4068,7 @@ export class MachineManager {
         if (c && this.links.get(id)?.ws === ws) ws.send(JSON.stringify(c satisfies ToDaemon));
       })
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
+    this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
     if (this.runnerHoldFor) {
       const why = this.runnerHoldFor(id) ?? null;
@@ -4189,6 +4209,30 @@ export class MachineManager {
     }
     this.unreportedPass(now);
     this.pushResumable();
+  }
+
+  /**
+   * w11545: this machine's game sandboxes are another project's now. A stopped worker of this portal that was to work in one
+   * (its start was refused while they changed hands) is placed on another computer when its message goes: left as it is, each
+   * delivery fails on a sandbox that is not listed, and the message is dropped after a day. One whose branch may not be
+   * whole on GitHub is left alone: a new sandbox would start that branch without its commits.
+   */
+  private sandboxesGone(m: Machine, list: DaemonSandbox[], project: string) {
+    const gone = new Map((m.sandboxes ?? []).filter((s) => !isLightId(s.id) && !list.some((x) => x.id === s.id)).map((s) => [s.id, s]));
+    if (!gone.size) return;
+    for (const s of this.store.sessions.values()) {
+      const sb = s.machineId === m.id && s.machineSandbox ? gone.get(s.machineSandbox) : undefined;
+      if (!sb || s.kind !== 'worker' || s.placeReleased || this.sessions.sessions.get(s.id)?.live) continue;
+      const branch = workerBranch(s, sb);
+      const g = sb.git;
+      const whole = neverRan(s) || (!!g && g.branch === branch && !g.dirty && !g.untracked && g.ahead === 0);
+      if (!branch || !whole) {
+        console.warn(`machine ${m.id}: worker ${s.id} was in ${sb.id}, which is project ${project}'s now; its branch ${branch ?? '(none)'} may not be whole on GitHub, so it is not placed elsewhere by itself (w11545)`);
+        continue;
+      }
+      s.placeReleased = { at: new Date().toISOString(), sandbox: sb.id, branch, why: `the game sandboxes of ${m.id} are project ${project}'s now` };
+      this.store.putSession(s);
+    }
   }
 
   private handle(sessionId: string) {
@@ -4466,6 +4510,7 @@ export class MachineManager {
       }
       case 'sandboxes': {
         if (!Array.isArray(msg.list)) return;
+        if (typeof msg.handedOver === 'string') this.sandboxesGone(m, msg.list, msg.handedOver);
         m.sandboxes = mergeSandboxes(m.sandboxes, msg.list);
         if (msg.disk) this.disks.set(id, msg.disk);
         this.noteFfuTakes(id);
@@ -4550,6 +4595,10 @@ export class MachineManager {
       case 'project_rollout':
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
+        return;
+      case 'project_unassigned':
+        // w11545: nothing of the project runs there any more: its share and its credential can go.
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.onUnassigned?.(id, msg.project);
         return;
       case 'cell_secret_saved':
         // w8913 S5a: whether the machine kept a remote cell's secret.

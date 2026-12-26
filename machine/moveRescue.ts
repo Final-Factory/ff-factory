@@ -733,7 +733,7 @@ export const PLACEMENT_KEEP_MS = 30 * 24 * 3600_000;
 /** session -> sandbox -> unix seconds of the first time it was seen there. */
 type Placements = Record<string, Record<string, number>>;
 
-function readPlacements(file: string): Placements {
+export function readPlacements(file: string): Placements {
   let v: unknown;
   try {
     v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;

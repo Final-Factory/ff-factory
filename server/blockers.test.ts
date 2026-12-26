@@ -340,7 +340,8 @@ test("w829: ghChecks reads the rollup; where GitHub refuses it, the PR state and
     assert.equal(warned.length, 1, 'said once per server, not per read');
     // Merged (w818: #1335 merged while its block held): done from the PR state alone, no runs read.
     const merged = fg([], 'MERGED');
-    assert.deepEqual(await ghChecks(ref, merged.run), { done: true, merged: true, text: `${ref} is merged` });
+    // With its head: a merge FF Factory was stopped in is told from somebody else's by it (w11565).
+    assert.deepEqual(await ghChecks(ref, merged.run), { done: true, merged: true, text: `${ref} is merged`, head: 'b29072e5bb888423364803d52718e93542b53001' });
     assert.equal(merged.calls.length, 2);
   } finally {
     console.warn = warn;

@@ -270,9 +270,10 @@ export interface InstallLeftoverSettings {
   /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
   playerCacheUntouchedHours: number;
   /**
-   * w11176: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on': it alone decides, in
-   * place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the default for callers that say nothing): those two decide
-   * and the pass lists what the shared rule would take. 'off': those two alone (daemon.json `playerCacheMode`).
+   * w11176, w11366: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on' (the daemon
+   * default everywhere except m5): it alone decides, in place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the
+   * default for callers that say nothing and on m5 under Ben's hold): those two decide and the pass lists what the shared rule
+   * would take. 'off': those two alone (daemon.json `playerCacheMode`).
    */
   playerCacheMode: 'off' | 'warn' | 'on';
   /** w11175, w11366: the small leavings (smallLeavings.ts). 'on' (the daemon default everywhere except m5): they go; 'warn' (the default for callers that say nothing and on m5 under Ben's hold): listed, nothing goes; 'off': not looked at (daemon.json `smallLeavingsMode`). */
@@ -350,8 +351,8 @@ export function runnerFirstSettings(cfg: { id?: string; runnerFirstMode?: unknow
     // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
     runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
-    // w11176: warns until the warn passes were read and reviewed; a mistyped value warns too.
-    playerCacheMode: ['off', 'on'].includes(cfg.playerCacheMode as string) ? cfg.playerCacheMode : 'warn',
+    // w11176, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
+    playerCacheMode: defaultOnExceptM5(cfg.playerCacheMode),
     // w11175, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
     smallLeavingsMode: defaultOnExceptM5(cfg.smallLeavingsMode),
   });
@@ -368,11 +369,12 @@ export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: 
 /** What `ff-leftovers` is told of playerCacheMode: 'on' only while the stale step, which runs the rule, is on itself (as workerSceneArchives). */
 export const playerCacheModeSaid = (mode: InstallLeftoverSettings['playerCacheMode'], stale: 'off' | 'dry-run' | 'on'): InstallLeftoverSettings['playerCacheMode'] => (mode === 'on' && stale !== 'on' ? 'warn' : mode);
 
-/** The daemon's start line for playerCacheMode (w11176), so a person sees a daemon.json switch took. */
-export function playerCacheModeLine(cfg: { playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+/** The daemon's start line for playerCacheMode (w11176, w11366), so a person sees a daemon.json switch took. */
+export function playerCacheModeLine(cfg: { id?: string; playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
   const v = cfg.playerCacheMode;
   const mode = runnerFirstSettings(cfg, platform).playerCacheMode;
-  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
 }
 
@@ -1770,6 +1772,8 @@ export async function planInstallLeftovers(o: {
   tempRoots: string[];
   guard: CleanupGuard;
   ctx?: StaleContext;
+  /** w11563: another portal's workers use this folder too, so scratch with no request's name may be theirs, and is listed, not taken. */
+  shared?: boolean;
   procs?: ProcLite[];
   /**
    * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
@@ -2528,7 +2532,9 @@ export async function planInstallLeftovers(o: {
             if (await runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
-            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+            if (holder && o.guard.workerTemps && !o.guard.workerTemps.known(holder)) continue;
+            const isHeld = holderUp(holder);
             const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
             if (!newest || newest > now - keepMs) continue;
             const bytes = await sizeOf(stray);
@@ -3287,10 +3293,15 @@ export async function planInstallLeftovers(o: {
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
-    if (ids.some((id) => open.has(id))) continue;
+    // w11545: nor while the ledger's word is missing, as when another daemon on this root has not given its portal's
+    if (ids.some((id) => open.has(id) || !ctx)) continue;
     const unsure = ids.filter((id) => !closedHere.has(id));
     if (unsure.length) {
       if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    if (o.shared && !ids.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, "scratch that names no request, kept: it may be the work of another portal's worker on this computer (w11563)");
       continue;
     }
     await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);

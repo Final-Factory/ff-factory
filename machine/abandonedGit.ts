@@ -5,23 +5,28 @@
  * What proves one abandoned, all of it, at two looks at least GRACE_MS apart and once more right before it is ended:
  * - it is a git that only reads from a remote (READS; never a push, gc, maintenance or fsmonitor, some of which outlive their
  *   starter on purpose);
- * - this daemon started it: its own environment holds FF_DAEMON_GIT with this daemon's install folder, which run() sets on the
+ * - this daemon started it: its own environment holds FF_DAEMON_GIT with this daemon's mark (gitMark), which run() sets on the
  *   git it starts and nothing else has, and it holds no worker's session (a worker's git is machine/leftovers.ts's, once that
  *   worker is gone: its shell may still wait for one whose parent ended);
  * - its starter is gone: no process has its parent's pid, or the one that has it started later than it did (a pid used
  *   again); a parent that is itself such a git counts as gone with it. The daemon reads only the output of the git it started
- *   itself, whose parent it is, so nothing waits on one without it.
+ *   itself, whose parent it is, so nothing waits on one without it. Had something else ended that git first, a call may still wait
+ *   for the helpers to let go of its output: that call has failed already, and ending them only lets it answer.
  * Anything that could not be read (command line, start time, environment, the parent's start time) keeps the process.
  * The end checks the start time on the open handle on Windows, so a pid used again is never hit; elsewhere it reads the
- * command line again right before the signal.
+ * command line and the start time again right before the signal.
+ *
+ * By default a daemon only logs for its first day of looks (FIRST_DAY_LOOKS), so that every computer shows what would be ended there
+ * before anything is. Looks are counted, not hours: a laptop that slept has shown nothing. The count outlives restarts.
  */
 import os from 'node:os';
 import { run } from '../server/proc.ts';
-import { LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
+import { gitMark, LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
 import { leftFiles, removeLeft } from './gitLeftFiles.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
-import type { ProcFacts } from './unityReaper.ts';
+import { inspectProcs, type ProcFacts } from './unityReaper.ts';
+import { readDaemonState, writeDaemonState } from './daemonState.ts';
 import { splitArgs } from './unitySlots.ts';
 
 /** A guess with a margin: the longest a helper of an ended git was seen to take to exit by itself is a few seconds. */
@@ -31,6 +36,9 @@ export const LOOK_EVERY_MS = 5 * 60_000;
 export const SUMMARY_EVERY_MS = 6 * 60 * 60_000;
 /** The first one, this long after the first look: daemons start again every 1 to 3 hours on a busy day, and a line only every 6 hours never came. */
 export const FIRST_SUMMARY_MS = 15 * 60_000;
+
+/** A day of looks, LOOK_EVERY_MS apart. */
+export const FIRST_DAY_LOOKS = (24 * 60 * 60_000) / LOOK_EVERY_MS;
 
 const READS = new Set(['fetch', 'fetch-pack', 'remote-http', 'remote-https', 'index-pack', 'unpack-objects', 'ls-remote', 'rev-list']);
 /** Git's own options that take the next argument as their value. */
@@ -79,8 +87,9 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
     if (!parent || (o.platform !== 'win32' && (p.ppid === 1 || USER_SYSTEMD.test(parent.cmd)))) return true;
     const born = facts.get(parent.pid)?.startedAt;
     if (typeof born !== 'number') return false;
-    // ps counts whole seconds, so only Windows' times can tell a parent's pid used again.
-    if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return true;
+    // ps counts whole seconds, so only Windows' times can tell a parent's pid used again. A clock set back makes a living git younger
+    // than its helper as well: one that carries a daemon's mark, or whose environment could not be read, may still be the parent.
+    if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return !unread.has(parent.pid) && !env.get(parent.pid)?.git;
     return own(parent) && starterGone(parent, seen);
   };
   return procs.filter((p) => own(p) && starterGone(p, new Set())).map((p) => ({ pid: p.pid, startedAt: facts.get(p.pid)!.startedAt!, sub: readingGit(p)!, cmd: p.cmd }));
@@ -89,17 +98,50 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
 /**
  * Why a daemon does not look at all, or undefined when it does. `leftovers: false` is no reason: the daemons of other projects run
  * with it (machine/childDaemons.ts, worker.ts --no-cleanup) because the leftover reaper acts on the whole computer. This finder takes only git
- * marked with its own daemon's install folder. Daemons that share one folder (fullChildConfig) both look; each keeps what the other still runs.
+ * that carries its own daemon's mark. Daemons that share one install folder have a mark each (gitMark).
  */
-export function abandonedGitNotLooked(cfg: { root?: string }): string | undefined {
-  return cfg.root ? undefined : 'this daemon has no install folder, so its git carries no mark';
+export function abandonedGitNotLooked(cfg: Parameters<typeof gitMark>[0]): string | undefined {
+  return gitMark(cfg) ? undefined : 'this daemon has no install folder, so its git carries no mark';
+}
+
+/** How many looks this daemon has made, kept across its restarts. */
+export interface LookCount {
+  read(): number;
+  write(looks: number): void;
+}
+
+/** The count in the daemon's own state folder, which no worker writes; one of its own for a daemon that shares its root. Not readable: none made. */
+export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: string }): LookCount {
+  const name = `abandoned-git-looks${cfg.sharedRoot ? `-${(cfg.project ?? 'shared').replace(/[^\w-]/g, '_')}` : ''}.json`;
+  return {
+    read: () => {
+      try {
+        const { text, old } = readDaemonState(cfg.root, name);
+        const looks: unknown = old || !text ? 0 : (JSON.parse(text) as { looks?: unknown } | null)?.looks;
+        return typeof looks === 'number' && Number.isInteger(looks) && looks > 0 ? looks : 0;
+      } catch {
+        return 0;
+      }
+    },
+    write: (looks) => writeDaemonState(cfg.root, name, `${JSON.stringify({ looks })}\n`),
+  };
+}
+
+/** What a daemon counts its first day with; 'set' only when its own environment says `end`. Without a root nothing is kept: every start is a first day. */
+export function firstDayCount(cfg: { root?: string; sharedRoot?: boolean; project?: string }, env: NodeJS.ProcessEnv = process.env): LookCount | 'set' {
+  if (env.FF_ABANDONED_GIT === 'end') return 'set';
+  return cfg.root ? lookCount({ ...cfg, root: cfg.root }) : { read: () => 0, write: () => {} };
 }
 
 export interface AbandonedGitDeps {
   platform: UnityPlatform;
+  /** This daemon's mark (gitMark). */
   root: string;
   self: number;
   mode(): AbandonedGitMode;
+  filesMode(): 'log' | 'delete';
+  /** `end` only logs until these looks are FIRST_DAY_LOOKS. 'set': somebody set the mode, so it holds from the first look. */
+  count: LookCount | 'set';
   procs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
@@ -130,6 +172,9 @@ export class AbandonedGitFinder {
   private view?: { why?: string; read: boolean };
   private looks = 0;
   private found = 0;
+  /** Looks made for the first day, those of earlier runs included. */
+  private counted?: number;
+  private countFailed = false;
   private summaryAt?: number;
   private filesAt?: number;
   private filesSaid = 'left-over files not looked for yet';
@@ -138,21 +183,41 @@ export class AbandonedGitFinder {
     this.d = d;
   }
 
+  private firstDay(): boolean {
+    if (this.d.count === 'set') return false;
+    this.counted ??= this.d.count.read();
+    return this.counted < FIRST_DAY_LOOKS;
+  }
+
+  private countLook(): void {
+    if (this.d.count === 'set' || !this.firstDay()) return;
+    this.counted!++;
+    try {
+      this.d.count.write(this.counted!);
+    } catch (e) {
+      if (!this.countFailed) this.d.log(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
+      this.countFailed = true;
+    }
+    if (!this.firstDay()) this.d.log(`abandoned git: ${this.counted} looks made, a day of them: from the next one on the setting holds: ${this.d.mode()} (w11147)`);
+  }
+
   private async pick(): Promise<AbandonedGit[]> {
     const { platform, root, self } = this.d;
     const procs = await this.d.procs();
     const gits = procs.filter((p) => readingGit(p));
     if (!gits.length) return [];
     const unread = new Set<number>();
-    const env = await this.d.envs(gits.map((p) => p.pid), unread);
-    const facts = new Map((await this.d.inspect([...new Set(gits.flatMap((p) => [p.pid, p.ppid]))].filter((p) => p > 0))).map((f) => [f.pid, f]));
+    const pids = [...new Set(gits.flatMap((p) => [p.pid, p.ppid]))].filter((p) => p > 0);
+    // The parents' too: pickAbandoned tells by it a pid used again from a parent the clock made look younger.
+    const env = await this.d.envs(pids, unread);
+    const facts = new Map((await this.d.inspect(pids)).map((f) => [f.pid, f]));
     return pickAbandoned(procs, facts, env, unread, { root, platform, self });
   }
 
   /** One look. A failed listing ends nothing and says so. */
   async tick(): Promise<void> {
-    const mode = this.d.mode();
-    if (mode === 'off' || this.busy) return;
+    const set = this.d.mode();
+    if (set === 'off' || this.busy) return;
     this.busy = true;
     try {
       if (!this.view?.read) {
@@ -162,8 +227,11 @@ export class AbandonedGitFinder {
       }
       if (this.view.why) return;
       const now = this.d.now();
+      const first = this.firstDay();
+      const mode = first ? 'log' : set;
       const all = await this.pick();
       this.looks++;
+      this.countLook();
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
@@ -171,10 +239,10 @@ export class AbandonedGitFinder {
       for (const g of all) if (!this.first.has(key(g))) this.first.set(key(g), now);
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
-      if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(mode, now);
+      if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
-        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}, w11147)`);
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${first ? `, first day: ${this.counted} of ${FIRST_DAY_LOOKS} looks` : ''}, files ${this.d.filesMode()}, w11147)`);
         this.looks = this.found = 0;
         this.summaryAt = now;
       }
@@ -186,7 +254,7 @@ export class AbandonedGitFinder {
   }
 
   /** What cut-off fetches left in the clones. Not while any git reads from a remote: the look is tried again at the next tick. */
-  private async files(mode: AbandonedGitMode, now: number): Promise<void> {
+  private async files(now: number): Promise<void> {
     const procs = await this.d.procs();
     if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && (!p.cmd || p.cmd === p.name)))) return;
     this.filesAt = now;
@@ -199,7 +267,7 @@ export class AbandonedGitFinder {
       try {
         const left = await leftFiles(clone, o);
         files += left.length;
-        const did = left.length && mode === 'end' ? await removeLeft(clone, left, o) : undefined;
+        const did = left.length && this.d.filesMode() === 'delete' ? await removeLeft(clone, left, o) : undefined;
         for (const f of left) this.d.log(`abandoned git: ${did ? did.get(f.path) : 'would be deleted'}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
       } catch (e) {
         unread++;
@@ -218,7 +286,7 @@ export class AbandonedGitFinder {
     const mb = await this.d.memory(due.map((g) => g.pid)).catch(() => new Map<number, string>());
     let did: Map<number, string> | undefined;
     if (mode === 'end') {
-      // Once more, right before: what is no longer proved abandoned stays.
+      // Once more, right before: what is no longer proved abandoned stays. The process list may be a few seconds old; starts and environments are read anew.
       const still = new Set((await this.pick()).map((g) => this.keyOf(g)));
       const sure = due.filter((g) => still.has(this.keyOf(g)));
       did = sure.length ? await this.d.end(sure) : new Map();
@@ -261,6 +329,12 @@ export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Pr
     const now = await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(g.pid))], { timeoutMs: 15_000 });
     if (words(now.stdout) !== words(g.cmd)) {
       out.set(g.pid, words(now.stdout) ? 'kept: another process has its pid now' : 'gone already, or not readable');
+      continue;
+    }
+    // ps counts whole seconds, one way or the other at each of the two reads.
+    const born = (await inspectProcs(platform, [g.pid]))[0]?.startedAt;
+    if (typeof born !== 'number' || Math.abs(born - g.startedAt) > 3_000) {
+      out.set(g.pid, 'kept: another process has its pid now, or its start could not be read');
       continue;
     }
     try {

@@ -184,6 +184,9 @@ export const SETTABLE_KEYS = [
   'intake.ffbox',
   // Who may approve or decline intake requests (docs/intake.md): login names known to identity. The owner's only.
   'intake.reviewers',
+  // The off switch of the bug-thread check's filing (w11574, docs/intake.md "Every bug thread has an owner"): false only lists
+  // the threads. Anyone may set it: what it files waits for a reviewer. Read live (bugThreadSettings, every pass).
+  'intake.bugThreads.coverage.file',
   // The nightly e2e lab (w864, docs/intake.md "The nightly run"): whether its regressions are filed, and the portal's nightly
   // schedule that starts it. Anyone may set them: they file the team's own lab work, never players' words.
   'intake.nightly.enabled',
@@ -1034,6 +1037,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'intake.ffbox':
       return checkFfboxIntake(value);
+    case 'intake.bugThreads.coverage.file': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error('intake.bugThreads.coverage.file is true or false');
+    }
     case 'intake.nightly.enabled': {
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') return false;
@@ -1425,6 +1433,10 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   }
   else if (key === 'intake.ffbox') cfg.intake = { ...cfg.intake, ffbox: v as IntakeConfig['ffbox'] };
   else if (key === 'intake.reviewers') cfg.intake = { ...cfg.intake, reviewers: v as string[] | undefined };
+  else if (key === 'intake.bugThreads.coverage.file') {
+    const bt = cfg.intake?.bugThreads;
+    cfg.intake = { ...cfg.intake, bugThreads: { ...bt, coverage: { ...bt?.coverage, file: v as boolean | undefined } } };
+  }
   else if (key === 'intake.nightly.enabled' || key === 'intake.nightly.run' || key === 'intake.nightly.review' || key === 'intake.nightly.autoApprove') {
     // Live: the intake reads its settings at every look (intakeSettings), the schedule's every minute.
     const nightly = { ...cfg.intake?.nightly };

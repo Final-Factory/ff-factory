@@ -5,12 +5,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitExecFile, isScanTimeout, NO_GIT_REWRITES } from './safeGit.ts';
+import { gitExecFile, isScanTimeout, NO_GIT_REWRITES, workersReach } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
+import { fencedFiles, safeRename, safeUnlink } from './fencedFiles.ts';
 import { PACK_MARK, namedGitDir, packUnchecked, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
@@ -135,6 +136,8 @@ export interface CleanupGuard {
    * this portal does not know is kept, and all are kept while stale output is on dry-run. Absent: neither rule (tests, scripts).
    */
   workerTemps?: WorkerTemps;
+  /** w11563: the sandboxes that may hold work of a worker this portal does not know: no rule or relaxed guard deletes anything in one. */
+  keptSandboxes?: { path: string; why: string }[];
   /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
   borrowers?: Borrowers;
   /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
@@ -331,6 +334,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if ((win ? SYSTEM_TOP_WIN : SYSTEM_TOP_POSIX).has(parts[win ? 1 : 0])) return 'a system folder';
   const worker = workerTempWhy(p, g.workerTemps);
   if (worker) return worker;
+  for (const k of g.keptSandboxes ?? []) if (within(p, k.path) || within(k.path, p)) return `${k.path}: ${k.why}`;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
   for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
@@ -380,7 +384,7 @@ const D = 24;
 export { LIBRARY_CACHES };
 
 /** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
@@ -3004,7 +3008,7 @@ const PUT_BACK_MS = 300;
  */
 export async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
   const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
-  const move = (from: string, to: string) => fs.promises.rename(from, to).then(() => true, () => false);
+  const move = (from: string, to: string) => safeRename(from, to).then(() => true, () => false);
   await fs.promises.rmdir(p).catch(() => {});
   const unmark = (dir: string) => fs.promises.rm(path.join(dir, PACK_MARK), { force: true }).catch(() => {});
   if (!(await there(p))) {
@@ -3041,7 +3045,7 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
-    await fs.promises.rename(doomed, it.path);
+    await safeRename(doomed, it.path);
     return `kept: ${busy} (put back after its rename)`;
   } catch (e) {
     // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
@@ -3075,13 +3079,14 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
         out.failed.push({ path: it.path, why: 'kept: it is no link any more' });
         return false;
       }
-      removeLink(it.path);
+      if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
+      else removeLink(it.path);
       out.removed.push({ path: it.path, bytes: 0, rule: it.rule, why: it.why });
       return true;
     }
     // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
     if (it.archiveAt !== undefined) {
-      await fs.promises.unlink(it.path);
+      await safeUnlink(it.path);
       out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
       out.bytes += bytes;
       return true;
@@ -3188,7 +3193,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
           throw new Error(used);
         }
         await removeTree(doomed);
-      } else await fs.promises.unlink(m);
+      } else await safeUnlink(m);
       bytes += size;
       await noteOurDelete(m, times);
     } catch (e) {
@@ -3424,9 +3429,10 @@ export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof stal
   };
 }
 
-/** appendCleanupLog for the daemon, on the small-file thread, one entry after the other (w11127: one append took 7.6 s). */
-export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff): void {
-  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object).catch(unkept(log, "a pass's log entry"));
+/** appendCleanupLog on the small-file thread, one entry after the other (w11127: one append took 7.6 s). `make`: a missing folder is
+ * made (the portal's, one per machine); else nothing is written there (the daemon's own folder, gone). */
+export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff, make = false): void {
+  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object, make).catch(unkept(log, "a pass's log entry"));
 }
 
 /** A pass in flight as passMarkerFile keeps it: when and why it started, the step it is in, and the steps it has done. */

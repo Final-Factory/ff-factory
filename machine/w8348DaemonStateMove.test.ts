@@ -397,7 +397,7 @@ test('load gate: a forged closed gate in the old file is not taken', () => {
 });
 
 test('clean-up: temp-old never ages the daemon\'s state files or the markers out of tmp-daemon', () => {
-  for (const n of [RUNNER_UNITS_STATE, LOAD_GATE_STATE, LOWERED_STATE, 'runner-env.json', 'runner-env', 'runner-place.json']) assert.ok(DAEMON_TEMP_KEEP.includes(n), n);
+  for (const n of [RUNNER_UNITS_STATE, LOAD_GATE_STATE, LOWERED_STATE, 'runner-env.json', 'runner-env', 'runner-place.json', 'abandoned-git-looks*.json']) assert.ok(DAEMON_TEMP_KEEP.includes(n), n);
   assert.ok(DAEMON_TEMP_KEEP.includes('*.migrated'));
   const rules = cleanupRules({ platform: 'linux', home: '/home/u', tmp: '/tmp', daemonTemp: '/home/u/ffw/tmp-daemon' }, DEFAULT_CLEANUP);
   const old = rules.find((r) => r.id === 'temp-old' && r.dir === '/home/u/ffw/tmp-daemon');

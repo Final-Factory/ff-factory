@@ -381,7 +381,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(r.root, 'app', 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0, staleOutput: { nightlyRoots: [] } });
   mm.lightLimit = () => 7;
   const server = http.createServer();
@@ -1499,7 +1499,7 @@ test('w10659: a folder being deleted keeps its id: it is listed as deleting, and
   assert.match(lf.create('agent1'), /^Made/);
 });
 
-test('w10659: a folder a program runs in is never deleted; unread, only a retire refuses', async (t) => {
+test('w10659: a folder a program runs in is never deleted; unread, a retire and a delete over what is unsaved refuse', async (t) => {
   const c = cloned(t);
   const at = (places: () => Promise<{ pid: number; cwd?: string; exe?: string }[] | undefined>) => new LightFolders({ root: () => c.root, git: c.git, places });
   for (const p of [{ pid: 7, cwd: c.repo }, { pid: 7, cwd: c.dir }, { pid: 7, exe: path.join(c.dir, 'bin', 'x') }]) {
@@ -1507,6 +1507,7 @@ test('w10659: a folder a program runs in is never deleted; unread, only a retire
     await assert.rejects(at(async () => [p]).remove('agent1'), /delete refused: 1 program/);
   }
   await assert.rejects(at(async () => undefined).remove('agent1', { retire: true }), /delete refused: the programs running/);
+  await assert.rejects(at(async () => undefined).remove('agent1', { over: true }), /delete refused: the programs running/);
   assert.ok(fs.existsSync(c.repo));
   assert.match(await at(async () => [{ pid: 8, cwd: `${c.dir}0` }, { pid: 9 }]).remove('agent1', { retire: true }), /^Deleted/, 'agent10 is another folder');
 });

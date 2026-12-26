@@ -406,3 +406,21 @@ test("w7004: the baseline's rustc and cargo lines use the daemon's decision, nev
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('rust: this.pinnedRustDecision() ?? null').length - 1, 2, 'both daemon probes pass it');
 });
+
+test("w11555: the agents' own bash is asked for its version without this daemon's tokens", async () => {
+  const kept = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret';
+  try {
+    const seen: { cmd: string; env?: NodeJS.ProcessEnv }[] = [];
+    await probeBaseline({
+      run: async (cmd: string, _a: string[], o: { env?: NodeJS.ProcessEnv }) => (seen.push({ cmd, env: o.env }), { code: 0, stdout: '1.2.3', stderr: '' }),
+      cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true,
+    } as never);
+    const bash = seen.find((s) => /bash\.exe$/.test(s.cmd));
+    assert.ok(bash?.env, seen.map((s) => s.cmd).join());
+    assert.equal(bash.env.GH_TOKEN, undefined);
+  } finally {
+    if (kept === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = kept;
+  }
+});

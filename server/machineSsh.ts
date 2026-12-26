@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileWrites } from './writeLane.ts';
 
 /**
  * The portal's ssh to its machines, set up by the worker installer (w568, docs/worker-install.md "The portal's ssh"):
@@ -193,7 +194,7 @@ export async function portalAddresses(read: () => Promise<string[]>, file: strin
   const now = await read().catch(() => [] as string[]);
   let last: string[] = [];
   try {
-    const j = JSON.parse(fs.readFileSync(file, 'utf8')) as { addrs?: unknown };
+    const j = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { addrs?: unknown };
     if (Array.isArray(j.addrs)) last = j.addrs.filter((a): a is string => typeof a === 'string');
   } catch {
     // none yet
@@ -201,9 +202,7 @@ export async function portalAddresses(read: () => Promise<string[]>, file: strin
   if (!now.length) return last;
   if (now.join(',') !== last.join(',')) {
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ addrs: now, at: new Date().toISOString() })}\n`);
-      fs.renameSync(`${file}.tmp`, file);
+      await fileWrites.writeJson(file, { addrs: now, at: new Date().toISOString() });
     } catch {
       // the answer still holds now's addresses
     }

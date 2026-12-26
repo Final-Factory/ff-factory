@@ -23,6 +23,7 @@ import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
+import { fenceThread } from './fenceGuard.ts';
 import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
@@ -71,7 +72,7 @@ const CHECKS = {
   savePassMarker: (dir: string, m: PassMarker) => void (fs.existsSync(dir) && passMarkerFile(dir).save(m)),
   clearPassMarker: (dir: string) => passMarkerFile(dir).clear(),
   saveStaleAt: (dir: string, at: number) => void (fs.existsSync(dir) && staleAtFile(dir).save(at)),
-  appendCleanupLog: (dir: string, entry: object) => void (fs.existsSync(dir) && appendCleanupLog(dir, entry)),
+  appendCleanupLog: (dir: string, entry: object, make: boolean) => void ((make || fs.existsSync(dir)) && appendCleanupLog(dir, entry)),
   madeSlotCacheDir,
   slotCacheNames,
   hasSlotMarker,
@@ -94,4 +95,4 @@ const CHECKS = {
 
 export type StartChecks = typeof CHECKS;
 
-serveChecks(CHECKS);
+serveChecks(CHECKS, fenceThread);
