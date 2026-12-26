@@ -2297,6 +2297,7 @@ export class Daemon {
         handoverHolders: () => this.handoverHolders(),
         onHandoverWait: () => this.reportSandboxes(),
         hostsRun: (appDir) => liveHosts(path.join(appDir, 'hosts')),
+        linked: () => this.linkedNow(),
         send: (msg) => this.send(msg),
         log: (line) => log(line),
       });
@@ -6306,11 +6307,18 @@ export class Daemon {
     log(fields.portalUrl === was ? `relocation settled: ${was} answered` : `relocation fell back: ${was} never answered, ${fields.portalUrl} did; it is the portal again`);
   }
 
+  /** The portal has welcomed this daemon and hears what it sends. */
+  linkedNow(): boolean {
+    return this.welcomed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
   private connect() {
     if (this.stopped) return;
     const base = dialUrl(this.cfg, this.dials++, Date.now(), RELOCATE_FALLBACK_MS.value);
     const url = base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/machine';
     this.linkBeat?.setUrl(base);
+    // w11614: the first try says it began, so a daemon that hung as it started shows whether it got here.
+    if (this.dials === 1 && !this.downSince) log(`connecting to ${url}`);
     const ws = new WebSocket(url, { headers: { authorization: `Bearer ${this.cfg.token}` }, handshakeTimeout: 8_000 });
     this.ws = ws;
     // w6792: a try that fails before its link opens, unanswered or with a 502, 503 or 504, says the portal cannot be reached.
@@ -12792,6 +12800,17 @@ if (isMainModule(import.meta.filename)) {
   d.mediumCaches();
   void d.checkUserPath();
   log(`FF Factory daemon for machine ${cfg.id}, repo ${cfg.repoPath}, portal ${cfg.portalUrl}`);
+  // w11614: m5's project daemon hung just after the line above, and nothing told whether its loop still turned or only its log
+  // thread had stopped. These go straight to the log's file, past that thread.
+  const direct = (line: string) => {
+    try {
+      fs.writeSync(1, `${new Date().toISOString()} start: ${line}\n`);
+    } catch {
+      // a full pipe or disk: only a word for the log
+    }
+  };
+  setImmediate(() => direct('the main loop turns'));
+  for (const s of [10, 60]) setTimeout(() => direct(`the main loop turns ${s} s after the start; ${d.linkedNow() ? 'linked to' : 'no link to'} the portal`), s * 1000).unref();
   const quit = () => {
     log('shutting down: agents in agent hosts run on for the next daemon; any others stop');
     d.shutdown();

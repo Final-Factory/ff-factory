@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { hostFiles, pidAlive } from '../machine/agentHost.ts';
 import { Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
@@ -563,6 +564,58 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     await r.restart();
     assert.ok(has(c.temp, 'work', 'untracked.txt') && has(h.temp, 'notes.txt'));
   });
+});
+
+// ---------------------------------------------------------------- a project daemon that hangs (w11614)
+
+computer('a project daemon left hanging by a restart', { config: { agentHosts: true } }, async (r, sub) => {
+  await r.connect(5);
+  const { pid: old } = await r.look('cell');
+  const w = await r.worker('cell', { text: '#wait 15' });
+  const said = () => r.cell.store.readTranscript(w.id).flatMap((e) => (e.kind === 'assistant' ? [e.text] : []));
+  await until('the worker mid-turn in its host', () => said().some((t) => /Working for 15 s/.test(t)), () => r.tail('cell'));
+  const host = (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir('cell'), 'hosts', w.id)).host, 'utf8')) as { pid: number }).pid;
+  const ends: string[] = [];
+  r.cell.sessions.events.on('turnEnd', (_s: unknown, text: string) => ends.push(text));
+  try {
+    await sub('the next main daemon ends it before it starts another, and leaves its worker running', async () => {
+      await r.op('cell', 'freeze');
+      await new Promise((x) => setTimeout(x, 500));
+      await r.stopParent(true);
+      // Windows ends it with the main daemon: libuv puts a child in a job that dies with its parent. Its worker's host is detached.
+      const left = process.platform !== 'win32';
+      if (left) assert.ok(pidAlive(old), 'it hangs on past the main daemon, as on m5');
+      else await until('Windows to end it with the main daemon', () => !pidAlive(old));
+      await r.startParent();
+      await r.cellUp();
+      const now = await r.look('cell');
+      assert.notEqual(now.pid, old);
+      assert.ok(!pidAlive(old), 'the old one is gone');
+      const log = r.logOf('hub');
+      if (left) {
+        const ended = log.indexOf(`(pid ${old}, started`);
+        assert.ok(ended >= 0 && log.indexOf(': it did not stop by itself: ended (', ended) > ended, r.tail('hub'));
+        assert.ok(log.indexOf(`daemon (pid ${now.pid})`) > log.indexOf(': it did not stop by itself: ended (', ended), `ended first, then started${r.tail('hub')}`);
+      }
+      assert.ok(pidAlive(host), "the worker's host was not touched");
+      assert.ok(now.live.includes(w.id), `the new one took the worker back${r.tail('cell')}`);
+    });
+    await sub("the worker's turn goes on to its end, and is told once", async () => {
+      await until("the turn's end at the second portal", () => ends.length > 0, () => r.tail('cell'));
+      assert.equal(r.info(w).status, 'idle');
+      assert.equal(ends.length, 1);
+      assert.equal(said().filter((t) => /Working for 15 s/.test(t)).length, 1, 'the turn was not started again');
+      assert.ok(pidAlive(host));
+    });
+  } finally {
+    for (const pid of [old, host]) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------- disk

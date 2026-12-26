@@ -9,3 +9,5 @@ if (!tmp || !path.isAbsolute(tmp)) throw new Error('twoPortalsDaemon runs only f
 for (const k of ['TMP', 'TEMP', 'TMPDIR']) process.env[k] = tmp;
 const within = (p: string) => !path.relative(path.dirname(tmp), p).startsWith('..');
 if (!within(os.homedir())) throw new Error(`the home folder ${os.homedir()} is not in the test's own folder ${path.dirname(tmp)}`);
+// w11614: its workers in real agent hosts, with the scripted agent for Claude Code. A project daemon is given no FF_ variable of its parent's.
+if (process.env.RIG_HOSTS) process.env.FF_AGENT_HOST_FAKE = '1';
