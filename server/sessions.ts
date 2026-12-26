@@ -5,8 +5,9 @@ import path from 'node:path';
 import { query, type Options, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { Store } from './store.ts';
-import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
+import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, NoResume, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { attachmentBlock } from '../shared/attachments.ts';
+import { noResumeText } from '../shared/noResume.ts';
 import { formatDisplayDigest, MAX_DISPLAY_DIGEST } from '../shared/displayOnly.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
@@ -2444,7 +2445,8 @@ export class SessionManager {
    */
   dropQueued(id: string, why: string): number {
     const n = this.queue.filter((q) => q.id === id).length;
-    if (!n) return 0;
+    // w11621: a marked worker's messages are kept and listed, never dropped.
+    if (!n || this.sessions.get(id)?.info.noResume) return 0;
     this.queue = this.queue.filter((q) => q.id !== id);
     this.saveQueue();
     this.notDelivered(id, `${n > 1 ? `${n} waiting messages were` : 'its waiting message was'} dropped: ${why}`);
@@ -2486,7 +2488,7 @@ export class SessionManager {
     if (had) return had.uuid;
     this.queue.push(q);
     this.saveQueue();
-    this.store.append(q.id, { kind: 'system', text: q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
+    this.store.append(q.id, { kind: 'system', text: this.sessions.get(q.id)?.info.noResume ? `A message is kept, not delivered: ${q.why}` : q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
     console.log(`sessions: queued a message for ${q.id}: ${q.why}`);
     return q.uuid;
   }
@@ -2742,6 +2744,17 @@ export class SessionManager {
         drop();
         continue;
       }
+      // w11621: kept while its worker is marked "do not resume", before every rule below that sends, moves or drops it.
+      const marked = noResumeText(s.info);
+      if (marked) {
+        if (q.why !== marked) {
+          q.why = marked;
+          q.on = 'machine';
+          this.saveQueue();
+        }
+        held.add(q.id);
+        continue;
+      }
       // w2231: parked on its Claude pool while its request is Blocked on that pool's usage limit: no placement, no start.
       if (q.parked) {
         if (now - (Date.parse(q.at) || now) >= POOL_HOLD_MS) {
@@ -2920,6 +2933,10 @@ export class SessionManager {
     // The orchestration worker (w597, server/opsWorker.ts) hears only Lothsahn's and Ben's own orchestrators (through
     // OpsWorker.send), its own wake_me and a restart's resume: no other sender, a harness notice included, reaches it.
     if (s.info.kind === 'ops' && !opts.ops) throw new Error(OPS_SEND_REFUSED);
+    // w11621: a worker marked "do not resume" never starts: a person's or an orchestrator's message is answered at once, and
+    // the harness's own (a check-in, a gate's resume, a ledger event, a restart's resume) is kept until the mark is cleared.
+    const marked = noResumeText(s.info);
+    if (marked && from !== 'system') throw new Error(`not delivered: ${marked}`);
     // w1128: a gate's resume for a request blocked again (or closed) since does not go; its request keeps it for the new gates.
     const stale = opts.resumeOf ? this.staleResume?.(opts.resumeOf.work, id, opts.resumeOf.note) : undefined;
     if (stale) {
@@ -2928,6 +2945,7 @@ export class SessionManager {
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
       this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+    if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.
     const pooled = (e: unknown) => s.info.kind === 'worker' && poolHeld(e);
@@ -3019,8 +3037,24 @@ export class SessionManager {
     const s = this.get(id);
     // A worker compacts only by itself, FF Factory's automatic compaction (w1469): never on a message.
     if (s.info.kind !== 'orchestrator' && !(s.info.kind === 'worker' && auto)) throw new Error('/compact is for the orchestrators\' chats');
+    const marked = noResumeText(s.info);
+    if (marked) throw new Error(marked);
     if (!s.compact) throw new Error('this session cannot be compacted from here');
     return s.compact(instructions, by, auto);
+  }
+
+  /** Every message kept for session `id`, the ones parked on its Claude pool included, oldest first (w11621). */
+  waitingFor(id: string): readonly QueuedSend[] {
+    return this.queue.filter((q) => q.id === id);
+  }
+
+  /** w11621: mark a worker "do not resume", or clear the mark (undefined): its kept messages then go in order, as any others. */
+  setNoResume(id: string, mark: NoResume | undefined) {
+    const s = this.get(id);
+    if (mark) s.info.noResume = mark;
+    else delete s.info.noResume;
+    this.store.putSession(s.info);
+    this.drainSoon();
   }
 
   /** Rename a session: one line, at most 80 characters. Returns the stored title. */

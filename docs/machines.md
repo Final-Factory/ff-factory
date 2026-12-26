@@ -1701,6 +1701,36 @@ said them, and optionally `hours` (it lifts by itself) and `except` (requests th
   dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
   (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.
 
+### Lift a hold for some workers only, and "do not resume" (w11621)
+
+A message to a stopped worker on a held computer waits, and starts it the moment the hold lifts, even when a newer worker
+elsewhere has taken over its work. On 2026-12-26 beast, m5 and m3 were held and 9 of beast's 43 stopped workers had to stay
+stopped. Two tools say who starts:
+
+- **`do_not_resume`** (the dispatcher and an owner's own orchestrator) marks a worker: `{action: "set", session_ids: ["1a2b3c4d"],
+  reason: "its work moved to 5e6f7a8b", took_over: "5e6f7a8b"}`. `took_over` is a worker or request id and optional. `clear` (with
+  a reason) ends the mark, and `list` (with an optional `machine`) shows the marked workers and the messages kept for them.
+  - While the mark stands nothing starts the worker: no message, timer, check-in, cleared gate, ledger event, restart or lift. One
+    rule in `SessionManager.send` and the queue's drain covers them all, before any rule about the computer.
+  - A person's or an orchestrator's message is refused at once with the reason and who took over. FF Factory's own (a check-in, a
+    cleared gate) is kept, the same text once. Messages already waiting when the mark is set are kept too. Clearing the mark
+    sends them in order.
+  - The session, chat, folder and unsaved work are not touched, and the clean-up judges the folder as it did before. The mark is
+    on the session's record, so it survives a restart. The worker's page shows it.
+  - FF Factory does not move a marked worker's work off a computer that is away. `stop_agent move_to` still does, since a
+    coordinator asks for it by name.
+  - A worker mid-turn is refused: stop it first. One between turns with a live process is marked, and the reply says to stop it,
+    since a background job of its own could wake it.
+- **A hold's `except` takes worker ids beside request ids**, up to 60, in `hold_machine`, `update_work hold` and
+  `placement.hold`. A worker id lets only that worker resume. A request id lets every worker of the request resume, and a new one
+  start. The mark wins over an exception.
+- **The read-back names them** when a hold has an exception or a worker there is marked: `MAY START here now`, `HELD until the
+  lift` and `DO NOT RESUME, a lift starts none of them`, each with its waiting messages.
+
+To open a held computer for some workers: mark the ones that must stay stopped, then either lift the hold, or set it again with
+`except` naming the workers that may run and read the three lines. With no mark and no worker id, nothing behaves differently.
+Tests: `server/w11621DoNotResume.test.ts`.
+
 ### A person's hold reaches what sets it, and is read back (w5895)
 
 lothsahn answered w5814's card at 22:08 UTC on 2026-11-25 ("Hold new work on LothDesktop and let the running workers
@@ -3481,6 +3511,7 @@ LothDesktop and Beast, not just when BEAST is full").
     - Stored split, so every reader of `placement.hold` still gets reasons: the reasons in `placement.hold`, the
       exceptions in `placement.holdExcept` (`server/appConfig.ts` `splitHold`). Setting the hold again replaces both, and
       `null` clears both.
+    - An exception may also be a worker's id, which lets only that worker resume (w11621, "Lift a hold for some workers only").
     - A machine paused from its tray app, or held for a coming build, lets nothing through (`Agents.placement()` drops the
       exceptions for those computers).
     - New placement on a held computer was never refused, only noted ("… is held …"), so `start_agent` for w1785 there

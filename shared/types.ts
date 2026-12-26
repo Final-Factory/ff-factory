@@ -185,6 +185,14 @@ export interface ForYouMark {
   text: string;
 }
 
+/** Why a worker must stay stopped (w11621, shared/noResume.ts). `tookOver`: the worker that does its work now. */
+export interface NoResume {
+  reason: string;
+  by: string;
+  at: string;
+  tookOver?: string;
+}
+
 export interface SessionInfo {
   id: string;
   kind: SessionKind;
@@ -420,6 +428,8 @@ export interface SessionInfo {
    * Kept by the portal, never by the daemon: no dropped link or restart resumes it until it is sent a message again.
    */
   stoppedOnPurpose?: boolean;
+  /** Workers (w11621): marked "do not resume" (do_not_resume). Nothing starts it while set; its messages are kept. */
+  noResume?: NoResume;
   /**
    * Workers (w1984): stop_agent move_to moved its requests off `machine` to `to` at `at`. Its waiting bench tickets left
    * in that machine's queue are marked away there (Agents.benchPriorities) for BENCH_MOVED_AWAY_MS, so they hold nobody

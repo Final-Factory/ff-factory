@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
@@ -4546,6 +4547,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const machine = h.machine.trim().toLowerCase();
     // Checked before the ask is written, so an unknown machine leaves no ghost NOT SET line behind (w5940's review).
     if (!this.machineIds().map(placeId).includes(placeId(machine))) throw new Error(`hold: ${h.machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
+    const bad = exceptProblem(h.except);
+    if (bad) throw new Error(`hold: ${bad}`);
     const mine = this.turnOwnWords(chat, words);
     // w11585: a hold or lift also rests on their words from All projects, when the hub signed that they wrote them there.
     const routed = !mine.own && this.routedPersonWords(chat, owner, said);

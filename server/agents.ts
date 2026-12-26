@@ -39,6 +39,7 @@ import type { MaxManager } from './max.ts';
 import { groupIntake } from '../shared/intake.ts';
 import { gameName } from '../shared/reportGames.ts';
 import { describeAutoIntake } from './ffboxAutoIntake.ts';
+import { noResumeText } from '../shared/noResume.ts';
 import { agentState, agentStateText, holdsItsPlace, holdsSandbox, sortAgents, sortPlaces } from '../shared/agentState.ts';
 import { idleClosedPart } from './liveIdle.ts';
 import { FAILED_START_MS, failedStartPressure, rankOf, topPriority, type Pressure } from './priorityReclaim.ts';
@@ -132,7 +133,7 @@ import { activityLine, describeBusy, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
-import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, holdReadback, type HeldWorker, sameExcept } from './machineDrain.ts';
+import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, EXCEPT_MAX, exceptProblem, holdReadback, isWorkerId, type HeldWorker, sameExcept } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
 import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
@@ -1362,7 +1363,7 @@ export class Agents {
       agentsFull: (m, coming) => machines.capFull(m, true, coming),
       waiting: () => sessions.queued().flatMap((q) => {
         const info = sessions.sessions.get(q.id)?.info;
-        return info ? [{ info, ...(q.refusedAt ? { refusedAt: Date.parse(q.refusedAt) } : {}) }] : [];
+        return info && !info.noResume ? [{ info, ...(q.refusedAt ? { refusedAt: Date.parse(q.refusedAt) } : {}) }] : [];
       }),
       startPending: (id) => machines.startPending(id),
       // A worker sent to clear that computer's disk is not held for the space it is to free.
@@ -5967,7 +5968,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return this.machineHoldOf(s.info);
   }
 
-  private machineHoldOf(i: SessionInfo): string | undefined {
+  /** `quiet`: a read-back asks (w11621), so nothing is logged as held yet. */
+  private machineHoldOf(i: SessionInfo, quiet = false): string | undefined {
+    // w11621: before the machine: a marked worker waits on its mark, held computer or not.
+    const marked = noResumeText(i);
+    if (marked) return marked;
     if (!i.machineId || isMidTurn(i)) return undefined;
     // w1863: a hold that names requests it lets through resumes their workers (lothsahn: "stop all work on LothDesktop
     // except w1785 until it's done"; at 15:15 the hold kept for w1785 queued a message to w1785's own worker).
@@ -5980,7 +5985,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (starting && isOpen(starting) && !starting.movedOff?.[i.id]) mine.push(starting.id);
     // w5895, w5937: a drain set to let only its running workers finish ("and none resume") holds the resume of any other
     // worker there that no exception lets through, until hold_machine lift, update_work hold lift or resumes 'all'.
-    const why = holdReason(i.machineId, this.placement(false), mine) ?? this.builds.resumeHold(i) ?? (i.kind === 'worker' ? this.drainResumeHold(i, mine) : undefined);
+    const why = holdReason(i.machineId, this.placement(false), [...mine, i.id]) ?? this.builds.resumeHold(i) ?? (i.kind === 'worker' ? this.drainResumeHold(i, mine, quiet) : undefined);
     // w3715: a worker whose own work holds a bench ticket there goes on through any hold until it lets go (lothsahn: "make
     // sure stuff holding locks can continue doing stuff"): its messages, wakes and bench warnings reach it, so it can finish
     // and release. Not a pause: that ends its processes, and with them the ticket (machine/pauseStop.ts).
@@ -6003,25 +6008,64 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w5937: why a 'running' drain holds this worker's resume (drainWouldHold), logged once per worker and drain. */
   private readonly drainResumeLogged = new Set<string>();
-  private drainResumeHold(i: SessionInfo, mine: readonly string[]): string | undefined {
+  private drainResumeHold(i: SessionInfo, mine: readonly string[], quiet = false): string | undefined {
     const d = drainOf(this.store.machines.get(i.machineId ?? ''), this.orchestrators?.now().getTime() ?? Date.now());
     const would = drainWouldHold(d, { id: i.id, works: [...mine] });
     if (!d || !would) return undefined;
     const key = `${i.id}@${d.at}`;
-    if (!this.drainResumeLogged.has(key)) {
+    if (!quiet && !this.drainResumeLogged.has(key)) {
       this.drainResumeLogged.add(key);
       console.log(`[machines] ${i.machineId} drain: worker ${i.id}${mine.length ? ` (${mine.join(', ')})` : ''} resume held, as ${would} (w5937)`);
     }
     return `${i.machineId} is drained: ${would}, so this worker's resume waits until hold_machine lift, update_work hold {action: lift}, or a hold with resumes 'all' (w5937)`;
   }
 
-  /** w5895: the workers on machine `id` the read-back names: live ones, and stopped ones with open requests. */
-  heldWorkers(id: string): HeldWorker[] {
+  /** w11621: the do_not_resume tool. */
+  doNotResume(a: { action: 'set' | 'clear' | 'list'; session_ids?: string[]; reason?: string; took_over?: string; machine?: string }, ctx: Pick<BeltCtx, 'role' | 'owner'>): string {
+    if (ctx.role !== 'dispatcher' && !(ctx.role === 'personal' && ctx.owner && this.orchestrators.isOwnerRole(ctx.owner.userId))) throw new Error("do_not_resume: only the dispatcher or an owner's own orchestrator");
+    const line = (i: SessionInfo) => {
+      const kept = this.sessions.waitingFor(i.id);
+      return [`${i.id} "${i.title}"${i.machineId ? ` on ${i.machineId}` : ''}: ${noResumeText(i) ?? 'not marked'}.`, ...kept.map((q) => `  kept message (${q.from}, ${q.at.slice(0, 16).replace('T', ' ')}Z): ${q.text.replace(/\s+/g, ' ').slice(0, 200)}`)].join('\n');
+    };
+    if (a.action === 'list') {
+      const on = a.machine?.trim() ? placeId(a.machine) : undefined;
+      const marked = [...this.store.sessions.values()].filter((i) => i.noResume && (!on || placeId(i.machineId ?? '') === on));
+      return marked.length ? `${marked.length} worker(s) marked "do not resume"${on ? ` on ${on}` : ''}:\n${marked.map(line).join('\n')}` : `No worker${on ? ` on ${on}` : ''} is marked "do not resume".`;
+    }
+    const ids = [...new Set((a.session_ids ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
+    if (!ids.length) throw new Error(`session_ids: the workers to ${a.action}`);
+    const reason = (a.reason ?? '').replace(/\s+/g, ' ').trim();
+    if (reason.length < 4) throw new Error('reason: say why, in one line');
+    const by = ctx.role === 'dispatcher' ? 'the dispatcher' : `${ctx.owner!.displayName}'s orchestrator`;
+    const tookOver = a.took_over?.trim().toLowerCase() || undefined;
+    if (tookOver && !(isWorkerId(tookOver) ? this.store.sessions.get(tookOver)?.kind === 'worker' : this.store.work.has(tookOver))) throw new Error(`took_over: ${tookOver} is no worker or request here`);
+    const all = ids.map((id) => {
+      const s = this.sessions.get(id);
+      if (s.info.kind !== 'worker') throw new Error(`${id} is not a worker`);
+      if (a.action === 'clear' && !s.info.noResume) throw new Error(`${id} is not marked "do not resume"; nothing was cleared`);
+      if (a.action === 'set' && tookOver === id) throw new Error(`took_over: ${id} cannot take over from itself`);
+      if (a.action === 'set' && (isMidTurn(s.info) || s.info.status === 'waiting_permission' || this.machines.turnComing(s))) throw new Error(`${id} is mid-turn or was just sent a message: stop it first (stop_agent), then mark it; nothing was marked`);
+      return s;
+    });
+    const at = new Date().toISOString();
+    for (const { info } of all) {
+      this.sessions.setNoResume(info.id, a.action === 'set' ? { reason, by, at, ...(tookOver ? { tookOver } : {}) } : undefined);
+      this.store.append(info.id, { kind: 'system', text: a.action === 'set' ? `Marked: ${noResumeText(info)}.` : `"Do not resume" cleared by ${by}: ${reason}. Its next message starts it again.` });
+      console.log(`[sessions] ${info.id} do not resume ${a.action} by ${by}: ${reason} (w11621)`);
+    }
+    if (a.action === 'clear') return `Cleared on ${ids.join(', ')}: the next message starts each again${all.some((s) => this.sessions.waitingFor(s.info.id).length) ? ', and the messages kept for it go now, in order, as soon as its computer takes them' : ''}.\n${all.map((s) => line(s.info)).join('\n')}`;
+    const live = all.filter((s) => s.live).map((s) => s.info.id);
+    return `Marked ${ids.length} worker(s) "do not resume": nothing starts them until do_not_resume action=clear.${live.length ? ` Still between turns with a live process, which a background job of its own could wake: stop_agent ${live.join(', ')}.` : ''}\n${all.map((s) => line(s.info)).join('\n')}`;
+  }
+
+  /** w5895: the workers on machine `id` the read-back names: live ones, and stopped ones with open requests, waiting messages, a mark or an exception of their own (`named`, w11621). */
+  heldWorkers(id: string, named?: readonly string[]): HeldWorker[] {
     const open = [...this.store.work.values()].filter((w) => isOpen(w));
     return [...this.store.sessions.values()]
       .filter((s) => s.kind === 'worker' && s.machineId === id)
-      .map((s) => ({ id: s.id, midTurn: isMidTurn(s), stopped: s.status === 'stopped' || s.status === 'error', works: open.filter((w) => w.sessionIds.includes(s.id)).map((w) => w.id), wake: this.waker.pending(s.id)?.at }))
-      .filter((s) => !s.stopped || s.works.length);
+      .map((s) => ({ id: s.id, midTurn: isMidTurn(s), stopped: s.status === 'stopped' || s.status === 'error', works: open.filter((w) => w.sessionIds.includes(s.id)).map((w) => w.id), wake: this.waker.pending(s.id)?.at, waiting: this.sessions.waitingFor(s.id).length, noResume: s.noResume?.reason }))
+      .filter((s) => !s.stopped || s.works.length || s.waiting || s.noResume || named?.includes(s.id))
+      .map((s) => ({ ...s, held: this.machineHoldOf(this.store.sessions.get(s.id)!, true) }));
   }
 
   /**
@@ -6333,7 +6377,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!m) return `${id}: no such machine.`;
     const prefs = this.placement();
     const hold = Object.entries(prefs.hold ?? {}).find(([k]) => placeId(k) === m.id)?.[1];
-    return holdReadback(displayName(m), hold, exceptOf(prefs, m.id), drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id), this.personHeld(m.id).config);
+    const except = exceptOf(prefs, m.id) ?? [];
+    return holdReadback(displayName(m), hold, except, drainOf(m, this.orchestrators?.now().getTime() ?? Date.now()), this.heldWorkers(m.id, except), this.personHeld(m.id).config);
   }
 
   /**
@@ -6366,6 +6411,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w11510: a scope named on a drain in force changes the scope alone: it lets no further worker resume.
       const rescoped = !!a.scope && was?.resumes === 'running';
       const running = rescoped ? kept : [...new Set([...kept, ...this.heldWorkers(m.id).filter((s) => s.midTurn).map((s) => s.id)])];
+      const bad = exceptProblem(a.except);
+      if (bad) throw new Error(bad);
       const d = newDrain({ ...heldOver({ hours: a.hours, except: a.except, resumes: a.resumes, scope: a.scope }, was), words: a.words, who: a.who, running }, by, now);
       if (typeof d === 'string') throw new Error(d);
       mm.update(m.id, { drain: d });
@@ -7070,7 +7117,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const did: [string, string][] = [];
     const workers = new Map<string, { info: SessionInfo; texts?: string[]; still: () => { away: Away; line: string } | undefined }>();
     const idleOn = (info: SessionInfo, machine: string) =>
-      this.store.sessions.get(info.id) === info && info.machineId?.toLowerCase() === machine && !!info.machineSandbox && !this.sessions.sessions.get(info.id)?.live && !isMidTurn(info);
+      this.store.sessions.get(info.id) === info && info.machineId?.toLowerCase() === machine && !!info.machineSandbox && !info.noResume && !this.sessions.sessions.get(info.id)?.live && !isMidTurn(info);
     for (const w of this.store.work.values()) {
       if (!isOpen(w)) continue;
       if (w.lostCheckIn) {
@@ -7088,7 +7135,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           const sid = g.kind === 'machine' && g.ref ? gateSetter(g) : undefined;
           const info = sid ? this.store.sessions.get(sid) : undefined;
           if (!info || info.kind !== 'worker' || info.machineId?.toLowerCase() !== g.ref!.toLowerCase() || !info.machineSandbox) continue;
-          if (workers.has(info.id) || this.sessions.sessions.get(info.id)?.live || isMidTurn(info)) continue;
+          if (workers.has(info.id) || info.noResume || this.sessions.sessions.get(info.id)?.live || isMidTurn(info)) continue;
           const away = () => this.longAwayOf(g.ref!, now, Date.parse(g.at) || undefined);
           const waits = (x?: WorkItem) => !!x && isOpen(x) && x.status === 'blocked' && gatesOf(x).some((y) => y.kind === 'machine' && y.ref === g.ref && gateSetter(y) === info.id);
           if (away()) workers.set(info.id, { info, still: () => (waits(this.store.work.get(w.id)) && idleOn(info, g.ref!.toLowerCase()) ? away() : undefined) });
@@ -7137,7 +7184,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if ((this.cfg.lostCheckIns ?? 'on') !== 'on' || this.carrierOf(w, l.worker, now)) return undefined;
     const info = this.store.sessions.get(l.worker);
     if (info) {
-      if (info.kind !== 'worker' || !info.machineId || isMidTurn(info) || this.sessions.sessions.get(info.id)?.live) return undefined;
+      if (info.kind !== 'worker' || info.noResume || !info.machineId || isMidTurn(info) || this.sessions.sessions.get(info.id)?.live) return undefined;
       const a = this.longAwayOf(info.machineId, now);
       // w6774 (review w6773, nits 2 and 3): its computer is here (back before a move found room, or the wake was refused for
       // another reason, the agent limit say): its worker is woken again where it is with the check-in's note.
@@ -7306,7 +7353,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    */
   private heirOf(w: WorkItem, info: SessionInfo): SessionInfo | undefined {
     // w8661: never a rescue session (isRescueSession): a stand-down holds nothing to forward to.
-    const at = w.sessionIds.filter((id) => id !== info.id && onRequest(w, id) && !isRescueSession(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker');
+    const at = w.sessionIds.filter((id) => id !== info.id && onRequest(w, id) && !isRescueSession(w, id)).map((id) => this.store.sessions.get(id)).filter((x): x is SessionInfo => !!x && x.kind === 'worker' && !x.noResume);
     const working = at.find((x) => (isMidTurn(x) || !!this.sessions.sessions.get(x.id)?.live) && !(x.machineId === info.machineId && x.machineSandbox === info.machineSandbox) && this.stillWorkingOn(w, x));
     return working ?? at.at(-1);
   }
@@ -9335,7 +9382,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     for (const s of this.store.sessions.values()) {
       const items = bySession.get(s.id);
       if (!items) continue;
-      if (s.kind !== 'worker' || !s.lastResult || isMidTurn(s) || s.status === 'waiting_permission' || queued.has(s.id)) continue;
+      if (s.kind !== 'worker' || s.noResume || !s.lastResult || isMidTurn(s) || s.status === 'waiting_permission' || queued.has(s.id)) continue;
       const key = `${s.id}@${s.lastResultAt ?? s.lastActivityAt}`;
       if (this.benchTold.has(key)) continue;
       if (agentState(s, undefined, now).resumes?.startsWith('check-in')) continue;
@@ -11456,6 +11503,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             }
             if (title?.trim() && !work_id) throw new Error('title goes with work_id (the request the worker is handed); to rename a worker otherwise, use set_agent_title');
             const w = worker(session_id);
+            const marked = noResumeText(w.info);
+            if (marked) throw new Error(`not delivered: ${marked}`);
             const sent = (n: number) => (n ? `, with ${n === 1 ? 'the attachment' : `${n} attachments`} in its ${INBOX_DIR}/` : '');
             if (ctx.role === 'personal') {
               const files = this.attachmentsFor(attachments);
@@ -12717,6 +12766,18 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         }),
       ),
       tool(
+        'do_not_resume',
+        'Mark stopped workers "do not resume", clear the mark, or list the marked ones (w11621): for a worker whose work another took over, moved or finished. While marked, nothing starts it: no message, timer, check-in, unblock, ledger event, restart or hold lift. A message to it is refused at once with the reason and who took over; FF Factory\'s own messages are kept for it, listed here, and go only once the mark is cleared. Its session, chat, folder and unsaved work stay as they are. Only the dispatcher and an owner\'s own orchestrator. Set it before a hold lifts.',
+        {
+          action: z.enum(['set', 'clear', 'list']),
+          session_ids: z.array(z.string()).max(EXCEPT_MAX).optional().describe('set, clear: the workers. All or none: one that cannot be marked refuses the call.'),
+          reason: z.string().max(300).optional().describe('set: why it stays stopped. clear: why it may run again. One line.'),
+          took_over: z.string().max(40).optional().describe('set: the worker (session id) or request (w123) that does its work now.'),
+          machine: z.string().optional().describe('list: only this computer.'),
+        },
+        wrap(async (a) => this.doNotResume(a, ctx)),
+      ),
+      tool(
         'hold_machine',
         "Drain a computer when a person asks to hold new work off it (w5878; lothsahn on w5814: \"Hold new work on LothDesktop and let the running workers finish\"): no new start, no automatic move (w2046, the agent-cap move), no pair leg and no priority reclaim lands there, while the workers already there resume and finish. Kept by the portal, not config: it binds every placement path but timed runs (which read placement(false)), and the Capacity block shows the computer HELD. Runs only when the person asked (pass the work_id of their request). hold needs the person's own words, quoted, and who said them; lift when they say it may take work again (or set hours to end it by itself). except: requests the person let through. Never your own idea: a drain only a person asked for. Its result reads the machine back live (w5895): say it is held only once that says HELD. A HOLD ASKED, NOT SET line in system_status is yours: call this with its machine, action and work_id.",
         {
@@ -12725,7 +12786,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           words: z.string().optional().describe("hold: the person's own words asking for it, quoted exactly."),
           who: z.string().optional().describe('hold: the person who said them (their name).'),
           hours: z.number().min(1).max(168).optional().describe('hold: lift it by itself after this many hours; absent: until lift.'),
-          except: z.array(z.string()).max(10).optional().describe('hold: requests (w123) whose new workers may still go there, as the person said.'),
+          except: z.array(z.string()).max(EXCEPT_MAX).optional().describe('hold: what the hold lets through, as the person said: requests (w123: their workers resume there and new ones may start) or single workers (session id, w11621: that worker alone resumes; no new one). A partial lift is a hold set again with these; the read-back says who MAY START.'),
           resumes: z.enum(['running', 'all']).optional().describe("hold: running (default, w5895): only the workers mid-turn now finish and none of the others there resume until the lift (\"let the running workers finish\"); all: every worker already there resumes and finishes."),
           scope: z.enum(['everything', 'agents']).optional().describe("hold (w11510): everything (default): its CI runners stop too, each once its job ends; agents: no agent work, but its CI runners go on at the ci_runners counts (\"send no work but keep CI running\"). On a machine already held, hold again with a scope to change only that: it never lifts, and except, resumes and its end stay. Left out there: the scope stays."),
           work_id: z.string().optional().describe('The request (w12) whose person asked for it; its hold ask (update_work hold) is then marked set.'),
@@ -13347,7 +13408,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
           ledger_read: z.boolean().optional().describe("true: its workers may read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only, never the intake's."),
           hold: z
-            .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(10).optional(), scope: z.enum(['everything', 'agents']).optional() })
+            .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(EXCEPT_MAX).optional(), scope: z.enum(['everything', 'agents']).optional() })
             .optional()
             .describe("A machine hold (or lift) your person asked for, their words in words; scope agents: its CI runners go on; say held only once its read-back says HELD."),
           report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('its result is a report of this kind (file_report; DONE waits for one), only when your person asked for one this turn; false takes it back.'),
