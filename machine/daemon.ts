@@ -101,6 +101,7 @@ import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClo
 import { CloneLedger } from './cloneLedger.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import type { Unlock } from '../server/renameAway.ts';
+import { closedTempPackMode, closedTempPackModeLine, packClosedTemp, type PackMemo } from './closedTempPack.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -752,6 +753,12 @@ export interface DaemonConfig {
    * whole to <root>/backups/closed-test-repos, where it goes after 30 days; warn: only log it; off: neither. Takes effect at the next start.
    */
   testReposAsideMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11194: daemon.json `closedTempPackMode`, every OS: what a clean-up pass does with what is left of a closed worker's temp folder
+   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on (the default): save it as one checked archive in
+   * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
+   */
+  closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -2093,6 +2100,7 @@ export class Daemon {
     log(pausedClonesModeLine(cfg.pausedClonesMode));
     log(closedCloneModeLine(cfg.closedCloneRescueMode));
     log(testReposModeLine(cfg.testReposAsideMode));
+    log(closedTempPackModeLine(cfg.closedTempPackMode));
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     if (cfg.root) {
@@ -3031,6 +3039,8 @@ export class Daemon {
             before.push(...(await this.sweepClosedClones(low, opts.dryRun)));
             passOpts.step?.('closed workers\' test repositories', kept, soFar());
             await this.sweepTestRepos(opts.dryRun);
+            passOpts.step?.('closed workers\' temp folders to pack', kept, soFar());
+            before.push(...(await this.packClosedTemp(low, opts.dryRun)));
             if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
           }
         } finally {
@@ -4025,6 +4035,35 @@ export class Daemon {
       seen: this.testRepoSeen,
       phaseMs: 2 * 60_000,
     }).catch((e) => log(`clean-up: closed workers' test repositories could not be judged: ${(e as Error).message}`));
+  }
+
+  private readonly packSeen: PackMemo = new Map();
+
+  /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
+  private async packClosedTemp(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
+    const root = this.cfg.root;
+    const mode = closedTempPackMode(this.cfg.closedTempPackMode);
+    if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
+    const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
+    const act = mode === 'on' && !dryRun;
+    const done = await packClosedTemp({
+      root,
+      tempRoots: this.agentTempRoots(),
+      closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
+      low,
+      still: (dir) => this.sessionClosed(idOf(dir)),
+      user: (dir) => this.folderUser(dir),
+      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      borrowers: this.borrowers,
+      open: (dir) => this.openWhole(dir),
+      ...(this.unlock ? { unlock: this.unlock } : {}),
+      log: (line) => log(`clean-up: ${line} (w11194)`),
+      act,
+      // A dry run takes no folder's turn.
+      ...(dryRun ? {} : { seen: this.packSeen }),
+      until: Date.now() + 3 * 60_000,
+    }).catch((e) => (log(`clean-up: closed workers' temp folders could not be packed: ${(e as Error).message} (w11194)`), []));
+    return act ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, all of it saved in ${x.archive}` })) : [];
   }
 
   /** w10337: a closed worker's clone kept for unpushed work goes once that work is on rescue branches (machine/closedCloneRescue.ts has the rule). */

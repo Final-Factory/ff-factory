@@ -957,7 +957,7 @@ Runs 3 minutes after the portal starts and every `dataGuard.everyMinutes` (60). 
 | Disk used | Does | Why |
 |---|---|---|
 | under 50% (`gzipAtUsedPercent`) | nothing | lothsahn's reading: 4.4 GB of data on a 95 GB disk, 19% used. |
-| from 50% | compresses (gzip -9, written beside, read back and compared, then the plain file removed) every transcript idle for a day (`gzipIdleHours`), biggest first | lossless; the store reads `.gz` (and search, and `agent_transcript`) and a session that is resumed gets its plain file back first. Compression is cheap, and it runs well before pressure. |
+| from 50% | compresses (gzip -9, written beside, read back and compared, then the plain file removed; about 1 MB at a time, w11540) every transcript idle for a day (`gzipIdleHours`), biggest first | lossless; the store reads `.gz` (and search, and `agent_transcript`) and a session that is resumed gets its plain file back first. Compression is cheap, and it runs well before pressure. |
 | from 75% (`pruneAtUsedPercent`) | deletes transcripts whose retention has ended, oldest first, until the disk is 5 points below 75% | only past the 7 days; never a running session's; never one that belongs to an open request |
 | from 90% (`alertAtUsedPercent`) | if that was not enough, says so: the log and a host notice to the owner, at most once a day, with what it could free and what sits inside the window | it never deletes inside the window: a person decides (a bigger disk, a shorter `dataGuard.retainDays`) |
 

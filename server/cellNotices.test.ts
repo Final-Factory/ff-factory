@@ -209,6 +209,23 @@ function rig() {
   return { s, reports, start: () => new CellDownAlert(deps) };
 }
 
+test('w11540: a cell that answers in between but keeps being stopped is told as down, and as back once it holds', () => {
+  const { s, reports, start } = rig();
+  const a = start();
+  s.up.set(FF.id, true);
+  s.unit = row({ active: 'active', attempts: 0, nextTryAt: undefined, downSince: '2026-12-24T22:06:05Z', why: 'it does not stay up: stopped and started again 3 times in the last 15 minutes; it ran out of memory' });
+  a.tick([FF]);
+  s.up.set(FF.id, false);
+  a.tick([FF]);
+  s.up.set(FF.id, true);
+  a.tick([FF]);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0][1], /has not stayed up since 2026-12-24 22:06 UTC\. Cause: "it does not stay up: .*"\. The server starts it again by itself each time\.$/);
+  s.unit = row({ active: 'active', state: 'ok', attempts: 0 });
+  a.tick([FF]);
+  assert.equal(reports[1][0], 'Project "Final Factory" is running again');
+});
+
 test('a cell down for a few minutes is told once with its name and cause, and once when it is back', () => {
   const { s, reports, start } = rig();
   const a = start();
@@ -225,7 +242,7 @@ test('a cell down for a few minutes is told once with its name and cause, and on
   a.tick([FF]);
   assert.equal(reports.length, 1);
   assert.equal(reports[0][0], 'Project "Final Factory" is down');
-  assert.match(reports[0][1], /not answered since 2026-12-24 22:10 UTC\. Cause: "it ran out of memory: .* 1536 MB"\. The server starts it again by itself, next at 2026-12-24 22:20 UTC \(2 tried so far\)\./);
+  assert.match(reports[0][1], /not answered since 2026-12-24 22:10 UTC\. Cause: "it ran out of memory: .* 1536 MB"\. The server starts it again by itself, next at 2026-12-24 22:20 UTC \(2 tries so far\)\./);
   s.up.set(FF.id, true);
   s.now += 7 * 60_000;
   a.tick([FF]);
@@ -281,10 +298,32 @@ test('an archived project is dropped, each cell is timed alone, and an odd file 
   }
 });
 
+test("the time told is the unit's own, not the hub's first look; giving up after real tries is told once more", () => {
+  const { s, reports, start } = rig();
+  // As on 2026-12-26: told with the deploy's time, by a watchdog that had never tried.
+  s.file = { 'final-factory': { since: '2026-12-24T22:10:00.000Z', told: true } };
+  s.unit = row({ state: 'gave-up', attempts: 0, downSince: '2026-12-24T17:52:00Z' });
+  s.up.set(FF.id, false);
+  const a = start();
+  a.tick([FF]);
+  assert.equal(reports.length, 0, 'no try was made: nothing new to tell');
+  s.unit = row({ state: 'gave-up', attempts: 5, downSince: '2026-12-24T17:52:00Z' });
+  a.tick([FF]);
+  start().tick([FF]);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0][0], 'Project "Final Factory" is still down');
+  assert.match(reports[0][1], /since 2026-12-24 17:52 UTC\. .*started it again 5 times/);
+  s.unit = row({ downSince: 'odd' });
+  a.tick([FF]);
+  s.up.set(FF.id, true);
+  a.tick([FF]);
+  assert.deepEqual(reports.slice(1), [['Project "Final Factory" is running again', 'Its portal answers again after 4 h.']]);
+});
+
 test('what is said of each case', () => {
   const since = new Date(T0).toISOString();
   assert.match(describeDown({ ...FF, machine: 'beast' }, since, undefined), /on beast has not answered .* its own supervisor starts a stopped portal again/);
   assert.match(describeDown(FF, since, undefined), /The cause is not known yet\.$/);
-  assert.match(describeDown(FF, since, row({ state: 'gave-up' })), /It is not started by itself\. To have it started, an owner says to their orchestrator: "Start the final-factory project's portal\."/);
+  assert.match(describeDown(FF, since, row({ state: 'gave-up', attempts: 5 })), /started it again 5 times and it did not stay up, so it has stopped trying\. To have it started again, an owner says to their orchestrator: "Start the final-factory project's portal\." .* a person must look/);
   assert.match(describeDown(FF, since, row({ state: 'held' })), /stopped on purpose/);
 });

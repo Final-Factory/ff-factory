@@ -6,6 +6,7 @@ import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildRe
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
 import { addSecretValues } from '../server/secrets.ts';
+import { Turns } from '../shared/turns.ts';
 
 /**
  * w8913 S3 (docs/multi-project.md §3, §4.4, §5; review F12, F13): the child daemons a worker's own daemon (the parent) runs for
@@ -32,6 +33,8 @@ export const CHILDREN = {
   UP_RESET_MS: 10 * 60_000,
   /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
   STOP_KILL_MS: 30_000,
+  /** And one that ignored that is killed outright after this much more: its project's next change waits for its end (w11546). */
+  STOP_FORCE_MS: 10_000,
   /** A child's log past this size is moved to daemon.log.1 at its next start. */
   LOG_ROTATE_BYTES: 50 * 1024 * 1024,
 };
@@ -347,6 +350,8 @@ export class ChildDaemons {
   private server?: { url: string; close(): Promise<void> };
   private serving?: Promise<void>;
   private stopped = false;
+  /** One project's changes, one at a time (w11546). */
+  private readonly turns = new Turns();
   private readonly platform: NodeJS.Platform;
   private readonly spawn: SpawnChild;
   private readonly now: () => number;
@@ -428,8 +433,16 @@ export class ChildDaemons {
     }
   }
 
-  /** project_assign: its root, config and credential, then its daemon (again, on a new credential). */
-  async assign(project: string, cap: number, reserve: number, token: string, profile: 'light' | 'full' = 'light'): Promise<void> {
+  /**
+   * project_assign: its root, config and credential, then its daemon (again, on a new credential).
+   * w11546: one project's assign, unassign and sync run one after another, in the order they came. An unassign that came
+   * while an assign was still making its folders found no child, did nothing, and the child then ran unrecorded.
+   */
+  assign(project: string, cap: number, reserve: number, token: string, profile: 'light' | 'full' = 'light'): Promise<void> {
+    return this.turns.run(String(project), () => this.assignNow(project, cap, reserve, token, profile));
+  }
+
+  private async assignNow(project: string, cap: number, reserve: number, token: string, profile: 'light' | 'full'): Promise<void> {
     try {
       if (!this.d.cfg.root) throw new Error('this daemon has no worker root: a child daemon needs a root install');
       if (!Number.isInteger(cap) || cap < 1 || cap > 64 || !Number.isInteger(reserve) || reserve < 0 || reserve > cap) throw new Error(`cap ${cap} and reserve ${reserve}: a cap from 1 to 64 and a reserve from 0 to the cap`);
@@ -488,7 +501,11 @@ export class ChildDaemons {
   }
 
   /** project_unassign: its daemon stops; its folder stays (its workers' work in it is the person's to keep or delete). */
-  async unassign(project: string): Promise<void> {
+  unassign(project: string): Promise<void> {
+    return this.turns.run(String(project), () => this.unassignNow(project));
+  }
+
+  private async unassignNow(project: string): Promise<void> {
     const c = this.children.get(project);
     if (!c) return;
     const wasFull = c.rec.profile === 'full';
@@ -521,22 +538,23 @@ export class ChildDaemons {
   /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
   async sync(list: { project: string; cap: number; reserve: number }[]): Promise<void> {
     const want = new Map(list.filter((p) => p && typeof p.project === 'string').map((p) => [p.project, p]));
-    for (const project of [...this.children.keys()]) if (!want.has(project)) await this.unassign(project);
-    let changed = false;
-    for (const [project, p] of want) {
-      const c = this.children.get(project);
-      if (!c) {
-        this.d.send({ type: 'project_rollout', project, ok: false, why: 'the hub lists this machine for the project but its daemon has no child for it: assign it again' });
-        continue;
-      }
-      if (Number.isInteger(p.cap) && Number.isInteger(p.reserve) && p.cap >= 1 && p.reserve >= 0 && p.reserve <= p.cap && (c.rec.cap !== p.cap || c.rec.reserve !== p.reserve)) {
-        c.rec = { ...c.rec, cap: p.cap, reserve: p.reserve };
-        this.admission.set(project, { cap: p.cap, reserve: p.reserve });
-        this.writeConfig(c);
-        changed = true;
-      }
+    // All asked at once, in each project's own turn: an assign that comes after this sync is not undone by it.
+    const gone = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    await Promise.all([...gone.map((project) => this.unassign(project)), ...[...want].map(([project, p]) => this.turns.run(project, async () => this.syncOne(project, p)))]);
+  }
+
+  private syncOne(project: string, p: { cap: number; reserve: number }): void {
+    const c = this.children.get(project);
+    if (!c) {
+      this.d.send({ type: 'project_rollout', project, ok: false, why: 'the hub lists this machine for the project but its daemon has no child for it: assign it again' });
+      return;
     }
-    if (changed) this.save();
+    if (Number.isInteger(p.cap) && Number.isInteger(p.reserve) && p.cap >= 1 && p.reserve >= 0 && p.reserve <= p.cap && (c.rec.cap !== p.cap || c.rec.reserve !== p.reserve)) {
+      c.rec = { ...c.rec, cap: p.cap, reserve: p.reserve };
+      this.admission.set(project, { cap: p.cap, reserve: p.reserve });
+      this.writeConfig(c);
+      this.save();
+    }
   }
 
   /** A child's report over the admission channel: linked on the parent's version ends its rollout wait. */
@@ -712,7 +730,14 @@ export class ChildDaemons {
     }
     clearTimeout(c.killTimer);
     c.killTimer = setTimeout(() => {
-      if (c.proc === proc) proc.kill();
+      if (c.proc !== proc) return;
+      proc.kill();
+      c.killTimer = setTimeout(() => {
+        if (c.proc !== proc) return;
+        this.d.log(`child daemons: project ${c.rec.project}'s daemon did not stop when asked: killed outright`);
+        proc.kill('SIGKILL');
+      }, CHILDREN.STOP_FORCE_MS);
+      c.killTimer.unref?.();
     }, CHILDREN.STOP_KILL_MS);
     c.killTimer.unref?.();
   }

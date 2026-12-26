@@ -99,12 +99,12 @@ export const OPS_RESTART_GRANT = 'ops-restart.grant';
 /** Where the portal leaves a cell start grant (ops_worker cell_start, w11544). It names the one cell, and its memory cap when one was asked for. */
 export const OPS_CELL_START_GRANT = 'ops-cell-start.grant';
 
-/** Why `size` cannot be a cell's memory cap, or undefined: 256M to 3G, as fff-cell takes it. What the server can spare, fff-cell checks. */
+/** Why `size` cannot be a cell's memory cap, or undefined: 256M or more, as fff-cell takes it. What the server can spare, the most a cap may be, fff-cell checks. */
 export function cellMemoryProblem(size: string): string | undefined {
   const m = /^(\d{1,5}(?:\.\d{1,3})?)([MG])$/.exec(size);
   if (!m) return 'memory_max is a size like 2G or 1500M';
   const mb = Number(m[1]) * (m[2] === 'G' ? 1024 : 1);
-  return mb < 256 || mb > 3072 ? `memory_max ${size} is out of range (256M to 3G)` : undefined;
+  return mb < 256 ? `memory_max ${size} is too small (at least 256M)` : undefined;
 }
 
 /** Why a caller may not use it (a refusal names who may). */
@@ -186,7 +186,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['list', 'status', 'logs', 'help', '--help'],
     grant: "start: one existing, stopped cell, as it is recorded, with a cell start grant (w11544: ops_worker cell_start, in the person's own turn)",
     ops: ['start'],
-    changes: ['start', 'create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for'],
+    changes: ['start', 'create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for', 'raise-memory'],
   },
   help: { allowed: [''], changes: [] },
   units: { allowed: ['', '--check'], changes: [] },

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
+import { OwnerMachinesAdmin } from './OwnerMachines';
 import { inPage } from './ProjectTabs';
 import type { UserRole } from '../../../shared/types';
 
@@ -199,6 +200,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+                {s.lapsed ? ' · not connected any more: assign it again or remove it' : ''}
               </small>{' '}
               <button
                 type="button"
@@ -292,6 +294,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
         Each project has its own page, people and work. Its work runs on the computers assigned to it: cap is the most agents it runs there at once, reserve the agents kept for it there while it has work
         waiting.
       </p>
+      <OwnerMachinesAdmin view={view} reload={reload} />
       <ul className="vault-list">
         {view.projects.map((p) => (
           <li key={p.id} className={`vault-row project-admin${p.archived ? ' archived' : ''}`} data-testid={`admin-project-${p.id}`}>

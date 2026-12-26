@@ -915,7 +915,7 @@ test('w11544: a cell start: only in a person\'s own turn, for a project this ser
   none("the harness's own turn");
   personTurn = true;
   for (const cell of [undefined, '', 'nosuch', '../legal', 'Final Factory', 'final-factory; id']) assert.throws(() => ops.startCell(loth, { ...ask, cell }), /runs on this server \(final-factory, legal\)/, String(cell));
-  for (const memoryMax of ['4G', '100M', '3073M', '0G']) assert.throws(() => ops.startCell(loth, { ...ask, memoryMax }), /out of range \(256M to 3G\)/, memoryMax);
+  for (const memoryMax of ['100M', '255M', '0G']) assert.throws(() => ops.startCell(loth, { ...ask, memoryMax }), /too small \(at least 256M\)/, memoryMax);
   for (const memoryMax of ['2', '2GB', 'lots', '-1G', '2G --wipe', '1e3M']) assert.throws(() => ops.startCell(loth, { ...ask, memoryMax }), /a size like 2G/, memoryMax);
   none('a cell or a cap that is not one');
 

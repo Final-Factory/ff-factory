@@ -172,6 +172,51 @@ S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") 
   `setGrants` refuses to leave no admin, or Final Factory without an owner.
 - **Grants are read on every request** from the files, so a change takes effect at once.
 
+**Owners connecting computers (w11546; built, off).** Only the admin connects computers to projects, unless the admin
+turns on a setting that lets a project's owner do it for their own project. It lives in the hub's `projects.json`
+(`ownerMachines: {mode, owners}`, server/ownerMachines.ts), is read on every request, and anything unreadable is off.
+
+- **`mode`:** `off` (the default: a login that is not the admin is refused as before; a project's owner who asks for its
+  computer list gets `on: false` and nothing else), `own` (an owner uses only
+  the computers recorded as theirs) or `all` (any enrolled computer).
+- **`owners`:** whose each computer is, `{<computer>: <login>}`. The portal recorded that nowhere before. A join code
+  keeps who made it, but any owner may make one for a computer that is already enrolled, so it proves nothing and is not
+  used. The admin fills this in; a computer not listed is nobody's. Deleting the login or the computer clears its entry.
+- **Who changes it:** the admin only, by `PUT /api/admin/owner-machines` with `mode`, `owners` or both (`owners` merges;
+  null clears one). `set_app_config` has no key for it. `portal_action` runs that route as its person, so it answers
+  anyone else 403 there too.
+- **What an owner may do:** connect, change and disconnect computers for a project they own, on the project's Settings
+  page or by `portal_action` (the routes of §5). A member, another project's owner and a portal owner may not.
+- **What an owner newly sees**, from `GET /api/admin/projects/<id>/machines` for their own project: the id, name and
+  online state of each computer they may use, why it cannot take the project now, its number of agent slots, and the
+  most their project may run and reserve there. Those two numbers show how much the other projects hold together, never
+  which projects. Also their own project's computers with cap and reserve. Not whose a computer is, nor any other
+  project's name, share or people. In mode `all` that is every enrolled computer.
+- **No taking.** An owner's cap fits in the slots the others have not reserved. An owner's reserve never pushes what
+  another project can reach under that project's cap; while the hub itself runs Final Factory (before H4) that project
+  reaches every slot, so an owner can reserve none. A computer another project holds whole (`full`) is refused as
+  `full`. Keeping or lowering the share the project has takes nothing, so these limits never refuse it (the full-assignment
+  check below still can). A share from before the project was archived (`lapsed`) is no such claim. Every check runs again
+  after the cell answers.
+- **A connected computer trusts the project.** Its workers run there as the computer's own user, and the project's cell
+  decides what they run and whether they are fenced; a project with no GitHub login of its own may use the computer's. So
+  a cell that is not on the hub (`cell.url`) gets its first share of a computer from the admin only. In mode `all` each
+  project owner can run code on every enrolled computer: choose it only if every owner is trusted with that.
+- **One change at a time** for a project on a computer, on the hub and in its daemon, in the order asked. An
+  owner's is refused while another one runs, so a row of them never holds off the admin's disconnect. A change that
+  fails after the cell made a new credential keeps the old share; `renew` marks one whose credential ended, and it gets a
+  new one at the computer's next hello.
+- **Not covered:** agents of the hub itself (All projects) hold no recorded share, so nothing here keeps slots for them.
+  The admin's own assignments are not held to these limits.
+- **Full assignments** (Final Factory's) pass the same readiness check as the admin's (`assignRefusal`, w11545): refused,
+  and never queued, unless the computer is online and its daemon says `fullProfileShared`. An owner also cannot
+  disconnect a full one while that is missing, since letting go cleans the folders both use; the admin still can.
+- **Before the admin turns it on:** w11545's fix is live on the hub and on the computers' daemons (without it an owner of
+  Final Factory is refused every computer), and Ben has said yes.
+- **The log** has a line for each change and each refusal of a share, with the login.
+- **Turning it off** stops further changes and leaves connected computers connected; the admin disconnects them on
+  Projects & People.
+
 **How S1 settles F4.** The hub's `Identity` is built from `auth.userInfos()`, which holds only the logins with a Final
 Factory grant, with their role there. So the app state's people list, the orchestrator set, `message_person` targets,
 the vault's people and device notices name only Final Factory people. `notifier.mayHear` drops a push to a login
@@ -508,11 +553,22 @@ the project archived at the hub.
   below. `fff-cell@` does not match the hub's `fff-agent@*.service` stop.
 - **Its memory (w11540).** Final Factory's cell was killed at its 1.5G cap seconds after each start on 2026-12-24.
   *Measured* on biscuit, 2026-12-25, single short runs on made data with no chat running: a cell peaks at 317 MB empty,
-  817 MB with 8,872 agent sessions, 762-957 MB with 17,745. What took the live one past 1.5G is not known. Caps:
-  - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 96 MB per 1,000 sessions, at most 3 GB (*a guess*: about three
-    times the measured peak), and never more than the VM's memory less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
+  817 MB with 8,872 agent sessions, 762-957 MB with 17,745. Caps:
+  - What took the live one past 1.5G, then past 3G (*measured*, 2026-12-26: seven kills in 30 minutes, about 2.9 GB held
+    each time), were jobs that read whole transcripts at each start. The secret scan and the search index now read any
+    transcript a few MB at a time (`server/filePieces.ts`). *Measured* on biscuit on made data of the live cell's shape
+    (2,862 transcripts, 2.9 GB of text, the largest 500 MB): a start's peak went from 2,300 to 988 MB with the scan, from
+    1,647 to 787 MB without it. The data guard's compressing and the spend record's jobs read the same way: compressing one
+    300 MB transcript went from 1,062 to 158 MB, reading a 120 MB one for the spend record from 395 to 235 MB. A scan stopped midway goes on
+    where it stopped (docs/vault.md). A start logs what the data folder holds as `data: …` (counts and sizes, no names).
+  - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 256 MB per 1,000 sessions, at most 3 GB or half of the VM's room,
+    whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory
+    less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
     highest recorded peak is 4.1 GB, file cache included) and the other cells' caps, though never under 1 GB. `create`
     uses it, `create --memory-max` over that room is refused, and each deploy raises a running cell's cap when its data has grown (it never lowers one).
+  - The cap is written to `/etc/systemd/system/fff-cell@<id>.service.d/memory.conf`. Drop-ins apply by file name, so it wins
+    over `systemctl set-property` (`50-MemoryMax.conf`). A higher cap a person set that way, or in a drop-in of their own, is
+    taken over as the cell's recorded cap at the next sizing.
   - When the VM itself runs short the kernel ends an agent first, then a cell, the hub last (`OOMScoreAdjust` 500, 300,
     -500). An agent has a cap of its own (`MemoryMax=3G`) outside the cell's.
   - A chat whose Claude Code transcript is over 128 MB is cut to its last two compactions before it resumes
@@ -520,9 +576,12 @@ the project archived at the hub.
     2,263 MB).
 - **A cell that is down (w11540).** `fff-watchdog` looks at every active cell each 30 s. One that failed is started again
   after 2 minutes, then 4, 8, up to once an hour, for as long as it takes, and only while the VM has the cell's whole cap
-  free; one that runs but has not answered for 5 minutes is restarted. It never starts a cell that has not yet run for 10
-  minutes in a row on this VM (`/etc/fff/cells/<id>/seen-running`), one a person stopped (disabled), or anything while the
-  watchdog is paused. The hub (`server/cellDownAlert.ts`) tells the owners and its orchestrator once when any cell, on the VM
+  free; one that runs but has not answered for 5 minutes is restarted. Before each start its cap is sized anew
+  (`fff-cell raise-memory`). A cell that has not yet run for 10 minutes in a row on this VM
+  (`/etc/fff/cells/<id>/seen-running`) gets five restarts, then the watchdog gives up and the owners are told so. A cell that
+  systemd itself started again three times within 15 minutes counts as down although its unit is active at each look: its cap
+  is sized anew at each such restart, for the next start, and it is well again after 15 minutes with fewer than three. It never
+  starts one a person stopped (disabled), or anything while the watchdog is paused. The hub (`server/cellDownAlert.ts`) tells the owners and its orchestrator once when any cell, on the VM
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor
   (`scripts/supervise.ps1`) starts it again.
@@ -699,7 +758,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   "issue" | "revoke", cap?}`. It is routed by `cellInternal` after `CellIdentity.verify`, so only the hub's signed channel
   reaches it. Issue makes the machine's record (no ssh, its cap as `agentLimit`) or replaces its credential. Revoke
   drops a live link. The record stays.
-- **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts, admin only), with a
+- **The hub:** `PUT` and `DELETE /api/admin/projects/<id>/machines/<machine>` (server/index.ts; the admin, and a
+  project's owner while §3.2's setting is on), with a
   machine picker on the Projects tab (web/src/components/Projects.tsx).
   - Assign refuses Final Factory, an archived project, and a machine whose daemon did not offer `childDaemons` in its
     hello.
@@ -817,7 +877,7 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   wrong function.) A dispatcher that guesses wrong from a census up to 15 s old gets the parent's refusal and places
   elsewhere.
 - **Fairness between projects** comes from a cap and a reserve per project and machine (defaults: cap 2, reserve 1),
-  which the admin sets. A queue that crosses projects, with weighted shares, is left for later.
+  which the admin sets (or the project's owner, within what the others leave: §3.2). A queue that crosses projects, with weighted shares, is left for later.
 
 ## 8. The UI
 
@@ -837,6 +897,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   - **Projects:** a name, a repo URL, the runtime (Claude, or agy and Gemini 4 Neon), the GitHub identity (§3.4), the
     machines with their caps and reserves, and who gets it. Archive a project.
   - **Machines** per project: tick or untick, and set the cap and reserve.
+- **An owner's Computers** (a project's Settings, w11546): the same choice for one project, shown to its owners only while
+  §3.2's setting is on. The setting itself, and whose each computer is, are on the admin's Projects tab.
 - **Branding.** In a cell the header reads "Ryding Factory" and the project's name; Final Factory keeps "FF Factory",
   as `config.project` does today.
 
@@ -1112,7 +1174,7 @@ are Final Factory's, and every portal right is a Final Factory grant. Each step 
 - **Hub/cell decoupling (`server/auth.ts`, `server/index.ts`, `web/src/brand.ts`):** `Auth` checks `!this.isCell` (never `this.project === 'final-factory'`) for hub-only privileges (`writeHubPeople`, `ownsPortal`, portal-only `userInfos`). `server/index.ts` separates hub-only services from Final-Factory project features (`projectFeaturesOn`: Max, FFBox provider, intake, bug threads, lab fixtures, batch reverts, master batch watch, ffu post-merge watch, CI test history, gate tuning) so they run in the `final-factory` cell and stay off in non-FF cells. `web/src/brand.ts` preserves Final Factory branding under `/p/final-factory/`.
 - **Flag & VM scripts (`server/config.ts`, `server/projects.ts`, `deploy/vm/guest/fff-cell`):** `hub.finalFactoryCell` enables `final-factory` as an ordinary cell in `projects.json`. `fff-cell create` accepts `--copy-vault-key`, `--memory-max <size>` (writes a per-cell `memory.conf` drop-in; w11540: without it the cap is measured from the data, §4.7, which replaced `final-factory`'s fixed 1.5G), and `--no-start`.
 - **Old-URL forwarding (`server/h4Forward.ts`, `server/cellIdentity.ts`, `server/cellProxy.ts`):** `matchCellPath` recognizes `/p/<id>/provider`; when `finalFactoryAsCell` is on, legacy root `/api/intake/*`, `/mcp`, and FF `/api/*` routes forward to `/p/final-factory/...` while enforcing `w8913` grant isolation (403/404 for logins without a `final-factory` grant).
-- **Full-profile child daemon (`machine/childDaemons.ts`, `machine/daemon.ts`, `server/projects.ts`):** Enforces at most one `profile: 'full'` project per machine, shares `<root>/repo`, `<root>/sandboxes`, and Unity in place via `sharedRoot` while keeping child `daemon.json`, `secrets/`, `temp/`, and `rpc/` isolated, toggles `gameOwner` on assign/unassign, and queues offline `pendingAssign` assignments for `onFullProfileHello`.
+- **Full-profile child daemon (`machine/childDaemons.ts`, `machine/daemon.ts`, `server/projects.ts`):** Enforces at most one `profile: 'full'` project per machine, shares `<root>/repo`, `<root>/sandboxes`, and Unity in place via `sharedRoot` while keeping child `daemon.json`, `secrets/`, `temp/`, and `rpc/` isolated, toggles `gameOwner` on assign/unassign, and queues offline `pendingAssign` assignments for `onFullProfileHello`. **Refused until the shared root is safe (w11545):** the hub refuses `profile: 'full'` (`server/projectAssign.ts`, HTTP 409, nothing recorded or queued) unless the machine is online and its daemon's hello says `fullProfileShared`, which it says once it and the child know each other's workers in the temp folders, sandboxes and FFU slots they share. A queued assignment waits for the same flag. `final-factory` is refused the light profile.
 - **Migration & symmetric rollback (`server/h4FinalFactoryCell.ts`, `deploy/vm/guest/fff-migrate-h4`, `fffctl migrate-h4`):** `dry-run` snapshots live files to scratch, runs `--apply --on-copy`, checks `vaultCli verify` on both vaults, and verifies `--join` round-trip with zero writes to live data. That copy check (the dry run's, and the apply's while the portal still serves) writes from a systemd scope capped at `H4_COPY_WRITE_MBPS` (40 MB/s; `fffctl conf set`): uncapped, its ~17 GB snapshot and the split's copies on it froze the portal and got it restarted in the 2026-12-19 and 2026-12-21 dry runs, as ionice's idle class does not hold back the kernel's writeback. `apply` backs up hub files, provisions the cell, splits data, and verifies every count + byte-for-byte vault equality; `--join` merges post-cutover hub and cell state back into the hub. The cell's port is checked by `dry-run`, when `apply` is asked for, and again before the portal stops (`fff-cell check-port`). The new cell is then watched (w11540): 2 minutes before the portal starts again, where a restart, an out-of-memory kill, memory over 90% of its cap or a minute without an answer undoes everything; and 5 minutes with the portal up, where it is reported and nothing is put back (the hub has new data; the undo snapshot is kept, `fffctl migrate-h4 rollback` goes back). A failure before the split starts the portal and resumes the watchdog. A failure during or after the split puts the hub back from an undo snapshot and starts the portal; only when that undo fails is the portal left held (`/run/fff/portal.hold`, until a rollback or `fffctl start`), so it never runs on half-split data (w9964). The split also writes `data/migrate-h4.mutating` on /srv, which `fff-portal.service`'s ExecCondition turns back into the hold after a reboot, and `fffctl status` names it; `fff-migrate-h4.service`'s ExecStopPost (`after-stop`) does the exit trap's work when a SIGKILL skipped it (w9971). Live cut-over runs only after PRs 1–7 deploy, `fffctl migrate-h4 dry-run` passes on the portal VM, and Ben gives explicit go + answers `r440` Q2/Q3.
 - **Safe retry after the failed cut-over (w9964):** the first live apply (w8946) stopped the portal for about 18 minutes and then died on a port another cell held, and its exit trap crashed on an unbound variable. Now:
   - The dry run runs every check the apply makes (`preflight_checks`, and `fff-cell check`, which mirrors `fff-cell create`: port, URL, memory, an existing cell config's port). It names a free port (`fff-cell free-port`), and an apply with no `--port` takes it.

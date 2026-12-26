@@ -897,11 +897,11 @@ Checked by:
 ## Starting a project's stopped portal (w11544)
 
 `ops_worker` `cell_start` (`cell`: the project's id; `memory_max` optional; `text`: the person's words) starts a project's own
-portal that is down, for example one the watchdog leaves alone. It is gated like the restart above, but narrower:
+portal that is down, for example one the watchdog has stopped trying to start. It is gated like the restart above, but narrower:
 
 1. The portal checks that the caller is Lothsahn's or Ben's own orchestrator in a turn they started. A quote of an
    earlier message does not pass, unlike for a deploy or a restart; a 👍 passes only on a sentence that offers to start that
-   project's portal now. It also checks that this server runs the project, and that a cap is 256M to 3G. Then it leaves
+   project's portal now. It also checks that this server runs the project, and that a cap is at least 256M. Then it leaves
    `data/ops-cell-start.grant`: who, until when (15 minutes), which cell, and the cap if one was named.
 2. The worker runs `fffctl cell start <id>`, with no option. `fff-ops-priv` removes the grant before anything runs, refuses one
    for another cell, and asks `fff-cell start <id> --check` whether the cell can start. The worker's unit cannot write `/etc`,

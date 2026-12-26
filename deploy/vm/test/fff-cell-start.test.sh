@@ -68,7 +68,7 @@ export FFF_RUN_DIR FFF_CELLS_ETC FFF_CONF FFF_UNITS_DIR FFF_MEMINFO FFF_CGROUP_R
 U=fff-cell@shop.service
 n=0
 memory() { printf 'MemTotal: %d kB\nMemAvailable: %d kB\n' $(($1 * 1024)) $(($2 * 1024)) >"$FFF_MEMINFO"; }
-# fresh: a new server of 7934 MB with a cell that failed: 10000 chats (1024 + 960 MB wanted), recorded at 1536M, given up by
+# fresh: a new server of 7934 MB with a cell that failed: 3750 chats (1024 + 960 MB wanted), recorded at 1536M, given up by
 # the watchdog.
 fresh() {
   n=$((n + 1))
@@ -81,7 +81,7 @@ fresh() {
   echo '{"id":"legal","port":7411,"name":"Legal","state":"active"}' >"$ETC/legal/cell.json"
   echo '{"a":1}' >"$ROOT/projects/shop/config/config.json"
   echo key >"$ETC/shop/vault.key"
-  jq -cn '{sessions: [range(10000)]}' >"$ROOT/projects/shop/data/state.json"
+  jq -cn '{sessions: [range(3750)]}' >"$ROOT/projects/shop/data/state.json"
   echo '{"attempts":3,"nextAt":1766700000,"healthySince":0,"downSince":1766690000,"missSince":0}' >"$WD"
   echo 1048576000 >"$W/cgroup/cell/memory.current"
   echo 1572864000 >"$W/cgroup/cell/memory.peak"
@@ -132,12 +132,16 @@ out=$(cell start shop --memory-max 2G) || fail "start --memory-max 2G: $out"
 matches -x 'MemoryMax=2G' "$CAP" || fail "the cap asked for was not applied"
 fresh
 refused 'more than this VM can give shop' shop --memory-max 3G
-refused 'out of range' shop --memory-max 4G
-refused 'out of range' shop --memory-max 100M
+refused 'more than this VM can give shop' shop --memory-max 4G
+refused 'too small' shop --memory-max 100M
 refused 'must match' shop --memory-max 'lots'
 memory 7934 1500
 refused '1500 MB free' shop
-echo "ok: a cap asked for is applied, or refused when it is out of range or more than the server can spare"
+fresh
+memory 12000 9000
+out=$(cell start shop --memory-max 4G) || fail "a cap over 3G on a server with the room: $out"
+matches -x 'MemoryMax=4G' "$CAP" || fail "a cap over 3G was not applied"
+echo "ok: a cap asked for is applied, or refused when it is too small or more than the server can spare"
 
 fresh
 out=$(cell start shop --memory-max 1G --check) || fail "a low cap: $out"
