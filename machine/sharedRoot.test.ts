@@ -221,7 +221,8 @@ test('w11545: a project being unassigned lets an idle worker\'s job end, and goe
   };
   const d = child as unknown as {
     entries: Map<string, unknown>;
-    leaveRoot(on: boolean): void;
+    leaveRoot(on: boolean, since?: string): void;
+    pool: { inFlight(): string | undefined };
     drained(): boolean;
     nothingRuns(): boolean;
     leavingSince: number;
@@ -240,11 +241,21 @@ test('w11545: a project being unassigned lets an idle worker\'s job end, and goe
   assert.deepEqual(stops, [['idle', []], ['job', [false]]], 'not on purpose: it is told that its job ended');
   assert.equal(d.drained(), false, 'a turn is under way');
 
+  // The hour goes on across a restart of its daemon.
+  d.leaveRoot(false);
+  job.live = true;
+  d.leaveRoot(true, new Date(Date.now() - LEAVE_JOBS_MS).toISOString());
+  assert.equal(stops.length, 3);
+
   d.nothingRuns = () => true;
   d.outbox.push('its last report');
   d.welcomed = false;
   assert.equal(d.drained(), false, 'its portal has not got that');
   d.quietSince! -= LEAVE_OUTBOX_MS;
+  const { inFlight } = d.pool;
+  d.pool.inFlight = () => 'the sandboxes are being looked over';
+  assert.equal(d.drained(), false);
+  d.pool.inFlight = inFlight;
   assert.equal(d.drained(), true, 'a portal that stays away does not hold it');
   d.quietSince = undefined;
   d.welcomed = true;

@@ -375,16 +375,16 @@ describe('w11545: a full-profile project is disconnected', () => {
     await r.assign();
     r.disk.full();
     await r.children.unassign('final-factory');
-    assert.equal(r.children.leaving('final-factory'), false);
+    assert.equal(r.children.leaving('final-factory').leaving, false);
     r.disk.ok();
-    await r.until(() => r.children.leaving('final-factory'));
+    await r.until(() => r.children.leaving('final-factory').leaving);
     await r.assign();
     r.disk.full();
     await r.children.unassign('final-factory');
     r.disk.ok();
     await r.assign();
     await r.waits();
-    assert.equal(r.children.leaving('final-factory'), false);
+    assert.equal(r.children.leaving('final-factory').leaving, false);
   });
 
   it('a worker of it runs after its last word: the sandboxes stay with it until that one has ended', async (t) => {
@@ -439,6 +439,44 @@ describe('w11545: a full-profile project is disconnected', () => {
     again.reported('final-factory', { linked: true, version: 'v', drained: true } as any);
     await r.until(() => !again.hasFullProfile());
     assert.ok(r.sent.some((m) => m.type === 'project_unassigned'));
+  });
+
+  it('its config cannot be written at the assign: the hub is told, and its start is tried again', async (t) => {
+    const r = rig(t);
+    const config = childFiles(path.dirname(r.childApp)).config;
+    const was = CHILDREN.BACKOFF_MS;
+    CHILDREN.BACKOFF_MS = 20;
+    t.after(() => void (CHILDREN.BACKOFF_MS = was));
+    fs.mkdirSync(config, { recursive: true });
+    await r.assign();
+    await r.waits();
+    assert.ok(r.sent.some((m) => m.type === 'project_rollout' && m.ok === false));
+    assert.ok(!r.o.seen.includes('child starts'));
+    fs.rmdirSync(config);
+    await r.until(() => r.o.seen.includes('child starts'));
+  });
+
+  it('a list of sandboxes that cannot be read for a moment is read again, never replaced by an older one', async (t) => {
+    const r = rig(t);
+    const main = path.join(r.appDir, 'sandboxes.json');
+    const its = path.join(r.childApp, 'sandboxes.json');
+    fs.writeFileSync(main, '[{"id":"now"}]');
+    fs.writeFileSync(`${main}.1`, '[{"id":"old"}]');
+    const { readFileSync } = fs;
+    let locked = true;
+    t.after(() => void Object.assign(fs, { readFileSync }));
+    Object.assign(fs, {
+      readFileSync: (f: string, ...x: []) => {
+        if (locked && f === main) throw Object.assign(new Error('EBUSY: made up'), { code: 'EBUSY' });
+        return (readFileSync as (...a: unknown[]) => unknown)(f, ...x);
+      },
+    });
+    await r.assign();
+    await r.waits();
+    assert.ok(!r.o.seen.includes('child starts'));
+    locked = false;
+    await r.until(() => r.o.seen.includes('child starts'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(its, 'utf8')), [{ id: 'now' }]);
   });
 
   it('the list of sandboxes is on disk before it changes hands, either way, and an older one of the child is never read', async (t) => {

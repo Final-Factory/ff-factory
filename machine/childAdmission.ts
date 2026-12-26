@@ -193,6 +193,8 @@ export interface ChildReportReply {
   hubSessions?: string[];
   /** w11545: the project is being unassigned: start nothing, let each turn end, end the workers, then report `drained`. */
   leaving?: boolean;
+  /** Since when (ISO), across restarts of either daemon. */
+  leavingSince?: string;
 }
 
 export interface AdmissionServerDeps {
@@ -312,6 +314,7 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),
     ...(j.leaving === true ? { leaving: true } : {}),
+    ...(typeof j.leavingSince === 'string' ? { leavingSince: j.leavingSince } : {}),
     ...(Array.isArray(j.hubSessions) ? { hubSessions: j.hubSessions.filter((s): s is string => typeof s === 'string') } : {}),
   };
 }

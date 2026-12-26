@@ -1703,16 +1703,17 @@ export class Daemon {
    * worker left running (a build, a test run), for up to LEAVE_JOBS_MS; one stopped after that keeps the marks by which it is
    * told so. Then nothing of this daemon runs.
    */
-  private leaveRoot(on: boolean): void {
+  private leaveRoot(on: boolean, since?: string): void {
     if (on !== this.leavingRoot) log(on ? 'shared root: this project is being unassigned here: no worker starts, and each stops once its turn ends' : 'shared root: this project is assigned here again');
-    if (on && !this.leavingRoot) this.leavingSince = Date.now();
+    if (on && !this.leavingRoot) this.leavingSince = Date.parse(since ?? '') || Date.now();
     this.leavingRoot = on;
     if (!on) return void (this.quietSince = undefined);
     const timed = new Set(this.timed?.active() ?? []);
+    const nights = new Set(this.longRunHolds().map((h) => h.session));
     const jobsOver = Date.now() - this.leavingSince >= LEAVE_JOBS_MS;
     for (const [id, e] of this.entries) {
       if (!e.s.live || isMidTurn(e.s.info) || timed.has(id)) continue;
-      if (!e.s.info.backgroundTasks) e.s.stop();
+      if (!e.s.info.backgroundTasks && !nights.has(id)) e.s.stop();
       else if (jobsOver) {
         log(`shared root: worker ${id} is stopped with a job of it still running: this project has been leaving for ${Math.round(LEAVE_JOBS_MS / 60_000)} min`);
         e.s.stop(false);
@@ -1729,6 +1730,8 @@ export class Daemon {
       return false;
     }
     this.quietSince ??= Date.now();
+    // The pool's own look every 30 s begins no new wait.
+    if (this.pool.inFlight()) return false;
     if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) return true;
     if (Date.now() - this.quietSince < LEAVE_OUTBOX_MS) return false;
     log(`shared root: this project's portal has been away for ${Math.round(LEAVE_OUTBOX_MS / 60_000)} min: it leaves with ${this.outbox.length} messages not delivered`);
@@ -1739,8 +1742,7 @@ export class Daemon {
       ![...this.entries.keys()].some((id) => this.sessionLiveOwn(id)) &&
       ![...this.hostSessions.values()].some((h) => h.live) &&
       !this.lingeringHosts().length &&
-      !(this.timed?.active().length ?? 0) &&
-      !this.pool.inFlight()
+      !(this.timed?.active().length ?? 0)
     );
   }
 
@@ -2008,7 +2010,7 @@ export class Daemon {
           paused: this.pause.current(),
           // w11545: and from when a grow asked for it, until it has not asked for some looks
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
-          leaving: this.children?.leaving(project) ?? false,
+          ...(this.children?.leaving(project) ?? { leaving: false }),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
         }),
         onFullProfileChange: (active) => {
@@ -10294,7 +10296,7 @@ export class Daemon {
       if (this.cfg.sharedRoot) {
         if (reply.paused) this.pauseStop?.update(reply.paused.paused, reply.paused.detail ?? '');
         if (reply.devDriveHold !== undefined) this.parentDevDriveHold = reply.devDriveHold;
-        this.leaveRoot(reply.leaving === true);
+        this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
     });

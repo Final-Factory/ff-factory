@@ -274,6 +274,7 @@ export interface ChildRecord {
   holders?: string[];
   /** w11545, full profile: unassigned; it lets its workers' turns end and gives the sandboxes back, then it is gone. */
   leaving?: true;
+  leavingSince?: string;
 }
 
 /** The parent's list of its children: `<parent appDir>/children.json`. */
@@ -396,7 +397,18 @@ interface Child {
  * writes it (machine/sandboxes.ts save).
  */
 function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
-  const rows = readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true });
+  let rows: unknown[] | undefined;
+  if (fs.existsSync(from)) {
+    // One that cannot be read now (a lock on Windows) throws here, and is tried again: only a damaged one falls back to an older.
+    const text = fs.readFileSync(from, 'utf8');
+    try {
+      const list: unknown = JSON.parse(text);
+      if (Array.isArray(list)) rows = list;
+    } catch {
+      // damaged: below
+    }
+  }
+  rows ??= readJsonDurable<unknown[]>(from, { check: checkArray, inPlace: true });
   // What an earlier assignment left is as old as that: never what a damaged file falls back to.
   if (fresh) for (const file of [to, ...[1, 2, 3].map((k) => generationPath(to, k))]) fs.rmSync(file, { force: true });
   if (!rows) return false;
@@ -461,8 +473,9 @@ export class ChildDaemons {
     return undefined;
   }
 
-  leaving(project: string): boolean {
-    return !!this.children.get(project)?.rec.leaving;
+  leaving(project: string): { leaving: boolean; leavingSince?: string } {
+    const rec = this.children.get(project)?.rec;
+    return { leaving: !!rec?.leaving, ...(rec?.leavingSince ? { leavingSince: rec.leavingSince } : {}) };
   }
 
   /**
@@ -636,6 +649,7 @@ export class ChildDaemons {
   }
 
   private async assignNow(project: string, cap: number, reserve: number, token: string, profile: 'light' | 'full'): Promise<void> {
+    let taken: Child | undefined;
     try {
       if (!this.d.cfg.root) throw new Error('this daemon has no worker root: a child daemon needs a root install');
       if (this.unreadable) throw new Error(this.unreadable);
@@ -674,6 +688,7 @@ export class ChildDaemons {
         c = { rec, root, attempts: 0 };
         this.children.set(project, c);
       }
+      taken = c;
       // Never in the parent's log, whatever line names it (review of S3, item 7).
       addSecretValues([token.trim()]);
       this.admission.set(project, { cap, reserve });
@@ -691,6 +706,15 @@ export class ChildDaemons {
     } catch (e) {
       this.d.log(`child daemons: could not take project ${project}: ${(e as Error).message}`);
       this.d.send({ type: 'project_rollout', project, ok: false, why: `the machine could not take the assignment: ${(e as Error).message}` });
+      // Written down as assigned: its start is tried again, as at the main daemon's start.
+      if (!taken) return;
+      taken.failed = true;
+      taken.unwritten = true;
+      if (taken.proc) {
+        taken.restart = true;
+        this.stopProc(taken);
+      } else if (profile === 'full' && !taken.rec.handedOver) this.again(taken, () => this.takeSandboxes(taken!));
+      else this.exited(taken);
     }
   }
 
@@ -707,7 +731,7 @@ export class ChildDaemons {
       // w11545: the sandboxes are its until nothing of it runs; only then do they come back and does it go.
       if (c.rec.leaving) return this.drain(c);
       try {
-        this.commit(c, { ...c.rec, leaving: true });
+        this.commit(c, { ...c.rec, leaving: true, leavingSince: new Date(this.now()).toISOString() });
       } catch (e) {
         return this.unassignLater(c, e as Error);
       }
