@@ -127,8 +127,10 @@ export const deletable = (clone: string, f: Pick<LeftFile, 'path'>): boolean => 
 
 /**
  * A download or a repack writes its real object count into the header first, and nearly always a commit as its first object. A cut-off add
- * of large files says 1 there, a fast-import 0, and both the real count while git finishes the pack, but they begin with a file's content.
- * What cannot be told is no download. An index is made from its pack.
+ * of large files says 1 there, a fast-import 0, and both the real count while git finishes the pack, but an add always begins with a file's content.
+ * Two rare ones do pass: a fast-import whose first commit changes no file, stopped between the real count and the pack's final name, and a
+ * cut-off "git bundle unbundle", which looks just like a download (docs/machines.md). What cannot be told is no download. An index is made
+ * from its pack.
  */
 export async function isDownload(file: string): Promise<boolean> {
   if (!path.basename(file).startsWith('tmp_pack_')) return true;
