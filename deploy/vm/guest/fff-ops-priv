@@ -424,6 +424,11 @@ case "${1:-help}" in
               if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 dry-run: --agy-owner hub|final-factory"; fi
               h4_args+=(--agy-owner "$2"); shift 2
               ;;
+            --computers)
+              # w11545: none, or ID=AGENTS/KEPT and ID=out by commas; the script checks that every computer is named.
+              [ $# -ge 2 ] && [ ${#2} -le 600 ] && [[ $2 =~ ^(none|[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2})(,[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2}))*)$ ]] || refuse "migrate-h4 dry-run: --computers ID=AGENTS/KEPT|ID=out,...|none"
+              h4_args+=(--computers "$2"); shift 2
+              ;;
             --backup-target)
               [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 dry-run: --backup-target TARGET (machine alias like biscuit or user@host)"
               h4_args+=(--backup-target "$2"); shift 2
@@ -437,7 +442,7 @@ case "${1:-help}" in
               [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,2}$ ]] && [ "$2" -le 30 ] || refuse "migrate-h4 dry-run: --measure-minutes N (0-30)"
               h4_args+=(--measure-minutes "$2"); shift 2
               ;;
-            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N]" ;;
+            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N]" ;;
           esac
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
@@ -462,6 +467,11 @@ case "${1:-help}" in
               if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 apply: --agy-owner hub|final-factory"; fi
               h4_args+=(--agy-owner "$2"); shift 2
               ;;
+            --computers)
+              # w11545: none, or ID=AGENTS/KEPT and ID=out by commas; the script checks that every computer is named.
+              [ $# -ge 2 ] && [ ${#2} -le 600 ] && [[ $2 =~ ^(none|[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2})(,[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2}))*)$ ]] || refuse "migrate-h4 apply: --computers ID=AGENTS/KEPT|ID=out,...|none"
+              h4_args+=(--computers "$2"); shift 2
+              ;;
             --backup-target)
               [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 apply: --backup-target TARGET (machine alias like biscuit or user@host)"
               h4_args+=(--backup-target "$2"); shift 2
@@ -474,7 +484,7 @@ case "${1:-help}" in
               [ $# -ge 2 ] && [ "$2" = ben ] || refuse "migrate-h4 apply: --by ben (portal owner approval)"
               h4_by=$2; shift 2
               ;;
-            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
+            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
           esac
         done
         [ "$h4_by" = ben ] || refuse "migrate-h4 apply requires --by ben"
@@ -494,7 +504,7 @@ case "${1:-help}" in
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn" ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

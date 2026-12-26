@@ -369,9 +369,10 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   }
 
   // A computer handed to the Final Factory project runs a daemon of the cell's: taken back by the join, its agents are orphans.
+  // One only queued runs none yet (w11545): its entry goes with the project's record below.
   const projects = hubJson<{ projects?: Record<string, any>[] }>('projects.json');
   const ffProject = projects?.projects?.find((p) => p?.id === HUB_PROJECT);
-  const assigned = Object.keys(isObj(ffProject?.machines) ? ffProject.machines : {});
+  const assigned = Object.entries(isObj(ffProject?.machines) ? ffProject.machines : {}).flatMap(([id, m]) => (isObj(m) && m.pendingAssign === true ? [] : [id]));
   if (assigned.length) throw new H4JoinRefusal(`computers are assigned to the Final Factory project (${assigned.join(', ')}): unassign them on its project page first, so their agents end cleanly`);
 
   // ---- ids both sides gave out
