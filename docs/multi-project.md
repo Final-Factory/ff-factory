@@ -609,6 +609,12 @@ the project archived at the hub.
     1,647 to 787 MB without it. The data guard's compressing and the spend record's jobs read the same way: compressing one
     300 MB transcript went from 1,062 to 158 MB, reading a 120 MB one for the spend record from 395 to 235 MB. A scan stopped midway goes on
     where it stopped (docs/vault.md). A start logs what the data folder holds as `data: …` (counts and sizes, no names).
+  - At rest, half of what the process held was freed memory glibc had kept. The unit sets `MALLOC_MMAP_THRESHOLD_` and
+    `MALLOC_TRIM_THRESHOLD_` to 256 KB, which stops glibc raising them as it runs: *measured* on biscuit on the same data,
+    65 s after a start, one run each side by side, 693 MB went to 555 MB. `MALLOC_ARENA_MAX=2` gave little on top (541 MB).
+  - The portal logs its own peak (`memory: this process peaked at …`, `server/memoryLog.ts`) 2 minutes after a start and
+    when it has grown by 100 MB. systemd's "memory peak" and `memory.peak` count the file cache too, which the kernel takes
+    back at the cap, so they read as high as the cap on a healthy cell.
   - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 256 MB per 1,000 sessions, at most 3 GB or half of the VM's room,
     whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory
     less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
