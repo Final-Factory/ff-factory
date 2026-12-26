@@ -1,0 +1,1 @@
+- **A standing agent whose project moved to its own portal keeps its notes** (w11545). Its first run there copies the plain files of its folder with the computer's main daemon (up to 1 MB each); the old folder stays as it is.
