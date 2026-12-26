@@ -202,7 +202,7 @@ import { PeerLedger } from './peerLedger.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
-import { checkRouteBody, routeFollowUpTo, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkRouteBody, routeFollowUpTo, routeReplyBody, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
 import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
@@ -4810,13 +4810,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           const mine = me && agents.orchestrators.personalOf(me.userId, false);
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
-          const events = store.readTranscript(mine.info.id, CHAT_TAIL);
-          if (b.afterSeq !== undefined) {
-            return { status: 200, body: routeFollowUpTo(events, b.id, b.afterSeq) };
-          }
-          const reply = routeReplyTo(events, b.id);
-          const seq = reply.done ? routeReplySeq(events, b.id) : undefined;
-          return { status: 200, body: seq !== undefined ? { ...reply, seq } : reply };
+          return { status: 200, body: routeReplyBody(store.readTranscript(mine.info.id, CHAT_TAIL), b) };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
         personAsks: (body) => {
