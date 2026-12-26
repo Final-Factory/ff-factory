@@ -123,6 +123,33 @@ if (r.errors.length || r.total !== 2) throw new Error(JSON.stringify(r));`,
   assert.ok(!zlib.gunzipSync(fs.readFileSync(path.join(dir, 'data/transcripts/b.jsonl.gz'))).includes(GHP), 'the zipped one too');
 });
 
+test('w11540: compressing an idle transcript and the spend jobs hold a few MB of it, whatever its size', (t) => {
+  const dir = tmpDir('big-guard-', t);
+  big(path.join(dir, 'data/transcripts/a.jsonl'));
+  big(path.join(dir, 'data/transcripts/b.jsonl.gz'), { gz: true });
+  const held = heldBy(
+    dir,
+    `const { gzipFile } = await load('./dataGuard.ts');
+const { Store } = await load('./store.ts');
+const store = new Store(dir + '/data');
+const kinds = [];
+for (const id of ['a', 'b']) {
+  const e = await store.readSpendEvents(id, 2 * ${BIG});
+  if (!e || e.length < 8000 || e.some((x) => x.text) || e[0].chars < 16000) throw new Error('events ' + e?.length);
+}
+if (await store.readSpendEvents('a', ${BIG} / 2) || await store.readSpendEvents('b', ${BIG} / 2)) throw new Error('over the limit, yet read');
+const r = await gzipFile(dir + '/data/transcripts/a.jsonl');
+if (!r || r.from < ${BIG}) throw new Error(JSON.stringify(r));
+const last = await store.tailText('a', 1);
+if (!String(last?.text ?? last).includes('the reactor')) throw new Error('tail');`,
+  );
+  t.diagnostic(`held ${(held / 1048576).toFixed(0)} MB`);
+  assert.ok(held < HELD, `held ${(held / 1048576).toFixed(0)} MB`);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'data/transcripts')).sort(), ['a.jsonl.gz', 'a.jsonl.gz.tail', 'b.jsonl.gz']);
+  const tail = fs.readFileSync(path.join(dir, 'data/transcripts/a.jsonl.gz.tail'), 'utf8');
+  assert.equal(JSON.parse(tail.slice(0, tail.indexOf('\n'))).whole, false, 'the tail file says it is only the end');
+});
+
 test('w11540: a scan killed midway goes on where it stopped, and reads again only what changed', async (t) => {
   const dir = tmpDir('scrub-resume-', t);
   const tr = path.join(dir, 'transcripts');
