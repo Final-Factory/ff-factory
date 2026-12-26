@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenFile, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenFile, type ChildProc } from './childDaemons.ts';
 import type { DaemonConfig } from './daemon.ts';
 
 function tmpDir(prefix: string): string {
@@ -69,6 +69,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     assert.equal(cfg.rpcKeyFile, path.join(childDir, 'secrets', 'daemon-rpc.key'));
     assert.equal(cfg.tray, false);
     assert.equal(cfg.leftovers, true);
+    assert.deepEqual(cfg.cleanup, { everyMinutes: 0, softFreeGB: 0 }, "the shared disk is the parent's to clean (w11545)");
 
     // childEnv with sharedRoot=true keeps PATH intact while stripping per-daemon/session FF_* and TMP
     const env = childEnv(
@@ -93,7 +94,7 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     assert.equal(env.TMPDIR, undefined);
   });
 
-  it('assigns final-factory with profile: full, hands over sandboxes.json, toggles gameOwner, and restores on unassign', async () => {
+  it('assigns final-factory with profile: full, hands over sandboxes.json, toggles gameOwner, and restores on unassign', async (t) => {
     const base = tmpDir('ff-w8946-full-');
     const root = path.join(base, 'ffw');
     const appDir = path.join(root, 'daemon');
@@ -155,7 +156,17 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
       fs.writeFileSync(path.join(cf.appDir, 'sandboxes.json'), updatedSb);
       fs.utimesSync(path.join(cf.appDir, 'sandboxes.json'), future, future);
 
+      // w11545: it goes only once its daemon says nothing of its runs here; a report without that changes nothing.
+      const look = CHILDREN.HANDOVER_LOOK_MS;
+      CHILDREN.HANDOVER_LOOK_MS = 20;
+      t.after(() => (CHILDREN.HANDOVER_LOOK_MS = look));
       await children.unassign('final-factory');
+      children.reported('final-factory', { linked: true, version: 'test-ver' } as any);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(children.hasFullProfile(), true, 'its workers still run: it keeps the sandboxes');
+      assert.equal(sent.some((m) => m.type === 'project_unassigned'), false);
+      children.reported('final-factory', { linked: true, version: 'test-ver', drained: true } as any);
+      for (let i = 0; i < 200 && !sent.some((m) => m.type === 'project_unassigned'); i++) await new Promise((r) => setTimeout(r, 10));
       assert.equal(children.hasFullProfile(), false);
       assert.deepEqual(toggled, [true, false]);
       assert.equal(fs.readFileSync(path.join(appDir, 'sandboxes.json'), 'utf8'), updatedSb);

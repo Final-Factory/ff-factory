@@ -14,6 +14,7 @@ import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
 import { migrateConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
+import { splitWorkers } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
 import { SessionManager, compactCommand, isMidTurn, resumesAnswered, resumesUnanswered, seedSdkCost, snapshotOf } from './sessions.ts';
 import { BenchHolderWatch } from './benchHolders.ts';
@@ -69,7 +70,7 @@ import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { standingControlRefusal } from './standing.ts';
 import { ownPath } from './ownPath.ts';
-import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type ProjectRecord } from './projects.ts';
+import { PROJECT_CAP, PROJECT_RESERVE, Projects, cellSecret, type CellTarget, type ProjectRecord } from './projects.ts';
 import { assignRefusal, fullAssignmentsLine } from './projectAssign.ts';
 import { CellRequests } from './cellRequests.ts';
 import { setPasswordPage } from './setPasswordPage.ts';
@@ -114,6 +115,7 @@ import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { dataSizes } from './dataSizes.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
@@ -185,6 +187,7 @@ import {
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
 import type { ProjectPoolPolicy } from './projects.ts';
+import { cellProblem, changeOwnerMachines, inScope, profileNeeded, profileProblem, roomFor, takingProblem } from './ownerMachines.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
@@ -221,6 +224,7 @@ import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
 import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
+import { Turns } from '../shared/turns.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
 import { pageNamedSessions, pageSession, pageSessions, PageSessionsCache, pageWork, SESSION_REVS_FILE, SessionRevs, sessionsPart, stateSizes } from './pageState.ts';
 import { dropKeptParts, hashOf } from '../shared/pageParts.ts';
@@ -347,6 +351,8 @@ const store = new Store(cfg.dataDir);
 // w11534: since H4 the portal's requests are here on the hub and Final Factory's in its cell; each looks up the other's by id.
 if (isPortalOnlyHub(cfg)) store.peer = new PeerLedger('the Final Factory ledger');
 else if (cfg.cellMode?.project === 'final-factory') store.peer = new PeerLedger("the portal's ledger");
+// w11545: a worker of both sides is never judged finished here: its Final Factory requests are not in this portal's books.
+if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.work.has(id));
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -538,6 +544,7 @@ const afterResumes: Promise<void> = new Promise<void>((r) => setTimeout(r, 30_00
 // Records and files written before their store redacted, or before a token shape was known (w1584): masked at start, once
 // per scrub version for the whole data folder (server/scrubSecrets.ts). Paths and counts only in the log.
 setTimeout(async () => {
+  void dataSizes(cfg.dataDir).then((line) => console.log(`data: ${line}`), () => {}); // w11540: before the jobs that read them
   // w5613: both halves yield to the event loop (the records in slices, the files on their own thread).
   const held = await store.scrubSecrets().catch((e: NodeJS.ErrnoException) => (console.warn(`secrets: the held records' scrub failed (${e?.code ?? e?.name ?? 'error'})`), 0));
   if (held) console.log(`secrets: redacted ${held} secret(s) in the sessions and work items held`);
@@ -997,32 +1004,53 @@ if (!cfg.cellMode) {
   // for any pending full-profile (or offline-queued) assignments on it.
   machines.onFullProfileHello = (mid) => {
     if (!cellProxy) return;
-    const pending = projects.pendingFor(mid);
-    if (!pending.length) return;
-    void (async () => {
-      for (const entry of pending) {
-        const cell = projects.cellOf(entry.project);
-        if (!cell) continue;
-        const unsafe = assignRefusal({ project: entry.project, machine: mid, profile: entry.profile, sharedSafe: machines.fullProfileShared(mid) });
-        if (unsafe) {
-          console.warn(`w11545: the queued assignment of ${mid} to "${entry.project}" waits: ${unsafe}`);
-          continue;
-        }
-        try {
-          const r = await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap: entry.cap });
-          const token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
-          if (typeof token !== 'string' || !token) {
-            console.warn(`w8946: pendingAssign for ${mid} -> "${entry.project}": cell did not issue credential (${r.status || 'unreachable'})`);
-            continue;
-          }
-          machines.post(mid, { type: 'project_assign', project: entry.project, cap: entry.cap, reserve: entry.reserve, token, ...(entry.profile === 'full' ? { profile: entry.profile } : {}) });
-          projects.setMachine(entry.project, mid, { cap: entry.cap, reserve: entry.reserve, ...(entry.profile === 'full' ? { profile: entry.profile } : {}) });
-          console.log(`w8946: attached pending ${entry.profile}-profile assignment of ${mid} to "${entry.project}"`);
-        } catch (e) {
-          console.warn(`w8946: pendingAssign for ${mid} -> "${entry.project}" failed: ${(e as Error).message}`);
-        }
-      }
-    })();
+    // w11546: each in its project's turn on this computer, and read again there: it may be unassigned by then.
+    for (const { project } of projects.pendingFor(mid)) void shareTurns.run(`${project} ${mid}`, () => attachQueued(mid, project)).catch((e) => console.warn(`w8946: pendingAssign for ${mid} -> "${project}" failed: ${(e as Error).message}`));
+  };
+  const attachQueued = async (mid: string, project: string) => {
+    const queued = () => projects.pendingFor(mid).find((x) => x.project === project);
+    const entry = queued();
+    const cell = projects.cellOf(project);
+    if (!entry || !cell) return;
+    const unsafe = () => assignRefusal({ project, machine: mid, profile: entry.profile, sharedSafe: machines.fullProfileShared(mid) });
+    const why = unsafe();
+    if (why) return console.warn(`w11545: the queued assignment of ${mid} to "${project}" waits: ${why}`);
+    const { token, status } = await issueCredential(cell, mid, entry.cap);
+    if (!token) return console.warn(`w8946: pendingAssign for ${mid} -> "${project}": cell did not issue credential (${status || 'unreachable'})`);
+    const late = queued() ? unsafe() : 'it is no longer queued';
+    if (late) return console.warn(`w11546: the queued assignment of ${mid} to "${project}" was not made: ${late}; ${await revokeCredential(cell, mid)}`);
+    const share = { cap: entry.cap, reserve: entry.reserve, ...(entry.profile === 'full' ? { profile: entry.profile } : {}) };
+    machines.post(mid, { type: 'project_assign', project, token, ...share });
+    projects.setMachine(project, mid, share);
+    console.log(`w8946: attached pending ${entry.profile}-profile assignment of ${mid} to "${project}"`);
+  };
+  // w11546: a share whose credential ended with no new one delivered (a change that failed half way) gets one now.
+  machines.onChildDaemonsHello = (mid) => {
+    if (!cellProxy) return;
+    for (const project of projects.renewalsFor(mid)) void shareTurns.run(`${project} ${mid}`, () => renewCredential(mid, project)).catch((e) => console.warn(`w11546: ${mid} got no new credential for "${project}": ${(e as Error).message}`));
+  };
+  const renewCredential = async (mid: string, project: string) => {
+    const share = () => (projects.renewalsFor(mid).includes(project) ? projects.assignedTo(mid).find((x) => x.project === project) : undefined);
+    const cell = projects.cellOf(project);
+    const was = share();
+    if (!was || !cell) return;
+    const unsafe = assignRefusal({ project, machine: mid, profile: was.profile ?? 'light', sharedSafe: machines.fullProfileShared(mid) });
+    if (unsafe) return console.warn(`w11546: ${mid} waits for its new credential for "${project}": ${unsafe}`);
+    const { token, status } = await issueCredential(cell, mid, was.cap);
+    if (!token) return console.warn(`w11546: ${mid} got no new credential for "${project}" (${status || 'unreachable'}): it asks again at its next hello`);
+    if (!share()) return console.warn(`w11546: ${mid} no longer needs a credential for "${project}"; ${await revokeCredential(cell, mid)}`);
+    const { project: _p, ...keep } = was;
+    machines.post(mid, { type: 'project_assign', project, token, ...keep });
+    projects.setMachine(project, mid, keep);
+    console.log(`w11546: ${mid} has a new credential for "${project}", with the share it had (cap ${was.cap}, reserve ${was.reserve})`);
+  };
+  // w11546: a computer removed from the portal is nobody's, whatever enrols under its name later.
+  machines.onRemoved = (mid) => {
+    try {
+      if (projects.forget({ machine: mid }).length) console.log(`w11546: ${mid} was removed: it is no longer recorded as anyone's`);
+    } catch (e) {
+      console.warn(`w11546: ${mid} was removed, but whose it was could not be cleared: ${(e as Error).message}`);
+    }
   };
   // w8913 S5a (§4.6): the hub's secret of each remote cell a machine runs, sent at each welcome of its daemon.
   machines.cellSecretsFor = (id) => projects.remoteOn(id).map((p) => ({ project: p.id, secret: cellSecret(secretsDirOf(configPath()), p.id) }));
@@ -2594,7 +2622,7 @@ route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
   // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
   const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled };
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -2802,13 +2830,124 @@ function assignableProject(id: string): { p: ProjectRecord; cell: NonNullable<Re
   if (!cell) throw new HttpError(409, `the project "${id}" has no cell to issue the machine's credential`);
   return { p, cell };
 }
+// w11546 (§3.2, server/ownerMachines.ts): who may change a project's computers. The admin always; an owner of that project
+// only while the admin's setting is on, and only for the computers it lets them use. While it is off, everyone but the
+// admin gets the refusal they always got. Checked before anything is looked up, so a refusal tells a stranger nothing.
+interface MachineActor {
+  by: string;
+  admin: boolean;
+}
+function machineActor(req: http.IncomingMessage, id: string, mid?: string): MachineActor {
+  const by = auth.user(req);
+  if (auth.isAdmin(by)) return { by: by!, admin: true };
+  const s = projects.ownerMachines();
+  if (!by || cfg.cellMode || s.mode === 'off') return { by: adminOf(req), admin: true }; // throws: not the admin
+  if (auth.roleIn(by, id) !== 'owner') throw new HttpError(403, "only the project's owners and the admin choose its computers");
+  if (mid !== undefined && !inScope(s, by, mid)) throw new HttpError(403, 'you may connect only the computers recorded as yours: ask the admin');
+  return { by, admin: false };
+}
+const DEFAULT_SHARE = { cap: PROJECT_CAP, reserve: PROJECT_RESERVE };
+const roomOn = (id: string, mid: string) => {
+  const m = store.machines.get(mid);
+  return roomFor(projects.list(), id, mid, m ? agentCap(m) : 0, DEFAULT_SHARE);
+};
+/** One change at a time of a project's share of a computer (w11546): assign, unassign, and what a hello sets off. */
+const shareTurns = new Turns();
+/** An owner's change never lines up behind another: a row of them would hold off the admin's disconnect. */
+function noOverlap(req: http.IncomingMessage, id: string, mid: string) {
+  if (!machineActor(req, id, mid).admin && shareTurns.busy(`${id} ${mid}`)) throw new HttpError(409, `another change of ${mid} for this project is still running: try again in a moment`);
+}
+/** A credential for `mid` from the project's cell, which ends the one before it. */
+async function issueCredential(cell: CellTarget, mid: string, cap: number): Promise<{ token?: string; status: number }> {
+  const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
+  let token: unknown;
+  try {
+    token = r.status === 200 ? (JSON.parse(r.body) as { token?: unknown }).token : undefined;
+  } catch {
+    token = undefined;
+  }
+  return { status: r.status, ...(typeof token === 'string' && token ? { token } : {}) };
+}
+/** A credential the machine will not use is taken back; a revoke that fails is said, never thrown over the answer. */
+async function revokeCredential(cell: CellTarget, mid: string): Promise<string> {
+  try {
+    const v = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
+    return v.status >= 200 && v.status < 300 ? 'the credential is revoked again' : `revoking the credential failed (${v.status || 'unreachable'})`;
+  } catch (e) {
+    return `revoking the credential failed: ${(e as Error).message}`;
+  }
+}
+/**
+ * w11546: why an owner's share is refused, beyond the checks the admin's passes too. `was` is the project's share there now.
+ * A lapsed one is no claim: others may have taken its room while the project was archived.
+ */
+function ownerProblem(id: string, mid: string, want: { cap: number; reserve: number; profile: 'light' | 'full' }, was: ReturnType<typeof shareNow>): string | undefined {
+  const claim = was?.lapsed ? undefined : was;
+  const cell = projects.cellOf(id);
+  return (claim || !cell ? undefined : cellProblem(cell)) ?? profileProblem(id, want.profile, claim) ?? takingProblem(roomOn(id, mid), mid, want, claim);
+}
+function shareNow(id: string, mid: string) {
+  const all = projects.list().find((p) => p.id === id)?.machines;
+  const m = all && Object.hasOwn(all, mid) ? all[mid] : undefined;
+  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}) };
+}
+/** What an owner is told of their project after a change: its computers, never the record's other fields. */
+const projectFor = (a: MachineActor, p: ProjectRecord) => (a.admin ? p : { id: p.id, name: p.name, machines: p.machines ?? {} });
+const asWho = (a: MachineActor) => (a.admin ? a.by : `${a.by} (an owner of the project, not the admin; w11546)`);
+
+/**
+ * w11546: what an owner needs to choose a computer for their project, and nothing else: each computer they may use (id,
+ * name, online, why it cannot take the project now, its agent slots and the room other projects leave, never whose) and
+ * their own project's assignments. `on: false` while the setting is off.
+ */
+route('GET', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines', async (req, [id]) => {
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  const me = auth.user(req);
+  if (!auth.isAdmin(me) && projects.ownerMachines().mode === 'off' && auth.roleIn(me, id) === 'owner') return { on: false, machines: [] };
+  const a = machineActor(req, id);
+  const p = projects.list().find((x) => x.id === id);
+  if (!p) throw new HttpError(404, `no project "${id}"`);
+  if (p.builtIn || p.archived) return { on: false, machines: [] };
+  const s = projects.ownerMachines();
+  const profile = profileNeeded(id);
+  // The admin is not held to an owner's limits, but sees here what one is told of the room.
+  const ownerRefusal = (mid: string) => (a.admin ? takingProblem(roomOn(id, mid), mid, { cap: 1, reserve: 0, profile }) : ownerProblem(id, mid, { cap: 1, reserve: 0, profile }, undefined));
+  const out = [];
+  for (const m of machines.list()) {
+    const share = shareNow(id, m.id);
+    const usable = a.admin || inScope(s, a.by, m.id);
+    if (!usable && !share) continue;
+    const base = { id: m.id, ...(m.name ? { name: m.name } : {}), online: machines.isOnline(m.id), usable, ...(share ? { share } : {}) };
+    if (!usable) {
+      out.push(base);
+      continue;
+    }
+    const room = roomOn(id, m.id);
+    const refusal = share ? undefined : (ownerRefusal(m.id) ?? assignRefusal({ project: id, machine: m.id, profile, sharedSafe: machines.fullProfileShared(m.id) }) ?? machines.childDaemonsRefusal(m.id, profile));
+    out.push({ ...base, room: { slots: room.slots, maxCap: room.maxCap, maxReserve: room.maxReserve }, ...(refusal ? { refusal } : {}) });
+  }
+  return { on: s.mode !== 'off', profile, machines: out };
+});
+// w11546: the admin's switch, and whose each computer is. The one writer of that setting: no set_app_config key reaches it.
+route('PUT', '/api/admin/owner-machines', async (req) => {
+  adminOf(req);
+  if (cfg.cellMode || !cellRequests) throw new HttpError(404, 'not found');
+  const body = await readJson(req);
+  const by = adminOf(req);
+  const before = projects.ownerMachines();
+  const next = changeOwnerMachines(before, body, { machine: (m) => machines.hasMachine(m), login: (u) => !!auth.account(u) });
+  if (typeof next === 'string') throw new HttpError(400, next);
+  const after = projects.setOwnerMachines(next);
+  console.log(`w11546: ${by} changed owners connecting computers: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+  return { ownerMachines: after };
+});
 const shareOf = (v: unknown, dflt: number, min: number, name: string): number => {
   if (v === undefined) return dflt;
   if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > 64) throw new HttpError(400, `${name} is a whole number from ${min} to 64`);
   return v;
 };
 route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
-  const by = adminOf(req);
+  machineActor(req, id, mid);
   const { cell } = assignableProject(id);
   if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
   const body = ((await readJson(req)) ?? {}) as Record<string, unknown>;
@@ -2819,80 +2958,144 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     throw new HttpError(400, 'profile must be "light" or "full"');
   }
   const profile: 'light' | 'full' = body.profile === 'full' ? 'full' : 'light';
-  if (profile === 'full') {
-    const other = projects.fullProfileProject(mid);
-    if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
-  }
-  // w11545: before the queue below too, and before the cell issues a credential
-  const unsafe = assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
-  if (unsafe) throw new HttpError(409, unsafe);
-  const why = machines.childDaemonsRefusal(mid, profile);
-  if (why) {
-    // w8946: if the machine is enrolled but currently offline and profile === 'full', store pendingAssign so it
-    // seamlessly attaches on its next welcome (once it advertises fullProfileChild).
-    if (profile === 'full' && machines.hasMachine(mid) && !machines.isOnline(mid)) {
-      const p = projects.setMachine(id, mid, { cap, reserve, profile, pendingAssign: true });
-      console.log(`w8946: ${by} queued offline full-profile assignment of ${mid} to "${id}" (cap ${cap}, reserve ${reserve})`);
-      return { project: p, pendingAssign: true };
+  // w11546: one change of this project on this computer at a time, in the order asked.
+  noOverlap(req, id, mid);
+  return shareTurns.run(`${id} ${mid}`, async () => {
+    // Whether the project, the login's rights and the room are as this needs, as they stand now: asked after each wait,
+    // right before a change.
+    const ready = () => {
+      const { cell } = assignableProject(id);
+      const actor = machineActor(req, id, mid);
+      if (!actor.admin) {
+        const was = shareNow(id, mid);
+        const no = ownerProblem(id, mid, { cap, reserve, profile }, was) ?? assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
+        if (no) {
+          console.log(`w11546: refused ${asWho(actor)} assigning machine ${mid} to "${id}" (cap ${cap}, reserve ${reserve}, ${profile}): ${no}`);
+          throw new HttpError(409, no);
+        }
+      }
+      if (profile === 'full') {
+        const other = projects.fullProfileProject(mid);
+        if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
+      }
+      // w11545: before the queue below too, and before the cell issues a credential
+      const unsafe = assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
+      if (unsafe) throw new HttpError(409, unsafe);
+      return { cell, actor };
+    };
+    const { cell, actor } = ready();
+    const by = asWho(actor);
+    const why = machines.childDaemonsRefusal(mid, profile);
+    if (why) {
+      // w8946: if the machine is enrolled but currently offline and profile === 'full', store pendingAssign so it
+      // seamlessly attaches on its next welcome (once it advertises fullProfileChild).
+      if (profile === 'full' && machines.hasMachine(mid) && !machines.isOnline(mid)) {
+        const p = projects.setMachine(id, mid, { cap, reserve, profile, pendingAssign: true });
+        console.log(`w8946: ${by} queued offline full-profile assignment of ${mid} to "${id}" (cap ${cap}, reserve ${reserve})`);
+        return { project: projectFor(actor, p), pendingAssign: true };
+      }
+      throw new HttpError(409, why);
     }
-    throw new HttpError(409, why);
-  }
-  const r = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'issue', cap });
-  let token: string | undefined;
-  try {
-    token = r.status === 200 ? (JSON.parse(r.body) as { token?: string }).token : undefined;
-  } catch {
-    token = undefined;
-  }
-  if (typeof token !== 'string' || !token) throw new HttpError(502, `the project's cell did not issue the machine a credential (${r.status || 'unreachable'})`);
-  // A credential the machine will not use is taken back; a revoke that fails is said, never thrown over the answer.
-  const revoke = async (): Promise<string> => {
+    // A new credential ends the one before it. When this change then stops, a share the computer runs on now must not be left
+    // without one: it is given the new one with the share it had, or gets one at its next hello. Marked before the cell is
+    // asked, since its answer can be lost after it made one; the record written at the end has no mark.
+    const running = () => {
+      const was = shareNow(id, mid);
+      return was && !was.pendingAssign && !was.lapsed && projects.cellOf(id) ? was : undefined;
+    };
+    const had = running();
+    const marked = () => projects.renewalsFor(mid).includes(id);
+    const before = marked();
+    if (had) projects.markRenew(id, mid);
+    const { token, status } = await issueCredential(cell, mid, cap);
+    if (!token) {
+      // A plain refusal made no credential: the one it has still works, and a new one would restart its child for nothing.
+      if (had && !before && status >= 400 && status < 500) projects.markRenew(id, mid, false);
+      console.log(`w11546: ${by} did not get machine ${mid} for "${id}": its cell did not issue a credential (${status || 'unreachable'})${marked() ? '; the share it had gets a new one when the machine next connects' : ''}`);
+      throw new HttpError(502, `the project's cell did not issue the machine a credential (${status || 'unreachable'})`);
+    }
+    const letGo = async (e: unknown): Promise<string> => {
+      const kept = running();
+      const said = await revokeCredential(cell, mid);
+      console.log(`w11546: ${by} did not get machine ${mid} for "${id}": ${(e as Error).message}; ${said}${kept ? '; the share it had gets a new credential when the machine next connects' : ''}`);
+      return said;
+    };
     try {
-      const v = await cellProxy!.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' });
-      return v.status >= 200 && v.status < 300 ? 'the credential is revoked again' : `revoking the credential failed (${v.status || 'unreachable'})`;
-    } catch (re) {
-      return `revoking the credential failed: ${(re as Error).message}`;
+      ready();
+    } catch (e) {
+      const was = running();
+      if (was && machines.isOnline(mid)) {
+        machines.post(mid, { type: 'project_assign', project: id, cap: was.cap, reserve: was.reserve, token, ...(was.profile === 'full' ? { profile: 'full' as const } : {}) }, false);
+        projects.setMachine(id, mid, { cap: was.cap, reserve: was.reserve, ...(was.profile ? { profile: was.profile } : {}) });
+        console.log(`w11546: ${by} did not change machine ${mid} in "${id}": ${(e as Error).message}; it keeps the share it had (cap ${was.cap}, reserve ${was.reserve}), with the new credential`);
+        throw e;
+      }
+      throw new HttpError((e as HttpError).status ?? 409, `${(e as Error).message}; ${await letGo(e)}`);
     }
-  };
-  try {
-    machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token, ...(profile === 'full' ? { profile } : {}) });
-  } catch (e) {
-    throw new HttpError(409, `${(e as Error).message}; ${await revoke()}`);
-  }
-  let p: ProjectRecord;
-  try {
-    p = projects.setMachine(id, mid, { cap, reserve, ...(profile === 'full' ? { profile } : {}) });
-  } catch (e) {
-    // The machine took it but the hub could not keep it (review of S3, item 3): the machine lets it go again.
+    const share = { cap, reserve, ...(profile === 'full' ? { profile } : {}) };
     try {
-      machines.post(mid, { type: 'project_unassign', project: id });
-    } catch {
-      // the machine left: its next welcome's project_sync drops it
+      machines.post(mid, { type: 'project_assign', project: id, token, ...share });
+    } catch (e) {
+      throw new HttpError(409, `${(e as Error).message}; ${await letGo(e)}`);
     }
-    throw new HttpError(400, `${(e as Error).message}; ${await revoke()}`);
-  }
-  console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''})`);
-  return { project: p };
+    let p: ProjectRecord;
+    try {
+      p = projects.setMachine(id, mid, share);
+    } catch (e) {
+      // The machine took it but the hub could not keep it (review of S3, item 3): the machine lets it go again.
+      try {
+        machines.post(mid, { type: 'project_unassign', project: id });
+      } catch {
+        // the machine left: its next welcome's project_sync drops it
+      }
+      const said = await revokeCredential(cell, mid);
+      console.warn(`w11546: ${by} assigned machine ${mid} to "${id}" but the hub could not record it: ${(e as Error).message}; the machine lets it go again; ${said}`);
+      throw new HttpError(400, `${(e as Error).message}; ${said}`);
+    }
+    console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''})`);
+    return { project: projectFor(actor, p) };
+  });
 });
 route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
-  const by = adminOf(req);
+  machineActor(req, id, mid);
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
-  const before = projects.list().find((x) => x.id === id);
-  if (!before) throw new HttpError(404, `no project "${id}"`);
-  if (before.builtIn) throw new HttpError(400, `${before.name}'s machines are every enrolled machine; none is assigned to it`);
-  if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
-  // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
-  machines.post(mid, { type: 'project_unassign', project: id }, false);
-  const cell = projects.cellOf(id);
-  const r = cell ? await cellProxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' }) : undefined;
-  let p: ProjectRecord;
-  try {
-    p = projects.setMachine(id, mid, null);
-  } catch (e) {
-    throw new HttpError(400, (e as Error).message);
-  }
-  console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
-  return { project: p, ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
+  const proxy = cellProxy;
+  noOverlap(req, id, mid);
+  // w11546: after a change of this project on this computer that is still running, or that one would record it again.
+  return shareTurns.run(`${id} ${mid}`, async () => {
+    const actor = machineActor(req, id, mid);
+    const by = asWho(actor);
+    const before = projects.list().find((x) => x.id === id);
+    if (!before) throw new HttpError(404, `no project "${id}"`);
+    if (before.builtIn) throw new HttpError(400, `${before.name}'s machines are every enrolled machine; none is assigned to it`);
+    if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+    if (!actor.admin) {
+      const was = shareNow(id, mid);
+      if (!was) throw new HttpError(404, `${mid} is not assigned to this project`);
+      // Letting go of a full-profile share cleans the folders it has with the main portal's workers: only a computer whose
+      // daemon tells them apart (w11545) does that for an owner. A queued one never started, so it is only forgotten.
+      if (was.profile === 'full' && !was.pendingAssign && !machines.fullProfileShared(mid)) {
+        const no = `${mid} cannot be disconnected safely now: this project's workers and the main portal's use the same folders there, and the computer is offline or its FF Factory program does not yet tell them apart (w11545). Nothing was changed`;
+        console.log(`w11546: refused ${by} unassigning machine ${mid} from "${id}": ${no}`);
+        throw new HttpError(409, no);
+      }
+    }
+    // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
+    machines.post(mid, { type: 'project_unassign', project: id }, false);
+    const cell = projects.cellOf(id);
+    const r = cell ? await proxy.call(cell, 'POST', '/internal/machine-credential', { machine: mid, action: 'revoke' }) : undefined;
+    let p: ProjectRecord;
+    try {
+      p = projects.setMachine(id, mid, null);
+    } catch (e) {
+      console.warn(`w11546: ${by} unassigned machine ${mid} from "${id}" but the hub could not record it: ${(e as Error).message}`);
+      throw new HttpError(400, (e as Error).message);
+    }
+    // Again, now that no record lists it: a computer that came back meanwhile was told by project_sync to keep it.
+    machines.post(mid, { type: 'project_unassign', project: id }, false);
+    console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
+    return { project: projectFor(actor, p), ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
+  });
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first
@@ -6634,6 +6837,11 @@ setInterval(async () => {
             return h ? { id: h.info.id, status: h.info.status } : undefined;
           },
           removeSession: (id) => sessions.remove(id),
+          forgetComputers: (u) => {
+            const freed = projects.forget({ login: u });
+            if (freed.length) console.log(`w11546: the login ${u} was deleted: ${freed.join(', ')} is no longer recorded as theirs`);
+            return freed;
+          },
           pushEndpoints: (u) => notifier.list(u).map((x) => x.endpoint),
           unsubscribe: (e) => notifier.drop(e),
           memoryRoot,

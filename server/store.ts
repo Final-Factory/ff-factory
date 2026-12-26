@@ -1,3 +1,5 @@
+import { filePieces, lineBlocks } from './filePieces.ts';
+import { slimForSpend } from './spend.ts';
 import { redactInPlace, redactValue } from './secrets.ts';
 import { runSliced, type Steps } from './slices.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
@@ -77,13 +79,14 @@ export interface PrCreateResult {
   isError: boolean;
 }
 /** A compressed transcript's tail file keeps its last lines up to this size (w2026). */
-const TAIL_FILE_BYTES = 8 * 1024 * 1024;
+export const TAIL_FILE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Beside a compressed transcript, its last lines (`<id>.jsonl.gz.tail`, w2026): a tail read of a compressed transcript (every daemon
  * connect asks each of its sessions' last seq; the blocker watch and the ledger sweep read the last lines of idle workers) unzipped
  * the whole file synchronously, seconds each for a big one on the portal VM. The first line names the size of the .gz it was made
- * from (a tail file of another one is ignored) and whether it holds the whole transcript.
+ * from (a tail file of another one is ignored) and whether it holds the whole transcript. `text` may leave out the start of a
+ * transcript longer than TAIL_FILE_BYTES, as long as it is longer than that itself.
  */
 export function writeTailFile(gzPath: string, text: string | Buffer) {
   try {
@@ -135,9 +138,6 @@ function readTailFile(gzPath: string, lines: number): { text: string; whole: boo
 }
 
 const RESULT_MARK = '"kind":"result"';
-/** A background parse gives the loop a turn after this many bytes (about 20 ms of JSON.parse on the portal VM, a guess). */
-const PARSE_SLICE_BYTES = 2 * 1024 * 1024;
-const gunzipAsync = (b: Buffer, o: zlib.ZlibOptions) => new Promise<Buffer>((ok, no) => zlib.gunzip(b, o, (e, r) => (e ? no(e) : ok(r))));
 /** A turn of the event loop: timers, sockets and /api/health run before the caller goes on. */
 export const yieldLoop = () => new Promise<void>((r) => setImmediate(r));
 
@@ -305,6 +305,8 @@ export class Store {
   readonly work: Map<string, WorkItem>;
   /** w11534: the other half of a split ledger (the hub's and the Final Factory cell's, H4); look requests up with findWork. */
   peer?: PeerLedger;
+  /** w11545: whether a worker also had requests that went to the other portal at the split (server/splitWorkers.ts); unset: never split. */
+  split?: (s: { id: string; createdAt?: string }) => boolean;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
@@ -662,46 +664,45 @@ export class Store {
   }
 
   /**
-   * The whole transcript for a background job (w2026), without holding the event loop: read and unzipped off the main thread and
-   * parsed a few thousand lines at a time with a turn of the loop between. Undefined when it has none, or when it is larger than
-   * `maxBytes` (on disk, or unzipped), which a background job then leaves alone: a 1.3 GB coordinator transcript read whole held
-   * the loop for tens of seconds on every boot.
+   * A transcript's events for the spend record's background jobs, each cut to what its rules read (spend.ts slimForSpend), so the
+   * list of a 128 MB one is a few MB (w11540: whole, it took over 1 GB). Read, unzipped and parsed about 1 MB at a time with a turn
+   * of the loop between (w2026). Undefined when it has none, or when it is larger than `maxBytes` (on disk, or unzipped), which a
+   * background job then leaves alone: a 1.3 GB coordinator transcript read whole held the loop for tens of seconds on every boot.
    */
-  async readTranscriptAsync(sessionId: string, maxBytes: number): Promise<TranscriptEvent[] | undefined> {
+  async readSpendEvents(sessionId: string, maxBytes: number): Promise<TranscriptEvent[] | undefined> {
     const f = this.transcriptPath(sessionId);
     await fileWrites.landed(f);
-    let buf: Buffer;
+    let gz = false;
+    let end: number;
     try {
-      if ((await fs.promises.stat(f)).size > maxBytes) return undefined;
-      buf = await fs.promises.readFile(f);
+      end = (await fs.promises.stat(f)).size;
+      if (end > maxBytes) return undefined;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      try {
-        if ((await fs.promises.stat(`${f}.gz`)).size > maxBytes / 4) return undefined;
-        buf = await gunzipAsync(await fs.promises.readFile(`${f}.gz`), { maxOutputLength: maxBytes });
-      } catch {
-        return undefined;
-      }
+      gz = true;
+      const st = await fs.promises.stat(`${f}.gz`).catch(() => undefined);
+      if (!st || st.size > maxBytes / 4) return undefined;
+      end = st.size;
     }
     const out: TranscriptEvent[] = [];
-    let at = 0;
-    let since = 0;
-    while (at < buf.length) {
-      let nl = buf.indexOf(10, at);
-      if (nl < 0) nl = buf.length;
-      if (nl > at) {
-        try {
-          out.push(JSON.parse(buf.toString('utf8', at, nl).replace(/^\0+/, '')));
-        } catch {
-          // a torn line after a crash; skip it
+    let bytes = 0;
+    try {
+      for await (const block of lineBlocks(filePieces(gz ? `${f}.gz` : f, { gz, end }))) {
+        bytes += block.length;
+        if (bytes > maxBytes) return undefined;
+        for (const line of block.toString('utf8').split('\n')) {
+          if (!line) continue;
+          try {
+            out.push(slimForSpend(JSON.parse(line.replace(/^\0+/, '')) as TranscriptEvent));
+          } catch {
+            // a torn line after a crash; skip it
+          }
         }
-        since += nl - at;
-      }
-      at = nl + 1;
-      if (since >= PARSE_SLICE_BYTES) {
-        since = 0;
         await yieldLoop();
       }
+    } catch (e) {
+      if (gz) return undefined; // a damaged compressed file
+      throw e;
     }
     return out;
   }
@@ -859,8 +860,6 @@ export class Store {
     await fileWrites.landed(f);
     const gz = !fs.existsSync(f);
     if (gz && !fs.existsSync(`${f}.gz`)) return;
-    const raw = fs.createReadStream(gz ? `${f}.gz` : f, { highWaterMark: 4 * 1024 * 1024 });
-    const stream = gz ? raw.pipe(zlib.createGunzip()) : raw;
     const lineOf = (buf: Buffer, from: number, to: number) => {
       const line = buf.toString('utf8', from, to).replace(/^\0+/, '');
       if (!line || !keep(line)) return undefined;
@@ -870,24 +869,13 @@ export class Store {
         return undefined; // a torn line after a crash
       }
     };
-    let rest = Buffer.alloc(0);
-    try {
-      for await (const chunk of stream as AsyncIterable<Buffer>) {
-        const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
-        let at = 0;
-        for (let nl = buf.indexOf(10, at); nl >= 0; nl = buf.indexOf(10, at)) {
-          const e = lineOf(buf, at, nl);
-          if (e) yield e;
-          at = nl + 1;
-        }
-        rest = Buffer.from(buf.subarray(at));
+    for await (const buf of lineBlocks(filePieces(gz ? `${f}.gz` : f, { gz }))) {
+      for (let at = 0; at < buf.length; ) {
+        const nl = buf.indexOf(10, at);
+        const e = lineOf(buf, at, nl < 0 ? buf.length : nl);
+        if (e) yield e;
+        at = nl < 0 ? buf.length : nl + 1;
       }
-    } finally {
-      raw.destroy();
-    }
-    if (rest.length) {
-      const e = lineOf(rest, 0, rest.length);
-      if (e) yield e;
     }
   }
 

@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
 import { isLink } from './fsLink.ts';
-import { freeableBytes, localWorkWhy, norm, unpushedWorkWhy, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
+import { knowsWorker, unknownWorkerWhy } from './knownWorker.ts';
+import { freeableBytes, closedWorkWhy, localWorkWhy, norm, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
 import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, goneSlotTargetFresh, isCargoTarget, isGoneSlotTarget, isSlotCargoTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
@@ -55,6 +56,8 @@ export interface CleanupFacts {
   live: string[];
   /** Sessions a request still waits for (server/resumable.ts resumableSessions). */
   resumable: string[];
+  /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; absent (an older daemon, before the welcome): none is known, so none is judged finished. */
+  known?: string[];
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
   owners?: Record<string, SessionOwner>;
   /** When the portal last sent `owners` (ISO): a session newer than it may be on a request it does not list yet (w9027). */
@@ -232,7 +235,8 @@ export function judgeSession(sid: string, f: CleanupFacts): Pick<FolderRow, 'ver
     return { verdict: 'keep', why: `worker ${sid} was on ${list(open)}, which has not closed (it moved on to another worker, and may be resumed on it: the folder stays until it closes, w4671)` };
   }
   if (f.resumable.includes(sid)) return { verdict: 'keep', why: `a request still waits for worker ${sid}, or a check-in of its own is pending: the folder stays, its rebuildable bulk is listed below it once idle (w2223)` };
-  return { verdict: 'delete', why: `no open, stalled or paused request names worker ${sid}: its requests are closed, or it belongs to no request (an orphan); only a clone with commits on no remote or a stash keeps it (w3656)` };
+  if (!knowsWorker(f, sid)) return { verdict: 'keep', why: unknownWorkerWhy(sid) };
+  return { verdict: 'delete', why: `no open, stalled or paused request names worker ${sid}: its requests are closed, or it belongs to no request (an orphan); only a clone with unsaved work keeps it (commits on no remote, a stash, uncommitted or untracked files)` };
 }
 
 /** A folder named for requests ("w1332-comet-catch-tail", "results-w166"): by those requests' state. */
@@ -1132,10 +1136,8 @@ const unlessRunning = async <R extends FolderRow>(r: R, slots: SlotContext | und
 
 /**
  * One path judged by the ledger, then by the git repos in it (planFolders, and `ff-leftovers check`). A temp folder of a
- * worker whose requests all closed, or of no request, is held only by commits on no remote or a stash (w3656, cleanup.ts
- * unpushedWorkWhy, as the daemon's own pass judges it); every other DELETE row by any local work (localWorkWhy). Until
- * w3707 `check` used localWorkWhy for both, so a closed worker's folder holding a .git with no HEAD or refs read
- * "its git state could not be read" and KEEP while the pass judged it DELETE (ffa-f1beecb0 on LothDesktop, 2026-11-08).
+ * worker whose requests all closed, or of no request, is held by what the daemon's own pass finds in it (cleanup.ts
+ * closedWorkWhy: uncommitted files too since w11545); every other DELETE row by any local work (localWorkWhy).
  */
 export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string, gone?: string) => Promise<string | undefined>; unpushedWork?: (dir: string, gone?: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
   const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
@@ -1146,7 +1148,7 @@ export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slot
   // The cheap look first: a folder a program runs in needs no git check.
   const run = await unlessRunning(judged, slots);
   if (run.verdict !== judged.verdict) return run;
-  return unlessBorrowed(await withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone))) : o.localWork), f);
+  return unlessBorrowed(await withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone))) : o.localWork), f);
 }
 
 /** w11176: a DELETE row the daemon's pass keeps for a clone that borrows from it (w11049) is KEEP, with the pass's own reason. */
@@ -1263,7 +1265,7 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
       beat(`the git checks of ${dir}`);
       return check(dir, gone);
     };
-    const g = { localWork: step(o.localWork ?? ((d, gone) => localWorkWhy(d, 60_000, 0, gone))), unpushedWork: step(o.unpushedWork ?? ((d, gone) => unpushedWorkWhy(d, 60_000, 0, gone))) };
+    const g = { localWork: step(o.localWork ?? ((d, gone) => localWorkWhy(d, 60_000, 0, gone))), unpushedWork: step(o.unpushedWork ?? ((d, gone) => closedWorkWhy(d, 60_000, 0, gone))) };
     const got: FolderRow[] = [];
     const r = await judgeWithGit(p, f, now, o.slots, g);
     // An emptied slot is no candidate (w5168): nothing to free, and its folder stays.

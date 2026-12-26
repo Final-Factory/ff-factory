@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SHUT_MS, openShut, shutHelper, unlockDoomed } from '../machine/shutFolders.ts';
-import { hasRealCommits, runCleanup, touchedWhy, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
+import { hasRealCommits, planCleanup, runCleanup, touchedWhy, unpushedWorkWhy, type CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
 
@@ -55,16 +55,17 @@ const refused = (p: string) => {
   }
 };
 
-test('w11194: what an earlier removal left of a closed worker, locked, goes on the next pass', async (t) => {
+test('w11545: what an earlier removal left of a closed worker, locked, stays while it holds a repository git cannot read, and is reported', async (t) => {
   const w = world(t);
   w.age();
   w.lock([[w.objects, ''], [path.join(w.priv, 'note'), ''], [w.git, w.read], [w.priv, w.read]]);
   if (!refused(w.objects)) return t.skip('this account is refused nothing');
   if (win) await assert.rejects(removeTree(w.priv), /EPERM|EACCES/, 'this account may not delete in it');
   const p = await w.plan();
-  assert.deepEqual(p.items.map((i) => i.path), [w.dir], JSON.stringify(p.closedKept));
-  const ran = await runCleanup(p.items, w.guard);
-  assert.deepEqual([ran.failed, fs.readdirSync(w.temp)], [[], []], w.log.join('\n'));
+  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.priv, 'note')], JSON.stringify(p.closedKept));
+  assert.match(JSON.stringify(p.listed), /its git state could not be read/, 'and it is reported');
+  await runCleanup(p.items, w.guard);
+  assert.deepEqual([fs.readdirSync(w.temp), fs.existsSync(w.git)], [[path.basename(w.dir)], true], w.log.join('\n'));
 });
 
 test('w11194: objects that cannot be read keep a folder while its repository still names a commit', async (t) => {
@@ -263,8 +264,24 @@ for (const remote of [true, false])
     const plan = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard: { ...w.guard, openWhole }, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [w.dir] });
     assert.ok(asked);
     assert.equal(plan.items.some((i) => them[0]!.startsWith(i.path)), remote, w.log.join('\n') + JSON.stringify(plan.closedKept));
-    if (!remote) assert.match(JSON.stringify(plan.closedKept), /commits on no remote or a stash/);
+    if (!remote) assert.match(JSON.stringify(plan.closedKept), /holds a git repo with work that may be nowhere else/);
   });
+
+test("w11194: another program's old temp folder with a locked folder in it is opened and goes; when it cannot be opened, the log says once why it stays", async (t) => {
+  const w = world(t);
+  const p5 = path.join(w.temp, 'p5');
+  const shut = path.join(p5, 'tmp_7kkl2nj');
+  fs.mkdirSync(shut, { recursive: true });
+  for (const p of [shut, p5]) fs.utimesSync(p, OLD, OLD);
+  w.lock([[shut, '']]);
+  if (!refused(shut)) return t.skip('this user lists every folder');
+  const rules = [{ id: 'temp-old', dir: w.temp, olderThanHours: 1, match: 'p5', what: 'temp' }];
+  const plan = (guard: CleanupGuard) => planCleanup({ rules, guard, log: (l) => w.log.push(l) });
+  for (let i = 0; i < 2; i++) assert.deepEqual(await plan(w.guard), []);
+  assert.equal(w.log.filter((l) => /kept .*p5: a folder in it could not be read/.test(l)).length, 1);
+  const openWhole = async (dir: string) => (await openShut([dir], { ...w.deps, whole: true, guard: () => undefined, now: () => Date.now() + 2 * SHUT_MS })).length > 0;
+  assert.deepEqual((await plan({ ...w.guard, openWhole })).map((i) => i.path), [p5], w.log.join('\n'));
+});
 
 /** Repositories by a real person, for what git says of files it may not read. `lock` answers false when this user reads every file. */
 const people = (w: ReturnType<typeof world>) => {

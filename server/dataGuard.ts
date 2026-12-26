@@ -16,18 +16,21 @@
 //                             deletes inside the window, so a person decides (a bigger disk, a shorter window).
 //
 // The thresholds rest on docs/spend.md "Data guard": the numbers measured there (size, growth, gzip ratio).
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileWrites } from './writeLane.ts';
 import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import type { SpendStore } from './spend.ts';
 import type { DataGuardConfig, Footprint } from '../shared/spend.ts';
 export type { DataGuardConfig, Footprint };
-import { writeTailFile, type Store } from './store.ts';
+import { TAIL_FILE_BYTES, writeTailFile, type Store } from './store.ts';
+import { filePieces } from './filePieces.ts';
 
 const gzipAsync = promisify(zlib.gzip);
-const gunzipAsync = promisify(zlib.gunzip);
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
 export const DATA_GUARD_DEFAULTS: DataGuardConfig = { retainDays: 7, gzipAtUsedPercent: 50, pruneAtUsedPercent: 75, alertAtUsedPercent: 90, gzipIdleHours: 24, everyMinutes: 60 };
 /** A prune stops this many points of disk below pruneAtUsedPercent, so it does not run again an hour later. */
@@ -150,31 +153,50 @@ export interface GuardRun {
   error?: string;
 }
 
-/** Compress one transcript: written beside it, checked by reading it back, then the plain file goes. Returns its bytes before and after. */
+/**
+ * Compress one transcript: written beside it, checked by reading it back, then the plain file goes. Returns its bytes before and
+ * after. Read, compressed and checked about 1 MB at a time (w11540): whole, a 500 MB one took over 1 GB. The compressing runs off
+ * the main thread (the pool's), so the portal keeps answering.
+ */
 export async function gzipFile(file: string): Promise<{ from: number; to: number } | undefined> {
-  let raw: Buffer;
   // Lines on their way to it (w11167): it is written to, so not idle. Checked again below, in the same turn as the swap.
-  if (fileWrites.busy(file)) return undefined;
-  try {
-    raw = fs.readFileSync(file);
-  } catch {
-    return undefined;
-  }
-  // Off the main thread (the pool's), so the portal keeps answering while a big transcript is compressed.
-  const gz = await gzipAsync(raw, { level: 9 });
+  if (fileWrites.busy(file) || !fs.existsSync(file)) return undefined;
   const out = `${file}.gz`;
   const tmp = `${out}.tmp`;
-  fs.writeFileSync(tmp, gz);
-  // Only if nothing was appended meanwhile (a session resumed mid-pass) and the copy reads back whole.
-  const whole = (await gunzipAsync(fs.readFileSync(tmp))).equals(raw);
-  if (!whole || fileWrites.busy(file) || fs.statSync(file).size !== raw.length) {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  // Its last pieces, a little over what the tail file takes.
+  const last: Buffer[] = [];
+  let lastBytes = 0;
+  const read = async function* () {
+    for await (const p of filePieces(file)) {
+      hash.update(p);
+      bytes += p.length;
+      last.push(p);
+      lastBytes += p.length;
+      while (lastBytes - last[0].length > TAIL_FILE_BYTES) lastBytes -= last.shift()!.length;
+      yield p;
+    }
+  };
+  try {
+    await pipeline(Readable.from(read()), zlib.createGzip({ level: 9 }), fs.createWriteStream(tmp));
+    const back = createHash('sha256');
+    for await (const p of filePieces(tmp, { gz: true })) back.update(p);
+    // Only if nothing was appended meanwhile (a session resumed mid-pass) and the copy reads back whole.
+    if (!hash.digest().equals(back.digest()) || fileWrites.busy(file) || fs.statSync(file).size !== bytes) {
+      fs.rmSync(tmp, { force: true });
+      return undefined;
+    }
+  } catch (e) {
     fs.rmSync(tmp, { force: true });
-    return undefined;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; // deleted meanwhile
+    throw e;
   }
+  const to = fs.statSync(tmp).size;
   fs.renameSync(tmp, out);
-  writeTailFile(out, raw); // its last lines, so a tail read never unzips it whole (w2026)
+  writeTailFile(out, Buffer.concat(last)); // its last lines, so a tail read never unzips it whole (w2026)
   fs.rmSync(file, { force: true });
-  return { from: raw.length, to: gz.length };
+  return { from: bytes, to };
 }
 
 const removeTranscript = (dir: string, id: string) => fileWrites.remove(path.join(dir, `${id}.jsonl`), path.join(dir, `${id}.jsonl.gz.tail`), path.join(dir, `${id}.jsonl.gz`));

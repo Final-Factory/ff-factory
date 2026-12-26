@@ -525,7 +525,10 @@ export function limitOptions(opts: SandboxLimits, prev: SandboxLimits | undefine
  */
 export function mergeSandboxes(prev: MachineSandbox[] | undefined, list: DaemonSandbox[]): MachineSandbox[] {
   const old = new Map((prev ?? []).map((s) => [s.id, s]));
-  return list.map((d) => ({ ...d, purpose: d.id, sessionIds: old.get(d.id)?.sessionIds ?? [] }));
+  return list.map((d) => {
+    const was = old.get(d.id);
+    return { ...d, purpose: d.id, sessionIds: was?.sessionIds ?? [], ...(was?.madeHere && was.createdAt === d.createdAt ? { madeHere: true } : {}) };
+  });
 }
 
 /** "lothdesktop/sb1" as a machine sandbox reference, or undefined for a plain (host) sandbox id. */
@@ -1252,6 +1255,10 @@ export class MachineManager {
    * orchestrator and a push). Without it a refused machine looks like any offline one, whose alert says to ask nobody.
    */
   linkRefusedAlert?: (machineId: string, title: string, text: string) => void;
+  /** w11546: a daemon that runs child daemons said hello, after its project_sync. Wired by index.ts on the hub. */
+  onChildDaemonsHello?: (machineId: string) => void;
+  /** w11546: a computer's record is gone. Wired by index.ts on the hub. */
+  onRemoved?: (machineId: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
   projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[];
   /** w8946: called when a machine connects advertising fullProfileChild, so pending full-profile assignments can attach. */
@@ -2992,6 +2999,7 @@ export class MachineManager {
     this.joins.revoke(m.id);
     this.links.get(m.id)?.ws.close(4001, 'machine removed');
     this.store.removeMachine(m.id);
+    this.onRemoved?.(m.id);
     if (m.ssh) this.pinHostKeys(); // its pinned host keys go with it (w568)
   }
 
@@ -3829,7 +3837,10 @@ export class MachineManager {
     const { ids: resumable, wakes, owners, mayReturn, saidDone, ffuQueued, lightLimit, key } = this.resumableNow(m, resumableIndex(this.store.work.values()));
     this.sentResumable.set(m.id, key);
     const timedSent = this.timedSent?.(m.id);
-    return { type: 'welcome' as const, machineId: m.id, ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    // w11545: whichever computer they are recorded on, so one that is moved needs no new welcome.
+    const split = this.store.split;
+    const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
+    return { type: 'welcome' as const, machineId: m.id, ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -4190,6 +4201,7 @@ export class MachineManager {
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
         if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        if (msg.childDaemons) this.onChildDaemonsHello?.(id);
         if (msg.fullProfileChild && this.onFullProfileHello) this.onFullProfileHello(id);
         // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
         if (msg.cellSecrets && this.cellSecretsFor) {
@@ -5045,6 +5057,9 @@ export class MachineManager {
           continue;
         }
         this.leaveLightFolder(m.id, sb);
+        sb.madeHere = true;
+        const now = this.store.machines.get(m.id);
+        if (now) this.store.putMachine(now);
         console.log(`light folder: ${m.id}/${id} made for ${why}`);
         return sb;
       } finally {

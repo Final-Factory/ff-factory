@@ -310,7 +310,7 @@ test('no project assigned: start() writes nothing, starts nothing and listens on
   assert.deepEqual(fs.readdirSync(root), [], 'nothing in the parent root, not even its daemon folder');
   assert.equal(made.length, 0);
   assert.deepEqual(logs, []);
-  assert.deepEqual(sent, []);
+  assert.deepEqual(sent, [{ type: 'project_unassigned', project: 'wingman' }], 'an unassign of what is not here is answered, so the hub can finish (w11545)');
   assert.equal(kids.active(), false);
   assert.equal(kids.admission.parentRefusal(99, 1, Date.now()), undefined);
 });
@@ -498,7 +498,8 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }]);
   assert.deepEqual(kids.projects().map((r) => [r.project, r.cap, r.reserve]), [['wingman', 2, 2]]);
   assert.equal(made[1].stdinEnded, true, "gizmo's child stopped");
-  assert.match((sent.at(-1) as { why?: string }).why ?? '', /assign it again/);
+  assert.ok(sent.some((m) => m.type === 'project_rollout' && m.project === 'newone' && /assign it again/.test(m.why ?? '')));
+  assert.ok(sent.some((m) => m.type === 'project_unassigned' && m.project === 'gizmo'));
 
   // The parent stops: its children with it. It starts again (an update): its children again, from children.json, with a
   // new admission token.
@@ -535,6 +536,55 @@ test('assign refuses what it cannot take, and says so to the hub: Final Factory,
   );
   assert.equal(fs.existsSync(path.join(tmp, 'ff-final-factory')), false);
   assert.equal(new Admission().ids().length, 0);
+});
+
+test('w11546: an unassign or a sync without the project, come while its assign still makes its folders, is not lost; a later assign stands', async (t) => {
+  const tmp = tmpDir('w11546-turns-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const made: Parameters<typeof fakeSpawn>[0] = [];
+  let go = () => undefined as void;
+  let wait = new Promise<void>((r) => (go = r));
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => { fs.mkdirSync(d, { recursive: true }); await wait; } });
+  t.after(() => { for (const m of made) m.exit(0); return kids.stopAll(); });
+  for (const end of [() => kids.unassign('wingman'), () => kids.sync([])]) {
+    wait = new Promise<void>((r) => (go = r));
+    const n = made.length;
+    const a = kids.assign('wingman', 2, 1, 'tok-1');
+    const u = end();
+    go();
+    await a;
+    await until('its child to be asked to stop', () => made.slice(n).every((m) => m.stdinEnded));
+    for (const m of made.slice(n)) m.exit(0);
+    await u;
+    assert.equal(kids.active(), false);
+    assert.deepEqual(readChildren(childrenFile(path.join(root, 'daemon'))), []);
+  }
+  const s = kids.sync([]);
+  await Promise.all([s, kids.assign('wingman', 2, 1, 'tok-2')]);
+  assert.equal(kids.active(), true, 'assigned after the sync');
+});
+
+test('w11546: a child that ignores being asked to stop is killed outright, so the next assign of its project runs', async (t) => {
+  const tmp = tmpDir('w11546-stuck-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const kills: (string | undefined)[] = [];
+  const spawn = () => {
+    const ev = new EventEmitter();
+    return { pid: 1, stdin: { end: () => undefined }, kill: (s?: string) => (kills.push(s), s === 'SIGKILL' && ev.emit('exit', null, s)), once: (n: string, f: (...a: unknown[]) => void) => ev.once(n, f) } as unknown as ChildProc;
+  };
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn, lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
+  t.after(() => kids.stopAll()); // before the timings are put back
+  shorten(t, { STOP_KILL_MS: 20, STOP_FORCE_MS: 20 });
+  await kids.assign('wingman', 2, 1, 'tok-1');
+  void kids.unassign('wingman');
+  // The kill timers are unref'd: this keeps the test alive while they run.
+  const alive = setInterval(() => undefined, 10);
+  t.after(() => clearInterval(alive));
+  await kids.assign('wingman', 1, 0, 'tok-2');
+  assert.deepEqual(kills, [undefined, 'SIGKILL']);
+  assert.equal(kids.active(), true);
 });
 
 test("lockSecrets: the secrets folder is its owner's alone, and its owner can still write and remove it", async (t) => {

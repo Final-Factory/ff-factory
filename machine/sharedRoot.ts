@@ -23,6 +23,14 @@ export const SHARED_ROOT = {
 
 export const sharedRootFactsFile = (appDir: string) => path.join(appDir, 'shared-root-facts.json');
 
+export interface PeerSandbox {
+  id: string;
+  path: string;
+  ready: boolean;
+  /** Not known to be stopped. */
+  editorRunning: boolean;
+}
+
 /** What one daemon's portal and its own process table say holds work on the shared root. */
 export interface SharedRootFacts {
   at: string;
@@ -37,11 +45,16 @@ export interface SharedRootFacts {
   /** Sandboxes and light folders a live session works in. */
   folders: string[];
   resumable: string[];
+  /** The game sandboxes it manages (one daemon on a root manages them all), for the daemon that cleans the disk. */
+  pool?: PeerSandbox[];
   owners?: Record<string, SessionOwner>;
   /** When its portal last sent them (ISO). */
   ownersAt?: string;
   wakes: [string, number][];
   mayReturn?: string[];
+  /** The workers its portal knows whole, and those it knows only in part (moved to another portal). Absent (an older daemon): it knows none. */
+  known?: string[];
+  partKnown?: string[];
   context?: StaleContext;
 }
 
@@ -87,6 +100,10 @@ export interface PeerView {
   owners: Record<string, SessionOwner>;
   wakes: Map<string, number>;
   mayReturn: Set<string>;
+  pool: PeerSandbox[];
+  /** Lower case: known whole to one of them; known in part to one of them, which wins. */
+  known: Set<string>;
+  partKnown: Set<string>;
   open: Set<string>;
   closed: Set<string>;
 }
@@ -100,6 +117,9 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     owners: {},
     wakes: new Map(),
     mayReturn: new Set(),
+    pool: [],
+    known: new Set(),
+    partKnown: new Set(),
     open: new Set(),
     closed: new Set(),
   };
@@ -128,6 +148,9 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     Object.assign(v.owners, f.owners);
     for (const [id, at] of f.wakes) v.wakes.set(id, at);
     for (const id of f.mayReturn ?? []) v.mayReturn.add(id);
+    v.pool.push(...(f.pool ?? []));
+    for (const id of f.known ?? []) v.known.add(id.toLowerCase());
+    for (const id of f.partKnown ?? []) v.partKnown.add(id.toLowerCase());
     for (const id of f.context?.open ?? []) v.open.add(id);
     for (const id of f.context?.closed ?? []) v.closed.add(id);
     v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));

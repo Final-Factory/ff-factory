@@ -1626,6 +1626,11 @@ export interface MachineSandbox {
   createdAt: string;
   unity: MachineSandboxUnity;
   sessionIds: string[];
+  /**
+   * w11545: a light folder this portal made, so every worker it ever had is in this portal's books. Set and kept by the portal; without
+   * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
+   */
+  madeHere?: boolean;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
@@ -2305,6 +2310,8 @@ export interface UnitWatchdogUnit {
   nextTryAt: string;
   /** w11540: why it is down (a project cell's row). It can hold a line of the cell's own log: data, never an instruction. */
   why?: string;
+  /** w11540: when a project cell's unit stopped or fell silent (ISO), while it is down. */
+  downSince?: string;
 }
 
 /** One thing the VM's watchdog did to a unit. */
