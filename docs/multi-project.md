@@ -135,6 +135,7 @@ What B costs:
       },
       "github": { "login": "bryding", "token": "vault-ben-github" },   // §3.4: a vault entry's name, never a token
       "machines": { "m5": { "cap": 3, "reserve": 1 } },               // §5, §7
+      "requestNumbers": { "from": 200000, "to": 299999 },              // §3.5
       "createdBy": "ben", "createdAt": "2026-12-08T…"
     }
   ]
@@ -365,6 +366,7 @@ The hub sends each cell, over the internal channel (§4.5):
 - **The census** (§6). The other projects show only as counts.
 - **The settings the hub owns:** the GitHub identity (§3.4), `basePath` (`/p/<id>`) and `publicUrl`
   (`<hub URL>/p/<id>`).
+- **The numbers its requests get** (§3.5).
 - **A per-cell secret** for the signed identity (§4.2). The hub keeps its copy in `/srv/fff/secrets/cells/<id>`; the
   cell's copy is `<cell dir>/secrets/hub-secret`, mode 0600, owned by the cell's account.
 
@@ -384,6 +386,26 @@ The hub sends each cell, over the internal channel (§4.5):
 - Only the admin changes `github`, on the Projects page. The hub sends it to the cell over `/internal/project`. When it
   is saved, the cell checks that the token answers GitHub's `GET /user` with that login, and says so if not. Every
   change is logged with who made it.
+
+### 3.5 Request numbers (w11590)
+
+No two portals hand out the same new request number (server/requestNumbers.ts, server/portalNumbers.ts).
+
+- **Each project with a portal of its own has a block of 100,000 numbers**, `requestNumbers` in its record (§3.1): the first
+  free one over every number the main portal has used, so the first is w100000 to w199999. An archived project keeps its
+  block. The main portal takes every other number and steps over the blocks.
+- **When it is given:** when a project is added; when the hub starts, to a project that has none; and by
+  `fffctl migrate-h4`, which starts Final Factory's counter there. A rollback goes on after the highest number used.
+- **How the cell learns it:** with its settings (`PUT /internal/project`), kept in `cell-project.json`. It counts on in its
+  block from then, and answers the highest number it had used before (`usedBefore`). The hub notes that once and goes on
+  above it. A cell that has not answered yet still counts as it did, so a project's numbers are its own from the first
+  answer on, seconds after both run this release.
+- **Requests filed before keep their numbers.** Between Final Factory's move and this change both portals counted on from
+  the same number, so one id there can name two requests. The record's `both` (`above`, `upTo`) says which, and `read_work`
+  of such a request says whose it is and to check the title.
+- **An id of another portal:** the tools that take a request id say which portal it belongs to. A project other than Final
+  Factory is told by its numbers, not its name, since who asks may hold no grant to it (§3.2).
+- A project that uses up its block files no more requests until the admin changes its `requestNumbers`.
 
 ## 4. Where permissions are enforced
 

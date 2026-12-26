@@ -398,6 +398,8 @@ export interface BlockerFacts {
   work: (id: string) => WorkItem | undefined;
   /** w11534: why a request `work` does not give may still exist (the other ledger could not be read); undefined when it does not. */
   unread?: (id: string) => string | undefined;
+  /** w11590: which portal an id belongs to, as a sentence, when this one does not hand out its number. */
+  whose?: (id: string) => string | undefined;
   /** Whether a worker on `w` finished a turn (reported) after `since` (ms); `notCheckIn` (w2446): not one that ended with a check-in pending. */
   reportedSince?: (w: WorkItem, since: number, o?: { notCheckIn?: boolean }) => boolean;
   /**
@@ -893,7 +895,7 @@ export function prRefOf(text: string): string | undefined {
 }
 
 /** Why a blocker cannot be set as given, or undefined (decide_work block). */
-export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'unread' | 'online' | 'disk'>): string | undefined {
+export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'unread' | 'whose' | 'online' | 'disk'>): string | undefined {
   if (!b.what.trim()) return 'say what it waits for (blocker.what), e.g. "w633\'s timing table"';
   // w1089: capacity is Queued, never Blocked on a time (w1084 to w1088 sat "blocked until 04:35" for a free sandbox).
   // w10898: a worker's place in the ffu slot line is the one capacity wait it declares itself.
@@ -907,7 +909,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
     const t = follow(id, f as BlockerFacts);
     // w11534: a wait on a request of a ledger that cannot be read now is taken; the blocker watch judges it once it answers.
     if (!t && unreadOf(id, f)) return undefined;
-    if (!t) return `no request "${id}"`;
+    const whose = t ? undefined : f.whose?.(id);
+    if (!t) return `no request "${id}"${whose ? `. ${whose}` : ''}`;
     if (t.id.toLowerCase() === self.toLowerCase()) return `${id} is merged into ${self}: a wait on it is a wait on ${self} itself, which never clears (w2610)`;
     // w7433: refused with how it ended, so whoever asked goes on with its result (w5616's worker waited 2 h on w7406, closed).
     if (workClosed(t)) return `${id} is ${t.status} already, nothing to wait for: ${closedOutcome(t)} (read_work ${t.id} for its whole result). Go on with that result (start this one), or say what else it waits for`;

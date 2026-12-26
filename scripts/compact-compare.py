@@ -119,7 +119,7 @@ def session(path):
                 continue
             s['users'] += 1
             if s['request'] is None:
-                r = re.search(r'NEW session for (w\d+)', t) or re.search(r'\b(w\d{3,5})\b', t)
+                r = re.search(r'NEW session for (w\d+)', t) or re.search(r'\b(w\d{3,9})\b', t)
                 s['request'] = r and r.group(1)
     return s
 
