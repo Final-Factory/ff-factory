@@ -1123,7 +1123,7 @@ cmd_backup_fetch() {
   [ -n "$BACKUP_SSH_TARGET" ] || die "backups are off (BACKUP_SSH_TARGET is empty)"
   pin=$(backup_pin_problem)
   [ -z "$pin" ] || die "$pin"
-  work=$(mktemp -d)
+  work=$(mktemp -d "${TMPDIR:-/tmp}/fffctl.XXXXXX")
   # shellcheck disable=SC2064
   trap "rm -rf '$work'" EXIT
   if [ -z "$name" ]; then
@@ -1171,7 +1171,7 @@ cmd_backup_config() {
   fi
   if [ "$set_target" = 1 ]; then
     case "$target" in "" | [A-Za-z0-9._-]*@[A-Za-z0-9._-]*) ;; *) die "--target is user@host (or \"\" for off), not '$target'" ;; esac
-    tmp=$(mktemp)
+    tmp=$(mktemp "${TMPDIR:-/tmp}/fffctl.XXXXXX")
     { grep -v '^BACKUP_SSH_TARGET=' "$FFF_CONF" 2>/dev/null || true; echo "BACKUP_SSH_TARGET=$target"; } >"$tmp"
     install -m 0644 "$tmp" "$FFF_CONF"
     rm -f "$tmp"
