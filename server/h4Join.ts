@@ -17,7 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
-import { COPIED_FILE } from './h4Files.ts';
+import { COPIED_FILE, FREED_SUFFIX } from './h4Files.ts';
 import { KEEP_RECORD, KEEP_REQUEST } from './h4KeepSettings.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
@@ -319,6 +319,11 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string, opts: H4JoinOpti
     for (const [root, who] of [[hubRoot, 'the hub'], [ffCellRoot, 'the Final Factory cell']]) {
       if (fs.existsSync(path.join(root, 'data', 'alive.json'))) throw new H4JoinRefusal(`${who} seems to be running (its data/alive.json exists): stop it first`);
     }
+  }
+  // w11564: the hub would drop, at its start, the attachments this join brings back to it.
+  const imports = path.join(hubRoot, 'data', 'attachments', 'import');
+  if (fs.existsSync(imports) && fs.readdirSync(imports).some((d) => !d.startsWith('.') && d.endsWith(FREED_SUFFIX))) {
+    throw new H4JoinRefusal('the hub has not yet dropped the attachments free-originals listed: let its portal run a minute, then try again');
   }
   clearCutOff(hubRoot);
   const base = readMarker(hubRoot);

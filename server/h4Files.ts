@@ -21,6 +21,8 @@ import type { SessionInfo, WorkItem, WorkStatus } from '../shared/types.ts';
 export const RECOVERED_DIR = 'h4-recovered';
 /** In the cell's data: what was copied, so that it can be undone. */
 export const COPIED_FILE = 'h4-files-copied.json';
+/** Of an import folder in the main portal's data: the attachments it is to drop, whose copies the cell has (h4FreeOriginals.ts). */
+export const FREED_SUFFIX = '-freed';
 const STAGE_PREFIX = '.h4-files-';
 /** Disk space that must stay free after the copy. */
 const KEEP_FREE_BYTES = 2 * 1024 ** 3;
@@ -83,7 +85,7 @@ export interface H4FilesCounts {
 export interface H4FilesMissing {
   pictures: string[];
   attachments: string[];
-  /** Of both: the recent ones. */
+  /** Of both: the recent ones, each with where it is named. */
   recent: string[];
   /** Named by Final Factory's data, but the main portal's own. */
   portalOwned: string[];
@@ -104,12 +106,12 @@ interface Todo {
   attachments: { rec: AttachmentRecord; src: string }[];
 }
 
-const lstat = (f: string) => fs.lstatSync(f, { throwIfNoEntry: false });
-const plainSize = (f: string) => {
+export const lstat = (f: string) => fs.lstatSync(f, { throwIfNoEntry: false });
+export const plainSize = (f: string) => {
   const st = lstat(f);
   return st?.isFile() ? st.size : undefined;
 };
-function entries(dir: string, want: 'dirs' | 'files'): string[] {
+export function entries(dir: string, want: 'dirs' | 'files'): string[] {
   if (!lstat(dir)?.isDirectory()) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
@@ -153,18 +155,37 @@ const ownCopy = (s: string) => Buffer.from(s, 'latin1').toString('latin1');
 interface Named {
   pictures: Set<string>;
   attachments: Set<string>;
-  recent: Set<string>;
+  /** With where each was found first: a request, a waiting card or a chat. */
+  recent: Map<string, string>;
 }
 
 /** `since`: a transcript's events from then on (`"t"`, their time) name recent files. */
 function scan(text: string, sid: string | undefined, named: Named, since: string) {
+  // Matches come in order, many from one line.
+  let [lineAt, lineTime] = [-1, ''];
+  const timeAt = (i: number) => {
+    const from = text.lastIndexOf('\n', i) + 1;
+    if (from === lineAt) return lineTime;
+    const nl = text.indexOf('\n', i);
+    const to = nl < 0 ? text.length : nl;
+    // The portal writes an event's "seq" and "t" last (store.ts append).
+    lineTime = /"seq":\d+,"t":"([^"\\]+)"\}\s*$/.exec(text.slice(Math.max(from, to - 100), to))?.[1] ?? '';
+    if (!lineTime) {
+      try {
+        const { t } = JSON.parse(text.slice(from, to)) as { t?: unknown };
+        if (typeof t === 'string') lineTime = t;
+      } catch {
+        // A line cut off while the portal writes it.
+      }
+    }
+    lineAt = from;
+    return lineTime;
+  };
   const add = (to: Set<string>, found: string, i: number) => {
     const ref = ownCopy(found);
     to.add(ref);
     if (!sid || named.recent.has(ref)) return;
-    const line = text.lastIndexOf('\n', i) + 1;
-    const t = /^\{"seq":\d+,"t":"([^"]+)"/.exec(text.slice(line, line + 80))?.[1];
-    if (t && t >= since) named.recent.add(ref);
+    if (timeAt(i) >= since) named.recent.set(ref, `chat ${sid}`);
   };
   for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) add(named.attachments, m[0], m.index);
   for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) add(named.pictures, `${m[1]}/${m[2]}`, m.index);
@@ -186,9 +207,9 @@ function scan(text: string, sid: string | undefined, named: Named, since: string
 
 const CLOSED: readonly WorkStatus[] = ['merged', 'done', 'rejected', 'cancelled'];
 
-/** Every picture (`<session>/<id>`) and attachment id the cell's chats, requests and reports name. */
-async function references(cellData: string, now: Date) {
-  const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
+/** Every picture (`<session>/<id>`) and attachment id a portal's chats, requests and reports name. */
+export async function references(cellData: string, now: Date) {
+  const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Map() };
   const since = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString();
   let unreadable = 0;
   const read = async (file: string, sid?: string) => {
@@ -211,18 +232,24 @@ async function references(cellData: string, now: Date) {
   for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) await read(path.join(reports, r, f));
   // Open requests and waiting cards name recent files, however old the name is.
   const json = (f: string) => (lstat(path.join(cellData, f)) ? JSON.parse(fs.readFileSync(path.join(cellData, f), 'utf8')) : {}) as { items?: WorkItem[]; sessions?: SessionInfo[] };
-  const live = [(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)), (json('state.json').sessions ?? []).map((s) => s.waitingOn)];
-  const open: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
-  scan(JSON.stringify(live), undefined, open, since);
-  for (const ref of [...open.pictures, ...open.attachments]) named.recent.add(ref);
+  const live: [string, unknown][] = [
+    ...(json('state.json').sessions ?? []).map((s): [string, unknown] => [`waiting card of ${s.id}`, s.waitingOn]),
+    ...(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)).map((w): [string, unknown] => [`request ${w.id} (${w.title})`, w]),
+  ];
+  for (const [where, v] of live) {
+    const open: Named = { pictures: new Set(), attachments: new Set(), recent: new Map() };
+    scan(JSON.stringify(v) ?? '', undefined, open, since);
+    // A request says more than a chat.
+    for (const ref of [...open.pictures, ...open.attachments]) named.recent.set(ref, where);
+  }
   return { ...named, unreadable };
 }
 
 // ---------------------------------------------------------------- the plan
 
-const blobOf = (data: string, sha: string) => path.join(data, 'attachments', 'blobs', sha.slice(0, 2), sha);
+export const blobOf = (data: string, sha: string) => path.join(data, 'attachments', 'blobs', sha.slice(0, 2), sha);
 
-function records(data: string, who: string): AttachmentRecord[] {
+export function records(data: string, who: string): AttachmentRecord[] {
   const file = path.join(data, 'attachments', 'index.json');
   if (!lstat(file)) return [];
   let v: { records?: AttachmentRecord[] };
@@ -375,12 +402,12 @@ async function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): Promi
   }
   const gone = { pictures: new Set(missing.pictures), attachments: new Set(missing.attachments) };
   for (const kind of ['pictures', 'attachments'] as const) {
-    for (const ref of named.recent) {
+    for (const [ref, where] of named.recent) {
       if (!named[kind].has(ref)) continue;
       recent[kind]++;
       if (!gone[kind].has(ref)) continue;
       recent[`${kind}Missing`]++;
-      missing.recent.push(ref);
+      missing.recent.push(`${ref}: ${where}`);
     }
   }
   counts.bytes = pictures.bytes + attachments.bytes;
@@ -466,17 +493,17 @@ interface CopiedRun {
   undone?: string;
 }
 
-function readRuns(cellData: string): CopiedRun[] {
+export function readRuns(cellData: string): CopiedRun[] {
   const file = path.join(cellData, COPIED_FILE);
   return lstat(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as { runs: CopiedRun[] }).runs : [];
 }
 
-function writeWhole(file: string, v: unknown) {
+export function writeWhole(file: string, v: unknown) {
   fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(v, null, 1)}\n`, { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
 }
 
-const importName = (iso: string) => `${iso.replace(/[^0-9TZ]/g, '')}-${process.pid}`;
+export const importName = (iso: string) => `${iso.replace(/[^0-9TZ]/g, '')}-${process.pid}`;
 
 /** Copies what planH4Files counted. Run again, after a cut-off run too, it does what is left. */
 export async function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): Promise<H4FilesCounts> {
@@ -565,17 +592,23 @@ export async function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesO
 
 /**
  * Takes back what copyH4Files added: a picture still as it was copied is deleted, and the cell's store is told to forget
- * the attachments. The main portal's copies were never touched.
+ * the attachments. What the main portal no longer has (h4FreeOriginals.ts) stays: the copy is the only one.
  */
-export function undoH4Files(cellRoot: string, o: { asOwner?: AsOwner; now?: Date } = {}): { pictures: number; attachments: number; changedSince: number } {
+export function undoH4Files(hubRoot: string, cellRoot: string, o: { asOwner?: AsOwner; now?: Date } = {}): { pictures: number; attachments: number; changedSince: number; onlyCopy: number } {
   const asOwner: AsOwner = o.asOwner ?? ((fn) => fn());
   const cellData = path.join(cellRoot, 'data');
   const now = (o.now ?? new Date()).toISOString();
-  const n = { pictures: 0, attachments: 0, changedSince: 0 };
+  const n = { pictures: 0, attachments: 0, changedSince: 0, onlyCopy: 0 };
+  const sources = [path.join(hubRoot, 'data'), path.join(hubRoot, 'data', RECOVERED_DIR)];
+  if (entries(path.join(sources[0], 'attachments', IMPORT_DIR), 'dirs').some((d) => d.endsWith(FREED_SUFFIX))) throw new Error('the main portal is just dropping its originals: run this again in a few minutes');
+  const originals = new Set(sources.flatMap((d) => records(d, 'the main portal').filter((r) => plainSize(blobOf(d, r.sha256)) === r.size).map((r) => r.id)));
   return asOwner(() => {
     const runs = readRuns(cellData);
     const open = runs.filter((r) => !r.undone);
-    const forget = [...new Set(open.flatMap((r) => r.attachments))].filter((id) => ATTACHMENT_ID.test(id));
+    const listed = [...new Set(open.flatMap((r) => r.attachments))].filter((id) => ATTACHMENT_ID.test(id));
+    const forget = listed.filter((id) => originals.has(id));
+    const own = new Set(records(cellData, 'the cell').map((r) => r.id));
+    n.onlyCopy += listed.filter((id) => !originals.has(id) && own.has(id)).length;
     const pictures = new Map(open.flatMap((r) => Object.entries(r.pictures)));
     for (const [rel, size] of pictures) {
       if (!/^[\w-]+\/[\w-]+\.[\w-]+$/.test(rel) && !(/^[\w-]+\//.test(rel) && rel.split('/').slice(1).join('/') === TOMBSTONE)) continue;
@@ -583,6 +616,7 @@ export function undoH4Files(cellRoot: string, o: { asOwner?: AsOwner; now?: Date
       const is = plainSize(file);
       if (is === undefined) continue;
       if (is !== size) n.changedSince++;
+      else if (!sources.some((d) => plainSize(path.join(d, 'uploads', rel)) === size)) n.onlyCopy++;
       else {
         fs.rmSync(file);
         n.pictures++;

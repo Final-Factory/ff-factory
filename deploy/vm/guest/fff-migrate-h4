@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7; made safe to retry by w9964): root VM wrapper for the Final Factory ->
-# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|help> [options]`.
+# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|free-originals|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 #                          [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
@@ -48,6 +48,11 @@
 #       attachments in within a minute. It has the cell's running portal stop its clean-up of them first, or copies nothing.
 #       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
 #       data/h4-recovered/{uploads,attachments} first, laid out as in data/.
+#   fff-migrate-h4 free-originals
+#   fff-migrate-h4 free-originals --apply --by LOGIN
+#       On a live portal (w11564, server/h4FreeOriginals.ts): the main portal's originals of what copy-files copied, which
+#       are on the disk twice. Alone it reads both files of each, compares their SHA-256, says how much would be freed and
+#       what stays and why, and writes nothing. --apply DELETES them, each checked again first; only the cell has them then.
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
@@ -858,6 +863,20 @@ cmd_files() {
   esac
 }
 
+# cmd_free (w11564): the main portal's originals of what copy-files copied. Counts them; with --apply it deletes them.
+cmd_free() {
+  local flag=--originals
+  if [ $# -gt 0 ]; then
+    [ $# -eq 3 ] && [ "$1" = --apply ] && [ "$2" = --by ] && [[ $3 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "free-originals [--apply --by LOGIN]"
+    flag=--free-originals
+  fi
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  [ "$flag" = --originals ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
+  [ "$flag" = --originals ] || log "free-originals: deleting, by $3"
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$flag")
+  if [ "$flag" = --originals ]; then log "free-originals: nothing was deleted"; else log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"; fi
+}
+
 cmd_status() {
   [ $# -eq 0 ] || die "status takes no options"
   echo "service: $(unit_get fff-migrate-h4.service ActiveState) (result=$(unit_get fff-migrate-h4.service Result))"
@@ -1381,6 +1400,7 @@ case "${1:-help}" in
   check-files) shift; cmd_files check "$@" ;;
   copy-files) shift; cmd_files copy "$@" ;;
   undo-copy-files) shift; cmd_files undo "$@" ;;
+  free-originals) shift; cmd_free "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
   after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;

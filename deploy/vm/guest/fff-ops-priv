@@ -504,7 +504,13 @@ case "${1:-help}" in
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn" ;;
+      free-originals)
+        # w11564: counts the main portal's originals of those copies; --apply deletes them, only after that person said so.
+        if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
+        [[ $# -eq 5 && $3 == --apply && $4 == --by && ( $5 == ben || $5 == lothsahn ) ]] || refuse "migrate-h4 free-originals [--apply --by ben|lothsahn]"
+        exec "$FFFCTL" migrate-h4 free-originals --apply --by "$5"
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --by ben|lothsahn]" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
