@@ -41,7 +41,8 @@
 #       attachments in the main portal (later splits copy them). check-files counts what Final Factory's chats, requests
 #       and reports name by where it is, and writes nothing (--missing names what is nowhere); copy-files copies them into
 #       the cell, each checked by its SHA-256, never over a file there, and leaves the main portal's; the cell takes the
-#       attachments in within a minute. undo-copy-files takes the copies back. Files from a backup go into
+#       attachments in within a minute. It has the cell's running portal stop its clean-up of them first, or copies nothing.
+#       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
 #       data/h4-recovered/{uploads,attachments} first, laid out as in data/.
 #   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which

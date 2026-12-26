@@ -1,7 +1,7 @@
 // w11564: Final Factory's chat pictures and attachments, from the main portal to its own.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +11,8 @@ import { AttachmentStore, type AttachmentRecord } from './attachments.ts';
 import { applyH4CopyFiles, checkH4CopyFiles } from './h4CopyFiles.ts';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE, copyH4Files, undoH4Files } from './h4Files.ts';
+import { KEEP_RECORD, KEEP_REQUEST, keepCellFiles, releaseCellFiles, takeKeepRequest } from './h4KeepSettings.ts';
+import { setAppConfig } from './appConfig.ts';
 import { joinH4Cell } from './h4Join.ts';
 import { TOMBSTONE } from './mediaRetention.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
@@ -199,6 +201,58 @@ describe('w11564: files a finished split left behind', () => {
     const was = tree(base);
     for (const flag of ['--apply', '--undo']) assert.equal(run(flag).status, 1);
     assert.deepEqual(tree(base), was);
+  });
+
+  /** The cell's running portal, as far as its settings go. */
+  function portal(config: object) {
+    put(cell, 'config/config.json', config);
+    const file = path.join(cell, 'config', 'config.json');
+    const cfg = { attachments: {}, hostGuard: { cleanup: { mediaDays: 14 } } } as any;
+    const timer = setInterval(() => takeKeepRequest(path.join(cell, 'data'), (key, v) => void setAppConfig(file, cfg, key, v)), 20);
+    return { cfg, saved: () => JSON.parse(fs.readFileSync(file, 'utf8')), stop: () => clearInterval(timer) };
+  }
+
+  it('the command stops the running portal’s clean-up first, and its undo puts the settings back', async () => {
+    const p = portal({ port: 7412, attachments: { maxMB: 50 } });
+    const run = (flag: string) =>
+      new Promise<any>((resolve, reject) => {
+        const c = spawn(process.execPath, [path.join(import.meta.dirname, 'h4CopyFiles.ts'), hub, cell, flag]);
+        let [out, err] = ['', ''];
+        c.stdout.on('data', (d) => (out += d));
+        c.stderr.on('data', (d) => (err += d));
+        c.on('close', (code) => (code ? reject(new Error(err)) : resolve(JSON.parse(out))));
+      });
+    try {
+      const done = await run('--apply');
+      assert.deepEqual([done.settings.before, done.copied], [{ 'hostGuard.cleanup.mediaDays': null, 'attachments.retentionDays': null }, { pictures: 4, attachments: 3 }]);
+      assert.deepEqual([p.cfg.hostGuard.cleanup.mediaDays, p.cfg.attachments.retentionDays], [0, 3650], 'in the running portal');
+      assert.deepEqual(p.saved().attachments, { maxMB: 50, retentionDays: 3650 });
+      await run('--apply'); // again: what was recorded first stays
+      assert.equal((await run('--undo')).pictures, 4);
+      assert.deepEqual([p.cfg.hostGuard.cleanup.mediaDays, p.cfg.attachments.retentionDays], [14, undefined]);
+      assert.deepEqual([p.saved().attachments, p.saved().hostGuard?.cleanup?.mediaDays], [{ maxMB: 50 }, undefined]);
+      assert.ok(!has(cell, KEEP_RECORD));
+    } finally {
+      p.stop();
+    }
+  });
+
+  it('a portal that does not answer is not waited for forever; a setting changed since stays', async () => {
+    put(cell, 'config/config.json', { attachments: { retentionDays: 60 } });
+    await assert.rejects(keepCellFiles(cell, { waitMs: 50, pollMs: 10 }), /did not change its clean-up settings/);
+    assert.ok(!has(cell, KEEP_REQUEST));
+    const p = portal({ attachments: { retentionDays: 60 } });
+    try {
+      await keepCellFiles(cell, { pollMs: 10 });
+      setAppConfig(path.join(cell, 'config', 'config.json'), p.cfg, 'hostGuard.cleanup.mediaDays', 7);
+      assert.deepEqual(await releaseCellFiles(cell, { pollMs: 10 }), { putBack: { 'attachments.retentionDays': 60 } });
+      assert.equal(p.saved().hostGuard.cleanup.mediaDays, 7);
+      put(cell, `data/${KEEP_REQUEST}`, { port: 1, 'attachments.retentionDays': 'x' });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual([p.saved().port, p.saved().attachments.retentionDays, has(cell, KEEP_REQUEST)], [undefined, 60, false]);
+    } finally {
+      p.stop();
+    }
   });
 
   it('stops, leaving no half copy, when the disk is short', () => {

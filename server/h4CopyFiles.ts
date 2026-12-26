@@ -2,8 +2,8 @@
 //
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot>              counts only; writes nothing
 //   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --missing    the same, with the names of what is nowhere
-//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --apply      copies them into the cell
-//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --undo       takes the copies back
+//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --apply      copies them into the cell, whose clean-up it stops first
+//   node server/h4CopyFiles.ts <hubRoot> <ffCellRoot> --undo       takes the copies back, and puts the clean-up back
 //
 // Both portals may run. The main portal is only read.
 import fs from 'node:fs';
@@ -14,6 +14,7 @@ import { DEFAULT_CLEANUP } from './config.ts';
 import { classifySessions, listFiles } from './h4FinalFactoryCell.ts';
 import { copyH4Files, planH4Files, undoH4Files, type FileSide, type H4FilesOptions } from './h4Files.ts';
 import { readMarker } from './h4Join.ts';
+import { keepCellFiles, releaseCellFiles } from './h4KeepSettings.ts';
 import { ownerOf, splitTime } from './h4Reports.ts';
 import { readTombstone } from './mediaRetention.ts';
 
@@ -81,7 +82,7 @@ export function checkH4CopyFiles(hubRoot: string, cellRoot: string) {
 
 export const applyH4CopyFiles = (hubRoot: string, cellRoot: string, o: Omit<H4FilesOptions, 'ownerOf' | 'asOwner'> = {}) => copyH4Files(hubRoot, cellRoot, { ...o, ownerOf: sessionSides(hubRoot, cellRoot), asOwner: ownerOf(path.join(cellRoot, 'data')) });
 
-function main(argv: string[]) {
+async function main(argv: string[]) {
   const flags = argv.filter((a) => a.startsWith('-'));
   const pos = argv.filter((a) => !a.startsWith('-'));
   if (pos.length !== 2 || flags.length > 1 || (flags[0] && !['--apply', '--undo', '--missing'].includes(flags[0]))) {
@@ -92,8 +93,16 @@ function main(argv: string[]) {
   let out: object;
   if (flags[0] === '--undo') {
     readMarker(hub);
-    out = { action: 'undo-copy-files', ...undoH4Files(cell, { asOwner: ownerOf(path.join(cell, 'data')) }) };
-  } else if (flags[0] === '--apply') out = { action: 'copy-files', ...applyH4CopyFiles(hub, cell) };
+    const asOwner = ownerOf(path.join(cell, 'data'));
+    // The copies first: they do not depend on the cell's portal running.
+    const undone = undoH4Files(cell, { asOwner });
+    console.error(`h4CopyFiles: taken back: ${JSON.stringify(undone)}`);
+    out = { action: 'undo-copy-files', ...undone, settings: await releaseCellFiles(cell, { asOwner }) };
+  } else if (flags[0] === '--apply') {
+    readMarker(hub);
+    const settings = await keepCellFiles(cell, { asOwner: ownerOf(path.join(cell, 'data')) });
+    out = { action: 'copy-files', settings, ...applyH4CopyFiles(hub, cell) };
+  }
   else {
     const { counts, missing } = checkH4CopyFiles(hub, cell);
     out = { action: 'check-files', ...counts, ...(flags[0] ? { missing } : {}) };
@@ -103,7 +112,7 @@ function main(argv: string[]) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
   try {
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (e) {
     console.error(`h4CopyFiles: ${(e as Error).message}`);
     process.exit(1);

@@ -33,6 +33,7 @@ import { IntakeManager } from './intake.ts';
 import { BugThreadWatch } from './bugThreads.ts';
 import { FfboxBugThreads } from './ffboxBugThreads.ts';
 import { setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
+import { KEEP_POLL_MS, takeKeepRequest } from './h4KeepSettings.ts';
 import { LedgerSweep, slugOf } from './ledgerSweep.ts';
 import { AutoDeploy, ghAutoDeploy, heldLine, sameCommit, type BatchPr } from './autoDeploy.ts';
 import { ClaudeSdkUpdater } from './claudeSdkUpdater.ts';
@@ -589,6 +590,8 @@ setTimeout(pruneAttachments, 60_000).unref();
 setInterval(pruneAttachments, 60 * 60_000).unref();
 // w11564: files `fffctl migrate-h4 copy-files` left for this store while it runs.
 setInterval(() => void attachments.takeImports(), 60_000).unref();
+// Its two settings, changed here so that they hold at once (server/h4KeepSettings.ts).
+if (!isDryRun) setInterval(() => takeKeepRequest(cfg.dataDir, (key, v) => void setAppConfig(configPath(), cfg, key, v)), KEEP_POLL_MS).unref();
 // FFBox, through the connector it runs (docs/ffbox-integration.md): read-only reports, off by default.
 const providers = new ProviderManager(cfg);
 // Max, the Discord bot agents post as (docs/max.md): their ffdiscord calls, the token's health, a read-only inbound.

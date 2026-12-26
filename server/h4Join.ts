@@ -18,6 +18,7 @@ import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE } from './h4Files.ts';
+import { KEEP_RECORD, KEEP_REQUEST } from './h4KeepSettings.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
 import { checkState } from './store.ts';
@@ -341,7 +342,7 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   const splitAt = mtime(path.join(hubRoot, MARKER));
   const conflicts = new Set<string>();
   const leftInCell: string[] = [];
-  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', COPIED_FILE, ...LOG_DIRS]);
+  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', COPIED_FILE, KEEP_RECORD, KEEP_REQUEST, ...LOG_DIRS]);
 
   const hubJson = <T>(rel: string) => readStrict<T>(path.join(hubData, rel), `the hub's ${rel}`);
   const cellRaw = <T>(rel: string) => readStrict<T>(path.join(cellData, rel), `the cell's ${rel}`);
