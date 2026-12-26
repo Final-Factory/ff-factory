@@ -32,10 +32,10 @@ const CHECKS = {
   // `boot` is the daemon's own (bootFor): this thread never learned the boot anchor
   queueTickets: (lock: string, boot: number | undefined) => queueTickets(lock, pidAlive, boot),
   writeClaim: (root: string, pid: number, leftGB: number, now: number) => writeClaim(root, pid, leftGB, now),
-  readClaims: (root: string, now: number, own: number) => readClaims(root, { now, own, alive: pidAlive }),
-  readClaimsWithPids: (root: string, now: number, own: number) => {
+  readClaims: (root: string, now: number, own: number, peers?: number[]) => readClaims(root, { now, own, alive: pidAlive, peers }),
+  readClaimsWithPids: (root: string, now: number, own: number, peers?: number[]) => {
     const pids = new Set<number>();
-    const c = readClaims(root, { now, own, alive: pidAlive, pids });
+    const c = readClaims(root, { now, own, alive: pidAlive, pids, peers });
     return { ...c, pids: [...pids] };
   },
 };

@@ -977,6 +977,17 @@ Departures from the plan above:
   slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
   `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
   gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
+- **The limits of one computer count both daemons (w11584)** where a full-profile child shares the parent's root. Each daemon
+  keeps its own queue of Unity starts and says in its `shared-root-facts.json` who waits there for memory, which slots it
+  granted whose Unity has not shown yet, and its portal's bench marks (machine/sharedRoot.ts, machine/sharedLimits.test.ts):
+  - New builds wait behind the longest memory wait of either queue. Only the parent holds builds, the project's workers' too.
+  - A Unity slot the other daemon granted counts before its process shows; running ones are counted from the process list.
+  - The memory a Unity still grows into is claimed once, by the parent. The child claims only the starts it promises.
+  - `bench.queue/priorities.json` is made of both portals' marks; a work bar either portal sets holds.
+  - A bench ticket's number is one holder's, and a daemon leaves the other's `closed.json` marks and `person.json` alone.
+
+  Still per daemon: the order of the two Unity queues, closing an idle editor for a higher priority, and whether a person's
+  game holds the work (`machines.personPlay`). Two starts granted in the same second can still miss each other.
 - **A parent without a root install refuses children.** It says so to the hub in `project_rollout`.
 - **A failed rollout is told to the hub's admin only.** The cell is not told. It sees the machine offline.
 

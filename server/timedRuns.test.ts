@@ -12,7 +12,8 @@ import { TimedRuns, variantProblem } from './timedRuns.ts';
 import { GROUP_MAX_BYTES, legArgs, legOrder, legTimeoutS, perfSummaryOf, PIECE_MAX_BYTES, planPieces, runBoundMinutes, runTurns, SMALL_FILE_BYTES, timedArgsProblem, timedSettingsOf, TIMED_DEFAULTS, TURN_PLAN_MS, type TimedRunOrder, type TimedSettings } from '../shared/timedRun.ts';
 import { foreignTicket, releaseLeases, releaseTicket, takeTicket, TimedRunner, writeTarGz } from '../machine/timedRunner.ts';
 import { TIMED_SLOTS } from '../shared/timedRun.ts';
-import { readBenchLock } from '../machine/benchLock.ts';
+import { benchLockDir, readBenchLock } from '../machine/benchLock.ts';
+import { benchQueueDir } from '../machine/benchQueue.ts';
 import { insideRoots, scanBuild, timedRunFromMachine } from '../machine/timedRunPack.ts';
 import type { Machine } from '../shared/types.ts';
 
@@ -136,7 +137,7 @@ test('the portal refuses a variant whose files leave the build or are not wholly
 
 test('the ticket is written in the bench queue\'s own format, so the machine\'s bench row shows it held, and goes', (t) => {
   const root = tmp(t);
-  const name = takeTicket(root, { what: 'timed run tr_0123456789: w1891', session: 's1', requests: ['w1891'], maxMin: 20 });
+  const name = takeTicket(root, { what: 'timed run tr_0123456789: w1891', session: 's1', requests: ['w1891'], maxMin: 20 })!;
   assert.equal(name, 't00000001');
   const held = readBenchLock(root);
   assert.match(held?.owner ?? '', /timed run tr_0123456789: w1891 \[t00000001\]/);
@@ -145,6 +146,33 @@ test('the ticket is written in the bench queue\'s own format, so the machine\'s 
   releaseTicket(root, name);
   assert.equal(readBenchLock(root), undefined);
   assert.equal(takeTicket(root, { what: 'b', session: 's1', requests: [], maxMin: 5 }), 't00000001');
+});
+
+test('w11584: a ticket number another daemon on this root took in the same moment is not shared, and the later one waits', (t) => {
+  const root = tmp(t);
+  const queue = benchQueueDir(benchLockDir(root));
+  const race = { what: 'a', session: 's1', requests: [], maxMin: 5 };
+  // The other daemon's folder is made after ours was counted: readdir answers as it was before.
+  const real = fs.readdirSync;
+  const other = (info?: object) => {
+    fs.mkdirSync(path.join(queue, 't00000001'), { recursive: true });
+    if (info) fs.writeFileSync(path.join(queue, 't00000001', 'info.json'), JSON.stringify(info));
+  };
+  const during = (info?: object) => {
+    const m = t.mock.method(fs, 'readdirSync', ((...a: Parameters<typeof fs.readdirSync>) => {
+      const seen = real(...a);
+      m.mock.restore();
+      other(info);
+      return seen;
+    }) as typeof fs.readdirSync);
+    return takeTicket(root, race);
+  };
+  assert.equal(during(), 't00000002');
+  releaseTicket(root, 't00000002');
+  fs.rmSync(path.join(queue, 't00000001'), { recursive: true });
+  assert.equal(during({ pid: process.ppid, owner_pid: process.ppid, mode: 'exclusive', what: 'the other project', created: new Date().toISOString() }), undefined);
+  assert.deepEqual(fs.readdirSync(queue), ['t00000001']);
+  assert.equal(readBenchLock(root), undefined, 'no owner line of ours is left');
 });
 
 test('w2116: a path that does not exist yet is inside a root reached through a link (a Windows short name, RUNNER~1)', (t) => {

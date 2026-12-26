@@ -369,6 +369,8 @@ export interface AssessInput {
   /** w10901: the pool's limits.minFreeRamGB, for an editor's start. */
   editorMinFreeGB?: number;
   holderWaitMs?: number;
+  /** w11584: slots the other daemon on this computer granted whose Unity has not shown yet. A process that runs is in `procs`. */
+  peerStarting?: number;
   /**
    * A waiting request's priority by its session (w4620; lothsahn: "The factory should be using strict priority queues"),
    * read live each look (readSlotPriorities). Absent: everyone counts as low, so the order stays first come first served.
@@ -390,6 +392,25 @@ export interface MemHead {
   ciHoldsIt: boolean;
 }
 
+/** Who waits at the head of the queue for memory, and what Unity here still grows into (GB). */
+export interface MemTurn {
+  head?: MemHead;
+  unityGrowGB: number;
+}
+
+/** w11584: one daemon's Unity slots as the other daemon on the same worker root counts them. */
+export interface PeerUnity extends MemTurn {
+  unstarted: number;
+}
+
+/** w11584: the computer's one turn, of this daemon's and its peers': the longest wait. Each counts every Unity here, so the growth is not added up. */
+export function sharedTurn(own: MemTurn | undefined, peers: readonly (PeerUnity & { project: string })[]): MemTurn | undefined {
+  if (!own && !peers.length) return undefined;
+  const heads = [own?.head, ...peers.map((p) => p.head && { ...p.head, id: `${p.project}/${p.head.id}`, label: `${p.head.label} (project ${p.project})` })].filter((h): h is MemHead => !!h);
+  const head = heads.sort((a, b) => a.since - b.since || a.id.localeCompare(b.id))[0];
+  return { ...(head ? { head } : {}), unityGrowGB: Math.max(own?.unityGrowGB ?? 0, ...peers.map((p) => p.unityGrowGB)) };
+}
+
 /** w5324: an idle editor of a strictly lower priority whose slot the head of the queue may take (closed cleanly first). */
 export interface Preempt {
   /** The place: "sandbox:<id>". */
@@ -405,6 +426,8 @@ export interface Assessment {
   limit?: number;
   /** Slots in use: each place, holder and outside process counted once (a reservation or its processes, the larger). */
   used: number;
+  /** w11584: slots held here with no Unity process yet, for the other daemon on this computer (`peerStarting`). */
+  unstarted: number;
   /** w1962: of `used`, the sandbox editors whose start is queued in the bench queue or booting (no Unity process yet). */
   starting: number;
   free: number;
@@ -604,9 +627,11 @@ export function assess(input: AssessInput): Assessment {
   const usedOf = new Map<string, number>();
   let used = outside.length;
   let starting = 0;
+  let unstarted = 0;
   for (const [key, b] of buckets) {
     const n = Math.max(b.reserved, b.procs);
     used += n;
+    unstarted += n - b.procs;
     usedOf.set(key, n);
     if (key.startsWith('e:')) starting += n - b.procs;
     if (n) holders.set(b.holder, (holders.get(b.holder) ?? 0) + n);
@@ -616,7 +641,8 @@ export function assess(input: AssessInput): Assessment {
   const placeKeys = input.places.map((pl) => ({ holder: pl.holder, key: `e:${pathKey(pl.path, platform)}` }));
   const keptKeys = (r: SlotRequest) => [`p:${r.pid}`, ...placeKeys.filter((x) => x.holder === r.holder).map((x) => x.key)].filter((k) => (usedOf.get(k) ?? 0) > 0);
   const kept = (r: SlotRequest) => keptKeys(r).reduce((n, k) => n + (usedOf.get(k) ?? 0), 0);
-  let free = limit === undefined ? Infinity : limit - used;
+  const peerStarting = input.peerStarting ?? 0;
+  let free = limit === undefined ? Infinity : limit - used - peerStarting;
   // Only where there is a limit: a machine without max_unity (a main-clone Mac, whose unified memory often runs high) is counted, never held up.
   const allBlocked = limit !== undefined && !!ramOrSwapReason(input);
   // w10901: memory promised to Unity that has no process yet, and by this look's own grants: two starts never share it.
@@ -763,8 +789,9 @@ export function assess(input: AssessInput): Assessment {
     }
   }
   for (const u of outside) heldBy.push(`${u.kind} pid ${u.pid} outside the gate`);
+  if (peerStarting) heldBy.push(`${peerStarting} about to start in this computer's other project`);
   const preempt: Preempt[] = [];
-  if (head && limit !== undefined && !allBlocked && head.count > free) {
+  if (head && limit !== undefined && !allBlocked && head.count > free + peerStarting) {
     const want = prios.get(head.id) ?? 'low';
     const need = head.count - free;
     const headPair = input.pairOf?.(head.session);
@@ -800,7 +827,8 @@ export function assess(input: AssessInput): Assessment {
     limit,
     used: used + granted,
     starting,
-    free: limit === undefined ? Infinity : limit - used - granted,
+    unstarted: unstarted + granted,
+    free: limit === undefined ? Infinity : limit - used - granted - peerStarting,
     unity,
     interactive: unity.filter((u) => u.kind === 'interactive').length,
     batch: unity.filter((u) => u.kind === 'batch').length,
@@ -1005,6 +1033,8 @@ export interface ArbiterDeps {
   editorMinFreeGB?(): number | undefined;
   /** w10901: the count of claimed memory in the build gate (machine/memClaims.ts). Absent: nothing is claimed or read. */
   memory?: Pick<UnityMemory, 'look' | 'others' | 'claim'>;
+  /** w11584: slots the other daemon on this worker root granted whose Unity has not started. */
+  peerStarting?(): number;
   /** How long a claim stands before the others' are read again (CLAIM_SETTLE_MS); tests give 0. */
   settleMs?: number;
   /** w10901: the editor start of `holder` that waited for memory (Place.waitSince) has its turn: called with nothing awaited, so its place is editorUp at the next look. */
@@ -1195,6 +1225,7 @@ export class UnitySlots {
       ...(claimed ? { claimed } : {}),
       ...(editorMinFreeGB ? { editorMinFreeGB } : {}),
       holderWaitMs: this.d.holderWaitMs,
+      peerStarting: this.d.peerStarting?.() ?? 0,
       ...this.work(),
     };
   }
@@ -1515,10 +1546,16 @@ export class UnitySlots {
   }
 
   /** w11487: who waits for memory at the head of the queue, and what Unity here still grows into (GB), from the last look. */
-  memTurn(): { head?: MemHead; unityGrowGB: number } | undefined {
+  memTurn(): MemTurn | undefined {
     const l = this.last;
     if (!l || this.d.now() - l.at > MEM_TURN_FRESH_MS) return undefined;
     return { ...(l.a.memHead ? { head: l.a.memHead } : {}), unityGrowGB: l.a.unityClaimGB };
+  }
+
+  /** w11584: what the other daemon on this computer needs of this one's slots (machine/sharedRoot.ts), from the last look. */
+  forPeers(): PeerUnity | undefined {
+    const turn = this.memTurn();
+    return turn && { ...turn, unstarted: this.last!.a.unstarted };
   }
 
   /** For the portal (list_sandboxes, system_status, the dashboard), from the last look. */
