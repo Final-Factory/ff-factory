@@ -16,33 +16,43 @@ const indexOf = (dir: string) => {
   return x;
 };
 
+// Refreshes and searches run one after another: each reads its files a piece at a time, so another could start in between.
+let last: Promise<unknown> = Promise.resolve();
+const queued = (fn: () => Promise<void>) => {
+  last = last.then(fn, fn);
+};
+
 let timer: NodeJS.Timeout | undefined;
 const keepFresh = () => {
   if (timer) return;
   timer = setInterval(() => {
-    for (const x of indexes.values()) {
-      try {
-        x.refresh();
-      } catch {
-        // the next search refreshes again and reports
+    queued(async () => {
+      for (const x of indexes.values()) {
+        try {
+          await x.refresh();
+        } catch {
+          // the next search refreshes again and reports
+        }
       }
-    }
+    });
   }, REFRESH_MS);
   timer.unref();
 };
 
-parentPort!.on('message', (m: SearchWorkerRequest) => {
-  try {
-    const x = indexOf(m.dir);
-    if ('warm' in m) {
-      const t0 = performance.now();
-      x.refresh();
-      keepFresh();
-      parentPort!.postMessage({ id: m.id, ok: { ms: performance.now() - t0, stats: x.stats() } });
-    } else {
-      parentPort!.postMessage({ id: m.id, ok: x.search(m.query) });
+parentPort!.on('message', (m: SearchWorkerRequest) =>
+  queued(async () => {
+    try {
+      const x = indexOf(m.dir);
+      if ('warm' in m) {
+        const t0 = performance.now();
+        await x.refresh();
+        keepFresh();
+        parentPort!.postMessage({ id: m.id, ok: { ms: performance.now() - t0, stats: x.stats() } });
+      } else {
+        parentPort!.postMessage({ id: m.id, ok: await x.search(m.query) });
+      }
+    } catch (e) {
+      parentPort!.postMessage({ id: m.id, error: e instanceof Error ? e.message : String(e) });
     }
-  } catch (e) {
-    parentPort!.postMessage({ id: m.id, error: e instanceof Error ? e.message : String(e) });
-  }
-});
+  }),
+);

@@ -508,9 +508,17 @@ the project archived at the hub.
   below. `fff-cell@` does not match the hub's `fff-agent@*.service` stop.
 - **Its memory (w11540).** Final Factory's cell was killed at its 1.5G cap seconds after each start on 2026-12-24.
   *Measured* on biscuit, 2026-12-25, single short runs on made data with no chat running: a cell peaks at 317 MB empty,
-  817 MB with 8,872 agent sessions, 762-957 MB with 17,745. What took the live one past 1.5G is not known. Caps:
+  817 MB with 8,872 agent sessions, 762-957 MB with 17,745. Caps:
+  - What took the live one past 1.5G, then past 3G (*measured*, 2026-12-26: seven kills in 30 minutes, about 2.9 GB held
+    each time), were jobs that read whole transcripts at each start. The secret scan and the search index now read any
+    transcript a few MB at a time (`server/filePieces.ts`). *Measured* on biscuit on made data of the live cell's shape
+    (2,862 transcripts, 2.9 GB of text, the largest 500 MB): a start's peak went from 2,300 to 988 MB with the scan, from
+    1,647 to 787 MB without it. The data guard's compressing and the spend record's jobs read the same way: compressing one
+    300 MB transcript went from 1,062 to 158 MB, reading a 120 MB one for the spend record from 395 to 235 MB. A scan stopped midway goes on
+    where it stopped (docs/vault.md). A start logs what the data folder holds as `data: …` (counts and sizes, no names).
   - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 256 MB per 1,000 sessions, at most 3 GB or half of the VM's room,
-    whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
+    whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory
+    less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
     highest recorded peak is 4.1 GB, file cache included) and the other cells' caps, though never under 1 GB. `create`
     uses it, `create --memory-max` over that room is refused, and each deploy raises a running cell's cap when its data has grown (it never lowers one).
   - The cap is written to `/etc/systemd/system/fff-cell@<id>.service.d/memory.conf`. Drop-ins apply by file name, so it wins

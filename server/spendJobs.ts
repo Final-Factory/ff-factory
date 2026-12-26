@@ -3,7 +3,7 @@
  * test can time them against a grown data folder (w2026). On 2026-10-24 the backfill took 206-538 s per start for 35-57 sessions with
  * no turn: each was read whole with readFileSync and parsed in one piece, none was ever marked read, and every start (fff-health
  * restarted the portal every 9-21 minutes) read them all again while the daemons' heartbeats waited. Now a transcript is read off the
- * main thread and parsed in slices (Store.readTranscriptAsync), one larger than SPEND_JOB_MAX_BYTES is left alone, a session with no
+ * main thread and parsed in slices (Store.readSpendEvents), one larger than SPEND_JOB_MAX_BYTES is left alone, a session with no
  * turn is remembered (SpendStore.backfillNone), and every session is followed by a pause, so the loop answers within about a second.
  */
 import type { Store } from './store.ts';
@@ -35,7 +35,7 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
   const todo = [...store.sessions.values()].filter((s) => !spend.session(s.id)?.backfilled && !spend.backfillNone.has(s.id) && store.hasTranscriptIn(onDisk, s.id)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
   for (const s of todo) {
     try {
-      const events = await store.readTranscriptAsync(s.id, maxBytes);
+      const events = await store.readSpendEvents(s.id, maxBytes);
       if (!events) tooBig++;
       else {
         const r = spend.backfillSession(s.id, events, s);
@@ -77,7 +77,7 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   for (const s of [...spend.sessions.values()].filter((x) => x.fixV !== 2 || (isCoordinatorRole(x.role) && x.coordV !== 2))) {
     try {
       const has = await store.hasTranscriptAsync(s.id);
-      const events = has ? await store.readTranscriptAsync(s.id, maxBytes) : undefined;
+      const events = has ? await store.readSpendEvents(s.id, maxBytes) : undefined;
       const info = store.sessions.get(s.id);
       if (has && !events) {
         // Too big to read here: left as recorded, and marked so it is not looked at on every start (its coordination days stay as they are).
