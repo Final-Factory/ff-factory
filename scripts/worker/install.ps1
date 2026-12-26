@@ -217,8 +217,8 @@
   child Medium, so workers cannot write there; warn only logs it (the recovery). Left out: the install keeps what it has.
 .PARAMETER WinCiFirst
   With -Update (w6110, machine/ciFirstWin.ts): set what the daemon does about the agents' processes beside a CI job on a
-  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers the
-  processes agents' tools start to BelowNormal while a job runs, warn (the default) only logs what they take (the
+  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers
+  agents' FFU servers, bots and windowless runs, never a build, to BelowNormal while a job runs, warn (the default) only logs what they take (the
   recovery), off stops it. Left out: the install keeps what it has.
 .PARAMETER RunnerPriority
   With -Update (w6163, machine/runnerPriority.ts): set what the daemon does about the ffu CI runners' scheduled tasks and
