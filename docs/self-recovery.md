@@ -715,8 +715,15 @@ once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
 **Since w10397 nothing is lowered here** (lothsahn, 2026-12-26: "Shouldn't all builds be normal priority?" and "run unity at
 normal priority"). `BISCUIT_CI_FIRST` is nice 0 and weights of 100: the tick gives the weights back to scopes an earlier
 version lowered, and logs CI jobs as before. A thread already at nice 19 stays there until it ends (an unprivileged process
-cannot lower a nice). The runner units still have `Nice=10` and `CPUWeight=50`, so a CI job now gets the smaller share beside
-builds; changing them is lothsahn's call. macOS has no such rule. What follows is the rule as it was, whose code remains.
+cannot lower a nice). The runner units still had `Nice=10` and `CPUWeight=50`, half of a build's share, until w11602.
+
+**CI runners get the same CPU share as builds (w11602)**, on every Linux computer: the daemon's runner units pass
+(`machine/runnerCpu.ts`, once a minute) writes the drop-in `ff-runner-cpu.conf` (`Nice=0`, `CPUWeight=100`) beside each
+runner unit and sets a running unit's weight with `systemctl --user set-property --runtime`, with no administrator right.
+No runner is restarted for it: the weight decides between a runner and a build, and applies at once, also to a job that
+runs; nice only orders threads inside one unit, so a running listener keeps its old nice until its next start (the
+`ci first:` line may say `nice 10, cpu.weight 100`). To turn it back: `"runnerCpuEqual": "off"` in that computer's
+daemon.json; within a minute the unit's own weight is set again and the drop-in removed. `"warn"` only logs. macOS has no such rule. What follows is the rule as it was, whose code remains.
 
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
 runner units were written in w2896 with `Nice=10` and `CPUWeight=50` so agents and editors got the CPU first, the opposite

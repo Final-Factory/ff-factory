@@ -150,6 +150,7 @@ const MACHINE_WIDE_OFF = {
   ciHookRefresh: 'off',
   ciHookInstall: 'off',
   ciHookRestart: 'off',
+  runnerCpuEqual: 'off',
   licenseClientHeal: 'off',
   runnerEnvHeal: 'off',
   runnerListenerHeal: 'off',
