@@ -824,7 +824,8 @@ export interface DaemonConfig {
    * w9062: daemon.json `slotCacheLinks`, Linux only: "off" makes every slot cache clone a full copy again where the disk has
    * no block clone (ext4). Unset or anything else: the seeds' content-addressed entries (uv archive-v0, npm content-v2,
    * Playwright revisions) are hard-linked into each clone there, never under sharedLock "on" (machine/slotCaches.ts
-   * linkedCopy). Takes effect at the daemon's next start.
+   * linkedCopy). w11605: under "on" symlinks into the read-only seeds take their place (npm content-v2, Playwright revisions,
+   * cargo's .crate files). Takes effect at the daemon's next start.
    */
   slotCacheLinks?: 'off' | 'on';
   /**
@@ -9214,6 +9215,8 @@ export class Daemon {
               // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
               // w11579: a linked clone would hold the shared lock at "warn" at the next start too, where "on" is asked for
               hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off' && sharedLockSetting(this.cfg.sharedLock) !== 'on',
+              // w11605: used only while the lock is on in this run (SlotCaches.setting): then the seeds refuse a write through a link
+              symLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
               ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms), seedReady: () => this.uvSeedReady() } : {}),
               lowDisk: () => {
                 const level = this.pool?.diskState().level ?? 'ok';
