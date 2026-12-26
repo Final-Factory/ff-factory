@@ -21,7 +21,10 @@ approve, in their own words, on the day.
      low space is when clean-up removes most.
 4. List the folders on LothDesktop in the worker install folder: `tmp/ffa-*`, `sandboxes/*`, `sandboxes/agent-work/*`,
    `ffu-sandboxes/slot*`, with each clone's `git status --short | wc -l`. Keep the list: it is what the checks below compare with.
-5. No other computer is being connected, and no deploy or daemon update is due in the next hour.
+5. The main daemon's worker fence is on: its log on that computer says so after its last start (Windows `Low is on
+   for sandbox agents`, macOS `seatbelt is on`, Linux `landlock is on`) and has no `worker fence: FAILED`. The project's workers start inside
+   that fence (w11579), so without it none starts there.
+6. No other computer is being connected, and no deploy or daemon update is due in the next hour.
 
 ## The calls
 
@@ -67,7 +70,18 @@ Only the main portal's daemon cleans the disk. A clean-up asked of the second po
 The test does not cover the slots' own build caches (`cache/slots`), the size limit of the shared cargo folder, or real CI runners
 (it uses a stand-in job). Look at those by hand: list `cache/slots` before, and compare after the first clean-up pass.
 
-Only then start one small worker from Final Factory's portal in a light folder, let it finish, and look again after 30 minutes
+**No real work yet.** First, both of these (w11579):
+
+1. **Its daemon says its fence is on.** In `<root>/../ff-final-factory/daemon/logs/daemon.log`, after its last start: `the main
+   daemon's fence is on; this project's workers start inside it`, on Windows also `Low is on for this project's sandbox agents`, and
+   no `worker fence: FAILED` after it. While the main daemon is still setting its fence up (over half an hour on LothDesktop once), it waits.
+   `worker fence: FAILED` names the reason: its workers are refused, which is safe. Disconnect, and bring the reason back. Never
+   turn a fence off to get past it, and never set `projectsWithoutWorkerFence`.
+2. **One harmless trial worker starts.** From Final Factory's portal, in a new light folder, a worker asked only to write a file in its
+   folder, to print `UV_CACHE_DIR`, and to try to make a file in `<root>/players` and in `<root>/repo`. The first must work, the cache must
+   be its own (`cache/slots/agentN/uv`), and the last two must be refused. Delete a file that was made, and disconnect.
+
+Let it finish, and look again after 30 minutes
 (the age at which a finished worker's folder may go) and after the next clean-up pass. Leave it at one computer for a day.
 
 ## Stop at once if

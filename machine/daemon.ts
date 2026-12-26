@@ -1479,15 +1479,15 @@ export class Daemon {
       end?.();
     }
   }
+  /** w11579: a project's daemon keeps its Low copies in its own folder: each daemon sweeps what it did not make itself. */
+  private get lowRoot(): string {
+    return this.cleansRoot() ? this.cfg.root! : path.dirname(appDirOfConfig(this.cfg));
+  }
   /**
    * w6417: the Low copies from the first time one is asked for, not only once lowSetup's labelling is done: after a restart
    * LothDesktop's labelling of the shared-lock folders ran from 13:55 to past 14:25 UTC, and every copy asked for meanwhile
    * (the players broker's installs, the slot caches) got none, said nowhere but in the caller's "no Low node copy".
    */
-  /** w11579: a project's daemon keeps its Low copies in its own folder: each daemon sweeps what it did not make itself. */
-  private get lowRoot(): string {
-    return this.cleansRoot() ? this.cfg.root! : path.dirname(appDirOfConfig(this.cfg));
-  }
   private lowCopiesNow(): LowCopies | undefined {
     if (!this.lowCopies && lowCopiesWanted(this.cfg, process.platform)) this.lowCopies = new LowCopies(this.lowRoot, (l) => log(l));
     return this.lowCopies;
