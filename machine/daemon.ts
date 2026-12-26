@@ -10599,7 +10599,7 @@ export class Daemon {
       if (stopped()) return;
       if (!labelled) throw new Error('not every read label could be set; Low workers may still read there (the daemon log says which)');
       // w5968: a file an elevated process made inside keeps its own High label, which the folder's NR does not override.
-      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) } });
+      const inside = await relabelInside(t, 'close', exec, say, { systemDrive: this.labelSystemDrive, stopUnless: { file: modeFile, want: 'on', onStop: () => void (gone = true) }, low: this.cfg.workerIntegrityAllow });
       if (stopped()) return;
       if (!inside) throw new Error('not every explicitly labelled path inside the closed folders got No-Read-Up; Low workers may still read those (the daemon log says which)');
       log('worker integrity: the read fence is on: No-Read-Up labels set');
