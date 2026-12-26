@@ -2855,10 +2855,10 @@ export class Daemon {
       // w8413: a machine that runs no CI runner restarts none for its hook either (Linux; the ban's look is Windows only)
       held: () => !!this.loadGate.hold() || !!noCiRunnersWhy(cfg.id),
       // w7320: an idle listener started before its .env named the ci-park hook, restarted once (daemon.json ciHookRestart)
-      hookRestartMode: () => ciHookRestartMode(cfg, real),
+      hookRestartMode: () => ciHookRestartMode(cfg, machineReal),
       hookEnv: (root) => offLoop('readHookEnv', root),
       startedAt: (pid) => linuxStartedAt(pid),
-      ...(real && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
+      ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
@@ -2920,7 +2920,7 @@ export class Daemon {
             }
           : {}),
         // w7320: macOS only (Windows' .env check already restarts it): daemon.json ciHookRestart
-        hookRestartMode: () => ciHookRestartMode(cfg, real),
+        hookRestartMode: () => ciHookRestartMode(cfg, machineReal),
         hookEnv: (root) => offLoop('readHookEnv', root),
         startedAt: (pid) => darwinStartedAt(pid, runnerEnvExec),
         census: async () => runnerCensus(await pd.procs()),
