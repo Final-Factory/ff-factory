@@ -442,9 +442,22 @@ export function readSlotStateStrict(root: string): FfuSlotState {
   return slotStateOf(text);
 }
 
+/** w11563: no file is no slot held; one that cannot be read throws, since a take that read it as empty would give away every slot. */
+export function readSlotsOrNone(root: string): FfuSlotState {
+  for (let n = 0; ; n++) {
+    try {
+      return readSlotStateStrict(root);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { slots: [] };
+      if (n >= 4) throw new Error(`who holds which ffu slot could not be read from ${stateFile(root)}: ${(e as Error).message}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); // on Windows a file being replaced cannot be opened for a moment
+    }
+  }
+}
+
 /** w10397: readSlotState with each waiter's place file read too (ffuSlotPlaces.ts): for ffu-slot's own runs, never the daemon's loop. */
 function readSlotLine(root: string): FfuSlotState {
-  const st = readSlotState(root);
+  const st = readSlotsOrNone(root);
   return st.waiters ? { ...st, waiters: mergePlaces(slotsBase(root), st.waiters) } : st;
 }
 
@@ -1137,7 +1150,7 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
       const used = Math.max(slotLastUsed(d, s), editedAt(d, s.id));
       const freedAt = Date.parse(s.freedAt ?? '') || 0;
       if (used > freedAt && d.now() - used < FFU_SLOT_CONTENDED_IDLE_MS) return { free: false, why: `freed from ${s.freedFrom} ${when}, but written to ${mins(d.now() - used)} ago since, so kept for it` };
-      const recent = !!d.facts?.live.includes(s.freedFrom) && d.now() - used < FFU_SLOT_IDLE_MS;
+      const recent = !!d.facts && (d.facts.live.includes(s.freedFrom) || !knowsWorker(d.facts, s.freedFrom)) && d.now() - used < FFU_SLOT_IDLE_MS;
       const u = slotInUse(d, s, (o.procs ?? d.procs)?.());
       if (u && u !== 'unknown' && (recent || d.now() - used < FFU_SLOT_IDLE_MS)) return { free: false, why: `freed from ${s.freedFrom} ${when}, but ${u}` };
       // fourth review: an unreadable list proves nothing unused, as for a held slot

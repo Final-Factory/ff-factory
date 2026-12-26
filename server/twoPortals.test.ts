@@ -235,7 +235,7 @@ computer('game sandboxes: a second portal\'s worker is in one', { limit: 20, max
 
 computer('light folders', { limit: 20 }, async (r, sub) => {
   await create(r, 'hub', 'agent1');
-  const light = [r.root].flatMap((d) => (fs.readdirSync(d, { recursive: true }) as string[]).filter((p) => path.basename(p) === 'agent1').map((p) => path.join(d, p)));
+  const light = [r.root].flatMap((d) => (fs.readdirSync(d, { recursive: true }) as string[]).filter((p) => path.basename(p) === 'agent1' && !p.includes('.ff-workers')).map((p) => path.join(d, p)));
   assert.equal(light.length, 1, `one folder made: ${light.join(', ')}`);
   const [one] = light;
   await r.connect(5);

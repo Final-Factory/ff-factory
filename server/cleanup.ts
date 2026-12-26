@@ -136,6 +136,8 @@ export interface CleanupGuard {
    * this portal does not know is kept, and all are kept while stale output is on dry-run. Absent: neither rule (tests, scripts).
    */
   workerTemps?: WorkerTemps;
+  /** w11563: the sandboxes that may hold work of a worker this portal does not know: no rule or relaxed guard deletes anything in one. */
+  keptSandboxes?: { path: string; why: string }[];
   /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
   borrowers?: Borrowers;
   /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
@@ -332,6 +334,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if ((win ? SYSTEM_TOP_WIN : SYSTEM_TOP_POSIX).has(parts[win ? 1 : 0])) return 'a system folder';
   const worker = workerTempWhy(p, g.workerTemps);
   if (worker) return worker;
+  for (const k of g.keptSandboxes ?? []) if (within(p, k.path) || within(k.path, p)) return `${k.path}: ${k.why}`;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
   for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
