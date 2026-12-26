@@ -17,9 +17,9 @@ export const ABANDONED_GIT_DEFAULT: AbandonedGitMode = 'end';
 
 export const abandonedGitMode = (v: string | undefined = process.env.FF_ABANDONED_GIT): AbandonedGitMode => (v === undefined || v === '' ? ABANDONED_GIT_DEFAULT : v === 'off' || v === 'end' ? v : 'log');
 
-/** Unset: files are deleted where abandoned processes are ended, so a computer set to `log` or `off` for those deletes nothing either. */
+/** Unset (an empty value is not): files are deleted where abandoned processes are ended, so a computer set to `log` or `off` for those deletes nothing either. */
 export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABANDONED_GIT_FILES, processes: AbandonedGitMode = abandonedGitMode()): 'log' | 'delete' =>
-  v === 'delete' || ((v === undefined || v === '') && processes === 'end') ? 'delete' : 'log';
+  v === 'delete' || (v === undefined && processes === 'end') ? 'delete' : 'log';
 
 /** daemon.json's `env` as it reaches the process: text only, but `FF_ABANDONED_GIT: false` must not be dropped, since unset means end. */
 export const daemonJsonEnv = (env: Record<string, unknown> | undefined): [string, string][] =>

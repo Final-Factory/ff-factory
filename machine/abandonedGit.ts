@@ -151,6 +151,8 @@ export interface AbandonedGitDeps {
   /** `end` only logs until these looks are FIRST_DAY_LOOKS. 'set': somebody set the mode, so it holds from the first look. */
   count: LookCount | 'set';
   procs(): Promise<Proc[]>;
+  /** The same, read now and not from a cache; empty when it may not be whole. */
+  freshProcs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
   inspect(pids: number[]): Promise<ProcFacts[]>;
@@ -297,7 +299,7 @@ export class AbandonedGitFinder {
   private async hold(clone: string): Promise<string | undefined> {
     const why = this.d.stranger(clone);
     if (why) return why;
-    const procs = await this.d.procs();
+    const procs = await this.d.freshProcs();
     if (!procs.length) return 'the processes could not be read';
     return procs.some(isGit) ? GIT_RUNS : undefined;
   }

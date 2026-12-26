@@ -89,7 +89,7 @@ test('w11147: which git programs only read', () => {
   assert.equal(sub('git fetch', 'evil.exe'), undefined);
 });
 
-const state = (mode: AbandonedGitMode) => ({ procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined, filesCount: { read: () => FIRST_DAY_LOOKS, write: () => {} } as LookCount, installRoot: '', stranger: (_clone: string) => undefined as string | undefined });
+const state = (mode: AbandonedGitMode) => ({ procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined, filesCount: { read: () => FIRST_DAY_LOOKS, write: () => {} } as LookCount, installRoot: '', late: undefined as P[] | undefined, stranger: (_clone: string) => undefined as string | undefined });
 
 function finder(mode: AbandonedGitMode, count: LookCount | 'set' = 'set', s = state(mode)) {
   const f = new AbandonedGitFinder({
@@ -107,6 +107,7 @@ function finder(mode: AbandonedGitMode, count: LookCount | 'set' = 'set', s = st
       if (s.fail) throw new Error('WMI did not answer');
       return s.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name }));
     },
+    freshProcs: async () => (s.late ?? s.procs).map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name })),
     inspect: async (pids) => s.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.at })),
     envs: async (pids) => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env && pids.includes(p.pid)).map((p) => [p.pid, p.env!]))),
     partial: async () => ({ why: s.blind, read: s.blindRead }),
@@ -125,7 +126,7 @@ test('w11147: end is the default, a value nobody knows ends nothing, and files a
   assert.equal(abandonedGitMode('off'), 'off');
   assert.equal(abandonedGitMode('log'), 'log');
   assert.equal(abandonedGitFilesMode(undefined, 'end'), 'delete');
-  assert.equal(abandonedGitFilesMode('', 'end'), 'delete');
+  assert.equal(abandonedGitFilesMode('', 'end'), 'log', 'an empty value is no go');
   assert.equal(abandonedGitFilesMode(undefined, 'log'), 'log', 'a computer set to only log deletes nothing');
   assert.equal(abandonedGitFilesMode(undefined, 'off'), 'log');
   for (const v of ['log', 'off', 'end', 'false', 'Delete']) assert.equal(abandonedGitFilesMode(v, 'end'), 'log', v);
@@ -373,11 +374,11 @@ function cutOff(t: TestContext) {
   const clone = path.join(root, 'agent1', 'r');
   const pack = path.join(clone, '.git', 'objects', 'pack');
   fs.mkdirSync(pack, { recursive: true });
-  const write = (n: string, text = 'x') => fs.writeFileSync(path.join(pack, n), text);
+  const write = (n: string, text: string | Buffer = 'x') => fs.writeFileSync(path.join(pack, n), text);
   write(`pack-${SHA}.pack`);
   write(`pack-${SHA}.idx`);
   write(`pack-${SHA}.keep`, `fetch-pack 73132 on ${os.hostname()}`);
-  write('tmp_pack_8goBLI');
+  write('tmp_pack_8goBLI', Buffer.from('PACK\0\0\0\x02\0\0\x01\0', 'latin1'));
   fs.chmodSync(path.join(pack, 'tmp_pack_8goBLI'), 0o444);
   const own = path.join(clone, '.git', 'objects', `${FETCH_DIR}abc123`);
   fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
@@ -498,6 +499,38 @@ test('w11147: files: any git that runs, at the look or only right before the del
   assert.deepEqual(await late.found(), late.LEFT_FILES);
 });
 
+test('w11147: files: a git that starts after the look began, or a list that may not be whole, keeps them', async (t) => {
+  for (const late of [[], [{ pid: 9, ppid: 4, cmd: 'git index-pack', name: 'git.exe', at: T }]]) {
+    const { s, f, kept } = deleting(t);
+    s.late = late;
+    await f.tick();
+    await kept();
+  }
+});
+
+test('w11147: files: what a cut-off add of a large file or a fast-import wrote stays, and so does what cannot be told', async (t) => {
+  const head = (n: number) => Buffer.concat([Buffer.from('PACK\0\0\0\x02', 'latin1'), Buffer.from([0, 0, 0, n]), Buffer.from('data')]);
+  for (const [text, goes] of [[head(0), false], [head(1), false], [head(2), true], [Buffer.from('PACK'), false], [Buffer.alloc(0), false], [Buffer.alloc(64, 9), false]] as const) {
+    const c = cutOff(t);
+    const p = path.join(c.pack, 'tmp_pack_abc123');
+    fs.writeFileSync(p, text);
+    await removeLeft(c.clone, await leftFiles(c.clone, c.o), { ...c.o, root: c.root, hold: async () => undefined });
+    assert.equal(fs.existsSync(p), !goes, String(text.toString('hex')));
+  }
+});
+
+test('w11147: files: git itself writes 1 into the pack of a large file it adds', async (t) => {
+  const c = cutOff(t);
+  const repo = path.join(c.root, 'big');
+  execFileSync('git', ['init', '-q', repo]);
+  fs.writeFileSync(path.join(repo, 'a.bin'), Buffer.alloc(300_000, 7));
+  // git 2.56 streams it into a pack only when no line endings are to be changed.
+  execFileSync('git', ['-c', 'core.bigFileThreshold=1k', '-c', 'core.autocrlf=false', 'add', 'a.bin'], { cwd: repo });
+  const dir = path.join(repo, '.git', 'objects', 'pack');
+  const pack = fs.readdirSync(dir).find((n) => n.endsWith('.pack'))!;
+  assert.equal(fs.readFileSync(path.join(dir, pack)).readUInt32BE(8), 1);
+});
+
 test('w11147: files: one touched during the last check stays', async (t) => {
   const c = cutOff(t);
   const left = await leftFiles(c.clone, c.o);
@@ -510,8 +543,8 @@ test('w11147: files: one touched during the last check stays', async (t) => {
 
 test('w11147: files: only git\'s own unfinished pack files in the pack folder may go', () => {
   const at = (...n: string[]) => deletable('/c', { path: path.join('/c', '.git', 'objects', ...n) });
-  for (const n of ['tmp_pack_aB3_x9', 'tmp_idx_abc123', 'tmp_rev_abc123']) assert.ok(at('pack', n), n);
-  for (const n of [`pack-${SHA}.pack`, `pack-${SHA}.idx`, `pack-${SHA}.keep`, 'tmp_pack_', 'tmp_pack_abc123.pack', 'tmp_pack_abc1234', 'tmp_obj_abc123', 'tmp_pack_abc123.lock', 'x_tmp_pack_abc123', 'multi-pack-index']) assert.ok(!at('pack', n), n);
+  for (const n of ['tmp_pack_aB3xx9', 'tmp_idx_abc123', 'tmp_rev_abc123']) assert.ok(at('pack', n), n);
+  for (const n of [`pack-${SHA}.pack`, `pack-${SHA}.idx`, `pack-${SHA}.keep`, 'tmp_pack_', 'tmp_pack_abc123.pack', 'tmp_pack_abc1234', 'tmp_pack_ab_123', 'tmp_obj_abc123', 'tmp_pack_abc123.lock', 'x_tmp_pack_abc123', 'multi-pack-index']) assert.ok(!at('pack', n), n);
   assert.ok(!at('tmp_pack_abc123') && !at('ab', 'tmp_obj_abc123') && !at('pack', 'sub', 'tmp_pack_abc123'));
 });
 
@@ -627,6 +660,7 @@ async function foundAndEnded(t: TestContext, git: string) {
       stranger: () => undefined,
       count: 'set',
       procs: () => realDeps(platform).procs(),
+      freshProcs: () => realDeps(platform).procs(),
       partial: async () => ({ read: true }),
       inspect: (pids) => inspectProcs(platform, pids),
       // This test may run in a worker's shell: only its session is left out.

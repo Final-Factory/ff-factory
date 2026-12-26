@@ -15,6 +15,8 @@ import { unknownWorkerWhy } from '../server/knownWorker.ts';
 const NOTES = '.ff-workers';
 /** Noted for the worker of a sandbox nobody had a record of. It is unknown to every portal. */
 export const UNRECORDED = 'unrecorded';
+/** Beside the notes of a folder that was new or empty when they began: they name everyone whose files can be there (w11147). */
+const WHOLE = 'whole';
 /** How long one look at the files is believed, for what the portal is told; a start, a switch, a save and a delete always look again. */
 const LOOK_MS = 10 * 60_000;
 /** Each daemon notes its running workers again every 30 s; one noted this lately may still run, or be about to start. */
@@ -80,7 +82,8 @@ export function cloneStranger(clone: string, lights: { path: string }[], knows: 
   const home = at && lights.find((l) => ((r) => r !== undefined && pathIn(at, r))(real(l.path)));
   if (!home) return 'it is in no agent folder this computer lists';
   const noted = workersNoted(home.path);
-  if (!noted?.length || noted.includes(UNRECORDED)) return 'nobody recorded which worker it belongs to';
+  // Notes that were begun from a daemon's memory may lack a worker it has forgotten.
+  if (!fs.existsSync(path.join(notesDir(home.path), WHOLE)) || !noted?.length || noted.includes(UNRECORDED)) return 'nobody recorded which worker it belongs to';
   const strange = noted.filter((id) => !knows(id));
   return strange.length ? unknownWorkerWhy(strange.sort().join(', ')) : undefined;
 }
@@ -378,7 +381,9 @@ export class SandboxWorkers {
     try {
       this.note(p);
       if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
+      const empty = p.light && isEmpty(p.path);
       writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
+      if (empty) fs.writeFileSync(path.join(notesDir(p.path), WHOLE), '');
       this.unwritten.delete(id);
     } catch (e) {
       const why = `it could not be noted that worker ${session} runs there (${(e as Error).message}), so another daemon on this computer could take it (w11563)`;
@@ -488,6 +493,7 @@ export class SandboxWorkers {
     try {
       fs.rmSync(notesDir(dir), { recursive: true, force: true });
       writeWorkers(dir, []);
+      fs.writeFileSync(path.join(notesDir(dir), WHOLE), '');
     } catch (e) {
       this.d.log(`${dir}: could not note that it is new: ${(e as Error).message}`);
     }

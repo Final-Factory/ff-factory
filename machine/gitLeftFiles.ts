@@ -14,7 +14,9 @@
  * A complete pack is never one.
  *
  * Of these only the temporary pack files are ever deleted (removeLeft). git writes a pack under such a name and renames it when it is whole,
- * so one under that name is in no use once its git is gone, and what it was made from is still where it was. The rest is only logged.
+ * so one under that name is in no use once its git is gone. A download's is still on its remote, and a repack's in the packs it read; but
+ * `git add` of a file over core.bigFileThreshold and `git fast-import` write there too, and that may be the only copy of what they were
+ * given: isDownload keeps those. The rest is only logged.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,7 +26,7 @@ export const STALE_MS = 24 * 60 * 60_000;
 /** `tmp_`: git's own prune clears an old one too, in a clone this does not look through. */
 export const FETCH_DIR = 'tmp_ff-fetch-';
 /** git's own names for a pack, index and reverse index it has not finished: the only files that are ever deleted. */
-const UNFINISHED = /^tmp_(pack|idx|rev)_\w{6}$/;
+const UNFINISHED = /^tmp_(pack|idx|rev)_[A-Za-z0-9]{6}$/;
 /** As mkdtemp names it. */
 const OWN_DIR = /^tmp_ff-fetch-[A-Za-z0-9]{6}$/;
 
@@ -123,6 +125,19 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
 /** Whether removeLeft may take it: an unfinished pack file directly in the clone's own pack folder. */
 export const deletable = (clone: string, f: Pick<LeftFile, 'path'>): boolean => UNFINISHED.test(path.basename(f.path)) && path.dirname(f.path) === path.join(clone, '.git', 'objects', 'pack');
 
+/** A download or a repack writes its real object count into the header first; a cut-off add of a large file says 1 there, and a fast-import 0. An index is made from its pack. */
+async function isDownload(file: string): Promise<boolean> {
+  if (!path.basename(file).startsWith('tmp_pack_')) return true;
+  const h = await fs.promises.open(file, 'r');
+  try {
+    const b = Buffer.alloc(12);
+    const { bytesRead } = await h.read(b, 0, 12, 0);
+    return bytesRead === 12 && b.toString('latin1', 0, 4) === 'PACK' && b.readUInt32BE(8) > 1;
+  } finally {
+    await h.close();
+  }
+}
+
 export interface RemoveOptions extends Omit<Parameters<typeof leftFiles>[1], 'alive'> {
   /** The worker install folder: nothing outside it is deleted. */
   root: string;
@@ -146,6 +161,10 @@ export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOpti
     }
     if (!root || !within(root, f.real)) {
       out.set(f.path, 'kept: not inside the worker install folder');
+      continue;
+    }
+    if (!(await isDownload(f.path).catch(() => false))) {
+      out.set(f.path, 'kept: not shown to be a download, so it may be the only copy of something');
       continue;
     }
     const why = await o.hold().catch((e: Error) => `could not check: ${e.message.slice(0, 120)}`);

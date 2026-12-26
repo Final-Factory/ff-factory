@@ -2296,6 +2296,11 @@ export class Daemon {
         filesMode: () => abandonedGitFilesMode(),
         count: firstDayCount(cfg),
         procs: () => pd.procs(),
+        freshProcs: async () => {
+          let whole = true;
+          const now = await realUnityDeps(platform, () => void (whole = false)).procs();
+          return whole && now.some((p) => p.pid === process.pid) ? now : [];
+        },
         partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
         inspect: realInspect(platform),
         envs: (pids, unread) => readEnvs(platform, pids, { git: true, ci: true, unread }),
@@ -4289,6 +4294,8 @@ export class Daemon {
   /** w11147: why nothing git left in `clone`, in a light folder, may be deleted. A worker that is partly another portal's counts as unknown, running here or not. */
   private cloneStranger(clone: string): string | undefined {
     if (!this.welcomed) return "this computer's portal has not said which workers it has yet";
+    const held = this.light.list().find((l) => this.peerHoldsFolder(l.id) && pathIn(clone, l.path));
+    if (held) return `agent folder ${held.id} is, or may be, in use by another project's worker on this computer`;
     return cloneStranger(clone, this.light.list(), (id) => this.ownPortalKnows(id));
   }
 
@@ -4374,7 +4381,7 @@ export class Daemon {
   private async createLight(id: string): Promise<string> {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
-    const dir = there ? undefined : this.light.list().find((l) => l.id === id)?.path;
+    const dir = there !== false ? undefined : this.light.list().find((l) => l.id === id)?.path;
     if (dir) this.workersOf.made(dir);
     return text;
   }
