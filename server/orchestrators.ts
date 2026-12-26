@@ -2826,6 +2826,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   // ---------------------------------------------------------------- the ledger
 
+  /** w11590: for a caller that looked `id` up and found nothing: which portal has it, when that is known. */
+  noSuchRequest(id: string): string {
+    return missingWork(this.store, id, `no request "${id}"; list_work shows them`);
+  }
+
   requireWork(id: string): WorkItem {
     const w = this.store.work.get(id.trim().toLowerCase());
     if (!w) throw new Error(missingWork(this.store, id, `no work request "${id}"; list_work shows them`));
@@ -3485,7 +3490,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         machine: (id) => machines.some((m) => same(m.id, id)),
       }, branches).filter((k) => !SUBJECT_KEY.test(k)),
     ]);
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     // What it needs of a computer is decided once, here (w1098), never guessed again when it is placed.
     const placed = resolveNeeds({ needs: input.needs, repo: input.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
     // The threads it is the work for are its scope: a dev request from one of them joins it (docs/ffbox.md, "Dev requests").
@@ -3687,7 +3692,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     ].join('\n');
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'normal',
@@ -3762,7 +3767,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const now = this.now();
     const placed = resolveNeeds({ needs: 'agent', repo: INVESTIGATE_REPO, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'normal',
@@ -5052,7 +5057,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (actions.length !== 1) throw new Error('when needs exactly one action: approve, decline, or close (done or cancelled)');
     const action = actions[0];
     const when = parseCondition(input.when!, w.id);
-    if (when.kind === 'request_done' && !findWork(this.store, when.ref) && !unreadWork(this.store, when.ref)) throw new Error(`no request "${when.ref}"; list_work shows them`);
+    if (when.kind === 'request_done' && !findWork(this.store, when.ref) && !unreadWork(this.store, when.ref)) throw new Error(missingWork(this.store, when.ref, `no request "${when.ref}"; list_work shows them`));
     const note = input.note?.trim() || undefined;
     // What it will do must be theirs to do now: the same rules as doing it at once.
     if (action === 'approve' || action === 'decline') {
@@ -6252,7 +6257,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const asked = input.blockers?.length ? input.blockers : input.blocker ? [input.blocker] : [];
       if (!asked.length && !kept.length) throw new Error('block needs blocker (or blockers, for several): what it waits for (kind, ref, what; until for a time). A person it waits on is ask; capacity is queue.');
       // w5167: with each machine's disk reading, so a disk blocker over its line is refused, never recorded and cleared at once.
-      const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
+      const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), whose: (id: string) => this.store.whose?.(id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
       for (const b of asked) {
         const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
@@ -7386,7 +7391,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const title = clip(f.title, 120);
     const placed = resolveNeeds({ repo: c.repo, title, brief: f.brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(f.brief, 8000),
       priority: f.priority,
@@ -7415,7 +7420,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   fileFolderSave(r: FolderSaveRequest): WorkItem {
     const now = this.now().toISOString();
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title: clip(r.title, 120),
       brief: clip(r.brief, 8000),
       priority: 'low',
@@ -8578,7 +8583,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     );
     const ffu = ffuTimedLeg(w, x);
     const leg: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief,
       ...(ffu && isCargoRepo(w.repo) ? { repo: w.repo } : {}),
@@ -8929,7 +8934,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       8000,
     );
     const p: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief,
       constraints: pairText(pair),
@@ -9176,7 +9181,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (!asked.length) throw new Error('name what it waits for: requests (ids), reports (ids of requests whose worker must report first), prs (owner/repo#123 or a github.com link), deploys ("portal" or a machine id) and/or disk (true: free disk space on your machine). A person is waiting_on_person; a time is wake_me');
     asked[0] = { ...asked[0], what: clip(what, 200) };
-    const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
+    const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), whose: (id: string) => this.store.whose?.(id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     for (const b of asked) {
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
@@ -10183,7 +10188,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (on) return on.id;
     const now = this.now();
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title: clip(s.title, 120),
       brief: clip(prompt, 8000),
       priority: 'normal',
@@ -11270,7 +11275,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (mine.filter((age) => age < 3_600_000).length >= lim.perHour) throw new Error(`standing agents' cap: ${lim.perHour} delegations filed an hour (config workLimits.standing)`);
       if (mine.filter((age) => age < 86_400_000).length >= lim.perDay) throw new Error(`standing agents' cap: ${lim.perDay} delegations filed a day (config workLimits.standing)`);
     }
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     const keys = [...new Set([...textKeys(`${title}\n${brief}`, this.knownBranches()), `delegation:${f.delegationId}`])];
     const requesters = [asRequester(f.owner), ...(f.approvedBy && !same(f.approvedBy.userId, f.owner.userId) ? [asRequester(f.approvedBy)] : [])];
     const how = f.approvedBy ? `approved by ${f.approvedBy.displayName}` : `auto-approved under its rules`;
@@ -11476,7 +11481,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     ].join('\n');
     const placed = resolveNeeds({ repo: p.repo, title, brief }, repoSlug(this.d.cfg.repo.url));
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(brief, 8000),
       priority: 'frantic',
@@ -11736,7 +11741,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const asked = asWorkPriority(f.priority) ?? 'normal';
     const failure = intakeFailure(f);
     const w: WorkItem = {
-      id: `w${++this.store.workSeq}`,
+      id: this.store.takeWorkId(),
       title,
       brief: clip(f.brief, 8000),
       priority: failurePriority(asked, failure),
@@ -12418,7 +12423,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       '~~~',
       ...(f.transcript?.trim() ? ['', 'The conversation so far, as FFBox recorded it (newest last):', quoteUntrusted(f.transcript, 2500)] : []),
     ].join('\n');
-    const id = `w${++this.store.workSeq}`;
+    const id = this.store.takeWorkId();
     // Desyncs, crashes and hangs are urgent (w4810): a report key FFBox sent, else the operator's own title and text.
     const failure = requestFailure(title, f.brief, f.keys);
     const w: WorkItem = {

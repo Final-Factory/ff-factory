@@ -1589,7 +1589,7 @@ export class Agents {
       // A job sent for ledger requests (w631): open or stalled ones only; its DONE lines for them close them.
       workProblem: (ids) => {
         const bad = ids.map((id) => ({ id, w: this.store.work.get(id) })).find((x) => !x.w || !(isOpen(x.w) || x.w.status === 'stalled'));
-        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : `no request ${bad.id}`) : undefined;
+        return bad ? (bad.w ? `${bad.id} is ${bad.w.status}; a job is sent only for open or stalled requests` : missingWork(this.store, bad.id, `no request ${bad.id}`)) : undefined;
       },
       workTurnEnded: (info, text, job) => this.orchestrators.opsTurnEnded(info, text, job),
       // A machine update or installer rerun (w855) runs for one of the person's own open requests.
@@ -1599,7 +1599,7 @@ export class Agents {
       },
       ownRequestProblem: (id, personId) => {
         const w = store.work.get(id);
-        if (!w) return `no request ${id}`;
+        if (!w) return missingWork(store, id, `no request ${id}`);
         if (!(isOpen(w) || w.status === 'stalled')) return `${id} is ${w.status}`;
         return w.requesters.some((r) => r.userId.toLowerCase() === personId.toLowerCase()) ? undefined : `${id} is not one of their own requests`;
       },
@@ -3365,7 +3365,7 @@ export class Agents {
 
   readWorkFor(sessionId: string, raw: Record<string, unknown>): string {
     const { args: a, warnings } = clampArgs(raw, { limit: [1, 50], offset: [0] });
-    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none)), warnings);
+    return withWarnings(readWork([...this.store.work.values()], sessionId, a as ReadWorkArgs, (of) => this.workLive(of), (id) => costLine(this.spend, id), (w) => this.publishedFilesOf(w), (w) => declineNotes(declineMatches(this.store.declines.list(), w.title, w.relatedIds ?? []).filter((m) => m.d.from !== w.id)), (id, none) => missingWork(this.store, id, none), { whose: (id) => this.store.whose?.(id), usedTwice: (id) => this.store.usedTwice?.(id) }), warnings);
   }
 
   /**
@@ -6069,7 +6069,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const id = workId?.trim().toLowerCase();
     const w = id ? this.store.work.get(id) : undefined;
-    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (no request ${id} here)` : ''}. Nothing was changed.`);
+    if (!w) throw new Error(`${rule}: the dispatcher passes work_id, the open request an owner asked for it on${id ? ` (${missingWork(this.store, id, `no request ${id} here`)})` : ''}. Nothing was changed.`);
     if (!isOpen(w)) throw new Error(`${rule}: ${w.id} is ${w.status}; pass an open request of an owner's. Nothing was changed.`);
     const owner = [w.requestedBy, ...w.requesters].find((r) => this.orchestrators.isOwnerRole(r.userId));
     if (!owner) throw new Error(`${rule}: no owner asked for ${w.id}. Nothing was changed.`);
@@ -6094,7 +6094,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (id) {
       const w = findWork(this.store, id);
       // w11534: taken when the other ledger cannot be read now; it ends once that ledger says the request closed or has none.
-      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: no such request here`);
+      if (!w && !unreadWork(this.store, id)) throw no(`until_request ${id}: ${missingWork(this.store, id, 'no such request here')}`);
       if (w && !isOpen(w) && w.status !== 'stalled') throw no(`until_request ${id} is ${w.status} already`);
       out.untilRequest = w?.id ?? id;
     }
@@ -14774,7 +14774,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
     if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
-    const nextId = `w${this.store.workSeq + 1}`;
+    const nextId = this.store.nextWorkId();
     if (a.title?.trim()) jobTitle(w?.id ?? nextId, a.title);
     const requestedBy = actor(a.for_user, a.work_id);
     const files = this.attachmentsFor(a.attachments, w);

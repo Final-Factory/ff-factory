@@ -21,6 +21,7 @@ import { HUB_PROJECT } from './auth.ts';
 import { ownCellPaths } from './configMigration.ts';
 import { planComputers, projectComputers, type H4Computers } from './h4Computers.ts';
 import { copyH4Files, type H4FilesCounts } from './h4Files.ts';
+import { freeBlock, type RequestNumbers } from './requestNumbers.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -323,10 +324,12 @@ export function h4CountsProblem(
   beforeVault: readonly VaultEntryRaw[],
   hubVault: readonly VaultEntryRaw[],
   ffVault: readonly VaultEntryRaw[],
+  /** w11590: the cell's counter starts at its own block. */
+  ffSeq = before.workSeq,
 ): string[] {
   const problems: string[] = [];
   if (hub.work + ff.work !== before.work) problems.push(`work count mismatch: hub(${hub.work}) + ff(${ff.work}) !== before(${before.work})`);
-  if (hub.workSeq !== before.workSeq || ff.workSeq !== before.workSeq) problems.push(`work seq mismatch: hub(${hub.workSeq}), ff(${ff.workSeq}) !== before(${before.workSeq})`);
+  if (hub.workSeq !== before.workSeq || ff.workSeq !== ffSeq) problems.push(`work seq mismatch: hub(${hub.workSeq}) !== before(${before.workSeq}), or ff(${ff.workSeq}) !== its first number less one (${ffSeq})`);
   if (hub.notes + ff.notes !== before.notes) problems.push(`notes mismatch: hub(${hub.notes}) + ff(${ff.notes}) !== before(${before.notes})`);
   if (hub.logLines + ff.logLines !== before.logLines) problems.push(`logLines mismatch: hub(${hub.logLines}) + ff(${ff.logLines}) !== before(${before.logLines})`);
   if (hub.sessions + ff.sessions !== before.sessions + sharedHistoricalWorkers.length) {
@@ -517,12 +520,19 @@ export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
   };
 }
 
+/** w11590: the numbers Final Factory's requests get from the split on: a block free of the other projects' and of every number used. */
+function ffNumbersOf(hubData: string, seq: number): RequestNumbers {
+  const projects = readJson<{ projects?: { id?: unknown }[] }>(path.join(hubData, 'projects.json'))?.projects;
+  return freeBlock((Array.isArray(projects) ? projects : []).filter((p) => p?.id !== HUB_PROJECT), seq);
+}
+
 /** Dry run: reads `<hubRoot>`, computes exact before/after counts without writing a single byte. */
 export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Options = {}): H4PlanResult {
   const agyOwner: AgyOwner = opts.agyOwner ?? 'hub';
   const hubData = path.join(hubRoot, 'data');
   const before = countSide(hubData);
   const split = buildSplitData(hubRoot, agyOwner);
+  const ffNumbers = ffNumbersOf(hubData, split.workRaw.seq);
 
   const tFiles = listTranscriptFiles(path.join(hubData, 'transcripts'));
   let hubTranscripts = 0;
@@ -551,7 +561,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
   };
   const ff: H4Counts = {
     work: split.ffWorkItems.length,
-    workSeq: split.workRaw.seq,
+    workSeq: ffNumbers.from - 1,
     notes: split.ffWorkItems.reduce((n, w) => n + (w.notes?.length ?? 0), 0),
     logLines: split.ffWorkItems.reduce((n, w) => n + (w.log?.length ?? 0), 0),
     sessions: (split.ffState.sessions ?? []).length,
@@ -575,6 +585,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     split.vaultEntries,
     split.hubVaultEntries,
     split.ffVaultEntries,
+    ffNumbers.from - 1,
   );
   const hubStateErr = checkState(split.hubState);
   if (hubStateErr) problems.push(`hub state.json failed checkState: ${hubStateErr}`);
@@ -663,9 +674,10 @@ export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4
   for (const f of COPY_BOTH_DATA_FILES) copyIfExists(path.join(hubData, f), path.join(ffData, f));
   copyIfExists(path.join(hubData, 'reports', 'seq.json'), path.join(ffData, 'reports', 'seq.json'));
 
-  // 5. Write split JSON files (work, state, vault, api-keys, timers, wakes)
+  // 5. Write split JSON files (work, state, vault, api-keys, timers, wakes); w11590: Final Factory goes on with numbers of its own
+  const ffNumbers = ffNumbersOf(hubData, split.workRaw.seq);
   writeJson(path.join(hubData, 'work.json'), { seq: split.workRaw.seq, items: split.hubWorkItems });
-  writeJson(path.join(ffData, 'work.json'), { seq: split.workRaw.seq, items: split.ffWorkItems });
+  writeJson(path.join(ffData, 'work.json'), { seq: ffNumbers.from - 1, items: split.ffWorkItems });
 
   writeJson(path.join(hubData, 'state.json'), split.hubState);
   writeJson(path.join(ffData, 'state.json'), split.ffState);
@@ -777,6 +789,8 @@ export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4
     id: HUB_PROJECT,
     name: 'Final Factory',
     cell: { dir: ffCellRoot, port },
+    // Every number up to the split is one request's in one of the two ledgers, so none is used twice.
+    requestNumbers: { ...ffNumbers, usedBefore: split.workRaw.seq },
     createdBy: 'h4-migration',
     createdAt: (opts.now ?? new Date()).toISOString(),
     ...(Object.keys(computers.machines).length ? { machines: computers.machines } : {}),
@@ -798,6 +812,7 @@ export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4
     split.vaultEntries,
     hubVaultAfter,
     ffVaultAfter,
+    ffNumbers.from - 1,
   );
 
   const [filesDone, filesDue] = [files.copied.pictures + files.copied.attachments + files.damaged, files.pictures.files + files.attachments.files];
