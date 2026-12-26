@@ -164,6 +164,8 @@ export class Rig {
         maxEventsFile: null,
         tray: false,
         agentHosts: false,
+        // These tests are of the two portals; the fence has its own (machine/projectFence.test.ts).
+        projectsWithoutWorkerFence: true,
         ...o.config,
       }),
     );

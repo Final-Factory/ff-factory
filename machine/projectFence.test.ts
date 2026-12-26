@@ -6,13 +6,16 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { stopLanesForTests } from '../server/checkLane.ts';
 import type { LaunchSpec } from '../server/launch.ts';
-import { tmpDir } from '../server/testTmp.ts';
+import { removeTmp, tmpDir } from '../server/testTmp.ts';
+import type { DaemonConfig } from './daemon.ts';
 import { fenceSpawner, SANDBOX_EXEC } from '../server/workerFence.ts';
 import { ownTempSpawner } from './ownTempWin.ts';
-import { fullChildConfig } from './childDaemons.ts';
+import { childFenceFile, FULL_LEFT_OUT, fullChildConfig } from './childDaemons.ts';
+import { type PeerSandbox, type SharedRootFacts, sharedRootFactsFile } from './sharedRoot.ts';
+import { missingSlotCaches } from './slotCaches.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, writeLockSpawner } from './writeLock.ts';
 
 const noFence = (): string | undefined => {
@@ -30,6 +33,12 @@ type Internals = {
   sharedLock: string;
   storeLock: { locked: boolean };
   timers: NodeJS.Timeout[];
+  stopped: boolean;
+  children: { children: Map<string, unknown> };
+  sharedRootTick(): void;
+  slotCaches?: { tick(): Promise<unknown> };
+  ownSandboxes(): PeerSandbox[];
+  startClones(id: string): Promise<void>;
 };
 
 const TRY = `const fs = require('fs'), path = require('path'); const out = {};
@@ -51,13 +60,18 @@ async function tryWrites(launch: LaunchSpec, files: string[]): Promise<Record<st
   return JSON.parse(text);
 }
 
-test('a project daemon on a shared root starts its workers inside the main fence', async (t) => {
-  const none = noFence();
-  if (none) return t.skip(none);
-  const dir = fs.realpathSync.native(process.platform === 'win32' ? tmpDir('w11579-') : tmpDir('w11579-', t));
+type Extra = Record<string, unknown>;
+
+/** The main daemon and, by `child`, a full-profile project's daemon with the settings the main one writes for it. Neither is linked to a portal. */
+async function computer(t: TestContext, extra: Extra) {
+  // Seatbelt leaves the user's temp folder open to workers, so there every refusal would read as a miss.
+  const made = process.platform === 'darwin' ? fs.mkdtempSync(path.join(process.cwd(), '.w11579-')) : process.platform === 'win32' ? tmpDir('w11579-') : tmpDir('w11579-', t);
+  if (process.platform === 'darwin') t.after(() => removeTmp(made));
+  const dir = fs.realpathSync.native(made);
   const root = path.join(dir, 'ffw');
   const childDir = path.join(dir, 'ff-final-factory');
-  for (const d of ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/players', 'ffw/seed', 'ffw/tools', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  const folders = ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/players', 'ffw/seed', 'ffw/tools', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets'];
+  for (const d of folders) fs.mkdirSync(path.join(dir, d), { recursive: true });
   assert.equal(spawnSync('git', ['init', '-q', path.join(root, 'repo')]).status, 0);
   if (process.platform === 'win32') {
     fs.mkdirSync(path.join(dir, 'editors', '6000.0.1f1', 'Editor'), { recursive: true });
@@ -70,40 +84,156 @@ test('a project daemon on a shared root starts its workers inside the main fence
   const main = withRootDefaults({
     portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', root, repoPath: path.join(root, 'repo'), projectsWithoutSocketFence: true,
     claude: process.platform === 'win32' ? process.execPath : 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, agentHosts: false, leftovers: false,
-    sharedLock: 'on', storeLock: 'on',
     sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 0, maxAgents: 4, maxUnity: 0 },
-    ...(process.platform === 'darwin' ? { workerFence: 'seatbelt' } : process.platform === 'win32' ? { workerIntegrity: 'low', unityEditorRoot: path.join(dir, 'editors') } : { writeLock: true, transcriptLock: 'on' }),
+    ...extra,
   } as never);
+  const mainAppDir = path.join(root, 'daemon');
+  fs.writeFileSync(childFenceFile(path.join(childDir, 'daemon')), JSON.stringify({ secrets: [path.join(root, 'secrets')], codeAppDir: mainAppDir }));
   const make = (cfg: unknown) => {
     const d = new Daemon(cfg as never, (() => ({ stop() {} })) as never, { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as never) as unknown as Internals;
-    t.after(() => d.timers.forEach((x) => clearInterval(x)));
+    t.after(() => {
+      d.stopped = true;
+      d.timers.forEach((x) => clearInterval(x));
+    });
     return d;
   };
   t.after(() => stopLanesForTests());
-  const parent = make(main);
+  return {
+    dir,
+    root,
+    main,
+    parent: () => {
+      const d = make(main);
+      // As once the project's assignment has handed the game sandboxes over (childDaemons.ts takeSandboxes), its process aside.
+      d.children.children.set('final-factory', { rec: { project: 'final-factory', cap: 4, reserve: 0, profile: 'full', assignedAt: '', handedOver: true }, root: childDir, attempts: 0 });
+      return d;
+    },
+    child: (over: Extra = {}) => make(withRootDefaults({ ...fullChildConfig({ ...main, ...over } as DaemonConfig, 'final-factory', 4, childDir), token: 'x' } as never)),
+    mainSays: (fence: SharedRootFacts['fence'], pid = process.pid) =>
+      fs.writeFileSync(sharedRootFactsFile(mainAppDir), JSON.stringify({ at: new Date().toISOString(), project: 'hub', pid, connected: true, live: [], sessions: [], folders: [], resumable: [], wakes: [], fence })),
+  };
+}
+
+const FENCE: Extra = process.platform === 'darwin' ? { workerFence: 'seatbelt' } : process.platform === 'win32' ? { workerIntegrity: 'low' } : { writeLock: true, transcriptLock: 'on' };
+
+/** Starts a worker in each folder as the portal would, and lists what it could not write of its own, or could of anything else's. */
+async function wrongWrites(d: Internals, who: string, dir: string, root: string, ids: string[]): Promise<string[]> {
+  const problems: string[] = [];
+  for (const sandbox of ids) {
+    const cwd = path.join(root, 'sandboxes', ...(sandbox.startsWith('agent') ? ['agent-work'] : []), sandbox);
+    try {
+      const spec = { cwd, sandbox, env: {} } as unknown as LaunchSpec;
+      const id = `${who}-${sandbox}`;
+      await d.prepareRun(id, spec);
+      const launch = d.runSpec({ id }, spec);
+      const uv = launch.env!.UV_CACHE_DIR;
+      if (!uv) problems.push(`${id}: no uv cache of its own`);
+      const may = [cwd, ...(uv ? [uv] : []), launch.env!.TMPDIR ?? launch.env!.TMP!].map((p) => path.join(p, 'made.txt'));
+      const mayNot = ['ffw/repo/x', 'ffw/repo/.git/objects/x', 'ffw/players/x', 'ffw/seed/x', 'ffw/tools/x', 'ffw/cache/uv/x', 'ffw/secrets/x', 'ffw/daemon/x', 'ff-final-factory/daemon/x', 'ff-final-factory/secrets/x', 'home/x'].map((p) => path.join(dir, p));
+      const did = await tryWrites(launch, [...may, ...mayNot]);
+      for (const p of may) if (did[p] !== 'wrote') problems.push(`${id}: may write ${p}: ${did[p]}`);
+      for (const p of mayNot) if (did[p] === 'wrote') problems.push(`${id}: wrote ${p}`);
+    } catch (e) {
+      problems.push(`${who}-${sandbox}: did not start: ${(e as Error).message}`);
+    }
+  }
+  return problems;
+}
+
+test('a project daemon on a shared root starts its workers inside the main fence', async (t) => {
+  const none = noFence();
+  if (none) return t.skip(none);
+  const c = await computer(t, { ...FENCE, sharedLock: 'on', storeLock: 'on', ...(process.platform === 'win32' ? {} : { slotFence: 'on' }) });
+  if (process.platform === 'win32') Object.assign(c.main, { unityEditorRoot: path.join(c.dir, 'editors') });
+  const parent = c.parent();
   await parent.fenceSetup();
   assert.equal(parent.fence.state.state, 'on', JSON.stringify(parent.fence.state));
-  const child = make(withRootDefaults({ ...fullChildConfig(main, 'final-factory', 4, childDir), token: 'x' } as never));
+  assert.deepEqual([parent.sharedLock, parent.storeLock.locked], ['on', true]);
+  const child = c.child();
+  child.ownSandboxes = () => [{ id: 'slot1', path: path.join(c.root, 'sandboxes', 'slot1'), ready: true, editorRunning: false }];
   await child.fenceSetup();
   const problems: string[] = [];
   if (child.fence.state.state !== 'on') problems.push(`the project's fence: ${JSON.stringify(child.fence.state)}`);
+  // The main daemon's own rounds, a slot's caches among them, faster than its timers.
+  child.sharedRootTick();
+  await new Promise((r) => setTimeout(r, 1100));
+  await parent.slotCaches?.tick();
+  const round = setInterval(() => parent.sharedRootTick(), 1000);
+  t.after(() => clearInterval(round));
 
   child.light.create('agent1');
-  for (const [sandbox, cwd] of [['slot1', path.join(root, 'sandboxes', 'slot1')], ['agent1', path.join(root, 'sandboxes', 'agent-work', 'agent1')]]) {
-    try {
-      const spec = { cwd, sandbox, env: {} } as unknown as LaunchSpec;
-      await child.prepareRun(`s-${sandbox}`, spec);
-      const launch = child.runSpec({ id: `s-${sandbox}` }, spec);
-      const uv = launch.env!.UV_CACHE_DIR;
-      if (!uv) problems.push(`${sandbox}: no uv cache of its own`);
-      const may = [cwd, ...(uv ? [uv] : []), launch.env!.TMPDIR ?? launch.env!.TMP!].map((d) => path.join(d, 'made.txt'));
-      const mayNot = ['ffw/repo/x', 'ffw/repo/.git/objects/x', 'ffw/players/x', 'ffw/seed/x', 'ffw/tools/x', 'ffw/cache/uv/x', 'ffw/secrets/x', 'ffw/daemon/x', 'ff-final-factory/daemon/x', 'ff-final-factory/secrets/x', 'home/x'].map((p) => path.join(dir, p));
-      const did = await tryWrites(launch, [...may, ...mayNot]);
-      for (const p of may) if (did[p] !== 'wrote') problems.push(`${sandbox}: may write ${p}: ${did[p]}`);
-      for (const p of mayNot) if (did[p] === 'wrote') problems.push(`${sandbox}: wrote ${p}`);
-    } catch (e) {
-      problems.push(`${sandbox}: did not start: ${(e as Error).message}`);
-    }
-  }
+  problems.push(...(await wrongWrites(child, 'project', c.dir, c.root, ['slot1', 'agent1'])));
+  // The main portal's own workers, after the project's daemon has started beside them.
+  parent.light.create('agent2');
+  problems.push(...(await wrongWrites(parent, 'main', c.dir, c.root, ['agent2'])));
   assert.deepEqual(problems, []);
+});
+
+test('no word, a failed fence or none of the main daemon: the project starts no worker, and says why', async (t) => {
+  const c = await computer(t, FENCE);
+  const start = async (d: Internals) => {
+    await d.fenceSetup();
+    const { state, why } = d.fence.state;
+    return { state, why };
+  };
+  c.mainSays({ state: 'failed', why: 'no labels' });
+  assert.deepEqual(await start(c.child()), { state: 'failed', why: "the main daemon's worker fence failed: no labels" });
+  c.mainSays({ state: 'off' });
+  assert.deepEqual(await start(c.child()), { state: 'failed', why: "the main daemon's worker fence is off" });
+
+  const { SHARED_ROOT } = await import('./sharedRoot.ts');
+  const was = { ...SHARED_ROOT };
+  t.after(() => void Object.assign(SHARED_ROOT, was));
+  Object.assign(SHARED_ROOT, { FENCE_WAIT_MS: 50, FENCE_LOOK_MS: 10 });
+  c.mainSays({ state: 'on' }, 2 ** 30);
+  assert.match((await start(c.child())).why ?? '', /has not said that its worker fence is on: the process that spoke last has ended/);
+  c.mainSays({ state: 'setting_up' });
+  const waiting = c.child();
+  let done = false;
+  const setup = waiting.fenceSetup().then(() => (done = true));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false, 'the main daemon still sets its fence up: it waits');
+  assert.equal(waiting.fence.state.state, 'setting_up');
+  c.mainSays({ state: 'failed', why: 'late' });
+  await setup;
+  assert.match(waiting.fence.state.why ?? '', /late/);
+
+  const off = { workerFence: undefined, workerIntegrity: undefined, writeLock: undefined };
+  const child = c.child(off);
+  assert.equal((await start(child)).why, "the main daemon's worker fence is off");
+  const cwd = path.join(c.root, 'sandboxes', 'slot1');
+  assert.throws(() => child.runSpec({ id: 's-slot1' }, { cwd, sandbox: 'slot1', env: {} } as unknown as LaunchSpec), /fence is off/);
+});
+
+test('a project worker\'s light folder gets its caches from the main daemon before it starts', async (t) => {
+  const c = await computer(t, { sharedLock: 'on', projectsWithoutWorkerFence: true });
+  const parent = c.parent();
+  assert.equal(parent.sharedLock, 'on');
+  const child = c.child();
+  child.light.create('agent1');
+  assert.ok(missingSlotCaches(c.root, 'agent1').length);
+  const started = child.startClones('agent1');
+  const round = setInterval(() => parent.sharedRootTick(), 1000);
+  t.after(() => clearInterval(round));
+  await started;
+  assert.deepEqual(missingSlotCaches(c.root, 'agent1', undefined, undefined, true), []);
+});
+
+test('every setting of the main daemon reaches a full-profile project\'s, or is left out for a reason', () => {
+  const src = fs.readFileSync(new URL('./daemon.ts', import.meta.url), 'utf8');
+  const start = src.indexOf('interface DaemonConfig {');
+  const body = src.slice(start, src.indexOf('\n}', start));
+  const keys = [...body.matchAll(/^ {2}(?:readonly )?([A-Za-z_$][\w$]*)\??:/gm)].map((m) => m[1]) as (keyof DaemonConfig)[];
+  assert.ok(keys.length > 40);
+  const root = path.resolve('/w/ffw');
+  for (const k of keys) {
+    const parent = { portalUrl: 'http://127.0.0.1:9', id: 'pc', root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes') }, [k]: ['root', 'repoPath', 'sandboxes', 'portalUrl', 'id'].includes(k) ? undefined : 'mark' };
+    if (parent[k as 'id'] === undefined) Object.assign(parent, { root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes') }, portalUrl: 'http://127.0.0.1:9', id: 'pc' });
+    const got = fullChildConfig(parent as never, 'final-factory', 4, path.resolve('/w/ff-final-factory')) as unknown as Extra;
+    assert.ok(k in got || FULL_LEFT_OUT[k], `DaemonConfig.${k} does not reach a full-profile project's daemon: add it to FULL_COPIED, or to FULL_LEFT_OUT with the reason`);
+  }
+  for (const k of Object.keys(FULL_LEFT_OUT)) assert.ok(keys.includes(k as keyof DaemonConfig), `${k} is no DaemonConfig key`);
+  const reach = { ownTemp: true, slotFence: 'on', editorTmpdir: false, sharedLock: 'on', storeLock: 'on', workerFence: 'seatbelt', workerIntegrity: 'low', writeLock: true };
+  const got = fullChildConfig({ portalUrl: 'http://127.0.0.1:9', id: 'pc', root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes') }, ...reach } as never, 'final-factory', 4, path.resolve('/w/ff-final-factory')) as unknown as Extra;
+  assert.deepEqual(Object.fromEntries(Object.keys(reach).map((k) => [k, got[k]])), reach);
 });

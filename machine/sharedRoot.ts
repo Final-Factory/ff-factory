@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLightId } from './lightFolders.ts';
 import type { SessionOwner } from '../server/resumable.ts';
+import type { WorkerFenceReport } from '../shared/types.ts';
 import type { StaleContext } from '../server/staleOutput.ts';
 
 export const SHARED_ROOT = {
@@ -20,6 +21,9 @@ export const SHARED_ROOT = {
   MAX_AGE_MS: 90_000,
   /** How long one read of the other's file answers for. */
   READ_MS: 1000,
+  /** w11579: how long a project's daemon waits for the main daemon to say anything about its fence, and how often it looks. */
+  FENCE_WAIT_MS: 180_000,
+  FENCE_LOOK_MS: 1000,
 };
 
 export const sharedRootFactsFile = (appDir: string) => path.join(appDir, 'shared-root-facts.json');
@@ -47,6 +51,10 @@ export interface SharedRootFacts {
   folders: string[];
   /** The light folders it made: only it deletes them, whoever works in them. */
   made?: string[];
+  /** w11579, a project's daemon: the light folders it waits for the main daemon to make caches for. */
+  clones?: string[];
+  /** w11579: the main daemon's own worker fence in this run of it. */
+  fence?: Pick<WorkerFenceReport, 'state' | 'why'>;
   resumable: string[];
   /** The game sandboxes it manages (one daemon on a root manages them all), for the daemon that cleans the disk. */
   pool?: PeerSandbox[];
@@ -97,6 +105,21 @@ export function readSharedRootFacts(file: string): SharedRootFacts | undefined {
   }
 }
 
+/**
+ * w11579: whether the main daemon's fence is there for a project's daemon to use, by a word of its that is fresh and from a
+ * process that still runs: `on`, `why` it is not (for good), or `wait` with what is missing meanwhile.
+ */
+export function mainFence(f: SharedRootFacts | undefined, alive: (pid: number) => boolean, now = Date.now()): { on: true } | { why: string } | { wait: string; settingUp?: true } {
+  if (!f) return { wait: 'it has said nothing yet' };
+  if (!alive(f.pid)) return { wait: 'the process that spoke last has ended' };
+  const age = now - Date.parse(f.at);
+  if (Math.abs(age) > SHARED_ROOT.MAX_AGE_MS) return { wait: `its last word is ${Math.round(age / 1000)} s old` };
+  if (!f.fence) return { wait: 'it does not say how its fence is' };
+  if (f.fence.state === 'on') return { on: true };
+  if (f.fence.state === 'setting_up') return { wait: 'it is still setting its fence up', settingUp: true };
+  return { why: f.fence.state === 'off' ? 'the main daemon\'s worker fence is off' : `the main daemon's worker fence failed: ${f.fence.why ?? 'no reason given'}` };
+}
+
 /** Atomic: the other daemon reads whole facts or the last ones. */
 export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -122,6 +145,8 @@ export interface PeerView {
   owners: Record<string, SessionOwner>;
   wakes: Map<string, number>;
   mayReturn: Set<string>;
+  /** The light folders one of them waits for caches for (w11579). */
+  clones: Set<string>;
   pool: PeerSandbox[];
   /** Lower case: known whole to one of them; known in part to one of them, which wins. */
   known: Set<string>;
@@ -140,6 +165,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     wakes: new Map(),
     mayReturn: new Set(),
     pool: [],
+    clones: new Set(),
     known: new Set(),
     partKnown: new Set(),
     open: new Set(),
@@ -184,6 +210,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
     const age = now - Date.parse(f.at);
     if (age > SHARED_ROOT.MAX_AGE_MS || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
+    if (age <= SHARED_ROOT.MAX_AGE_MS) for (const id of f.clones ?? []) v.clones.add(id.toLowerCase());
     if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
     else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
     else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;
