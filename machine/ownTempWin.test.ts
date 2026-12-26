@@ -46,6 +46,8 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   fs.mkdirSync(crowd, { recursive: true });
   sh('icacls', [crowd, '/grant', ...Array.from({ length: 40 }, (_, i) => `*S-1-15-3-1024-9-9-9-9-9-9-9-${i + 1}:(S,X)`)]);
   assert.equal(sh('icacls', [crowd]).out.split('S-1-15-3-').length - 1, 40);
+  // A folder of the check's name without its random part, which a worker can make, stops no start.
+  fs.mkdirSync(path.join(own, '.ffa-own-check'), { recursive: true });
   for (const o of [OWN, SIB, MATE]) assert.ok(ownTempHolds(fenceOf(o), (l) => rows.push(l)), rows.join('\n'));
   const guarded = sh('icacls', [tmp]).out;
   assert.equal(guarded.split(`${PASS}:(S,X)`).length, 2, `the entry that passes through stays, once after three starts: ${guarded}`);
@@ -93,6 +95,9 @@ test('a fenced worker writes only its own temp folder', { skip: process.platform
   t('write another folder of the temp root', 'no', OWN, `echo x> ${tmp}\\other\\a`);
   t('write the shared folder', 'ok', OWN, `echo x> ${shared}\\a.txt`);
   t('icacls on sibling', 'no', OWN, `icacls ${sib} /grant *S-1-1-0:(OI)(CI)F`);
+  t('icacls on the own folder itself', 'no', OWN, `icacls ${own} /grant *S-1-3-4:(RX)`);
+  t('icacls on a shared temp folder itself', 'no', OWN, `icacls ${crowd} /grant *S-1-3-4:(RX)`);
+  t('icacls on a folder it made in own', 'ok', OWN, `mkdir ${own}\\acl && icacls ${own}\\acl /grant *S-1-1-0:(RX) && rmdir ${own}\\acl`);
   t('icacls on tmp', 'no', OWN, `icacls ${tmp} /grant *S-1-1-0:(OI)(CI)F`);
   t('junction in own to sibling, write through', 'no', OWN, `mklink /J ${own}\\j ${sib} && echo x> ${own}\\j\\a.txt`);
   t('hard link of a sibling file, write through', 'no', OWN, `mklink /H ${own}\\h.txt ${sib}\\victim.txt && echo x> ${own}\\h.txt`);

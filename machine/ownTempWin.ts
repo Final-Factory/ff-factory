@@ -7,6 +7,7 @@
  * worker that cannot start is worse than one the temp audit (machine/tempAudit.ts) has to report.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { SHARED_TEMP } from '../server/tmpWriteFence.ts';
@@ -43,7 +44,8 @@ const realCheck: OwnTempCheck = (exe, args, o) => {
 /** Whether a program behind the fence starts and writes its temp folder and its sandbox (a file made and deleted in each): it must answer 7. Logged when not. */
 export function ownTempHolds(f: OwnTempFence, log: (s: string) => void, check: OwnTempCheck = realCheck): boolean {
   const cmd = path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
-  const file = `.${path.win32.basename(f.own)}-check`;
+  // A new name each time: a worker that made a folder of a name it knows would fail its next check, and start without the fence.
+  const file = `.${path.win32.basename(f.own)}-check-${randomBytes(6).toString('hex')}`;
   const touch = `echo x> ${file}&& del ${file}&& `;
   // The sandbox goes by a variable: a path with spaces in the command would need quotes, which cmd and node read differently.
   const line = `${touch}${f.sandbox ? `cd /d %FF_OWN_TEMP_BOX%&& ${touch}` : ''}exit 7`;

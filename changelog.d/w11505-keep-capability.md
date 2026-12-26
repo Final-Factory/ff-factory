@@ -4,3 +4,5 @@
   removed. Docs: worker-fence.md "Own temp folder only".
 - The hourly temp audit names Zoom's updater socket (`zeb_def_ipc*`), which it leaves in a Mac's `/tmp` every hour, instead of
   `<other>` (w11505).
+- A fenced Windows worker can no longer rewrite the access list of its own temp folder or a shared one, or block the
+  launcher's check with a folder of the name it uses: either would have started a next worker without the fence (w11505).

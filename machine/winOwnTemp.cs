@@ -126,13 +126,15 @@ static class OwnTemp {
       if (!string.Equals(Path.GetDirectoryName(own), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw new Exception(own + " is not a folder of " + root);
       if ((File.GetAttributes(own) & FileAttributes.ReparsePoint) != 0) throw new Exception(own + " is a link");
       string sid = SidOf(own), box = a[3] == "-" ? null : SidOf(a[3]);
+      // A worker writes and deletes these folders but never rewrites their own lists (0x1301ff: all but WRITE_DAC and WRITE_OWNER):
+      // a list this launcher may not replace would start the next worker without the fence. What is inside stays theirs.
       Guard(root, "");
       if (a[2] != "-") foreach (string n in a[2].Split(',')) {
         string d = Path.Combine(root, n);
         if (!Directory.Exists(d)) Directory.CreateDirectory(d);
-        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;OICI;FA;;;AU)");
+        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;;0x1301ff;;;AU)(A;OICIIO;FA;;;AU)");
       }
-      Guard(own, "(A;OICI;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")") + "(A;OICIIO;SD;;;AU)");
+      Guard(own, "(A;;0x1301ff;;;" + sid + ")(A;OICIIO;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")") + "(A;OICIIO;SD;;;AU)");
 
       IntPtr tok, rtok;
       Ok(OpenProcessToken(GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, out tok), "OpenProcessToken");
