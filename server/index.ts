@@ -184,6 +184,7 @@ import {
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
 import type { ProjectPoolPolicy } from './projects.ts';
+import { changeOwnerMachines, inScope, profileNeeded, profileProblem, roomFor, takingProblem } from './ownerMachines.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
 import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
@@ -2587,7 +2588,7 @@ route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
   // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
   const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled };
+  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -2795,13 +2796,89 @@ function assignableProject(id: string): { p: ProjectRecord; cell: NonNullable<Re
   if (!cell) throw new HttpError(409, `the project "${id}" has no cell to issue the machine's credential`);
   return { p, cell };
 }
+// w11546 (§3.2, server/ownerMachines.ts): who may change a project's computers. The admin always; an owner of that project
+// only while the admin's setting is on, and only for the computers it lets them use. While it is off, everyone but the
+// admin gets the refusal they always got. Checked before anything is looked up, so a refusal tells a stranger nothing.
+interface MachineActor {
+  by: string;
+  admin: boolean;
+}
+function machineActor(req: http.IncomingMessage, id: string, mid?: string): MachineActor {
+  const by = auth.user(req);
+  if (auth.isAdmin(by)) return { by: by!, admin: true };
+  const s = projects.ownerMachines();
+  if (!by || cfg.cellMode || s.mode === 'off') return { by: adminOf(req), admin: true }; // throws: not the admin
+  if (auth.roleIn(by, id) !== 'owner') throw new HttpError(403, "only the project's owners and the admin choose its computers");
+  if (mid !== undefined && !inScope(s, by, mid)) throw new HttpError(403, 'you may connect only the computers recorded as yours: ask the admin');
+  return { by, admin: false };
+}
+const DEFAULT_SHARE = { cap: PROJECT_CAP, reserve: PROJECT_RESERVE };
+const roomOn = (id: string, mid: string) => {
+  const m = store.machines.get(mid);
+  return roomFor(projects.list(), id, mid, m ? agentCap(m) : 0, DEFAULT_SHARE);
+};
+function shareNow(id: string, mid: string) {
+  const all = projects.list().find((p) => p.id === id)?.machines;
+  const m = all && Object.hasOwn(all, mid) ? all[mid] : undefined;
+  return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}) };
+}
+/** What an owner is told of their project after a change: its computers, never the record's other fields. */
+const projectFor = (a: MachineActor, p: ProjectRecord) => (a.admin ? p : { id: p.id, name: p.name, machines: p.machines ?? {} });
+const asWho = (a: MachineActor) => (a.admin ? a.by : `${a.by} (an owner of the project, not the admin; w11546)`);
+
+/**
+ * w11546: what an owner needs to choose a computer for their project, and nothing else: each computer they may use (id,
+ * name, online, why it cannot take the project now, its agent slots and the room other projects leave, never whose) and
+ * their own project's assignments. `on: false` while the setting is off.
+ */
+route('GET', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines', async (req, [id]) => {
+  if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
+  const me = auth.user(req);
+  if (!auth.isAdmin(me) && projects.ownerMachines().mode === 'off' && auth.roleIn(me, id) === 'owner') return { on: false, machines: [] };
+  const a = machineActor(req, id);
+  const p = projects.list().find((x) => x.id === id);
+  if (!p) throw new HttpError(404, `no project "${id}"`);
+  if (p.builtIn || p.archived) return { on: false, machines: [] };
+  const s = projects.ownerMachines();
+  const profile = profileNeeded(id);
+  const out = [];
+  for (const m of machines.list()) {
+    const share = shareNow(id, m.id);
+    const usable = a.admin || inScope(s, a.by, m.id);
+    if (!usable && !share) continue;
+    const base = { id: m.id, ...(m.name ? { name: m.name } : {}), online: machines.isOnline(m.id), usable, ...(share ? { share } : {}) };
+    if (!usable) {
+      out.push(base);
+      continue;
+    }
+    const room = roomOn(id, m.id);
+    // A full assignment to a computer that is away is queued until it links (w8946), so being away is no refusal there.
+    const queues = profile === 'full' && !machines.isOnline(m.id);
+    const refusal = share ? undefined : (takingProblem(room, m.id, { cap: 1, reserve: 0, profile }) ?? (queues ? undefined : machines.childDaemonsRefusal(m.id, profile)));
+    out.push({ ...base, room: { slots: room.slots, maxCap: room.maxCap, maxReserve: room.maxReserve }, ...(refusal ? { refusal } : {}) });
+  }
+  return { on: s.mode !== 'off', profile, machines: out };
+});
+// w11546: the admin's switch, and whose each computer is. The one writer of that setting: no set_app_config key reaches it.
+route('PUT', '/api/admin/owner-machines', async (req) => {
+  adminOf(req);
+  if (cfg.cellMode || !cellRequests) throw new HttpError(404, 'not found');
+  const body = await readJson(req);
+  const by = adminOf(req);
+  const before = projects.ownerMachines();
+  const next = changeOwnerMachines(before, body, { machine: (m) => machines.hasMachine(m), login: (u) => !!auth.account(u) });
+  if (typeof next === 'string') throw new HttpError(400, next);
+  const after = projects.setOwnerMachines(next);
+  console.log(`w11546: ${by} changed owners connecting computers: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+  return { ownerMachines: after };
+});
 const shareOf = (v: unknown, dflt: number, min: number, name: string): number => {
   if (v === undefined) return dflt;
   if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > 64) throw new HttpError(400, `${name} is a whole number from ${min} to 64`);
   return v;
 };
 route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
-  const by = adminOf(req);
+  machineActor(req, id, mid);
   const { cell } = assignableProject(id);
   if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
   const body = ((await readJson(req)) ?? {}) as Record<string, unknown>;
@@ -2812,6 +2889,20 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     throw new HttpError(400, 'profile must be "light" or "full"');
   }
   const profile: 'light' | 'full' = body.profile === 'full' ? 'full' : 'light';
+  // w11546: an owner's rights, and what they may take, as they stand now: asked after each wait, right before a change.
+  const allowed = (): MachineActor => {
+    const a = machineActor(req, id, mid);
+    if (a.admin) return a;
+    const was = shareNow(id, mid);
+    const no = profileProblem(id, profile, was) ?? takingProblem(roomOn(id, mid), mid, { cap, reserve, profile }, was);
+    if (no) {
+      console.log(`w11546: refused ${asWho(a)} assigning machine ${mid} to "${id}" (cap ${cap}, reserve ${reserve}, ${profile}): ${no}`);
+      throw new HttpError(409, no);
+    }
+    return a;
+  };
+  const actor = allowed();
+  const by = asWho(actor);
   if (profile === 'full') {
     const other = projects.fullProfileProject(mid);
     if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
@@ -2823,7 +2914,7 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     if (profile === 'full' && machines.hasMachine(mid) && !machines.isOnline(mid)) {
       const p = projects.setMachine(id, mid, { cap, reserve, profile, pendingAssign: true });
       console.log(`w8946: ${by} queued offline full-profile assignment of ${mid} to "${id}" (cap ${cap}, reserve ${reserve})`);
-      return { project: p, pendingAssign: true };
+      return { project: projectFor(actor, p), pendingAssign: true };
     }
     throw new HttpError(409, why);
   }
@@ -2845,6 +2936,16 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     }
   };
   try {
+    allowed();
+  } catch (e) {
+    // The setting, the grant or another project's share changed while the cell answered. A new credential ended the old one,
+    // so a computer the project already had is given it with the share it had; a new one is let go.
+    const was = shareNow(id, mid);
+    if (!was || was.pendingAssign) throw new HttpError((e as HttpError).status ?? 409, `${(e as Error).message}; ${await revoke()}`);
+    machines.post(mid, { type: 'project_assign', project: id, cap: was.cap, reserve: was.reserve, token, ...(was.profile === 'full' ? { profile: 'full' as const } : {}) }, false);
+    throw e;
+  }
+  try {
     machines.post(mid, { type: 'project_assign', project: id, cap, reserve, token, ...(profile === 'full' ? { profile } : {}) });
   } catch (e) {
     throw new HttpError(409, `${(e as Error).message}; ${await revoke()}`);
@@ -2862,15 +2963,17 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     throw new HttpError(400, `${(e as Error).message}; ${await revoke()}`);
   }
   console.log(`w8913: ${by} assigned machine ${mid} to the project "${id}" (cap ${cap}, reserve ${reserve}${profile === 'full' ? ', profile full' : ''})`);
-  return { project: p };
+  return { project: projectFor(actor, p) };
 });
 route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
-  const by = adminOf(req);
+  const actor = machineActor(req, id, mid);
+  const by = asWho(actor);
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
   const before = projects.list().find((x) => x.id === id);
   if (!before) throw new HttpError(404, `no project "${id}"`);
   if (before.builtIn) throw new HttpError(400, `${before.name}'s machines are every enrolled machine; none is assigned to it`);
   if (!MACHINE_ID.test(mid)) throw new HttpError(400, 'not a machine id');
+  if (!actor.admin && !shareNow(id, mid)) throw new HttpError(404, `${mid} is not assigned to this project`);
   // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
   machines.post(mid, { type: 'project_unassign', project: id }, false);
   const cell = projects.cellOf(id);
@@ -2882,7 +2985,7 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
     throw new HttpError(400, (e as Error).message);
   }
   console.log(`w8913: ${by} unassigned machine ${mid} from the project "${id}"${r?.status === 200 ? '' : `; its cell did not revoke the credential (${r?.status || 'unreachable'})`}`);
-  return { project: p, ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
+  return { project: projectFor(actor, p), ...(r?.status === 200 ? {} : { warning: "the project's cell did not answer: revoke the machine's credential there when it is back" }) };
 });
 
 // ---- providers (docs/ffbox-integration.md): what FFBox's connector reported, newest first

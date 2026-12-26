@@ -8,6 +8,7 @@ import { HUB_PROJECT, PROJECT_ID, type Auth } from './auth.ts';
 import { PORTAL_ENTRY } from '../shared/masterRoute.ts';
 import { checkObject, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { fileKey } from './fileStamps.ts';
+import { readOwnerMachines, type OwnerMachinesSetting } from './ownerMachines.ts';
 import type { UserRole } from '../shared/types.ts';
 
 /** Where a project's cell runs (§3.1): a local cell on a loopback port, or a remote one at a URL (§4.6). */
@@ -348,6 +349,18 @@ export class Projects {
       out.push({ project: p.id, cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, profile: m.profile === 'full' ? 'full' : 'light' });
     }
     return out;
+  }
+
+  /** w11546: whether project owners may connect computers, and whose each computer is (server/ownerMachines.ts). */
+  ownerMachines(): OwnerMachinesSetting {
+    return readOwnerMachines(readJsonCached<{ ownerMachines?: unknown }>(this.file, { check: checkObject })?.ownerMachines);
+  }
+
+  /** w11546: write that setting. Only the admin's route calls it. */
+  setOwnerMachines(s: OwnerMachinesSetting): OwnerMachinesSetting {
+    const raw = readJsonDurable<Record<string, unknown>>(this.file, { check: checkObject }) ?? {};
+    writeJsonDurable(this.file, { ...raw, ownerMachines: { mode: s.mode, owners: { ...s.owners } } }, { indent: 2, mode: 0o600 });
+    return this.ownerMachines();
   }
 
   /** S5a: the remote cells a machine runs (cell.machine), archived ones left out. */

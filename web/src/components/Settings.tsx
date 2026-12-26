@@ -12,6 +12,7 @@ import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
 import { PeopleSettings } from './Projects';
+import { OwnerComputers } from './OwnerMachines';
 import { ModelLists } from './ModelLists';
 import { useProduct } from '../brand';
 import { PROJECT } from '../base';
@@ -104,6 +105,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <ModelLists />
         {/* w8937: a cell's own vault is its project's; the hub's is the portal's, in the portal's settings. */}
         {PROJECT ? <VaultSettings /> : null}
+        <OwnerComputers />
         <PortalSettingsLink onOpen={onClose} />
         {app && (
           <div className="field about" data-testid="about-version">
