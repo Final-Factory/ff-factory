@@ -64,7 +64,6 @@ import { parseEscalation } from './escalationRules.ts';
 import { benchText, holdReason } from './placement.ts';
 import { groupIntake } from '../shared/intake.ts';
 import { Notifier } from './notify.ts';
-import { describeBusy } from './wake.ts';
 import { machineLoadLine, systemStats } from './system.ts';
 import { Auth, HUB_PROJECT, type Grants } from './auth.ts';
 import { standingControlRefusal } from './standing.ts';
@@ -1577,8 +1576,8 @@ function waitingCounts(users: readonly string[]): Record<string, number> {
 
 /** What waits on `me` in this project: the list their own Waiting tab shows (onYou), from inputs kept a few seconds. */
 function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
-  // personalOf, not personalFor: counting makes no orchestrator for anyone.
-  return waiting.onYou(me, agents.orchestrators.personalOf(me.userId)?.info.id);
+  // homeOf, not homeFor: counting makes no orchestrator for anyone.
+  return waiting.onYou(me, agents.orchestrators.homeOf(me.userId)?.info.id);
 }
 
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
@@ -2172,11 +2171,7 @@ const ciMetricsDaily = new CiMetricsDailyJob({
   orchestrators: agents.orchestrators,
   spend,
   // w10758: alert lothsahn's FF Factory chat when gates/merged PR rises while the FFU PR backlog grows.
-  alertChat: (text) => {
-    const loth = identity.list().find((u) => u.userId.toLowerCase() === 'lothsahn' || u.displayName.toLowerCase() === 'lothsahn');
-    const sid = loth ? agents.orchestrators.personalFor({ userId: loth.userId, displayName: loth.displayName }).info.id : undefined;
-    if (sid) sessions.note(sid, text);
-  },
+  alertChat: (text) => agents.ciMetricsAlert(text),
   log: (line) => console.log(line),
 });
 if (!projectFeatureSkips('CI metrics daily check')) ciMetricsDaily.start();
@@ -2528,7 +2523,7 @@ function forPortal(url: URL, userId: string): boolean {
 route('GET', '/api/for-me/line', async (req, _p, url) => {
   const me = auth.userInfo(auth.user(req));
   if (!me) throw new HttpError(401, 'login required');
-  const mine = agents.orchestrators.personalOf(me.userId)?.info;
+  const mine = agents.orchestrators.homeOf(me.userId)?.info;
   const text = mine ? forMeChat.whole(mine.id, Number(url.searchParams.get('seq'))) : undefined;
   if (text === undefined) throw new HttpError(404, 'no such line in your chat here');
   return { text };
@@ -4254,15 +4249,7 @@ route('POST', '/api/dismiss', async (req) => {
   return store.settings;
 });
 
-// Each person's heartbeat wakes their own orchestrator, with their own busy workers.
-setInterval(() => {
-  const describe = (s: SessionInfo) => describeBusy(s, { machine: s.machineId });
-  for (const [userId, minutes] of Object.entries(store.settings.heartbeat ?? {})) {
-    const chat = agents.orchestrators.personalOf(userId);
-    if (!chat) continue;
-    agents.waker.heartbeat(chat.info.id, minutes, describe, (s) => agents.orchestrators.audienceOf(s).some((r) => r.userId.toLowerCase() === userId.toLowerCase()), () => agents.orchestrators.intakeLine(userId));
-  }
-}, 60_000);
+setInterval(() => agents.beatHearts(), 60_000);
 
 // ---- switch_branch (server/switchBranch.ts)
 

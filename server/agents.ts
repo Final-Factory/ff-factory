@@ -125,7 +125,7 @@ import { tempSizeLedgerLine } from './tempSizeHook.ts';
 import { capLedgerLine } from '../machine/workerCaps.ts';
 import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
-import { activityLine, Waker } from './wake.ts';
+import { activityLine, describeBusy, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
 import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
@@ -11146,7 +11146,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // Each orchestrator's timers are its own; a remote client's are its person's own orchestrator's (as wake_me's are).
     // The person's chat a setting's change may rest on (w11462); the dispatcher and an /mcp client have none.
     const personChat = () => (ctx.role === 'personal' ? ctx.sessionId : undefined);
-    const timerOwner = () => ctx.sessionId ?? (ctx.owner ? this.orchestrators.personalFor(ctx.owner).info.id : this.dispatcherId);
+    const timerOwner = () => ctx.sessionId ?? (ctx.owner ? this.orchestrators.homeFor(ctx.owner).info.id : this.dispatcherId);
     return [
         tool(
           'read_rules',
@@ -11658,7 +11658,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           wrap(async ({ minutes, note }) => {
             if (ctx.role === 'dispatcher') this.autoDispatch.observeModelToolCall('wake_me');
             // Each orchestrator wakes itself; a remote client's wake goes to its person's own orchestrator.
-            const target = ctx.sessionId ?? (ctx.owner ? this.orchestrators.personalFor(ctx.owner).info.id : this.dispatcherId);
+            const target = ctx.sessionId ?? (ctx.owner ? this.orchestrators.homeFor(ctx.owner).info.id : this.dispatcherId);
             return this.waker.schedule(target, minutes, note).replace('End your turn now; that message resumes you.', 'Cancelled if the user writes first.');
           }),
         ),
@@ -12926,13 +12926,29 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return minutes;
   }
 
+  /** Each person's heartbeat wakes their own main chat here (Orchestrators.homeOf, w11559), with their own busy workers. */
+  beatHearts() {
+    const describe = (s: SessionInfo) => describeBusy(s, { machine: s.machineId });
+    for (const [userId, minutes] of Object.entries(this.store.settings.heartbeat ?? {})) {
+      const chat = this.orchestrators.homeOf(userId);
+      if (!chat) continue;
+      this.waker.heartbeat(chat.info.id, minutes, describe, (s) => this.orchestrators.audienceOf(s).some((r) => r.userId.toLowerCase() === userId.toLowerCase()), () => this.orchestrators.intakeLine(userId));
+    }
+  }
+
+  /** w10758: a CI metrics alert, as a note in lothsahn's main chat here (Orchestrators.homeFor, w11559). */
+  ciMetricsAlert(text: string) {
+    const loth = this.identity.list().find((u) => u.userId.toLowerCase() === 'lothsahn' || u.displayName.toLowerCase() === 'lothsahn');
+    if (loth) this.sessions.note(this.orchestrators.homeFor({ userId: loth.userId, displayName: loth.displayName }).info.id, text);
+  }
+
   /**
    * An FFBox operator's own words, authenticated by FFBox (w831, server/devRequests.ts operatorWords), to their own
    * orchestrator as a message of theirs: the same as one typed in their FF Factory chat (its wake_me check-in moot, its
    * budgets started again), so the turn it opens is theirs (SessionHandle.turnFrom). Returns the message's uuid.
    */
   operatorTurn(person: Requester, text: string): string {
-    const id = this.orchestrators.personalFor(person).info.id;
+    const id = this.orchestrators.homeFor(person).info.id;
     this.waker.cancel(id);
     this.orchestrators.personWrote(id);
     return this.sessions.send(id, text + this.orchestrators.heldOffer(id, text), 'human', undefined, { requestedBy: person });
@@ -12944,7 +12960,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    */
   async askOrchestrator(text: string, waitSeconds: number, via: string, requestedBy?: Requester): Promise<string> {
     const who = requestedBy ?? this.identity.owner();
-    const id = this.orchestrators.personalFor(who).info.id;
+    const id = this.orchestrators.homeFor(who).info.id;
     this.waker.cancel(id);
     this.orchestrators.personWrote(id);
     const uuid = this.sessions.send(id, `[via ${via}]\n${text}${this.orchestrators.heldOffer(id, text)}`, 'human', undefined, { requestedBy: who });
@@ -12987,7 +13003,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * (server/mcp.ts); without it only the older two tools are given (tests, callers that have no request).
    */
   remoteToolSpecs(via: string, requestedBy?: Requester, ctx?: RemoteCaller): ToolSpec[] {
-    const mine = () => this.orchestrators.personalFor(requestedBy ?? this.identity.owner()).info.id;
+    const mine = () => this.orchestrators.homeFor(requestedBy ?? this.identity.owner()).info.id;
     const refused = () => {
       if (ctx?.refuse) throw new Error(`refused: ${ctx.refuse}`);
     };

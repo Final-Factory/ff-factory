@@ -246,7 +246,7 @@ const isMessage = (e: TranscriptEvent) => e.kind === 'assistant' || e.kind === '
 export interface RemoteDeps {
   store: Pick<Store, 'readTranscript' | 'readTranscriptFrom'>;
   sessions: { get(id: string): { info: SessionInfo } };
-  orchestrators: Pick<Orchestrators, 'personalFor' | 'personWrote' | 'heldOffer' | 'isPersonal' | 'ownerOf'>;
+  orchestrators: Pick<Orchestrators, 'homeFor' | 'personWrote' | 'heldOffer' | 'isPersonal' | 'ownerOf'>;
   waker: { cancel(sessionId: string): unknown };
   /** The page's delivery (`Agents.sendWithAttachments`): the person's message, with their files. */
   deliver(sessionId: string, text: string, opts: { attachments: AttachmentRef[]; requestedBy: Requester }): Promise<string>;
@@ -283,7 +283,7 @@ export class RemoteChat {
   private chat(c: RemoteCaller): SessionInfo {
     if (c.refuse) throw new Error(`refused: ${c.refuse}`);
     if (!c.bound) throw new Error('refused: this API key is not bound to a login, so it cannot say whose orchestrator to talk to. Mint one for yourself on the portal host: node server/apikey.ts <name> --user <your login>');
-    const info = this.d.orchestrators.personalFor(c.who).info;
+    const info = this.d.orchestrators.homeFor(c.who).info;
     const owner = this.d.orchestrators.ownerOf(info);
     if (!this.d.orchestrators.isPersonal(info) || !owner || owner.userId.toLowerCase() !== c.who.userId.toLowerCase()) throw new Error('refused: that is not your own orchestrator');
     return info;
