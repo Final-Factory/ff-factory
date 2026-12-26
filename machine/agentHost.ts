@@ -877,7 +877,7 @@ export class HostedSession implements SessionHandle {
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+    const place = JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
     this.creds = credsOf(spec.env);
     this.restaged = undefined;
     this.n = 0;
@@ -1721,9 +1721,9 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
  * (w5702), set for a locked run: whether its lock lets it write in `<root>/transcripts` (the whole folder, or its own
  * conversation's rules), so moving the transcripts there leaves it its own. Missing on a host older than w5702. `path`
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
- * folder. Missing on a host older than w5899.
+ * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.

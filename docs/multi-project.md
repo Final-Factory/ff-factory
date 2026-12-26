@@ -188,7 +188,7 @@ logins through `auth.setUser` and `setGrants`, which put each record in its file
 (`server/user.ts` without `--projects`, `fffctl apikey issue --create-member` through server/memberKeys.ts:67) still
 make Final Factory logins, which is what they are for.
 
-**A connected computer trusts the project, within these limits** (w11548; `machine/childRuns.ts`). A computer assigned to
+**A connected computer still trusts the project, within these limits** (w11548; `machine/childRuns.ts`). A computer assigned to
 a project runs what that project's cell sends, and a remote cell runs code nobody here chose. So the limits are kept by
 the project's child daemon on the computer; the cell cannot turn one off.
 
@@ -197,9 +197,11 @@ the project's child daemon on the computer; the cell cannot turn one off.
 | **Worker fence** | Every run, or it does not start. The fence of its OS is on whatever `daemon.json` or `worker_fence` says: Low integrity on Windows, seatbelt on macOS, Landlock on Linux | As its parent's settings say; standing agents run outside it |
 | **A run sent without a sandbox** (a standing agent) | Gets a folder of its own, `<root>/sandboxes/own-<name>`, and is fenced there. Its notes are copied over once from the child's own `agents/<id>`, and its conversation starts fresh | Runs in the folder it names, as on its parent |
 | **A folder outside the child's sandbox root**, through a link too | Refused, with the reason in the session | As its parent |
-| **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like): the daemon drops them | As its parent |
-| **Messages that start a program outside the fence** (editor, timed run, Steam, lab fixture, save or switch a game sandbox) | Refused, each with an answer to its sender | As its parent |
-| **The computer's own `gh` login** | Never lent, never read | Never lent, never read |
+| **What the cell may choose in a launch** | Not the fence, the programs started, or variables that load code or move settings (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`, `HOME`, `GIT_*` and the like), and no `FF_*` variable but the known ones: the daemon drops them. The sandbox root is always the child's own | As its parent |
+| **Messages from the cell** | Only the types on the daemon's own list. One that starts a program outside the fence (editor, timed run, Steam, lab fixture), works on a game sandbox or changes the computer's own state is refused, and so is a type it does not know | As its parent |
+| **What the daemon writes or deletes for a run** (its folder, attachments, seed files) | Refused when a link stands in the way, looked at right before | Attachments are never written through a linked `Inbox` or file |
+| **A run already going when the daemon starts** | Ended unless its start was marked as fenced | As its parent |
+| **The computer's own `gh` login** | The daemon never reads or lends it, and its own `git` and `gh` use the project's token or none. A run may still find it: see below | The same |
 
 - **No project token means no GitHub.** `GH_CONFIG_DIR` is an empty folder in the child's root and `GH_TOKEN` is the word
   `this-project-has-no-github-token`, because `gh` looks in the OS keyring when its folder is empty but never past
@@ -209,10 +211,14 @@ the project's child daemon on the computer; the cell cannot turn one off.
   sandboxes, so there is no smaller root to fence it to, and its standing agents watch that machine from outside. Its cell
   is run by the hub's own operator. The `gh` rule needs no such exception, so it holds there too. Never give the full
   profile to a project whose owner you would not trust with the computer.
-- **What this does not close.** The write fence stops writes, not reads: unless the read fence is enforced on the computer
-  ([worker-root.md](worker-root.md)), a run can still read files its user can, SSH keys and the OS keyring included.
-  A run that was live when its daemon was updated keeps what it was started with until it ends, but a light child stops one
-  that runs outside the fence.
+- **What this does not close.** Do not connect a computer to a project whose owner you would not trust with it until these are.
+  - *Reads.* The write fence stops writes. Unless the read fence is enforced on the computer
+    ([worker-root.md](worker-root.md)), a run can read what its user can: SSH keys, the OS keyring, and the `gh` login itself,
+    by clearing the two variables above and asking `gh`.
+  - *The daemon's own work in worker folders.* The child daemon runs outside the fence, and runs `git` in clones its workers
+    write. `server/safeGit.ts` puts aside the programs a clone's config names, but a worker that writes one between that look
+    and the call has it run outside the fence. The looks for links have the same short gap.
+  - *Linux before 7.1.* Landlock there cannot keep a run from the user's `systemd` socket, which starts programs outside it.
 
 ### 3.3 What a cell is told
 

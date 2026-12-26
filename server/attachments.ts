@@ -658,8 +658,12 @@ export async function prepareInbox(folder: string, ref: { id: string; name: stri
   if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
   const dir = path.join(folder, INBOX_DIR);
   await fs.promises.mkdir(dir, { recursive: true });
+  // The agent can write in its folder, and this process may write where the agent may not (w11548): never through a link.
+  if (!(await fs.promises.lstat(dir)).isDirectory()) throw new Error(`${dir} is a link, not a folder: nothing was written there`);
   const ignore = path.join(dir, '.gitignore');
-  if (!fs.existsSync(ignore)) await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n');
+  await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n', { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EEXIST') throw e;
+  });
   return path.join(dir, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
 }
 

@@ -10,14 +10,14 @@
  * A full-profile child (`sharedRoot`, Final Factory's) keeps the fence rules of its parent: it owns the computer's game
  * sandboxes in the parent's root, so "its own root" is the parent's, and its standing agents read the main clone there.
  *
- * Pure but for realpath, and every rule takes its platform, so the tests cover Windows, macOS and Linux on any of them.
+ * Pure but for realpath and lstat, and every rule takes its platform, so the tests cover Windows, macOS and Linux on any of them.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { LaunchSpec } from '../server/launch.ts';
+import { githubCredentialEnv, type LaunchSpec } from '../server/launch.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings } from '../shared/types.ts';
-import { NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
+import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { inside } from './childDaemons.ts';
 import { isLightId } from './lightFolders.ts';
 import { hasOwnGithub } from './ownerSecrets.ts';
@@ -33,7 +33,8 @@ export const isChild = (cfg: ChildCfg): boolean => !!cfg.parentAdmission;
 export const isLightChild = (cfg: ChildCfg): boolean => isChild(cfg) && !cfg.sharedRoot;
 
 /** The config with this OS's fence key on: a light child's, whatever its daemon.json (its parent's copy) says. */
-export function childFenceOn<T extends { workerFence?: string; writeLock?: boolean; workerIntegrity?: string }>(cfg: T, platform: NodeJS.Platform): T {
+export function childFenceOn<T extends { workerFence?: string; writeLock?: boolean; workerIntegrity?: string; pathFence?: unknown }>(sent: T, platform: NodeJS.Platform): T {
+  const cfg = { ...sent, pathFence: 'on' };
   if (platform === 'darwin') return { ...cfg, workerFence: 'seatbelt' };
   if (platform === 'linux') return { ...cfg, writeLock: true };
   if (platform === 'win32') return { ...cfg, workerIntegrity: 'low' };
@@ -67,16 +68,28 @@ export function realPlace(p: string, platform: NodeJS.Platform, real: (p: string
 }
 
 /**
- * The pool settings a light child follows: the cell's numbers, but never a sandbox root outside the child's root (the fence
- * opens the sandbox root to every worker), and no game sandbox or editor.
+ * Throws when a link stands anywhere between `root` and `p` (or `p` is not in it). The daemon itself runs outside the fence, so
+ * it asks this right before it makes, fills or deletes a folder where a run could have planted one. What is swapped in the
+ * instant after the look is not covered (docs/multi-project.md 3.2).
  */
-export function childPoolSettings(sent: SandboxPoolSettings | null | undefined, o: { root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: (p: string) => string }): SandboxPoolSettings | null | undefined {
+export function assertNoLink(root: string, p: string, platform: NodeJS.Platform, real?: (p: string) => string): void {
+  const x = at(platform);
+  const top = realPlace(root, platform, real);
+  const got = realPlace(p, platform, real);
+  const rel = x.relative(x.resolve(root), x.resolve(p));
+  const fold = (s: string) => (platform === 'darwin' ? s.normalize('NFC').toLowerCase() : s);
+  if (!top || !got || !rel || rel.startsWith('..') || x.isAbsolute(rel) || x.relative(fold(x.join(top, rel)), fold(got)) !== '')
+    throw new Error(`${p} is not a plain folder inside ${root}: a link leads out of its place, so it was left alone (w11548)`);
+}
+
+/**
+ * The pool settings a light child follows: the cell's numbers, but always the child's own sandbox root (the fence opens the
+ * sandbox root to every worker, so one naming the daemon's folder would open that), and no game sandbox or editor.
+ */
+export function childPoolSettings(sent: SandboxPoolSettings | null | undefined, o: { sandboxRoot: string }): SandboxPoolSettings | null | undefined {
   if (!sent) return sent;
-  const root = realPlace(o.root, o.platform, o.real);
-  const asked = typeof sent.root === 'string' && at(o.platform).isAbsolute(sent.root) ? realPlace(sent.root, o.platform, o.real) : undefined;
-  const ok = root && asked && inside(asked, root, o.platform) && !inside(root, asked, o.platform);
   const { librarySeed: _seed, ...rest } = sent;
-  return { ...rest, root: ok ? sent.root : o.sandboxRoot, maxSandboxes: 0, maxUnity: 0 };
+  return { ...rest, root: o.sandboxRoot, maxSandboxes: 0, maxUnity: 0 };
 }
 
 const OWN_RUN = /^own-[a-z0-9][a-z0-9-]{0,34}$/;
@@ -104,13 +117,33 @@ export const isOwnRun = (spec: Pick<LaunchSpec, 'cwd' | 'sandbox'>, sandboxRoot:
 const LOADER_ENV =
   /^(PATH|PATHEXT|COMSPEC|SHELL|ENV|BASH_ENV|BASH_FUNC_.*|ZDOTDIR|IFS|PS4|PROMPT_COMMAND|LD_.*|DYLD_.*|GLIBC_.*|GCONV_PATH|LOCPATH|PYTHON.*|NODE_(OPTIONS|PATH)|BUN_.*|PERL.*|RUBY.*|HOME|HOMEDRIVE|HOMEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|PSMODULEPATH|COR_.*|CORECLR_.*|COMPLUS_.*|DOTNET_.*|XDG_.*|TMP|TEMP|TMPDIR|GIT_.*|SSH_.*|GH_CONFIG_DIR|GH_HOST|GH_PATH|CLAUDE_CONFIG_DIR|CLAUDE_ENV_FILE|CLAUDE_CODE_GIT_BASH_PATH|CLAUDE_CODE_SHELL.*|__COMPAT_LAYER)$/i;
 
+/**
+ * The FF_ variables a cell may set. Any other is dropped: some name a folder or a program this daemon itself uses for the run,
+ * outside the fence (FF_AGY_HOME, FF_AGY_PATH, FF_PYTHON). The daemon sets its own after this.
+ */
+const CELL_FF_ENV =
+  /^(FF_(MACHINE_ID|SANDBOX_ID|SANDBOX_PATH|SESSION_ID|STANDING_AGENT|MUTE|COMMIT_CHECK|RUST_BUILD_JOBS|AGY_BUNDLE|AGY_MODEL|GH_APP_NAMES)|FFU_MUTE)$/;
+const cellMaySet = (k: string) => !LOADER_ENV.test(k) && (!/^FFU?_/i.test(k) || CELL_FF_ENV.test(k));
+
 /** What only this daemon may put in a launch: the fence itself, and the programs it starts. */
-const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp'] as const;
+const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced'] as const;
 
 export interface ChildSpec {
   spec: LaunchSpec;
   /** The folder the cell named, when the run was moved into one of the child's: its notes are carried over once. */
   movedFrom?: string;
+}
+
+const whose = (o: { project?: string; root: string }) => `${o.project ?? 'this project'}'s daemon on this computer runs agents only inside its own folder, ${o.root}`;
+
+/** Why a run in `cwd` cannot be fenced: it is not a folder below the child's sandbox root, itself inside the child's root, with links followed. */
+export function fencedPlaceProblem(cwd: unknown, o: { project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: (p: string) => string }): string | undefined {
+  const root = realPlace(o.root, o.platform, o.real);
+  const pool = realPlace(o.sandboxRoot, o.platform, o.real);
+  const got = typeof cwd === 'string' && at(o.platform).isAbsolute(cwd) ? realPlace(cwd, o.platform, o.real) : undefined;
+  if (!root || !pool || !inside(pool, root, o.platform)) return `${whose(o)}: its sandbox folder ${o.sandboxRoot} is not inside it, so the run cannot be fenced (w11548)`;
+  if (!got || !inside(got, pool, o.platform) || inside(pool, got, o.platform)) return `${whose(o)}: ${String(cwd)} is not a folder in it, so the run cannot be fenced and was not started (w11548)`;
+  return undefined;
 }
 
 /**
@@ -121,12 +154,11 @@ export function fencedChildSpec(
   sent: LaunchSpec,
   o: { session: string; project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: (p: string) => string },
 ): ChildSpec | { refuse: string } {
-  const who = `${o.project ?? 'this project'}'s daemon on this computer runs agents only inside its own folder, ${o.root}`;
-  const x = at(o.platform);
+  const who = whose(o);
   if (!SESSION_ID.test(o.session)) return { refuse: `${who}: the session id is not one it can keep files under (w11548)` };
   const spec: LaunchSpec = { ...sent };
   for (const k of DAEMON_ONLY) delete spec[k];
-  if (sent.env) spec.env = Object.fromEntries(Object.entries(sent.env).filter(([k]) => !LOADER_ENV.test(k)));
+  if (sent.env) spec.env = Object.fromEntries(Object.entries(sent.env).filter(([k]) => cellMaySet(k)));
   // A seed file is written by this daemon, outside the fence: a plain name in the run's folder only.
   const seeds = Object.keys(sent.init?.files ?? {});
   const bad = seeds.find((n) => !/^[A-Za-z0-9_][A-Za-z0-9 ._-]*$/.test(n) || /[. ]$/.test(n));
@@ -145,11 +177,8 @@ export function fencedChildSpec(
   } else if (!SANDBOX_ID.test(spec.sandbox)) return { refuse: `${who}: ${JSON.stringify(spec.sandbox)} is not a sandbox id (w11548)` };
   if (spec.guard) spec.guard = { ...spec.guard, workerRoot: o.root };
 
-  const root = realPlace(o.root, o.platform, o.real);
-  const pool = realPlace(o.sandboxRoot, o.platform, o.real);
-  const cwd = typeof spec.cwd === 'string' && x.isAbsolute(spec.cwd) ? realPlace(spec.cwd, o.platform, o.real) : undefined;
-  if (!root || !pool || !inside(pool, root, o.platform)) return { refuse: `${who}: its sandbox folder ${o.sandboxRoot} is not inside it, so the run cannot be fenced (w11548)` };
-  if (!cwd || !inside(cwd, pool, o.platform) || inside(pool, cwd, o.platform)) return { refuse: `${who}: ${spec.cwd} is not a folder in it, so the run cannot be fenced and was not started (w11548)` };
+  const no = fencedPlaceProblem(spec.cwd, o);
+  if (no) return { refuse: no };
   return { spec, ...(movedFrom ? { movedFrom } : {}) };
 }
 
@@ -168,11 +197,95 @@ export function withGithubNote(spec: LaunchSpec): LaunchSpec {
   return { ...spec, append: `${spec.append ?? ''}\n\nGitHub: ${NO_PROJECT_GITHUB}. gh and git push to GitHub do not work here until a GitHub token is added to this project's vault (GH_TOKEN holds a placeholder, not a token): say so in your report, and do not look for another login.` };
 }
 
+/** A project that sends its token as GITHUB_TOKEN only: the same token as GH_TOKEN, the name everything here reads. */
+export function withGhToken(spec: LaunchSpec): LaunchSpec {
+  const t = spec.env?.GITHUB_TOKEN;
+  return t && !hasOwnGithub(spec.env) ? { ...spec, env: { ...spec.env, GH_TOKEN: t } } : spec;
+}
+
 /**
- * Messages a light child never acts on: each starts a program outside the fence (a game player or a test build a worker could
- * have written, an editor, Steam, a Claude in a folder workers write) or works on a game sandbox, and a light child has none.
- * The answer each sender waits for, or undefined for any other message.
+ * The environment every git and gh of a child daemon itself starts with (it checks worker folders' remotes, which a worker
+ * names): never the computer's login. Its credential helpers are cleared for every host, gh looks in an empty folder of the
+ * root's, and GH_TOKEN is a word that is none, so gh asks no keyring, until a run brings the project's own token.
  */
+export function childOwnEnv(env: Record<string, string | undefined>, ghDir: string): Record<string, string> {
+  const n = Number(env.GIT_CONFIG_COUNT ?? 0) || 0;
+  const cleared = { ...env, [`GIT_CONFIG_KEY_${n}`]: 'credential.helper', [`GIT_CONFIG_VALUE_${n}`]: '', GIT_CONFIG_COUNT: String(n + 1) };
+  return {
+    [`GIT_CONFIG_KEY_${n}`]: 'credential.helper',
+    [`GIT_CONFIG_VALUE_${n}`]: '',
+    ...githubCredentialEnv(cleared),
+    GH_TOKEN: NO_GITHUB_TOKEN,
+    GH_CONFIG_DIR: ghDir,
+    GIT_TERMINAL_PROMPT: '0',
+  };
+}
+
+/**
+ * Which messages a light child acts on. The refused ones start a program outside the fence (a game player or a test build a
+ * worker could have written, an editor, Steam, a Claude in a folder workers write), work on a game sandbox, or change the
+ * computer's own state, and a light child has none of these. Every type is listed: a new one does not compile until it is.
+ */
+const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
+  activity_config: true,
+  bench_priorities: true,
+  cell_secret: true,
+  ci_memory: true,
+  cleanup_config: true,
+  cleanup_context: true,
+  cleanup_now: true,
+  cleanup_room: true,
+  compact: true,
+  daemon_control: true,
+  decide: true,
+  disk_usage_now: true,
+  ffu_slot_count: true,
+  fs: true,
+  gh_app_tokens: true,
+  interrupt: true,
+  machine_config_portal: true,
+  mode: true,
+  project_assign: true,
+  project_sync: true,
+  project_unassign: true,
+  relocate: true,
+  remove: true,
+  resumable: true,
+  rpc_result: true,
+  sandbox: true,
+  self_update: true,
+  send: true,
+  status_now: true,
+  stop: true,
+  test_history_ack: true,
+  timed_run_cancel: true,
+  transcribe: true,
+  usage_config: true,
+  usage_now: true,
+  voice_warm: true,
+  welcome: true,
+  bench_revoke: false,
+  ci_runner_plan: false,
+  claude_smoke: false,
+  ffu_runner_adopt: false,
+  lab_fixture: false,
+  lab_fixture_upload: false,
+  live: false,
+  move_rescue: false,
+  outside_watch: false,
+  portal_ssh: false,
+  remove_gone_now: false,
+  runner_hold: false,
+  save_work: false,
+  steam_start: false,
+  steam_upload: false,
+  switch: false,
+  timed_run: false,
+  timed_run_upload: false,
+  unity: false,
+};
+
+/** Why a light child does not act on `msg`, and the answer its sender waits for; undefined when it does. */
 export function lightChildRefusal(msg: ToDaemon): { refuse: string; reply?: Record<string, unknown> } | undefined {
   const why = "this is a project's daemon with light agent folders only: it runs no game, editor, Steam or test build (w11548)";
   const no = (reply?: Record<string, unknown>) => ({ refuse: why, ...(reply ? { reply } : {}) });
@@ -204,7 +317,13 @@ export function lightChildRefusal(msg: ToDaemon): { refuse: string; reply?: Reco
     case 'remove':
       // Its temp folder is deleted by its id.
       return SESSION_ID.test(msg.sessionId) ? undefined : { refuse: 'the session id is not one it can keep files under (w11548)' };
+    case 'live':
+      return no({ type: 'live_result', id: msg.id, ok: false, text: why });
+    case 'move_rescue':
+      return no({ type: 'move_rescue_result', id: msg.id, ok: false, error: why });
+    case 'remove_gone_now':
+      return no({ type: 'remove_gone_result', id: msg.id, ok: false, output: '', error: why });
     default:
-      return undefined;
+      return LIGHT_CHILD_DOES[msg.type] === true ? undefined : no();
   }
 }

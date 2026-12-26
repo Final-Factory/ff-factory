@@ -63,9 +63,10 @@ export async function fetchAttachment(portalUrl: string, token: string, ref: Att
         if (!res.body) throw new Error('the portal sent no body');
         // 200: the whole file again (the portal ignored the range), so start over.
         const append = res.status === 206 && have > 0;
+        const to = await openPart(part, append); // before the body flows: a listener starts it
         const counted = Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>);
         counted.on('data', poke);
-        await pipeline(counted, fs.createWriteStream(part, { flags: append ? 'a' : 'w' }));
+        await pipeline(counted, to);
       } catch (e) {
         last = e as Error;
         if ((e as { final?: boolean }).final) throw last;
@@ -89,6 +90,21 @@ export async function fetchAttachment(portalUrl: string, token: string, ref: Att
     return;
   }
   throw last ?? new Error('could not fetch it');
+}
+
+/**
+ * The part file, never through a link the agent planted at its name (w11548): this process may write where the agent may not.
+ * A fresh start makes the file itself; an append takes only a plain file with one name.
+ */
+async function openPart(part: string, append: boolean): Promise<fs.WriteStream> {
+  const { O_WRONLY, O_CREAT, O_EXCL, O_APPEND, O_NOFOLLOW = 0 } = fs.constants;
+  if (!append) await fs.promises.rm(part, { force: true });
+  else if (!(await fs.promises.lstat(part)).isFile()) throw new Error(`${part} is not a plain file: nothing was written`);
+  const h = await fs.promises.open(part, append ? O_WRONLY | O_APPEND | O_NOFOLLOW : O_WRONLY | O_CREAT | O_EXCL, 0o666);
+  const st = await h.stat();
+  if (st.isFile() && st.nlink === 1) return h.createWriteStream();
+  await h.close();
+  throw new Error(`${part} is not a plain file with one name: nothing was written`);
 }
 
 /**
