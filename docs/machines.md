@@ -1904,6 +1904,12 @@ most one Unity editor. The folder name is also the Unity project name, so the ed
 `lothdesktop/sb1`. The daemon does the work (`machine/sandboxes.ts`, `SandboxPool`); the portal keeps the labels
 and agents and shows what the daemon reports.
 
+**Whose work a sandbox holds (w11563):** two portals can use one computer, each knowing only its own workers. Beside each sandbox,
+`<sandbox_root>/.ff-workers/<name>.json` names the workers that ran there; every daemon on the computer reads and writes it. While it names
+a worker this daemon's portal does not know, or nobody has a record of who was there, the daemon looks at the files with git: an
+uncommitted, untracked or ignored file, or a commit on no branch, keeps the sandbox (`kept`, shown as "not free: ..."). It then refuses a new worker,
+a switch, a save, a rename and a delete there, and names what it found. To free it, commit and push that work or move it out of the sandbox.
+
 **Settings** (`add_machine`, kept on the record and in `daemon.json`, and sent to the daemon in every `welcome`, so a
 change applies on the next reconnect; omitted on a redeploy: kept):
 
