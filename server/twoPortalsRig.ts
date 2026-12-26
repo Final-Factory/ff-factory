@@ -107,6 +107,8 @@ export class Rig {
   readonly hub: ReturnType<typeof makePortal>;
   readonly cell: ReturnType<typeof makePortal>;
   readonly limit: number;
+  /** Its workers run in agent hosts of their own, as on a real computer (config.agentHosts). */
+  private readonly hosts: boolean;
   private readonly server = http.createServer();
   private readonly token: string;
   private readonly origin: string;
@@ -119,6 +121,7 @@ export class Rig {
   private constructor(o: RigOptions, url: string, server: http.Server) {
     this.server = server;
     this.limit = o.limit ?? 6;
+    this.hosts = o.config?.agentHosts === true;
     // macOS's temp folder is behind a link; a daemon names its folders by their real path.
     this.scratch = fs.realpathSync.native(tmpDir('ff2p-'));
     this.root = path.join(this.scratch, 'ffw');
@@ -203,7 +206,7 @@ export class Rig {
     if (live) for (const k of Object.keys(env)) if (/^path$/i.test(k)) env[k] = env[k].split(path.delimiter).filter((d) => path.relative(live, d).startsWith('..')).join(path.delimiter);
     const at = (...p: string[]) => path.join(this.scratch, ...p);
     const tmp = at('rigtmp');
-    Object.assign(env, { HOME: at('home'), USERPROFILE: at('home'), LOCALAPPDATA: at('home', 'local'), APPDATA: at('home', 'roaming'), RIG_TMP: tmp, TMP: tmp, TEMP: tmp, TMPDIR: tmp });
+    Object.assign(env, { HOME: at('home'), USERPROFILE: at('home'), LOCALAPPDATA: at('home', 'local'), APPDATA: at('home', 'roaming'), RIG_TMP: tmp, ...(this.hosts ? { RIG_HOSTS: '1' } : {}), TMP: tmp, TEMP: tmp, TMPDIR: tmp });
     Object.assign(env, { FF_REAL_PROCS: 'off', FF_KEEP_AWAKE: 'off', GIT_CONFIG_GLOBAL: at('home', '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1' });
     fs.writeFileSync(at('home', '.gitconfig'), '[user]\n\tname = test\n\temail = test@example.com\n[protocol "file"]\n\tallow = always\n');
     fs.rmSync(this.rigFile('hub'), { force: true });
@@ -228,7 +231,7 @@ export class Rig {
   tail(side: Side, lines = 25): string {
     return `\n--- ${side} daemon's log\n${this.logOf(side).split('\n').slice(-lines).join('\n')}`;
   }
-  private logOf(side: Side): string {
+  logOf(side: Side): string {
     try {
       return fs.readFileSync(path.join(this.appDir(side), 'rig.log'), 'utf8');
     } catch {
@@ -328,7 +331,7 @@ export class Rig {
     await until('the project daemon gone', async () => !(await this.up('cell')) || (await this.look('cell')).pid !== pid);
   }
   /** Stop the computer's own daemon (its project daemon goes with it), as an update does. */
-  async stopParent(): Promise<void> {
+  async stopParent(cellStays = false): Promise<void> {
     const p = this.parent;
     if (!p || p.exitCode !== null || p.signalCode) return;
     const gone = new Promise((r) => p.once('exit', r));
@@ -336,6 +339,7 @@ export class Rig {
     const hang = setTimeout(() => p.kill('SIGKILL'), 20_000);
     await gone;
     clearTimeout(hang);
+    if (cellStays) return;
     await until('the project daemon gone with it', async () => !(await this.up('cell')));
   }
   async restart(): Promise<void> {
@@ -347,7 +351,7 @@ export class Rig {
   // --- workers
 
   /** A worker of `side`'s portal, on an open request. It runs in its own folder, or in game sandbox `sandbox`. */
-  async worker(side: Side, o: { sandbox?: string; long?: boolean; start?: boolean } = {}): Promise<Worker> {
+  async worker(side: Side, o: { sandbox?: string; long?: boolean; start?: boolean; text?: string } = {}): Promise<Worker> {
     const p = this.portal(side);
     // A standing worker's folder is no clean-up rule's subject.
     const cwd = o.sandbox ? path.join(this.root, 'sandboxes', ...(/^agent\d/.test(o.sandbox) ? ['agent-work'] : []), o.sandbox) : path.join(this.scratch, 'home', '.ff-factory', 'agents', 'standing');
@@ -361,7 +365,7 @@ export class Rig {
       this.tellWork(side);
       await until(`${side}'s daemon told of ${request}`, async () => (await this.look(side)).owned.includes(id), () => this.tail(side));
     }
-    if (o.start !== false) p.sessions.send(id, o.long ? 'long task' : 'hello');
+    if (o.start !== false) p.sessions.send(id, o.text ?? (o.long ? 'long task' : 'hello'));
     return { id, side, request, temp: path.join(this.root, 'tmp', `ffa-${id}`) };
   }
   info = (w: Worker) => this.portal(w.side).sessions.get(w.id)!.info;

@@ -11,6 +11,7 @@ import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from '.
 import { addSecretValues } from '../server/secrets.ts';
 import { readSharedRootFacts, sharedRootFactsFile, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { Turns } from '../shared/turns.ts';
+import { endLeftover, lastLine, readRunning, realLeftoverProcs, runningFile, writeRunning, type LeftoverProcs, type RunningChild } from './childRunning.ts';
 
 /**
  * w8913 S3 (docs/multi-project.md §3, §4.4, §5; review F12, F13): the child daemons a worker's own daemon (the parent) runs for
@@ -41,6 +42,8 @@ export const CHILDREN = {
   HANDOVER_LOOK_MS: 5_000,
   /** And one that ignored that is killed outright after this much more: its project's next change waits for its end (w11546). */
   STOP_FORCE_MS: 10_000,
+  /** w11614: how often the portal is told of a leftover project daemon that cannot be ended. */
+  LEFTOVER_SAY_MS: 60 * 60_000,
   /** A child's log past this size is moved to daemon.log.1 at its next start. */
   LOG_ROTATE_BYTES: 50 * 1024 * 1024,
 };
@@ -387,6 +390,10 @@ export interface ChildDaemonsDeps {
   log(line: string): void;
   spawn?: SpawnChild;
   lockSecrets?(dir: string): Promise<void>;
+  /** w11614: the computer's processes, for a project daemon the last main daemon left behind. */
+  procs?: LeftoverProcs;
+  /** w11614: the portal hears what is sent now. */
+  linked?(): boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   now?(): number;
@@ -419,6 +426,8 @@ interface Child {
   exited?: Promise<void>;
   /** w11545: its config or channel could not be written at the parent's start: written before it is launched. */
   unwritten?: boolean;
+  /** w11614: its start waits for the end of the one before it. */
+  clearing?: boolean;
 }
 
 /**
@@ -448,6 +457,13 @@ export class ChildDaemons {
   private readonly platform: NodeJS.Platform;
   private readonly spawn: SpawnChild;
   private readonly now: () => number;
+  private readonly procs: LeftoverProcs;
+  /** w11614: every project daemon started and not seen to end, by this main daemon or the one before it, as on the disk. */
+  private running?: RunningChild[];
+  /** w11614: the end of a leftover one, by project: whether nothing of it runs any more. */
+  private readonly clearing = new Map<string, Promise<boolean>>();
+  /** w11614: when the portal was told that one could not be ended. */
+  private readonly told = new Map<string, number>();
 
   private readonly d: ChildDaemonsDeps;
 
@@ -456,6 +472,7 @@ export class ChildDaemons {
     this.platform = d.platform ?? process.platform;
     this.spawn = d.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
     this.now = d.now ?? Date.now;
+    this.procs = d.procs ?? realLeftoverProcs(this.platform);
   }
 
   private get file() {
@@ -623,6 +640,7 @@ export class ChildDaemons {
 
   /** At the parent's start: its children again, on its own (possibly new) code. No children.json: nothing at all. */
   async start(): Promise<void> {
+    this.clearUnassigned();
     if (this.stopped || !fs.existsSync(this.file)) return this.readAgain(undefined);
     let list: ChildRecord[];
     try {
@@ -771,6 +789,8 @@ export class ChildDaemons {
     clearTimeout(c.backoff);
     this.stopProc(c);
     await c.exited;
+    // One left behind by the last main daemon goes too. What cannot be ended was said, and is tried again at the next start.
+    await this.clearLeftover(project);
     this.d.send({ type: 'project_unassigned', project });
   }
 
@@ -871,6 +891,8 @@ export class ChildDaemons {
       this.stopProc(c);
       await c.exited;
     }
+    // w11614: never while one the last main daemon left behind may still work in them.
+    if (!(await this.clearLeftover(project))) throw new Error('its old daemon still runs');
     if (this.stopped) return;
     if (!c.rec.leaving) {
       // Assigned again while it stopped: it goes on, the sandboxes still its.
@@ -1047,8 +1069,101 @@ export class ChildDaemons {
     return this.serving;
   }
 
+  /** w11614: the list as it is on the disk. One that cannot be read says nothing of what runs: the daemons start as before it was kept. */
+  private left(): RunningChild[] {
+    if (this.running) return this.running;
+    try {
+      this.running = readRunning(runningFile(this.d.appDir));
+    } catch (e) {
+      this.d.log(`child daemons: the list of the project daemons that ran cannot be read, so one left behind would not be found: ${(e as Error).message}`);
+      this.running = [];
+    }
+    return this.running;
+  }
+
+  private keepRunning(rows: RunningChild[]) {
+    writeRunning(runningFile(this.d.appDir), rows);
+    this.running = rows;
+  }
+
+  /** One that is gone. Left in the list by a full disk, it is found gone at the next start. */
+  private forget(rec: RunningChild) {
+    const rows = this.left().filter((r) => r !== rec);
+    try {
+      this.keepRunning(rows);
+    } catch (e) {
+      this.running = rows;
+      this.d.log(`child daemons: could not write down that project ${rec.project}'s daemon (pid ${rec.pid}) is gone: ${(e as Error).message}`);
+    }
+  }
+
+  /** w11614: whether the last main daemon's daemon of this project may still run. */
+  private leftover(project: string): RunningChild | undefined {
+    const c = this.children.get(project);
+    for (const rec of this.left().filter((r) => r.project === project && r.pid !== c?.proc?.pid)) {
+      if (this.procs.alive(rec.pid)) return rec;
+      this.forget(rec);
+    }
+    return undefined;
+  }
+
+  /** w11614: ends it. True: none runs any more. Asked twice, it is ended once. */
+  private clearLeftover(project: string): Promise<boolean> {
+    const going = this.clearing.get(project);
+    if (going) return going;
+    const rec = this.leftover(project);
+    if (!rec) return Promise.resolve(true);
+    const which = `project ${project}'s daemon of before this main daemon's start (pid ${rec.pid}, started ${new Date(rec.from).toISOString()})`;
+    this.d.log(`child daemons: ${which} still runs: it is ended before another starts`);
+    const end = endLeftover(rec, this.procs, () => this.stopped)
+      .catch((e: Error) => ({ ok: false, what: e.message }))
+      .then((r) => {
+        this.clearing.delete(project);
+        if (r.ok) {
+          this.d.log(`child daemons: ${which}: ${r.what}`);
+          this.forget(rec);
+          this.told.delete(project);
+          return this.clearLeftover(project);
+        }
+        if (this.stopped) return false;
+        const c = this.children.get(project);
+        this.d.log(`child daemons: ${which} still runs and could not be ended: ${r.what}. No second one is started beside it; tried again ${c ? 'soon' : 'at the next start'}`);
+        if (c) c.failed = true;
+        // Said once an hour, not at every try, and only counted as said when the portal can hear it.
+        if ((this.d.linked?.() ?? true) && this.now() - (this.told.get(project) ?? -Infinity) >= CHILDREN.LEFTOVER_SAY_MS) {
+          this.told.set(project, this.now());
+          this.d.send({ type: 'project_rollout', project, ok: false, why: `its old daemon (pid ${rec.pid}, started ${new Date(rec.from).toISOString()}) still runs and could not be ended: ${r.what}. No second one is started beside it, as both would take the same workers. The workers run on` });
+        }
+        return false;
+      });
+    this.clearing.set(project, end);
+    return end;
+  }
+
+  /** w11614: one of a project that is not assigned here any more. */
+  private clearUnassigned() {
+    let list: ChildRecord[];
+    try {
+      list = readChildren(this.file);
+    } catch {
+      return; // start() says so, and looks again
+    }
+    for (const project of new Set(this.left().map((r) => r.project))) if (!list.some((r) => r.project === project)) void this.clearLeftover(project);
+  }
+
   private launch(c: Child) {
     if (this.stopped || c.stopping || c.proc) return;
+    // w11614: two daemons of one project would both take its agent hosts, and both tell its portal of them.
+    if (this.clearing.has(c.rec.project) || this.leftover(c.rec.project)) {
+      if (c.clearing) return;
+      c.clearing = true;
+      void this.clearLeftover(c.rec.project).then((ok) => {
+        c.clearing = false;
+        if (ok) this.launchOrAgain(c);
+        else this.exited(c);
+      });
+      return;
+    }
     const f = childFiles(c.root);
     fs.mkdirSync(f.logs, { recursive: true });
     fs.mkdirSync(f.tmp, { recursive: true });
@@ -1059,6 +1174,7 @@ export class ChildDaemons {
     }
     const fd = fs.openSync(f.log, 'a');
     let proc: ChildProc;
+    const from = Date.now();
     try {
       proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
         cwd: path.dirname(path.dirname(this.d.script)),
@@ -1071,9 +1187,20 @@ export class ChildDaemons {
     }
     c.proc = proc;
     c.startedAt = this.now();
+    let run: RunningChild | undefined;
+    let unkept: Error | undefined;
+    if (proc.pid !== undefined) {
+      const mark = this.procs.mark(proc.pid);
+      run = { project: c.rec.project, pid: proc.pid, from, to: Date.now(), ...(mark ? { mark } : {}), script: this.d.script, config: f.config };
+      try {
+        this.keepRunning([...this.left(), run]);
+      } catch (e) {
+        unkept = e as Error;
+      }
+    }
     this.d.log(`child daemons: started project ${c.rec.project}'s daemon (pid ${proc.pid ?? '?'})`);
     clearTimeout(c.rollout);
-    c.rollout = setTimeout(() => this.failRollout(c, `its child daemon said no hello on the parent's version ${this.d.version} within ${Math.round(CHILDREN.ROLLOUT_MS / 60_000)} min`), CHILDREN.ROLLOUT_MS);
+    c.rollout = setTimeout(() => this.failRollout(c, `its child daemon said no hello on the parent's version ${this.d.version} within ${Math.round(CHILDREN.ROLLOUT_MS / 60_000)} min; the last line of its log: ${lastLine(f.log) ?? 'none'}`), CHILDREN.ROLLOUT_MS);
     c.rollout.unref?.();
     c.exited = new Promise<void>((resolve) => {
       let over = false;
@@ -1082,6 +1209,7 @@ export class ChildDaemons {
         over = true;
         clearTimeout(c.killTimer);
         if (c.proc === proc) c.proc = undefined;
+        if (run && !unkept) this.forget(run);
         // What it said of its workers was that process's: the next one says it anew.
         c.drained = false;
         this.d.log(`child daemons: project ${c.rec.project}'s daemon ${how}`);
@@ -1092,6 +1220,11 @@ export class ChildDaemons {
       // A process that never started fires only 'error' (review of S3, item 6): it ends here, so it is started again.
       proc.once('error', (e: Error) => (proc.pid === undefined ? ended(`could not start: ${e.message}`) : this.d.log(`child daemons: project ${c.rec.project}'s daemon: ${e.message}`)));
     });
+    if (unkept) {
+      // Unknown to the next main daemon, it could be left beside another for good: it goes now, and is started again.
+      this.failRollout(c, `its child daemon could not be written down as started, so it is stopped and started again: ${unkept.message}`);
+      proc.kill('SIGKILL');
+    }
   }
 
   /** w11545: a start that fails at once (no log file, no more processes) is tried again as after any exit, never thrown from a timer. */

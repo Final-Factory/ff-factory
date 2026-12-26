@@ -16,6 +16,7 @@ import type { HelperResult } from './privileged.ts';
 import type { MachineGuardEffects } from '../machine/hostGuard.ts';
 import { cleanupFactsFile, Daemon, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
 import { CHILDREN } from '../machine/childDaemons.ts';
+import { LEFTOVER } from '../machine/childRunning.ts';
 import { liveFfuSlotMax, NoFreeSlot, readSlotState, slotFree, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { readCleanupFacts } from '../machine/leftovers.ts';
 import { gitSpawnSync } from './safeGit.ts';
@@ -118,6 +119,7 @@ async function main() {
   // The waits between two daemons, shortened: what they decide does not depend on their length.
   RECONNECT_MS.value = 100;
   for (const [k, v] of Object.entries({ HANDOVER_LOOK_MS: 100 })) if (k in CHILDREN) (CHILDREN as Record<string, number>)[k] = v;
+  Object.assign(LEFTOVER, { SELF_MS: 1_000, TERM_MS: 1_000 });
   const shared = (await import(new URL('../machine/sharedRoot.ts', import.meta.url).href).catch(() => undefined)) as { SHARED_ROOT?: Record<string, number> } | undefined;
   if (shared?.SHARED_ROOT) Object.assign(shared.SHARED_ROOT, { WRITE_MS: 250, READ_MS: 50 });
 
@@ -262,6 +264,11 @@ async function main() {
     },
     /** Its tray's pause, on or off. */
     pause: ({ on }: { on: boolean }) => void me.pause.command(on),
+    /** Its main thread hangs for good, once it has answered (w11614). */
+    freeze: () => {
+      setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0), 200);
+      return null;
+    },
     quit: () => {
       setImmediate(quit);
       return null;

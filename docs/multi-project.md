@@ -967,6 +967,21 @@ the page used to show a login form for it, a second sign-in that could not work.
     and reads again until one is.
   - A child that exits is restarted with backoff. A new credential restarts it at once.
   - The parent's own start (after an update, say) starts its children again on the new code.
+  - **One left behind (w11614, `machine/childRunning.ts`).** The parent exits long before its own forced stop of a child, so a
+    hung child, which never sees its stdin close, outlived it. Each child started is written to `children-running.json` in the
+    parent's `appDir` (pid, start time, command line; on Linux the boot id and start tick too) and taken out when it is seen to
+    exit. Before a start, a recorded one still running gets 10 s to stop by itself, then SIGTERM, then SIGKILL (Windows:
+    ended at once). Its identity is read again before each signal. Only its own pid is ended, never its tree: the workers'
+    agent hosts run on and the new child adopts them.
+    - *Another start time and another command line:* the pid was reused; it is left alone and the new child starts.
+    - *Only one of the two fits, it cannot be read, or it cannot be ended:* no second child starts. Two would adopt the same
+      agent hosts and both tell the portal of the same workers. The workers run on in their hosts meanwhile. It is
+      logged, told to the portal with `project_rollout {ok:false}` (at most hourly) and tried again with the usual backoff.
+    - An unassign, and giving the game sandboxes back, wait for its end too. One of a project no longer assigned is ended at the start.
+  - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
+    after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
+    on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes
+    the log's last line.
   - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin
     (machine report and host notice). The parent's own rollout is not failed by it.
 - **Admission:** `machine/childAdmission.ts`, on 127.0.0.1 with a per-child token in `<child root>/secrets/
@@ -1604,6 +1619,9 @@ cell until that repo has a home the VM reaches.
   child's root is a sibling and its `appDir` its own; the parent's and child's host watches leave each other's agents
   alone; three children asking at once never pass the machine's total; a paused parent refuses a child's start;
   unassign stops the child; the parent's sweeps and the leftover reaper leave the child's root alone.
+  A child left hanging by a restart is ended before the next one starts, and its worker mid-turn runs on, is adopted
+  and ends its turn once (`server/twoPortals.test.ts`, "a project daemon left hanging by a restart", real processes on all
+  three; `machine/childRunning.test.ts` for a reused pid and one that cannot be ended).
 - **On the deployed portal,** after S2 and after each S5 step: log in as a test login for each role, check what each
   sees, and record it in the PR:
   - a Final Factory member, like Lothsahn;
