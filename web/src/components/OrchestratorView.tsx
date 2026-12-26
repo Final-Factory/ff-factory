@@ -39,10 +39,10 @@ function HeartbeatSelect() {
 }
 
 /** w11553: on a hub with no project of its own, a project chat is the one from before that project moved: it says so, and where. */
-function MovedNotice({ session }: { session: SessionInfo }) {
+const MovedNotice = memo(function MovedNotice() {
   const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
   const tab = useStore((s) => s.tabs?.find((t) => t.id === MOVED_PROJECT));
-  if (!portalOnly || !chatOwner(session)) return null;
+  if (!portalOnly) return null;
   const name = tab?.name ?? 'Final Factory';
   return (
     <div className="banner banner-warn orch-moved" role="note" data-testid="moved-notice">
@@ -54,7 +54,7 @@ function MovedNotice({ session }: { session: SessionInfo }) {
       )}
     </div>
   );
-}
+});
 
 /**
  * An orchestrator's chat (docs/orchestrators.md): your own, or with `readOnly`, someone else's, which only they write
@@ -108,7 +108,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           {ctxChip}
           {!compact && <AttentionButton />}
         </header>
-        <MovedNotice session={session} />
+        {chatOwner(session) && <MovedNotice />}
         <IdLinksOn.Provider value>
           <Transcript
             session={session}
@@ -227,7 +227,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           )}
         </Menu>
       </header>
-      <MovedNotice session={session} />
+      {chatOwner(session) && <MovedNotice />}
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
         {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}
