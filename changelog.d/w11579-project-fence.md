@@ -3,5 +3,5 @@
   macOS and Linux its workers started, but could write in the main clone, `players`, `seed`, `tools` and the shared caches. Now it takes
   the main daemon's locks and fence settings, waits until that daemon says its fence is on, checks it with a program of its own, and
   otherwise starts no worker and says why. Only the main daemon sets up the shared folders. A worker
-  that outlived a restart of the project's daemon in another fence, or in none, is stopped, and its next message starts it in today's. See docs/multi-project.md §3.2 and
+  that outlived a restart of the project's daemon in no fence, or without a lock that is on now, is stopped, and its next message starts it in today's. See docs/multi-project.md §3.2 and
   docs/two-portals-first-connection.md.

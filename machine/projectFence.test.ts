@@ -17,7 +17,7 @@ import { childFenceFile, FULL_LEFT_OUT, fullChildConfig } from './childDaemons.t
 import { type PeerSandbox, type SharedRootFacts, sharedRootFactsFile } from './sharedRoot.ts';
 import { HOST_PROTOCOL, placeText } from './agentHost.ts';
 import { hostFiles } from './hostLook.ts';
-import { missingSlotCaches } from './slotCaches.ts';
+import { MARKER, missingSlotCaches, slotCacheDir } from './slotCaches.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, writeLockSpawner } from './writeLock.ts';
 
 const noFence = (): string | undefined => {
@@ -41,6 +41,7 @@ type Internals = {
   stopped: boolean;
   children: { children: Map<string, unknown> };
   sharedRootTick(): void;
+  slots: { holds(): Promise<unknown> };
   slotCaches?: { tick(): Promise<unknown> };
   ownSandboxes(): PeerSandbox[];
   startClones(id: string): Promise<void>;
@@ -238,6 +239,7 @@ test('an agent host that outlived the project\'s daemon goes on only in the fenc
     return d.runSpec({ id: 's' }, { cwd, sandbox: 'slot1', env: {}, rootFence: 'any' } as unknown as LaunchSpec);
   };
   const today = launchOf({});
+  const kept = { sharedLock: 'warn' };
   const places: Record<string, string | undefined> = {
     today: placeText(today),
     weaker: placeText(launchOf({ sharedLock: 'warn' })),
@@ -262,7 +264,9 @@ test('an agent host that outlived the project\'s daemon goes on only in the fenc
   };
   assert.deepEqual(stopped({}), ['unfenced false', 'unknown false', 'weaker false']);
   const off = { workerFence: undefined, workerIntegrity: undefined, writeLock: undefined, projectsWithoutWorkerFence: true };
+  assert.deepEqual(stopped(kept), ['unfenced false', 'unknown false'], 'a stronger lock than today\'s goes on');
   assert.deepEqual(stopped(off), [], 'no fence is wanted here, so none is asked of them');
+  assert.deepEqual(stopped({ ...off, projectsWithoutWorkerFence: undefined }), ['unfenced false', 'unknown false'], 'the main fence is off and no start is allowed');
 });
 
 test('a busy project sandbox without caches gets them, and does not loosen the main daemon\'s shared lock at its next start', async (t) => {
@@ -277,6 +281,30 @@ test('a busy project sandbox without caches gets them, and does not loosen the m
   for (let i = 0; i < 2; i++) await parent.slotCaches!.tick();
   assert.deepEqual(['slot1', 'slot2'].map((id) => missingSlotCaches(c.root, id)), [[], []]);
   assert.equal(c.parent().sharedLock, 'on');
+
+  parent.slots.holds = async () => ({ reqs: [], unity: [] }); // no process list on some computers
+  const marker = path.join(slotCacheDir(c.root, 'slot1'), MARKER);
+  const linked = () => JSON.parse(fs.readFileSync(marker, 'utf8')).linked ?? [];
+  const m = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  fs.writeFileSync(marker, JSON.stringify({ ...m, linked: m.tools }));
+  await parent.slotCaches!.tick();
+  assert.ok(linked().length, 'in use: not replaced');
+  child.ownSandboxes = () => [box('slot1', {}), box('slot2', {})];
+  await new Promise((r) => setTimeout(r, 1100));
+  child.sharedRootTick();
+  await new Promise((r) => setTimeout(r, 1100));
+  const said = await parent.slotCaches!.tick();
+  assert.deepEqual(linked(), [], String(said));
+});
+
+test('a project whose shared-cache lock is weaker than the main daemon\'s starts no worker', async (t) => {
+  const c = await computer(t, { ...FENCE, sharedLock: 'on' });
+  c.mainSays({ state: 'on' });
+  fs.rmdirSync(path.join(c.root, 'cache', 'uv'));
+  fs.symlinkSync(path.join(c.root, 'seed'), path.join(c.root, 'cache', 'uv'), 'junction');
+  const child = c.child();
+  await child.fenceSetup();
+  assert.match(child.fence.state.why ?? '', /keeps the shared caches closed to workers, and this one cannot/);
 });
 
 test('every setting of the main daemon reaches a full-profile project\'s, or is left out for a reason', () => {

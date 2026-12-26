@@ -8756,12 +8756,13 @@ export class Daemon {
 
   /**
    * w11579: a project's daemon's game sandboxes with a cache missing, which is made here: every one that can hold the shared
-   * lock off (lockSandboxes). Never idle: only made, never refreshed, as what else uses it (a batch build) is not known here.
+   * lock off (lockSandboxes), so a hard-linked one too where that lock is asked for. Otherwise never refreshed.
    */
-  private peerSandboxesWithoutClones(): { id: string; idle: boolean }[] {
+  private peerSandboxesWithoutClones(): PeerSandbox[] {
     const root = this.cfg.root;
+    const linked = sharedLockSetting(this.cfg.sharedLock) === 'on';
     const pool = this.rootPeers.view()?.pool ?? [];
-    return root ? pool.filter((s) => missingSlotCaches(root, s.id).length > 0).map((s) => ({ id: s.id, idle: false })) : [];
+    return root ? pool.filter((s) => missingSlotCaches(root, s.id, undefined, undefined, linked).length > 0) : [];
   }
 
   /**
@@ -8785,14 +8786,15 @@ export class Daemon {
               // night (switchHoldIn, as switch_branch refuses; review w6212 L4). One holds() read per tick; one that fails or
               // does not answer counts every sandbox busy (review w6281).
               // w6393: the light agent folders too (agent1, ...): under "on" their workers get a slot folder as well.
-              sandboxes: async () => [
-                ...(await idleForRefresh(
-                  [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id))],
+              sandboxes: () => {
+                const peers = this.peerSandboxesWithoutClones();
+                const busy = new Set(peers.filter((s) => !s.ready || s.editorRunning || this.peerHoldsFolder(s.id)).map((s) => s.id));
+                return idleForRefresh(
+                  [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id)), ...peers],
                   () => this.slots.holds(),
-                  (sb, holds) => this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
-                )),
-                ...this.peerSandboxesWithoutClones(),
-              ],
+                  (sb, holds) => !busy.has(sb.id) && this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
+                );
+              },
               copy: this.workerCopy(),
               // w8088: within a time limit, as the copies are (30 min per rd or rm call; on Windows removeTree may run rd twice,
               // by the plain path then the \\?\\ one, so up to an hour in all): an rd or rm that never answered would hold its lane for
@@ -8837,7 +8839,8 @@ export class Daemon {
               },
               // w9062: hard links where a Linux disk has no block clone; the uv seed pruned before it is cloned; no clone
               // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
-              hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
+              // w11579: a linked clone would hold the shared lock at "warn" at the next start too, where "on" is asked for
+              hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off' && sharedLockSetting(this.cfg.sharedLock) !== 'on',
               ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms), seedReady: () => this.uvSeedReady() } : {}),
               lowDisk: () => {
                 const level = this.pool?.diskState().level ?? 'ok';
@@ -10480,12 +10483,18 @@ export class Daemon {
     return `${process.platform}, shared lock ${this.sharedLock}, store lock ${this.storeLock.locked ? 'on' : 'off'}`;
   }
 
-  /** Why an agent host that outlived the daemon before this one may not go on, or undefined: its fence is not known, or not today's. */
+  /**
+   * Why an agent host that outlived the daemon before this one may not go on, or undefined: its fence is not known, or lacks
+   * a lock that is on today. One in a stronger fence goes on: a lock falls to "warn" for a run when a sandbox is new.
+   */
   private hostOutsideFence(place: ReturnType<typeof hostPlace>): string | undefined {
     if (fencesAll(this.cfg)) return hostFenced(place) ? undefined : "it is not known to run inside the worker fence, which a project's agents always do (w11548)";
-    const mark = this.rootFenceMark();
-    if (!mark || (place && !place.sandbox) || place?.rootFence === mark) return undefined;
-    return `it runs in another worker fence (${place?.rootFence ?? 'none known'}) than this project's workers get now (${mark}) (w11579)`;
+    if (this.cleansRoot() || (place && !place.sandbox)) return undefined;
+    const today = this.rootFenceMark();
+    const has = place?.rootFence?.split(', ') ?? [];
+    if (!has.length) return today || this.cfg.projectsWithoutWorkerFence !== true ? "it is not known to run inside the main daemon's worker fence, which this project's workers always do (w11579)" : undefined;
+    const lacks = (today?.split(', ') ?? []).filter((p) => !/ (off|warn)$/.test(p) && !has.includes(p));
+    return lacks.length ? `its worker fence (${place!.rootFence}) lacks what this project's workers get now: ${lacks.join(', ')} (w11579)` : undefined;
   }
 
   /**
