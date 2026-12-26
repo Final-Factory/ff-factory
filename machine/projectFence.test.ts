@@ -71,7 +71,10 @@ type Extra = Record<string, unknown>;
 async function computer(t: TestContext, extra: Extra) {
   // Seatbelt leaves the user's temp folder open to workers, so there every refusal would read as a miss.
   const made = process.platform === 'darwin' ? fs.mkdtempSync(path.join(process.cwd(), '.w11579-')) : process.platform === 'win32' ? tmpDir('w11579-') : tmpDir('w11579-', t);
-  if (process.platform === 'darwin') t.after(() => removeTmp(made));
+  if (process.platform === 'darwin') {
+    t.after(() => removeTmp(made));
+    process.once('exit', () => removeTmp(made)); // a late gh of the daemon's makes its state folder again
+  }
   const dir = fs.realpathSync.native(made);
   const root = path.join(dir, 'ffw');
   const childDir = path.join(dir, 'ff-final-factory');
