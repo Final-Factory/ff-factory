@@ -1386,7 +1386,7 @@ export class Daemon {
   private ciRunnerScale?: CiRunnerScale;
   readonly runnerUnits: RunnerUnits;
   /** w7864: the compile cache's FF_* pairs now (compileCacheEnvSource); the agents' environment carries the non-empty ones. */
-  private compileEnv: () => [string, string][] = () => [];
+  private compileEnv: (() => [string, string][]) & { settled?: () => Promise<void> } = () => [];
   /** w7864: daemon.json compileCache.cargoEnv now (CI's CARGO_* variables the slots' builds export with the cache on). */
   private compileCargoEnv: () => Record<string, string> = () => ({});
   /** w7864: watches the cache server for the slots' servers that have the remote level (machine/compileCacheBreaker.ts); none in a test daemon. */
@@ -6500,7 +6500,7 @@ export class Daemon {
     try {
       await this.lookAtPinnedTools();
       const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
-      this.addProjectTools(baseline);
+      await this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -9037,10 +9037,18 @@ export class Daemon {
     return looks;
   }
 
+  /** The looks once the sccache check's thread has answered: it has no pairs before that, which is not a missing sccache. */
+  private async settledToolLooks(): Promise<ProjectToolLooks | undefined> {
+    if (!this.cfg.parentAdmission) return undefined;
+    this.compileEnv();
+    await this.compileEnv.settled?.();
+    return this.projectToolLooks();
+  }
+
   private projectToolsSaid?: string;
   /** Puts the project's tools state in the baseline the portal reads, and logs it when it changed (w11595). */
-  private addProjectTools(baseline: MachineBaseline): MachineBaseline {
-    const looks = this.projectToolLooks();
+  private async addProjectTools(baseline: MachineBaseline): Promise<MachineBaseline> {
+    const looks = await this.settledToolLooks();
     if (!looks) return baseline;
     const flag = projectToolsFlag(looks);
     baseline.flags[PROJECT_TOOLS_FLAG] = flag;
@@ -9053,7 +9061,7 @@ export class Daemon {
   private async recheckProjectTools(): Promise<void> {
     if (!this.projectToolsSaid || this.projectToolsSaid === PROJECT_TOOLS_READY) return;
     await this.lookAtPinnedTools();
-    const looks = this.projectToolLooks();
+    const looks = await this.settledToolLooks();
     if (looks && projectToolsFlag(looks) !== this.projectToolsSaid) await this.resendBaseline();
   }
 
