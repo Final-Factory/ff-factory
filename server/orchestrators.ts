@@ -117,7 +117,8 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { approvalKey, cardReviewMode, flagKey, standingCard } from '../shared/cardReview.ts';
+import { verbatimParts } from './cardGates.ts';
+import { approvalKey, cardReviewMode, flagKey, questionKey, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
@@ -200,8 +201,16 @@ const ANSWER_MARK = '[answer] ';
 const NOTE_MARK = '[note] ';
 /** How a resume with the project's orchestrator's answer starts (w11569): never the person's own words, and said so. */
 const ORCHESTRATOR_ANSWER_MARK = '[orchestrator answer] ';
-/** Resumes that always go, whatever gates came meanwhile: the words who asked waits on. */
-const ANSWER_MARKS = [ANSWER_MARK, NOTE_MARK, ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
+/**
+ * Resumes that always go, whatever gates came meanwhile: a person's own words. An orchestrator's answer or review (w11569)
+ * opens no gate, so it waits behind one like any other resume; it is still never lost when its request moves (personsResume).
+ */
+const ANSWER_MARKS = [ANSWER_MARK, NOTE_MARK];
+const verbatimOf = (note: string, messages: readonly string[]) => {
+  const verbatim = verbatimParts(note, (words) => inPersonWords(words, messages));
+  return verbatim.length ? { verbatim } : {};
+};
+const REVIEW_MARKS = [ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
 const carriesAnswer = (note: string) => ANSWER_MARKS.some((m) => note.startsWith(m));
 /**
  * w6047 (the w6172 review): a resume that carries a person's own words (an [answer] to its [needs you], a [note] naming the
@@ -209,7 +218,7 @@ const carriesAnswer = (note: string) => ANSWER_MARKS.some((m) => note.startsWith
  */
 export function personsResume(m: { text: string; resumeOf?: { note: string } }): boolean {
   const note = m.resumeOf?.note ?? /^\[wake_me\][^\n]*?Your note: ([\s\S]*)$/.exec(m.text)?.[1] ?? '';
-  return carriesAnswer(note);
+  return carriesAnswer(note) || REVIEW_MARKS.some((m) => note.startsWith(m));
 }
 const BUSY: SessionInfo['status'][] = ['running', 'starting', 'waiting_permission'];
 /** A request Blocked on a machine its worker was cut off on is named to the dispatcher after this long offline (w2433, ledger.offlineNoticeMinutes). */
@@ -1203,16 +1212,18 @@ export class Orchestrators {
         this.store.putWork(x);
       }
     };
+    /** Whether the card reviewed is the dispatcher's question or the escalated error on the request, not a worker's beside it. */
+    const dispatchers = (w: WorkItem, key: string) => (!!w.question && key === questionKey(w.question)) || (w.flag?.kind === 'error' && key.startsWith('error:'));
     /** A dispatcher's question or an escalated error is over: the request goes on, on its gates or to the dispatcher. */
-    const carryOn = (w: WorkItem) => {
-      w.question = undefined;
-      if (w.flag?.kind === 'error') w.flag = undefined;
-      if (w.status === 'question') w.status = w.blocked ? 'blocked' : 'new';
+    const carryOn = (w: WorkItem, key: string) => {
+      if (!dispatchers(w, key)) return;
+      if (key.startsWith('error:')) w.flag = undefined;
+      else w.question = undefined;
+      if (w.status === 'question' && !w.question && !w.flag) w.status = w.blocked ? 'blocked' : 'new';
     };
     const tell = (w: WorkItem, worker: string | undefined, text: string): string | undefined => {
       if (worker && onRequest(w, worker) && this.store.sessions.get(worker)) return this.wakeNow(worker, `${CARD_REVIEW_TAG} ${text}`, w.id) ? undefined : `worker ${worker} could not be resumed`;
-      this.toDispatcher(`[work update] ${CARD_REVIEW_TAG} ${w.id} "${clip(w.title, 100)}": ${text}`, w.requestedBy);
-      return undefined;
+      return this.toDispatcher(`[work update] ${CARD_REVIEW_TAG} ${w.id} "${clip(w.title, 100)}": ${text}`, w.requestedBy) ? undefined : 'the dispatcher could not be reached';
     };
     return new CardReviews(
       {
@@ -1248,7 +1259,8 @@ export class Orchestrators {
         },
         howTo: (w, person) => (w.needsYou && !w.needsYou.answered ? howToAnswer(w, w.needsYou, person) : w.cardReview?.kind === 'needsYou' ? undefined : `Tell ${person} in a line that it waits on their Waiting tab; their answer goes back with update_work on ${w.id} (an approval is a click there).`),
         block: (w, r) => (r.kind === 'needsYou' && w.needsYou ? needsYouBlock(w, w.needsYou, { report: true, titles: this.titleOf }) : (r.message ?? `${r.question}\n\n${clip(w.brief ?? '', 1500)}`)),
-        related: (w) => relatedRequests(w, this.store.work.values(), carriersOf(w)),
+        related: (w, reviewer) => this.readableRelated(w, carriersOf(w), [reviewer.userId]),
+        said: (p, words) => this.chatsOf(p.userId).some((c) => inPersonWords(words, this.personMessages(c.info.id))),
         sendBack: (w, r, text) => {
           const problem = tell(w, r.worker, text);
           if (problem) return problem;
@@ -1257,7 +1269,7 @@ export class Orchestrators {
             if (w.status === 'question') w.status = 'active';
           } else {
             settle(w, r.reviewer);
-            carryOn(w);
+            carryOn(w, r.key);
           }
           return undefined;
         },
@@ -1265,16 +1277,16 @@ export class Orchestrators {
           if (r.kind !== 'needsYou' || !w.needsYou) return { problem: 'only a question can be answered' };
           const forWhom = w.needsYou.who;
           const done = this.answerNeedsYou(w, { ...by, displayName: orchestratorOf(by) }, answer, undefined, 'all', true);
-          const dispatcherToo = !!w.question || !!w.flag;
+          const dispatcherToo = dispatchers(w, r.key);
           settle(w, by);
-          carryOn(w);
+          carryOn(w, r.key);
           if (dispatcherToo) this.toDispatcher(`[work update] ${ORCHESTRATOR_ANSWER_MARK}${w.id} "${clip(w.title, 100)}": ${orchestratorOf(by)} answered its question for ${forWhom.join(', ')}, under their standing delegation. These are not ${forWhom.join("'s or ")}'s own words and approve nothing that needs those: ${answer}`, by);
           return { done };
         },
         close: (w, text) => {
-          const r = w.needsYou!;
+          const r = { ...w.needsYou! };
           settle(w, w.cardReview!.reviewer);
-          carryOn(w);
+          carryOn(w, r.key);
           const problem = tell(w, r.worker, text);
           return problem ? `Who asked could not be told (${problem}): say it with message_agent.` : 'Who asked was told.';
         },
@@ -1290,6 +1302,7 @@ export class Orchestrators {
           return undefined;
         },
         promote: (w) => this.promoteCard(w),
+        passShared: (w) => this.passShared(w),
       },
       this.d.cardReviewGatherMs,
     );
@@ -1316,6 +1329,37 @@ export class Orchestrators {
     w.needsYouMore = rest.length ? rest : undefined;
     this.stamp(w, `[needs you] of ${next.worker ? `worker ${next.worker}` : 'the dispatcher'} for ${next.who.join(', ')} is its open question again (asked ${next.at.slice(0, 16).replace('T', ' ')} UTC)`);
     this.store.putWork(w);
+  }
+
+  /**
+   * w11569: `w` closed (or is gone) with a question another open request shared (w1812): that request asks it from now on, a
+   * card of its own, reviewed first like any. The first takes it; the others share that one's.
+   */
+  private passShared(w: Pick<WorkItem, 'id' | 'needsYou'>) {
+    const left = [...this.store.work.values()].filter((x) => x.id !== w.id && x.needsYou?.sharedWith === w.id && !x.needsYou.answered && (isOpen(x) || x.status === 'stalled'));
+    const [first, ...rest] = left;
+    if (!first) return;
+    const r = first.needsYou!;
+    first.needsYou = { ...r, standing: true, also: rest.map((x) => x.id) };
+    delete first.needsYou.sharedWith;
+    delete first.needsYou.held;
+    if (!rest.length) delete first.needsYou.also;
+    for (const x of rest) {
+      x.needsYou!.sharedWith = first.id;
+      delete x.needsYou!.held;
+      this.store.putWork(x);
+    }
+    this.stamp(first, `[needs you] shared with ${w.id}, which closed before it was answered: it is asked here now (w11569)`);
+    this.store.putWork(first);
+    const to = whoOf(r.who, this.d.identity.list(), first.requesters);
+    if (this.cardReviews.begin(first, { kind: 'needsYou', key: r.key, to, question: r.question, ...(r.worker ? { worker: r.worker } : {}) })) return;
+    for (const p of to) this.toPeople([p], needsYouText(first, first.needsYou, p.displayName, this.titleOf));
+  }
+
+  /** `w`'s related requests that every one of `viewers` may read: the portal's own ledger only with the portal grant (w8945). */
+  private readableRelated(w: WorkItem, also: readonly WorkItem[], viewers: readonly string[]): WorkItem[] {
+    const all = !!this.d.cfg.cellMode || isPortalOnlyHub(this.d.cfg) || viewers.every((u) => this.holdsPortal(u));
+    return relatedRequests(w, this.store.work.values(), also).filter((x) => x === w || x.ledger !== 'portal' || all);
   }
 
   /** The open cards worker `sid` raised on `w`, shown or kept behind another. */
@@ -1359,9 +1403,9 @@ export class Orchestrators {
   }
 
   /**
-   * A worker's turn ended (w11569). An open question of its closes only on what the turn itself shows: its status line of
-   * that request names no person any more, and either the asked person had just written to it in its own chat (they answered
-   * there), or the question was only ever read from such a line. A turn that says nothing of it leaves it open.
+   * A worker's turn ended (w11569) and its status line of a request no longer names the person its open question waits on. A
+   * question closes only on an answer or when its worker takes it back, never on such a guess (the person may have asked
+   * something back): its worker is asked once whether it still needs the answer.
    */
   cardsAfterTurn(sid: string, text: string, from: string | undefined, writer?: Requester) {
     const lines = stillOpenIn(text);
@@ -1369,18 +1413,28 @@ export class Orchestrators {
       if (!isOpen(w) || !lines.has(w.id)) continue;
       if (personWaitIn(text, w.id, [...new Set([w.requestedBy, ...w.requesters].map((r) => r.displayName))])) continue;
       for (const r of this.cardsOf(w, sid)) {
-        if (!r.standing || r.sharedWith || r.key.startsWith('undo:')) continue;
+        if (!r.standing || r.sharedWith || r.held || r.stillAsked || r.key.startsWith('undo:')) continue;
         const asked = from === 'human' && !!writer && r.who.some((n) => same(n, writer.displayName) || same(n, writer.userId));
-        if (asked) this.closeCard(w, r, writer!.displayName, `${writer!.displayName} answered it in its worker's own chat`);
-        else if (r.kind === 'report') this.closeCard(w, r, `worker ${sid}`, `its worker's next report waits on something else: "${clip(lines.get(w.id)!, 160)}"`);
+        if (!asked && r.kind !== 'report') continue;
+        r.stillAsked = this.now().toISOString();
+        this.wakeNow(sid, `${CARD_REVIEW_TAG} Your question on ${w.id} is still open before ${r.who.join(', ')}: "${clip(r.question.replace(/\s+/g, ' '), 300)}". Your last report no longer waits on it. If ${asked ? `${writer!.displayName} answered it here` : 'you no longer need the answer'}, call waiting_on_person with withdraw, saying ${asked ? 'what they answered' : 'why'}; if you still need it, leave it open and carry on.`, w.id);
+        this.stamp(w, `worker ${sid} was asked whether it still needs its answer from ${r.who.join(', ')}: its report no longer waits on it (w11569)`);
+        this.store.putWork(w);
       }
     }
   }
 
   /** A question about a pull request that has merged since is moot (w1504): closed with that reason, never for its age. */
   standingStep(w: WorkItem) {
+    const holder = w.needsYou?.sharedWith && !w.needsYou.answered ? w.needsYou.sharedWith : undefined;
+    if (holder) {
+      const h = this.store.work.get(holder);
+      if (!h || !(isOpen(h) || h.status === 'stalled')) this.passShared(h ?? { id: holder });
+      return;
+    }
     const r = standingCard(w);
-    if (!r || r.key.startsWith('undo:')) return;
+    // Only a line that waited for the pull request itself: a question with answers of its own may outlive the merge.
+    if (!r || r.kind !== 'report' || r.asks?.length || r.key.startsWith('undo:')) return;
     const why = personWaitSettled({ prs: w.prs }, Date.parse(r.raisedAt ?? r.at) || 0, [], r.question);
     if (why) this.closeCard(w, r, 'the ledger', why);
   }
@@ -1752,21 +1806,27 @@ export class Orchestrators {
   // ---------------------------------------------------------------- who hears what
 
   /** Send the dispatcher a harness message about `by`'s work (recorded with them, so for_user can name them). */
-  toDispatcher(text: string, by?: Requester) {
+  /** Whether it reached the dispatcher (or was one of those it need not see). */
+  toDispatcher(text: string, by?: Requester): boolean {
     const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
     if (mode !== 'off') {
       const c = classifyDispatcherNotice(text);
       this.d.autoDispatch?.recordNotice(c, text, mode);
-      if (mode === 'live' && c.action === 'suppress') return;
+      if (mode === 'live' && c.action === 'suppress') return true;
     }
     const id = this.dispatcherId;
     // w2217: said in the journal, so a notice that never reached it can be found; undecidedBound offers a request again.
-    if (!id) return void console.warn(`dispatcher: no dispatcher to tell: ${clip(text.replace(/\s+/g, ' ').trim(), 160)}`);
+    if (!id) {
+      console.warn(`dispatcher: no dispatcher to tell: ${clip(text.replace(/\s+/g, ' ').trim(), 160)}`);
+      return false;
+    }
     try {
       this.sessions.send(id, text, 'system', undefined, { requestedBy: by });
+      return true;
     } catch (e) {
       // the dispatcher is gone or at a limit; the ledger and the UI still have it
       console.warn(`dispatcher: a notice did not reach ${id} (${(e as Error).message}): ${clip(text.replace(/\s+/g, ' ').trim(), 160)}`);
+      return false;
     }
   }
 
@@ -1922,7 +1982,7 @@ export class Orchestrators {
     const at = opts.at ?? this.now().toISOString();
     const carriers = this.carriers(w, wait);
     // w2085: the asked person's notes on this request, its related requests and the others its worker holds go on the card.
-    const prior = personNotes(relatedRequests(w, this.store.work.values(), [...carriers, ...(opts.also ?? [])]), to.flatMap((p) => [p.displayName, p.userId]));
+    const prior = personNotes(this.readableRelated(w, [...carriers, ...(opts.also ?? [])], [...to, ...[this.cardReviews.host.reviewerOf(w)].filter((p) => !!p)].map((p) => p.userId)), to.flatMap((p) => [p.displayName, p.userId]));
     const r = needsYouRecord(w, wait, to, at, { reviewRoot: reviewRootOf(this.d.cfg), digest: opts.digest, also: (opts.also ?? []).filter((a) => a !== w).map((a) => a.id), prior });
     const raised = Date.parse(wait.raisedAt ?? '');
     if (wait.kind !== 'question' && raised) {
@@ -2187,7 +2247,7 @@ It is for your part of the work, not an answer to another worker's question.`;
       const ids = mine.map((x) => x.id).join(' and ');
       const what = to !== asker ? `worker ${asker} asked before ${ids} moved to you` : 'you waited on';
       const where = mine.length > 1 ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids}: it answers it on all of them` : mine[0] !== w ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids} as well: it answers it there` : '';
-      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.question, 300)}"${where}. Carry on with it.`;
+      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}". If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
     };
     // The other workers (not `w`'s), each resumed with the answer tagged with a request it holds; what became of each is said.
     const others = (): string => {
@@ -4405,7 +4465,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (note) {
       what.push(`note: ${note}`);
       // Kept whole for the workers' briefs (w496); the log line is clipped.
-      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
+      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(w.humanAsked ? verbatimOf(note.slice(0, 2000), this.turnPersonMessages(chat)) : {}), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
       if (keeps) what.push(`the question stays with ${names(keeps.for!)} (handed by ${keeps.by ?? 'the dispatcher'}): it waits on their answer, nothing to decide meanwhile`);
       // w3161: only the person's own words answer the question (ACTING above). A note outside their turn (their orchestrator's
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`

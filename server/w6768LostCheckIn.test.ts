@@ -222,7 +222,7 @@ async function agentsSetup(t: { after: (fn: () => void | Promise<void>) => void 
   const online = new Set(['lothdesktop']);
   machines.isOnline = (id: string) => online.has(id.toLowerCase());
   const told: string[] = [];
-  agents.orchestrators.toDispatcher = (text: string) => void told.push(text);
+  agents.orchestrators.toDispatcher = (text: string) => told.push(text) > 0;
   const machine = (id: string, o: Partial<Machine> = {}) =>
     store.putMachine({ id, host: id, purpose: 'unused', status: 'ready', online: false, repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '', ...o } as Machine);
   const request = (o: Partial<WorkItem> = {}) => {

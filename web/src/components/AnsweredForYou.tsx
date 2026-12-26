@@ -26,6 +26,7 @@ export function AnsweredForYou({ app, now }: { app: AppState; now: number }) {
           <div key={key} className="afy-row" data-testid={`afy-${w.id}`}>
             <div className="afy-q">{r.question}</div>
             <div className="small">{r.answer ? `Answered by ${r.reviewer.displayName}'s orchestrator: ${r.answer}` : `Closed by ${r.reviewer.displayName}'s orchestrator without an answer`}</div>
+            {r.quote && <div className="small">On your own words: "{r.quote}"</div>}
             <div className="dim small">
               {r.reason} · {fmtRelative(r.doneAt ?? r.at, now)} ·{' '}
               <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher', tab: w.id })}>

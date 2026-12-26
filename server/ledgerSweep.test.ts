@@ -1328,7 +1328,7 @@ test('w3281: a worker that holds two requests, files DONE on one through merge o
 test('w3248: SUPERSEDED closes a request the worker holds or names, with what covers it; anything else goes to the dispatcher', async (t) => {
   const { request, worker, o, get, store } = setup(t);
   const toDispatcher: string[] = [];
-  o.toDispatcher = (text: string) => void toDispatcher.push(text);
+  o.toDispatcher = (text: string) => toDispatcher.push(text) > 0;
   // w3245's case: the release worker found w3254's fix fully covered by #3244, already on master.
   request('w3245', { title: 'Release 1.0.0.40', requestedBy: LOTH, requesters: [LOTH], brief: 'Ship it. FFBox fix w3254 may be in it.', sessionIds: ['s1'] });
   request('w3254', { title: 'FFBox crash fix', sessionIds: ['s0'] });
@@ -1820,7 +1820,12 @@ test('w1870: an escalation is answered like any question: a note clears it and t
   assert.equal(get('w1').flag?.kind, 'error');
   assert.match(get('w1').flag!.text, /it needs a login/);
   const ben = o.personalFor(BEN);
-  ben.lastFrom = 'human';
+  // w11569: a note from the orchestrator's own turn answers nothing: the escalation waits for the person's words.
+  const turnOf = (from: 'human' | 'system') => Object.defineProperty(ben, 'turnFrom', { configurable: true, get: () => from });
+  turnOf('system');
+  o.update(ben, { id: 'w1', note: 'Probably logged in by now.' });
+  assert.equal(get('w1').flag?.kind, 'error');
+  turnOf('human');
   o.update(ben, { id: 'w1', note: 'Logged in again on m3.' });
   assert.equal(get('w1').flag, undefined);
   assert.notEqual(get('w1').status, 'question');

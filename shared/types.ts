@@ -2926,7 +2926,8 @@ export interface WorkItem {
   /** Its people's update_work notes, oldest first (w496: every worker started for it gets them with the brief). */
   /** `for`: w4238, an owner's answer given for the other owners it waited on (w3606); it settles their wait as their own would. */
   /** `own: false`: w11569, added outside that person's own turn (their orchestrator's words): it answers no open question. */
-  notes?: { at: string; by: string; text: string; for?: string[]; own?: boolean }[];
+  /** `verbatim`: w11569, the parts of the note that are that person's very words, found in their messages when it was written. */
+  notes?: { at: string; by: string; text: string; for?: string[]; own?: boolean; verbatim?: string[] }[];
   /** What overlaps are matched on: "spec:098", "pr:412", "branch:098-belts", "session:ab12cd34". */
   keys: string[];
   /**
@@ -3547,6 +3548,8 @@ export interface WorkCardReview {
   answer?: string;
   /** What an answer rests on: the person's own earlier words, checked facts, or a safe and undoable step already asked for. */
   basis?: 'their_words' | 'facts' | 'safe_undoable';
+  /** With their_words: the person's words it rests on. */
+  quote?: string;
   /** The card as it was, for undo. */
   card?: WorkNeedsYou;
 }
@@ -3559,6 +3562,10 @@ export interface WorkNeedsYou {
   kind: 'question' | 'declared' | 'report';
   /** The question in full: the dispatcher's words, or the worker's "what" and its report's line. */
   question: string;
+  /** w11569: the question as it was asked, once its project's orchestrator reworded it: its person and who asked see both. */
+  asWritten?: string;
+  /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
+  stillAsked?: string;
   /** Who it waits on, as the page and the message name them. */
   who: string[];
   /** The people whose orchestrators were sent it (user ids). */

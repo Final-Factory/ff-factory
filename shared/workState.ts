@@ -802,7 +802,8 @@ export function answerAfter(items: readonly Pick<WorkItem, 'id' | 'notes' | 'nee
     const note = [...(x.notes ?? [])].reverse().find((n) => n.own !== false && after(n.at) && people.has(personKey(n.by)));
     if (note) take({ on: x.id, by: note.by, at: note.at, note: note.text });
     const a = x.needsYou?.answered;
-    if (a && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
+    // w11569: never what their orchestrator answered for them, whose name begins with theirs.
+    if (a && !a.orchestrator && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
       // Its words: the note it was answered with, on the request it was answered on (kept a moment before the answer).
       const on = items.find((i) => i.id === (a.on ?? x.id));
       const words = [...(on?.notes ?? [])].reverse().find((n) => after(n.at) && Date.parse(n.at) <= Date.parse(a.at) && people.has(personKey(n.by)));

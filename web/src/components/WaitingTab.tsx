@@ -491,6 +491,12 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
               Not reviewed by the project's orchestrator first: {notReviewedWhy(w)}.
             </p>
           )}
+          {w.needsYou?.asWritten && !w.needsYou.answered && (
+            <details className="small dim" data-testid={`wait-as-written-${w.id}`}>
+              <summary>Reworded by the project's orchestrator</summary>
+              <div style={{ whiteSpace: 'pre-wrap' }}>As asked: {w.needsYou.asWritten}</div>
+            </details>
+          )}
           {permissions}
         </>
       }

@@ -3929,18 +3929,20 @@ with `review_card`:
 | outcome | what happens |
 |---|---|
 | `pass` | the person gets the card as it was asked |
-| `correct` | the person gets it with the orchestrator's wording and answers |
-| `return` | who asked hears what is wrong and carries on; nobody saw the card. At most 2 times a day per asker and request |
+| `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. On what only a person decides the answers stay as they were |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. Refused when the text gives leave for what only a person decides. With `moot`, at most 2 times a day per asker and request |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
-| `moot` | it closes with the reason (answered elsewhere, or overtaken) |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Its own person's card only, never on what only a person decides, and with the review on log, none |
 
 Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
 the person the request runs for, also when the card is meant for someone else. When that person
 is unknown there, it is the first of the request's other requesters, the project's intake reviewers and its owner
-(`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that.
+(`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that, and is named among the related ones only when everyone who sees the card may.
 
-**What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in the person's own notes (given in
-a turn of theirs) on this or a related request; or, for its own person's cards only, `facts` or `safe_undoable`. The answer adds no note, sets no
+**What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in a note of the person's on this or a related request and in a message they
+wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old); or, for its own person's cards only, `facts`
+or `safe_undoable`. Those two take only a plain question: which, where, whether, or leave for a step on a short list of safe
+ones (`formProblem`). Any other step is refused, named or not, so a new way to say "delete" needs no new word in a list. The answer adds no note, sets no
 `humanAsked` and starts no turn of the person's, so no gate that needs their words opens with it. `server/cardGates.ts` also refuses
 an answer when the card, its report or the answer names something only a person decides, and the card must be passed on: data
 (delete, overwrite, discard), money, publishing or speaking in someone's name, releases and deploys, settings, machines,
@@ -3961,7 +3963,9 @@ in flight is sent once more.
 even if an operator is slow to answer"). `WorkNeedsYou.standing` keeps it when its worker is woken for something else, stops
 or ends, when a gate comes after it and when a newer question comes (both stay). No timer closes one, answers it or picks a
 default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
-(`waiting_on_person` with `withdraw`), or the request closed; a request reported done over an open question says so.
+(`waiting_on_person` with `withdraw`), or the request closed. When its person writes in the worker's own chat, or the worker's
+next report no longer waits on it, the worker is asked once whether it still needs the answer. A question two requests share
+(w1812) is asked by the other when the first closes. A request reported done over an open question says so.
 
 **Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
 list in its own turn), a question a person handed to another, and a hand-up card.
