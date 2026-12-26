@@ -40,6 +40,10 @@ export interface MachineHolds {
   bench?: string;
   /** w8946: Dev Drive grow hold active on parent HostGuard; blocks new child starts until grow completes. */
   devDriveHold?: string;
+  /** w11545: why the computer's own guard starts no agent now (low disk space, its drive gone, a grow), or undefined. */
+  guard?: string;
+  /** w11545: a person's hold on new agents here (a drain), as its words, or undefined: it holds every portal's. */
+  agentsHold?: string;
   /** The machine's agent total (its agent limit). */
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
@@ -130,6 +134,8 @@ export class Admission {
     if (mine.has(sessionId)) return undefined;
     if (holds.paused) return `this machine is paused: ${holds.paused}; send again when it runs ${ADMISSION_TAG}`;
     if (holds.devDriveHold) return `this machine is growing its Dev Drive (${holds.devDriveHold}); send again when it finishes ${ADMISSION_TAG}`;
+    if (holds.agentsHold) return `this machine is held for agents: ${holds.agentsHold}; send again when the hold is lifted ${ADMISSION_TAG}`;
+    if (holds.guard) return `this machine starts no agent now: ${holds.guard}; send again when that is over ${ADMISSION_TAG}`;
     if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
     if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
     const all = holds.parentUsed + this.childrenUsed(now);

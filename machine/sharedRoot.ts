@@ -44,6 +44,8 @@ export interface SharedRootFacts {
   sessions: string[];
   /** Sandboxes and light folders a live session works in. */
   folders: string[];
+  /** The light folders it made: only it deletes them, whoever works in them. */
+  made?: string[];
   resumable: string[];
   /** The game sandboxes it manages (one daemon on a root manages them all), for the daemon that cleans the disk. */
   pool?: PeerSandbox[];
@@ -130,6 +132,8 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
       v.silent ??= v.unknown;
       continue;
     }
+    // A light folder it made is its own to delete, used or not, connected or not.
+    for (const id of f.made ?? []) v.folders.add(id.toLowerCase());
     if (p.retired) {
       // Its processes are gone, and nobody says any more which of its sessions are done: each keeps its folders. The game
       // sandboxes they worked in are the parent's again, whose portal saves what a worker left there (w2358).

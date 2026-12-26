@@ -69,6 +69,7 @@ import { sshTargetProblem, writeKnownHosts, type MachineSsh } from './machineSsh
 import { decideSshRegistration, heldText, keyFingerprint, sshChangeId, sshDeviceOf, sshHolder, sshResolve, sshUnchanged, type SshDevice, type SshEvidence } from './machineSshOwn.ts';
 import { beatWasLate } from './loopWatch.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
+import { drainHold, drainOf } from './machineDrain.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
 import { DiskRefusals } from './diskRefusals.ts';
@@ -1674,6 +1675,7 @@ export class MachineManager {
   syncRunnerHolds(only?: string, now = Date.now()) {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
+      this.syncAgentsHold(id, false, now);
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1681,6 +1683,20 @@ export class MachineManager {
       if (last?.why !== why) console.log(`machine ${id}: ${why ? `held: its CI runners drain (${why.slice(0, 120)})` : 'no hold on its CI runners (none, or one of agents only, w11510): they take jobs'} (w5916)`);
       this.post(id, { type: 'runner_hold', why }, false);
     }
+  }
+
+  private agentsHoldSent = new Map<string, { key: string; at: number }>();
+
+  /** w11545: tell `id`'s daemon the hold on new agents there, for the other portals' daemons under it. `again`: whatever it was last told. */
+  syncAgentsHold(id: string, again = false, now = Date.now()) {
+    if (!this.links.has(id)) return;
+    const d = drainOf(this.store.machines.get(id), now);
+    const why = d ? drainHold(d) : (this.runnerHoldFor?.(id) ?? null);
+    const key = JSON.stringify([why, d?.until]);
+    const last = this.agentsHoldSent.get(id);
+    if (!again && last?.key === key && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) return;
+    this.agentsHoldSent.set(id, { key, at: now });
+    this.post(id, { type: 'agents_hold', why, ...(d?.until ? { until: d.until } : {}) }, false);
   }
 
   /** w9551: GitHub's runner lists, read by index.ts every few minutes (server/ciRunners.ts); absent: no plan is sent. */
@@ -3648,6 +3664,7 @@ export class MachineManager {
       if (must) throw new Error(`machine ${machineId} is offline`);
       return;
     }
+    if (msg.type === 'project_assign') this.syncAgentsHold(machineId, true); // w11545: before its first agent can start
     link.ws.send(JSON.stringify(msg));
   }
 
@@ -4051,6 +4068,7 @@ export class MachineManager {
         if (c && this.links.get(id)?.ws === ws) ws.send(JSON.stringify(c satisfies ToDaemon));
       })
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
+    this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
     if (this.runnerHoldFor) {
       const why = this.runnerHoldFor(id) ?? null;

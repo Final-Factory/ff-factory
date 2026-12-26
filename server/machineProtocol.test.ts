@@ -346,7 +346,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // the computer when it asked); an older daemon never sends it, and the portal then forgets the computer at once, as before.
 // w11545 (no bump): `removed?` on `welcome` (portal to daemon, optional). An older daemon ignores it and stops every agent the welcome
 // does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
-const DECIDED = { protocol: 9, fingerprint: '872cabc0811d8078' };
+// w11545 (no bump): `agents_hold` (portal to daemon): a person's hold on new agents, for the other portals' daemons on the computer. An
+// older daemon ignores it; an older portal never sends it, and only the portal's own agents are then held, as before.
+const DECIDED = { protocol: 9, fingerprint: '896179eab1e3ce2e' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

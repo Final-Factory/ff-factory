@@ -429,6 +429,11 @@ export type ToDaemon =
    * connect, when it changes and every few minutes (the daemon lets a hold the portal stopped repeating lapse after 12 h).
    */
   | { type: 'runner_hold'; why: string | null }
+  /**
+   * w11545: a person's hold on new agents here (a drain of any scope, or config placement.hold), or null. The portal holds
+   * its own agents by itself; the daemon holds the starts of the other portals' daemons on this computer (childAdmission.ts).
+   */
+  | { type: 'agents_hold'; why: string | null; until?: string }
   /** w9551: the ci_runners setting's plan for this machine's CI runners (shared/ciRunnerCounts.ts planRunners). */
   | { type: 'ci_runner_plan'; plan: CiRunnerPlan }
   /**

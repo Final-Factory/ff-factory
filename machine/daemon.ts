@@ -301,7 +301,7 @@ import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, readChildFence } from './childDaemons.ts';
-import { SHARED_ROOT, SharedRootPeers, sharedRootFactsFile, writeSharedRootFacts, type PeerSandbox, type SharedRootPeer } from './sharedRoot.ts';
+import { SHARED_ROOT, SharedRootPeers, readSharedRootFacts, sharedRootFactsFile, writeSharedRootFacts, type PeerSandbox, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1716,6 +1716,15 @@ export class Daemon {
     return !(this.cfg.parentAdmission && this.cfg.sharedRoot);
   }
 
+  /**
+   * w11545: the light folders this daemon made on a root it shares, kept in its facts file across restarts. A project's
+   * daemon deletes only these: any other is another portal's, idle or not, and its unsaved work is that portal's to judge.
+   */
+  private lightMadeIds?: Set<string>;
+  private lightMade(): Set<string> {
+    return (this.lightMadeIds ??= new Set(readSharedRootFacts(sharedRootFactsFile(appDirOfConfig(this.cfg)))?.made ?? []));
+  }
+
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
   private writeSharedRootFacts(): void {
     if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
@@ -1733,6 +1742,7 @@ export class Daemon {
         live,
         sessions,
         folders: [...new Set([...live.map((id) => this.entries.get(id)?.spec?.sandbox), ...starting, ...this.lingeringHosts().map((l) => l.sandbox)])].filter((x): x is string => !!x),
+        ...(this.cleansRoot() ? {} : { made: [...this.lightMade()] }),
         resumable: [...this.resumableOwn],
         pool: this.ownSandboxes(),
         ...(this.ownersOwn ? { owners: this.ownersOwn, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
@@ -6421,6 +6431,7 @@ export class Daemon {
   /** w10898: the portal's marks for this computer: in force from the next look, and kept for a restart. */
   private keepCiMemory(sent: unknown): void {
     if (ciMemoryMarks(sent) === undefined) return;
+    if (!this.cleansRoot()) return; // w11545: the computer's marks are its own portal's, never a project's
     const was = this.ciMemoryNow();
     this.ciMemoryMarks = sent as string;
     if (was === sent) return;
@@ -6447,6 +6458,7 @@ export class Daemon {
     const root = this.cfg.root;
     const count = ffuSlotCountIn(sent);
     if (!root || count === undefined) return;
+    if (!this.cleansRoot()) return; // w11545: the computer's count is its own portal's, never a project's
     const was = liveFfuSlotMax(root);
     try {
       writeFfuSlotCount(root, count);
@@ -10090,6 +10102,37 @@ export class Daemon {
   }
 
   /**
+   * w11545: a person's hold on new agents here, for the projects' daemons under this one. Kept in a file, so a daemon that
+   * restarts while its portal is away still holds them.
+   */
+  private agentsHoldNow?: { why?: string; until?: string };
+  private agentsHoldFile = () => path.join(appDirOfConfig(this.cfg), 'agents-hold.json');
+  private agentsHold(): string | undefined {
+    if (!this.agentsHoldNow) {
+      try {
+        this.agentsHoldNow = JSON.parse(fs.readFileSync(this.agentsHoldFile(), 'utf8')) as { why?: string; until?: string };
+      } catch {
+        this.agentsHoldNow = {};
+      }
+    }
+    const { why, until } = this.agentsHoldNow;
+    return why && !(until && Date.parse(until) <= Date.now()) ? why : undefined;
+  }
+  private keepAgentsHold(msg: { why: string | null; until?: string }): void {
+    const why = typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined;
+    const was = this.agentsHold();
+    const same = why === this.agentsHoldNow?.why && msg.until === this.agentsHoldNow?.until;
+    this.agentsHoldNow = why ? { why, ...(typeof msg.until === 'string' ? { until: msg.until } : {}) } : {};
+    if (same) return;
+    if (was !== why) log(`agents: ${why ? `held for every project here: ${why}` : 'no hold on new ones any more'} (w11545)`);
+    try {
+      fs.writeFileSync(this.agentsHoldFile(), JSON.stringify(this.agentsHoldNow));
+    } catch (e) {
+      log(`agents: could not keep their hold for a restart: ${(e as Error).message} (w11545)`);
+    }
+  }
+
+  /**
    * w8913 S3 (review F13): what the machine's admission weighs a child's start against, in the parent: its pause, an exclusive
    * bench ticket granted (a timed run its children's load would spoil), its agent cap as the machine's total, and its own
    * agents mid-turn.
@@ -10105,7 +10148,9 @@ export class Daemon {
       }
     }
     const p = this.pause.current();
-    return { ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
+    const guard = this.guard?.blockReason('agent');
+    const held = this.agentsHold();
+    return { ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
@@ -10274,6 +10319,9 @@ export class Daemon {
         // w9551: the ci_runners setting's plan: which runners run and which drain; the look applies it and reports at once
         this.ciRunnerScale?.setPlan(msg.plan);
         void this.sendCiRunners();
+        return;
+      case 'agents_hold':
+        this.keepAgentsHold(msg);
         return;
       case 'runner_hold':
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
@@ -10762,13 +10810,20 @@ export class Daemon {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
           if (msg.op !== 'log' && this.peerHoldsFolder(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
           else if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
+          else if ((msg.op === 'delete' || msg.op === 'release') && !this.cleansRoot() && !this.lightMade().has(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} was not made by this project: it is another portal's on this machine, and only that portal deletes it; nothing was deleted`)));
           else if (msg.op === 'create') {
-            reply(this.dropLightCache(msg.sandbox).then(() => this.light.create(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+            const had = this.light.has(msg.sandbox);
+            reply(this.dropLightCache(msg.sandbox).then(() => this.light.create(msg.sandbox)).then((text) => {
+              if (!had && !this.cleansRoot()) this.lightMade().add(msg.sandbox);
+              this.writeSharedRootFacts();
+              return text;
+            }).then((text) => this.lightClones(msg.sandbox, text)));
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
             reply(this.light.remove(msg.sandbox, { force: msg.force === true, retire: msg.retire === true, ...(msg.over === true || msg.over === 'warn' ? { over: msg.over } : {}), ...(typeof msg.saved === 'string' ? { saved: msg.saved } : {}), ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}), ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}), busy: () => this.lightBusy(msg.sandbox, since) }).then((text) => {
               void this.dropLightCache(msg.sandbox);
+              if (!this.cleansRoot() && this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
               return text;
             }));
           }
