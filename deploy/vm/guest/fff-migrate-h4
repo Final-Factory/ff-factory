@@ -568,7 +568,7 @@ backup_first() {
   leak=$(vault_key_leak ${parts[@]+"${parts[@]}"})
   [ -z "$leak" ] || fail_req "$leak"
   BACKUP_NAME="fff-h4-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)"
-  BACKUP_WORK=$(mktemp -d)
+  BACKUP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/fff-h4-backup.XXXXXX") # a template: macOS mktemp ignores TMPDIR without one
   chmod 0700 "$BACKUP_WORK"
   rm -f "$BACKUP_WORK/snar"
   ship_part "$target" "$dir" "$BACKUP_NAME.0.tar.gz" "$BACKUP_WORK/snar" "part 0 (full, portal running)"
