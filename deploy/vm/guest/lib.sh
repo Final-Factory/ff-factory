@@ -343,7 +343,7 @@ cell_why() {
 cell_cause() {
   local u=fff-cell@$1.service result=${2:-} line
   [ -n "$result" ] || result=$(unit_get "$u" Result)
-  if [ "$result" = oom-kill ] || journalctl -u "$u" -b --no-pager -o cat -n 40 2>/dev/null | matches -F "result 'oom-kill'"; then
+  if [ "$result" = oom-kill ] || journalctl -u "$u" -b --no-pager -o cat -n "${3:-40}" 2>/dev/null | matches -F "result 'oom-kill'"; then
     echo "it ran out of memory: the system stopped it at its cap of $(cell_cap_mb "$1") MB"
     return 0
   fi

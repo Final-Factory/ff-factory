@@ -209,6 +209,23 @@ function rig() {
   return { s, reports, start: () => new CellDownAlert(deps) };
 }
 
+test('w11540: a cell that answers in between but keeps being stopped is told as down, and as back once it holds', () => {
+  const { s, reports, start } = rig();
+  const a = start();
+  s.up.set(FF.id, true);
+  s.unit = row({ active: 'active', attempts: 0, nextTryAt: undefined, downSince: '2026-12-24T22:06:05Z', why: 'it does not stay up: stopped and started again 3 times in the last 15 minutes; it ran out of memory' });
+  a.tick([FF]);
+  s.up.set(FF.id, false);
+  a.tick([FF]);
+  s.up.set(FF.id, true);
+  a.tick([FF]);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0][1], /has not stayed up since 2026-12-24 22:06 UTC\. Cause: "it does not stay up: .*"\. The server starts it again by itself each time\.$/);
+  s.unit = row({ active: 'active', state: 'ok', attempts: 0 });
+  a.tick([FF]);
+  assert.equal(reports[1][0], 'Project "Final Factory" is running again');
+});
+
 test('a cell down for a few minutes is told once with its name and cause, and once when it is back', () => {
   const { s, reports, start } = rig();
   const a = start();

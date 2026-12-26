@@ -509,10 +509,13 @@ the project archived at the hub.
 - **Its memory (w11540).** Final Factory's cell was killed at its 1.5G cap seconds after each start on 2026-12-24.
   *Measured* on biscuit, 2026-12-25, single short runs on made data with no chat running: a cell peaks at 317 MB empty,
   817 MB with 8,872 agent sessions, 762-957 MB with 17,745. What took the live one past 1.5G is not known. Caps:
-  - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 96 MB per 1,000 sessions, at most 3 GB (*a guess*: about three
-    times the measured peak), and never more than the VM's memory less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
+  - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 256 MB per 1,000 sessions, at most 3 GB or half of the VM's room,
+    whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its
     highest recorded peak is 4.1 GB, file cache included) and the other cells' caps, though never under 1 GB. `create`
     uses it, `create --memory-max` over that room is refused, and each deploy raises a running cell's cap when its data has grown (it never lowers one).
+  - The cap is written to `/etc/systemd/system/fff-cell@<id>.service.d/memory.conf`. Drop-ins apply by file name, so it wins
+    over `systemctl set-property` (`50-MemoryMax.conf`). A higher cap a person set that way, or in a drop-in of their own, is
+    taken over as the cell's recorded cap at the next sizing.
   - When the VM itself runs short the kernel ends an agent first, then a cell, the hub last (`OOMScoreAdjust` 500, 300,
     -500). An agent has a cap of its own (`MemoryMax=3G`) outside the cell's.
   - A chat whose Claude Code transcript is over 128 MB is cut to its last two compactions before it resumes
@@ -522,7 +525,9 @@ the project archived at the hub.
   after 2 minutes, then 4, 8, up to once an hour, for as long as it takes, and only while the VM has the cell's whole cap
   free; one that runs but has not answered for 5 minutes is restarted. Before each start its cap is sized anew
   (`fff-cell raise-memory`). A cell that has not yet run for 10 minutes in a row on this VM
-  (`/etc/fff/cells/<id>/seen-running`) gets five restarts, then the watchdog gives up and the owners are told so. It never
+  (`/etc/fff/cells/<id>/seen-running`) gets five restarts, then the watchdog gives up and the owners are told so. A cell that
+  systemd itself started again three times within 15 minutes counts as down although its unit is active at each look: its cap
+  is sized anew at each such restart, for the next start, and it is well again after 15 minutes with fewer than three. It never
   starts one a person stopped (disabled), or anything while the watchdog is paused. The hub (`server/cellDownAlert.ts`) tells the owners and its orchestrator once when any cell, on the VM
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor

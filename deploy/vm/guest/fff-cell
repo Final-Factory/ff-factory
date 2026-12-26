@@ -99,12 +99,13 @@ id_problem() {
 }
 
 # The cap of a cell's portal (w11540). Measured 2026-12-25 on made data (docs/multi-project.md section 4.7): a cell peaks at
-# 317 MB empty, 817 MB with 8,872 sessions and 762-957 MB with 17,745; Final Factory's live one was killed at 1.5G. So 1G,
-# and CELL_MEM_PER_1000_MB for every 1,000 sessions on top: about three times the measured peak (the margin is a guess).
+# 317 MB empty, 817 MB with 8,872 sessions and 762-957 MB with 17,745, but Final Factory's live one (17,745) was killed at
+# 1.5G and then, 2026-12-26, seven times at 3G. So 1G, and CELL_MEM_PER_1000_MB for every 1,000 sessions on top (a guess that
+# puts it well over 3G), up to 3G or half the room this VM has, whichever is more. It is headroom, not what a cell needs.
 # It never takes what the hub needs: CELL_HUB_RESERVE_MB is a little over the hub's highest recorded peak (4.1G, systemd's line of
 # 2026-12-26 00:36Z, which counts file cache too).
 CELL_MEM_BASE_MB=1024 CELL_MEM_MAX_MB=3072
-CELL_MEM_PER_1000_MB=${CELL_MEM_PER_1000_MB:-96}
+CELL_MEM_PER_1000_MB=${CELL_MEM_PER_1000_MB:-256}
 CELL_HUB_RESERVE_MB=${CELL_HUB_RESERVE_MB:-4352}
 
 # memory_room ID: the MB ID's cap may take: the VM's memory less the hub's reserve and every other active cell's cap.
@@ -124,7 +125,7 @@ memory_room() {
 # a cell may replace), in 1 GB at most. No data counts as none; data that cannot be read that way counts as the most a cell
 # may take, since a cap too small is what ends a cell with much data.
 memory_for() {
-  local id=$1 n=0 want room
+  local id=$1 n=0 want room most=$CELL_MEM_MAX_MB
   if [ "${2:-}" = hub ]; then
     [ ! -e "$DATA/state.json" ] || n=$(ulimit -v 1048576; as_fff jq -r '.sessions | length' "$DATA/state.json" 2>/dev/null) || n=unread
   elif [ -e "$PROJECTS/$id/data/state.json" ]; then
@@ -133,8 +134,9 @@ memory_for() {
   [[ $n =~ ^[0-9]{1,7}$ ]] || n=9999999
   want=$((CELL_MEM_BASE_MB + CELL_MEM_PER_1000_MB * n / 1000))
   room=$(memory_room "$id")
+  [ "$most" -ge $((room / 2)) ] || most=$((room / 2))
+  [ "$want" -le "$most" ] || want=$most
   [ "$want" -le "$room" ] || want=$room
-  [ "$want" -le "$CELL_MEM_MAX_MB" ] || want=$CELL_MEM_MAX_MB
   # The first 1G is every cell's, as fff-cell@.service gives it.
   [ "$want" -ge "$CELL_MEM_BASE_MB" ] || want=$CELL_MEM_BASE_MB
   echo "${want}M"
@@ -151,21 +153,38 @@ memory_room_problem() {
   echo "memoryMax $2 is more than this VM can give $1: at most ${room}M beside the hub ($CELL_HUB_RESERVE_MB MB) and the other cells"
 }
 
-# memory_raise ID: the cap to record for ID when none is asked for: the recorded one, or memory_for's when that is higher.
+# memory_by_hand ID: the highest MemoryMax= in MB that a person gave ID's unit beside our own drop-in, or 0. "systemctl
+# set-property" writes 50-MemoryMax.conf, which our memory.conf overrides at the next start since drop-ins apply by file name.
+memory_by_hand() {
+  local u=fff-cell@$1.service d f v top=0
+  for d in "$UNITS_DIR" "${FFF_RUN_UNITS_DIR:-/run/systemd/system}" "${FFF_ETC_CONTROL_DIR:-/etc/systemd/system.control}" "${FFF_RUN_CONTROL_DIR:-/run/systemd/system.control}"; do
+    for f in "$d/$u.d"/*.conf; do
+      if [ ! -f "$f" ] || [ "$f" = "$UNITS_DIR/$u.d/memory.conf" ]; then continue; fi
+      v=$(awk -F= '$1 == "MemoryMax" { v = $2 } END { n = v + 0; u = substr(v, length(v)); if (v !~ /^[0-9]+(\.[0-9]+)?[KMGT]?$/) n = 0; else if (u == "K") n /= 1024; else if (u == "G") n *= 1024; else if (u == "T") n *= 1048576; else if (u != "M") n /= 1048576; printf "%d", n }' "$f") || v=0
+      [ "$v" -le "$top" ] || top=$v
+    done
+  done
+  echo "$top"
+}
+
+# memory_raise ID: the cap to record for ID when none is asked for: the highest of the recorded one, memory_for's, and one a
+# person set by hand on the unit, which our drop-in would otherwise undo.
 # Prints nothing while the unit's own 1G is enough and nothing is recorded.
 memory_raise() {
-  local have want
+  local have want hand
   have=$(rec_get "$1" memoryMax)
   want=$(memory_for "$1")
+  hand=$(memory_by_hand "$1")
+  if [ "$hand" -gt "$(size_mb "$want")" ]; then want=${hand}M; fi
   if [ "$(size_mb "$want")" -gt "$(cell_cap_mb "$1")" ]; then echo "$want"; else echo "$have"; fi
 }
 
-# memory_max_problem SIZE: why SIZE cannot be MemoryMax= (256M to 3G), or nothing.
+# memory_max_problem SIZE: why SIZE cannot be MemoryMax= (256M or more; memory_room_problem has the other end), or nothing.
 memory_max_problem() {
   local s=$1 mb
   if ! [[ $s =~ ^[0-9]+(\.[0-9]+)?[MG]$ ]]; then echo "memoryMax must match <number>[M|G] (e.g. 1.5G or 768M)"; return; fi
   mb=$(size_mb "$s")
-  if [ "$mb" -lt 256 ] || [ "$mb" -gt 3072 ]; then echo "memoryMax $s is out of range (256M to 3G)"; return; fi
+  if [ "$mb" -lt 256 ]; then echo "memoryMax $s is too small (at least 256M)"; return; fi
 }
 
 # memory_dropin ID SIZE: per-cell MemoryMax drop-in (overrides fff-cell@.service's default 1G), root's, 0644.

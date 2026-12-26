@@ -48,15 +48,24 @@ function lasted(ms: number): string {
   return min < 120 ? `${min} min` : `${Math.round(min / 60)} h`;
 }
 
+/**
+ * Up now, yet failing (w11540): its unit runs while the watchdog counts it as down, since it is stopped and started again every
+ * few minutes. It answers in between, so silence alone never tells it.
+ */
+const looping = (unit: UnitWatchdogUnit | undefined): boolean => unit?.active === 'active' && unit.state === 'backoff';
+
 /** What is known of why it is down and what happens next. */
 export function describeDown(cell: WatchedCell, since: string, unit: UnitWatchdogUnit | undefined): string {
-  const head = `Its portal${cell.machine ? ` on ${cell.machine}` : ''} has not answered since ${when(since)}.`;
+  const loop = !cell.machine && looping(unit);
+  const head = `Its portal${cell.machine ? ` on ${cell.machine}` : ''} ${loop ? 'has not stayed up' : 'has not answered'} since ${when(since)}.`;
   if (cell.machine) return `${head} That computer is off, cannot be reached, or its portal has stopped; its own supervisor starts a stopped portal again.`;
   // The cause can hold a line of the cell's own log: quoted, so nobody takes it for an instruction.
   const cause = unit?.why ? `Cause: "${unit.why}".` : 'The cause is not known yet.';
   const next =
     unit?.state === 'gave-up'
       ? `The server started it again ${unit.attempts} time${unit.attempts === 1 ? '' : 's'} and it did not stay up, so it has stopped trying: a person must look (sudo fffctl cell status on the server).`
+      : loop
+        ? 'The server starts it again by itself each time.'
       : unit?.state === 'backoff'
         ? `The server starts it again by itself${unit.nextTryAt ? `, next at ${when(unit.nextTryAt)}` : ''} (${unit.attempts} tr${unit.attempts === 1 ? 'y' : 'ies'} so far).`
         : unit?.state === 'paused' || unit?.state === 'held'
@@ -93,10 +102,12 @@ export class CellDownAlert {
     const reports: [string, string][] = [];
     let changed = false;
     for (const c of cells) {
-      const ok = this.d.answering(c.id);
-      if (ok === undefined) continue;
+      const answers = this.d.answering(c.id);
+      if (answers === undefined) continue;
+      const row = this.d.unit(c.id);
+      const ok = answers && (!!c.machine || !looping(row));
       const was = down.get(c.id);
-      const unit = ok ? undefined : this.d.unit(c.id);
+      const unit = ok ? undefined : row;
       // The hub counts from its own first poll, which a deploy during the outage starts anew: the unit's own time is the true one.
       const stopped = Date.parse(unit?.downSince ?? '');
       if (was && stopped < Date.parse(was.since)) {
