@@ -502,6 +502,7 @@ test('w11147: files: one touched during the last check stays', async (t) => {
   const c = cutOff(t);
   const left = await leftFiles(c.clone, c.o);
   const name = c.LEFT_FILES.find((n) => n.startsWith('tmp_pack_'))!;
+  fs.chmodSync(path.join(c.pack, name), 0o644);
   const did = await removeLeft(c.clone, left, { ...c.o, root: c.root, hold: async () => void fs.appendFileSync(path.join(c.pack, name), 'more') });
   assert.equal(did.get(path.join(c.pack, name)), 'kept: it changed');
   assert.ok(fs.existsSync(path.join(c.pack, name)));
