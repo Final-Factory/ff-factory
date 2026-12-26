@@ -117,6 +117,7 @@ const KNOWN: Record<string, [number, string]> = {
   'machine/live.ts': [3, 'reads: AgentControl in the game\'s old data folder after FF_GAME_DATA_DIR\'s (w5306, docs 2.7)'],
   'machine/osJob.ts': [1, 'exception: the OS job (LaunchAgent plist, scheduled task)'],
   'machine/sharedCaches.ts': [3, 'reads: where uv is installed'],
+  'machine/tempAudit.ts': [2, 'reads only (w11505): lists the names in the system temp folders, to count what workers left outside their own'],
   'machine/steamClient.ts': [1, 'reads Steam\'s install'],
   'machine/unity.ts': [9, 'reads Unity\'s default log and install paths, and the person\'s Unity prefs to seed a fenced Linux editor\'s home (w5631: it reads them, the copy is written under <root>/home)'],
   'machine/unityMcp.ts': [2, 'reads ~/.unity-mcp and ~/.claude.json'],

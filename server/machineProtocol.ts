@@ -228,6 +228,8 @@ export interface LinkUpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
+  ownTemp?: 'off' | 'warn' | 'on';
   /** w6913: daemon.json `helperHeal`, off, warn or on (the default): on, every update takes the installer's helper steps and an unattended one that finds the Windows computer off the baseline (firewall rules, slot config, the portal's key) asks one administrator prompt on its desktop; warn reports only and updates keep to what root.json remembers; off also says nothing; any OS writes it; unset: carried. */
   helperHeal?: 'off' | 'warn' | 'on';
   /** w6949: daemon.json `machineConfig`, warn (the default) or enforce: whether every update takes this machine's config file's chosen keys over daemon.json (docs/machine-config.md); enforce only with a person's go; unset: carried. */

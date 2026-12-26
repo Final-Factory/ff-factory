@@ -265,6 +265,16 @@ export function ensureReadBackDirs(appDir: string, root?: string): void {
 }
 
 /**
+ * w11516: extra given-back folders under each child daemon's appDir (`<childRoot>/daemon`) that sit outside
+ * FENCE_READ_ALLOW: `gh-app/sessions` and `fenceRootReadBack(childRoot)` (`<childRoot>/daemon/bench.queue`). Without these
+ * in the parent's Windows read-fence targets, the parent's `relabelInside` walks the child's daemon folder and adds
+ * No-Read-Up to the child's explicit `READ_BACK` folders, breaking the child's read-fence probe (`bench.queue` refused).
+ */
+export function childExtraReadBack(childAppDirs: readonly string[], P: Pick<typeof path, 'dirname' | 'join'> = path): string[] {
+  return childAppDirs.flatMap((cad) => [P.join(cad, 'gh-app', 'sessions'), ...fenceRootReadBack(P.dirname(cad), P.join)]);
+}
+
+/**
  * Writes a file that fenced workers read in place, keeping its inode and security descriptor (lockout review of #1193): a
  * write by rename makes a new file, which a Landlock grant (by inode) does not cover and which on Windows takes the daemon
  * folder's No-Read-Up label. The new bytes go over the old ones first and the file is cut to their length after, so a

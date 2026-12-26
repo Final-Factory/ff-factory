@@ -165,6 +165,9 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w5616: slot fence, off, warn or on from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotFence: m }), { source: '/src', slotFence: m });
   assert.deepEqual(updateFlagsOf('/src', { slotFence: 'enforce' as never }), { source: '/src' });
+  // w11505: own temp folder, off, warn or on from the wire; anything else is dropped.
+  for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ownTemp: m }), { source: '/src', ownTemp: m });
+  assert.deepEqual(updateFlagsOf('/src', { ownTemp: 'enforce' as never }), { source: '/src' });
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: m }), { source: '/src', slotClaudeHome: m });
   assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: 'enforce' as never }), { source: '/src' });
   // w5616: ffu slot lease, off or on from the wire; anything else is dropped.

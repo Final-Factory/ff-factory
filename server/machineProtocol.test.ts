@@ -336,7 +336,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
 // w11194 (no bump): `saidDone?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
-const DECIDED = { protocol: 9, fingerprint: '44a2548bf63124b7' };
+// w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
+// to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '162af24956cea2d0' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -110,6 +110,11 @@
   signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER OwnTemp
+  With -Update (w11505): set daemon.json's ownTemp, as ops_worker machine_update own_temp does, every OS: each worker writes
+  temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would
+  refuse, refusing nothing; on refuses it (on Windows the worker starts under a write-restricted token); off (the default) is
+  the way back. It applies to workers started after it. Left out: the install keeps what it has.
 .PARAMETER SlotClaudeHome
   With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
   slot's own Claude Code home, every OS (docs/worker-fence.md "Per-slot Claude Code home"). warn
@@ -296,6 +301,7 @@ param(
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [ValidateSet('off', 'warn', 'on')][string]$OwnTemp,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
     [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
@@ -605,6 +611,7 @@ if ($Update) {
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($OwnTemp) { $argv += @('--own-temp', $OwnTemp) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
     if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }

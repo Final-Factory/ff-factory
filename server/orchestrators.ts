@@ -82,6 +82,7 @@ import { heldText, placeId, roomEnough, roomForWork, roomIds, roomStood, timedKi
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFallbackRules, type SmallState } from './timedAsk.ts';
 import type { LegStep, Occupant } from './timedLegPlace.ts';
+import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
 import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
 import { findLoadTestYes, findNeedsYouLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
@@ -2807,7 +2808,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   requireWork(id: string): WorkItem {
     const w = this.store.work.get(id.trim().toLowerCase());
-    if (!w) throw new Error(`no work request "${id}"; list_work shows them`);
+    if (!w) throw new Error(missingWork(this.store, id, `no work request "${id}"; list_work shows them`));
     return w;
   }
 
@@ -5031,7 +5032,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (actions.length !== 1) throw new Error('when needs exactly one action: approve, decline, or close (done or cancelled)');
     const action = actions[0];
     const when = parseCondition(input.when!, w.id);
-    if (when.kind === 'request_done' && !this.store.work.get(when.ref)) throw new Error(`no request "${when.ref}"; list_work shows them`);
+    if (when.kind === 'request_done' && !findWork(this.store, when.ref) && !unreadWork(this.store, when.ref)) throw new Error(`no request "${when.ref}"; list_work shows them`);
     const note = input.note?.trim() || undefined;
     // What it will do must be theirs to do now: the same rules as doing it at once.
     if (action === 'approve' || action === 'decline') {
@@ -5118,7 +5119,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     if (!theirTurn) throw new Error(`only ${n}, in a turn of theirs, approves a longer bench turn: a check-in or a timer is not their turn`);
     const w = this.store.work.get(input.request.trim().toLowerCase());
-    if (!w) throw new Error(`no request "${input.request}"; list_work shows them`);
+    if (!w) throw new Error(missingWork(this.store, input.request, `no request "${input.request}"; list_work shows them`));
     if (!isOpen(w)) throw new Error(`${w.id} is ${w.status}: a closed request's worker takes no timing turn`);
     if (!isFor(w, owner.userId) && !this.isOwnerRole(owner.userId)) throw new Error(`${w.id} is ${names(w.requesters)}'s request, not ${n}'s; only an owner approves bench time for another person's request`);
     const machine = input.machine?.trim().toLowerCase() ?? '';
@@ -5179,7 +5180,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     if ((chat.turnFrom ?? chat.lastFrom) !== 'human') throw new Error(`only ${n}, in a turn of theirs, clears a crash hold: a check-in or a timer is not their yes`);
     const w = this.store.work.get(input.request.trim().toLowerCase());
-    if (!w) throw new Error(`no request "${input.request}"; list_work shows them`);
+    if (!w) throw new Error(missingWork(this.store, input.request, `no request "${input.request}"; list_work shows them`));
     const machine = input.machine?.trim().toLowerCase() ?? '';
     const held = liveCrashHolds(w, machine || undefined);
     if (!held.length) throw new Error(`${w.id} has no crash hold${machine ? ` on ${machine}` : ''}; clear_crash_hold without arguments lists them`);
@@ -6231,7 +6232,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const asked = input.blockers?.length ? input.blockers : input.blocker ? [input.blocker] : [];
       if (!asked.length && !kept.length) throw new Error('block needs blocker (or blockers, for several): what it waits for (kind, ref, what; until for a time). A person it waits on is ask; capacity is queue.');
       // w5167: with each machine's disk reading, so a disk blocker over its line is refused, never recorded and cleared at once.
-      const facts = { now: now.getTime(), work: (id: string) => this.store.work.get(id.toLowerCase()), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
+      const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}), ...(this.d.machineDisk ? { disk: this.d.machineDisk } : {}) };
       for (const b of asked) {
         const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w);
         if (problem) throw new Error(problem);
@@ -6897,7 +6898,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const problem = ciHoldProblem(input);
     if (problem) throw new Error(problem);
     const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
-    if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${input.request} is not in the ledger` : ''}`);
+    if (!w) throw new Error(`request: the open request this hold serves (the one whose PRs go first, or that cancelled the runs)${input.request ? `; ${missingWork(this.store, input.request, `${input.request} is not in the ledger`)}` : ''}`);
     if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a hold is kept on an open request, and lifts when it closes`);
     const repo = input.repo!.trim();
     // A trunk-red hold (FF Factory's own) may hold beside it: it holds different runs and clears by itself.
@@ -6925,7 +6926,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!c) throw new Error(`repo: a mass merge needs a repo whose CI FF Factory knows (${['Final-Factory/ffu', 'Final-Factory/FinalFactory'].join(', ')})${input.repo ? `; not "${input.repo}"` : ''}`);
     if (!input.why?.trim()) throw new Error("why: the operator's words that called for the mass merge");
     const w = input.request ? this.store.work.get(input.request.trim().toLowerCase()) : undefined;
-    if (!w) throw new Error(`request: the open batch request whose worker merges the pull requests${input.request ? `; ${input.request} is not in the ledger` : ''}`);
+    if (!w) throw new Error(`request: the open batch request whose worker merges the pull requests${input.request ? `; ${missingWork(this.store, input.request, `${input.request} is not in the ledger`)}` : ''}`);
     if (workClosed(w)) throw new Error(`${w.id} is ${w.status}: a mass merge is kept on the open batch request, and ends when it closes`);
     const same = all.find(({ h }) => !h.cleared && h.kind !== 'trunk-red' && h.repo.toLowerCase() === c.repo.toLowerCase());
     if (same) throw new Error(`${same.h.id} already holds PR CI on ${same.h.repo} (${holdWaitsFor(same.h)}): lift it first (lift "${same.h.id}"), then start the mass merge`);
@@ -8012,7 +8013,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** Whether a gate may still be open: judged here only where the facts are at hand; the rest waits for the blocker watch. */
   private gateOpen(g: WorkBlocker): boolean {
     if (!['request', 'time', 'machine', 'lock'].includes(g.kind)) return true;
-    const f: BlockerFacts = { now: this.now().getTime(), work: (id) => this.store.work.get(id.toLowerCase()), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
+    const f: BlockerFacts = { now: this.now().getTime(), work: (id) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     return blockerVerdict(g, f).state !== 'clear';
   }
 
@@ -9150,7 +9151,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     if (!asked.length) throw new Error('name what it waits for: requests (ids), reports (ids of requests whose worker must report first), prs (owner/repo#123 or a github.com link), deploys ("portal" or a machine id) and/or disk (true: free disk space on your machine). A person is waiting_on_person; a time is wake_me');
     asked[0] = { ...asked[0], what: clip(what, 200) };
-    const facts = { now: now.getTime(), work: (id: string) => this.store.work.get(id.toLowerCase()), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
+    const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     for (const b of asked) {
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));
       if (problem) throw new Error(problem);
@@ -9207,7 +9208,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const ref = a.ref.trim().toLowerCase();
     // w2446: never a wait on a request already closed (blocked_on refuses one too, blockerProblem): it cleared at once and the
     // next report, quoting the same text (a bench error naming w1995), recorded it again, a false unblock each time
-    const t = this.store.work.get(ref);
+    const t = findWork(this.store, ref);
     if (!w || (w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length || !t || !isOpen(t) || ref === w.id) return false;
     const gate = this.makeGate(
       { kind: 'request', ref, ...(a.onReport ? { on: 'report' as const } : {}), what: a.onReport ? `${ref}'s worker reporting` : `${ref} finishing` },
@@ -9235,7 +9236,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   private reportedAlready(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on'>, w: WorkItem, waiter?: SessionInfo): string | undefined {
     if (b.kind !== 'request' || b.on !== 'report' || !b.ref) return undefined;
-    const t = followMerged(b.ref.trim().toLowerCase(), (id) => this.store.work.get(id.toLowerCase()));
+    const t = followMerged(b.ref.trim().toLowerCase(), (id) => findWork(this.store, id));
     if (!t || t.pair || workClosed(t)) return undefined;
     // Since the waiter last stopped (its previous turn's report) or its last gate went: what came before it has had.
     const last = waiter ?? newestFirst(w).map((sid) => this.store.sessions.get(sid)).find(Boolean);
@@ -9260,7 +9261,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   resumeClosedWait(id: string, sessionId: string, a: { ref: string; handedUp: boolean; line: string; key: string }): boolean {
     const w = this.store.work.get(id.toLowerCase());
-    const t = followMerged(a.ref.trim().toLowerCase(), (x) => this.store.work.get(x.toLowerCase()));
+    const t = followMerged(a.ref.trim().toLowerCase(), (x) => findWork(this.store, x));
     if (!w || (w.status !== 'active' && w.status !== 'stalled') || gatesOf(w).length || !t || !workClosed(t) || t.id === w.id) return false;
     const told = `${sessionId}>${t.id}`;
     if (w.closedWaitsTold?.includes(told)) return false;
@@ -10815,7 +10816,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const id of ids) {
       const w = this.store.work.get(id);
       if (!w) {
-        refused.push(`${id}: there is no such request`);
+        refused.push(missingWork(this.store, id, `${id}: there is no such request`));
         continue;
       }
       if (!(isOpen(w) || w.status === 'stalled')) continue;
@@ -10940,7 +10941,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const { id, by } of supersededIn(text)) {
       const w = this.store.work.get(id);
       if (!w || !(isOpen(w) || w.status === 'stalled')) {
-        if (!w) this.tellWorker(s, `[ledger] SUPERSEDED: ${id}: there is no such request.`);
+        if (!w) this.tellWorker(s, `[ledger] SUPERSEDED: ${missingWork(this.store, id, `${id}: there is no such request`)}.`);
         continue;
       }
       if (new RegExp(`^\\W*${id}\\b`, 'i').test(by)) {

@@ -2,7 +2,7 @@
 // #1314 merges", recorded by their orchestrator in a turn of theirs with their own words, and carried out by the server
 // when the fact is met (server/blockerWatch.ts reads the pull requests; Orchestrators.carryOutConditional acts).
 // Conditions are checked facts only: a pull request merged, a pull request closed, a request closed as done.
-import { prRefOf } from './blockers.ts';
+import { prRefOf, unreadOf } from './blockers.ts';
 import { REPLY_MARK, SENT_MARK } from './replies.ts';
 import type { ConditionalDecision, WorkItem } from './types.ts';
 
@@ -93,6 +93,8 @@ export interface ConditionalFacts {
   work: (id: string) => WorkItem | undefined;
   /** undefined: not read (yet), or it could not be read. */
   pr: (ref: string) => ConditionalPr | undefined;
+  /** w11534: why a request `work` does not give may still exist (BlockerFacts.unread). */
+  unread?: (id: string) => string | undefined;
 }
 
 /**
@@ -107,6 +109,9 @@ export function conditionalVerdict(d: ConditionalDecision, f: ConditionalFacts):
     let t = f.work(d.when.ref);
     for (let i = 0; i < 5 && t?.status === 'merged' && t.mergedInto; i++) t = f.work(t.mergedInto);
     const name = t && t.id !== d.when.ref ? `${d.when.ref} (merged into ${t.id})` : d.when.ref;
+    // w11534: never dropped or run on a ledger that could not be read, not even at its expiry: the fact may be met.
+    const unread = t ? undefined : unreadOf(d.when.ref, f);
+    if (unread) return { state: 'wait', why: `${d.when.ref}: ${unread}` };
     if (!t) return { state: 'drop', why: `${d.when.ref} is not in the ledger` };
     if (t.status === 'done') return { state: 'run', why: `${name} closed as done` };
     if (t.status === 'rejected' || t.status === 'cancelled') return { state: 'drop', why: `${name} was ${t.status === 'rejected' ? 'declined' : 'cancelled'}, not done` };

@@ -9,6 +9,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
+import type { PeerLedger } from './peerLedger.ts';
 import type { AppSettings, DelegationRequest, Machine, Sandbox, ServerEvent, SessionInfo, StandingAgent, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { LEGACY_FRANTIC, WORK_OPEN } from '../shared/types.ts';
 import { meterStates, type MeterStates } from './meterStates.ts';
@@ -302,6 +303,8 @@ export class Store {
   private stateSaves = 0;
   /** The work ledger (docs/orchestrators.md), kept in its own file, data/work.json. */
   readonly work: Map<string, WorkItem>;
+  /** w11534: the other half of a split ledger (the hub's and the Final Factory cell's, H4); look requests up with findWork. */
+  peer?: PeerLedger;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
