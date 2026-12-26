@@ -894,6 +894,32 @@ Checked by:
   worker's before-and-after list is the evidence that no worker was touched (the 2026-10-05 measurement in
   [restart.md](restart.md) is the precedent: the PIDs of all five agent processes unchanged, no gap in the transcripts).
 
+## Starting a project's stopped portal (w11544)
+
+`ops_worker` `cell_start` (`cell`: the project's id; `memory_max` optional; `text`: the person's words) starts a project's own
+portal that is down, for example one the watchdog has stopped trying to start. It is gated like the restart above, but narrower:
+
+1. The portal checks that the caller is Lothsahn's or Ben's own orchestrator in a turn they started. A quote of an
+   earlier message does not pass, unlike for a deploy or a restart; a 👍 passes only on a sentence that offers to start that
+   project's portal now. It also checks that this server runs the project, and that a cap is at least 256M. Then it leaves
+   `data/ops-cell-start.grant`: who, until when (15 minutes), which cell, and the cap if one was named.
+2. The worker runs `fffctl cell start <id>`, with no option. `fff-ops-priv` removes the grant before anything runs, refuses one
+   for another cell, and asks `fff-cell start <id> --check` whether the cell can start. The worker's unit cannot write `/etc`,
+   so it leaves a `start` request in `data/cell-requests`, and root's `fff-cell-apply.service` checks again and starts it.
+3. The worker reads `fffctl cell status <id>` every 2 minutes for 12 minutes (cap, memory now and peak, since when it runs,
+   restarts, how the last start went) and reports.
+
+The cap is the one asked for (refused when the server cannot spare it, warned about when the data needs more), else the
+recorded one raised to what the data needs and cut to what the server can spare. A start that fails puts the cap and the
+unit's enabling back, unless the cell's process still runs (up but not answering): then both stay as started. `ops_worker` `interrupt` or `stop` removes a grant that was not used yet.
+
+It never makes, repairs, wipes, moves or rolls back a cell, and never restarts a running one. There is no new sudoers entry or
+unit. The request folder is the portal account's own, as it is for `create` and `archive`: the grant binds the ops worker, not
+the portal itself, which could already ask root for more than a start there.
+
+Tests: `server/opsWorker.test.ts` ("w11544"), `deploy/vm/test/fff-ops.test.sh` (the grant), `deploy/vm/test/fff-cell-start.test.sh`
+(what a start changes and refuses), `deploy/vm/test/ci-vm-e2e.sh` (a real start in a guest, from the worker's sandbox).
+
 ## After a verified deploy (w887)
 
 Lothsahn, 2026-10-10: "Update FFFactory so that after updating the portal and validating, it automatically updated all the

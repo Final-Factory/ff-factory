@@ -170,6 +170,8 @@ export interface PoolOptions {
   warm?: readonly string[];
   /** The trim itself (tests put a hung or failing one here). */
   trimmer?: typeof trimLibraryCaches;
+  /** w11563: why the sandbox may hold work of a worker this portal does not know: its caches are not trimmed, nor its editor restarted. */
+  keptFor?(id: string): string | undefined;
   /**
    * What else leaves with the Library trim when a sandbox is released (w913): the build and capture output its last worker made
    * (server/installLeftovers.ts RELEASE_SETTINGS). Runs in the same 'cleanup' state, under the same timeout, only while no agent
@@ -1328,7 +1330,7 @@ export class SandboxPool {
         res = await Promise.race([
           (async () => {
             // A warm sandbox keeps its caches (w1668); its LFS dedup and build-output sweep still run.
-            let t: TrimResult = this.o.warm?.includes(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
+            let t: TrimResult = this.o.warm?.includes(id) || this.o.keptFor?.(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
             if (t.skipped || t.stopped || ac.signal.aborted) return t;
             // The LFS files a branch switch or merge smudged into full copies since, shared again (w1576); a clean worktree only.
             if (!projectOpen(r.path)) t = { ...t, lfs: await lfsDedup(this.d.git, r.path, ac.signal) };
@@ -2130,7 +2132,7 @@ export class SandboxPool {
       // A new editor process (started here, restarted by its watch, or already running when adopted).
       if (pid && pid !== prev.pid && s?.belowNormal) this.d.lowerPriority?.(pid);
       // The watch restarts a hung or crashed editor (within its budget) and reports through onEvent.
-      const verdict = await ed.watch?.tick();
+      const verdict = this.o.keptFor?.(r.id) ? undefined : await ed.watch?.tick();
       if (verdict === 'gave-up') {
         this.unityState.set(r.id, { ...(this.unityState.get(r.id) ?? { state: 'stopped' }), state: pid ? 'running' : 'crashed', detail: 'automatic restarts stopped; see the log' });
         dirty = true;

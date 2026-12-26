@@ -344,10 +344,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older daemon ignores it and judges them as before; an older portal omits it, and this daemon then takes each worker it names as known.
 // w11545 (no bump): `removed?` on `welcome` (portal to daemon, optional). An older daemon ignores it and stops every agent the welcome
 // does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
-// w11563 (no bump): `placed?` on `welcome` (portal to daemon) and `kept?` on a sandbox (daemon to portal), both optional. An older
-// daemon ignores `placed`; an older portal omits it, and the daemon then goes by its own record of who was in a sandbox. An older portal
-// ignores `kept` and may still choose the sandbox: the daemon refuses the start, the switch, the save and the delete itself.
-const DECIDED = { protocol: 9, fingerprint: '99f8300493dac213' };
+// w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
+// drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
+const DECIDED = { protocol: 9, fingerprint: 'ea66a728ff0df4ff' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

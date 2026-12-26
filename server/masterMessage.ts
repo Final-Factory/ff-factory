@@ -33,6 +33,7 @@ import {
   type PersonWordsProof,
 } from '../shared/masterMessage.ts';
 import { readJsonDurable } from './durable.ts';
+import { KeptSends, mayHaveArrived, whyNot, type Attempt } from './keptSends.ts';
 import { saveJsonSoon } from './writeLane.ts';
 
 const HOUR_MS = 3_600_000;
@@ -41,6 +42,8 @@ const CELL_PENDING_EXPIRE_MS = MASTER_WAIT_MS + 60_000;
 
 export const MASTER_OUTBOX_FILE = 'master-outbox.json';
 export const MASTER_INBOX_FILE = 'master-inbox.json';
+/** w11553: the master's replies a cell has not taken yet. */
+export const KEPT_MASTER_REPLIES_FILE = 'master-replies-kept.json';
 
 /** w10807: Sign harness-verified human-turn `personWords` with the shared 64-hex-digit hub-cell secret. */
 export function signPersonWordsProof(
@@ -367,11 +370,24 @@ export class MasterInbox {
   private readonly harnessLocal = new Map<string, number>();
   private readonly seen = new Map<string, number>();
   private readonly active = new Map<string, PendingMasterPoll>();
+  private readonly keptReplies: KeptSends<{ projectId: string; body: MasterReplyBody }>;
   private readonly d: MasterInboxDeps;
   private readonly file?: string;
 
   constructor(d: MasterInboxDeps) {
     this.d = d;
+    this.keptReplies = new KeptSends({
+      dataDir: d.dataDir,
+      file: KEPT_MASTER_REPLIES_FILE,
+      // The cell tells its sender by itself when no reply came in CELL_PENDING_EXPIRE_MS, and ignores a later one.
+      keepMs: CELL_PENDING_EXPIRE_MS,
+      attempt: (k) => this.tryReply(k.data),
+      onSent: () => {},
+      onGivenUp: () => {},
+      now: d.now,
+      later: d.later,
+      log: d.log,
+    });
     this.file = d.dataDir ? path.join(d.dataDir, MASTER_INBOX_FILE) : undefined;
     if (this.file) {
       const saved = readJsonDurable<PersistedInboxState>(this.file, { generations: 0 });
@@ -431,13 +447,7 @@ export class MasterInbox {
     if (now - msg.at > MASTER_MSG_MAX_AGE_MS) return;
 
     const person = msg.person.toLowerCase();
-    const replyCell = async (body: MasterReplyBody) => {
-      try {
-        await this.d.callCell(projectId, '/internal/master-reply', body);
-      } catch (e) {
-        this.d.log?.(`w10694: failed to send master-reply ${msg.id} to ${projectId}: ${(e as Error).message}`);
-      }
-    };
+    const replyCell = async (body: MasterReplyBody) => this.replyToCell(projectId, body);
 
     // Strict same-user grant isolation: person must hold a grant to THIS cell AND hold the portal grant at the hub.
     const tabs = this.d.tabs(msg.person);
@@ -591,19 +601,35 @@ export class MasterInbox {
     return `sent to ${a.displayName}'s All projects (master) orchestrator as ${id}. Its reply comes back as a [master reply ${id}] line once it finishes its turn.`;
   }
 
+  /** w11553: a reply its cell does not take (down, restarting) is kept and tried again, never dropped unsaid. */
+  private replyToCell(projectId: string, body: MasterReplyBody): void {
+    const data = { projectId, body };
+    void this.tryReply(data).then((r) => {
+      if (r.ok) return;
+      if (r.final) this.d.log?.(`w11553: master-reply ${body.id} not taken by ${projectId}: ${r.why}`);
+      else this.keptReplies.keep({ id: `${body.id}#${crypto.randomBytes(3).toString('hex')}`, sender: projectId, since: this.now(), why: r.why, data });
+    });
+  }
+
+  private async tryReply(m: { projectId: string; body: MasterReplyBody }): Promise<Attempt> {
+    try {
+      const r = await this.d.callCell(m.projectId, '/internal/master-reply', m.body);
+      // A 4xx is the cell's own answer about this reply (not its sender's): trying again changes nothing.
+      return r.status === 200 ? { ok: true } : { ok: false, why: whyNot(r, 'message_master'), final: !mayHaveArrived(r.status) };
+    } catch (e) {
+      return { ok: false, why: (e as Error).message };
+    }
+  }
+
   private deliver(entry: PendingMasterPoll, res: { text?: string; problem?: string; followUp?: boolean }): void {
     if (entry.kind === 'cell' && entry.projectId) {
-      void this.d
-        .callCell(entry.projectId, '/internal/master-reply', {
-          id: entry.id,
-          person: entry.person,
-          ...(res.text !== undefined ? { text: res.text } : {}),
-          ...(res.problem !== undefined ? { problem: res.problem } : {}),
-          ...(res.followUp ? { followUp: true } : {}),
-        })
-        .catch((e: Error) => {
-          this.d.log?.(`w10694: failed to send master-reply ${entry.id} to ${entry.projectId}: ${e.message}`);
-        });
+      this.replyToCell(entry.projectId, {
+        id: entry.id,
+        person: entry.person,
+        ...(res.text !== undefined ? { text: res.text } : {}),
+        ...(res.problem !== undefined ? { problem: res.problem } : {}),
+        ...(res.followUp ? { followUp: true } : {}),
+      });
     } else if (entry.kind === 'local' && entry.senderSession) {
       this.d.sendLocal?.(
         entry.senderSession,

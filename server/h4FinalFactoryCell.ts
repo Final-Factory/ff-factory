@@ -6,14 +6,19 @@
 //       Dry run (default): reads only, writes nothing, prints Markdown report + counts to stdout.
 //   node server/h4FinalFactoryCell.ts <hubRoot> <ffCellRoot> --apply [--on-copy] [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 //       Backs up hub files, splits data, verifies every before/after count + byte-for-byte vault equality.
-//   node server/h4FinalFactoryCell.ts --join <hubRoot> <ffCellRoot>
-//       Symmetric undo: merges post-cutover work, state, transcripts, timers, wakes, spend, reports, vault, and
-//       FF-only files back into <hubRoot>, turns off hub.finalFactoryCell, and removes final-factory from projects.json.
+//   node server/h4FinalFactoryCell.ts --join <hubRoot> <ffCellRoot> [--on-copy] [--snapshot DIR]
+//       The way back (server/h4Join.ts, w11547): joins what both sides wrote since the split into <hubRoot>. Prints counts,
+//       the ids that got a new number and what it could not decide; refuses, changing nothing, when it cannot join safely.
+//   node server/h4FinalFactoryCell.ts --join-undo <hubRoot> --snapshot DIR
+//       After fff-migrate-h4 put the hub's config/ and data/ back from DIR: takes back what the join run with that
+//       --snapshot wrote outside those two. Does nothing when there was no such join.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { namesPortal } from '../shared/portalWork.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
+import { ownCellPaths } from './configMigration.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -22,7 +27,7 @@ import { W8945_REPORT } from './w8945PortalLedger.ts';
 export const H4_REPORT = 'h4-final-factory-cell.md';
 
 /** FF-only data files copied from hub/data to ffCell/data (retained in hub backup). */
-const FF_ONLY_DATA_FILES = [
+export const FF_ONLY_DATA_FILES = [
   'intake.json',
   'max.json',
   'bug-threads.json',
@@ -83,7 +88,7 @@ export interface H4PlanResult {
   problems: string[];
 }
 
-interface VaultEntryRaw {
+export interface VaultEntryRaw {
   id: string;
   name?: string;
   kind: string;
@@ -97,17 +102,17 @@ interface VaultEntryRaw {
   [k: string]: unknown;
 }
 
-interface VaultFileRaw {
+export interface VaultFileRaw {
   version: number;
   entries: VaultEntryRaw[];
 }
 
-interface StateRecord {
+export interface StateRecord {
   id: string;
   [k: string]: unknown;
 }
 
-interface StateFileRaw {
+export interface StateFileRaw {
   sandboxes?: StateRecord[];
   sessions?: StateRecord[];
   orchestratorId?: string;
@@ -170,7 +175,7 @@ function copyIfExists(src: string, dst: string): boolean {
   return true;
 }
 
-function listFiles(dir: string, ext?: string): string[] {
+export function listFiles(dir: string, ext?: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
@@ -179,13 +184,31 @@ function listFiles(dir: string, ext?: string): string[] {
     .sort();
 }
 
-function listDirs(dir: string): string[] {
+export function listDirs(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
     .filter((e) => e.isDirectory())
     .map((e) => e.name)
     .sort();
+}
+
+/** What decides a report's side, as server/reports.ts writes it to reports/r<N>/report.json. */
+export interface ReportFileRaw {
+  id?: string;
+  workId?: string;
+  workTitle?: string;
+  createdAt?: string;
+  history?: { n: number; at: string }[];
+}
+
+export const readReportFile = (reportDir: string) => readJson<ReportFileRaw>(path.join(reportDir, 'report.json'));
+
+/** A report goes with its request; when the ledger no longer keeps that one (server/work.ts pruneIds), its title decides. */
+export function reportSide(f: ReportFileRaw | undefined, hubWorkIds: ReadonlySet<string>, ffWorkIds: ReadonlySet<string>): 'hub' | 'ff' {
+  if (f?.workId && hubWorkIds.has(f.workId)) return 'hub';
+  if (!f?.workId || ffWorkIds.has(f.workId)) return 'ff';
+  return namesPortal(f.workTitle ?? '') ? 'hub' : 'ff';
 }
 
 /** Deterministic session ownership rule (r441 PR 7 table). */
@@ -326,7 +349,7 @@ export function h4CountsProblem(
   return problems;
 }
 
-function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
+export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
   const hubData = path.join(hubRoot, 'data');
   const workRaw = readJson<WorkFileRaw>(path.join(hubData, 'work.json')) ?? { seq: 0, items: [] };
   const items = Array.isArray(workRaw.items) ? workRaw.items : [];
@@ -430,14 +453,13 @@ function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
     else ffWakes[sid] = w;
   }
 
-  // Reports partition by workId in meta.json
+  // Reports go with their request
   const reportsDir = path.join(hubData, 'reports');
   const hubReportIds: string[] = [];
   const ffReportIds: string[] = [];
   for (const rId of listDirs(reportsDir)) {
     if (!/^r\d+$/.test(rId)) continue;
-    const meta = readJson<{ request?: string }>(path.join(reportsDir, rId, 'meta.json'));
-    if (meta?.request && hubWorkIds.has(meta.request)) hubReportIds.push(rId);
+    if (reportSide(readReportFile(path.join(reportsDir, rId)), hubWorkIds, ffWorkIds) === 'hub') hubReportIds.push(rId);
     else ffReportIds.push(rId);
   }
 
@@ -563,6 +585,25 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
   };
 }
 
+/** Which side keeps which spend record; a shared session's is on both. */
+export function splitSpend(spendRaw: Record<string, any>, hubWorkIds: ReadonlySet<string>, sessionOwners: ReadonlyMap<string, Side>) {
+  const side = { hub: { requests: {}, sessions: {} }, ff: { requests: {}, sessions: {} } } as Record<'hub' | 'ff', Record<'requests' | 'sessions', Record<string, unknown>>>;
+  for (const [k, v] of Object.entries(spendRaw.requests ?? {})) side[k === '_ops' || hubWorkIds.has(k) ? 'hub' : 'ff'].requests[k] = v;
+  for (const [sid, v] of Object.entries(spendRaw.sessions ?? {})) {
+    const owner = sessionOwners.get(sid) ?? 'ff';
+    if (owner !== 'ff') side.hub.sessions[sid] = v;
+    if (owner !== 'hub') side.ff.sessions[sid] = v;
+  }
+  return { hub: { ...spendRaw, ...side.hub }, ff: { ...spendRaw, ...side.ff } };
+}
+
+/** The hub's config after the split; the join takes the same change back out. */
+export const splitHubConfig = (cfg: Record<string, any>): Record<string, any> => ({
+  ...cfg,
+  hub: { ...(cfg.hub ?? {}), finalFactoryCell: true, forwardLegacyFinalFactory: true, forwardUnboundMcp: true },
+  providers: cfg.providers ? { ...cfg.providers, ffbox: { ...(cfg.providers.ffbox ?? {}), enabled: false } } : undefined,
+});
+
 /** Apply H4 split: backs up hub files first, splits data into hub + ffCell, updates configs & projects.json, verifies all invariants. */
 export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Options = {}): H4PlanResult {
   const agyOwner: AgyOwner = opts.agyOwner ?? 'hub';
@@ -682,21 +723,9 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
 
   // 10. Split spend.json & spend-days.json
   if (split.spendRaw) {
-    const hubReq: Record<string, unknown> = {};
-    const ffReq: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(split.spendRaw.requests ?? {})) {
-      if (k === '_ops' || split.hubWorkIds.has(k)) hubReq[k] = v;
-      else ffReq[k] = v;
-    }
-    const hubSpSess: Record<string, unknown> = {};
-    const ffSpSess: Record<string, unknown> = {};
-    for (const [sid, v] of Object.entries(split.spendRaw.sessions ?? {})) {
-      const owner = split.sessionOwners.get(sid) ?? 'ff';
-      if (owner === 'hub' || owner === 'both') hubSpSess[sid] = v;
-      if (owner === 'ff' || owner === 'both') ffSpSess[sid] = v;
-    }
-    writeJson(path.join(hubData, 'spend.json'), { ...split.spendRaw, requests: hubReq, sessions: hubSpSess });
-    writeJson(path.join(ffData, 'spend.json'), { ...split.spendRaw, requests: ffReq, sessions: ffSpSess });
+    const { hub, ff } = splitSpend(split.spendRaw, split.hubWorkIds, split.sessionOwners);
+    writeJson(path.join(hubData, 'spend.json'), hub);
+    writeJson(path.join(ffData, 'spend.json'), ff);
   }
   copyIfExists(path.join(hubData, 'spend-days.json'), path.join(ffData, 'spend-days.json'));
 
@@ -705,7 +734,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   if (hubCfg) {
     const publicUrl = opts.publicUrl ?? (typeof hubCfg.publicUrl === 'string' && hubCfg.publicUrl ? `${hubCfg.publicUrl.replace(/\/+$/, '')}/p/${HUB_PROJECT}` : `http://127.0.0.1:${port}/p/${HUB_PROJECT}`);
     const ffCfg = {
-      ...hubCfg,
+      ...ownCellPaths(hubCfg, ffCellRoot).out,
       port,
       host: '127.0.0.1',
       trustProxy: false,
@@ -724,17 +753,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     delete (ffCfg as Record<string, unknown>).hub;
     writeJson(path.join(ffConfigDir, 'config.json'), ffCfg);
 
-    const nextHubCfg = {
-      ...hubCfg,
-      hub: {
-        ...(hubCfg.hub ?? {}),
-        finalFactoryCell: true,
-        forwardLegacyFinalFactory: true,
-        forwardUnboundMcp: true,
-      },
-      providers: hubCfg.providers ? { ...hubCfg.providers, ffbox: { ...(hubCfg.providers.ffbox ?? {}), enabled: false } } : undefined,
-    };
-    writeJson(path.join(hubConfigDir, 'config.json'), nextHubCfg);
+    writeJson(path.join(hubConfigDir, 'config.json'), splitHubConfig(hubCfg));
   }
 
   const projRaw = readJson<{ projects?: Record<string, unknown>[] }>(path.join(hubData, 'projects.json')) ?? { projects: [] };
@@ -793,116 +812,6 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   return result;
 }
 
-/** Symmetric rollback (`--join`): merges hub + ffCell back into hub with zero data loss. */
-export function joinH4Cell(hubRoot: string, ffCellRoot: string): { mergedWork: number; mergedSessions: number; mergedVault: number; mergedReports: number } {
-  const hubData = path.join(hubRoot, 'data');
-  const ffData = path.join(ffCellRoot, 'data');
-
-  // 1. Merge work.json (preserve max seq, union items by id, newest updatedAt wins on tie)
-  const hubWork = readJson<WorkFileRaw>(path.join(hubData, 'work.json')) ?? { seq: 0, items: [] };
-  const ffWork = readJson<WorkFileRaw>(path.join(ffData, 'work.json')) ?? { seq: 0, items: [] };
-  const workById = new Map<string, WorkItem>();
-  for (const w of [...(hubWork.items ?? []), ...(ffWork.items ?? [])]) {
-    const prev = workById.get(w.id);
-    if (!prev || String(w.updatedAt ?? '') >= String(prev.updatedAt ?? '')) workById.set(w.id, w);
-  }
-  writeJson(path.join(hubData, 'work.json'), { seq: Math.max(hubWork.seq ?? 0, ffWork.seq ?? 0), items: [...workById.values()] });
-
-  // 2. Merge state.json (arrays of records keyed by id, matching server/store.ts Persisted)
-  const hubState = readJson<StateFileRaw>(path.join(hubData, 'state.json')) ?? {};
-  const ffState = readJson<StateFileRaw>(path.join(ffData, 'state.json')) ?? {};
-  const mergeById = (base: readonly StateRecord[], override: readonly StateRecord[]): StateRecord[] => {
-    const byId = new Map<string, StateRecord>();
-    for (const item of base) byId.set(item.id, item);
-    for (const item of override) {
-      const prev = byId.get(item.id);
-      if (!prev || String(item.lastActivityAt ?? '') >= String(prev.lastActivityAt ?? '')) byId.set(item.id, item);
-    }
-    return [...byId.values()];
-  };
-  const mergedSessions = mergeById(asIdList(ffState.sessions), asIdList(hubState.sessions));
-  const mergedDelegations = mergeById(asIdList(ffState.delegations), asIdList(hubState.delegations));
-  const mergedMachines = asIdList(hubState.machines).length ? asIdList(hubState.machines) : asIdList(ffState.machines);
-  writeJson(path.join(hubData, 'state.json'), {
-    ...hubState,
-    sandboxes: asIdList(ffState.sandboxes).length ? asIdList(ffState.sandboxes) : asIdList(hubState.sandboxes),
-    sessions: mergedSessions,
-    orchestratorId: ffState.orchestratorId ?? hubState.orchestratorId,
-    standingAgents: asIdList(ffState.standingAgents).length ? asIdList(ffState.standingAgents) : asIdList(hubState.standingAgents),
-    delegations: mergedDelegations,
-    machines: mergedMachines,
-    settings: { ...(ffState.settings ?? {}), ...(hubState.settings ?? {}), heartbeatMinutes: ffState.settings?.heartbeatMinutes ?? hubState.settings?.heartbeatMinutes },
-  });
-
-  // 3. Merge vault.json (byte-for-byte union by id)
-  const hubVault = readJson<VaultFileRaw>(path.join(hubData, 'vault.json')) ?? { version: 1, entries: [] };
-  const ffVault = readJson<VaultFileRaw>(path.join(ffData, 'vault.json')) ?? { version: 1, entries: [] };
-  const vaultById = new Map<string, VaultEntryRaw>();
-  for (const e of [...(ffVault.entries ?? []), ...(hubVault.entries ?? [])]) vaultById.set(e.id, e);
-  writeJson(path.join(hubData, 'vault.json'), { version: hubVault.version ?? 1, entries: [...vaultById.values()] });
-
-  // 4. Merge timers.json & wakes.json
-  const hubTimers = readJson<{ timers?: { id?: string }[] }>(path.join(hubData, 'timers.json'));
-  const ffTimers = readJson<{ timers?: { id?: string }[] }>(path.join(ffData, 'timers.json'));
-  if (hubTimers || ffTimers) {
-    const seen = new Set<string>();
-    const all: unknown[] = [];
-    for (const t of [...(hubTimers?.timers ?? []), ...(ffTimers?.timers ?? [])]) {
-      const key = typeof t?.id === 'string' ? t.id : JSON.stringify(t);
-      if (!seen.has(key)) {
-        seen.add(key);
-        all.push(t);
-      }
-    }
-    writeJson(path.join(hubData, 'timers.json'), { ...(hubTimers ?? ffTimers), timers: all });
-  }
-  const hubWakes = readJson<Record<string, unknown>>(path.join(hubData, 'wakes.json')) ?? {};
-  const ffWakes = readJson<Record<string, unknown>>(path.join(ffData, 'wakes.json')) ?? {};
-  if (fs.existsSync(path.join(hubData, 'wakes.json')) || fs.existsSync(path.join(ffData, 'wakes.json'))) {
-    writeJson(path.join(hubData, 'wakes.json'), { ...ffWakes, ...hubWakes });
-  }
-
-  // 5. Merge transcripts, meters, transcript-seals, reports, spend, FF-only files
-  for (const sub of ['transcripts', 'meters', 'transcript-seals']) {
-    const src = path.join(ffData, sub);
-    if (!fs.existsSync(src)) continue;
-    for (const f of listFiles(src)) {
-      const dst = path.join(hubData, sub, f);
-      if (!fs.existsSync(dst)) copyIfExists(path.join(src, f), dst);
-    }
-  }
-  let mergedReports = listDirs(path.join(hubData, 'reports')).filter((d) => /^r\d+$/.test(d)).length;
-  for (const rId of listDirs(path.join(ffData, 'reports'))) {
-    if (!/^r\d+$/.test(rId)) continue;
-    const dst = path.join(hubData, 'reports', rId);
-    if (!fs.existsSync(dst)) {
-      copyIfExists(path.join(ffData, 'reports', rId), dst);
-      mergedReports++;
-    }
-  }
-  for (const f of FF_ONLY_DATA_FILES) copyIfExists(path.join(ffData, f), path.join(hubData, f));
-
-  // 6. Remove final-factory from projects.json, turn off hub.finalFactoryCell, remove H4 marker
-  const projRaw = readJson<{ projects?: Record<string, unknown>[] }>(path.join(hubData, 'projects.json'));
-  if (projRaw && Array.isArray(projRaw.projects)) {
-    writeJson(path.join(hubData, 'projects.json'), { ...projRaw, projects: projRaw.projects.filter((p) => p?.id !== HUB_PROJECT) });
-  }
-  const hubCfg = readJson<Record<string, any>>(path.join(hubRoot, 'config', 'config.json'));
-  if (hubCfg?.hub) {
-    hubCfg.hub.finalFactoryCell = false;
-    hubCfg.hub.forwardLegacyFinalFactory = false;
-    writeJson(path.join(hubRoot, 'config', 'config.json'), hubCfg);
-  }
-  fs.rmSync(path.join(hubData, H4_REPORT), { force: true });
-
-  return {
-    mergedWork: workById.size,
-    mergedSessions: mergedSessions.length,
-    mergedVault: vaultById.size,
-    mergedReports,
-  };
-}
-
 export function formatH4Report(r: H4PlanResult): string {
   const row = (name: string, b: number | string, h: number | string, f: number | string) => `| ${name} | ${b} | ${h} | ${f} |`;
   return [
@@ -932,10 +841,12 @@ export function formatH4Report(r: H4PlanResult): string {
   ].join('\n');
 }
 
-function main(argv: string[]) {
+async function main(argv: string[]) {
   let join = false;
+  let joinUndo = false;
   let apply = false;
   let onCopy = false;
+  let snapshot: string | undefined;
   let port: number | undefined;
   let publicUrl: string | undefined;
   let agyOwner: AgyOwner = 'hub';
@@ -944,8 +855,10 @@ function main(argv: string[]) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--join') join = true;
+    else if (a === '--join-undo') joinUndo = true;
     else if (a === '--apply') apply = true;
     else if (a === '--on-copy') onCopy = true;
+    else if (a === '--snapshot') snapshot = argv[++i];
     else if (a === '--port') port = Number(argv[++i]);
     else if (a === '--public-url') publicUrl = argv[++i];
     else if (a === '--agy-owner') {
@@ -955,13 +868,20 @@ function main(argv: string[]) {
     } else if (a.startsWith('-')) throw new Error(`unknown option ${a}`);
     else pos.push(a);
   }
-  if (pos.length !== 2) {
-    console.error('Usage: node server/h4FinalFactoryCell.ts [--join | --apply [--on-copy]] <hubRoot> <ffCellRoot> [--port N] [--public-url URL] [--agy-owner hub|final-factory]');
+  if (joinUndo && snapshot && pos.length === 1 && !join && !apply) {
+    const { undoH4Join } = await import('./h4Join.ts');
+    console.log(JSON.stringify({ ok: true, action: 'join-undo', undone: undoH4Join(path.resolve(pos[0]), snapshot) }));
+    return;
+  }
+  if (joinUndo || pos.length !== 2) {
+    console.error('Usage: node server/h4FinalFactoryCell.ts [--join [--on-copy] [--snapshot DIR] | --apply [--on-copy]] <hubRoot> <ffCellRoot> [--port N] [--public-url URL] [--agy-owner hub|final-factory] | --join-undo <hubRoot> --snapshot DIR');
     process.exit(2);
   }
   const [hubRoot, ffCellRoot] = pos.map((p) => path.resolve(p));
   if (join) {
-    const res = joinH4Cell(hubRoot, ffCellRoot);
+    // Not at the top: h4Join.ts imports this file.
+    const { joinH4Cell } = await import('./h4Join.ts');
+    const res = joinH4Cell(hubRoot, ffCellRoot, { onCopy, snapshot });
     console.log(JSON.stringify({ ok: true, action: 'join', ...res }, null, 2));
     return;
   }
@@ -972,7 +892,7 @@ function main(argv: string[]) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
   try {
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (e) {
     console.error(`h4FinalFactoryCell: ${(e as Error).message}`);
     process.exit(1);

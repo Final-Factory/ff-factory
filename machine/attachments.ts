@@ -63,9 +63,10 @@ export async function fetchAttachment(portalUrl: string, token: string, ref: Att
         if (!res.body) throw new Error('the portal sent no body');
         // 200: the whole file again (the portal ignored the range), so start over.
         const append = res.status === 206 && have > 0;
+        const to = await openPart(part, append); // before the body flows: a listener starts it
         const counted = Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>);
         counted.on('data', poke);
-        await pipeline(counted, fs.createWriteStream(part, { flags: append ? 'a' : 'w' }));
+        await pipeline(counted, to);
       } catch (e) {
         last = e as Error;
         if ((e as { final?: boolean }).final) throw last;
@@ -92,15 +93,58 @@ export async function fetchAttachment(portalUrl: string, token: string, ref: Att
 }
 
 /**
- * Fetch a message's attachments into `<folder>/Inbox/` one after another: each comes back with where it is, or why it
- * is not there (the message still goes on, and says so).
+ * The part file, never through a link the agent planted at its name (w11548): this process may write where the agent may not.
+ * A fresh start makes the file itself; an append takes only a plain file with one name.
  */
-export async function fetchAttachments(portalUrl: string, token: string, folder: string, list: AttachmentRef[], o: FetchOptions = {}): Promise<DeliveredAttachment[]> {
+async function openPart(part: string, append: boolean): Promise<fs.WriteStream> {
+  const { O_WRONLY, O_CREAT, O_EXCL, O_APPEND, O_NOFOLLOW = 0 } = fs.constants;
+  if (!append) await fs.promises.rm(part, { force: true });
+  else if (!(await fs.promises.lstat(part)).isFile()) throw new Error(`${part} is not a plain file: nothing was written`);
+  const h = await fs.promises.open(part, append ? O_WRONLY | O_APPEND | O_NOFOLLOW : O_WRONLY | O_CREAT | O_EXCL, 0o666);
+  const st = await h.stat();
+  if (st.isFile() && st.nlink === 1) return h.createWriteStream();
+  await h.close();
+  throw new Error(`${part} is not a plain file with one name: nothing was written`);
+}
+
+/**
+ * fetchAttachment for a folder a run can change meanwhile (w11548): the portal decides how long a download takes, so the bytes
+ * go to `stage`, a folder only this daemon writes, and `place` (which looks for links) is asked again once they are all there.
+ * A copy, not a move: the file then has the permissions of the folder it lands in (a Low worker's on Windows).
+ */
+export async function fetchThrough(portalUrl: string, token: string, ref: AttachmentRef, stage: string, place: () => Promise<string>, o: FetchOptions = {}): Promise<string> {
+  const there = await place();
+  const st = await fs.promises.lstat(there).catch(() => undefined);
+  if (st?.isFile() && st.size === ref.size && (await sha256File(there)) === ref.sha256) return there;
+  await fs.promises.mkdir(stage, { recursive: true });
+  for (const n of await fs.promises.readdir(stage)) {
+    // One a daemon that was ended left behind.
+    const old = path.join(stage, n);
+    if (Date.now() - ((await fs.promises.lstat(old).catch(() => undefined))?.mtimeMs ?? Date.now()) > 24 * 3_600_000) await fs.promises.rm(old, { recursive: true, force: true });
+  }
+  const tmp = await fs.promises.mkdtemp(path.join(stage, 'f-'));
+  try {
+    const got = path.join(tmp, 'file');
+    await fetchAttachment(portalUrl, token, ref, got, o);
+    const dest = await place();
+    await fs.promises.rm(dest, { force: true });
+    await fs.promises.copyFile(got, dest, fs.constants.COPYFILE_EXCL);
+    return dest;
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Fetch a message's attachments into `<folder>/Inbox/` one after another: each comes back with where it is, or why it
+ * is not there (the message still goes on, and says so). `one` fetches each instead (a light child's, w11548).
+ */
+export async function fetchAttachments(portalUrl: string, token: string, folder: string, list: AttachmentRef[], o: FetchOptions = {}, one?: (ref: AttachmentRef) => Promise<string>): Promise<DeliveredAttachment[]> {
   const out: DeliveredAttachment[] = [];
   for (const a of list) {
     try {
-      const dest = await prepareInbox(folder, a);
-      await fetchAttachment(portalUrl, token, a, dest, o);
+      const dest = one ? await one(a) : await prepareInbox(folder, a);
+      if (!one) await fetchAttachment(portalUrl, token, a, dest, o);
       out.push({ ...a, path: dest });
     } catch (e) {
       out.push({ ...a, error: `the machine could not fetch it from the portal: ${(e as Error).message}` });

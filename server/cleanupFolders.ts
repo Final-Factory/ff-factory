@@ -49,7 +49,8 @@ export interface CleanupFacts {
   tempRoot?: string;
   /** Medium agents' own temp root, <root>/tmp-medium, once daemon.json mediumAgentFolders is on (w5862, w5869). */
   mediumTempRoot?: string;
-  sandboxes: { id: string; path: string }[];
+  /** `kept` (w11563): why it may hold work of a worker this portal does not know. */
+  sandboxes: { id: string; path: string; kept?: string }[];
   /** Sessions whose process runs here now. */
   live: string[];
   /** Sessions a request still waits for (server/resumable.ts resumableSessions). */
@@ -264,6 +265,8 @@ export function judgeTiming(f: CleanupFacts): string {
 
 /** A sandbox's build and capture output belongs to the workers in it. */
 export function judgeSandbox(id: string, f: CleanupFacts): Pick<FolderRow, 'verdict' | 'why'> {
+  const kept = f.sandboxes.find((s) => s.id === id)?.kept;
+  if (kept) return { verdict: 'keep', why: kept };
   const here = Object.entries(f.owners ?? {}).filter(([, o]) => o.sandbox === id);
   const live = here.filter(([sid]) => f.live.includes(sid)).map(([sid]) => sid);
   if (live.length) return { verdict: 'keep', why: `worker ${live.join(', ')} works in ${id} now` };

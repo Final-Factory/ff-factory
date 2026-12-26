@@ -51,7 +51,7 @@ import { devRequestsHealth } from '../shared/devRequestsHealth.ts';
 import { checkObject, readJsonDurable, SnapshotFile, stringifyPrettyPieces } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { emptyDevState, type DevLink, type DevRequests, type DevState } from './devRequests.ts';
-import { ffboxTokenHash } from './configMigration.ts';
+import { ffboxTokenHash, ffboxTokenProblem } from './configMigration.ts';
 
 const PING_MS = 20_000;
 const DEAD_MS = 45_000;
@@ -564,6 +564,8 @@ export class ProviderManager {
   private readonly snap: SnapshotFile;
   private readonly timer: NodeJS.Timeout;
   private statusDetail?: string;
+  /** The newest refused connection while none is up (w11558): in memory, gone with the next hello. */
+  private refused?: { at: string; why: string };
   /** Tests move the clock, shorten the hello wait and tighten the rate limit. */
   now = () => Date.now();
   /** When the heartbeat last ran (w1377: a late beat judges no link). */
@@ -672,12 +674,16 @@ export class ProviderManager {
   /** The summary the sidebar, the page header and system_status read. */
   summary(): Provider {
     const now = this.now();
+    const tokenProblem = ffboxTokenProblem(this.cfg);
     const active = this.data.conversations.filter((c) => c.state === 'running' || c.state === 'queued').length;
     return {
       id: this.id,
       name: this.name,
       enabled: this.enabled,
-      tokenSet: !!ffboxTokenHash(this.cfg),
+      tokenSet: !tokenProblem,
+      ...(tokenProblem ? { tokenProblem } : {}),
+      ...(!this.enabled && this.cfg.hub?.finalFactoryCell ? { movedTo: "Final Factory's portal" } : {}),
+      ...(this.refused && !this.online ? { refused: this.refused } : {}),
       online: this.online,
       connectedSince: this.link?.hello ? new Date(this.link.since).toISOString() : undefined,
       lastSeen: this.data.lastSeen,
@@ -731,11 +737,12 @@ export class ProviderManager {
   /** For system_status: one line, or none when the provider is off and has never been set up. */
   statusLine(): string | undefined {
     const p = this.summary();
+    if (p.movedTo) return `FFBox: moved to ${p.movedTo}`;
     if (!p.enabled) return p.tokenSet ? 'FFBox: switched off (providers.ffbox.enabled)' : undefined;
-    if (!p.tokenSet) return 'FFBox: enabled, but no connector token is set (node server/providerToken.ts)';
+    if (!p.tokenSet) return `FFBox: enabled, but ${p.tokenProblem}, so every connection is refused (a new token: node server/providerToken.ts)`;
     if (!p.online) {
       const close = p.statusDetail ?? (p.lastClose ? `last close ${p.lastClose.code}${p.lastClose.reason ? `: ${p.lastClose.reason}` : ''} (${p.lastClose.at})` : undefined);
-      return [`FFBox: connector offline${p.lastSeen ? ` (last seen ${p.lastSeen})` : ' (never connected)'}`, ...(close ? [close] : []), ...(p.metrics ? [metricsLine(p.metrics, this.now())] : []), ...(this.updaterLine() ? [this.updaterLine()!] : [])].join(' · ');
+      return [`FFBox: connector offline${p.lastSeen ? ` (last seen ${p.lastSeen})` : ' (never connected)'}`, ...(p.refused ? [`last refused ${p.refused.at}: ${p.refused.why}`] : []), ...(close ? [close] : []), ...(p.metrics ? [metricsLine(p.metrics, this.now())] : []), ...(this.updaterLine() ? [this.updaterLine()!] : [])].join(' · ');
     }
     const c = p.capacity;
     const models = (k: ProviderClass) => (k.models?.length ? k.models.map((m) => `${m.requester}: ${m.model} ${m.tier}`).join(', ') : `${k.model}, ${k.tier}`);
@@ -804,7 +811,9 @@ export class ProviderManager {
     // bad requests from FFBox's address would keep the real connector out. The lockout only blocks bad tokens.
     if (!this.authenticate(req.headers.authorization)) {
       if (noteProviderFailure(this.failures, ip, now) > 10) return refuse('429 Too Many Requests');
-      console.warn(`provider ${this.id}: refused a connection from ${ip} (bad or missing token)`);
+      const why = ffboxTokenProblem(this.cfg) ?? 'bad or missing token';
+      this.refused = { at: new Date(now).toISOString(), why };
+      console.warn(`provider ${this.id}: refused a connection from ${ip} (${why})`);
       return refuse('401 Unauthorized');
     }
     // A good token while switched off: said plainly, so the connector backs off rather than retrying at once.
@@ -1006,6 +1015,7 @@ export class ProviderManager {
     const now = this.now();
     clearTimeout(link.helloTimer);
     link.hello = true;
+    this.refused = undefined;
     link.version = h.connector.version;
     link.commit = h.connector.commit;
     this.data.connector = { version: h.connector.version, commit: h.connector.commit, ...(h.protocol !== undefined ? { protocol: h.protocol } : {}) };

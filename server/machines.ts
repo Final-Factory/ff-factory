@@ -3855,12 +3855,7 @@ export class MachineManager {
     const named = new Set(sessions.map((s) => s.id));
     this.forgetRestored(this.store.machines.get(m.id) ?? m);
     const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id) && !split?.({ id }));
-    const placed: Record<string, string[]> = {};
-    for (const s of this.store.sessions.values()) {
-      const at = s.machineId === m.id && !split?.(s) ? (s.machineSandbox ?? s.placeReleased?.sandbox) : undefined;
-      if (at) (placed[at] ??= []).push(s.id);
-    }
-    return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), placed, ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */

@@ -24,6 +24,12 @@ import { markFencedSpawner } from '../server/agyQuery.ts';
 /** The launcher beside this file. */
 export const FF_LANDLOCK = path.join(import.meta.dirname, 'ff-landlock.py');
 
+/**
+ * The Python that puts the lock on: the system's by its full path, not the first `python3` on a PATH a worker's folder may be
+ * on (w11548), which would run before the lock does. A computer without that one keeps the PATH's.
+ */
+export const LOCK_PYTHON = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+
 /** The .NET runtime's IPC folder in /tmp (`.dotnet/shm`): made before a worker starts, since /tmp is create-only. */
 export const DOTNET_DIR = '.dotnet';
 
@@ -232,7 +238,7 @@ export function writeLockSpawner(args: string[], o: { python?: string; script?: 
         /* the rule is skipped and the write refused: the agent says so */
       }
     }
-    const child = spawn(o.python ?? 'python3', [o.script ?? FF_LANDLOCK, ...lockArgs, ...AGENT_SCOPE_ARGS, ...(own?.args ?? []), '--', s.command, ...s.args], {
+    const child = spawn(o.python ?? LOCK_PYTHON, [o.script ?? FF_LANDLOCK, ...lockArgs, ...AGENT_SCOPE_ARGS, ...(own?.args ?? []), '--', s.command, ...s.args], {
       cwd: s.cwd,
       env: display === s.env.DISPLAY ? s.env : { ...s.env, DISPLAY: display },
       signal: s.signal,

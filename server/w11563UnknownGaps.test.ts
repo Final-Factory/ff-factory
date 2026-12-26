@@ -12,7 +12,9 @@ import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
-import { unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
+import { onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
+import { neverDelete, type CleanupGuard } from './cleanup.ts';
+import { judgeSandbox, type CleanupFacts } from './cleanupFolders.ts';
 import { MachineManager } from './machines.ts';
 import { lingeringLine } from './agents.ts';
 import { removeTree } from './renameAway.ts';
@@ -61,13 +63,24 @@ interface Sent {
 interface Inner {
   onMessage(m: unknown): void;
   send(m: Sent): void;
+  out(m: Sent): void;
   pool: Record<string, unknown>;
+  light: Record<string, unknown>;
+  cfg: { sharedRoot?: boolean };
+  procs(): Promise<{ pid: number; ppid: number; cmd: string }[]>;
+  freshProcs?: unknown;
+  staleCtx: { at: string; open: string[]; closed: string[] };
+  cleanupGuard(): CleanupGuard;
+  cleanupFacts(): CleanupFacts;
+  pauseStop: { d: { liveSessions(): string[] } };
+  hostSessions: Map<string, unknown>;
+  entries: Map<string, unknown>;
   welcomed: boolean;
   portalSessions: Set<string>;
   removedHere: Set<string>;
   hostsRoot: string;
   hosted: boolean;
-  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string): void; startRefusal(id: string, session: string): string | undefined };
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string): string | undefined; startRefusal(id: string, session: string): string | undefined };
   hostStranger(id: string): string | undefined;
   unknownWork(sandbox: string | undefined, session?: string): string | undefined;
   sandboxActivity(id: string): { busy: boolean };
@@ -83,6 +96,8 @@ function daemon(t: TestContext, root: string, dir: string) {
   const i = d as unknown as Inner;
   const did: string[] = [];
   const sent: Sent[] = [];
+  i.procs = async () => [];
+  i.freshProcs = undefined;
   i.pool.list = () => [{ id: 'slot1', path: dir, status: 'ready', unity: { state: 'stopped' } }];
   i.pool.remove = async () => (did.push('remove'), 'removed');
   i.pool.switch = async () => (did.push('switch'), { from: 'a', to: 'b' });
@@ -90,6 +105,7 @@ function daemon(t: TestContext, root: string, dir: string) {
   i.pool.release = () => (did.push('release'), 'released');
   i.pool.unity = async (_: string, action: string) => (did.push(`unity ${action}`), 'done');
   i.send = (m) => void sent.push(m);
+  i.out = (m) => void sent.push(m);
   i.portalSessions = new Set([KNOWN]);
   i.welcomed = true;
   const ask = async (m: Record<string, unknown>) => {
@@ -136,12 +152,10 @@ test('w11563 case 1: the portal does not name a restored worker as removed, not 
   const store = { machines: new Map([['box', m]]), sessions, putMachine: () => undefined, lastSeq: () => 0, lastSeqNow: () => 0, work: new Map(), get split() { return split; } };
   const mgr = Object.assign(Object.create(MachineManager.prototype) as object, {
     store, liveRemoteIds: new Set(), sentResumable: new Map(), resumableNow: () => ({ ids: [], wakes: {}, owners: {}, mayReturn: [], saidDone: [], ffuQueued: [], key: '' }),
-  }) as unknown as { welcomeOf(m: Machine): { removed?: string[]; placed?: Record<string, string[]> } };
+  }) as unknown as { welcomeOf(m: Machine): { removed?: string[] } };
   assert.deepEqual(mgr.welcomeOf(m).removed, ['a04b9811']);
   sessions.delete(OTHER);
-  const said = mgr.welcomeOf(m);
-  assert.deepEqual(said.removed, ['a04b9811'], 'it moved: only the one that was really removed is named');
-  assert.deepEqual(said.placed, { slot1: [KNOWN] });
+  assert.deepEqual(mgr.welcomeOf(m).removed, ['a04b9811'], 'it moved: only the one that was really removed is named');
   split = (s) => s.id === 'a04b9811';
   assert.equal(mgr.welcomeOf(m).removed, undefined, 'nor one that has requests in the other portal');
 });
@@ -295,7 +309,7 @@ test('w11563 case 4: a delete also keeps commits on no remote and stashes; a swi
   fs.appendFileSync(path.join(dir, '.gitignore'), 'x\n');
   git(dir, 'stash', '-q');
   assert.deepEqual(await unsavedIn(dir), []);
-  const gone = (await unsavedIn(dir, undefined, true)).join();
+  const gone = (await onlyIn(dir)).join();
   assert.match(gone, /on no remote/);
   assert.match(gone, /stash/);
 });
@@ -307,7 +321,7 @@ test('w11563 case 4: the note of who was there outlives the next worker while so
   fs.writeFileSync(path.join(dir, 'Notes.md'), 'x');
   assert.match(i.workersOf.kept('slot1') ?? '', /not been looked at yet/);
   i.workersOf.ran('slot1', KNOWN);
-  assert.deepEqual(workersNoted(dir)?.at(-1), KNOWN);
+  assert.deepEqual(workersNoted(dir)?.sort(), [KNOWN, 'unrecorded']);
   assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', /Notes\.md/);
   await i.workersOf.look();
   fs.rmSync(path.join(dir, 'Notes.md'));
@@ -315,4 +329,157 @@ test('w11563 case 4: the note of who was there outlives the next worker while so
   i.workersOf.ran('slot1', 'b27e1b00');
   i.portalSessions.add('b27e1b00');
   assert.equal(i.workersOf.kept('slot1'), undefined);
+});
+
+test('w11563: a worker another daemon here runs is seen by its note, and nothing of its sandbox is taken; two daemons\' notes never replace each other', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, ask } = daemon(t, root, dir);
+  const hosts = path.join(root, 'other', 'hosts', OTHER);
+  fs.mkdirSync(hosts, { recursive: true });
+  const refused = async (what: string, names: RegExp) => {
+    for (const m of [{ type: 'sandbox', op: 'delete' }, { type: 'sandbox', op: 'release' }, { type: 'switch', branch: 'b' }, { type: 'unity', action: 'stop', force: true }]) {
+      const r = await ask(m);
+      assert.match(r.ok === false ? (r.text ?? r.error ?? '') : 'done', names, `${what}: ${JSON.stringify(m)}`);
+    }
+    assert.match(i.workersOf.startRefusal('slot1', KNOWN) ?? '', names, `${what}: nor may one that was there before come back`);
+  };
+  writeWorkers(dir, [KNOWN]);
+  writeWorkers(dir, [OTHER], { host: hosts, at: Date.now() });
+  await refused('noted a moment ago', new RegExp(`${OTHER}.*runs there`));
+  fs.writeFileSync(path.join(hosts, 'host.json'), JSON.stringify({ pid: process.pid }));
+  writeWorkers(dir, [OTHER], { host: hosts, at: 0 });
+  await refused('its host runs', new RegExp(`${OTHER}.*runs there`));
+  i.workersOf.ran('slot1', KNOWN);
+  assert.deepEqual(workersNoted(dir)?.sort(), [KNOWN, OTHER].sort());
+  fs.rmSync(path.join(hosts, 'host.json'));
+  i.procs = async () => [{ pid: 7, ppid: 1, cmd: `/bin/sh ${path.join(dir, 'run.sh')}` }];
+  assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', /still runs \(pid 7\)/);
+  i.procs = async () => Promise.reject(new Error('ps failed'));
+  assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', /ps failed/);
+  assert.deepEqual(did, []);
+  i.procs = async () => [{ pid: 7, ppid: 1, cmd: `/bin/sh ${dir}0/run.sh` }];
+  for (const w of [KNOWN, OTHER]) fs.utimesSync(path.join(root, 'sandboxes', '.ff-workers', 'slot1', `${w}.json`), new Date(0), new Date(0));
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true, 'the control: it stopped and left nothing');
+  assert.deepEqual(workersNoted(dir), [KNOWN], 'and is forgotten');
+});
+
+test('w11563: notes that cannot be read keep the sandbox', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [KNOWN]);
+  const notes = path.join(root, 'sandboxes', '.ff-workers', 'slot1');
+  fs.rmSync(notes, { recursive: true });
+  fs.writeFileSync(notes, 'x');
+  fs.writeFileSync(path.join(dir, 'Notes.md'), 'x');
+  assert.deepEqual(workersNoted(dir), ['unrecorded']);
+  assert.match((await ask({ type: 'sandbox', op: 'delete' })).text ?? '', /Notes\.md/);
+  assert.match(i.workersOf.kept('slot1') ?? '', /Notes\.md/);
+});
+
+test('w11563: while another daemon changes a sandbox no worker starts there and nothing else changes it; a dead one\'s claim is taken over', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [KNOWN]);
+  const claim = path.join(root, 'sandboxes', '.ff-workers', 'slot1.claim');
+  fs.writeFileSync(claim, String(process.ppid));
+  assert.match(i.workersOf.startRefusal('slot1', KNOWN) ?? '', /another FF Factory daemon/);
+  assert.match(i.workersOf.ran('slot1', KNOWN) ?? '', /another FF Factory daemon/);
+  assert.match((await ask({ type: 'sandbox', op: 'delete' })).text ?? '', /another FF Factory daemon/);
+  assert.deepEqual(did, []);
+  fs.writeFileSync(claim, '2147483646');
+  assert.equal((await ask({ type: 'sandbox', op: 'delete' })).ok, true);
+  assert.equal(fs.existsSync(claim), false);
+});
+
+test('w11563: a start looks at the sandbox before anything records the new worker there: with a file nobody can explain it is refused', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, sent } = daemon(t, root, dir);
+  fs.writeFileSync(path.join(dir, 'Notes.md'), 'x');
+  const start = async () => {
+    const from = sent.length;
+    i.onMessage({ type: 'send', info: { id: KNOWN, status: 'stopped', lastActivityAt: new Date().toISOString() }, spec: { cwd: dir, sandbox: 'slot1', env: {} }, text: 'hi', from: 'x', uuid: 'u', lastSeq: 0 });
+    for (let n = 0; n < 1500; n++) {
+      const why = sent.slice(from).find((s) => s.type === 'failed')?.error;
+      if (why || workersNoted(dir)?.includes(KNOWN)) return why;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  assert.match((await start()) ?? '', /Notes\.md/);
+  assert.equal(workersNoted(dir)?.includes(KNOWN) ?? false, false);
+  fs.rmSync(path.join(dir, 'Notes.md'));
+  await start();
+  assert.deepEqual(workersNoted(dir), [KNOWN], 'the control: with nothing unsaved it starts');
+});
+
+test('w11563: no clean-up deletes in a sandbox an unknown worker may have work in, and a request number of this portal ends nothing where another portal\'s workers are', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i } = daemon(t, root, dir);
+  const out = path.join(dir, 'Builds', 'w100-player');
+  writeWorkers(dir, [KNOWN]);
+  const free = { ...i.cleanupGuard(), keep: [] };
+  assert.equal(neverDelete(out, free), undefined, 'the control');
+  assert.equal(judgeSandbox('slot1', i.cleanupFacts()).verdict, 'delete', 'the control');
+  writeWorkers(dir, [OTHER]);
+  assert.match(neverDelete(out, { ...i.cleanupGuard(), keep: [] }) ?? '', new RegExp(OTHER));
+  assert.match(neverDelete(path.dirname(dir), { ...i.cleanupGuard(), keep: [] }) ?? '', new RegExp(OTHER));
+  assert.equal(judgeSandbox('slot1', i.cleanupFacts()).verdict, 'keep');
+  i.staleCtx = { at: new Date().toISOString(), open: [], closed: ['w100'] };
+  assert.deepEqual(i.cleanupFacts().closed, ['w100']);
+  i.cfg.sharedRoot = true;
+  assert.deepEqual(i.cleanupFacts().closed, []);
+});
+
+test('w11563: a delete of a light folder an unknown worker was in is never forced, and gives up or packs nothing', async (t) => {
+  const root = folder(t);
+  const { i, ask } = daemon(t, root, checkout(root));
+  const at = path.join(root, 'agent-work', 'agent1');
+  fs.mkdirSync(at, { recursive: true });
+  const asked: Record<string, unknown>[] = [];
+  i.light.list = () => [{ id: 'agent1', path: at }];
+  i.light.remove = async (_: string, { busy, ...o }: Record<string, unknown>) => (asked.push(o), 'gone');
+  const every = { type: 'sandbox', op: 'delete', sandbox: 'agent1', force: true, over: 'warn', saved: 'm', savedLoose: [{}], loose: 'on', looseFor: KNOWN };
+  writeWorkers(at, [KNOWN]);
+  await ask(every);
+  assert.equal(asked[0].force, true, 'the control');
+  assert.ok(asked[0].saved && asked[0].savedLoose && asked[0].loose);
+  writeWorkers(at, [OTHER]);
+  await ask(every);
+  await ask({ ...every, retire: true });
+  assert.deepEqual(asked.slice(1), [{ over: true }, { retire: true }]);
+  writeWorkers(at, [OTHER], { at: Date.now() });
+  assert.match((await ask(every)).text ?? '', /runs there/);
+  assert.equal(asked.length, 3);
+});
+
+test('w11563: a pause ends this portal\'s workers here, not one it does not know', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  i.hostSessions.set(KNOWN, { live: true });
+  i.hostSessions.set(OTHER, { live: true });
+  t.after(() => i.hostSessions.clear());
+  assert.deepEqual(i.pauseStop.d.liveSessions(), [KNOWN]);
+});
+
+test('w11563: a git checkout inside Unity\'s own folders is someone\'s work', async (t) => {
+  const dir = checkout(folder(t));
+  fs.mkdirSync(path.join(dir, 'Temp', 'clone'), { recursive: true });
+  assert.deepEqual(await unsavedIn(dir), []);
+  git(path.join(dir, 'Temp', 'clone'), 'init', '-q');
+  assert.deepEqual(await unsavedIn(dir), ['Temp/clone/ (a git checkout)']);
+});
+
+test('w11563: a submodule with files in it, and a file git was told not to look at, count as unsaved', async (t) => {
+  const dir = checkout(folder(t));
+  git(dir, 'update-index', '--add', '--cacheinfo', `160000,${git(dir, 'rev-parse', 'HEAD').trim()},sub`);
+  git(dir, 'commit', '-q', '-m', 'sub');
+  fs.mkdirSync(path.join(dir, 'sub'));
+  assert.deepEqual(await unsavedIn(dir), [], 'the control: an empty one');
+  fs.writeFileSync(path.join(dir, 'sub', 'work.txt'), 'x');
+  git(dir, 'update-index', '--skip-worktree', '.gitignore');
+  assert.deepEqual((await unsavedIn(dir)).sort(), ['.gitignore (git ignores changes to it)', 'sub (a submodule)']);
 });

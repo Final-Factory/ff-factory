@@ -156,9 +156,10 @@ export function revokeTicket(root: string, msg: RevokeMessage, deps: Partial<Rev
  * helper that ignored its `revoked` file holding the ticket for good. At start the daemon rescans the queue: every worker
  * ticket with a `revoked` file (this daemon's, or bench_queue.py's own turn limit) whose helper still runs has its helper
  * tree ended now if the revoke is at least REVOKE_KILL_GRACE_MS old, else when that grace ends. Harness tickets (an editor
- * boot's, a timed run's leg) are never touched, as in revokeTicket. Returns one line per ticket it acted on (also logged).
+ * boot's, a timed run's leg) are never touched, as in revokeTicket.
+ * `stranger` (w11563): why a session is not this portal's to end; its ticket is left. Returns one line per ticket it acted on (also logged).
  */
-export function resumeRevokes(root: string, deps: Partial<RevokeDeps> = {}): string[] {
+export function resumeRevokes(root: string, deps: Partial<RevokeDeps> = {}, stranger?: (session: string) => string | undefined): string[] {
   const d: RevokeDeps = { ...realDeps(deps.log ?? ((l) => console.log(l))), ...deps };
   const dir = benchQueueDir(benchLockDir(root));
   let names: string[];
@@ -178,6 +179,11 @@ export function resumeRevokes(root: string, deps: Partial<RevokeDeps> = {}): str
     const session = typeof info.session === 'string' ? info.session : '';
     const what = typeof info.what === 'string' ? info.what : '';
     if (isHarnessTicket({ session, what })) continue;
+    const strange = stranger?.(session);
+    if (strange) {
+      d.log(`bench revoke ${name}: its helper is left running: ${strange}`);
+      continue;
+    }
     const pid = info.pid;
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1 || pid === process.pid || !d.alive(pid)) continue;
     // When it was revoked: the file's ts (epoch s), else its mtime; unreadable counts as now (a full grace from here).
