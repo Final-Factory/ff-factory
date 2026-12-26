@@ -116,7 +116,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live' } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -134,6 +134,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    ...(opts.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
   } as unknown as Config;
   if (opts.legacy) {
     // The one shared orchestrator from before, with a conversation and the global heartbeat.
@@ -142,7 +143,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'transcripts', 'main1.jsonl'), JSON.stringify({ seq: 1, t: T0, kind: 'user', text: 'start work on spec 098', from: 'human', requestedBy: BEN }) + '\n');
   }
-  const store = new Store(dir);
+  const store = new Store(dir, { portalOnly: opts.portalOnly });
   const sessions = new SessionManager(cfg, store);
   sessions.events.on('turnEnd', (x: { info: { id: string } }) => turnEnded.add(x.info.id));
   const machines = new MachineManager(cfg, store, sessions);
