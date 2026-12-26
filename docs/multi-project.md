@@ -1626,6 +1626,12 @@ cell until that repo has a home the VM reaches.
   404, as if it were not there.
   Tests: server/w8913Probe.test.ts.
 
+  Files (w11564): `fffctl user probe --projects ID --open REFS --by LOGIN` also opens up to 10 files in that one project
+  while signed in, through the hub as its page does: `uploads/<session>/<id>` (a chat picture), `att_<id>` (an attachment)
+  or `/srv/fff/review/<topic>/<file>`, with commas between. Each is a PASS or FAIL line with the answer, size and SHA-256 to
+  compare with the file on disk; the placeholder of a cleaned-up picture fails. **It makes and deletes the same throwaway
+  login, so the person's OK is needed each time it runs.**
+
   In a real browser (w8927, Ben: "let a worker drive a throwaway login in a real browser on the live portal"):
   `fffctl user probe --projects IDS --browser NAME --by LOGIN` (or `--like LOGIN --browser NAME`). While the probe
   login is still signed in, server/liveBrowser.ts runs the release's own `e2e/probe/NAME.spec.ts` (only a script of

@@ -129,7 +129,9 @@
 #                                       --off takes it back, never from the last admin. probe (w8913) signs a throwaway member
 #                                       login holding those projects in at the running portal, checks its tabs and each
 #                                       project's gate, prints PASS or FAIL per check and deletes the login (never a password);
-#                                       --like LOGIN holds the projects that login holds. add makes a member login of those
+#                                       --like LOGIN holds the projects that login holds; --open REFS (w11564) also opens
+#                                       these files in the one project named, as its page does: uploads/<session>/<id>,
+#                                       att_<id>, /srv/fff/review/<topic>/<file>, with commas between. add makes a member login of those
 #                                       projects with a random password nobody keeps: its person sets theirs from the one-time
 #                                       link the admin makes on Settings > Projects & People, or from link: that link, printed
 #                                       for the admin who asked (--by), who gets it in their chat and sends it on (w8913)

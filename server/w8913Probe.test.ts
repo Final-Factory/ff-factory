@@ -8,10 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { CellIdentity } from './cellIdentity.ts';
 import { Auth } from './auth.ts';
-import { describeProbe, parseProbeProjects, probeName } from './loginProbe.ts';
+import { describeProbe, parseProbeOpens, parseProbeProjects, probeName } from './loginProbe.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
 import type { AppSettings } from '../shared/types.ts';
 
@@ -30,6 +30,12 @@ test('probe: --projects and the login name', () => {
   const lines = describeProbe('probe-1', [], [{ what: 'a', want: '1', got: '2', ok: false }]);
   assert.match(lines[0], /no project/);
   assert.match(lines.at(-1)!, /1 of 1 checks FAILED/);
+});
+
+test('probe: --open takes a chat picture, an attachment and a review path, and nothing else (w11564)', () => {
+  assert.deepEqual(parseProbeOpens('uploads/303d4711/ab-1,att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png'), ['uploads/303d4711/ab-1', 'att_oddd7gnrdon2', '/srv/fff/review/w1-x/a.png']);
+  for (const bad of ['', '/api/me', 'uploads/../x', '/srv/fff/review/../secrets/x', '/srv/fff/review/.uploads/x.png', '/srv/fff/data/a.png', 'att_x', 'https://x.example/a.png']) assert.match(String(parseProbeOpens(bad)), /--open: not/, bad);
+  assert.match(String(parseProbeOpens(Array.from({ length: 11 }, (_, i) => `uploads/s/${i}`).join())), /at most 10/);
 });
 
 test('probe: against a running hub, per role, and the login is gone after', { timeout: 240_000 }, async (t) => {
@@ -100,6 +106,11 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
       ],
     }),
   );
+  // w11564: this portal's own review folder, which its chats call /srv/fff/review.
+  const reviewRoot = path.join(base, 'own-review');
+  const still = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  fs.mkdirSync(path.join(reviewRoot, 'w1-x'), { recursive: true });
+  fs.writeFileSync(path.join(reviewRoot, 'w1-x', 'a.png'), still);
   const repo = path.join(base, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   const config = path.join(base, 'config.json');
@@ -113,6 +124,7 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
       // w8939: an owner probe meets owner device approval at its strictest, and is never held.
       ownerDeviceApproval: 'enforce',
       dataDir: data,
+      review: { root: reviewRoot },
       sandboxRoot: path.join(base, 'sandboxes'),
       repo: { url: repo, basePath: repo },
       unity: { editorPath: path.join(base, 'no-unity', 'Unity.exe'), watchdog: { stallMinutes: 0, runningPollSeconds: 0, autoDismiss: false } },
@@ -170,6 +182,16 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     const code = await new Promise<number | null>((r) => p.once('exit', r));
     return { code, out };
   };
+
+  // w11564: an old review link opens from this portal's own folder, over the page's own route; one that is not there fails.
+  const shown = await run('probe', '--projects', 'final-factory', '--open', '/srv/fff/review/w1-x/a.png', '--by', 'ben');
+  assert.equal(shown.code, 0, shown.out);
+  assert.match(shown.out, new RegExp(`opens /srv/fff/review/w1-x/a\\.png.*200 image/png, ${still.length} bytes, sha256 ${createHash('sha256').update(still).digest('hex')}`));
+  const missing = await run('probe', '--projects', 'final-factory', '--open', '/srv/fff/review/w1-x/gone.png', '--by', 'ben');
+  assert.notEqual(missing.code, 0, missing.out);
+  assert.match(missing.out, /FAIL.*opens \/srv\/fff\/review\/w1-x\/gone\.png/);
+  const two = await run('probe', '--projects', 'final-factory,gizmo', '--open', 'att_oddd7gnrdon2', '--by', 'ben');
+  assert.match(two.out, /--open goes with --projects naming the one project/);
 
   for (const [projects, tabs] of [
     ['final-factory', 'want final-factory, got final-factory'],

@@ -58,7 +58,7 @@ import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { openWorkBySession, type SlotTurn, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
 import type { FfuSlotsReport } from '../shared/types.ts';
-import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
+import { inlineReviewMedia, MEDIA_FILE, oldReviewReads, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
 import { ciPushHold } from './savePushHold.ts';
 import { cancelOf } from './ciQueue.ts';
@@ -2541,7 +2541,7 @@ export class Agents {
     const review = this.requireReview();
     const root = review.root;
     const raw = String(file ?? '').trim();
-    const f = await publishableFile(root, raw, [root], `only files in the review folder (${root}) may be attached`);
+    const f = await publishableFile(root, review.here(raw), [root], `only files in the review folder (${root}) may be attached`);
     // Both sides real paths: the root may be a short (8.3) or linked name of the same folder.
     const rel = path.relative(await fs.promises.realpath(root), f.path);
     if (rel.split(path.sep)[0] === '.uploads') throw new Error(`${raw}: only published review files may be attached (not the folder's uploads in progress)`);
@@ -14657,7 +14657,8 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // Not FF Factory's secrets or data/ (w467), apart from its own memory folder and the attachment store it is handed
       // files from, and for Lothsahn's and Ben's own data/'s reports, logs and state (w650); Write and Edit only in its
       // memory folder.
-      hooks: { PreToolUse: [{ hooks: [secretReadGuard(this.orchestratorSecrets(memory, info), cwd), memoryGuard(memory, () => this.personStartedTurn(info.id))] }] },
+      // w11564: a Read of an old review path (/srv/fff/review/...) opens this portal's own copy.
+      hooks: { PreToolUse: [{ hooks: [secretReadGuard(this.orchestratorSecrets(memory, info), cwd), oldReviewReads(() => reviewRootOf(this.cfg), !agy), memoryGuard(memory, () => this.personStartedTurn(info.id))] }] },
       // Who pays (docs/orchestrators.md, docs/accounts.md): a person's own orchestrator runs on their own vault pool; the
       // dispatcher on the vault token config claudeAccounts.dispatcher pins (w996), else on the system payer's pool (w1078).
       env,
