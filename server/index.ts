@@ -222,7 +222,8 @@ import { backfillSpend, repairSpend } from './spendJobs.ts';
 import type { SpendSummaryReply } from '../shared/spend.ts';
 import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
-import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
+import { dataGuardSettings, footprint, guardLine, guardPause, gzipRatioCached, runDataGuard } from './dataGuard.ts';
+import { MoveHolds } from './moveHold.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { PAGE_BACKLOG_BYTES, guardSocket } from './socketGuard.ts';
@@ -379,6 +380,8 @@ if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.
 const peerSplit = cfg.cellMode?.project === 'final-factory' ? new PeerSplit(cfg.dataDir) : undefined;
 if (peerSplit) store.split = peerSplit.part;
 const splitAtNow = () => (peerSplit ? peerSplit.at() : splitTime(cfg.dataDir));
+// w11603: while a project's move is not finished the data guard deletes nothing.
+const moveHolds = new MoveHolds(cfg.dataDir, peerSplit?.at);
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -588,8 +591,10 @@ sessions.keepTranscript = (id) => {
   // A removed chat (an orchestrator's or the ops worker's) goes with its session; a worker's stays while its request's numbers are looked at.
   const role = spend.session(id)?.role;
   if (role === 'dispatcher' || role === 'personal' || role === 'ops') return false;
-  const until = spend.protectedUntil(id, dataGuardSettings(cfg).retainDays);
-  return until !== undefined && until > Date.now();
+  // The guard deletes it at its first pass past the retention (w11603: only it knows a move's pause, records what went and keeps
+  // the pictures still named). One the spend record does not know goes now, unless nothing may be deleted.
+  const guard = dataGuardSettings(cfg);
+  return spend.protectedUntil(id, guard.retainDays) !== undefined || !!guardPause(guard, moveHolds.now(guard.movePauseDays));
 };
 const machines = new MachineManager(cfg, store, sessions);
 // GitHub App tokens go to the machines whose runs use vault GitHub tokens (machines.githubFromVault), granted by the app's entry.
@@ -1680,8 +1685,13 @@ const guardData = async () => {
   if (isDryRun) return;
   try {
     spend.syncWork();
-    const run = await runDataGuard({ dir: store.transcriptsDir, spend, store, config: dataGuardSettings(cfg) });
-    if (run.gzipped || run.pruned) console.log(`data guard: ${run.level} at ${run.usedPercent?.toFixed(0)}% used; compressed ${run.gzipped} transcript(s) (${(run.gzippedFrom / 1048576).toFixed(0)} MB to ${(run.gzippedTo / 1048576).toFixed(0)} MB), deleted ${run.pruned} past their retention (${(run.prunedBytes / 1048576).toFixed(0)} MB)`);
+    const guard = dataGuardSettings(cfg);
+    const move = moveHolds.now(guard.movePauseDays);
+    const run = await runDataGuard({ dir: store.transcriptsDir, uploads: store.uploadsDir, spend, store, config: guard, move });
+    // Every pass says what it did, so that a pause or a switched-off guard is never silent (w11603).
+    console.log(guardLine(run));
+    if (move && guard.deleteChats && moveHolds.tell(move))
+      notifier.host('Old chats are kept while a project moves', `The data guard deletes no chats until ${new Date(move.until).toISOString().slice(0, 10)}, then goes on by itself. dataGuard.movePauseDays 0 ends the pause now.`);
     if (run.error) console.warn(`data guard: ${run.error}`);
     if (run.alert && Date.now() - lastGuardAlert > 24 * 3_600_000) {
       lastGuardAlert = Date.now();
