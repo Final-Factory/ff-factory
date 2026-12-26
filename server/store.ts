@@ -1396,6 +1396,17 @@ export class Store {
     this.stateFile.changedNow();
   }
 
+  /** Saves the ledger and resolves once it is on disk; false when that write failed or took over `timeoutMs` (w11565). */
+  async workSaved(timeoutMs = 10_000): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs)));
+    try {
+      return await Promise.race([this.workFile.savedNow(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Resolves once no background save is running or due (tests). */
   async saved() {
     await Promise.all([this.stateFile.idle(), this.workFile.idle()]);

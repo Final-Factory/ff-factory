@@ -44,7 +44,7 @@ export interface AgentNodeDeps {
   pin?: { exeSha256: string; treeSha256: string };
   /** The processes below Medium that hold anything under these folders (agentNodeHolders.ts by default); throws when it cannot tell. */
   holders?: (dirs: string[], o: { writesOnly: boolean }) => Promise<Holder[]>;
-  /** Tests: how long to wait between tries of a rename refused while the holders end (2 s). */
+  /** Tests: how long to wait between tries of a refused rename (2 s while the holders end, 1 s for a fresh node's move). */
   retryMs?: number;
   /** The account the daemon runs as, as icacls names it (currentAccount by default; tests pass their own). */
   account?: string;
@@ -665,7 +665,7 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
       }
     }
     try {
-      fs.renameSync(unpacked, dir);
+      await moveIntoPlace(unpacked, dir, d);
     } catch (e) {
       // Never leave the machine without node: the old folder goes back, and if even that fails, the line says where it is.
       if (old) {
@@ -719,6 +719,22 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
  */
 export const daemonNodeDir = (root: string) => path.join(root, 'daemon', DAEMON_NODE_FOLDER);
 export const daemonNodeExe = (root: string) => path.join(daemonNodeDir(root), 'node.exe');
+
+/**
+ * Move a freshly unpacked node into place, tried again when Windows refuses it for a moment: PR #2818's Windows CI run
+ * got EPERM here, probably a virus scanner or the node.exe just run for --version still holding the folder (w11578).
+ */
+async function moveIntoPlace(from: string, to: string, d: AgentNodeDeps): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (attempt === 5 || !['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((res) => setTimeout(res, d.retryMs ?? 1000));
+    }
+  }
+}
 
 /** Why the node at `dir` is not the pinned download, read by hashing; undefined when it is. Never runs it. */
 function pinnedTreeProblem(dir: string, pin: Pin): string | undefined {
@@ -824,7 +840,7 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
     if (bad) throw new Error(`the unpacked node is not the pinned download: ${bad}`);
     const got = await versionOf(d, path.join(unpacked, 'node.exe'));
     if (got !== AGENT_NODE.version) throw new Error(`the unpacked node says ${got ?? 'nothing'}, not ${AGENT_NODE.version}`);
-    fs.renameSync(unpacked, dir);
+    await moveIntoPlace(unpacked, dir, d);
     remove(stage);
     d.say(`Daemon node: ${AGENT_NODE.version} put at ${dir} (${why}).`);
     return exe;

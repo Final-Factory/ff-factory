@@ -96,6 +96,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'providers.ffbox.devRequests': { enabled: true },
   'intake.ffbox': { enabled: true },
   'intake.reviewers': ['ben'],
+  'intake.bugThreads.coverage.file': false,
   'intake.nightly.enabled': true,
   'intake.nightly.run': { enabled: true },
   'intake.nightly.review': { enabled: true },

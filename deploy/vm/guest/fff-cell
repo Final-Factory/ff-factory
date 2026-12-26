@@ -530,7 +530,7 @@ write_config() {
     jq -n --argjson port "$port" --arg d "$d" --arg name "$name" --arg url "$url" --argjson cm "$cm" '{
       port: $port, host: "127.0.0.1", trustProxy: false, publicUrl: $url,
       dataDir: ($d + "/data"), sandboxRoot: ($d + "/sandboxes"), standingRoot: ($d + "/agents"),
-      repo: {url: "", basePath: ($d + "/base"), refreshMinutes: 0},
+      repo: {url: "", basePath: ($d + "/base")},
       project: {name: $name},
       cellMode: $cm,
       limits: {minFreeRamGB: 0}, hostDiskPaths: [], review: {root: ($d + "/review")},

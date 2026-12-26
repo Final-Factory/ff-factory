@@ -744,6 +744,14 @@ the project archived at the hub.
 
 ### 4.8 What a cell does not run (F6)
 
+**Whose CI (w11565).** One portal looks after the CI of ffu and FinalFactory (the CI queue, the trunk watch, mass merges):
+Final Factory's cell, or the one portal of an install that has no such cell (`ownsGameCi`, server/config.ts). The main
+portal beside that cell, another project's cell and another project's own portal do not poll them. Polling was not harmless:
+the trunk watch acts on what it reads, so two portals would each have filed a red trunk's fix.
+
+**The base clone (w11565).** Each portal, main or cell, says it once when its base clone has had no good fetch for an hour,
+and once when it fetches again (`BaseFetchAlert`, server/baseRefresh.ts; kept in `<dataDir>/base-fetch.json`).
+
 One switch, `cellMode`, set by the hub (§4.5) and read where each service is built. A test starts a cell and checks
 that none of the "off" rows runs.
 
