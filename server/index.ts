@@ -1185,8 +1185,8 @@ if (cellRequests) {
  * (w8925) the All projects router, which names only the projects the caller holds. */
 const OPEN_WITHOUT_PROJECT = /^\/api\/(me|projects|admin\/.*|master\/route)$/;
 /** w8944 (docs/multi-project.md §8.1 H2): the hub's routes a portal owner reaches without a Final Factory grant: Portal
- * settings' vault and devices, and their own notifications. Each route checks the portal grant itself. */
-const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access)$/;
+ * settings' vault and devices, their own notifications, and a stopped project's Start button (w11544). Each route checks the portal grant itself. */
+const PORTAL_ROUTES = /^\/api\/(vault(\/.*)?|vault-agy(\/.*)?|devices(\/.*)?|push(\/.*)?|github\/recheck|machines\/[^/]+\/revoke-credential|for-me(\/.*)?|access|projects\/[^/]+\/start)$/;
 /** w8913/w8944: whether `username`, holding no grant to this project, may still reach `path`. */
 const openWithoutProject = (username: string, path: string) =>
   OPEN_WITHOUT_PROJECT.test(path) || voiceOpenWithoutProject(path, !!cfg.cellMode) || (!cfg.cellMode && PORTAL_ROUTES.test(path) && auth.ownsPortal(username));

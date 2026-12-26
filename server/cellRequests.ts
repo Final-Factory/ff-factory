@@ -46,12 +46,16 @@ export interface CellState {
   last?: CellResult;
 }
 
+/** How long the Start button says why the last start failed. */
+const FAILED_SHOWN_MS = 30 * 60_000;
+
 /** What the Start button shows (w11544). `here`: the cell runs on this server; `answering`: its last poll, undefined before one. */
-export function cellStartView(here: boolean, answering: boolean | undefined, state: CellState | undefined): CellStartView {
+export function cellStartView(here: boolean, answering: boolean | undefined, state: CellState | undefined, now = Date.now()): CellStartView {
   if (!here) return { canStart: false, why: 'its portal does not run on this server' };
   if (state?.pending) return { canStart: false, starting: state.pending !== 'archive', why: 'the server is still acting on another request for this project' };
   if (answering) return { canStart: false, why: 'it is already running' };
-  const failed = state?.last && !state.last.ok ? (state.last.error ?? 'no reason given') : undefined;
+  // An older failure is another outage's.
+  const failed = state?.last && !state.last.ok && state.last.action !== 'archive' && now - Date.parse(state.last.at) < FAILED_SHOWN_MS ? (state.last.error ?? 'no reason given') : undefined;
   return { canStart: true, ...(failed ? { failed } : {}) };
 }
 

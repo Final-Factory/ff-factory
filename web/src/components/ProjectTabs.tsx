@@ -410,7 +410,9 @@ export function ProjectDown() {
           <p className="small dim project-down-text" data-testid="project-down-why">
             {fix
               ? `It restarts by itself after a crash. If it stays down, Portal settings, under Projects, names the computer that runs it and says why it is down.`
-              : `The portal's admin can start it.`}
+              : portal
+                ? 'It restarts by itself after a crash.'
+                : `The portal's admin can start it.`}
           </p>
         )}
         {portal && !opening && <StartProject />}

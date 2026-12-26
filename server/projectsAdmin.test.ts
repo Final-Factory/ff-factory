@@ -102,7 +102,9 @@ test('the Start button shows only for a stopped project on this server, with why
   const stopping = cellStartView(true, false, { pending: 'archive' });
   assert.deepEqual([stopping.canStart, stopping.starting], [false, false]);
   const last = { v: 1 as const, action: 'start' as const, id: 'shop', at: '2026-12-26T07:00:00Z' };
-  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: false, error: 'it did not answer' } }), { canStart: true, failed: 'it did not answer' });
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: false, error: 'it did not answer' } }, Date.parse(last.at) + 60_000), { canStart: true, failed: 'it did not answer' });
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: false, error: 'it did not answer' } }, Date.parse(last.at) + 3_600_000), { canStart: true }, 'an earlier outage');
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, action: 'archive', ok: false, error: 'busy' } }, Date.parse(last.at)), { canStart: true }, 'not a start');
   assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: true } }), { canStart: true });
 });
 
