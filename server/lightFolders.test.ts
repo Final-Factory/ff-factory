@@ -192,7 +192,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { daemonUpdating?: (id: string) => boolean; isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { split?: (s: SessionInfo) => boolean; daemonUpdating?: (id: string) => boolean; isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -234,6 +234,7 @@ function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { daemonUp
     },
     ...(o.dropLight ? { dropLight: o.dropLight } : {}),
     ...(o.lightSweepLeft ? { lightSweepLeft: o.lightSweepLeft } : {}),
+    ...(o.split ? { split: o.split } : {}),
     ...(o.daemonUpdating ? { daemonUpdating: o.daemonUpdating } : {}),
   });
   return { p, machine, made, notes, reports, drained: () => drained };
@@ -283,7 +284,7 @@ test('w5924: nothing moves while the worker runs or holds a permission, or where
 test('w5924: the release pass never releases a light folder; it deletes an empty one whose work is over, keeps a new one and one with unpushed work', async () => {
   const done = worker('d', { machineSandbox: 'agent1', wakeAt: iso(NOW + 9 * 3600_000) });
   const open = worker('o', { machineSandbox: 'agent2', wakeAt: iso(NOW + 9 * 3600_000) });
-  const sbs = [sandbox('slot1'), light('agent1', { sessionIds: ['d'] }), light('agent2', { sessionIds: ['o'] }), light('agent3', { createdAt: iso(NOW - LIGHT_GRACE_MS + MIN) }), light('agent4')];
+  const sbs = [sandbox('slot1'), light('agent1', { sessionIds: ['d'] }), light('agent2', { sessionIds: ['o'] }), light('agent3', { createdAt: iso(NOW - LIGHT_GRACE_MS + MIN) }), light('agent4', { madeHere: true })];
   const dropped: string[] = [];
   let refuse = true;
   const k = kit([done, open], sbs, {
@@ -310,6 +311,33 @@ test('w5924: the release pass never releases a light folder; it deletes an empty
   assert.deepEqual(dropped, ['agent1']);
   assert.ok(!dropped.includes('agent4'));
   assert.equal(k.reports.filter((t) => /agent4/.test(t)).length, 1);
+});
+
+test("w11545: beast after the move: the light sweep keeps the folder of a worker this portal does not know, and one it neither made nor has a worker of", async () => {
+  const done = worker('d', { machineSandbox: 'agent1', wakeAt: iso(NOW + 9 * 3600_000) });
+  const both = worker('b', { machineSandbox: 'agent2', wakeAt: iso(NOW + 9 * 3600_000) });
+  // agent11 and agent21 were Final Factory's; agent2 had a worker of each portal.
+  const sbs = [light('agent1', { sessionIds: ['d'] }), light('agent2', { sessionIds: ['b', 'moved02'] }), light('agent11', { sessionIds: ['moved11'] }), light('agent21'), light('agent22', { madeHere: true, sessionIds: ['moved22'] })];
+  const dropped: string[] = [];
+  const k = kit([done, both], sbs, { workOver: () => 'its request is closed (w1 done)', dropLight: async (_m, id) => void dropped.push(id) });
+  k.p.tick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(dropped, ['agent1'], 'the control: only the folder of its own finished worker');
+});
+
+test('w11545: lothdesktop/agent9: the light sweep asks for no folder of a worker whose requests went partly to another portal, however often it runs', async () => {
+  // Known here, stopped, its requests here closed; its Final Factory requests are in the other portal.
+  const shared = worker('238732e7', { machineSandbox: 'agent9' });
+  const own = worker('own', { machineSandbox: 'agent10' });
+  const sbs = [light('agent9', { sessionIds: ['238732e7'] }), light('agent10', { sessionIds: ['own'] })];
+  const dropped: string[] = [];
+  const k = kit([shared, own], sbs, { workOver: () => 'its request is closed (w1 done)', split: (s) => s.id === '238732e7', dropLight: async (_m, id) => void dropped.push(id) });
+  for (let i = 0; i < 3; i++) {
+    k.p.tick();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(dropped.includes('agent10') && !dropped.includes('agent9'), dropped.join(' '));
+  assert.equal(shared.placeReleased, undefined, 'nor is it marked as having left');
 });
 
 test('w6769: the light sweep reads the sessions once per pass, not once per folder, with the same verdicts', async () => {
@@ -786,7 +814,7 @@ test('w11250: no folder is asked about while its daemon is updated, and one cut 
   let updating = true;
   let asked = 0;
   let err: Error = Object.assign(new Error('machine pc did not answer in 10 minutes: its daemon restarted or its link dropped meanwhile'), { cut: true });
-  const k = kit([], [light('agent1')], { now: () => now, daemonUpdating: (id) => id === 'pc' && updating, dropLight: async () => (asked++, assert.fail(err)) });
+  const k = kit([], [light('agent1', { madeHere: true })], { now: () => now, daemonUpdating: (id) => id === 'pc' && updating, dropLight: async () => (asked++, assert.fail(err)) });
   const pass = async () => {
     k.p.tick();
     await new Promise((r) => setTimeout(r, 10));

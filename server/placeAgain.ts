@@ -553,6 +553,8 @@ export interface PlaceAgainDeps {
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
   dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  /** w11545: whether a worker also had requests that are in another portal now (Store.split), so a folder it was in may hold that portal's work. */
+  split?: (s: SessionInfo) => boolean;
   /** w11250: the rollout after a deploy is updating this computer's daemon now: it restarts within minutes, and a check it runs is lost with it. */
   daemonUpdating?: (machineId: string) => boolean;
   /** w10896 (server/folderSaves.ts): what the ledger says of a light folder's unsaved work. An open request on it keeps it; a state a closed one cleared may go now. */
@@ -1427,16 +1429,19 @@ export class PlaceAgain {
     if (this.d.looseAttachments) {
       const lam = looseAttachmentsMode(this.d.looseAttachments());
       if (this.lastLooseAttachments && this.lastLooseAttachments !== lam) this.dropRefused.clear();
+      // w11545: this sweep is the portal's, so its mode shows in the portal's log, not in a computer's.
+      if (this.lastLooseAttachments !== lam) console.log(`place again: light sweep: loose attachments are on ${lam}; a folder whose worker this portal does not know is kept (w11545)`);
       this.lastLooseAttachments = lam;
     }
     // w6769: the store's sessions grouped by machine and folder once, in store order: a copy and filter of every session per
     // light folder was the release pass's largest own time (lightSweep 21 s of its 267 s of blocks, 05-12Z on 2026-11-28).
     // Nothing below moves a session to another machine or folder, so the groups hold for the whole sweep.
     let byFolder: Map<string, SessionInfo[]> | undefined;
+    const ids = new Set<string>();
     const sessionsIn = (machineId: string, sandbox: string): SessionInfo[] => {
       if (!byFolder) {
         byFolder = new Map();
-        for (const s of this.d.sessions()) if (s.machineId && s.machineSandbox) (byFolder.get(`${s.machineId}\0${s.machineSandbox}`) ?? byFolder.set(`${s.machineId}\0${s.machineSandbox}`, []).get(`${s.machineId}\0${s.machineSandbox}`)!).push(s);
+        for (const s of this.d.sessions()) if ((ids.add(s.id), s.machineId && s.machineSandbox)) (byFolder.get(`${s.machineId}\0${s.machineSandbox}`) ?? byFolder.set(`${s.machineId}\0${s.machineSandbox}`, []).get(`${s.machineId}\0${s.machineSandbox}`)!).push(s);
       }
       return byFolder.get(`${machineId}\0${sandbox}`) ?? [];
     };
@@ -1455,6 +1460,7 @@ export class PlaceAgain {
         const cleared = saving?.cleared && this.clearedTried.get(key) !== saving.cleared ? saving.cleared : undefined;
         if (!cleared && this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
         const here = sessionsIn(m.id, sb.id);
+        if (this.lightStranger(m.id, sb, here, ids)) continue;
         const holders = here.filter((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s));
         let left: SessionInfo[] = [];
         if (holders.length) {
@@ -1507,8 +1513,29 @@ export class PlaceAgain {
           });
         this.pending.add(p);
       }
-      this.lightRetire(m, (id) => sessionsIn(m.id, id), did);
+      this.lightRetire(m, (id) => sessionsIn(m.id, id), did, ids);
     }
+  }
+
+  /** Light folders said to be kept for a worker this portal does not know, `<machine>/<id>@<createdAt>` (w11545). */
+  private readonly strangerSaid = new Set<string>();
+
+  /**
+   * w11545: whether light folder `sb` may hold the work of a worker this portal does not know (one that moved to a project's own
+   * portal): a worker recorded in it is not in the store or had requests that went there too (Store.split), or no worker of this portal was ever in it and this portal did not make it.
+   * One who left before it was made (its number is used again) says nothing of it. It is kept, and said once.
+   */
+  private lightStranger(machineId: string, sb: MachineSandbox, here: SessionInfo[], known: ReadonlySet<string>): boolean {
+    const were = here.filter((s) => !(s.placeReleased && madeAfter(sb, s.placeReleased.at)));
+    const gone = [...(sb.sessionIds ?? []).filter((id) => !known.has(id)), ...(sb.madeHere ? [] : were.filter((s) => this.d.split?.(s)).map((s) => s.id))];
+    const ours = sb.madeHere || were.length > 0;
+    if (!gone.length && ours) return false;
+    const seen = `${machineId}/${sb.id}@${sb.createdAt}`;
+    if (!this.strangerSaid.has(seen)) {
+      this.strangerSaid.add(seen);
+      console.warn(`place again: light agent folder ${machineId}/${sb.id} kept: ${gone.length ? `this portal does not know its worker${gone.length > 1 ? 's' : ''} ${gone.join(', ')}, or not all of their requests` : 'this portal did not make it and knows no worker of it'} (w11545)`);
+    }
+    return true;
   }
 
   /**
@@ -1573,7 +1600,7 @@ export class PlaceAgain {
    * about again after LIGHT_RETRY_MS, or once its worker worked again. Its workers are marked before the ask, so a message
    * meanwhile waits for the answer (answer) and no turn starts in a folder that is going.
    */
-  private lightRetire(m: Machine, sessionsIn: (id: string) => SessionInfo[], did: string[]) {
+  private lightRetire(m: Machine, sessionsIn: (id: string) => SessionInfo[], did: string[], known: ReadonlySet<string>) {
     const now = this.now();
     const folders = (m.sandboxes ?? []).filter((sb) => isLight(sb) && sb.status === 'ready' && !this.dropping.has(`${m.id}/${sb.id}`));
     const limit = this.d.lightCap?.(m);
@@ -1589,6 +1616,7 @@ export class PlaceAgain {
     const may = folders
       .map((sb) => ({ sb, here: sessionsIn(sb.id) }))
       .filter(({ sb, here }) => {
+        if (this.lightStranger(m.id, sb, here, known)) return false;
         const why = this.lightKeepWhy(m.id, sb, here, now);
         if (why) stays.set(`${sb.id}@${sb.createdAt}`, why);
         if (why && early !== 'off' && !this.lightKeepWhy(m.id, sb, here, now, true)) soon.add(sb.id);

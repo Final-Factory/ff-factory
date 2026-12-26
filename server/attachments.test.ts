@@ -446,3 +446,15 @@ test('w11175: the timed runs whose results are stored, by the archive name, unti
   store.prune();
   assert.deepEqual(store.timedResults('lothdesktop'), []);
 });
+
+test('w11545: a record from before the portal was split never goes by age, a later one does', async (t) => {
+  const { store, clock } = setup(t, { retentionDays: 30 });
+  const before = await upload(store, 'save.zip', randomBytes(1000));
+  store.keepBefore = clock.now;
+  clock.now += DAY;
+  const after = await upload(store, 'later.zip', randomBytes(1000));
+  clock.now += 90 * DAY;
+  assert.deepEqual(store.prune(), { records: 1, blobs: 1, partials: 0 });
+  assert.ok(store.get(before.id) && fs.existsSync(store.blobPath(before.sha256)));
+  assert.equal(store.get(after.id), undefined);
+});

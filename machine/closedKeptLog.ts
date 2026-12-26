@@ -98,11 +98,14 @@ export interface SessionFacts {
   /** Its agent host's folder: how it looks (machine/agentHost.ts hostLook) and the pid it names. */
   host?: { look: 'starting' | 'alive' | 'stale' | 'gone'; pid?: number };
   resumable: boolean;
+  /** Why it stays, when the portal does not know its worker (w11545, server/knownWorker.ts). */
+  unknown?: string;
 }
 
 /** Why a stopped worker's folder is not judged a closed worker's, or undefined when it is used or is judged. */
 export function notClosedWhy(f: SessionFacts): string | undefined {
   if (f.used) return undefined;
+  if (f.unknown) return f.unknown;
   if (f.host && f.host.look !== 'gone') return `its worker is not judged closed: its agent host folder looks ${f.host.look}${f.host.pid ? ` (process ${f.host.pid} runs)` : ''}`;
   if (f.resumable) return 'its worker is not judged closed: the portal lists it as one that may come back, on no open request';
   return undefined;

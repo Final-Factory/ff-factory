@@ -162,6 +162,8 @@ export async function runMediaRetention(o: {
   work: Iterable<WorkLike>;
   now?: number;
   dryRun?: boolean;
+  /** w11545: this portal's data was split at `at` (ms); `part`: a session with requests in the other portal too. */
+  split?: { at: number; part: (s: SessionLike) => boolean };
 }): Promise<MediaRun> {
   const now = o.now ?? Date.now();
   const days = o.days;
@@ -170,7 +172,9 @@ export async function runMediaRetention(o: {
   if (!(days > 0)) return run;
   const cutoff = now - days * DAY;
   const sessions = new Map([...o.sessions].map((s) => [s.id, s]));
-  const holds = mediaHolds(sessions.values(), o.work);
+  const work = [...o.work];
+  const ledger = new Set(work.map((w) => w.id.toLowerCase()));
+  const holds = mediaHolds(sessions.values(), work);
   // A whole name only: "a" in "a.png" must not match every "a" in a question.
   const named = (s: string) => new RegExp(`(?<![\\w-])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(holds.text);
 
@@ -216,7 +220,9 @@ export async function runMediaRetention(o: {
     if (!d.isDirectory()) continue;
     const dir = path.join(o.uploadDir, d.name);
     const s = sessions.get(d.name);
-    const whole = holds.sessions.has(d.name);
+    // w11545: after a split, a session this portal does not have (or has only in part) may be at work in the other portal; and a
+    // request that moved may name a picture of any session from before the split, which this portal's ledger no longer shows.
+    const whole = holds.sessions.has(d.name) || (!!o.split && (!s || o.split.part(s)));
     // A worker's transcript is idle from its last activity; a chat that never goes idle counts each picture from its own time.
     const idleFrom = s && s.kind === 'worker' ? Date.parse(s.lastActivityAt) || 0 : 0;
     const picked: Candidate[] = [];
@@ -226,7 +232,7 @@ export async function runMediaRetention(o: {
       if (!st?.isFile()) continue;
       add(summary.inventory.uploads, st.size);
       if (Math.max(st.mtimeMs, idleFrom) > cutoff) add(summary.keptYoung, st.size);
-      else if (whole || named(f.name.slice(0, f.name.lastIndexOf('.')))) add(summary.keptReferenced, st.size);
+      else if (whole || (!!o.split && st.mtimeMs <= o.split.at) || named(f.name.slice(0, f.name.lastIndexOf('.')))) add(summary.keptReferenced, st.size);
       else picked.push({ file: path.join(dir, f.name), bytes: st.size, with: [] });
     }
     await take(dir, `uploads of session ${d.name}`, picked);
@@ -237,7 +243,7 @@ export async function runMediaRetention(o: {
     if (!d.isDirectory() || d.name.startsWith('.')) continue;
     const dir = path.join(o.reviewRoot, d.name);
     const req = topicRequest(d.name);
-    const whole = !!req && holds.requests.has(req);
+    const whole = !!req && (holds.requests.has(req) || (!!o.split && !ledger.has(req)));
     const previewDir = path.join(dir, '.preview');
     const previews = new Map<string, number>();
     for (const p of await list(previewDir)) {
@@ -255,7 +261,7 @@ export async function runMediaRetention(o: {
       const size = st.size + (pv ?? 0);
       add(summary.inventory.review, size);
       if (st.mtimeMs > cutoff) add(summary.keptYoung, size);
-      else if (whole || named(`${d.name}/${f.name}`)) add(summary.keptReferenced, size);
+      else if (whole || (!req && o.split && st.mtimeMs <= o.split.at) || named(`${d.name}/${f.name}`)) add(summary.keptReferenced, size);
       else picked.push({ file: path.join(dir, f.name), bytes: st.size, with: pv === undefined ? [] : [{ file: path.join(previewDir, `${f.name}.mp4`), bytes: pv }] });
     }
     // A preview whose original is gone already (removed by a person): it is a video copy nobody can reach.

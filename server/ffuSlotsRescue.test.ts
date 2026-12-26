@@ -75,7 +75,7 @@ test("w6484: the daemon's sweep process (runFfuSlotSweep, no session) frees a fi
   assert.equal(takeSlot(at(root, 'bbbb2222', NOW, { live: ['aaaa1111', 'bbbb2222'], max: 3 }), { branch: 'feat', remote }), 'slot2');
   const factsFile = path.join(root, 'cleanup-facts.json');
   // aaaa1111 has gone; bbbb2222 still runs, though on no open request: the sessionless sweep leaves it to a take (w6495)
-  fs.writeFileSync(factsFile, JSON.stringify({ at: new Date().toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: ['bbbb2222'], resumable: [], open: [], closed: [], owners: {} }));
+  fs.writeFileSync(factsFile, JSON.stringify({ at: new Date().toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: ['bbbb2222'], resumable: [], open: [], closed: [], owners: {}, known: ['aaaa1111', 'bbbb2222'] }));
   const r = await runFfuSlotSweep({ root, factsFile, max: 3 });
   assert.equal(r.ok, true, r.out);
   assert.match(r.out, /ffu-slot: freed slot1: held by aaaa1111, which is on no open request, and its work is pushed/);
