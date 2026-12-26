@@ -3,3 +3,5 @@
   folder of a worker the portal does not know, or whose requests are partly in another portal, is kept by every rule, the low-space
   passes included. `staleOutput` on dry-run now keeps every worker's temp folder. And a finished worker's clone with uncommitted or
   untracked files, or one git cannot read, stays and is listed; until now only commits and stashes kept it.
+  Programs such a worker left running are left alone as well. At each connection a computer's log says that the rule is in force and
+  which temp folders it keeps; the portal's log says the light sweep's mode.

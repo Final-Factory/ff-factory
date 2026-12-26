@@ -59,6 +59,7 @@ interface Inner {
   portalSessions: Set<string>;
   saidDone: Set<string>;
   partKnown: Set<string>;
+  sayUnknownRule(): void;
   resumable: Set<string>;
   owners?: Record<string, unknown>;
   welcomed: boolean;
@@ -235,6 +236,19 @@ test('w11545: a worker with requests in both portals is not judged finished by e
   assert.deepEqual(d.erasedSessionDirs(), []);
   assert.match(neverDelete(path.join(w.temp, 'ffa-238732e7'), d.cleanupGuard()) ?? '', /./);
   assert.deepEqual(d.cleanupFacts().known, ['b27e1b00']);
+});
+
+test("w11545: a computer's log says the rule is in force and which folders it keeps, once until that changes", (t) => {
+  const w = place(t);
+  for (const id of ['a0a0a0a0', 'c1c1c1c1']) w.folder(id);
+  const d = daemon(t, w.root, ['a0a0a0a0'], 'on');
+  const said: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void said.push(a.join(' ')));
+  d.sayUnknownRule();
+  d.sayUnknownRule();
+  const lines = said.filter((l) => l.includes('what a worker this portal does not know left here is kept'));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /lists 1 worker\(s\).* 1 temp folder\(s\) here are kept by it: c1c1c1c1; the stale output rule is "on"/);
 });
 
 test("w11545: who had requests on both sides is read from the split's backup, once; without it every worker from before the split counts", (t) => {

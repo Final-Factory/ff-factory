@@ -1429,6 +1429,8 @@ export class PlaceAgain {
     if (this.d.looseAttachments) {
       const lam = looseAttachmentsMode(this.d.looseAttachments());
       if (this.lastLooseAttachments && this.lastLooseAttachments !== lam) this.dropRefused.clear();
+      // w11545: this sweep is the portal's, so its mode shows in the portal's log, not in a computer's.
+      if (this.lastLooseAttachments !== lam) console.log(`place again: light sweep: loose attachments are on ${lam}; a folder whose worker this portal does not know is kept (w11545)`);
       this.lastLooseAttachments = lam;
     }
     // w6769: the store's sessions grouped by machine and folder once, in store order: a copy and filter of every session per

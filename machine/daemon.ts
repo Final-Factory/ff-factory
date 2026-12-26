@@ -1972,6 +1972,7 @@ export class Daemon {
         : {}),
       sessionLive: (id) => this.sessionLive(id),
       sessionKnown: (id) => this.entries.has(id) || this.portalSessions.has(id) || this.hostSessions.has(id),
+      stranger: (id) => (this.portalKnows(id) ? undefined : unknownWorkerWhy(id)),
       resumable: (id) => this.resumable.has(id),
       // w4588: an open request this session was on that moved to another worker still waits for what it left
       movedRequests: (id) => movedRequestsOf(this.owners?.[id]),
@@ -3844,6 +3845,23 @@ export class Daemon {
     const is = (ids: Iterable<string>) => [...ids].some((x) => x.toLowerCase() === id.toLowerCase());
     if (is(this.partKnown)) return false;
     return this.portalSessions.has(id) || this.entries.has(id) || is(this.portalSessions) || is(this.entries.keys());
+  }
+
+  private unknownRuleSaid = '';
+
+  /** w11545: one line in this computer's log, at each welcome that changes it, that shows the rule is in force here and what it keeps. */
+  private sayUnknownRule(): void {
+    const ids = this.agentTempRoots().flatMap((r) => {
+      try {
+        return fs.readdirSync(r).flatMap((n) => /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1] ?? []);
+      } catch {
+        return [];
+      }
+    });
+    const kept = [...new Set(ids)].filter((id) => !this.portalKnows(id));
+    const line = `clean-up: what a worker this portal does not know left here is kept, by every pass, a low disk's too (w11545): the portal lists ${this.portalSessions.size} worker(s), ${this.partKnown.size} of them in part; ${kept.length} temp folder(s) here are kept by it${kept.length ? `: ${kept.slice(0, 40).join(', ')}${kept.length > 40 ? ', ...' : ''}` : ''}; the stale output rule is "${staleOutputSettings(this.cleanupSettings.staleOutput).mode}"`;
+    if (line !== this.unknownRuleSaid) log(line);
+    this.unknownRuleSaid = line;
   }
 
   /** w11545: stale output on dry-run keeps every worker's temp folder, from every pass and from the sweep of a stopped worker's. */
@@ -10224,6 +10242,7 @@ export class Daemon {
         }
         this.pool.settle();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
+        this.sayUnknownRule();
         const known = new Set(msg.sessions.map((s) => s.id));
         let dropped = 0;
         for (const [id, e] of this.entries) {
