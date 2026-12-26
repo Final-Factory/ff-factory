@@ -1740,7 +1740,7 @@ export class OpsWorker {
     if (o.ffuTakeAdmission !== undefined && o.ffuTakeAdmission !== 'off' && o.ffuTakeAdmission !== 'warn' && o.ffuTakeAdmission !== 'on') throw new Error('ffu_take_admission: off, warn or on');
     // w8741: daemon.json `runnerTargetMode` (w6291, the FFU CI runners' cargo-target cap), every OS: off is the way back.
     if (o.runnerTargetCap !== undefined && o.runnerTargetCap !== 'off' && o.runnerTargetCap !== 'warn' && o.runnerTargetCap !== 'on') throw new Error('runner_target_cap: off, warn or on');
-    // w11366: daemon.json `smallLeavingsMode` (w11175) and `playerCacheMode` (w11176), every OS: warn is the default and way back.
+    // w11366: daemon.json `smallLeavingsMode` (w11175, warn default) and `playerCacheMode` (w11176, on default everywhere except m5 under Ben's hold), every OS: warn/off is the way back.
     if (o.smallLeavings !== undefined && o.smallLeavings !== 'off' && o.smallLeavings !== 'warn' && o.smallLeavings !== 'on') throw new Error('small_leavings: off, warn or on');
     if (o.playerCache !== undefined && o.playerCache !== 'off' && o.playerCache !== 'warn' && o.playerCache !== 'on') throw new Error('player_cache: off, warn or on');
     // w6913: the helper baseline report (daemon.json `helperHeal`), every OS can write it; Windows reads it.

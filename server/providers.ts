@@ -4,6 +4,7 @@
 // slots (capacity), its conversations, and the reports ffintake files (intake). Phase 1 is read-only:
 // nothing here can send FFBox work. Wire format: server/providerProtocol.ts; for the connector's author:
 // docs/ffbox-connector-contract.md.
+import { providerAtHome, type ProviderHome } from './cellProvider.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
@@ -673,6 +674,7 @@ export class ProviderManager {
 
   /** The summary the sidebar, the page header and system_status read. */
   summary(): Provider {
+    if (this.home) return providerAtHome(this.id, this.name, this.home);
     const now = this.now();
     const tokenProblem = ffboxTokenProblem(this.cfg);
     const active = this.data.conversations.filter((c) => c.state === 'running' || c.state === 'queued').length;
@@ -682,7 +684,6 @@ export class ProviderManager {
       enabled: this.enabled,
       tokenSet: !tokenProblem,
       ...(tokenProblem ? { tokenProblem } : {}),
-      ...(!this.enabled && this.cfg.hub?.finalFactoryCell ? { movedTo: "Final Factory's portal" } : {}),
       ...(this.refused && !this.online ? { refused: this.refused } : {}),
       online: this.online,
       connectedSince: this.link?.hello ? new Date(this.link.since).toISOString() : undefined,
@@ -734,10 +735,35 @@ export class ProviderManager {
     this.emitTimer.unref();
   }
 
+  /** The main portal after the split: whose portal FFBox is linked to, and what that says of it (server/cellProvider.ts). */
+  home?: ProviderHome;
+  private homeSent?: string;
+
+  /** Whether `user` may see FFBox here: linked to a project's portal, only people with a grant to that project. */
+  visibleTo(user: string | undefined): boolean {
+    return !this.home || user === undefined || this.home.sees(user);
+  }
+
+  /** The project's portal was asked again: tell the pages when what it says of FFBox moved. */
+  homePolled() {
+    if (!this.home) return;
+    const provider = this.summary();
+    const key = JSON.stringify(provider);
+    if (key === this.homeSent) return;
+    this.homeSent = key;
+    emit({ type: 'provider', provider });
+  }
+
   /** For system_status: one line, or none when the provider is off and has never been set up. */
   statusLine(): string | undefined {
     const p = this.summary();
-    if (p.movedTo) return `FFBox: moved to ${p.movedTo}`;
+    if (p.home) {
+      const portal = `${p.home.name}'s portal`;
+      if (p.home.state === 'unknown') return `FFBox: not known: it is linked to ${portal}, which does not say (no answer, or an older release)`;
+      const seen = p.lastSeen ? `last seen ${p.lastSeen}` : 'never connected';
+      if (p.home.state === 'offline') return `FFBox: offline in ${portal} (${!p.enabled ? 'switched off there' : !p.tokenSet ? 'no connector token there' : seen})`;
+      return [`FFBox: online, in ${portal} (${seen})`, ...(p.capacity ? [`${p.capacity.state}; queue ${p.capacity.queue}`] : []), `${p.counts.active} conversation(s) running or queued`, metricsLine(p.metrics, this.now())].join(' · ');
+    }
     if (!p.enabled) return p.tokenSet ? 'FFBox: switched off (providers.ffbox.enabled)' : undefined;
     if (!p.tokenSet) return `FFBox: enabled, but ${p.tokenProblem}, so every connection is refused (a new token: node server/providerToken.ts)`;
     if (!p.online) {

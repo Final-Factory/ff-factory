@@ -89,6 +89,8 @@ export const KEPT_FF_ENV = new Set([
   'FF_KEEP_AWAKE',
   'FF_REAL_PROCS',
   'FF_TIMING_TESTS',
+  // w11552: CI's two-portals job runs server/twoPortals.test.ts; unset in CI, it skips
+  'FF_TWO_PORTALS_TEST',
   // w7864: the real sccache the compile cache's real-binary tests run (server/w7864CompileCache.test.ts); unset, they skip
   'FF_TEST_SCCACHE',
   'FF_NETWORK_TESTS',

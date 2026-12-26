@@ -463,12 +463,14 @@ export class MachineRollout {
   }
 
   /** A verified deploy's marker, taken once: a new rollout for its commit. */
-  private takeVerified() {
+  private async takeVerified(): Promise<void> {
     // On every tick: from the last look, so a hung disk holds no event loop here (w11167: this took 1.0 s on BEAST).
     if (fileKey(this.marker) === 'missing') return;
+    let text: string;
     let v: { sha?: string; previous?: string; at?: string } | undefined;
     try {
-      v = JSON.parse(fs.readFileSync(this.marker, 'utf8').replace(/^﻿/, ''));
+      text = await fs.promises.readFile(this.marker, 'utf8');
+      v = JSON.parse(text.replace(/^﻿/, ''));
     } catch {
       return; // being written; next tick
     }
@@ -479,16 +481,15 @@ export class MachineRollout {
       const tools = this.d.tools?.() !== false;
       this.benchSeen.clear();
       this.state = { sha, previous: v?.previous || undefined, verifiedAt: new Date(at).toISOString(), ...(by ? { by } : {}), ...(tools ? { tools } : {}), verified: this.passedBefore(), machines: {} };
-      this.saveNow();
+      this.save();
       console.log(`machine rollout: portal ${sha.slice(0, 9)} verified${by ? ` (deploy asked for by ${by.userId})` : ''}; updating the machines' daemons${tools ? ' and agent tools' : ''}`);
       this.d.onVerified?.(sha);
     }
-    // Retired only after the state is saved: a crash in between takes the marker again.
-    try {
-      fs.renameSync(this.marker, path.join(this.d.dataDir, 'update.verified.done.json'));
-    } catch {
-      fs.rmSync(this.marker, { force: true });
-    }
+    // Retired only after the state is on disk: a crash in between takes the marker again. A save that failed leaves it for the next tick.
+    if (this.snap.pending && !(await this.snap.savedNow())) return;
+    // A newer deploy's marker that came while the disk was slow is not this one: the next tick takes it.
+    if ((await fs.promises.readFile(this.marker, 'utf8').catch(() => undefined)) !== text) return;
+    await fs.promises.rename(this.marker, path.join(this.d.dataDir, 'update.verified.done.json')).catch(() => fs.promises.rm(this.marker, { force: true }));
   }
 
   /** One pass: take a verification, update every machine that is online and not done, send what is due. */
@@ -497,7 +498,7 @@ export class MachineRollout {
     this.busy = true;
     const publishing: Promise<void>[] = [];
     try {
-      this.takeVerified();
+      await this.takeVerified();
       const sha = this.state.sha;
       if (!sha) return;
       // A machine removed since is not waited for.

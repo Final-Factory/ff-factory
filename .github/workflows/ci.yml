@@ -222,6 +222,48 @@ jobs:
           # green only when the root test ran (a skipped one passes unseen otherwise, w7106 B1)
           t='w8274: as root the step loads the rules, reads them back, reruns with no duplicates, and removes them'
           grep -F "✔ $t" root-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+      # w11147: the daemon ends git processes it proves abandoned. Proven with real git on Linux and macOS here (as this
+      # job already has both), on Windows in windows.yml.
+      - name: Real git, what is left of a cut-off fetch is found and ended
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec --test-name-pattern='with real git, off Windows' server/abandonedGit.test.ts 2>&1 | tee git-tests.txt
+          names=('w11147: with real git, off Windows: what is left of a cut-off fetch is found and ended')
+          if [ "$RUNNER_OS" = macOS ]; then names+=("w11147: with real git, off Windows: the same with Apple's git"); fi
+          for t in "${names[@]}"; do
+            grep -F "✔ $t" git-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+          done
+
+  two-portals:
+    if: github.event_name != 'push'
+    # Two portals' daemons on one computer (w11552): the real daemons on a scratch folder, on each OS a computer of ours runs.
+    # A case that does not hold yet is a "todo" (OPEN in the test); no computer is connected while there is one
+    # (docs/two-portals-first-connection.md).
+    name: Two portals on one computer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: The cases
+        env:
+          FF_TWO_PORTALS_TEST: '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/twoPortals.test.ts 2>&1 | tee two-portals.txt
+          grep -E '✔ two portals on one computer' two-portals.txt >/dev/null || { echo '::error::the cases did not run'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.
