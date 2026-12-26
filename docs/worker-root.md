@@ -1746,6 +1746,25 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
       clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
       everywhere (default on; Linux only).
+    - **Under `"on"`, symlinks into the seed instead** (w11605): every light folder's full copy cost 2.40 GB on biscuit. The
+      seed is read-only to workers there, and a write through a symlink is a write to the seed's own path, so the lock
+      refuses it (a hard link would be a second, writable name). `SlotCacheTool.symlink` names the folders whose files the
+      clone links (GNU `cp -Rs`, with a worker's rights); the folders themselves are the slot's own, so a tool adds, replaces
+      and deletes files there as in a copy, and what it adds goes back to the seed at the daily refresh (a link never does).
+
+      | Cache | In the clone |
+      | --- | --- |
+      | npm | `_cacache/content-v<N>` symlinked; `index-v5` (appended to in place) copied |
+      | Playwright | the folders inside each browser revision symlinked; its marker files, which Playwright writes again, and `.links` copied |
+      | cargo | `registry/cache` (the `.crate` files) symlinked; `registry/src` and `git/checkouts` left out, since cargo unpacks them again, offline; the index and `git/db` copied |
+      | uv, pip, NuGet, UPM, .NET | copied: next to nothing in a Linux seed (uv's archives never go back there) |
+
+      The marker lists these tools as `symlinked`; such a clone is a whole one. A link whose seed file is gone reads as a
+      missing file: npm fetches it again; for cargo and Playwright nothing removes a seed's entries, so whoever empties one
+      by hand has the clones made again. While the lock is lowered to `"warn"` or `"off"` later, the links lead to seeds
+      workers may write, as the hard links above do. A full copy made before this becomes links at its next refresh or when
+      its folder is made again. Disks with block clones (macOS, a Windows Dev Drive, Btrfs, XFS) keep them; on Windows a file
+      symlink needs a privilege Low workers lack. `slotCacheLinks: "off"` turns this off too.
     - **The uv seed is pruned before it is cloned** (`UvCachePruner.fresh`, unless a prune ran in the last 6 h), so its
       garbage (6.1 GB freed on biscuit at one prune) is never copied into a new clone.
     - **No clone while the disk is short of space.** While the pool's disk state is not `ok`, or the last clean-up pass
