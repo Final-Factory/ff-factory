@@ -210,6 +210,35 @@ export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'f
   return `Answer on ${w.id} (${w.title}). It asked: “${asked.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer (update_work note).`;
 }
 
+/**
+ * What a message ownerAnswerMessage or answerMessage made says: its request, the question it quotes and the answer alone,
+ * never the page's words around them (w11569). Undefined for a message a person typed.
+ */
+export function clicked(message: string): { id: string; asked: string; answer: string } | undefined {
+  const m = message.trim();
+  const id = /^Answer on (w\d+) \(/.exec(m)?.[1];
+  const head = 'It asked: \u201c';
+  const start = m.indexOf(head);
+  const to = m.lastIndexOf('\n\n');
+  if (!id || start < 0 || !m.slice(to).includes(`Please put this on ${id} as my answer`)) return undefined;
+  const from = m.indexOf('\u201d\n\n', start);
+  const answer = from > 0 && to > from + 3 ? m.slice(from + 3, to).trim() : '';
+  return answer ? { id, asked: m.slice(start + head.length, from), answer } : undefined;
+}
+
+/** Whether a click quoting `asked` quotes this question. */
+export function quotes(asked: string, question: string): boolean {
+  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+  return flat(splitMedia(question).text.slice(0, 300)) === flat(asked);
+}
+
+/** Whether a click quoting `asked` was on the card `w` shows: all its questions, or one of them that is a card of its own. */
+export function clickedOn(asked: string, w: Pick<WorkItem, 'id' | 'title' | 'question' | 'flag' | 'needsYou'>): boolean {
+  const { asks, text } = cardQuestions(w);
+  const each = asks.map((a) => splitMedia(a.question).text);
+  return [each.length ? each.join(' / ') : text, ...(w.needsYou?.asks ?? w.question?.asks ?? []).map((a) => a.question)].some((q) => quotes(asked, q));
+}
+
 /** The stills and clips a card previews: the question's own media first, then the review files the wait names. */
 export function cardMedia(ask: Ask | undefined, previews: readonly string[]): { url: string; alt: string }[] {
   const out: { url: string; alt: string }[] = [];

@@ -395,6 +395,13 @@ export class TokenSwitch {
     return undefined;
   }
 
+  /** w11569: the same for one orchestrator's chat, by its session id: a card it cannot review goes to its person at once. */
+  limited(sessionId: string): string | undefined {
+    const st = this.streaks.get(sessionId);
+    const until = st ? this.untilOf(st) : 0;
+    return st && until > this.now() ? `rate-limited on ${st.label} until ${hhmm(until)}` : undefined;
+  }
+
   /** Count a turn of an orchestrator that ended on the limit on `account`; the streak once it reaches LIMIT_STREAK and is not alerted yet. */
   private count(s: SessionInfo, account: string, label: string): LimitStreak | undefined {
     const was = this.streaks.get(s.id);

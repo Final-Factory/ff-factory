@@ -48,6 +48,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   machineLinkTailnet: 'off',
   agentAccount: 'on',
   movedAwayWorkers: 'on',
+  cardReview: 'log',
   moveRescue: { default: 'warn' },
   checkoutPin: { machines: { lothdesktop: 'warn' } },
   portalSsh: { machines: { lothdesktop: 'enforce' } },
