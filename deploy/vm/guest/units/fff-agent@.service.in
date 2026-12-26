@@ -52,4 +52,9 @@ BindPaths=@AGENT_VIEWS@/claude:@PORTAL_DIR@/home/.claude @AGENT_VIEWS@/memory:@P
 InaccessiblePaths=-@PORTAL_DIR@/home/.claude/.credentials.json -@PORTAL_DIR@/data/vapid.json
 ReadWritePaths=@AGENT_ROOT@ @PORTAL_DIR@/home/.claude @PORTAL_DIR@/data/orchestrator-memory
 TasksMax=512
+# One agent never takes the VM's memory from the portals (w11540). Measured: resuming a 2.2 GB chat, the largest there is,
+# peaks at 2,742 MB; a 99 MB one at 148 MB. A tool of the agent's that goes over is killed alone, not the agent with it.
+MemoryMax=3G
+OOMPolicy=continue
+OOMScoreAdjust=500
 CPUWeight=80

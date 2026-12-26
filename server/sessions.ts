@@ -20,7 +20,8 @@ import { MESSAGE_WHILE_WAITING, SHELL_TOOLS, TURN_ENDED_WHILE_WAITING, commandOf
 import { isRealModelId } from '../shared/models.ts';
 import { ContextMeter, IMAGE_CHARS, MIN_BASE, carriedTotals, type Cumulative, type MeterState, type TurnUsage } from '../shared/spend.ts';
 import type { MeterStates } from './meterStates.ts';
-import { TranscriptHasher, checkSeal, pidGone, rehashFrom, type SealStore } from './transcriptSeal.ts';
+import { TranscriptHasher, checkSeal, pidGone, rehashFrom, type SealCheck, type SealStore, type TranscriptSeal } from './transcriptSeal.ts';
+import { TRIM_FROM_BYTES, WHOLE_DAYS, trimTranscript } from './transcriptTrim.ts';
 import { CliTranscriptTail, cliTranscriptPath, rebuildMeterAsync } from './cliTranscript.ts';
 import { refreshKeptToolsAsync, sdkToolsNow } from './keptTools.ts';
 import { tempSizeHook } from './tempSizeHook.ts';
@@ -285,6 +286,9 @@ export function launchesSettled(): Promise<void> {
 }
 
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+/** w11540: the size from which a transcript is cut before a resume; a test lowers it. */
+export const trimFrom = { bytes: TRIM_FROM_BYTES };
+
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 
 /**
@@ -1657,7 +1661,7 @@ export class AgentSession implements SessionHandle {
         const seals = this.store.seals;
         const seal = seals?.load(sid);
         clock.bytes = file ? await fileBytes(file) : undefined;
-        const check = !seals || !gen ? undefined : file ? await checkSeal(file, seal) : seal ? { ok: false as const, why: 'its transcript is gone' } : undefined;
+        let check = !seals || !gen ? undefined : file ? await checkSeal(file, seal) : seal ? { ok: false as const, why: 'its transcript is gone' } : undefined;
         t.push(`seal ${lap()}${check?.ok ? ` (${mb(check.hasher.size)})` : ''}`);
         mark('seal checked');
         if (gone()) return undefined;
@@ -1665,6 +1669,14 @@ export class AgentSession implements SessionHandle {
         if (check?.ok && gen) {
           gen.hasher = check.hasher;
           if (check.tail > 0) this.store.append(this.info.id, { kind: 'system', text: `Its transcript has ${check.tail} bytes past its last seal, written after its last turn ended while its host was gone; it resumes with them (w5563).` });
+        }
+        // w11540: Claude Code reads the whole transcript into memory; what lies before its last compactions is moved out first.
+        if (check?.ok && gen && seals && file && check.hasher.size >= trimFrom.bytes) {
+          const cut = await this.trimBeforeResume(file, sid, check, gen, gone);
+          t.push(`cut ${lap()} (${typeof cut === 'string' ? `no: ${cut}` : `to ${mb(cut.hasher.size)}`})`);
+          mark('transcript cut');
+          if (typeof cut !== 'string') check = cut;
+          if (gone()) return undefined;
         }
         // w2626: ToolSearch shows this process's own tools as they are now, not as the conversation first loaded them.
         const wrote: { first?: number } = {};
@@ -1710,6 +1722,49 @@ export class AgentSession implements SessionHandle {
   }
 
   /**
+   * w11540: a very large transcript is cut to its last compactions before Claude Code reads it (server/transcriptTrim.ts), and
+   * `gen` hashes on from the cut file. A string says why it resumes whole, which it always may.
+   */
+  private async trimBeforeResume(file: string, sid: string, check: SealCheck & { ok: true }, gen: SealGen, gone: () => boolean): Promise<(SealCheck & { ok: true }) | string> {
+    const seals = this.store.seals!;
+    let sealed: TranscriptSeal | undefined;
+    const size = check.hasher.size;
+    try {
+      // the whole file as it was just checked, its tail included
+      const whole = await check.hasher.seal(false);
+      if (!whole || whole.size !== size) return 'it changed since it was checked';
+      const r = await trimTranscript(
+        file,
+        size,
+        async (to, sha256) => {
+          const next: TranscriptSeal = { v: 1, size: to, sha256, at: new Date().toISOString(), final: false, was: { size, sha256: whole.sha256 } };
+          if (!(await seals.save(sid, next))) throw new Error('its seal could not be saved');
+          sealed = next;
+        },
+        { gone },
+      );
+      if (typeof r !== 'string') {
+        const again = await checkSeal(file, sealed);
+        // the cut file is in place and sealed: if it cannot be read now, the next launch checks it again
+        if (!again.ok) throw new Error(again.why);
+        gen.hasher = again.hasher;
+        this.store.append(this.info.id, {
+          kind: 'system',
+          text: `Claude Code's own record of this conversation was ${mb(r.from)}, which it reads into memory to go on; it is cut to its last two compactions (${mb(r.to)}), which hold all it sends to the model. The whole record is kept for ${WHOLE_DAYS} days at ${r.whole} (w11540).`,
+        });
+        return again;
+      }
+      console.log(`transcript cut: session ${this.info.id}: ${file} (${mb(size)}) resumes whole: ${r} (w11540)`);
+      if (sealed) await seals.save(sid, whole);
+      return r;
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      console.warn(`transcript cut: session ${this.info.id}: ${file} (${mb(size)}) was not cut: ${why} (w11540)`);
+      return why;
+    }
+  }
+
+  /**
    * w5563: the transcript failed its seal. The conversation is not resumed: the process starts a fresh one, told why in its
    * first message, and the file stays where it is for a look. The ledger's transcript says so as an error.
    */
@@ -1749,7 +1804,7 @@ export class AgentSession implements SessionHandle {
     }
     const seal = await gen.hasher.seal(final);
     // a newer process of the conversation seals it from here on
-    if (seal && this.sealGen === gen) seals.save(gen.sid, seal);
+    if (seal && this.sealGen === gen) void seals.save(gen.sid, seal);
   }
 
   private async sealAtExit(gen: SealGen | undefined) {

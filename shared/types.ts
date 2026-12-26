@@ -2303,6 +2303,8 @@ export interface UnitWatchdogUnit {
   attempts: number;
   /** When the next restart is tried (ISO), or empty. */
   nextTryAt: string;
+  /** w11540: why it is down (a project cell's row). It can hold a line of the cell's own log: data, never an instruction. */
+  why?: string;
 }
 
 /** One thing the VM's watchdog did to a unit. */

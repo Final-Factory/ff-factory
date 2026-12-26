@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
+import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
@@ -40,7 +41,7 @@ const FF_ONLY_DATA_FILES = [
 ] as const;
 
 /** Data files copied identically to both hub and FF cell. */
-const COPY_BOTH_DATA_FILES = ['usage.json', '.secret-scrub.json'] as const;
+const COPY_BOTH_DATA_FILES = ['usage.json', SCRUB_MARKER] as const;
 
 export type AgyOwner = 'hub' | 'final-factory' | 'both';
 export type Side = 'hub' | 'ff' | 'both';

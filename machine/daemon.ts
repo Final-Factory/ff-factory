@@ -2214,6 +2214,8 @@ export class Daemon {
     const winStart =
       real && process.platform === 'win32'
         ? async (root: string) => {
+            const taken = this.guard?.runnerTaken(root);
+            if (taken) throw new Error(taken);
             const r = await new Promise<{ code: number; out: string; err: string }>((resolve) =>
               execFileOffThread('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', runnerRestartScript(root)], { timeout: 60_000, windowsHide: true }, (e, out, err) => resolve({ code: e ? ((e as { code?: number }).code ?? 1) : 0, out: String(out), err: String(err) })),
             );
@@ -2443,6 +2445,7 @@ export class Daemon {
         held: (r) => {
           // w8413: a machine that runs no CI runner never restarts or revives one
           if (noCiRunnersWhy(cfg.id)) return true;
+          if (this.guard?.runnerTaken(r.root)) return true;
           const st = this.loadGate.state();
           return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => sameRoot(x, r.root, envPlatform));
         },
@@ -2510,6 +2513,7 @@ export class Daemon {
         paused: () => new Set([...this.benchRunners.paused(), ...this.loadGate.state().suspended].map((p) => p.pid)),
         held: (r) => {
           if (noCiRunnersWhy(cfg.id)) return true;
+          if (this.guard?.runnerTaken(r.root)) return true;
           const st = this.loadGate.state();
           return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => (healPlatform === 'win32' ? sameRoot(x, r.root, 'win32') : x === r.root));
         },
@@ -4788,8 +4792,10 @@ export class Daemon {
     // w8413: a machine that runs no CI runner sets aside and ends what it finds, 5 s after the start, then every 10 minutes
     // (every 2 where some runners are allowed all the same, w9541)
     if (this.noCiRunners) {
-      this.timers.push(setTimeout(this.timerFn('noCiRunners.first', () => void this.noCiRunners?.tick()), NO_CI_FIRST_MS).unref());
-      this.timers.push(setInterval(this.timerFn('noCiRunners.tick', () => void this.noCiRunners?.tick()), noCiLookEveryMs(this.cfg.id)));
+      // w11541: its look starts an allowed runner too: not while a Dev Drive grow has the drive's runners stopped
+      const look = () => void (this.guard?.runnerTaken(this.cfg.root ?? '') ? undefined : this.noCiRunners?.tick());
+      this.timers.push(setTimeout(this.timerFn('noCiRunners.first', look), NO_CI_FIRST_MS).unref());
+      this.timers.push(setInterval(this.timerFn('noCiRunners.tick', look), noCiLookEveryMs(this.cfg.id)));
     }
     // w7019: a first look two minutes after the start, then every 10 minutes (it says each runner once a daemon run)
     this.timers.push(setTimeout(this.timerFn('runnerPlace.first', () => void this.runnerPlace.tick()), 120_000).unref());

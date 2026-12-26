@@ -327,6 +327,45 @@ FFF_CRITICAL_UNITS=(
 sc() { "${FFF_SYSTEMCTL:-systemctl}" "$@"; }
 # unit_get UNIT PROPERTY: one property of a unit ("" when systemctl does not know it).
 unit_get() { sc show -p "$2" --value "$1" 2>/dev/null || true; }
+# cell_why ID: why the cell's unit stopped, for its answer and the admin's page: the last line its journal holds this boot
+# that is not systemd's routine (starting, stopping, restart counts), cut to 200 characters; empty when there is none.
+cell_why() {
+  local lines line
+  lines=$(journalctl -u "fff-cell@$1.service" -b --no-pager -o cat -n 80 2>/dev/null |
+    grep -Ev '^(Started|Starting|Stopped|Stopping|Consumed) |Scheduled restart job|Start request repeated too quickly|^fff-cell@.*: (Deactivated successfully|Failed with result|Main process exited)|Failed to start fff-cell@|^Node\.js v|^[[:space:]]+at |^[[:space:]]*[{}^]?[[:space:]]*$' || true)
+  # An error's own line (Node's "Error: EACCES ...", systemd's "Failed at step CHDIR ...") before the last line of all.
+  line=$(printf '%s\n' "$lines" | grep -E 'Error|error|ERR_|EACCES|EPERM|ENOENT|denied|Failed at step|status=' | tail -n 1)
+  [ -n "$line" ] || line=$(printf '%s\n' "$lines" | tail -n 1)
+  printf '%s' "$line" | tr -d '\000-\037' | cut -c 1-200
+}
+# cell_cause ID [RESULT]: why a cell is down, in words a person reads: out of memory with its cap when systemd's result (or
+# its journal) says so, else its last error line, else the result itself.
+cell_cause() {
+  local u=fff-cell@$1.service result=${2:-} line
+  [ -n "$result" ] || result=$(unit_get "$u" Result)
+  if [ "$result" = oom-kill ] || journalctl -u "$u" -b --no-pager -o cat -n 40 2>/dev/null | matches -F "result 'oom-kill'"; then
+    echo "it ran out of memory: the system stopped it at its cap of $(cell_cap_mb "$1") MB"
+    return 0
+  fi
+  line=$(cell_why "$1")
+  if [ -n "$line" ]; then echo "its last error: $line"; else echo "systemd's result is ${result:-unknown}"; fi
+}
+# size_mb SIZE: <number>[M|G] as whole MB.
+size_mb() { awk -v s="$1" 'BEGIN { u = substr(s, length(s), 1); n = substr(s, 1, length(s) - 1) + 0; printf "%d", (u == "G" ? n * 1024 : n) }'; }
+# cell_cap_mb ID: the cell's recorded memory cap, else fff-cell@.service's own 1G.
+cell_cap_mb() {
+  local m
+  m=$(jq -r '.memoryMax // empty' "$FFF_CELLS_ETC/$1/cell.json" 2>/dev/null || true)
+  size_mb "${m:-1G}"
+}
+# mem_mb KEY: MemTotal or MemAvailable of this VM in MB (FFF_MEMINFO: the tests' own file).
+mem_mb() { awk -v k="$1:" '$1 == k { printf "%d", $2 / 1024 }' "${FFF_MEMINFO:-/proc/meminfo}"; }
+# unit_cgroup UNIT: the folder of the unit's cgroup, or nothing while it has none.
+unit_cgroup() {
+  local p
+  p=$(unit_get "$1" ControlGroup)
+  case $p in /?*) echo "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$p" ;; esac
+}
 # enable_state_ok STATE: UnitFileState values that start at boot (static and indirect units are pulled in by another).
 enable_state_ok() { case "$1" in enabled | enabled-runtime | static | indirect | generated | alias | transient) return 0 ;; *) return 1 ;; esac; }
 

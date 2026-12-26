@@ -95,10 +95,11 @@ import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
+import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
-import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile, writeFileDurable } from './durable.ts';
+import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile, writeFileDurable, writeJsonDurable } from './durable.ts';
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
@@ -1794,6 +1795,47 @@ if (!hubOnlySkips('unit watchdog')) {
   setInterval(() => unitWatchdog.tick(), 15_000);
   setTimeout(() => unitWatchdog.tick(), 5500);
 }
+// A project's own portal that stopped answering, and its return, told to the owners (server/cellDownAlert.ts, w11540).
+const cellDownFile = path.join(cfg.dataDir, CELL_DOWN_FILE);
+const cellDown = cellProxy
+  ? new CellDownAlert({
+      now: () => Date.now(),
+      answering: (id) => cellProxy.answering(id),
+      unit: (id) => (unitWatchdog.status?.silentMinutes === undefined ? unitWatchdog.status?.units.find((u) => u.unit === `fff-cell@${id}.service`) : undefined),
+      load: () => {
+        try {
+          return JSON.parse(fs.readFileSync(cellDownFile, 'utf8'));
+        } catch {
+          return undefined;
+        }
+      },
+      save: (v) => {
+        try {
+          writeJsonDurable(cellDownFile, v);
+        } catch (e) {
+          console.warn(`cell down alert: could not write ${CELL_DOWN_FILE}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      },
+      report: (title, body) => {
+        console.log(`cell down alert: ${title}: ${body}`);
+        if (isDryRun) return;
+        notifier.host(title, body, auth.admins());
+        const orch = store.orchestratorId;
+        if (orch) {
+          try {
+            sessions.send(orch, `[host] ${title}. ${body}`, 'system');
+          } catch {
+            // the orchestrator is not there; the notification still went out
+          }
+        }
+      },
+    })
+  : undefined;
+const watchedCells = (): WatchedCell[] =>
+  projects.cells().map((c) => {
+    const p = projects.list().find((x) => x.id === c.id);
+    return { id: c.id, name: p?.name ?? c.id, ...(c.hubRelease ? {} : { machine: p?.cell?.machine ?? c.host }) };
+  });
 agents.providers = providers;
 agents.max = max;
 // waiting_on_person's decided check reads the pull request's diff (w2085), under the request's person's GitHub token.
@@ -4862,7 +4904,7 @@ if (cellProxy) {
   setInterval(() => {
     cellProxy.sweep();
     void cellProxy.pushAll();
-    void cellProxy.pollBadges();
+    void cellProxy.pollBadges().then(() => cellDown?.tick(watchedCells()));
   }, 15_000).unref();
   setTimeout(() => void cellProxy.pushAll(true), 2000).unref();
   // S2c (§4.9): each cell's notices reach the phones within a few seconds.

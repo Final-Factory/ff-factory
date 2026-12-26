@@ -39,8 +39,12 @@ KillMode=mixed
 TimeoutStopSec=75
 ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-%i-agent@*.service'
 LimitNOFILE=65536
-# A guess, not a measurement: docs/multi-project.md puts a cell at 150-300 MB next to the hub's 1.1 GB peak.
+# Measured (w11540, docs/multi-project.md 4.7): an empty cell peaks at 317 MB and one with 17,745 sessions at up to 957 MB.
+# fff-cell gives a cell with much data more (fff-cell@<id>.service.d/memory.conf, fff-cell memory-for). OOMPolicy= stays
+# at its default, stop: the unit's result is then oom-kill, which the watchdog and the owners' alert name as the cause.
 MemoryMax=1G
+# When the whole VM runs short, a cell goes before the hub (fff-portal.service has -500), and its agents before it (500).
+OOMScoreAdjust=300
 # The cell's own vault key (/etc/fff/cells/<id>/vault.key, root's) is opened by systemd and handed over as a descriptor,
 # as the hub's is (server/vault.ts takeOpenedKey), by the drop-in fff-cell create writes for each cell
 # (fff-cell@<id>.service.d/vault-key.conf): OpenFile= takes no %i, so a line here would name the folder "%i" (the first

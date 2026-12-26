@@ -9,6 +9,8 @@
 #   dispatcher once and stops; a unit that held for WATCHDOG_HEALTHY_SEC starts over; nothing is touched while the VM shuts
 #   down, a unit has a job, the watchdog is paused, or the portal is held; the portal restarts without waiting; a unit whose
 #   file is missing or that is masked is reported, not restarted; fffctl units shows it all.
+#   A project cell (w11540): started again with a longer and longer wait and only while its whole cap is free, restarted
+#   when it runs without answering, and never started when it never held here, is disabled, paused or archived.
 set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=$PWD/deploy/vm/guest
@@ -67,7 +69,7 @@ printf '#!/bin/sh\nexit "${FAKE_MOUNT_RC:-0}"\n' >"$tmp/bin/mountpoint"
 chmod +x "$tmp/bin/nft" "$tmp/bin/mountpoint"
 
 export FFF_SYSTEMCTL=$tmp/bin/systemctl FFF_NFT=$tmp/bin/nft FFF_MOUNTPOINT=$tmp/bin/mountpoint FFF_RUN_DIR=$RUNDIR
-export FFF_CONF=$tmp/fff.conf FFF_LIB=$G FFF_TEST_NOROOT=1 FFF_OPS_SOCKET=$tmp/claude.sock
+export FFF_CELLS_ETC=$tmp/etc-cells FFF_CONF=$tmp/fff.conf FFF_LIB=$G FFF_TEST_NOROOT=1 FFF_OPS_SOCKET=$tmp/claude.sock
 export WATCHDOG_BACKOFF_SEC=30
 START=1760000000
 UNITS=$(bash -c ". $G/lib.sh; printf '%s\n' \"\${FFF_CRITICAL_UNITS[@]}\"")
@@ -250,6 +252,91 @@ done
 [ "$(field '.events | length')" = 50 ] || fail "history: $(field '.events | length') events, want the last 50"
 [ "$(field '.events[-1].at')" = "$(date -u -d "@$((START + 60 * 10000))" +%FT%TZ)" ] || fail "history: the newest event is not last"
 ok "the file keeps the last 50 events across runs"
+
+# ---------------------------------------------------------------- the project cells (w11540)
+export FFF_CURL=$tmp/bin/fake-curl FFF_MEMINFO=$tmp/meminfo FFF_PATH_PREFIX=$tmp/bin
+printf '#!/bin/sh\n[ ! -e "$FAKE/cell-silent" ] || exit 7\necho "{}"\n' >"$tmp/bin/fake-curl"
+# journalctl: the cell's own last lines, from $FAKE/journal.
+printf '#!/bin/sh\ncat "$FAKE/journal" 2>/dev/null || true\n' >"$tmp/bin/journalctl"
+chmod +x "$tmp/bin/fake-curl" "$tmp/bin/journalctl"
+CELL=fff-cell@legal.service
+SEEN=$FFF_CELLS_ETC/legal/seen-running
+memory() { printf 'MemTotal: 8000000 kB\nMemAvailable: %s kB\n' "$(($1 * 1024))" >"$FFF_MEMINFO"; }
+cell_fresh() { # [seen]
+  fresh
+  rm -rf "$FFF_CELLS_ETC" "$FAKE/cell-silent" "$FAKE/journal"
+  mkdir -p "$FFF_CELLS_ETC/legal"
+  printf '{"id":"legal","port":7411,"state":"active","memoryMax":"2G"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+  memory 5000
+  mkunit "$CELL" active enabled
+  [ "${1:-}" != seen ] || : >"$SEEN"
+}
+cell_why_of() { jq -r --arg u "$CELL" '.units[] | select(.unit == $u) | .why // ""' "$ROOT/data/unit-watchdog.json"; }
+
+cell_fresh
+run $START
+{ [ "$(state_of "$CELL")" = ok ] && [ ! -e "$SEEN" ] && [ "$(cell_why_of)" = "" ]; } || fail "cell healthy: $(field -c '.units[-1]')"
+run $((START + 600))
+[ -e "$SEEN" ] || fail "cell: no mark after 10 healthy minutes"
+rm -f "$SEEN"
+mkunit "$CELL" failed enabled oom-kill
+for t in 700 1000 9000; do run $((START + t)); done
+{ [ "$(state_of "$CELL")" = gave-up ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "a cell that never held was started: $(cat "$FAKE/calls")"
+cell_why_of | matches -F "it ran out of memory: the system stopped it at its cap of 2048 MB. It never ran for 10 minutes here" || fail "cell cause: $(cell_why_of)"
+ok "a cell that never held for 10 minutes is reported with its cause and never started; one that did is remembered"
+
+cell_fresh seen
+mkunit "$CELL" failed enabled exit-code
+printf 'Error: EACCES: permission denied\n' >"$FAKE/journal"
+run $START
+{ [ "$(state_of "$CELL")" = backoff ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell: restarted at once"
+cell_why_of | matches -F "its last error: Error: EACCES: permission denied" || fail "cell cause: $(cell_why_of)"
+t=$((START + 120)) n=0
+for delay in 240 480 960 1920 3600 3600 3600; do
+  run $((t - 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "cell: restart $((n + 1)) came early"
+  run $t
+  n=$((n + 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "cell: restart $n: $(restarts "$CELL") restarts"
+  [ "$(jq -r .nextAt "$RUNDIR/watchdog/$CELL.json")" = $((t + delay)) ] || fail "cell: restart $n: the next is not $delay s later"
+  t=$((t + delay))
+done
+matches -F "restart --no-block $CELL" "$FAKE/calls" || fail "cell: its restart is waited for"
+[ "$(field '[.events[] | select(.action == "gave-up")] | length')" = 0 ] || fail "cell: it gave up"
+ok "a failed cell is started again after 2 minutes, then ever later up to once an hour, for as long as it takes"
+
+cell_fresh seen
+mkunit "$CELL" failed enabled oom-kill
+memory 1500
+run $START; run $((START + 200))
+[ "$(restarts "$CELL")" = 0 ] || fail "cell: started without the memory for its cap"
+cell_why_of | matches -F "Its restart waits for memory: 1500 MB is free and its cap is 2048 MB" || fail "cell memory: $(cell_why_of)"
+memory 2500
+run $((START + 230))
+[ "$(restarts "$CELL")" = 1 ] || fail "cell: not started once there was memory"
+ok "a cell is started only while the computer has its whole cap free, so it cannot starve the hub"
+
+cell_fresh seen
+touch "$FAKE/cell-silent"
+run $START; run $((START + 290))
+{ [ "$(restarts "$CELL")" = 0 ] && [ "$(state_of "$CELL")" = ok ]; } || fail "cell silent: acted before 5 minutes"
+run $((START + 300))
+[ "$(restarts "$CELL")" = 1 ] || fail "cell silent: not restarted after 5 minutes"
+ok "a cell that runs but has not answered for 5 minutes is restarted"
+
+cell_fresh seen
+mkunit "$CELL" inactive disabled
+run $START; run $((START + 500))
+{ [ "$(state_of "$CELL")" = held ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell disabled: $(state_of "$CELL")"
+mkunit "$CELL" failed enabled exit-code
+touch "$RUNDIR/watchdog.pause"
+run $((START + 1000)); run $((START + 2000))
+{ [ "$(state_of "$CELL")" = paused ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell paused: $(state_of "$CELL")"
+rm -f "$RUNDIR/watchdog.pause"
+printf '{"id":"legal","port":7411,"state":"archived"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+run $((START + 5000))
+{ [ "$(state_of "$CELL")" = "" ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell archived: still looked at"
+ok "a cell stopped on purpose, a paused watchdog and an archived cell are left alone"
 
 # ---------------------------------------------------------------- fffctl units
 fresh

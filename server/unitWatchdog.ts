@@ -39,6 +39,7 @@ function unitOf(v: unknown): UnitWatchdogUnit | undefined {
     state: (STATES.has(state) ? state : 'unknown') as UnitWatchdogUnit['state'],
     attempts: count(o.attempts),
     nextTryAt: str(o.nextTryAt),
+    ...(str(o.why) ? { why: str(o.why) } : {}),
   };
 }
 
@@ -80,6 +81,9 @@ export function parseUnitWatchdog(text: string, now: number): UnitWatchdog | und
     ...(silent !== undefined ? { silentMinutes: silent } : {}),
   };
 }
+
+/** A project cell's unit (w11540): shown like the others, but told by server/cellDownAlert.ts, once per outage. */
+const isCellUnit = (unit: string): boolean => unit.startsWith('fff-cell@');
 
 /** A unit the banner and system_status care about: not healthy, and not held on purpose. */
 export const isProblemUnit = (u: UnitWatchdogUnit): boolean => u.state !== 'ok' && u.state !== 'held';
@@ -162,8 +166,8 @@ export class UnitWatchdogMonitor {
   }
 
   private reportChanges(u: UnitWatchdog | undefined): void {
-    const events = u?.events ?? [];
-    const gaveUp = (u?.units ?? []).filter((x) => x.state === 'gave-up');
+    const events = (u?.events ?? []).filter((e) => !isCellUnit(e.unit));
+    const gaveUp = (u?.units ?? []).filter((x) => x.state === 'gave-up' && !isCellUnit(x.unit));
     if (!this.primed) {
       this.primed = true;
       for (const e of events) this.reported.add(eventKey(e));
@@ -215,7 +219,7 @@ export class UnitWatchdogMonitor {
             : x.state === 'paused'
               ? `Unit ${x.unit} is ${x.active || 'unknown'}; the VM watchdog's restarts are switched off on purpose (paused).`
               : `Unit ${x.unit} is ${x.active || 'unknown'} and the VM watchdog reports a state this portal does not know.`;
-      out.push(line);
+      out.push(x.why ? `${line} Why: ${x.why}` : line);
     }
     const recent = recentRestarts(u.events, this.deps.now());
     if (recent.length) {

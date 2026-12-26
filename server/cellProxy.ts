@@ -922,6 +922,8 @@ export class CellProxy {
   private readonly badges = new Map<string, { at: number; counts: Record<string, number> }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
   private readonly downs = new Map<string, number>();
+  /** w11540: whether each cell answered its last badge poll (any answer but a 502 to 504 in front of it). */
+  private readonly answers = new Map<string, boolean>();
   /** The polls in flight, one per cell and kind: a slow cell never has two. */
   private readonly polling = new Set<string>();
   /** The last failure logged per cell and kind: a cell that is down is logged once, not every few seconds. */
@@ -1043,7 +1045,9 @@ export class CellProxy {
   pollBadges(): Promise<void> {
     return this.poll('badge', async (cell) => {
       const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
-      if (r.status === 0 || (r.status >= 502 && r.status <= 504)) this.downs.set(cell.id, this.now());
+      const silent = r.status === 0 || (r.status >= 502 && r.status <= 504);
+      this.answers.set(cell.id, !silent);
+      if (silent) this.downs.set(cell.id, this.now());
       else this.downs.delete(cell.id);
       if (r.status !== 200) {
         this.badges.delete(cell.id);
@@ -1074,6 +1078,11 @@ export class CellProxy {
   downOf(id: string): boolean {
     const at = this.downs.get(id);
     return at !== undefined && this.now() - at <= BADGE_MAX_AGE_MS;
+  }
+
+  /** w11540: whether the cell `id` answered its last badge poll; undefined while it has not been asked. */
+  answering(id: string): boolean | undefined {
+    return this.answers.get(id);
   }
 
   /** How many things wait on `user` in the cell `id`, as it last said; undefined when it has not said lately. */

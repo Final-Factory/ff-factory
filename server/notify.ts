@@ -136,8 +136,8 @@ export class Notifier {
   }
 
   /** A host-health step (disk guard, sandbox drive recovery): server/hostHealth.ts. */
-  host(title: string, body: string) {
-    this.fire({ kind: 'host', title, body: clip(body, 240), url: '#/', tag: `host-${title.slice(0, 40)}` });
+  host(title: string, body: string, users?: string[]) {
+    this.fire({ kind: 'host', title, body: clip(body, 240), url: '#/', tag: `host-${title.slice(0, 40)}` }, users);
   }
 
   delegation(d: DelegationRequest) {
