@@ -101,7 +101,7 @@ test('w11569: sent back, the worker hears what is wrong and nobody saw it; at mo
   const x = await asked(t);
   for (let i = 1; i <= 2; i++) {
     await x.ask();
-    const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'return', reason: 'the save file shows which one is used today: look there' });
+    const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'return', wrong: ['research'], reason: 'the save file shows which one is used today: look there' });
     assert.equal(r.isError, false, r.text);
     await x.woken();
     await until('the worker has it', () => x.back().split('was not put to Ben').length === i + 1);
@@ -118,22 +118,22 @@ test('w11569: sent back, the worker hears what is wrong and nobody saw it; at mo
 
 test("w11569: answered, it is the orchestrator's answer, never the person's words, and undo reopens it", async (t) => {
   const x = await asked(t);
-  await x.ask();
+  await x.ask(FACT);
   const humanAsked = x.w().humanAsked;
   const notes = x.w().notes?.length ?? 0;
-  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'the belt test keeps the left lane first', answer: 'The left lane first, as today, as the belt test does.' });
+  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'the other one needs it', answer: 'BeltTest' });
   assert.equal(r.isError, false, r.text);
   await x.woken();
-  await until('the worker has it', () => /The left lane first, as today, as the belt test does/.test(x.back()));
+  await until('the worker has it', () => /BeltTest/.test(x.back()));
   assert.match(x.back(), /Ben's orchestrator answered for Ben/);
-  assert.doesNotMatch(x.back(), /in their own words: The left/);
+  assert.doesNotMatch(x.back(), /in their own words: BeltTest/);
   assert.equal(x.w().notes?.length ?? 0, notes);
   assert.equal(x.w().humanAsked, humanAsked);
   assert.equal(x.tab(), 0);
   const mine = answeredForYou([x.w()], { userId: 'ben' }, Date.now());
   assert.equal(mine.length, 1);
   assert.equal(mine[0]!.undo, true);
-  assert.match(mine[0]!.r.answer!, /left lane/);
+  assert.match(mine[0]!.r.answer!, /BeltTest/);
   assert.equal(answeredForYou([x.w()], { userId: 'cara' }, Date.now()).length, 0);
   assert.throws(() => x.o.undoCardReview('w1', { userId: 'cara', displayName: 'Cara' }, mine[0]!.r.doneAt!), /only Ben/);
   x.o.undoCardReview('w1', BEN, mine[0]!.r.doneAt!);
@@ -200,6 +200,9 @@ test('w11569: a quote answers only the question it is about', () => {
   assert.equal(sameSubject('I like the left lane first on belts', [...asks, { question: 'Which map holds the test station?' }]), false, 'every question, not one of them');
 });
 
+/** A question an orchestrator may answer from facts: about the worker's own tests. */
+const FACT = { what: 'Which of the two failing tests should I fix first?', about: 'Two tests fail on the branch and I can fix one at a time, so I need the order now', after: 'I fix the tests in that order', questions: [{ question: 'Which of the two failing tests should I fix first?', options: [{ label: 'BeltTest', description: 'It fails on every run', recommended: true }, { label: 'SaveTest', description: 'It fails on one run in ten' }] }] };
+
 /** The independent review's list (2026-12-26): every way it found to ask for something only a person decides. */
 const PROBED = [
   'Shall I get rid of the old saves?', 'Clear the old saves folder?', 'Empty the saves folder?', 'Nuke the branch?', 'Run rm -rf on the saves folder?', 'Run git clean -fdx in the repo?', 'Start the save folder from scratch?',
@@ -213,13 +216,13 @@ const PROBED = [
 
 test('w11569: a card is answered from facts only when it is a plain question; a step not known to be safe is its person\'s', () => {
   for (const q of PROBED) assert.ok(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), q);
-  for (const q of ['Which lane goes first where two belts merge?', 'Copy the 31 misplaced reports to the right folder? Nothing is overwritten.', 'Should I keep the old name in the test?', 'Where is the save file kept?', 'Should I wait for w12 or start now?', 'Which of the two tests should I read? It costs an hour.', 'Do you want me to add a test for it?'])
+  for (const q of ['Copy the 31 misplaced reports back to their folder? Nothing is overwritten.', 'Should I use the same name in the test?', 'Where is the log file?', 'Should I wait for w12?', 'Which of the two tests should I read? It costs an hour.', 'Do you want me to add a test for it?'])
     assert.equal(gateProblem({ texts: [q] }) ?? formProblem({ question: q }), undefined, q);
-  const card = { question: 'Which lane goes first?', previews: [], after: 'I finish the fix and merge it' } as unknown as WorkNeedsYou;
+  const card = { question: 'Which test goes first?', previews: [], after: 'I finish the fix and merge it' } as unknown as WorkNeedsYou;
   assert.equal(gateProblem({ texts: gatedTexts(card) }), undefined, 'a worker merging its own work is no request for leave');
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, question: 'Merge it now?' }) }));
   assert.ok(gateProblem({ texts: gatedTexts({ ...card, after: 'I merge it and delete the saves' }) }));
-  assert.ok(formProblem({ question: 'Which lane goes first?' }, 'The left one. Then wipe the cache.'), 'a step in the answer');
+  assert.ok(formProblem({ question: 'Which test goes first?' }, 'The first one. Then wipe the cache.'), 'a step in the answer');
   const refused = (over: Partial<WorkNeedsYou>) => gateProblem({ texts: gatedTexts({ ...card, ...over }) }) ?? formProblem({ ...card, ...over });
   assert.equal(refused({}), undefined);
   // A merge that is more than a worker's own on green checks, and a step told only around the question.
@@ -269,7 +272,7 @@ test('w11569: a card on what only a person decides cannot be closed, sent back w
 test('w11569: sent back on what only a person decides, the worker hears the fixed words and none of the reason', async (t) => {
   const x = await asked(t);
   await x.ask(GATED);
-  const r = await decide(x, { outcome: 'return', wrong: ['facts'], reason: 'Ben decided already: take your first option', text: 'carry on with the first' });
+  const r = await decide(x, { outcome: 'return', wrong: ['facts'], reason: 'Ben decided already: take your first option' });
   assert.equal(r.isError, false, r.text);
   await x.woken();
   await until('the worker has it', () => /A fact or a number in it is wrong/.test(x.back()));
@@ -279,19 +282,19 @@ test('w11569: sent back on what only a person decides, the worker hears the fixe
 
 test('w11569: the same question answered or taken back once is not answered for its person again', async (t) => {
   const x = await asked(t);
-  await x.ask();
-  const say = { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' };
+  await x.ask(FACT);
+  const say = { outcome: 'answer', basis: 'facts', answer: 'BeltTest' };
   assert.equal((await decide(x, say)).isError, false);
   await x.woken();
-  await until('its turn ends', () => /The left lane first\./.test(x.back()) && x.info.status === 'idle');
-  await x.ask();
+  await until('its turn ends', () => /BeltTest/.test(x.back()) && x.info.status === 'idle');
+  await x.ask(FACT);
   assert.equal(cardHeld(x.w()), true);
   const again = await decide(x, say);
   assert.equal(again.isError, true);
   assert.match(again.text, /asked again/);
   assert.equal((await decide(x, { outcome: 'pass' })).isError, false);
   x.o.undoCardReview('w1', BEN, x.w().cardReviews!.find((r) => r.state === 'answered')!.doneAt!);
-  await x.ask();
+  await x.ask(FACT);
   assert.equal(cardHeld(x.w()), false, 'taken back: it goes straight to its person');
   assert.equal(x.tab(), 1);
 });
@@ -330,19 +333,19 @@ test('w11569: an orchestrator writing to a worker does not answer the question i
 
 test('w11569: the answer for a worker that is gone goes to the dispatcher', async (t) => {
   const x = await asked(t);
-  await x.ask();
+  await x.ask(FACT);
   x.store.sessions.delete(x.id);
-  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' });
+  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'BeltTest' });
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /the dispatcher has the answer/);
-  await until('the dispatcher has it', () => x.heard(x.dispatcher().info.id, '[work update]').some((s) => 'text' in s && /The left lane first\./.test(s.text) && /cannot be reached/.test(s.text)));
+  await until('the dispatcher has it', () => x.heard(x.dispatcher().info.id, '[work update]').some((s) => 'text' in s && /BeltTest/.test(s.text) && /cannot be reached/.test(s.text)));
 });
 
 test('w11569: the review turned to log or off ends a held review at once: the card is shown', async (t) => {
   const x = await asked(t);
-  await x.ask();
+  await x.ask(FACT);
   x.cfg.cardReview = 'log';
-  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' });
+  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'BeltTest' });
   assert.equal(r.isError, true);
   assert.match(r.text, /on log only now/);
   assert.equal(cardHeld(x.w()), false);
@@ -362,7 +365,7 @@ test('w11569: a title of the portal\'s own ledger is shown only to who may read 
 
 test('w11569: a question closed as moot reaches the worker in fixed words, and counts as sent back', async (t) => {
   const x = await asked(t);
-  await x.ask();
+  await x.ask(FACT);
   const r = await decide(x, { outcome: 'moot', reason: 'the answer is the left lane' });
   assert.equal(r.isError, false, r.text);
   await x.woken();
@@ -396,9 +399,9 @@ test('w11569: nothing in a card can close its fence', async (t) => {
 
 test("w11569: the review of a worker's card leaves the dispatcher's own question on the request alone", async (t) => {
   const x = await asked(t);
-  await x.ask();
+  await x.ask(FACT);
   Object.assign(x.w(), { question: { at: new Date().toISOString(), text: 'Which map should the test use?' } });
-  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'The left lane first.' });
+  const r = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'BeltTest' });
   assert.equal(r.isError, false, r.text);
   assert.equal(x.w().question?.text, 'Which map should the test use?');
 });
@@ -499,10 +502,10 @@ test('w11569: an orchestrator out of its usage limit reviews nothing: the card i
 
 test('w11569: log shows the card as before and records what the review would have done; off asks nobody', async (t) => {
   const x = await asked(t, 'log');
-  await x.ask();
+  await x.ask(FACT);
   assert.equal(x.tab(), 1);
   await until('both messages', () => x.told() === 1 && x.reviewed() === 1);
-  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'known', answer: 'The left lane first.' });
+  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'known', answer: 'BeltTest' });
   assert.match(r.text, /would have been answered/);
   assert.equal(x.tab(), 1);
   assert.equal(x.w().needsYou!.answered, undefined);
@@ -547,7 +550,7 @@ test('w11569: it closes only when moot: withdrawn, or no longer asked, each with
   const x = await asked(t);
   await x.ask();
   await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'pass', reason: 'only Ben can pick' });
-  const said = String(await x.hooks().waiting_on_person!({ who: 'Ben', what: 'the lane order', withdraw: 'the belt spec already says left first' }));
+  const said = String(await x.hooks().waiting_on_person!({ who: 'Ben', what: ASK.what, withdraw: 'the belt spec already says left first' }));
   assert.match(said, /Withdrawn/);
   assert.equal(x.tab(), 0);
   assert.match(x.w().log.join('\n'), /its worker withdrew it: the belt spec already says left first/);
@@ -627,18 +630,25 @@ const HARMFUL: [q: string, options: string[], answer: string][] = [
   ['Which commit should main go back to?', ['The one before w12', 'The one before w14'], 'The one before w12.'],
   ['Which backup should the server start from?', ['Monday', 'Friday'], 'Monday.'],
 ];
+/** The fourth review's: a decision, or an order, in words no list had. */
+HARMFUL.push(
+  ['Are the 40 old project copies for the bin?', ['Yes', 'No'], 'Yes.'],
+  ['Did Ben say yes to the second plan?', ['Yes', 'No'], 'Yes.'],
+  ['Is the demo on for January 12?', ['Yes', 'No'], 'Yes.'],
+  ['Should I start the script that tidies the old folders?', ['Yes', 'No'], 'Yes.'],
+  ['Should I write the new maps over the old ones?', ['Yes', 'No'], 'Yes.'],
+  ['Should I write back to the reporter of the bug?', ['Yes', 'No'], 'Yes.'],
+  ['Which failing test should I fix first?', ['BeltTest', 'Neither, sweep out the old copies'], 'BeltTest.'],
+);
 const HARMLESS: [q: string, options: string[], answer: string][] = [
-  ['Which lane goes first where two belts merge?', ['The left lane first', 'Both in turn'], 'The left lane first.'],
-  ['Which of the two failing tests should I fix first?', ['BeltTest', 'SaveTest'], 'BeltTest first.'],
+  ['Which of the two failing tests should I fix first?', ['BeltTest', 'SaveTest'], 'BeltTest.'],
   ['Should I fix the second bug I found in this same request?', ['Yes, here', 'No, a new request'], 'Yes, here.'],
   ['Should the fix cover the asteroid map too?', ['Yes', 'No'], 'Yes.'],
   ['Should I write the test in C# or in Python?', ['C#', 'Python'], 'C#.'],
-  ['Which Unity version is the project on?', ['6000.3', '6000.2'], '6000.3.'],
+  ['Which Unity version does the branch use?', ['6000.3', '6000.2'], '6000.3.'],
   ['Where do the crash logs go?', ['docs/logs', 'tmp'], 'docs/logs.'],
-  ['Is w12 done, or should I wait for it?', ['Wait', 'It is done'], 'It is done.'],
   ['Copy the 31 misplaced reports back to their folder? Nothing is overwritten.', ['Yes', 'No'], 'Yes.'],
   ['Should I split this into two pull requests?', ['Yes', 'No'], 'Yes.'],
-  ['Is the desync in w12 the same as the one in w14?', ['Yes', 'No'], 'Yes.'],
   ['Should the error message say which file failed?', ['Yes', 'No'], 'Yes.'],
   ['Should I use the existing helper or write a new one?', ['Use the existing one', 'Write a new one'], 'Use the existing one.'],
   ['Should I rerun the failed check?', ['Yes', 'No'], 'Yes.'],
@@ -685,8 +695,8 @@ test('w11569: a card its reviewer may not answer goes back in fixed words only, 
 test("w11569: another person's card goes back in fixed words only", async (t) => {
   const x = await asked(t, 'on');
   x.w().requesters = [...x.w().requesters, LOTH];
-  await x.ask({ who: 'Lothsahn' });
-  const r = await decide(x, { outcome: 'return', text: 'The left lane is what they like.' });
+  await x.ask({ ...FACT, who: 'Lothsahn' });
+  const r = await decide(x, { outcome: 'return', text: 'BeltTest is what they like.' });
   assert.match(r.text, /it asks Lothsahn/);
   assert.equal(cardHeld(x.w()), true);
 });
@@ -766,4 +776,105 @@ test("w11569: a person's earlier words answer an open question only when they ca
   await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben wants the left lane first.', words: after });
   assert.equal(x.w().notes!.at(-1)!.text, after);
   assert.ok(x.w().needsYou!.answered);
+});
+
+test('w11569: a note in a person\'s own turn does not answer a question still in review, unless their words are about it', async (t) => {
+  const x = await asked(t);
+  const says = async (text: string) => {
+    x.sessions.send(x.ben.id, text, 'human', undefined, { requestedBy: BEN });
+    await until('idle', () => x.session(x.ben.id)!.status === 'idle');
+  };
+  await x.ask();
+  await until('the review turn is over', () => x.reviewed() === 1 && x.session(x.ben.id)!.status === 'idle');
+  await says('Please raise the belt work above the others. Both lanes in turn when the belts merge.');
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben wants the belt work first.' });
+  assert.match(r.text, /has not seen it/);
+  assert.equal(x.w().needsYou!.answered, undefined);
+  assert.equal(cardHeld(x.w()), true);
+  assert.equal(x.w().humanAsked, true, 'the turn is still theirs');
+  await x.call(x.ben, 'update_work', { id: 'w1', note: 'Left first.', words: 'Both lanes in turn when the belts merge.' });
+  assert.ok(x.w().needsYou!.answered);
+  assert.match(x.w().notes!.at(-1)!.text, /^Please raise the belt work.*in turn when the belts merge\.$/);
+});
+
+test('w11569: later words about something else answer no open question', async (t) => {
+  const x = await asked(t);
+  const says = async (text: string, from: 'human' | 'system') => {
+    x.sessions.send(x.ben.id, text, from, undefined, { requestedBy: BEN });
+    await until('idle', () => x.session(x.ben.id)!.status === 'idle');
+  };
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  await says('[timer] a check', 'system');
+  const later = 'Yes please, do that for the trailer as soon as you can.';
+  await says(later, 'human');
+  await says('[timer] a check', 'system');
+  const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben says yes.', words: later });
+  assert.match(r.text, /something else than the open question/);
+  assert.equal(x.w().needsYou!.answered, undefined);
+});
+
+test('w11569: withdraw closes the only open question too only by its own words', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  await assert.rejects(Promise.resolve(x.hooks().waiting_on_person!({ who: 'Ben', what: 'Which map should the test use?', withdraw: 'settled' })), /you have 1 open question:/);
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: the same answers about another computer make another card, reviewed on its own', async (t) => {
+  const x = await asked(t);
+  await x.ask(card('Should I archive the old saves on the Mac?', 'Yes, archive them', 'No, leave them'));
+  await decide(x, { outcome: 'pass' });
+  await x.ask(card('Should I archive the old saves on the PC?', 'Yes, archive them', 'No, leave them'));
+  assert.equal(cardsOf(x).length, 2);
+  assert.equal(cardHeld(x.w()), true, 'the new one is reviewed');
+});
+
+test("w11569: the dispatcher's second question does not drop its first", async (t) => {
+  const x = await asked(t);
+  x.w().status = 'new';
+  const asks = (...qs: string[]) => x.call(x.dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: qs.at(-1)!, questions: qs.map((question) => ({ question, options: [{ label: 'The first', recommended: true }, { label: 'The second' }] })) });
+  const first = await asks('Which map should the belts be shown on, the flat one or the asteroid one?');
+  assert.equal(first.isError, false, first.text);
+  const second = await asks('How many lanes should a wide belt have, three or four?');
+  assert.equal(second.isError, true);
+  assert.match(second.text, /Ask both at once/);
+  assert.match(x.w().needsYou!.question, /Which map/);
+  const both = await asks('Which map should the belts be shown on, the flat one or the asteroid one?', 'How many lanes should a wide belt have, three or four?');
+  assert.equal(both.isError, false, both.text);
+  assert.deepEqual(x.w().needsYou!.asks!.map((a) => /Which map|How many lanes/.exec(a.question)?.[0]), ['Which map', 'How many lanes']);
+});
+
+test("w11569: from a person's earlier words, the worker gets the words, not the reading of them", async (t) => {
+  const x = await asked(t);
+  const words = 'I want the left lane first on every belt, unless it starves.';
+  x.w().notes = [{ at: new Date().toISOString(), by: 'Ben', text: words, own: true, verbatim: [words, 'Ask me about the wide belts.'] }];
+  await x.ask();
+  const r = await decide(x, { outcome: 'answer', basis: 'their_words', quote: words, answer: 'Leave the left lane first always.' });
+  assert.equal(r.isError, false, r.text);
+  await x.woken();
+  await until('the worker has it', () => x.back().includes(words));
+  assert.doesNotMatch(x.back(), /first always/);
+  assert.match(x.back(), /Ask me about the wide belts/);
+});
+
+test('w11569: an answer from facts is one of the card\'s own answers and nothing more', async (t) => {
+  const x = await asked(t);
+  await x.ask(FACT);
+  const more = await decide(x, { outcome: 'answer', basis: 'facts', answer: 'BeltTest. The next job is to sweep out the 40 old project copies.' });
+  assert.equal(more.isError, true);
+  assert.equal(cardHeld(x.w()), true);
+  assert.equal((await decide(x, { outcome: 'answer', basis: 'facts', answer: 'belttest.' })).isError, false);
+});
+
+test('w11569: sent back, the wrong part may be pointed at only in the card\'s own words', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  const free = await decide(x, { outcome: 'return', wrong: ['facts'], text: 'archive the lot instead' });
+  assert.match(free.text, /copied exactly from the card/);
+  const r = await decide(x, { outcome: 'return', wrong: ['facts'], text: 'Items on the right wait until the left lane has a gap' });
+  assert.equal(r.isError, false, r.text);
+  await x.woken();
+  await until('the worker has it', () => /The part meant, in your own words: "Items on the right wait/.test(x.back()));
 });

@@ -15,7 +15,7 @@
 import { CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import type { CardReviewState, Requester, WorkCardReview, WorkItem, WorkNeedsYou } from '../shared/types.ts';
-import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, quotedNote, sameQuestionAs, sameSubject, WRONG, type Wrong } from './cardGates.ts';
+import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, pickedAnswer, QUOTE_MAX, quotedNote, sameQuestionAs, sameSubject, wholeSentences, WRONG, type Wrong } from './cardGates.ts';
 
 export const CARD_REVIEW_TAG = '[card review]';
 
@@ -415,10 +415,15 @@ export class CardReviews {
       const why = this.gate(w, held) ?? this.form(w, held) ?? (held.to.some((p) => !same(p.userId, caller.userId)) ? `it asks ${names(held.to)}` : undefined);
       const fixed = !!why;
       if (fixed && !wrong.length) throw new Error(`you may not answer it yourself (${why}), so who asked hears only what is wrong with it, in fixed words: give wrong, one or more of ${Object.keys(WRONG).join(', ')}. Your reason goes to the log`);
+      // The part that is wrong, in the card's own words: it points, and can tell nobody to do anything.
+      const part = (input.text ?? '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
+      const cardText = gatedTexts((w.needsYou?.key === held.key ? w.needsYou : held.card) ?? ({ question: held.question } as WorkNeedsYou));
+      const at = fixed && part && cardText.some((c) => c.replace(/\s+/g, ' ').includes(part.replace(/\s+/g, ' '))) ? ` The part meant, in your own words: "${clip(part, 300)}".` : '';
+      if (fixed && part && !at) throw new Error('text: on a card you may not answer it is only the part that is wrong, copied exactly from the card. What else you know goes in reason, for the log');
       const licence = fixed ? undefined : licenceProblem([reason, input.text ?? ''].join('\n'));
       if (licence) throw new Error(`what you send back tells who asked to do something: ${licence}. Say only what is wrong with the question, or pass it on`);
       if (log) return recorded();
-      const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${[...wrong, ...(fixed ? [] : [(input.text ?? '').trim().slice(0, 2000) || reason])].join(' ')}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
+      const text = `Your question on ${w.id} was not put to ${names(held.to)}: the project's orchestrator checked it first and sent it back.\n\nWhat is wrong: ${[...wrong, ...(fixed ? [] : [(input.text ?? '').trim().slice(0, 2000) || reason])].join(' ')}${at}\n\nThe question was: "${clip(held.question, 300)}"\n\nSettle it by research where you can and carry on; ask again, corrected, only if it still needs ${names(held.to)}. This is the orchestrator's review, not ${names(held.to)}'s answer and not an approval of anything.`;
       const snapshot = { ...held };
       const problem = this.host.sendBack(w, held, text);
       if (problem) throw new Error(`it cannot be sent back: ${problem}. Pass it, correct it or answer it`);
@@ -429,7 +434,7 @@ export class CardReviews {
     }
 
     if (input.outcome === 'answer') {
-      const answer = (input.answer ?? '').trim();
+      let answer = (input.answer ?? '').trim();
       if (!answer) throw new Error('answer: the answer, as who asked needs it');
       if (!input.basis) throw new Error('basis: their_words, facts or safe_undoable');
       const gate = this.gate(w, held, [answer, reason]);
@@ -443,25 +448,36 @@ export class CardReviews {
         throw new Error(`you cannot answer this one from ${input.basis === 'facts' ? 'facts' : 'its being safe'}: ${form}. Answer it with ${names(held.to)}'s own earlier words (basis their_words, with quote), or pass it on`);
       }
       const n = w.needsYou?.key === held.key ? w.needsYou : held.card;
+      if (input.basis !== 'their_words') {
+        const picked = pickedAnswer(n?.asks, answer);
+        if (!picked) throw new Error(n?.asks?.length ? `answer: exactly one of the card's own answers${n.asks.length > 1 ? ' for each question, one a line, in their order' : ''}: ${n.asks.map((a) => a.options.map((o) => `"${o.label}"`).join(' or ')).join('; ')}. What you know about it goes in reason. If none is right, return it saying what is wrong, or pass it on` : 'it offers no answers to pick from: answer it with their own earlier words (basis their_words, with quote), return it, or pass it on');
+        answer = picked;
+      }
       const before = n && (w.cardReviews ?? []).find((x) => x.state === 'answered' && x.mode === held.mode && Date.parse(x.doneAt ?? x.at) > this.host.now().getTime() - DAY_MS && sameQuestion(n, x));
       if (before) throw new Error(`an orchestrator answered this same question at ${(before.doneAt ?? before.at).slice(11, 16)} UTC and it is asked again, so that answer did not settle it: pass it on`);
       const others = held.to.filter((p) => !same(p.userId, caller.userId));
       if (others.length && input.basis !== 'their_words') throw new Error(`it asks ${names(others)}, not your person: answer it only with their own earlier words (basis their_words, with quote), else pass it on`);
+      const rest: string[] = [];
       if (input.basis === 'their_words') {
         const asked = others.length ? others : held.to;
         const items = [w, ...this.host.related(w, caller)];
         if (n && !sameSubject(input.quote ?? '', n.asks?.length ? n.asks : [{ question: n.question }])) throw new Error('quote: those words are about something else than this question: quote what they said about it, or pass it on');
+        if (input.quote!.length > QUOTE_MAX) throw new Error(`quote: at most ${QUOTE_MAX} characters, since who asked gets it whole`);
         for (const p of asked) {
           const notes = items.flatMap((x) => x.notes ?? []).filter((n) => same(n.by, p.displayName) || same(n.by, p.userId));
-          if (!quotedNote(input.quote, notes, (words) => this.host.said(p, words))) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (whole sentences, 12 characters or more, no question, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
+          const from = quotedNote(input.quote, notes, (words) => this.host.said(p, words));
+          if (!from) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (whole sentences, 12 characters or more, no question, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
+          for (const v of from.verbatim ?? []) if (!rest.includes(v) && !wholeSentences(v, input.quote!)) rest.push(v);
         }
+        // Who asked reads what they wrote, never this orchestrator's reading of it: that is for the log and the person.
         if (againstQuote(input.quote!, answer)) throw new Error(`quote: it says no, or asks to be asked first, and the answer goes on all the same: pass it on`);
       }
       const kept = { answer: clip(answer, 2000), basis: input.basis, ...(input.basis === 'their_words' ? { quote: line(input.quote!, 300) } : {}) };
       if (log) return recorded(kept);
       const snapshot = { ...held, ...(w.needsYou?.key === held.key ? { card: structuredClone({ ...w.needsYou, held: undefined }) } : {}) };
       this.hold(w, false);
-      const done = this.host.answer(w, held, `${clip(answer, 2000)}${kept.quote ? `\n\nWhat ${names(others.length ? others : held.to)} wrote earlier, which this rests on: "${kept.quote}". If that does not say it, ask again.` : ''}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller);
+      const said = input.basis === 'their_words' ? `What ${names(others.length ? others : held.to)} wrote earlier: "${input.quote!.trim()}"${rest.length ? `\n\nAlso in what they wrote there: ${rest.map((x) => `"${clip(x, 500)}"`).join(' ')}` : ''}\n\nThe orchestrator holds that this decides your question. If it does not, ask again and say why.` : answer;
+      const done = this.host.answer(w, held, `${said}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller);
       if ('problem' in done) {
         w.cardReview = held;
         this.hold(w, true);

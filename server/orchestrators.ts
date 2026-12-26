@@ -94,6 +94,7 @@ import { repoCi, type RepoCi } from './repoCi.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
+import { clickedAnswer } from '../shared/questionCard.ts';
 import { ASK_TOOL, askExcerpt, answerOf, checkAsk, chosenIn, isAskTool, splitMedia, type Ask } from '../shared/ask.ts';
 import {
   extractAskRequestId,
@@ -117,7 +118,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { sameQuestionAs, sharesSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { askedAgain, sameCardText, sameSubject, sharesSubject, verbatimParts, wholeSentences } from './cardGates.ts';
 import { approvalKey, cardReviewMode, flagKey, holding, questionKey, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -219,6 +220,11 @@ const askedSince = (w: WorkItem): number | undefined => {
   const shown = w.cardReview?.mode === 'on' && w.cardReview.doneAt && (!n || w.cardReview.key === n.key) ? Date.parse(w.cardReview.doneAt) : 0;
   return Math.max(Date.parse(at), shown);
 };
+/** A card's own questions. */
+const asksOfCard = (r: Pick<WorkNeedsYou, 'question' | 'asks'>) => (r.asks?.length ? r.asks : [{ question: r.question }]);
+/** What is open on `w` for a person, to see whether words of theirs are about it (w11569). */
+const askedOn = (w: WorkItem): { question: string; options?: readonly { label: string }[] }[] =>
+  w.needsYou && !w.needsYou.answered ? asksOfCard({ question: w.needsYou.question, asks: openAsksOf(w.needsYou) }) : w.flag ? [{ question: w.flag.text }] : w.question ? asksOfCard({ question: w.question.text, asks: w.question.asks }) : [];
 const REVIEW_MARKS = [ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
 const carriesAnswer = (note: string) => ANSWER_MARKS.some((m) => note.startsWith(m));
 /**
@@ -1211,7 +1217,7 @@ export class Orchestrators {
       if (!r) return;
       const at = this.now().toISOString();
       for (const p of whoOf(r.who, this.d.identity.list(), w.requesters)) {
-        for (const chat of this.chatsOf(p.userId)) this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= Date.parse(r.at), { outcome: 'closed', answer: `settled by ${orchestratorOf(by)}` });
+        for (const chat of this.chatsOf(p.userId)) this.closeAsks(chat.info.id, (a) => a.request === w.id && (Date.parse(a.at) || 0) >= Date.parse(r.at) && asksOfCard(r).some((q) => askedAgain(q, a.ask)), { outcome: 'closed', answer: `settled by ${orchestratorOf(by)}` });
       }
       for (const x of carriersOf(w)) {
         x.needsYou!.answered ??= { by: orchestratorOf(by), at, orchestrator: true, ...(x === w ? {} : { on: w.id }) };
@@ -1309,7 +1315,7 @@ export class Orchestrators {
           delete w.needsYou.held;
           delete w.needsYou.also;
           this.store.putWork(w);
-          tell(w, r.worker, `${by.displayName} took back what the project's orchestrator ${r.answer ? `answered for them ("${clip(r.answer, 300)}")` : 'closed for them'}. The question is open again and waits on ${w.needsYou.who.join(', ')}: do nothing more on that answer, undo what it led to where you can, and carry on when they answer. The question was: "${clip(r.question, 300)}"`);
+          tell(w, r.worker, `${by.displayName} took back what the project's orchestrator ${r.answer ? `answered for them ("${clip(r.quote ?? r.answer, 300)}")` : 'closed for them'}. The question is open again and waits on ${w.needsYou.who.join(', ')}: do nothing more on that answer, undo what it led to where you can, and carry on when they answer. The question was: "${clip(r.question, 300)}"`);
           return undefined;
         },
         promote: (w) => this.promoteCard(w),
@@ -1383,7 +1389,7 @@ export class Orchestrators {
   private closeCard(w: WorkItem, r: WorkNeedsYou, by: string, why: string) {
     const at = this.now().toISOString();
     for (const p of whoOf(r.who, this.d.identity.list(), w.requesters)) {
-      for (const chat of this.chatsOf(p.userId)) this.closeAsks(chat.info.id, (a) => a.request === w.id && asksWhatItAsks(a.ask, r), { outcome: 'closed', answer: why });
+      for (const chat of this.chatsOf(p.userId)) this.closeAsks(chat.info.id, (a) => a.request === w.id && asksOfCard(r).some((q) => askedAgain(q, a.ask)), { outcome: 'closed', answer: why });
     }
     if (w.needsYou === r) {
       r.answered = { by, at };
@@ -1401,8 +1407,9 @@ export class Orchestrators {
   }
 
   /**
-   * waiting_on_person withdraw: the worker no longer needs the answer. The requests whose question closed. With several open
-   * it closes only the one `which` names (its words); none named, it closes nothing and says which there are.
+   * waiting_on_person withdraw: the worker no longer needs the answer. The requests whose question closed. It closes only the
+   * one `which` names (its words), also when only one is open: that one may not be the one meant. None named: it closes nothing
+   * and says which there are.
    */
   withdrawCards(sid: string, why: string, request?: string, which = ''): string[] {
     const open = [...this.store.work.values()].filter((w) => !request || w.id === request).flatMap((w) => this.cardsOf(w, sid).filter((r) => !r.sharedWith).map((r) => ({ w, r })));
@@ -1410,10 +1417,9 @@ export class Orchestrators {
     const asked = flat(which);
     const lines = (r: WorkNeedsYou) => [r.question, ...(r.asks ?? []).map((a) => a.question), ...(r.asWritten?.split('\n').map((l) => l.replace(/ \([^()]*\)$/, '')) ?? [])].map(flat).filter(Boolean);
     const named = open.filter(({ r }) => asked.length >= 8 && lines(r).some((l) => l === asked || l.startsWith(asked)));
-    if (open.length > 1 && named.length !== 1) throw new Error(`you have ${open.length} open questions${request ? ` on ${request}` : ''}: ${open.map(({ w, r }) => `"${clip(r.question.replace(/\s+/g, ' '), 160)}" (${w.id})`).join('; ')}. Nothing was withdrawn: call again with what set to the exact words of the one you no longer need`);
-    const gone = open.length > 1 ? named : open;
-    for (const { w, r } of gone) this.closeCard(w, r, `worker ${sid}`, `its worker withdrew it: ${clip(why, 300)}`);
-    return gone.map(({ w }) => w.id);
+    if (open.length && named.length !== 1) throw new Error(`you have ${open.length} open question${open.length > 1 ? 's' : ''}${request ? ` on ${request}` : ''}: ${open.map(({ w, r }) => `"${clip(r.question.replace(/\s+/g, ' '), 160)}" (${w.id})`).join('; ')}. Nothing was withdrawn: call again with what set to the exact words of the one you no longer need`);
+    for (const { w, r } of named) this.closeCard(w, r, `worker ${sid}`, `its worker withdrew it: ${clip(why, 300)}`);
+    return named.map(({ w }) => w.id);
   }
 
   /**
@@ -2093,7 +2099,7 @@ export class Orchestrators {
   /** Whether card `next` asks every question of card `r` (again). */
   private sameCard(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>, next: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>): boolean {
     const asks = r.asks?.length ? r.asks : [{ question: r.question }];
-    return asks.every((a) => (next.asks?.length ? [...next.asks, { question: next.question }] : [{ question: next.question }]).some((n) => sameQuestionAs(a, n)) || !!r.asWritten?.split('\n').some((l) => (next.asks ?? [next]).some((n) => l === n.question || l.startsWith(`${n.question} (`))));
+    return asks.every((a) => (next.asks?.length ? [...next.asks, { question: next.question }] : [{ question: next.question }]).some((n) => askedAgain(a, n)) || !!r.asWritten?.split('\n').some((l) => (next.asks ?? [next]).some((n) => l === n.question || l.startsWith(`${n.question} (`))));
   }
 
   /** Whether worker `sid` has a question open for a person on any request. */
@@ -2122,7 +2128,7 @@ export class Orchestrators {
     if (was && this.keepsPlace(was, r)) this.displace(w, was);
     else if (was?.standing && !was.answered && !was.sharedWith) this.stamp(w, `[needs you] of ${was.at.slice(11, 16)} UTC replaced by ${was.worker ? `worker ${was.worker}'s` : "the dispatcher's"} newer question`);
     // The same question its person has already: what the card says is new, that they have it is not.
-    const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && this.sameCard(r, was);
+    const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && sameCardText(r, was);
     w.needsYou = { ...r, standing: true, ...(shown ? { shown } : {}) };
     // w2867: kept as sent without a message when the person already has the question (told says how).
     this.stamp(w, told ? `[needs you] kept for ${r.who.join(', ')}, not sent: ${told}` : `[needs you]${r.digest ? ' (digest)' : ''} ${cardReviewMode(this.d.cfg.cardReview) === 'on' ? `raised for ${r.who.join(', ')}` : `sent to ${r.who.join(', ')}'s orchestrator`}: ${clip(r.question.replace(/\s+/g, ' '), 160)}`);
@@ -4502,11 +4508,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // had it, and then the answer is those words, never this note's account of them.
     if (note && mine.earlier) {
       const since = askedSince(w);
-      if (since === undefined || Date.parse(mine.at!) > since) {
-        if (since !== undefined) note = wholeSentences(input.words!, personPart(mine.message!)) ? input.words!.trim() : personPart(mine.message!).trim();
-      } else {
+      const theirs = personPart(mine.message!).trim();
+      // Their click on the card says which request it is on; the message around it is the page's, so only its answer counts.
+      const click = clickedAnswer(w.id, theirs);
+      if (since !== undefined && Date.parse(mine.at!) <= since) {
         mine.own = false;
         what.push(`the words quoted are from before ${owner.displayName} had the question, so they do not answer it`);
+      } else if (since !== undefined && !(click ? click.toLowerCase().includes(input.words!.trim().toLowerCase()) : sameSubject(input.words!, askedOn(w)))) {
+        mine.own = false;
+        what.push(`the words quoted are about something else than the open question, so they do not answer it`);
+      } else if (since !== undefined) note = click ?? theirs;
+    }
+    // Nor does a note of their own turn answer a question they have not seen, unless their very words are about it.
+    let unseen = false;
+    if (note && mine.own && !mine.earlier && askedSince(w) === Infinity) {
+      const from = input.words ? this.turnPersonMessages(chat).map((m) => personPart(m).trim()).find((m) => wholeSentences(input.words!, m)) : undefined;
+      if (from && sameSubject(input.words!, askedOn(w))) note = from;
+      else {
+        unseen = true;
+        mine.own = false;
+        what.push(`a question on it is still being checked and ${owner.displayName} has not seen it, so this note does not answer it (if they did, quote their own whole sentences about it in words)`);
       }
     }
     this.markAsked(w, mine);
@@ -4548,7 +4569,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (note) {
       what.push(`note: ${note}`);
       // Kept whole for the workers' briefs (w496); the log line is clipped.
-      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(w.humanAsked ? verbatimOf(note.slice(0, 2000), [...this.turnPersonMessages(chat), ...(mine.message ? [mine.message] : [])]) : {}), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
+      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked || unseen, ...(w.humanAsked || unseen ? verbatimOf(note.slice(0, 2000), [...this.turnPersonMessages(chat), ...(mine.message ? [mine.message] : [])]) : {}), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
       if (keeps) what.push(`the question stays with ${names(keeps.for!)} (handed by ${keeps.by ?? 'the dispatcher'}): it waits on their answer, nothing to decide meanwhile`);
       // w3161: only the person's own words answer the question (ACTING above). A note outside their turn (their orchestrator's
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
@@ -4600,6 +4621,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // w3606: answered for another owner, the asked owners' own cards about it leave their tabs too.
       if (forOwner && answering) for (const p of asked.filter((r) => !same(r.userId, owner.userId))) this.closeAsksAnsweredBy(p, w, note, record);
     }
+    // It answered nothing, but the turn is theirs all the same.
+    if (unseen) this.markAsked(w, { own: true });
     if (input.close) {
       // A PERSON'S CLOSE IS FINAL (w370): no automatic-close mark or loose PR link survives it for the cleanup's
       // re-check to act on (w50 on 2026-10-04: closed by hand at 06:33, reopened by the re-check at 06:34).
@@ -6579,6 +6602,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const again = this.repeatRefusal('dispatcher', person, a, holders, 'decide_work ask');
         if (again) throw new Error(again);
       }
+      // w11569: its first question is not dropped for a second one: both are asked, or the first is settled.
+      const first = w.question && w.needsYou?.kind === 'question' && !w.needsYou.answered && !w.needsYou.sharedWith ? w.needsYou : undefined;
+      if (first && !this.sameCard(first, { question: note, ...(input.asks?.length ? { asks: input.asks } : {}) })) throw new Error(`${w.id} already asks ${first.who.join(', ')} "${clip(first.question.replace(/\s+/g, ' '), 300)}", and that is still open. Ask both at once: call ask again with that question, in its own words, and the new one in asks. If the first is settled, decide the request as it stands instead`);
       w.asks++;
       w.question = { text: clip(note, 1000), at: this.now().toISOString(), ...(input.asks?.length ? { asks: input.asks } : {}), ...(target && !same(target.userId, w.requestedBy.userId) ? { for: [target] } : {}) };
       what = 'a question';

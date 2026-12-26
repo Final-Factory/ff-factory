@@ -210,6 +210,15 @@ export function answerMessage(w: Pick<WorkItem, 'id' | 'title' | 'question' | 'f
   return `Answer on ${w.id} (${w.title}). It asked: “${asked.slice(0, 300)}”\n\n${text}\n\nPlease put this on ${w.id} as my answer (update_work note).`;
 }
 
+/** The answer alone in a message ownerAnswerMessage or answerMessage made for request `id`: never the question it quotes (w11569). */
+export function clickedAnswer(id: string, message: string): string | undefined {
+  const m = message.trim();
+  if (!m.startsWith(`Answer on ${id} (`)) return undefined;
+  const from = m.indexOf('\u201d\n\n');
+  const to = m.lastIndexOf('\n\n');
+  return from > 0 && to > from + 3 && m.slice(to).includes(`Please put this on ${id} as my answer`) ? m.slice(from + 3, to).trim() || undefined : undefined;
+}
+
 /** The stills and clips a card previews: the question's own media first, then the review files the wait names. */
 export function cardMedia(ask: Ask | undefined, previews: readonly string[]): { url: string; alt: string }[] {
   const out: { url: string; alt: string }[] = [];

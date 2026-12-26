@@ -401,7 +401,7 @@ test('w2867: a question its requester hands to another person ("Ask ben") waits 
   const reask = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'For Ben: far space pick?', questions: [{ question: 'Which far space?', options: [{ label: 'Asteroids', recommended: true }, { label: 'As is' }] }] });
   assert.equal(reask.isError, true);
   assert.match(reask.text, /question is with Ben: Lothsahn handed it on .* pass for: "Ben"/);
-  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [{ question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
+  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [...questions, { question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
   assert.equal(forBen.isError, false, forBen.text);
   assert.match(forBen.text, /Ben's orchestrator has your question as \[needs you\]/);
   await until('Ben gets the second', () => heard(ben.id, '[needs you]').length === 2);
@@ -1061,7 +1061,7 @@ test("w11193: only an owner's own click or words answer the other owner's questi
   // Claude Code may run their click in one turn with a harness message ahead of it: that turn is the harness's (w607), and
   // the note then says what counts: the click's own words quoted.
   w().status = 'question';
-  w().question = { text: 'And the other one?', at: new Date().toISOString() };
+  w().question = { text: 'And the other one?', at: new Date(Date.now() - 5000).toISOString() };
   store.putWork(w());
   says(ownerAnswerMessage(w(), 'Close the other one', ['Ben']));
   loth.lastFrom = 'system';

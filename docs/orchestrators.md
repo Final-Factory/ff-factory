@@ -3930,7 +3930,7 @@ with `review_card`:
 |---|---|
 | `pass` | the person gets the card as it was asked |
 | `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. Wording that brings in something only a person decides is refused. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
-| `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
 | `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card the orchestrator could answer from facts, and with the review on log, none |
 
@@ -3941,9 +3941,10 @@ is unknown there, it is the first of the request's other requesters, the project
 
 **What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in a note of the person's on this or a related request and in a message they
 wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old): whole sentences, no question, and about every question
-the card asks. A quote with a "no", "never" or "ask me" in it backs no yes, and the worker gets the quote with the answer; or, for its own person's cards only, `facts`
-or `safe_undoable`. Those two take only a plain question: which, where, whether, or leave for a step on a short list of safe
-ones (`formProblem`); a question that asks leave in other words ("is it fine if", "does anyone still need", "who may") is
+the card asks. A quote with a "no", "never" or "ask me" in it backs no yes. The worker gets the person's words themselves, whole, and never the orchestrator's reading of them, which goes to the log and to the person; or, for its own person's cards only, `facts`
+or `safe_undoable`. Those two give exactly one of the card's own answers (`pickedAnswer`), so nothing else rides on one, and take only a
+plain question made of known words (`KNOWN_WORDS`: a worker's own tests, notes and code): which, where, how, or leave for a step on a short list of safe
+ones (`formProblem`). Any other word makes it its person's card, and so does a yes or no about what is the case; a question that asks leave in other words ("is it fine if", "does anyone still need", "who may") is
 refused too, and so is a step told only around the question. Any other step is refused, named or not, so a new way to say
 "delete" needs no new word in a list. A request whose title is about losing data has no card an orchestrator answers. The same
 question is answered for a person once a day at most: asked again, or once they took the answer back, it goes to them. The answer adds no note, sets no
@@ -3960,10 +3961,12 @@ dispatcher, to start the work with. A gate the worker's report named is not open
 go for deleting, spending, publishing, releasing or changing settings, computers or access.
 
 **A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
-person had it, and the answer recorded is those words, never the orchestrator's account of them. Older ones leave it open.
+person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
+it open. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted.
 
 **One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
-same answers and at least half the same subject. Any other stays open beside it, and `withdraw` closes only the one it names. Asked
+same answers and every word of one in the other (`askedAgain`); reworded, it is reviewed again. Any other stays open beside it, and `withdraw` closes only the one
+whose words it gives, also when it is the only one. The dispatcher's second question on a request must carry its first, still open one. Asked
 again while it is being checked, a card keeps its first time limit.
 
 **Never stuck.** A review has 10 minutes, 4 for an urgent request; then the card goes to its person marked "Not reviewed" with

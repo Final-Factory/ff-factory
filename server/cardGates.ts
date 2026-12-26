@@ -103,6 +103,51 @@ const STEPS = new Set([...SAFE_STEPS, ...'fix write rerun re-run run use update 
 const WORK = /\b(tests?|checks?|docs?|documentation|comments?|scripts?|helpers?|functions?|class(es)?|methods?|changelog|notes?|types?|lint|typecheck|cases?|fixtures?|maps?|reports?|variables?|bugs?|error message|log lines?|pull requests?|w\d+)\b/;
 /** Words that make a harmless-looking step more than that: people, their things, a choice of what stays, a guard left out. */
 const RISKY = /\b(only|anyway|regardless|without|away|backups?|copies|archives?|every(one|body)|people|person|users?|players?|testers?|team|him|her|he|she|his|hers|private|chats?|messages|machines?|computers?|laptops?|cloud|runners?|gpus?|accounts?|seats?|collaborators?|contributors?|saves?|save files?|worktrees?|project|game|history|tonight|live|real|analytics|track\w*|newest|latest|last|older|oldest|main|master|review|reviews|reviewer|second look|later)\b/;
+/**
+ * The words a question answered from facts, and each of its answers, may be made of: a worker's own tests, notes and code, and
+ * the small words around them. Any other word (a person, a folder, "old", "start", "bin") makes the card its person's. A list
+ * of what is known to be harmless, since four reviews each found new ways past lists of what is not. To let more through, add
+ * a word here that no harmful question needs.
+ */
+const KNOWN_WORDS = new Set(
+  (
+    'a an of the this that these those it its their i we in on at to for from by with into as or and is are do does be too also both same other another each which what where how when should you want me ' +
+    'one two three four five six seven eight nine ten first second third new existing found here there then instead now go goes going back between per many much long ' +
+    'fix write rerun re-run run use used cover say says include add read look check test measure try wait compare search find investigate reproduce note document log sort group split copy update rename mean means ' +
+    'tests checks doc docs documentation comment comments helper helpers function functions class classes method methods changelog notes type types lint typecheck case cases fixture fixtures report reports ' +
+    'variable variables bug bugs error errors message messages logs line lines file files folder folders pull request requests branch build main version unity map asteroid belt station crash crashes desync misplaced ' +
+    'failing failed fails fail passing passes pass module value argument parameter return returns code name names word words language ' +
+    'python typescript javascript rust c# english markdown json yaml tmp'
+  ).split(' '),
+);
+/** The same for its answers, which may say yes or no. */
+const ANSWER_WORDS = new Set('yes no not none neither done'.split(' '));
+/** A thing named exactly: a request, a number, a version, a path, a file, a name in code. */
+const IDENTIFIER = /^(w\d+|#?\d+|v?\d+(\.\d+)+|[a-z][\w-]*(\/[\w.-]+)+|[\w-]+\.(ts|tsx|js|cs|py|md|json|rs|sh|ya?ml)|[A-Z][a-z0-9]+([A-Z][a-z0-9]*)+)$/;
+/** The first word of a text that is not on the list. */
+function unknownWord(text: string, answer = false): string | undefined {
+  return plain(text)
+    .replace(NO_LOSS, ' ')
+    .replace(NO_COST, ' ')
+    .split(/[\s,;:!?"'()]+/)
+    .map((w) => w.replace(/^\.+|\.+$/g, ''))
+    .find((w) => /[\p{L}\p{N}\p{S}@&%]/u.test(w) && !IDENTIFIER.test(w) && !KNOWN_WORDS.has(w.toLowerCase()) && !(answer && ANSWER_WORDS.has(w.toLowerCase())));
+}
+
+const same = (s: string) => plain(s).toLowerCase().replace(/[.!\s]+/g, ' ').trim();
+/**
+ * The answer as the card's own answers have it: one of them for each question (several: one a line). An orchestrator picks
+ * among what the worker offered; whatever else it writes is no answer, so no order rides on one.
+ */
+export function pickedAnswer(asks: readonly Ask[] | undefined, answer: string): string | undefined {
+  if (!asks?.length) return undefined;
+  const lines = asks.length === 1 ? [answer] : answer.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length !== asks.length) return undefined;
+  const picked = asks.map((a, i) => a.options.find((o) => same(o.label) === same(lines[i]!))?.label);
+  if (picked.some((p) => !p)) return undefined;
+  return asks.length === 1 ? picked[0] : asks.map((a, i) => `${a.question} ${picked[i]}`).join('\n');
+}
+
 /** A decision or a promise put as a matter of fact. */
 const NO_FACT = /\b(agree\w*|happy|final|decided?|supported|wins?|right|best|better|worth|enough|good|come out|comes out|happens?|tonight|tomorrow|next|most|gets?|cancel\w*|land(s|ed|ing)?|due|deadline|you|your|(do|does|did|are|am) (i|we)|not to)\b/;
 const MODAL = /\b(should|shall|may|can|could|must|will|would|might|ought)\b/;
@@ -184,6 +229,7 @@ export function formProblem(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' 
       if (/\b(what if|what about|how about)\b/.test(s)) return 'it proposes a step in other words';
       if (/^who(m|se)?\b/.test(s)) return 'it asks who';
       const first = /^[a-z-]+/.exec(s)?.[0] ?? '';
+      if (/^(is|are|was|were|did|do|does|has|have)$/.test(first) && !/^do you want me to\b/.test(s)) return 'it asks to have something confirmed';
       if (FACT_WORDS.has(first) && !MODAL.test(s)) {
         const no = LEAVE.exec(s)?.[0] ?? NO_FACT.exec(s)?.[0] ?? /^when (is|are|do|does)\b/.exec(s)?.[0] ?? /^how (strong|big|long|fast) (is|are) .* to be\b/.exec(s)?.[0];
         if (no) return `it asks for a decision ("${no}")`;
@@ -203,6 +249,8 @@ export function formProblem(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' 
     }
   }
   const labels = (r.asks ?? []).flatMap((a) => a.options.map((o) => o.label));
+  const word = asks.map((q) => unknownWord(q)).find(Boolean) ?? labels.map((l) => unknownWord(l, true)).find(Boolean);
+  if (word) return `its "${word}" is not among the words known to be about a worker's own tests, notes and code`;
   const said = labels.map((l) => answerProblem(l, labels, step, safe)).find(Boolean);
   if (said) return `one of its answers ${said}`;
   const given = answer && answerProblem(answer, labels, step, safe);
@@ -326,6 +374,26 @@ export function sameQuestionAs(a: { question: string; options?: readonly { label
   return [...x].filter((s) => y.has(s)).length * 2 >= Math.min(x.size, y.size);
 }
 
+/** Words that tell nothing about which question it is. */
+const FILLER = new Set('a an the of to in on at for it is be i we you should shall do does please now'.split(' '));
+const tokens = (s: string) => new Set((plain(s).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((x) => !FILLER.has(x)));
+const labelsOf = (a: { options?: readonly { label: string }[] }) => (a.options ?? []).map((o) => same(o.label)).sort().join('|');
+/**
+ * Whether question `b` is `a` asked again, so that it may take its place: the same words, or the same answers and every word
+ * of one in the other. "The old saves on the Mac?" and "on the PC?" are two, whatever they share.
+ */
+export function askedAgain(a: { question: string; options?: readonly { label: string }[] }, b: { question: string; options?: readonly { label: string }[] }): boolean {
+  if (same(a.question) === same(b.question)) return true;
+  if (!a.options?.length || labelsOf(a) !== labelsOf(b)) return false;
+  const [x, y] = [tokens(a.question), tokens(b.question)];
+  return x.size > 0 && y.size > 0 && ([...x].every((s) => y.has(s)) || [...y].every((s) => x.has(s)));
+}
+/** Whether two cards say the very same: every question and every answer. */
+export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks'>, b: Pick<WorkNeedsYou, 'question' | 'asks'>): boolean {
+  const text = (r: Pick<WorkNeedsYou, 'question' | 'asks'>) => [r.question, ...(r.asks ?? []).flatMap((q) => [q.question, labelsOf(q)])].map(same).join('\n');
+  return text(a) === text(b);
+}
+
 /** What can be wrong with a card, in fixed words: all a card on what only a person decides may be sent back with. */
 export const WRONG = {
   facts: 'A fact or a number in it is wrong or has no source: check each one, and say which are measured, sourced or a guess.',
@@ -339,6 +407,8 @@ export type Wrong = keyof typeof WRONG;
 
 /** The shortest quote that can carry a decision: shorter ones ("yes", "ok do it") match anything. */
 export const QUOTE_CHARS = 12;
+/** The longest: who asked gets it whole, since a quote cut short can lose its "unless". */
+export const QUOTE_MAX = 500;
 
 /**
  * The parts of a note that are the person's very words, found in the messages of theirs it was written from: the whole note,
@@ -354,7 +424,7 @@ export function verbatimParts(note: string, said: (words: string) => boolean): s
  * Whether `quote` is the person's own words in a note of theirs: in a part known to be verbatim, or, for a note without
  * that record, in the note and in a message of theirs (`said`).
  */
-export function quotedNote(quote: string | undefined, notes: readonly { at: string; by: string; text: string; own?: boolean; verbatim?: string[] }[], said: (words: string) => boolean): { at: string; by: string } | undefined {
+export function quotedNote(quote: string | undefined, notes: readonly { at: string; by: string; text: string; own?: boolean; verbatim?: string[] }[], said: (words: string) => boolean): { at: string; by: string; verbatim?: string[] } | undefined {
   const raw = (quote ?? '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
   const q = flat(raw);
   // A question of theirs decides nothing.

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
+import { answerMessage, answersText, cardMedia, cardParts, cardQuestions, checkAsks, clickedAnswer, legacySteps, MAX_ASKS, namesForPaths, ownerAnswerMessage, partCardId, partTestId, plainQuestion } from '../shared/questionCard.ts';
 import { asksANoteAnswers, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 
@@ -174,4 +174,12 @@ test('w9197: asksANoteAnswers("all") answers every remaining question even when 
   // Even when only 1 of 4 remains, it keeps "Question 4 of 4".
   const lastOne = waitSummary({ w: { ...w, needsYou: { ...r, answeredAsks: [0, 1, 2] } } as unknown as WorkItem, live: { state: 'waiting', why: 'waiting on Lothsahn', worker: 'wk123456' }, ask: 'answer', on: ['Lothsahn'], since: '2026-12-14T10:00:00Z', text: 'Four picks' });
   assert.match(summaryText(lastOne, Date.parse('2026-12-14T11:00:00Z')), /Question 4 of 4: Fourth pick\?/);
+});
+
+test('w11569: the answer in a click message is read without the question it quotes', () => {
+  const w = { id: 'w7', title: 'Belts', question: { text: 'Delete the old belts?', at: '2026-12-14T10:00:00Z' } } as unknown as WorkItem;
+  assert.equal(clickedAnswer('w7', answerMessage(w, 'Keep them.\n\nAll of them.')), 'Keep them.\n\nAll of them.');
+  assert.equal(clickedAnswer('w7', ownerAnswerMessage(w, 'Keep them.', ['Ben'])), 'Keep them.');
+  assert.equal(clickedAnswer('w8', answerMessage(w, 'Keep them.')), undefined);
+  assert.equal(clickedAnswer('w7', 'Please put this on w7 as my answer: keep them'), undefined);
 });
