@@ -136,3 +136,18 @@ test("cell requests: a request file per cell, 0600, replaced by a newer one; roo
   assert.deepEqual(cells.collect(), []);
   assert.equal(cells.states().legal.last?.ok, false, "root's last answer is kept for the admin's page");
 });
+
+test('w11545: a share being ended is out of what a computer is told to run, still holds its one full-profile place, and has no mark once given again', () => {
+  const projects = new Projects(tmp(), () => 'Final Factory');
+  projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
+  projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
+  projects.markLeaving('wingman', 'pc');
+  assert.equal(projects.isLeaving('wingman', 'pc'), true);
+  assert.deepEqual(projects.leavingOn('pc'), ['wingman'], 'asked again at each hello');
+  assert.deepEqual(projects.assignedTo('pc'), []);
+  assert.equal(projects.fullProfileProject('pc'), 'wingman');
+  projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
+  assert.equal(projects.isLeaving('wingman', 'pc'), false);
+  assert.equal(projects.assignedTo('pc').length, 1);
+  assert.throws(() => projects.markLeaving('wingman', 'mac'), /not assigned/);
+});

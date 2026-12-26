@@ -43,6 +43,8 @@ export interface CleanupFacts {
   at: string;
   /** The daemon's link to the portal is up and its welcome came: the sessions' requests are as the portal last said. */
   connected: boolean;
+  /** w11545: two projects' daemons share this root and the other one's word is missing or old, and why: nothing here is known to be finished. */
+  peersUnknown?: string;
   /** The machine's worker install folder: nothing outside it is ever a candidate (w896). */
   root?: string;
   /** The workers' temp root, <root>/tmp. */
@@ -216,6 +218,7 @@ export function factsProblem(f: CleanupFacts | undefined, now = Date.now()): str
   if (!f) return 'no ledger facts on this machine (the FF Factory daemon has not written them: it is old or not running)';
   const age = now - Date.parse(f.at);
   if (!Number.isFinite(age) || age > FACTS_MAX_AGE_MS) return `the daemon's ledger facts are ${Number.isFinite(age) ? `${Math.round(age / 60_000)} min` : 'of unknown age'} old (it writes them every 30 s)`;
+  if (f.peersUnknown) return `what the other project's workers on this computer hold is not known: ${f.peersUnknown}`;
   if (!f.connected) return "the daemon is not connected to the portal, so the ledger's facts may have changed";
   if (!f.owners) return 'the portal has not said which sessions its requests are on (it predates w1379, or its welcome has not come)';
   if (!f.root) return 'this machine has no worker install folder, so nothing is a candidate here (w896)';

@@ -21,7 +21,7 @@ import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
-import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
+import { checkArray, readJsonDurable, writeJsonDurable, UnreadableNow } from '../server/durable.ts';
 import { armScriptReimport } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
@@ -612,13 +612,89 @@ export class SandboxPool {
     return !!this.settings;
   }
 
+  /** w11545: why this pool holds no sandbox (another daemon on this root manages them all), or undefined. */
+  private yielded?: string;
+
+  /** w11545: why its list could not be read yet: it holds none, writes none and says none until a look (tick) has read it. */
+  private unread?: string;
+  private unreadSaid = 0;
+  /** w11545: a save failed: the file is older than what this pool knows, so it is tried again and its sandboxes do not change hands. */
+  private unsaved = false;
+
+  /** Why what list() says is not to be taken for all there is, or undefined. */
+  get listUnread(): string | undefined {
+    return this.unread;
+  }
+
+  /** w11545: what of this pool still runs, so its sandboxes cannot change hands yet; undefined: nothing. */
+  inFlight(): string | undefined {
+    if (this.unread !== undefined) return this.unread;
+    if (this.unsaved) this.save();
+    if (this.unsaved) return 'the list of sandboxes could not be saved yet';
+    const ids = [...new Set([...this.provisioning.keys(), ...this.busy, ...this.trimming.keys(), ...this.queuedBoots.keys(), ...this.slotTaken])];
+    if (ids.length) return `sandbox ${ids.join(', ')} is being made, changed or started`;
+    if (this.ticking || this.reseeding || this.converting || this.lfsSweeping || this.seedCopies > 0) return 'the sandboxes are being looked over';
+    return undefined;
+  }
+
+  /** w11545: the list as this pool knows it, on disk now, just before it is read for the hand-over; else why not. */
+  saveForHandover(): string | undefined {
+    this.save();
+    return this.inFlight();
+  }
+
+  /**
+   * w11545: another daemon on this root takes every sandbox here over. This one forgets them, its file untouched, so whatever
+   * asks it for one (a start, a delete, an editor, a live view, a bench turn) finds none; the folders and editors stay as they are.
+   */
+  yieldAll(why: string): void {
+    if (this.unsaved) this.save();
+    this.yielded = why;
+    this.unread = undefined;
+    this.unsaved = false;
+    this.forget();
+    this.o.onChange();
+  }
+
+  /** w11545: the sandboxes are this daemon's again, as the file now says (the other daemon's last word). */
+  takeBack(): void {
+    if (this.yielded === undefined) return;
+    this.forget();
+    this.yielded = undefined;
+    this.load();
+    this.o.onChange();
+  }
+
+  private forget() {
+    for (const e of this.editors.values()) e.unity.release?.();
+    for (const t of [...this.queuedBoots.values(), ...[...this.bootTickets.values()].map((b) => b.ticket)]) t.release();
+    for (const m of [this.recs, this.unityState, this.bridgeSince, this.launchedAt, this.editors, this.git, this.occupied, this.queuedBoots, this.bootTickets, this.ticketRetryAt, this.stoppedAt, this.idleClosedPids, this.convertSkip, this.convertFailedAt, this.lfsSwept]) m.clear();
+    this.remade.clear();
+    this.pendingTrim.clear();
+    this.looked = false;
+    this.lastGitAt = 0;
+  }
+
+  /** A list that is there and cannot be read now is not taken for damaged: the pool waits for it (w11545). */
   private load() {
+    const was = this.unread;
     // A damaged file (a hard reset, BEAST's WHEA errors) falls back to its newest good version: read as empty, the pool
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
     let rows: Rec[] | undefined;
     try {
-      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true });
+      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true, strict: true });
+      this.unread = undefined;
     } catch (e) {
+      if (e instanceof UnreadableNow) {
+        this.unread = `the list of sandboxes cannot be read yet: ${e.message}`;
+        // Again every 10 minutes: the first may come before the portal is linked, and nothing starts here until a person helps.
+        if (was === undefined || Date.now() - this.unreadSaid >= 10 * 60_000) {
+          this.unreadSaid = was === undefined ? Date.now() - 9 * 60_000 : Date.now();
+          this.o.onEvent({ text: `${this.unread}; tried again at each look, and no sandbox is used until then` });
+        }
+        return;
+      }
+      this.unread = undefined;
       this.o.onEvent({ text: `could not read ${this.o.stateFile}: ${(e as Error).message}` });
     }
     for (const r of rows ?? []) {
@@ -640,12 +716,17 @@ export class SandboxPool {
   }
 
   private save() {
+    // The file is the other daemon's now, or its last word waits to be read back (w11545).
+    if (this.yielded !== undefined || this.unread !== undefined) return;
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
       // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
       // sandboxes.json back (server/daemonReads.ts FENCE_FILE_WRITERS), and a rename would make a file they cannot read.
       writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2, inPlace: true });
+      this.unsaved = false;
     } catch (e) {
+      if (this.unsaved) return; // said already
+      this.unsaved = true;
       this.o.onEvent({ text: `could not save ${this.o.stateFile}: ${(e as Error).message}` });
     }
   }
@@ -855,11 +936,14 @@ export class SandboxPool {
 
   private require(id: string): Rec {
     const r = this.recs.get(id);
+    if (!r && this.unread !== undefined) throw new Error(this.unread);
     if (!r) throw new Error(`no sandbox "${id}" on this machine (have: ${[...this.recs.keys()].join(', ') || 'none'})`);
     return r;
   }
 
   private need(): SandboxPoolSettings {
+    const none = this.yielded ?? this.unread;
+    if (none !== undefined) throw new Error(none);
     if (!this.settings) throw new Error('this machine has no sandboxes: give add_machine a sandbox_root (and redeploy)');
     return this.settings;
   }
@@ -2035,7 +2119,13 @@ export class SandboxPool {
    * minutes, the disk guard and the idle-editor stop. Never throws; overlapping calls are dropped.
    */
   async tick(): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || this.yielded !== undefined) return;
+    if (this.unread !== undefined) {
+      this.load();
+      if (this.unread !== undefined) return;
+      this.o.onChange();
+    }
+    if (this.unsaved) this.save();
     this.ticking = true;
     // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
     try {
