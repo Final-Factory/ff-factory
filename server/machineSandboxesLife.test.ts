@@ -135,7 +135,7 @@ test('machine sandboxes: create, run agents (per-sandbox limit), drive the edito
   mm.hooks = {
     specFor: (info, m) => {
       const sb = info.machineSandbox ? mm.requireSandbox(m.id, info.machineSandbox) : undefined;
-      return { cwd: sb?.path ?? r.main, sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
+      return { cwd: sb?.path ?? path.join(r.root, 'app', 'agents', 'x'), sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
     },
     handlersFor: () => ({}),
   };
@@ -224,7 +224,7 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(r.root, 'app', 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   // No pass of its own during the test (everyMinutes 0, softFreeGB 0), and no nightly lab of this computer's.
   mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0, staleOutput: { nightlyRoots: [] } });
   mm.cleanupContext = () => ({ at: new Date().toISOString(), open: ['w393'], closed: ['w95'] });

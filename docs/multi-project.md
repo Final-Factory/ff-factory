@@ -280,6 +280,24 @@ attachment is written, always hold. The table is what `on` gives:
 - **Side effects.** A run inherits the emptied list of credential helpers, so a helper named in its repository's own config is
   not asked either (one given with `git -c` is). The folder a run without a sandbox gets (`own-<name>`) stays after it ends.
 
+**No name a portal sends can point a computer at another folder** (w11566; `machine/portalValues.ts`). Unlike the two rules
+above, this one has no setting. It holds in every daemon: a computer's own, a light child and a full-profile child.
+
+- **Names, as they arrive.** A worker id, sandbox or light folder name, job id, content hash, branch or folder in a message must
+  fit a strict pattern, or the whole message is refused before anything is done. The refusal says which value and why, goes in
+  the daemon's log (`... from the portal refused: ...`), and is the portal's answer where the message has one. A value is never
+  repaired: a repaired id can be another worker's.
+- **Folders, right before use, with links followed.** A run works only in the sandbox it names or, for a standing agent, in a
+  folder of the daemon's `agents` folder. The host folder and temp folder made and emptied by its id, and every sandbox and
+  light folder that is made, taken over, renamed or deleted, must be itself in its place: a link there, or on the way to it,
+  is refused. The sandbox root may be a link (a Dev Drive).
+- **Clean-up's nightly folders** are looked at one by one: a bad one is left out and logged, the other settings are taken.
+- **The sandbox root itself.** On a worker root install a portal cannot move it. On an older install it can, but never to a
+  drive, a folder that holds a home folder, one inside the clone, or one inside or around the daemon's own folder. A refused root leaves
+  the settings in force, and the computer stays connected.
+- **A new message type** does not compile until the table in `machine/portalValues.ts` says what is checked in it.
+- **What this does not limit:** what a portal asks a computer to run (its programs, environment and prompts). The rules above do.
+
 ### 3.3 What a cell is told
 
 The hub sends each cell, over the internal channel (§4.5):
