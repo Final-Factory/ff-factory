@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { absoluteTargets, inlineReviewMedia, mediaFor, mediaLine, mediaNamed, onDisk } from './reviewMedia.ts';
+import { absoluteTargets, inlineReviewMedia, mediaFor, mediaLine, mediaNamed, oldReviewReads, onDisk } from './reviewMedia.ts';
 import { needsYouRecord, needsYouText } from './needsYou.ts';
 
 /**
@@ -139,4 +139,25 @@ test('w1419: an image of a review file that is not there points at the file it w
   // A file that is there is left as it is, and so is an image outside the review folder.
   const ok = `![A](<${real}>) and ![x](<C:\\work\\shot.png>)`;
   assert.deepEqual(inlineReviewMedia(ok, o), { text: ok, added: 0 });
+});
+
+test("w11564: a Read of an old review path opens this portal's own copy; nothing outside the review folder does", async (t) => {
+  const { dir, fog } = root(t);
+  const ask = async (tool_name: string, file_path: string, rewrite = true) => {
+    const out = await oldReviewReads(() => dir, rewrite)({ hook_event_name: 'PreToolUse', tool_name, tool_input: { file_path, limit: 5 } } as never, undefined, { signal: new AbortController().signal });
+    return (out as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: Record<string, unknown> } }).hookSpecificOutput;
+  };
+  const old = '/srv/fff/review/w1182-fog-look-v4/sheet.png';
+  const got = await ask('Read', old);
+  assert.equal(got?.permissionDecision, 'allow');
+  assert.equal(path.resolve(String(got?.updatedInput?.file_path)), path.resolve(fog.sheet));
+  assert.equal(got?.updatedInput?.limit, 5);
+  // A runtime that cannot change the call is told the path to read.
+  const told = await ask('Read', old, false);
+  assert.equal(told?.permissionDecision, 'deny');
+  assert.match(told?.permissionDecisionReason ?? '', /sheet\.png on this portal: read that path/);
+  fs.mkdirSync(path.join(dir, '.uploads'));
+  fs.writeFileSync(path.join(dir, '.uploads', 'half.png'), 'x');
+  for (const p of ['/srv/fff/review/w1182-fog-look-v4/gone.png', '/srv/fff/review/../secrets/x', '/srv/fff/review/w1182-fog-look-v4', '/srv/fff/review/.uploads/half.png', '/srv/fff/data/state.json', fog.sheet]) assert.equal(await ask('Read', p), undefined, p);
+  assert.equal(await ask('Write', old), undefined);
 });

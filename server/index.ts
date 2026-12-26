@@ -4003,7 +4003,8 @@ const PREVIEW_WAIT_MS = 30_000;
 const readImageIn = (where: ImageRoots, file: string) => (where.machine ? machines.readImage(where.machine, file, where.session) : Promise.resolve(readImage(file, where.roots)));
 
 route('GET', '/api/image', async (_r, _p, url) => {
-  const file = need(url.searchParams.get('path'), 'path');
+  // w11564: an old review link names the main portal's folder; the file is in this portal's own.
+  const file = review.here(need(url.searchParams.get('path'), 'path'));
   let where: ImageRoots;
   try {
     where = imageRoots(url, file);
