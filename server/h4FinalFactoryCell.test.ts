@@ -118,6 +118,10 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
     const ffRoot = path.join(base, 'ff-cell');
     try {
       const { keyFile } = makeFixture(hubRoot);
+      // The base clone's links stay as git has them (w11565); Windows needs a right to make one.
+      fs.mkdirSync(path.join(hubRoot, 'base'), { recursive: true });
+      fs.writeFileSync(path.join(hubRoot, 'base', 'CLAUDE.md'), 'x');
+      if (process.platform !== 'win32') fs.symlinkSync('CLAUDE.md', path.join(hubRoot, 'base', 'AGENTS.md'));
       const lendingShaBefore = createHash('sha256').update(fs.readFileSync(path.join(hubRoot, 'data', 'claude-lending.json'))).digest('hex');
 
       // 1. Dry run writes nothing
@@ -140,6 +144,7 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
 
       // 2. Apply split
       const applied = await applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true });
+      if (process.platform !== 'win32') assert.equal(fs.readlinkSync(path.join(ffRoot, 'base', 'AGENTS.md')), 'CLAUDE.md');
       assert.deepEqual(applied.problems, []);
       assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), true);

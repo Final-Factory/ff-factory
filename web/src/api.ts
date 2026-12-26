@@ -171,7 +171,7 @@ export type ProjectTab = { id: string; name: string; role: UserRole; path: strin
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
 export type Account = { userId: string; displayName: string; admin: boolean; portal: boolean; projects: Record<string, UserRole> };
-export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; lapsed?: boolean }> };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; lapsed?: boolean; pendingAssign?: boolean; leaving?: boolean }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
 export type CellState = { pending?: 'create' | 'archive' | 'start'; last?: { action: 'create' | 'archive' | 'start'; ok: boolean; error?: string; at: string } };
 /** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
@@ -272,7 +272,7 @@ export const api = {
   updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
   // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
   assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number; profile?: 'light' | 'full' }) => request<{ project: AdminProject; warning?: string; pendingAssign?: boolean }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
-  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
+  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string; leaving?: boolean }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
   projectComputers: (id: string) => request<ProjectComputers>('GET', hub(`/api/admin/projects/${enc(id)}/machines`)),
   setOwnerMachines: (body: { mode?: OwnerMachinesMode; owners?: Record<string, string | null> }) => request<{ ownerMachines: OwnerMachinesSetting }>('PUT', hub('/api/admin/owner-machines'), body),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),

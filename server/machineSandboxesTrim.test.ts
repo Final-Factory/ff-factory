@@ -421,3 +421,30 @@ test("w3518: a welcome that lands while the pool looks at its sandboxes: the dis
   assert.deepEqual(events.filter((e) => /disk space (low|critical|is fine again)/.test(e.text)).map((e) => e.text), []);
   assert.equal(p.diskState().level, 'ok');
 });
+
+test('w11563: a sandbox that may hold an unknown worker\'s work keeps its Library caches when released, and its editor is not restarted by the watch', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  let live = 1;
+  const trimmed: string[] = [];
+  const swept: string[] = [];
+  const watched: string[] = [];
+  const { p } = pool(r, {
+    liveAgents: () => live,
+    keptFor: (id) => (id === 'slot1' ? 'not known here' : undefined),
+    trimmer: async (project) => (trimmed.push(path.basename(project)), { files: 1, removedBytes: 1, keptBytes: 0 }),
+    releaseSweep: async (sb) => (swept.push(path.basename(sb)), { files: 0, bytes: 0 }),
+  });
+  for (const id of ['slot1', 'sb2']) {
+    await p.create({ id, branch: `sandbox/${id}`, base: 'origin/master', seedLibrary: false, startUnity: false });
+    await ready(p, id);
+  }
+  await p.tick();
+  const inner = p as unknown as { editors: Map<string, { watch?: object }>; editorFor(r: object): { watch?: object }; recs: Map<string, object> };
+  for (const id of ['slot1', 'sb2']) inner.editorFor(inner.recs.get(id)!).watch = { tick: async () => void watched.push(id), expectExit: () => undefined, describe: () => '' };
+  live = 0;
+  await p.tick();
+  await until('both releases to end', () => p.list().every((x) => x.status === 'ready') && swept.length === 2);
+  assert.deepEqual(trimmed, ['sb2']);
+  assert.deepEqual([...new Set(watched)], ['sb2']);
+});

@@ -424,6 +424,7 @@ function usable(s: SessionInfo, sb: MachineSandbox, f: PlaceFacts, taken: Readon
   if (sb.status !== 'ready') return false;
   // Another agent's old host still runs there while its daemon stops it (w799).
   if (sb.lingering?.some((l) => l.sessionId !== s.id)) return false;
+  if (sb.kept && s.placeReleased?.sandbox !== sb.id) return false; // w11563: an unknown worker's work may be there
   const by = taken.get(sb.id);
   if (by && by !== s.id) return false;
   if ((sb.git?.dirty ?? 0) > 0 || f.unityHolders.includes(`sandbox:${sb.id}`) || failed(sb.id)) return false;
@@ -463,7 +464,7 @@ export function placeFor(s: SessionInfo, m: Pick<Machine, 'id' | 'sandboxes'>, f
  */
 export function seatFor(s: SessionInfo, m: Pick<Machine, 'id' | 'sandboxes'>, f: PlaceFacts, max: number): { sandbox: MachineSandbox } | { wait: string } {
   // w5924: a seat is in a game sandbox; a light folder is one worker's own (it resumes in its own one before this).
-  const sbs = gameSandboxes(m.sandboxes).filter((sb) => sb.status === 'ready' && !sb.lingering?.some((l) => l.sessionId !== s.id));
+  const sbs = gameSandboxes(m.sandboxes).filter((sb) => sb.status === 'ready' && !sb.lingering?.some((l) => l.sessionId !== s.id) && (!sb.kept || s.placeReleased?.sandbox === sb.id));
   const agents = (sb: MachineSandbox) => f.sessions.filter((o) => o.id !== s.id && o.machineSandbox === sb.id && occupies(o, f.live(o.id), f.now)).length;
   const own = sbs.find((x) => x.id === s.placeReleased!.sandbox);
   if (own && agents(own) < max) return { sandbox: own };
@@ -1804,7 +1805,7 @@ export class PlaceAgain {
       let f: PlaceFacts | undefined;
       for (const sb of m.sandboxes ?? []) {
         const g = sb.git;
-        if (sb.status !== 'ready' || !g || g.dirty <= 0 || sb.unity.state !== 'stopped' || sb.lingering?.length) continue;
+        if (sb.status !== 'ready' || !g || g.dirty <= 0 || sb.unity.state !== 'stopped' || sb.lingering?.length || sb.kept) continue;
         if (g.branch === 'detached HEAD' || g.branch === '?') continue;
         const key = `${m.id}/${sb.id}`;
         f ??= this.facts(m.id);

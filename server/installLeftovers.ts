@@ -1771,6 +1771,8 @@ export async function planInstallLeftovers(o: {
   tempRoots: string[];
   guard: CleanupGuard;
   ctx?: StaleContext;
+  /** w11563: another portal's workers use this folder too, so scratch with no request's name may be theirs, and is listed, not taken. */
+  shared?: boolean;
   procs?: ProcLite[];
   /**
    * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
@@ -2529,7 +2531,9 @@ export async function planInstallLeftovers(o: {
             if (await runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
-            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+            if (holder && o.guard.workerTemps && !o.guard.workerTemps.known(holder)) continue;
+            const isHeld = holderUp(holder);
             const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
             if (!newest || newest > now - keepMs) continue;
             const bytes = await sizeOf(stray);
@@ -3107,6 +3111,9 @@ export async function planInstallLeftovers(o: {
   // timing/runs (the results) is the runner's own: it keeps 10.
   const timing = path.join(root, 'timing');
   const timingWhy = timingHeld(root, o.timedBusy?.(), o.alive);
+  // w11576: a project's daemon keeps its runs in timing/projects/<project> (timedRunner.ts timingDirOf). Whether it plays one now is not known
+  // here; it trims its own cache and runs.
+  await keptBig(path.join(timing, 'projects'), "the timed runs' cache, builds and results of this computer's projects kept: each project's own daemon trims them");
   if (timingWhy) {
     await keptBig(path.join(timing, 'cache'), `the timed runs' build cache kept: ${timingWhy}`);
     await keptBig(path.join(timing, 'builds'), `the timed runs' laid-out builds kept: ${timingWhy}`);
@@ -3293,6 +3300,10 @@ export async function planInstallLeftovers(o: {
     const unsure = ids.filter((id) => !closedHere.has(id));
     if (unsure.length) {
       if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    if (o.shared && !ids.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, "scratch that names no request, kept: it may be the work of another portal's worker on this computer (w11563)");
       continue;
     }
     await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);

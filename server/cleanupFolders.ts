@@ -51,13 +51,16 @@ export interface CleanupFacts {
   tempRoot?: string;
   /** Medium agents' own temp root, <root>/tmp-medium, once daemon.json mediumAgentFolders is on (w5862, w5869). */
   mediumTempRoot?: string;
-  sandboxes: { id: string; path: string }[];
+  /** `kept` (w11563): why it may hold work of a worker this portal does not know. */
+  sandboxes: { id: string; path: string; kept?: string }[];
   /** Sessions whose process runs here now. */
   live: string[];
   /** Sessions a request still waits for (server/resumable.ts resumableSessions). */
   resumable: string[];
   /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; empty before the welcome, absent from an older daemon: none is known, so none is judged finished. */
   known?: string[];
+  /** w11563: `known` as portal `portal` last said it, kept while a restarted daemon waits for its welcome: a reinstall asks whose folders these are (worker.ts strangersLeft). */
+  lastKnown?: { portal: string; ids: string[] };
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
   owners?: Record<string, SessionOwner>;
   /** When the portal last sent `owners` (ISO): a session newer than it may be on a request it does not list yet (w9027). */
@@ -271,6 +274,8 @@ export function judgeTiming(f: CleanupFacts): string {
 
 /** A sandbox's build and capture output belongs to the workers in it. */
 export function judgeSandbox(id: string, f: CleanupFacts): Pick<FolderRow, 'verdict' | 'why'> {
+  const kept = f.sandboxes.find((s) => s.id === id)?.kept;
+  if (kept) return { verdict: 'keep', why: kept };
   const here = Object.entries(f.owners ?? {}).filter(([, o]) => o.sandbox === id);
   const live = here.filter(([sid]) => f.live.includes(sid)).map(([sid]) => sid);
   if (live.length) return { verdict: 'keep', why: `worker ${live.join(', ')} works in ${id} now` };
@@ -443,6 +448,8 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   const slot = path.join(base, id);
   const stray = rel[1] === 'ffu' && rel[2] === 'target';
   const top = rel[1] ? path.relative(slot, p).split(/[\\/]/)[0]! : undefined; // its own case: norm lowers it
+  const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
+  if (holder && !knowsWorker(f, holder)) return row('keep', `ffu ${id}'s build output: ${unknownWorkerWhy(holder)}`);
   if (top && GONE_SLOT_TARGET.test(top) && isGoneSlotTarget(path.join(slot, top))) return goneSlotTargetRow(p, id, slot, top, now, ctx);
   if (top && rel[1] !== 'target' && rel[1] !== 'ffu' && isCargoTarget(path.join(slot, top))) return otherSlotTargetRow(p, id, slot, top, now, ctx);
   if (rel[1] !== 'target' && !stray) return row('keep', `ffu ${id}'s checkout or own files: never deleted (it may hold a worker's work); only its target/, a stray ffu/target/ cargo made and another cargo target idle ${INSTALL_LEFTOVER_DEFAULTS.idleCacheHours} h are candidates`);
@@ -451,7 +458,6 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   // w10337: the slot's own target counts without the tag too, as in the daemon's rule by default.
   const own = !stray && INSTALL_LEFTOVER_DEFAULTS.ffuUntaggedTargetMode === 'on' && isSlotCargoTarget(target);
   if (!isCargoTarget(target) && !own && !(stray && strayCargoOutput(slot))) return row('keep', `${what} has no CACHEDIR.TAG written by cargo: not provably build output`);
-  const holder = readSlotState(f.root).slots.find((x) => x.id === id)?.holder;
   const is = (list: string[]) => !!holder && list.some((s) => s.toLowerCase() === holder.toLowerCase());
   const up = is([...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(ctx?.hosts ?? []), ...(ctx?.self ? [ctx.self] : [])]);
   // w5240: a holder that is stopped but has a request not closed keeps its warm target, but not the debug/incremental cache of it:
@@ -563,6 +569,7 @@ export async function judgeParrelClonePath(p: string, f: CleanupFacts, now: numb
     const rel = m[2] ? m[2].split('/') : [];
     const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'parrel-clone', verdict, why });
     const what = `ParrelSync clone ${path.basename(clone)} of sandbox ${sb.id}`;
+    if (sb.kept) return row('keep', `the ${what}: ${sb.kept}`);
     if (!fs.existsSync(path.join(clone, '.clone'))) return row('keep', `${path.basename(clone)} has no ParrelSync .clone marker: not provably a clone of ${sb.id}`);
     if (rel.length && rel[0] !== 'library') return row('keep', `the ${what}'s own files: only the clone whole or its Library is a candidate`);
     const idleMs = PARREL_CLONE_IDLE_DAYS * 86_400_000;
@@ -610,6 +617,7 @@ export async function judgeSandboxCicdPath(p: string, f: CleanupFacts, now: numb
     const top = path.join(sb.path, ...path.relative(sb.path, p).split(/[\\/]/).slice(0, build ? 3 : 2));
     const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'sandbox-output', verdict, why });
     const what = `${sb.id}'s local release lane output (cicd/${build ? `builds/${path.basename(top)}` : path.basename(top)})`;
+    if (sb.kept) return row('keep', `${what}: ${sb.kept}`);
     if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing uploads from it`);
     const user = ctx.procs.find((c) => mentions(c, top));
     if (user) return row('keep', `${what}: a running process names it (${user.slice(0, 160)})`);

@@ -7992,7 +7992,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const seats = poolSettingsOf(m)?.maxAgentsPerSandbox ?? 2;
     const live = (id: string) => !!this.sessions.sessions.get(id)?.live;
     const agentsIn = (sb: MachineSandbox) => this.sessionsOf(sb.sessionIds).filter((s) => occupies(s, live(s.id))).length;
-    const fits = (sb: MachineSandbox) => (agent ? sb.status === 'ready' && !sb.lingering?.length && agentsIn(sb) < seats && !this.handing.has(`${to}/${sb.id}`) : this.free(sb, to));
+    const fits = (sb: MachineSandbox) => (agent ? sb.status === 'ready' && !sb.lingering?.length && !sb.kept && agentsIn(sb) < seats && !this.handing.has(`${to}/${sb.id}`) : this.free(sb, to));
     const rank = (sb: MachineSandbox) => (agent ? agentsIn(sb) : sb.git?.branch === branch ? 0 : sb.unity.state === 'stopped' ? 1 : 2);
     // w5924: agent-only work moves into a new light agent folder there, where its daemon makes them.
     const sb = agent && this.machines.offersLight(to) ? await this.machines.createLightFolder(to, `${w.id} moved from ${info.machineId}`) : gameSandboxes(m.sandboxes).filter(fits).sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))[0];
@@ -9776,7 +9776,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * A sandbox ready for new work: ready, with no live agent and none between turns to come back to it (w475). Its label is
    * its name and says nothing about use (w575).
    */
-  private free(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private free(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     // w6428: within pageRead, each sandbox's answer once: a page's state build asked every sandbox three times (its machine
     // view, then placesNow's freeSandboxes and idleEditors), 75-90 ms of 'machines' and much of 'room' on 2026-11-27.
     const memo = this.freeMemo;
@@ -9824,7 +9824,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   /** w6428: pageMemo's requests by worker, and the ledger's holdsIndex, kept across page builds at one Store.workRev. */
   private pageKept?: { rev: number; work: Map<string, { rev: number; title: string | undefined; ids: string[] }>; holds?: { rev: number } & ReturnType<typeof holdsIndex> };
 
-  private freeNow(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private freeNow(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     this.freeMade++;
     return timedCost(this.placeCost.free, () => this.freeWork(x, machineId));
   }
@@ -9835,7 +9835,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    */
   readonly placeCost: { free: Cost; places: Cost } = { free: newCost(), places: newCost() };
 
-  private freeWork(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
+  private freeWork(x: { id: string; kind?: 'light'; status: string; sessionIds: string[]; lingering?: unknown[]; kept?: string; path?: string; git?: { dirty: number } }, machineId?: string): boolean {
     if (x.status !== 'ready') return false;
     // w5924: a light agent folder is one worker's own, never a FREE game sandbox (agent work gets a new one: lightTarget).
     if (isLight(x)) return false;
@@ -9846,7 +9846,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // A timed run from its folder holds the machine's bench lock (w1607): its worktree must not change under it.
     if (machineId && x.path && benchLockIn(this.machines.statsOf(machineId)?.benchLock, x.path)) return false;
     // An old agent host's tree still runs there while its daemon stops it (w799: one ran on beside the next worker).
-    if (x.lingering?.length) return false;
+    if (x.lingering?.length || x.kept) return false;
     // Being handed to a new worker that does not exist yet (w1944, prepareForNewWork).
     if (machineId && this.handing.has(`${machineId}/${x.id}`)) return false;
     // A worker that released its sandbox while it waits (w640) does not keep it; one placed again there does (claims).
@@ -15171,9 +15171,9 @@ function intakeLines(w: WorkItem): string {
 }
 
 /** " (old agent host … still being stopped)" for a sandbox an old host's tree still holds (w799), else "". Exported for tests. */
-export function lingeringLine(sb: Pick<MachineSandbox, 'lingering'>): string {
+export function lingeringLine(sb: Pick<MachineSandbox, 'lingering' | 'kept'>): string {
   const l = sb.lingering ?? [];
-  return l.length ? ` (not free: the old agent host of ${l.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it)` : '';
+  return l.length ? ` (not free: the old agent host of ${l.map((x) => `${x.sessionId}, pid ${x.pid}`).join('; ')} still runs while its daemon stops it)` : sb.kept ? ` (not free: ${sb.kept})` : '';
 }
 
 /** The host guard's state for system_status. */

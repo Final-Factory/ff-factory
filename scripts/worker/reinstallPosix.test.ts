@@ -6,9 +6,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER } from '../../server/uvGhPin.ts';
+import { writeWorkers } from '../../machine/sandboxWorkers.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { leftoverAside, processesNaming, putOldInstallBack, setOldInstallAside } from './reinstallPosix.ts';
-import { ancestorsRun, reinstallProblems, type Manifest } from './worker.ts';
+import { ancestorsRun, otherPortals, strangersLeft, reinstallProblems, type Manifest } from './worker.ts';
 
 function oldInstall(): string {
   const root = tmpDir('ffreinst-');
@@ -137,5 +138,62 @@ test('reinstallProblems on a Mac or Linux PC: no elevated session or Dev Drive a
   assert.match(reinstallProblems({ ...base, underDaemon: true }).problems.join(), /runs under the install's own daemon/);
   assert.match(reinstallProblems({ ...base, leftover: ['/Users/u/ffw/.reinstall/old-1'] }).problems.join(), /old-1 holds an earlier reinstall's old install/);
   assert.match(reinstallProblems({ ...base, manifest: undefined }).problems.join(), /no root\.json/);
+  assert.match(reinstallProblems({ ...base, others: ['final-factory'] }).problems.join(), /workers of another portal run on this install \(final-factory\)/);
   assert.match(reinstallProblems({ ...base, windows: true }).problems.join(), /elevated session/, 'Windows still needs one');
+});
+
+test('w11563: an install that another portal shares says which project it is, and an unreadable list counts as one', (t) => {
+  const dir = tmpDir('ff-others-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.deepEqual(otherPortals(dir), []);
+  fs.writeFileSync(path.join(dir, 'children.json'), JSON.stringify([{ project: 'final-factory', cap: 4, reserve: 0, profile: 'full' }, { project: 'wingman', cap: 2, reserve: 1 }]));
+  assert.deepEqual(otherPortals(dir), ['final-factory', 'wingman']);
+  fs.writeFileSync(path.join(dir, 'children.json'), '[{"proj');
+  assert.match(otherPortals(dir)[0] ?? '', /could not be read/);
+});
+
+test('w11563: a reinstall says which folders workers of a portal that is gone from the computer left', () => {
+  const root = tmpDir('ff-strangers-');
+  const [sandboxes, daemon] = [path.join(root, 'sandboxes'), path.join(root, 'daemon')];
+  const make = (dir: string, workers: string[], file?: string) => {
+    fs.mkdirSync(path.join(sandboxes, dir), { recursive: true });
+    if (file) fs.writeFileSync(path.join(sandboxes, dir, file), 'x');
+    writeWorkers(path.join(sandboxes, dir), workers);
+  };
+  fs.mkdirSync(daemon);
+  fs.writeFileSync(path.join(daemon, 'cleanup-facts.json'), JSON.stringify({ known: ['04aee803'] }));
+  make('slot1', ['04aee803'], 'a');
+  make('slot2', ['e3fcc507']);
+  make('agent-work/agent1', ['04aee803', 'e3fcc507'], 'notes.md');
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), [`${path.join(sandboxes, 'agent-work', 'agent1')} (worker e3fcc507)`]);
+  fs.writeFileSync(path.join(daemon, 'cleanup-facts.json'), JSON.stringify({ known: [], lastKnown: { portal: 'p', ids: ['04aee803', 'e3fcc507'] } }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), [], 'a daemon that was not welcomed since its restart still says whose they are');
+  fs.mkdirSync(path.join(root, 'ffu-sandboxes'));
+  const slots = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.writeFileSync(slots, JSON.stringify({ slots: [{ id: 'slot1', holder: '04aee803' }, { id: 'slot2', holder: 'b27e1b00' }, { id: 'slot3' }] }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), ['ffu slot2 (worker b27e1b00)']);
+  fs.writeFileSync(slots, JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'b27e1b00' }], rescues: [{ holder: 'b27e1b00', branch: 'rescue/a', pushed: false }, { holder: 'b27e1b00', branch: 'rescue/b', pushed: true }, { holder: 'b27e1b00', branch: 'rescue/c', pushed: true, leftOut: [{ path: 'big.bin' }] }] }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), ['ffu slot2 (worker b27e1b00)', ...['a', 'c'].map((b) => `branch rescue/${b} in ${path.join(root, 'ffu-sandboxes', 'repo')}, not all of it on a remote (worker b27e1b00)`)]);
+  fs.writeFileSync(slots, '{');
+  assert.match(strangersLeft(root, sandboxes, daemon).join(), /could not be read/);
+  fs.rmSync(slots);
+  assert.deepEqual(strangersLeft(root, path.join(root, 'none'), daemon), []);
+});
+
+test('w11563: the installer needs no npm package: it runs from a clone before any npm ci', () => {
+  const repo = path.resolve(import.meta.dirname, '../..');
+  const seen = new Set<string>();
+  const outside = new Set<string>();
+  const walk = (file: string) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const text = fs.readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/^(?:import\s+(?!type\b)|export\s+(?=[{*]))(?:[^'";]*?\sfrom\s+)?['"]([^'"]+)['"]/gm)) {
+      if (m[1]!.startsWith('.')) walk(path.resolve(path.dirname(file), m[1]!));
+      else if (!m[1]!.startsWith('node:')) outside.add(`${m[1]} (${path.relative(repo, file)})`);
+    }
+  };
+  walk(path.join(repo, 'scripts/worker/worker.ts'));
+  assert.ok(seen.size > 20, `${seen.size} modules read`);
+  assert.deepEqual([...outside], []);
 });

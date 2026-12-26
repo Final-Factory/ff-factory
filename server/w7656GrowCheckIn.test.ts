@@ -19,6 +19,7 @@ import { Daemon } from '../machine/daemon.ts';
 import type { LaunchSpec } from './launch.ts';
 import type { Config } from './config.ts';
 import type { MachineSandbox } from '../shared/types.ts';
+import { startCheck } from './startChecks.ts';
 import { tmpDir } from './testTmp.ts';
 
 const GROWING = 'the Dev Drive is being grown to 137 GB (detached for a minute or two, w1918); try again in a few minutes';
@@ -51,7 +52,9 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
     server.close();
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
   await until('online', () => mm.isOnline('lothlaptop') && !!store.machines.get('lothlaptop')?.info);
   // This test daemon has no sandbox pool, so its spec names no sandbox and its guard is never asked: its refusal while the

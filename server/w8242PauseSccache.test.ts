@@ -37,8 +37,20 @@ function fake(o: { servers: SccacheServer[]; up: string[]; jobs?: string[]; proc
     wait: async () => {},
     log: () => {},
   };
-  return { st, ps: new PauseSccache(d) };
+  return { st, d, ps: new PauseSccache(d) };
 }
+
+test('w11563: the server of a slot an unknown worker holds, and any server nobody can place meanwhile, is left running', async () => {
+  const { st, d, ps } = fake({ servers: [slot1, slot2, run1], up: ['port:4401', 'uds:\\x00ffw-sccache-abc-def', 'port:4501'], procs: [{ pid: 9, cmd: 'sccache' }] });
+  d.theirs = (slot) => slot === undefined || slot === 'slot1';
+  const said = await ps.stopAll();
+  assert.deepEqual(st.stops, ['uds:\\x00ffw-sccache-abc-def', 'port:4501']);
+  assert.deepEqual(st.kills, []);
+  assert.match(said.join(), /slot1 .*left running/);
+  d.theirs = () => false;
+  await ps.stopAll();
+  assert.deepEqual([st.stops.at(-1), st.kills], ['port:4401', [9]], 'the control');
+});
 
 const slot1: SccacheServer = { what: 'slot1', at: { port: 4401 } };
 const slot2: SccacheServer = { what: 'slot2', at: { uds: '\\x00ffw-sccache-abc-def' } };

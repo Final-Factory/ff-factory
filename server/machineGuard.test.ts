@@ -17,6 +17,8 @@ import { Daemon, type Probes } from '../machine/daemon.ts';
 import type { DeployOptions } from './machineDeploy.ts';
 import type { Config } from './config.ts';
 import type { HelperResult } from './privileged.ts';
+import { writeWorkers } from '../machine/sandboxWorkers.ts';
+import { startCheck } from './startChecks.ts';
 import { diskAboveLine } from '../shared/blockers.ts';
 import type { Machine, MachineGuardSettings, Sandbox, SessionInfo } from '../shared/types.ts';
 
@@ -228,6 +230,9 @@ test("a daemon with the guard says so in its hello; its reports and state reach 
     server.close();
     await new Promise((r) => setTimeout(r, 300));
     store.flush();
+    await store.saved();
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   // Without hostGuard settings, no guard and no flag.
@@ -577,6 +582,7 @@ test("w3328: below the critical line a disk clean-up request's worker starts on 
     };
     d.guard = guard;
     d.pool.list = () => [{ id: 'slot3', status: 'ready', path: sbPath }];
+    writeWorkers(sbPath, []);
     const ordinary = { cwd: sbPath, sandbox: 'slot3' };
     const cleanup = { ...ordinary, diskCleanup: true };
 
