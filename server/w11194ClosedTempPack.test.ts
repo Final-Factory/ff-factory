@@ -396,6 +396,6 @@ test('an archive with one byte changed, cut short or with a file missing is foun
   assert.match((await badArchive(f, top, l, sums)) ?? '', /could not be read back/);
 });
 
-test('closedTempPackMode: on unless set; what it does not know only logs', () => {
-  assert.deepEqual([undefined, 'on', ' OFF', 'warn', true, 'x'].map(closedTempPackMode), ['on', 'on', 'off', 'warn', 'warn', 'warn']);
+test('closedTempPackMode: only logs unless set to on; so does what it does not know', () => {
+  assert.deepEqual([undefined, 'on', ' OFF', 'warn', true, 'x'].map(closedTempPackMode), ['warn', 'on', 'off', 'warn', 'warn', 'warn']);
 });
