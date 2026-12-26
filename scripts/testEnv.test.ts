@@ -143,7 +143,9 @@ test('w11575: a commit or a fetch in a test starts no background git that writes
     return /(?:maintenance run|gc) .*--auto|gc --auto/.test(said);
   };
   // Control: with the guard's entries taken out git starts it (the check below is a real one).
-  const bare: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  const none = path.join(dir, 'no-config'); // git for Windows cannot open os.devNull
+  fs.writeFileSync(none, '');
+  const bare: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: none, GIT_CONFIG_NOSYSTEM: '1' };
   for (const k of Object.keys(TEST_GIT_ENV)) if (k.startsWith('GIT_CONFIG_')) delete bare[k];
   assert.equal(started('bare', bare), true);
   assert.equal(started('guarded', process.env), false);
