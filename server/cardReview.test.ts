@@ -1189,7 +1189,7 @@ test('w11569: a longer yes that names nothing does not answer a shown card only 
   const says = sayer(x);
   await says('Yes, that will help us a lot this week.');
   assert.match((await note('Yes, that will help us a lot this week.')).text, /2 open questions/);
-  assert.deepEqual(open(), ['saves', 'asteroid']);
+  assert.deepEqual(open(), ['asteroid', 'saves']);
   await says('Yes please');
   assert.match((await note('Yes please')).text, /answers the \[needs you\] question/);
   assert.deepEqual(open(), ['asteroid']);
@@ -1206,7 +1206,7 @@ test('w11569: an answer to a card leaves a design question in review open', asyn
   w.status = 'question';
   (x.o as unknown as { raiseCard(w: WorkItem, c: object): void }).raiseCard(w, { kind: 'flag', to, worker: x.id, question: w.flag.text, message: 'a design question' });
   assert.equal(w.cardReview!.state, 'held');
-  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  await until('its review is asked for', () => !!x.w().cardReview!.sentAt && x.session(x.ben.id)!.status === 'idle');
   await sayer(x)('Yes, cover the asteroid map too.');
   const r = await x.call(x.ben, 'update_work', { id: 'w1', note: 'Yes, cover the asteroid map too.' });
   assert.match(r.text, /design question is still being checked/);
