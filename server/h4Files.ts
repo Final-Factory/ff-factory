@@ -205,7 +205,7 @@ function waitingIds(cellData: string): Set<string> {
   return ids;
 }
 
-function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing } {
+function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing; isNamed: (picture: string) => boolean } {
   const hubData = path.join(hubRoot, 'data');
   const cellData = path.join(cellRoot, 'data');
   if (!lstat(cellData)?.isDirectory()) throw new Error('the cell has no data folder');
@@ -325,13 +325,14 @@ function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Tod
   }
   counts.bytes = pictures.bytes + attachments.bytes;
   for (const l of Object.values(missing) as string[][]) l.sort();
-  return { todo, counts, missing };
+  return { todo, counts, missing, isNamed: (picture) => named.pictures.has(picture) };
 }
 
 /** Counts what Final Factory's data names, who has it and what a copy would do; writes nothing. */
-export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): { counts: H4FilesCounts; missing: H4FilesMissing } {
-  const { counts, missing } = plan(hubRoot, cellRoot, o);
-  return { counts, missing };
+/** `isNamed`: whether Final Factory's data shows a picture (`<session>/<image id>`). */
+export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): Omit<ReturnType<typeof plan>, 'todo'> {
+  const { todo: _, ...found } = plan(hubRoot, cellRoot, o);
+  return found;
 }
 
 // ---------------------------------------------------------------- the copy

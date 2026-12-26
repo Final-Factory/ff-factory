@@ -203,6 +203,38 @@ describe('w11564: files a finished split left behind', () => {
     assert.deepEqual(tree(base), was);
   });
 
+  it('names what the clean-up removed since the split, and whether the cell and an archive have it', () => {
+    const at = '2026-12-25T22:46:19Z';
+    const gone = (...names: string[]) => Object.fromEntries(names.map((n) => [n, { at, days: 14, bytes: 5 }]));
+    put(hub, `data/uploads/s-ff/${TOMBSTONE}`, { ...gone('gone.png', 'lost.mp4', 'own.png', 'p1.png'), 'before.png': { at: '2026-12-20T00:00:00Z', days: 14, bytes: 5 } });
+    put(hub, `data/uploads/s-hub/${TOMBSTONE}`, gone('h9.png'));
+    put(hub, `review/v1/${TOMBSTONE}`, gone('a.png', 'b.mp4'));
+    put(cell, 'review/v1/a.png', 'kept');
+    const was = tree(base);
+    const list = './data/uploads/s-ff/gone.png\r\nsrv/fff/data/uploads/s-hub/h9.png\ndata/uploads/s-ff/\ndata/other/s-ff/lost.mp4\n';
+    const run = (input: string, ...a: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'h4CopyFiles.ts'), hub, cell, ...a], { encoding: 'utf8', input });
+    const r = run(list, '--removed', '--archive-list');
+    const out = JSON.parse(r.stdout);
+    assert.deepEqual(out.removed.pictures, [
+      { file: 's-ff/gone.png', at, inCell: false, owner: 'ff', named: true, inArchive: true },
+      { file: 's-ff/lost.mp4', at, inCell: false, owner: 'ff', named: true, inArchive: false },
+      { file: 's-ff/own.png', at, inCell: true, owner: 'ff', named: true, inArchive: false },
+      { file: 's-hub/h9.png', at, inCell: false, owner: 'hub', named: false, inArchive: true },
+    ]);
+    assert.deepEqual(out.removedSinceSplit, {
+      archiveNames: 2,
+      pictures: { removed: 4, inCell: 1, inArchive: 2, nowhere: 1, finalFactorys: { removed: 3, inCell: 1, inArchive: 1, nowhere: 1 }, named: { removed: 3, inCell: 1, inArchive: 1, nowhere: 1 } },
+      reportMedia: { removed: 2, inCell: 1 },
+    });
+    assert.deepEqual(out.missing.attachments, [id('nofile')]);
+    assert.deepEqual(JSON.parse(r.stderr).removedSinceSplit, out.removedSinceSplit, 'the counts beside a redirected list, without names');
+    assert.ok(!r.stderr.includes('s-ff'));
+    assert.equal(run('', '--removed').status, 0);
+    assert.equal(run('nothing\n', '--removed', '--archive-list').status, 1);
+    assert.equal(run(list, '--archive-list').status, 2);
+    assert.deepEqual(tree(base), was);
+  });
+
   /** The cell's running portal, as far as its settings go. */
   function portal(config: object) {
     put(cell, 'config/config.json', config);
