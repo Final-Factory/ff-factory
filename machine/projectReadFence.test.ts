@@ -80,6 +80,8 @@ test("a project daemon's read fence stays on at its first start in a fresh folde
   fs.writeFileSync(path.join(root, 'secrets', 'machine-token'), 'x');
   fs.writeFileSync(path.join(appDir, 'daemon.json'), '{}');
   for (const k of Object.keys(process.env)) if (/^(FF_|CLAUDE)/.test(k)) delete process.env[k];
+  // CONTRIBUTING.md: the fenced probe nodes this starts must not write into the run's coverage folder (an empty file fails CI).
+  process.env.NODE_V8_COVERAGE = '';
   process.env.HOME = path.join(dir, 'home');
   process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
   // The fence labels nothing on the system drive, where a runner's temp folder is.
