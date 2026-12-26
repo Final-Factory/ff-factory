@@ -119,11 +119,13 @@ jobs:
           FF_STRIP_CACHE: ${{ runner.temp }}/strip-cache
         run: |
           set -o pipefail
-          # npm run test:coverage, with TEST_FLAGS: node takes options only before the files. PowerShell 7 (pwsh, on
-          # the runner) runs the scripts' tests that need no Windows (server/testPowershell.ts).
+          # npm run test:coverage's command on this shard's files, plus stripCache.ts, TEST_FLAGS and the lcov report (node takes
+          # options only before the files). scripts/testEnv.test.ts fails when the two differ: until w11577 this step ran without
+          # testEnv.ts, the guard every other test run loads. PowerShell 7 (pwsh, on the runner) runs the scripts' tests
+          # that need no Windows (server/testPowershell.ts).
           # The shard's files on a line of their own: a planner that fails must fail the step, not leave node to look for tests.
           files=$(node scripts/test-shards.ts --shard ${{ matrix.shard }}/${{ strategy.job-total }} server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
-          node scripts/test-watchdog.ts --minutes 10 -- node --import ./scripts/stripCache.ts --test $TEST_FLAGS --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' $files 2>&1 | tee coverage.txt
+          node scripts/test-watchdog.ts --minutes 10 -- node --import ./scripts/testEnv.ts --import ./scripts/stripCache.ts --test $TEST_FLAGS --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' $files 2>&1 | tee coverage.txt
       - name: Test files' time (a file whose process outlives its tests, or one over 150 s, fails here)
         if: always()
         shell: bash
