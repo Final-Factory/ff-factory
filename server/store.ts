@@ -163,6 +163,55 @@ export function lineTime(line: string): number | undefined {
   return Number.isNaN(t) ? undefined : t;
 }
 
+/**
+ * The last LAST_LINES lines of a transcript, read backwards in growing pieces off the main thread; undefined when there is no such
+ * file. `gz`: `file` is that compressed transcript's tail file (readTailFile): undefined too when it is not that one's.
+ */
+async function endOfFile(file: string, gz?: string): Promise<string | undefined> {
+  let h: fs.promises.FileHandle;
+  try {
+    h = await fs.promises.open(file, 'r');
+  } catch (e) {
+    if (gz || (e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+  const read = async (from: number, to: number) => {
+    const buf = Buffer.alloc(to - from);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await h.read(buf, got, buf.length - got, from + got);
+      if (!bytesRead) break;
+      got += bytesRead;
+    }
+    return buf.subarray(0, got);
+  };
+  try {
+    const { size } = await h.stat();
+    let start = 0;
+    let whole = true;
+    if (gz) {
+      const first = await read(0, Math.min(size, 4096));
+      const nl = first.indexOf(0x0a);
+      if (nl < 0) return undefined;
+      const head = JSON.parse(first.toString('utf8', 0, nl)) as { of?: number; whole?: boolean };
+      if (head.of !== (await fs.promises.stat(gz)).size) return undefined;
+      start = nl + 1;
+      whole = !!head.whole;
+    }
+    for (let chunk = TAIL_CHUNK; ; chunk *= 2) {
+      const from = Math.max(start, size - chunk);
+      const buf = await read(from, size);
+      if (from === start) return whole || completeLines(Buffer.concat([Buffer.from('\n'), buf])) >= LAST_LINES ? buf.toString('utf8') : undefined;
+      if (completeLines(buf) >= LAST_LINES) return buf.toString('utf8', buf.indexOf(0x0a) + 1);
+    }
+  } catch (e) {
+    if (gz) return undefined; // a damaged tail file: the transcript is unzipped
+    throw e;
+  } finally {
+    await h.close();
+  }
+}
+
 /** Non-empty lines in `buf` after its first newline: the lines a tail read holds whole. */
 function completeLines(buf: Buffer): number {
   let n = 0;
@@ -333,7 +382,14 @@ export class Store {
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(dataDir: string) {
+  /**
+   * w11560: whether every request here is the portal's (isPortalOnlyHub): each is marked so as it is saved or loaded, whatever
+   * filed it. Elsewhere an unmarked request is the project's.
+   */
+  private readonly portalOnly: boolean;
+
+  constructor(dataDir: string, opts: { portalOnly?: boolean } = {}) {
+    this.portalOnly = !!opts.portalOnly;
     this.sessions = new IndexedMap<string, SessionInfo>(
       (id, s) => {
         this.sessionBufCache.delete(id);
@@ -462,6 +518,7 @@ export class Store {
           item.constraints = pairText(item.pair);
           item.log = [...(item.log ?? []), `${new Date().toISOString().slice(11, 16)} FF Factory: no longer avoids ${transient.join(' or ')}: a person's game, a pause or an offline spell keeps a computer out only while it lasts (w4468)`].slice(-40);
         }
+        if (this.portalOnly) item.ledger = 'portal';
         this.work.set(item.id, item);
       }
       // An older version restored after a crash may not know the last few numbers handed out: skip past them.
@@ -535,6 +592,7 @@ export class Store {
 
   /** Save a work item (data/work.json, its own file: state.json is rewritten on every session update). */
   putWork(w: WorkItem) {
+    if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
     // w11163: an owner's load-test yes ends with its request, so a reopen needs a new one.
@@ -762,10 +820,31 @@ export class Store {
     return this.lastSeq(sessionId);
   }
 
-  /** lastSeq, a compressed transcript without its tail file unzipped off the main thread, and its tail file written for next time (w2026). */
+  /** lastSeq when it is remembered: no file call. */
+  lastSeqKnown(sessionId: string): number | undefined {
+    return this.seqs.get(sessionId);
+  }
+
+  /**
+   * lastSeq, every file read off the main thread (w11167: a daemon's connect to a portal on a slow disk), a compressed transcript
+   * without its tail file unzipped there too, and its tail file written for next time (w2026).
+   */
   async lastSeqAsync(sessionId: string): Promise<number> {
-    const now = this.lastSeqNow(sessionId);
-    if (now !== undefined) return now;
+    const known = this.seqs.get(sessionId);
+    if (known !== undefined) return known;
+    const f = this.transcriptPath(sessionId);
+    const gone = async (p: string) => ((await fs.promises.access(p).catch((e: NodeJS.ErrnoException) => e)) as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+    let text = await endOfFile(f);
+    if (text === undefined) {
+      text = await endOfFile(`${f}.gz.tail`, `${f}.gz`);
+      // no compressed one either: none at all, or it was unzipped in between
+      if (text === undefined && (await gone(`${f}.gz`))) text = (await endOfFile(f)) ?? '';
+    }
+    if (text !== undefined) {
+      // appended to meanwhile (a new seq given): that one stands
+      if (!this.seqs.has(sessionId)) this.seqs.set(sessionId, parseLines(text, LAST_LINES).at(-1)?.seq ?? 0);
+      return this.seqs.get(sessionId)!;
+    }
     // One at a time across every daemon's connect: after a start each machine's connect asks at once (w2026).
     const run = this.unzipQueue.then(() => this.unzipLastSeq(sessionId));
     this.unzipQueue = run.catch(() => undefined);
@@ -774,7 +853,7 @@ export class Store {
 
   /** Unzips with a stream, keeping only the end in memory (a transcript can unzip to gigabytes), and writes its tail file. */
   private async unzipLastSeq(sessionId: string): Promise<number> {
-    const now = this.lastSeqNow(sessionId);
+    const now = this.seqs.get(sessionId);
     if (now !== undefined) return now;
     const gz = `${this.transcriptPath(sessionId)}.gz`;
     let last = 0;
@@ -1317,9 +1396,15 @@ export class Store {
     this.stateFile.changedNow();
   }
 
-  /** Saves the ledger and resolves once it is on disk; false when it is not within ten seconds (w11565). */
-  workSaved(): Promise<boolean> {
-    return this.workFile.writtenNow();
+  /** Saves the ledger and resolves once it is on disk; false when that write failed or took over `timeoutMs` (w11565). */
+  async workSaved(timeoutMs = 10_000): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs)));
+    try {
+      return await Promise.race([this.workFile.savedNow(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Resolves once no background save is running or due (tests). */

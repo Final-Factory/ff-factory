@@ -845,7 +845,7 @@ apply_one() {
     [ "$action" != start ] || record_start "$id" "$raw" "$p"
   else
     log "cell request $base: $action $id"
-    errf=$(mktemp)
+    errf=$(mktemp "${TMPDIR:-/tmp}/fff-cell-err.XXXXXX")
     rc=0
     if [ "$action" = create ]; then
       "$SELF" create "$id" --port "$port" --name "$name" --public-url "$url" "${extra[@]}" 2>"$errf" || rc=$?
@@ -1087,7 +1087,7 @@ cmd_logs() {
     [ -f "$CURRENT/server/$p" ] || die "the portal's release has no server/$p, so nothing is printed"
   done
   # The cell's own vault, from copies its account read: root follows no link the cell put in its folder.
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-cell-log.XXXXXX")
   # shellcheck disable=SC2064 # expanded now, on purpose: tmp is local
   trap "rm -rf -- '$tmp'" EXIT
   cfg=$tmp/config.json

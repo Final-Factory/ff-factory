@@ -597,10 +597,10 @@ export class SnapshotFile {
   private committed = 0;
   private lastStart = 0;
   private failures = 0;
-  /** writtenNow: who waits for which version. */
-  private readonly waiters = new Set<{ v: number; done: (ok: boolean) => void }>();
   /** changedNow: the next write starts without waiting (w2044). */
   private urgent = false;
+  /** savedNow's callers, woken after each write. */
+  private waiting: (() => void)[] = [];
   /** The last background write, for tests and shutdown. */
   private inFlight: Promise<void> = Promise.resolve();
   readonly file: string;
@@ -638,23 +638,23 @@ export class SnapshotFile {
   }
 
   /**
-   * Saves what is in memory now and resolves once it is on disk (w11565: before an act another start must know of), or
-   * false when it is not within `timeoutMs`. Off the main thread, like changedNow.
+   * changedNow, and resolves once the snapshot as it is now is on disk: true, or false when that write failed (it is retried in
+   * the background). For a caller whose next step must not come before the save, off the main thread (w11167).
    */
-  writtenNow(timeoutMs = 10_000): Promise<boolean> {
-    // A write already running may have read the text before this change: the one after it has it.
-    const v = this.version + 1;
-    return new Promise((resolve) => {
-      const w = { v, done: (ok: boolean) => (clearTimeout(timer), this.waiters.delete(w), resolve(ok)) };
-      const timer = setTimeout(() => w.done(false), timeoutMs);
-      this.waiters.add(w);
-      this.changedNow();
-    });
+  async savedNow(): Promise<boolean> {
+    const before = this.version;
+    this.changedNow();
+    while (this.committed <= before) {
+      if (!this.dirty && !this.writing) return false; // its folder is gone
+      if (this.version > before && !this.writing) return false;
+      this.timer?.ref();
+      await new Promise<void>((r) => this.waiting.push(r));
+    }
+    return true;
   }
 
-  private commit(v: number) {
-    this.committed = v;
-    for (const w of [...this.waiters]) if (v >= w.v) w.done(true);
+  private wake() {
+    for (const r of this.waiting.splice(0)) r();
   }
 
   get pending() {
@@ -681,7 +681,7 @@ export class SnapshotFile {
     const v = ++this.version;
     try {
       const text = this.serializeAsync ? await this.serializeAsync() : this.serialize();
-      if (await writeFileDurableAsync(this.file, text, { ...this.o, stillWanted: () => v > this.committed })) this.commit(v);
+      if (await writeFileDurableAsync(this.file, text, { ...this.o, stillWanted: () => v > this.committed })) this.committed = v;
       this.failures = 0;
     } catch (e) {
       const dir = await fileWrites.run(this.file, 'exists', path.dirname(this.file)).catch(() => true);
@@ -690,6 +690,7 @@ export class SnapshotFile {
     } finally {
       this.writing = false;
       this.schedule();
+      this.wake();
     }
   }
 
@@ -697,7 +698,6 @@ export class SnapshotFile {
     // The folder is gone (a test's temp folder, or the data drive): nothing to retry into.
     if (gone) {
       this.dirty = false;
-      for (const w of [...this.waiters]) w.done(false);
       return;
     }
     this.dirty = true;
@@ -712,13 +712,14 @@ export class SnapshotFile {
     const v = ++this.version;
     try {
       writeFileDurable(this.file, this.serialize(), this.o);
-      this.commit(v);
+      this.committed = v;
       this.dirty = false;
       this.failures = 0;
     } catch (e) {
       this.failed(e, !fs.existsSync(path.dirname(this.file)));
       this.schedule();
     }
+    this.wake();
   }
 
   /** Resolves once no background write is running or due (tests). */

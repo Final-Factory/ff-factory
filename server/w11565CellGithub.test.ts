@@ -10,7 +10,6 @@ import { fetchBaseClone } from './baseFetch.ts';
 import { BaseFetchAlert, refreshMinutesOf, refreshTick } from './baseRefresh.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { ownsGameCi, type Config } from './config.ts';
-import { SnapshotFile } from './durable.ts';
 import { GithubTokens, portalFromVault } from './githubTokens.ts';
 import type { RawGit } from './isolatedFetch.ts';
 import { memoryBranchOf, versionMemory } from './memoryGit.ts';
@@ -221,18 +220,12 @@ test('the memory push gets the token in its environment, and runs no hook with i
 
 // ---------------------------------------------------------------------------------------------- an interrupted merge
 
-test('writtenNow resolves once what is in memory is on disk, and false when the disk refuses', async (t) => {
-  const f = path.join(tmp(t), 'state.json');
-  let n = 1;
-  const s = new SnapshotFile(f, () => JSON.stringify({ n }), { delayMs: 60_000, intervalMs: 60_000, label: 'test' });
-  assert.equal(await s.writtenNow(), true);
-  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).n, 1);
-  n = 2;
-  const first = s.writtenNow();
-  n = 3; // changed while that write may be running: the next one has it
-  assert.deepEqual(await Promise.all([first, s.writtenNow()]), [true, true]);
-  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).n, 3);
-  await s.idle();
+test('workSaved answers once the ledger is on disk, and false when the disk hangs', async (t) => {
+  const { store } = setup(t);
+  assert.equal(await store.workSaved(), true);
+  const file = (store as unknown as { workFile: { savedNow(): Promise<boolean> } }).workFile;
+  file.savedNow = () => new Promise<boolean>(() => undefined);
+  assert.equal(await store.workSaved(20), false);
 });
 
 const REF = 'Final-Factory/ffu#3585';

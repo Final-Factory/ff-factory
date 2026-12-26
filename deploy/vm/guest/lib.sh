@@ -59,7 +59,7 @@ verify_key_fprs() {
 # write_file PATH MODE [OWNER]: stdin to PATH when it differs; prints "changed" when it wrote (or would).
 write_file() {
   local path=$1 mode=$2 owner=${3:-root:root} tmp
-  tmp=$(mktemp)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/fff-write.XXXXXX")
   cat >"$tmp"
   if [ -f "$path" ] && cmp -s "$tmp" "$path"; then rm -f "$tmp"; return 0; fi
   if [ "$DRY_RUN" = 1 ]; then

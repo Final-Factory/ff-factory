@@ -8,7 +8,10 @@ import path from 'node:path';
 import { MockConnector } from '../e2e/mockConnector.ts';
 import { setAppConfig } from './appConfig.ts';
 import { Auth, HUB_PROJECT } from './auth.ts';
-import { CellIdentity } from './cellIdentity.ts';
+import { bus } from './store.ts';
+import { CellIdentity, cellInternal, type CellInternalDeps } from './cellIdentity.ts';
+import { BADGE_MAX_AGE_MS } from './cellNotices.ts';
+import { checkCellProvider } from './cellProvider.ts';
 import { CellProxy } from './cellProxy.ts';
 import type { Config } from './config.ts';
 import { FFBOX_HASH_FILE, ffboxTokenProblem, repairCellConfig } from './configMigration.ts';
@@ -70,7 +73,22 @@ async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeo
   const pm = new ProviderManager(read(s.cellConfig) as Config);
   pm.statusPollMs = 0;
   const identity = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile }, () => true);
-  const cellServer = http.createServer();
+  const cell = { older: false };
+  const cellServer = http.createServer((req, res) => {
+    const at = new URL(req.url!, 'http://x').pathname;
+    if (!identity.verify(req, at).ok) return void res.writeHead(401).end();
+    const deps: CellInternalDeps = {
+      project: HUB_PROJECT,
+      writePeople: () => ({ removed: [], changed: false }),
+      closeUser: () => undefined,
+      applySettings: () => undefined,
+      readJson: async () => ({}),
+      send: (r, status, body) => void r.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body)),
+      badge: () => ({ ben: 1 }),
+      ...(cell.older ? {} : { provider: () => checkCellProvider(pm.summary()) }),
+    };
+    void cellInternal(deps, req, res, at);
+  });
   cellServer.on('upgrade', (req, socket, head) => {
     if (!identity.verify(req, new URL(req.url!, 'http://x').pathname).ok) return socket.destroy();
     pm.upgrade(req, socket, head, '127.0.0.1');
@@ -80,9 +98,13 @@ async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeo
   const data = path.join(s.hub, 'data');
   write(path.join(data, 'projects.json'), { projects: [{ id: HUB_PROJECT, name: 'Final Factory', cell: { port: (cellServer.address() as AddressInfo).port } }] });
   const auth = new Auth(data, { trustProxy: false, portalOnly: true, onTailnet: () => true });
+  const clock = { now: Date.now() };
   const projects = new Projects(data, () => 'Final Factory', { finalFactoryCell: true });
   const send = (res: http.ServerResponse, status: number) => void res.writeHead(status).end();
-  const cellProxy = new CellProxy({ auth, projects, secretsDir: hubSecrets, send, machineLinkMode: () => 'off', publicUrl: () => 'http://127.0.0.1' });
+  const cellProxy = new CellProxy({ auth, projects, secretsDir: hubSecrets, send, machineLinkMode: () => 'off', publicUrl: () => 'http://127.0.0.1', now: () => clock.now });
+  // The main portal's own FFBox, switched off by the split, reading the cell's (server/index.ts).
+  const hubPm = new ProviderManager({ ...read(path.join(s.hub, 'config', 'config.json')), dataDir: tmpDir('ff-w11558-hubpm-') } as Config);
+  hubPm.home = { project: HUB_PROJECT, name: () => 'Final Factory', report: () => cellProxy.providerOf(HUB_PROJECT), sees: (u) => u === 'ben' };
   const forward = new H4Forward({ cfg: () => read(path.join(s.hub, 'config', 'config.json')), auth, projects, cellProxy, send, hasHubLiveView: () => false, hasHubReport: () => false, ownerUserId: () => 'ben', log: () => {} });
   const hubServer = http.createServer();
   hubServer.on('upgrade', (req, socket, head) => {
@@ -95,6 +117,7 @@ async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeo
   t.after(() => {
     for (const c of connectors) c.close();
     pm.close();
+    hubPm.close();
     hubServer.close();
     cellServer.close();
   });
@@ -103,7 +126,11 @@ async function serve(t: { after: (fn: () => void) => void }, s: ReturnType<typeo
     connectors.push(c);
     return c;
   };
-  return { pm, connect };
+  const stopCell = () => {
+    cellServer.close();
+    cellServer.closeAllConnections();
+  };
+  return { pm, connect, hubPm, cellProxy, clock, cell, stopCell };
 }
 
 describe("w11558: FFBox's connector after the Final Factory split", () => {
@@ -176,14 +203,74 @@ describe("w11558: FFBox's connector after the Final Factory split", () => {
     assert.match(repairCellConfig(s.cellConfig, s.cellSecrets).warnings.join('\n'), /cannot see: anthropicApiKeyFile \([^,]*\)$/);
     const hubConfig = path.join(s.hub, 'config', 'config.json');
     assert.deepEqual(repairCellConfig(hubConfig, path.join(s.hub, 'secrets')), { changes: [], warnings: [] });
-    const pm = new ProviderManager({ ...read(hubConfig), dataDir: tmpDir('ff-w11558-pm-') } as Config);
-    assert.equal(pm.statusLine(), "FFBox: moved to Final Factory's portal");
-    pm.close();
     joinH4Cell(s.hub, s.cell);
     const joined = read(hubConfig);
     assert.equal(joined.providers.ffbox.tokenSha256File, s.hubHash);
     assert.equal(joined.providers.ffbox.enabled, true);
     assert.deepEqual(joined.hostDiskPaths, [s.hub]);
+  });
+
+  it("shows on the main portal what Final Factory's portal says of FFBox: linked, unlinked, unreachable, older", async (t) => {
+    const s = split();
+    hideHubSecrets(s);
+    const { pm, connect, hubPm, cellProxy, clock, cell, stopCell } = await serve(t, s);
+    const seen: unknown[] = [];
+    const onEvent = (e: { type: string; provider?: { home?: { state: string } } }) => {
+      if (e.type === 'provider' && e.provider?.home) seen.push(e.provider.home.state);
+    };
+    bus.on('event', onEvent);
+    t.after(() => bus.off('event', onEvent));
+    const poll = async () => {
+      await cellProxy.pollBadges();
+      hubPm.homePolled();
+      return hubPm.summary();
+    };
+
+    assert.equal(hubPm.summary().home?.state, 'unknown', 'nothing is claimed before the first answer');
+    assert.equal((await poll()).home?.state, 'offline');
+    assert.equal(hubPm.statusLine(), "FFBox: offline in Final Factory's portal (never connected)");
+
+    const c = connect(s.token);
+    await c.hello({ version: '1.0.0' });
+    await until('the cell to have FFBox', () => pm.online);
+    const on = await poll();
+    assert.deepEqual(on.home, { project: HUB_PROJECT, name: 'Final Factory', state: 'online' });
+    assert.equal(on.online, true);
+    assert.equal(on.lastSeen, pm.summary().lastSeen);
+    assert.match(hubPm.statusLine()!, /^FFBox: online, in Final Factory's portal \(last seen \d{4}-/);
+    assert.ok(!('remote' in on) && !('tokenFingerprint' in on), 'no address and no fingerprint leave the cell');
+    assert.equal(hubPm.enabled, false, "the main portal's own link stays off");
+    assert.equal(hubPm.visibleTo('ben'), true);
+    assert.equal(hubPm.visibleTo('scott'), false);
+    await poll();
+    assert.deepEqual(seen, ['offline', 'online'], 'the pages hear a change once');
+
+    clock.now += BADGE_MAX_AGE_MS + 1;
+    assert.equal(hubPm.summary().home?.state, 'unknown', 'an old answer is not today\'s state');
+    clock.now -= BADGE_MAX_AGE_MS + 1;
+    cell.older = true;
+    assert.equal((await poll()).home?.state, 'unknown', 'a release that does not say');
+    cell.older = false;
+    assert.equal((await poll()).home?.state, 'online');
+
+    c.close();
+    await until('the cell to lose FFBox', () => !pm.online);
+    assert.equal((await poll()).home?.state, 'offline');
+    assert.match(hubPm.statusLine()!, /offline in Final Factory's portal \(last seen /);
+
+    stopCell();
+    assert.equal((await poll()).home?.state, 'unknown', 'an unreachable portal is not an offline FFBox');
+    assert.match(hubPm.statusLine()!, /^FFBox: not known/);
+  });
+
+  it('drops only the detail a cell got wrong, and all of it without a state', () => {
+    const r = checkCellProvider({ enabled: true, tokenSet: true, online: true, lastSeen: 'soon', metrics: { disks: 'x' }, counts: null });
+    assert.equal(r?.online, true);
+    assert.equal(r?.lastSeen, undefined);
+    assert.equal(r?.metrics, undefined);
+    assert.equal(r?.counts.active, 0);
+    assert.equal(checkCellProvider({ online: 'yes' }), undefined);
+    assert.equal(checkCellProvider(undefined), undefined);
   });
 
   it('tells an unreadable or damaged hash file from a missing token', () => {

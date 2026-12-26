@@ -154,7 +154,8 @@ async function setup() {
     // The link closed after the last session/machine update it carried; their saves land before the folder goes.
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // A daemon that just shut down may still finish a write there (ENOTEMPTY, seen on CI).
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   return { store, sessions, mm, daemon, token, cleanup, tmp, upgrades: () => upgrades };
 }
@@ -959,8 +960,8 @@ test('w2313: a worker started while a slow welcome is on its way keeps running, 
   const old = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'old', permissionMode: 'default' });
   let unzip!: () => void;
   const unzipped = new Promise<void>((r) => (unzip = r));
-  const lastSeqNow = store.lastSeqNow.bind(store);
-  store.lastSeqNow = (sid) => (sid === old.info.id ? undefined : lastSeqNow(sid));
+  const lastSeqKnown = store.lastSeqKnown.bind(store);
+  store.lastSeqKnown = (sid) => (sid === old.info.id ? undefined : lastSeqKnown(sid));
   store.lastSeqAsync = async () => (await unzipped, 0);
   // Its hello waits too, so the brief is queued first, as a3d1d9f7's was ("has not said hello yet").
   const priv = mm as unknown as { onMessage(id: string, msg: { type: string }): void };

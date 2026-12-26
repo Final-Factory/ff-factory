@@ -168,7 +168,7 @@ credential_issue() {
   # adding it is a person's. Without this, the credential would be issued for nothing.
   jq -e --arg id "${id,,}" 'any((.machines // [])[]; .id == $id)' "$DATA/state.json" >/dev/null 2>&1 ||
     refuse "the portal has no machine record '${id,,}': adding one is a person's. Ask your person to have the dispatcher run add_machine ${id,,} with worker_install (docs/ops-worker.md, \"A new machine\"); list_machines shows it once it is there"
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # $tmp is local: a single-quoted trap would expand it at exit, after this function returned, and `set -u` would end
   # the script with "tmp: unbound variable" (exit 1) after the credential was already stored (w734).
   # shellcheck disable=SC2064 # expanded now, on purpose
@@ -225,7 +225,7 @@ apikey_issue() {
     posix:[A-Za-z]:/*) refuse "$target is not Windows: --path <path in its home folder> or /<path>" ;;
     windows:/*) refuse "$target is Windows: --path <path in its profile folder> or C:/<path>" ;;
   esac
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # shellcheck disable=SC2064 # expanded now, on purpose (a local, like credential_issue's: w734)
   trap "rm -rf -- '$tmp'" EXIT
   # fffctl apikey runs as the portal's account and writes the key in a folder of fff's inside this root one (w5531): root
@@ -442,7 +442,8 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help | rehearse-rollback | check-reports)
+      status | help | rehearse-rollback | check-reports | check-files)
+        if [ "$2" = check-files ] && [ $# -eq 3 ] && [ "$3" = --missing ]; then exec "$FFFCTL" migrate-h4 check-files --missing; fi
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -488,7 +489,12 @@ case "${1:-help}" in
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 restore-reports --by ben|lothsahn"
         exec "$FFFCTL" migrate-h4 restore-reports --by "$4"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn" ;;
+      copy-files | undo-copy-files)
+        # w11564: adds Final Factory's chat pictures and attachments to its cell, or takes those copies back; stops nothing.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 "$2" --by "$4"
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
