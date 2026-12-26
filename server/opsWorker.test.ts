@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FFFCTL_FORMS, OPS_FFFCTL, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
+import { FFFCTL_FORMS, OPS_FFFCTL, OPS_CELL_START_GRANT, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isMidTurn, OPS_SEND_REFUSED, SessionManager, setQueryForTesting } from './sessions.ts';
 import { Store } from './store.ts';
@@ -883,6 +883,64 @@ test('a deploy: only in a person\'s own turn, a grant good once for 15 minutes, 
   assert.equal(again.deployRequester(Date.parse('2026-10-07T05:00:00Z')), undefined, 'not before the ask');
   assert.equal(again.deployRequester(Date.parse('2026-10-07T10:00:00Z')), undefined, 'not for a deploy hours later (by hand)');
   again.close();
+});
+
+test('w11544: a cell start: only in a person\'s own turn, for a project this server runs, with a cap in range, and a grant for that cell alone', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-c-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  let personTurn = true;
+  let reaction: unknown;
+  const now = Date.parse('2026-12-25T20:00:00Z');
+  const ops = new OpsWorker({
+    sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: (_id, _words, o) => (assert.deepEqual(o, { thisTurn: true }, 'no quote of an earlier turn'), personTurn), file: path.join(dir, 'ops-worker.json'), now: () => now, workProblem: () => undefined,
+    startableCells: () => [{ id: 'final-factory', name: 'Final Factory' }, { id: 'legal', name: 'Legal' }],
+    reactionCovers: (_id: string, need: unknown) => ((reaction = need), false),
+  });
+  const grant = path.join(dir, OPS_CELL_START_GRANT);
+  const none = (what: string) => {
+    assert.ok(!fs.existsSync(grant), what);
+    assert.deepEqual(store.readTranscript(OPS_ID, 100).filter((e) => e.kind === 'user'), [], what);
+  };
+  const loth = orch('lo', LOTH);
+  const ask = { cell: 'final-factory', note: "Start the final-factory project's portal" };
+  assert.throws(() => ops.startCell(orch('d', undefined, 'dispatcher'), ask), /only from Lothsahn's and Ben's/);
+  assert.throws(() => ops.startCell(orch('co', { userId: 'carol', displayName: 'Carol' }), ask), /only from Lothsahn's and Ben's/);
+  assert.throws(() => ops.startCell(undefined, ask), /only from Lothsahn's and Ben's/);
+  none('another caller');
+  personTurn = false;
+  assert.throws(() => ops.startCell(loth, ask), /a project portal start needs Lothsahn's own words: /);
+  assert.deepEqual(reaction, { verb: 'cell_start', refs: ['final-factory'] }, 'a reaction counts only for a start of this project');
+  none("the harness's own turn");
+  personTurn = true;
+  for (const cell of [undefined, '', 'nosuch', '../legal', 'Final Factory', 'final-factory; id']) assert.throws(() => ops.startCell(loth, { ...ask, cell }), /runs on this server \(final-factory, legal\)/, String(cell));
+  for (const memoryMax of ['100M', '255M', '0G']) assert.throws(() => ops.startCell(loth, { ...ask, memoryMax }), /too small \(at least 256M\)/, memoryMax);
+  for (const memoryMax of ['2', '2GB', 'lots', '-1G', '2G --wipe', '1e3M']) assert.throws(() => ops.startCell(loth, { ...ask, memoryMax }), /a size like 2G/, memoryMax);
+  none('a cell or a cap that is not one');
+
+  assert.match(ops.startCell(loth, { ...ask, memoryMax: '2G', workIds: ['w11540'] }), /may run fffctl cell start final-factory once until 2026-12-25T20:15:00/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(grant, 'utf8')), { by: 'lothsahn', name: 'Lothsahn', at: '2026-12-25T20:00:00.000Z', expires: '2026-12-25T20:15:00.000Z', cell: 'final-factory', memoryMax: '2G' });
+  assert.ok(!fs.existsSync(path.join(dir, OPS_RESTART_GRANT)) && !fs.existsSync(path.join(dir, OPS_GRANT)), 'no other grant');
+  await new Promise((r) => setTimeout(r, 100));
+  const asked = store.readTranscript(OPS_ID, 100).flatMap((e) => (e.kind === 'user' ? [e.text] : [])).find((t) => t.startsWith('[cell start] Lothsahn asked, in a turn of their own'));
+  assert.ok(asked);
+  assert.match(asked, /with a memory cap of 2G\. Their words: Start the final-factory project's portal/);
+  assert.match(asked, /`fffctl cell start final-factory`, once, with nothing more/);
+  assert.match(asked, /no create, no archive, no restart/);
+  assert.match(asked, /12 minutes[\s\S]*its memory cap, its memory now and at its peak, how many times it restarted/);
+
+  ops.startCell(loth, { cell: 'legal' });
+  const g = JSON.parse(fs.readFileSync(grant, 'utf8'));
+  assert.equal(g.cell, 'legal');
+  assert.ok(!('memoryMax' in g), 'no cap asked for: fff-cell works it out');
+  await ops.control(loth, 'interrupt');
+  assert.ok(!fs.existsSync(grant), 'an interrupt calls off a start not run yet');
+  ops.close();
+  // A portal that has no project cells starts none.
+  const bare = new OpsWorker({ sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: () => true, file: path.join(dir, 'bare.json'), workProblem: () => undefined });
+  assert.throws(() => bare.startCell(loth, ask), /there is none/);
+  bare.close();
 });
 
 test('w974: a restart: only in a person\'s own turn, its own grant good once for 15 minutes, never a deploy\'s, and a report asked for after the restart', async () => {

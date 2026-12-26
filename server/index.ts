@@ -1163,7 +1163,7 @@ if (cellRequests) {
     for (const r of cellRequests.collect()) {
       console.log(`w8913: the cell "${r.id}": ${r.action} ${r.ok ? 'done' : `failed: ${r.error ?? 'no reason given'}`}`);
       // A cell that just started is told its people and settings now, not at the next ten-minute push.
-      if (r.ok && r.action === 'create') cellProxy?.peopleChanged();
+      if (r.ok && r.action !== 'archive') cellProxy?.peopleChanged();
     }
   }, 5_000).unref();
 }
@@ -1869,6 +1869,8 @@ const watchedCells = (): WatchedCell[] =>
     return { id: c.id, name: p?.name ?? c.id, ...(c.hubRelease ? {} : { machine: p?.cell?.machine ?? c.host }) };
   });
 agents.providers = providers;
+// w11544: the cells the ops worker may be asked to start: this server's own, not archived, on the hub's release.
+agents.startableCells = () => watchedCells().filter((c) => !c.machine).map((c) => ({ id: c.id, name: c.name }));
 agents.max = max;
 // waiting_on_person's decided check reads the pull request's diff (w2085), under the request's person's GitHub token.
 agents.prDiff = async (ref, w) => {

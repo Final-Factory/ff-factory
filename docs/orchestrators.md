@@ -2803,7 +2803,7 @@ done`); a still-open line becomes the request's latest word. A DONE counts from 
   of its workers. Now that worker becomes one of w556's workers (logged: "worker … said DONE for it from w604 … which
   names w556"), every check below applies, and both requests' people hear the close. The brief tells workers to add a
   DONE line for a request theirs takes over. Related ids alone close nothing: only the worker's explicit DONE does;
-- **the ops worker, for the requests its job was sent for** (`ops_worker` `send`, `deploy` or `restart` with `work_ids`,
+- **the ops worker, for the requests its job was sent for** (`ops_worker` `send`, `deploy`, `restart` or `cell_start` with `work_ids`,
   [ops-worker.md](ops-worker.md)): its report's DONE lines for those close them (`opsTurnEnded`); what the ledger did,
   closed or refused and why, follows its report to the person whose job it is.
 
@@ -4465,7 +4465,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   its idle, and taken up with no idle at all, still reads as the harness's. Before w607 any harness message among those
   not yet answered made the turn the harness's, and on 2026-10-07 (07:45-08:00 UTC) `ops_worker` refused Lothsahn's own
   request three times because a worker's report arrived mid-turn. Every gate reads this one value:
-  - `ops_worker` `send` opening a job, `deploy` and `restart` ([ops-worker.md](ops-worker.md));
+  - `ops_worker` `send` opening a job, `deploy`, `restart` and `cell_start` ([ops-worker.md](ops-worker.md));
   - `set_app_config` in Lothsahn's and Ben's own orchestrators (w1078, `personalSettingProblem`, `server/agents.ts`);
   - `approve_delegation` (a personal orchestrator's);
   - `update_work` approve and decline of an intake request, and close and reopen of another person's request;
