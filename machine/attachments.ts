@@ -108,15 +108,43 @@ async function openPart(part: string, append: boolean): Promise<fs.WriteStream> 
 }
 
 /**
- * Fetch a message's attachments into `<folder>/Inbox/` one after another: each comes back with where it is, or why it
- * is not there (the message still goes on, and says so).
+ * fetchAttachment for a folder a run can change meanwhile (w11548): the portal decides how long a download takes, so the bytes
+ * go to `stage`, a folder only this daemon writes, and `place` (which looks for links) is asked again once they are all there.
+ * A copy, not a move: the file then has the permissions of the folder it lands in (a Low worker's on Windows).
  */
-export async function fetchAttachments(portalUrl: string, token: string, folder: string, list: AttachmentRef[], o: FetchOptions = {}): Promise<DeliveredAttachment[]> {
+export async function fetchThrough(portalUrl: string, token: string, ref: AttachmentRef, stage: string, place: () => Promise<string>, o: FetchOptions = {}): Promise<string> {
+  const there = await place();
+  const st = await fs.promises.lstat(there).catch(() => undefined);
+  if (st?.isFile() && st.size === ref.size && (await sha256File(there)) === ref.sha256) return there;
+  await fs.promises.mkdir(stage, { recursive: true });
+  for (const n of await fs.promises.readdir(stage)) {
+    // One a daemon that was ended left behind.
+    const old = path.join(stage, n);
+    if (Date.now() - ((await fs.promises.lstat(old).catch(() => undefined))?.mtimeMs ?? Date.now()) > 24 * 3_600_000) await fs.promises.rm(old, { recursive: true, force: true });
+  }
+  const tmp = await fs.promises.mkdtemp(path.join(stage, 'f-'));
+  try {
+    const got = path.join(tmp, 'file');
+    await fetchAttachment(portalUrl, token, ref, got, o);
+    const dest = await place();
+    await fs.promises.rm(dest, { force: true });
+    await fs.promises.copyFile(got, dest, fs.constants.COPYFILE_EXCL);
+    return dest;
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Fetch a message's attachments into `<folder>/Inbox/` one after another: each comes back with where it is, or why it
+ * is not there (the message still goes on, and says so). `one` fetches each instead (a light child's, w11548).
+ */
+export async function fetchAttachments(portalUrl: string, token: string, folder: string, list: AttachmentRef[], o: FetchOptions = {}, one?: (ref: AttachmentRef) => Promise<string>): Promise<DeliveredAttachment[]> {
   const out: DeliveredAttachment[] = [];
   for (const a of list) {
     try {
-      const dest = await prepareInbox(folder, a);
-      await fetchAttachment(portalUrl, token, a, dest, o);
+      const dest = one ? await one(a) : await prepareInbox(folder, a);
+      if (!one) await fetchAttachment(portalUrl, token, a, dest, o);
       out.push({ ...a, path: dest });
     } catch (e) {
       out.push({ ...a, error: `the machine could not fetch it from the portal: ${(e as Error).message}` });

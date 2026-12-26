@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { githubCredentialEnv, type LaunchSpec } from '../server/launch.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
+import { REFUSING_SSH_COMMAND } from '../server/workerSsh.ts';
 import type { SandboxPoolSettings } from '../shared/types.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { inside } from './childDaemons.ts';
@@ -122,7 +123,7 @@ const LOADER_ENV =
  * outside the fence (FF_AGY_HOME, FF_AGY_PATH, FF_PYTHON). The daemon sets its own after this.
  */
 const CELL_FF_ENV =
-  /^(FF_(MACHINE_ID|SANDBOX_ID|SANDBOX_PATH|SESSION_ID|STANDING_AGENT|MUTE|COMMIT_CHECK|RUST_BUILD_JOBS|AGY_BUNDLE|AGY_MODEL|GH_APP_NAMES)|FFU_MUTE)$/;
+  /^(FF_(MACHINE_ID|SANDBOX_ID|SANDBOX_PATH|SESSION_ID|STANDING_AGENT|MUTE|COMMIT_CHECK|RUST_BUILD_JOBS|AGY_BUNDLE|AGY_MODEL|GH_APP_NAMES|FACTORY_URL|FACTORY_NIGHTLY_KEY|NIGHTLY_FIRED_AT)|FFU_MUTE)$/;
 const cellMaySet = (k: string) => !LOADER_ENV.test(k) && (!/^FFU?_/i.test(k) || CELL_FF_ENV.test(k));
 
 /** What only this daemon may put in a launch: the fence itself, and the programs it starts. */
@@ -219,6 +220,31 @@ export function childOwnEnv(env: Record<string, string | undefined>, ghDir: stri
     GH_CONFIG_DIR: ghDir,
     GIT_TERMINAL_PROMPT: '0',
   };
+}
+
+/** The user's git settings a child daemon's own git keeps. Any other may hold a login, or a program that gives one. */
+const GIT_KEPT = /^(core\.(longpaths|autocrlf|eol|symlinks|filemode|precomposeunicode)|safe\.directory|user\.(name|email)|init\.defaultbranch|filter\.lfs\.(clean|smudge|process|required)|https?\.(sslcainfo|sslcapath|sslbackend|schannelusesslcainfo|schannelcheckrevoke|version))$/;
+
+/**
+ * A home folder for the git a child daemon starts itself, and the variables that make git use it (safeGit's setOwnGitEnv): no
+ * .netrc, no header or URL with a token in it, no askpass program and no ssh key of the computer's user. `settings` is their
+ * global git config (`git config --global --includes -z --list`); what GIT_KEPT names is copied. The runs keep the user's home.
+ */
+export function childGitHome(dir: string, settings: string): Record<string, string> {
+  fs.mkdirSync(dir, { recursive: true });
+  const quote = (v: string) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
+  const lines = ["# Written by FF Factory at each start (w11548): the user's git settings that hold no login."];
+  for (const row of settings.split('\0')) {
+    const nl = row.indexOf('\n');
+    const key = nl < 0 ? row : row.slice(0, nl);
+    if (!GIT_KEPT.test(key) && !(key === 'http.proxy' && !row.includes('@'))) continue;
+    const [section, ...rest] = key.split('.');
+    const name = rest.pop()!;
+    lines.push(rest.length ? `[${section} "${rest.join('.')}"]` : `[${section}]`, nl < 0 ? `\t${name}` : `\t${name} = ${quote(row.slice(nl + 1))}`);
+  }
+  const file = path.join(dir, '.gitconfig');
+  fs.writeFileSync(file, `${lines.join('\n')}\n`);
+  return { HOME: dir, XDG_CONFIG_HOME: dir, GIT_CONFIG_GLOBAL: file, GIT_ASKPASS: '', SSH_ASKPASS: '', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_SSH_COMMAND: REFUSING_SSH_COMMAND, GIT_SSH_VARIANT: 'ssh' };
 }
 
 /**

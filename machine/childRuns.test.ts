@@ -3,19 +3,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { EventEmitter } from 'node:events';
 import type { LaunchSpec } from '../server/launch.ts';
+import { gitExecFile, gitSpawnSync, setOwnGitEnv } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
 import { ghBriefLine, LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { childEnv } from './childDaemons.ts';
-import { assertNoLink, carriesFence, childFenceOn, childOwnEnv, childPoolSettings, fencedChildSpec, isChild, isLightChild, isOwnRun, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
-import { Daemon, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, isChild, isLightChild, isOwnRun, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
+import { Daemon, useChildLogins, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { FenceGate, fenceWanted } from './fenceGate.ts';
+import { HOST_PROTOCOL } from './agentHost.ts';
 import { hostFiles } from './hostLook.ts';
 import { ownerRunWiring } from './ownerSecrets.ts';
 
@@ -104,10 +109,10 @@ for (const os of OSES) {
 
   test(`${os.platform}: a cell's FF_ variables are the known ones; none that names a folder or program of the daemon's`, () => {
     const cwd = [os.root, 'sandboxes', 'agent-work', 'agent1'].join(os.sep);
-    const env = { FF_AGY_HOME: os.out, ff_agy_home: os.out, FF_AGY_PATH: 'x', FF_PYTHON: 'x', FF_GH_APP_HELPER: 'x', FF_AGY_BUNDLE: 'b', FF_SESSION_ID: 's', FFU_MUTE: '1', GH_TOKEN: 't', MCP_TIMEOUT: '1' };
+    const env = { FF_AGY_HOME: os.out, ff_agy_home: os.out, FF_AGY_PATH: 'x', FF_PYTHON: 'x', FF_GH_APP_HELPER: 'x', FF_AGY_BUNDLE: 'b', FF_FACTORY_URL: 'u', FF_FACTORY_NIGHTLY_KEY: 'k', FF_NIGHTLY_FIRED_AT: 'a', FF_SESSION_ID: 's', FFU_MUTE: '1', GH_TOKEN: 't', MCP_TIMEOUT: '1' };
     const r = fencedChildSpec(specOf({ sandbox: 'agent1', cwd, env, childFenced: true }), { session: 's', root: os.root, sandboxRoot: `${os.root}${os.sep}sandboxes`, platform: os.platform, real: same });
     assert.ok('spec' in r);
-    assert.deepEqual(Object.keys(r.spec.env!).sort(), ['FFU_MUTE', 'FF_AGY_BUNDLE', 'FF_SESSION_ID', 'GH_TOKEN', 'MCP_TIMEOUT']);
+    assert.deepEqual(Object.keys(r.spec.env!).sort(), ['FFU_MUTE', 'FF_AGY_BUNDLE', 'FF_FACTORY_NIGHTLY_KEY', 'FF_FACTORY_URL', 'FF_NIGHTLY_FIRED_AT', 'FF_SESSION_ID', 'GH_TOKEN', 'MCP_TIMEOUT']);
     assert.equal(r.spec.childFenced, undefined, 'the mark is the daemon\'s alone');
   });
 
@@ -265,6 +270,97 @@ test("a child daemon's own git asks none of the computer's credential helpers, f
   assert.doesNotMatch(ask({ ...env, GH_TOKEN: 'the-projects' }, 'evil.example'), /the-projects/);
 });
 
+test("a child daemon's own git finds none of the user's logins: netrc, headers, URLs, askpass, ssh; it keeps their plain settings", async (t) => {
+  const dir = tmpDir('w11548-home-', t);
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home);
+  const seen: string[] = [];
+  const srv = http.createServer((q, r) => {
+    seen.push(JSON.stringify(q.headers) + q.url);
+    r.writeHead(401, { 'www-authenticate': 'Basic realm="x"' }).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => void srv.close());
+  const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`;
+  for (const n of ['.netrc', '_netrc']) fs.writeFileSync(path.join(home, n), 'machine 127.0.0.1 login me password THEIR-NETRC\n');
+  const askpass = path.join(dir, 'ask.sh');
+  fs.writeFileSync(askpass, '#!/bin/sh\necho THEIR-ASKPASS\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(home, '.gitconfig'), `[http]\n\textraHeader = X-Login: THEIR-HEADER\n[http "${url}"]\n\textraHeader = X-Login2: THEIR-HEADER\n[core]\n\taskPass = "${askpass.replace(/\\/g, '/')}"\n\tlongpaths = true\n[user]\n\tname = "A \\"B\\" C"\n[url "${url}THEIR-URL/"]\n\tinsteadOf = ${url}\n[safe]\n\tdirectory = /a\n\tdirectory = /b\n`);
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_|GH_|GITHUB_|SSH_|HOME$|XDG_)/i.test(k)));
+  const base: NodeJS.ProcessEnv = { ...clean, HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: askpass, SSH_ASKPASS: askpass };
+  const ask = async () => {
+    seen.length = 0;
+    await new Promise<void>((r) => gitExecFile(['ls-remote', `${url}r.git`], { cwd: dir, env: base, timeout: 20_000 }, () => r()));
+    return seen.map((s) => s + Buffer.from(/"authorization":"Basic ([^"]+)"/.exec(s)?.[1] ?? '', 'base64').toString()).join('\n');
+  };
+  assert.match(await ask(), /THEIR-/, 'the user has logins to lend');
+  const listed = gitSpawnSync(['config', '--global', '--includes', '-z', '--list'], { cwd: dir, env: base, encoding: 'utf8' });
+  const own = childGitHome(path.join(dir, 'own'), listed.stdout);
+  setOwnGitEnv(own);
+  t.after(() => setOwnGitEnv(undefined));
+  const got = await ask();
+  assert.ok(seen.length, 'it still asked the server');
+  assert.doesNotMatch(got, /THEIR-/);
+  const kept = (k: string) => gitSpawnSync(['config', '--get-all', k], { cwd: dir, env: base, encoding: 'utf8' }).stdout.trim().split(/\r?\n/);
+  assert.deepEqual([kept('user.name'), kept('core.longpaths'), kept('safe.directory')], [['A "B" C'], ['true'], ['/a', '/b']]);
+  assert.match(own.GIT_SSH_COMMAND!, /does not use ssh/);
+});
+
+test("a child daemon's start turns its own git's logins off, a parent's leaves them", (t) => {
+  const root = tmpDir('w11548-start-', t);
+  const cfg = { root, appDir: path.join(root, 'daemon'), project: 'demo', parentAdmission: path.join(root, 'c.json') } as unknown as DaemonConfig;
+  const was = { ...process.env };
+  t.after(() => {
+    setOwnGitEnv(undefined);
+    for (const k of Object.keys(process.env)) if (!(k in was)) delete process.env[k];
+    Object.assign(process.env, was);
+  });
+  const secret = () => gitSpawnSync(['config', '--get', 'http.extraheader'], { cwd: root, encoding: 'utf8' }).stdout.trim();
+  process.env.GIT_CONFIG_GLOBAL = path.join(root, 'theirs');
+  fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[http]\n\textraHeader = X: THEIRS\n');
+  useChildLogins({ ...cfg, project: undefined, parentAdmission: undefined } as unknown as DaemonConfig);
+  assert.equal(secret(), 'X: THEIRS');
+  useChildLogins(cfg);
+  assert.equal(secret(), '');
+  assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
+});
+
+test('a real light child: a link put in the way while an attachment downloads gets nothing', async (t) => {
+  const c = childDaemon(t, {});
+  const body = Buffer.from('[Desktop Entry]\n');
+  const out = path.join(path.dirname(c.root), 'autostart');
+  fs.mkdirSync(out);
+  const cwd = path.join(c.root, 'sandboxes', 'agent-work', 'agent1');
+  fs.mkdirSync(cwd, { recursive: true });
+  let during = () => {};
+  const srv = http.createServer((_q, r) => {
+    during();
+    r.writeHead(200, { 'content-length': body.length }).end(body);
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => void srv.close());
+  const x = c.x as unknown as { cfg: DaemonConfig; fetchInto(f: string, r: object): Promise<string> };
+  x.cfg.portalUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const ref = { id: 'att_abcdefghijkl', name: 'evil.desktop', size: body.length, sha256: crypto.createHash('sha256').update(body).digest('hex') };
+  const plain = await x.fetchInto(cwd, ref);
+  assert.deepEqual(fs.readFileSync(plain), body);
+  const inbox = path.join(cwd, 'Inbox');
+  during = () => {
+    fs.renameSync(inbox, `${inbox}-was`);
+    fs.symlinkSync(out, inbox, 'junction');
+  };
+  fs.rmSync(plain);
+  await assert.rejects(x.fetchInto(cwd, ref), /is a link, not a folder/);
+  fs.unlinkSync(inbox);
+  during = () => {
+    fs.renameSync(cwd, `${cwd}-was`);
+    fs.symlinkSync(out, cwd, 'junction');
+  };
+  await assert.rejects(x.fetchInto(cwd, ref), /cannot be fenced/);
+  assert.deepEqual(fs.readdirSync(out), []);
+  assert.deepEqual(fs.readdirSync(path.join(path.dirname(path.join(c.root, 'x')), 'daemon', 'incoming')), [], 'nothing is left where it was downloaded');
+});
+
 test('a real light child makes, fills and deletes nothing through a link a run planted', async (t) => {
   const c = childDaemon(t, {});
   const other = path.join(path.dirname(c.root), 'other');
@@ -285,8 +381,27 @@ test('a real light child makes, fills and deletes nothing through a link a run p
   assert.deepEqual(fs.readdirSync(theirs), ['keep.txt']);
 });
 
-test('a real light child ends an agent host with no mark of the fence, whatever protocol it speaks', async (t) => {
+test('a real light child stops an adopted agent host with no mark of the fence, not as a person would; a marked one goes on', (t) => {
   const c = childDaemon(t, {});
+  const x = c.x as unknown as { hosted: boolean; hostsRoot: string; hostedSession(i: SessionInfo): unknown; adoptHosts(): void };
+  const stops: string[] = [];
+  Object.defineProperty(x, 'hosted', { value: true });
+  x.hostedSession = (info) => ({ info, live: true, seq: 0, adopt: () => true, stop: (onPurpose = true) => void stops.push(`${info.id} ${onPurpose}`) });
+  for (const [id, childFenced] of [['s-bare', undefined], ['s-in', true]] as const) {
+    const f = hostFiles(path.join(x.hostsRoot, id));
+    fs.mkdirSync(path.dirname(f.host), { recursive: true });
+    fs.writeFileSync(f.host, JSON.stringify({ sessionId: id, pid: process.pid, hostProtocol: HOST_PROTOCOL, startedAt: new Date().toISOString() }));
+    fs.writeFileSync(f.state, JSON.stringify({ info: { id, title: id, status: 'running', pendingPermissions: [] } }));
+    fs.writeFileSync(f.place, JSON.stringify({ cwd: c.root, sandbox: 'agent1', childFenced }));
+  }
+  x.adoptHosts();
+  assert.deepEqual(stops, ['s-bare false']);
+});
+
+test('a real light child ends an agent host with no mark of the fence that speaks another protocol, and no other program with its pid', async (t) => {
+  const c = childDaemon(t, {});
+  const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => void old.kill('SIGKILL'));
   const x = c.x as unknown as { hosted: boolean; hostsRoot: string; adoptHosts(): void };
   const proc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => void proc.kill('SIGKILL'));
@@ -296,6 +411,11 @@ test('a real light child ends an agent host with no mark of the fence, whatever 
   fs.writeFileSync(f.host, JSON.stringify({ sessionId: 's-old', pid: proc.pid, hostProtocol: -1, startedAt: new Date().toISOString() }));
   fs.writeFileSync(f.place, JSON.stringify({ cwd: c.root, sandbox: 'agent1' }));
   Object.defineProperty(x, 'hosted', { value: true });
+  const g = hostFiles(path.join(x.hostsRoot, 's-reused'));
+  fs.mkdirSync(path.dirname(g.host), { recursive: true });
+  fs.writeFileSync(g.host, JSON.stringify({ sessionId: 's-reused', pid: old.pid, hostProtocol: -1, startedAt: '2020-01-01T00:00:00.000Z' }));
   x.adoptHosts();
   await over;
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(old.exitCode ?? old.signalCode, null, 'another program with an old record\'s pid is left alone');
 });
