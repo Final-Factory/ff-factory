@@ -2110,10 +2110,51 @@ computer first and look for its `sandbox root lock: on: ... (checked at Low)` li
 
 **What `on` does not close.** Windows allows a delete by the rights on the folder being deleted as well as by those on its parent,
 and a neighbour's folder is Low like the worker. So a worker can still delete a neighbour's folder and write inside it. Fencing
-workers from each other is the per-slot fence's job, which Windows does not have. `<root>\ffu-sandboxes` (the FFU slots) carries
-the old label and is not covered by this setting.
+workers from each other is the per-slot fence's job, which Windows does not have. `<root>\ffu-sandboxes` (the FFU slots) has
+a setting of its own, next.
 
 Tests: `machine/sandboxRootLock.test.ts`; `machine/sandboxRootLockWin.test.ts` with real labels and a Low program, on the Windows runner.
+
+### The ffu slots' folder (w11592, Windows)
+
+`<root>\ffu-sandboxes` had the same hole for the same reason: a worker could make a file, a folder or a junction beside the ffu
+slots, or rename another worker's slot. daemon.json `ffuSlotsLock` closes it with the same label and the same check at Low, set by
+`ops_worker machine_update ffu_slots_lock` and read when the daemon starts:
+
+| value | what it does |
+|---|---|
+| `off` | the old label; no audit. The way back |
+| `warn` (default) | the old label; the audit below counts what `on` would refuse |
+| `on` | only the daemon makes and renames things in the folder. What it makes there is still Low, so a worker builds, commits and pushes in its slot as before |
+
+**It is a setting of its own** because it rests on another one: only under `ffuSlotLease` (`on` or `start`) does the daemon make,
+rename and record the slots. With the lease off a worker's own `ffu-slot` does that at Low, so `on` then acts as `warn` and the log
+says so. It does the same on a project daemon that starts its own children at Low.
+
+**`ffu-slot` while the daemon restarts.** With the folder open, a take, release, leave or sweep that cannot reach the daemon runs in
+the worker's own process. With it closed that cannot work, so `ffu-slot` asks the daemon again for up to 5 minutes, then ends with
+exit 3, having changed nothing. It finds out from the folder itself, so running agents need no restart when the setting changes.
+
+**The audit** (`warn` and `on`) sends `ffu slots audit (w11592, <mode>, lease on|off)` lines to the clean-up log, at least every
+6 hours. They count:
+
+- names no daemon makes. A watch on the folder catches those made and gone between two looks; the folder's own modified time says
+  nothing here, since the daemon's lock changes it all day.
+- `ffu-slot` runs in a worker's own process, from `ffu-sandboxes\own-runs.log` (the daemon makes the file, each such run adds a
+  line). Runs "that never asked the daemon" are those `on` would break: an agent started before the lease was on. Runs "while it
+  was away" are those `on` makes wait. The first line after a daemon's start counts the last 48 hours.
+
+**When to switch to `on`.** Read `portal_logs` with source `cleanup` for `ffu slots audit (w11592, warn, lease on)`. Switch a computer
+when, over 48 hours in which its workers took and released slots, every line says `0 new name(s) no daemon makes, 0 ffu-slot run(s)
+that never asked the daemon` and `0 looks failed`, or each count is explained. Any number "while it was away" is fine. A name in
+the first line that stays (beast has an old `soak-bin`) is no obstacle: `on` removes nothing. Switch one computer first, look for
+its `ffu slots lock: on: ... (checked at Low)` line, and see one take and one release there exit 0.
+
+**What `on` does not close.** As above, a worker can still delete or write inside another worker's slot. The shared clone, the slot
+table and the lock's line in the folder are Low too, so a worker can still change them: a slot's commits are written to that clone.
+
+Tests: `machine/ffuSlotsLock.test.ts`; `server/ffuSlotLease.test.ts` (the wait); `machine/ffuSlotsLockWin.test.ts` with real labels, a Low
+program and the real take and release, on the Windows runner.
 
 ## Known limits
 

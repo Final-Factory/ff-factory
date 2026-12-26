@@ -461,7 +461,7 @@ The read also found:
   and Linux, and editorTmpdir is `on` wherever it acts (macOS and Linux). ownTemp (every OS) has the standard `warn`; its
   default is `off`.
 - w11589: sandboxRootLock (acts on Windows) has the default `warn`, and no standard until its warn period has been read
-  (docs/worker-fence.md "The sandboxes root").
+  (docs/worker-fence.md "The sandboxes root"). w11592: the same for ffuSlotsLock ("The ffu slots' folder").
 
 ### The standard value
 

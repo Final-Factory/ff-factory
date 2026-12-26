@@ -1238,7 +1238,9 @@ changed", with 296 to 526 of 1926 to 2255 units stale).
    command to the worker, said once (that run is the old one, `lease: false`, with the machine's CARGO_HOME: review w7747
    C); a refusal (400, 403) or an answer that did not come or could not be read (`RpcTimedOut`, a body that is not JSON
    included: review w7747 D) is not run again
-   in the worker, and says to look with `ffu-slot where` first. The fence is still warn-only, so nothing a worker could do
+   in the worker, and says to look with `ffu-slot where` first. Where `ffu-sandboxes` is closed to workers (`ffuSlotsLock` `on`,
+   w11592, [worker-fence.md](worker-fence.md)), the worker cannot do it itself: the command asks the daemon again for up to
+   5 minutes, then ends with exit 3 and nothing changed, to be run again later. The fence is still warn-only, so nothing a worker could do
    before is refused yet.
    **Each slot has its own CARGO_HOME**, `slot<N>/cargo` (`slotLeaseCargoHome`), which `take` exports and
    `slots.json` records; `where` exports the home the slot recorded (`whereCargoHome`), so a slot taken by a local

@@ -68,6 +68,7 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   slotFence: '"off"',
   ownTemp: '"off"',
   sandboxRootLock: '"warn"',
+  ffuSlotsLock: '"warn"',
   slotClaudeHome: '"off"',
   helperHeal: '"on"',
   machineConfig: '"warn"',

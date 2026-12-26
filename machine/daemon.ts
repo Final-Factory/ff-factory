@@ -278,6 +278,7 @@ import { readBenchHours } from './benchHours.ts';
 import { TestHistorySpool, testHistoryEnv } from './testHistorySpool.ts';
 import { ensureOwnDir } from './ownDir.ts';
 import { ensureBuildGateFiles } from './buildGate.ts';
+import { FfuSlotsAudit, applyFfuSlotsLock, ffuSlotsLockMode } from './ffuSlotsLock.ts';
 import { ensureEditorHome, existingEditorStatusDirs, editorStatusDir } from './editorHome.ts';
 import { TimedRunner, timedRunEnv, timingDirOf } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, gameDataOverride, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
@@ -727,6 +728,13 @@ export interface DaemonConfig {
    * process; set remotely by `ops_worker machine_update sandbox_root_lock`.
    */
   sandboxRootLock?: 'off' | 'warn' | 'on';
+  /**
+   * w11592, Windows: whether a worker may make things right in `<root>\ffu-sandboxes`, beside the ffu slots
+   * (machine/ffuSlotsLock.ts, docs/worker-fence.md "The ffu slots' folder"): "warn", also when unset, counts what "on" would
+   * refuse and changes no label; "on" lets only the daemon, and acts as "warn" unless `ffuSlotLease` is on; "off" is the way
+   * back. Decided once per daemon process; set remotely by `ops_worker machine_update ffu_slots_lock`.
+   */
+  ffuSlotsLock?: 'off' | 'warn' | 'on';
   /**
    * w5616 (stage 3 of w5544, lothsahn's answer on r406: a Claude Code home per slot): daemon.json `slotClaudeHome`, every
    * OS. warn makes each slot's home and the tools publish fills it, moving no agent; on starts each sandbox agent in its
@@ -5638,6 +5646,7 @@ export class Daemon {
     this.startSlotFence();
     this.startOwnTemp();
     this.startSandboxRootAudit();
+    this.startFfuSlotsAudit();
     this.startWorkerIsolation();
     this.connect();
     // Claude Code writes every tool result to its transcript before anything of ours sees it (w1688): masked in place as it
@@ -8869,6 +8878,35 @@ export class Daemon {
       log,
     });
   }
+  /** w11592: the label of `<root>\ffu-sandboxes`, after the same setup. */
+  private async lockFfuSlots(): Promise<void> {
+    const root = this.cfg.root;
+    if (!this.low || !root) return;
+    const { mode, why } = this.ffuSlotsLock();
+    if (why) log(`ffu slots lock: on is set, but ${why}, so it stays warn here`);
+    const node = mode === 'on' ? await this.lowMakeAsync(process.execPath) : undefined;
+    await applyFfuSlotsLock({
+      mode,
+      root,
+      exec: (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }),
+      reach: async (w) => (node ? this.lowReach(node, w, "the check of the ffu slots' folder") : { ok: false, why: 'no Low node copy' }),
+      log,
+    });
+  }
+  private ffuSlotsLock(): ReturnType<typeof ffuSlotsLockMode> {
+    return ffuSlotsLockMode(this.cfg.ffuSlotsLock, { lease: ffuLeaseOn(this.cfg.ffuSlotLease), fencesAll: fencesAll(this.cfg) });
+  }
+  private startFfuSlotsAudit(): void {
+    const root = this.cfg.root;
+    if (process.platform !== 'win32' || !this.realRun || !root || !this.cleansRoot() || this.cfg.workerIntegrity !== 'low' || this.ffuSlotsLock().mode === 'off') return;
+    const audit = new FfuSlotsAudit({ mode: () => this.ffuSlotsLock().mode, lease: () => ffuLeaseOn(this.cfg.ffuSlotLease), root, log, send: (text) => this.sendAudit('ffu slots audit', text) });
+    this.timers.push(setInterval(this.timerFn('ffuSlotsAudit', () => audit.look()), ROOT_AUDIT_MS));
+  }
+  private sendAudit(trigger: string, text: string): void {
+    const entry = { at: new Date().toISOString(), trigger, cutOff: true, removed: 0, freedBytes: 0, text };
+    appendCleanupLogOffLoop(appDirOfConfig(this.cfg), entry, log);
+    this.out({ type: 'cleanup_log', entry });
+  }
   private startSandboxRootAudit(): void {
     if (process.platform !== 'win32' || !this.realRun || !this.cleansRoot() || this.cfg.workerIntegrity !== 'low' || this.sandboxRootMode() === 'off') return;
     const audit = new SandboxRootAudit({
@@ -8876,11 +8914,7 @@ export class Daemon {
       sandboxRoot: () => this.sandboxRoot(),
       known: () => this.pool.list().map((s) => s.id),
       log,
-      send: (text) => {
-        const entry = { at: new Date().toISOString(), trigger: 'sandbox root audit', cutOff: true, removed: 0, freedBytes: 0, text };
-        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), entry, log);
-        this.out({ type: 'cleanup_log', entry });
-      },
+      send: (text) => this.sendAudit('sandbox root audit', text),
     });
     this.timers.push(setInterval(this.timerFn('sandboxRootAudit', () => audit.look()), ROOT_AUDIT_MS));
   }
@@ -9608,7 +9642,10 @@ export class Daemon {
       if (process.platform === 'win32') {
         if (this.cleansRoot()) {
           await (this.cfg.root ? this.sharedWrite(() => this.lowSetup(), sharedLockedFolders(this.cfg.root)) : this.lowSetup());
-          void this.lockSandboxRoot().catch((e: Error) => log(`sandbox root lock: WARNING: ${e.message}`));
+          void this.lockSandboxRoot()
+            .catch((e: Error) => log(`sandbox root lock: WARNING: ${e.message}`))
+            .then(() => this.lockFfuSlots())
+            .catch((e: Error) => log(`ffu slots lock: WARNING: ${e.message}`));
         }
         else if (this.fence.state.state === 'setting_up') await this.lowJoin();
       }
