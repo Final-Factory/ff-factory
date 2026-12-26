@@ -6,7 +6,9 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { RESCUE_BEGUN, norm, putBackInto } from '../server/cleanup.ts';
 import { type Borrowers, inside, lenders } from '../server/borrowers.ts';
+import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
 import { clearDeadMounts } from '../server/deadMounts.ts';
+import { readPlain } from '../server/fenceGuard.ts';
 import { isLink, linkTarget } from '../server/fsLink.ts';
 import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock } from '../server/renameAway.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -28,6 +30,10 @@ import { reason } from './pausedClones.ts';
  * The way back: `tar -xzf <archive> -C <folder it was in>`, on Windows in Git Bash (Windows' own tar.exe refuses names beyond its code
  * page) with the archive's path as `/f/...`, since tar takes `F:` for another computer. Not in the archive: owners, hard links as such
  * (each name is a file of its own), and on Windows extra streams (such as the "from the internet" note of a download). Every OS.
+ *
+ * w11561: on a computer whose runs are fenced, a run can swap a file here for a link while it is read, and one run is not to see
+ * another's work. The daemon then calls this inside readFenced() (server/fenceGuard.ts): the folder is read with a run's rights
+ * and its bytes come back through a pipe, and the archives are in closedPackStore(root), which no run can read.
  */
 export type ClosedTempPackMode = 'off' | 'warn' | 'on';
 
@@ -56,6 +62,8 @@ export const PACK_STORE_BYTES = 5 * 1024 * 1024 * 1024;
 const FREE_MARGIN = 1024 * 1024 * 1024;
 
 export const packStore = (root: string) => path.join(root, 'backups', 'closed-temp');
+/** Where a computer whose runs are fenced keeps them: no run can read this folder of the daemon's (w11561). */
+export const closedPackStore = (root: string) => path.join(root, DAEMON_TMP_CHILD, 'closed-temp');
 const PART = '.part';
 const PART_NAME = /^ffa-[\w.-]*\.tar\.gz\.part$/i;
 
@@ -370,6 +378,8 @@ export interface PackDeps {
   /** Why the clean-up may never delete a folder (cleanup.ts neverDelete), or undefined. */
   guard: (dir: string) => string | undefined;
   borrowers: Borrowers;
+  /** Where the archives go. Unset: packStore(root), which every run on this computer can read (w11561). */
+  store?: string;
   /** Opens the locked folders in it for reading (Windows); false when it opened none. */
   open?: (dir: string) => Promise<boolean>;
   unlock?: Unlock;
@@ -406,7 +416,7 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
   const now = d.now ?? Date.now;
   const seen: PackMemo = d.seen ?? new Map();
   const done: { dir: string; bytes: number; archive?: string }[] = [];
-  const store = packStore(d.root);
+  const store = d.store ?? packStore(d.root);
   // A pass cut off in the middle of an archive: the folder is still there.
   if (d.act && (await startCheck('sweep', 'trulyWithin', store, d.root).catch(() => false)))
     for (const n of await fs.promises.readdir(store).catch(() => [])) if (PART_NAME.test(n)) await fs.promises.rm(path.join(store, n), { force: true }).catch(() => {});
@@ -440,7 +450,7 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
   if (!(await startCheck('sweep', 'trulyWithin', dir, d.root))) return 'a link is on its way';
   // Never archived or deleted through a mount (cleanup.ts removeRenamedNow).
   const mounted = async () => {
-    const live = d.act ? (await clearDeadMounts(dir)).live : undefined;
+    const live = d.act ? (await readPlain(() => clearDeadMounts(dir))).live : undefined;
     return live && `a live mount is in it (${live})`;
   };
   const mount = await mounted();
@@ -474,7 +484,7 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     done.push({ dir, bytes: l.bytes });
     return '';
   }
-  const store = packStore(d.root);
+  const store = d.store ?? packStore(d.root);
   await fs.promises.mkdir(store, { recursive: true, mode: 0o700 });
   if (!(await startCheck('sweep', 'trulyWithin', store, d.root))) return `the folder for the archives is behind a link (${store})`;
   // The most the archive can be: what does not compress, and the headers.

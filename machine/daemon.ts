@@ -48,7 +48,7 @@ import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { guardFiles } from '../server/fenceGuard.ts';
+import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
@@ -106,7 +106,8 @@ import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClo
 import { CloneLedger } from './cloneLedger.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import type { Unlock } from '../server/renameAway.ts';
-import { closedTempPackMode, closedTempPackModeLine, packClosedTemp, type PackMemo } from './closedTempPack.ts';
+import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
+import { ownGit } from './ownPush.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
@@ -769,7 +770,7 @@ export interface DaemonConfig {
   /**
    * w11194: daemon.json `closedTempPackMode`, every OS: what a clean-up pass does with what is left of a closed worker's temp folder
    * that no other rule could save or remove for two days (machine/closedTempPack.ts). on (the default): save it as one checked archive in
-   * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
+   * <root>/backups/closed-temp (<root>/tmp-daemon/closed-temp where a project's runs are fenced), kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
    */
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
@@ -4128,34 +4129,49 @@ export class Daemon {
   }
 
   private readonly packSeen: PackMemo = new Map();
+  private packHeldSaid = false;
+
+  /** w11561: where runs are fenced, `work` reads what they can write inside their fence too; `own`: the daemon's folders it reads itself. */
+  private async closedReads<T>(own: string[], work: () => Promise<T>): Promise<T> {
+    return fencesAll(this.cfg) ? readFenced(own, work) : work();
+  }
 
   /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
   private async packClosedTemp(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
     const root = this.cfg.root;
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
-    // w11555: the archive is made outside the fence and runs can read it, so a link a run puts in would show it the user's own files.
-    if (fencesAll(this.cfg)) return [];
+    // w11561: the archives are where no run reads, which holds only while the runs' read rules do.
+    const fenced = fencesAll(this.cfg);
+    if (fenced && !this.readFenceEnforced()) {
+      if (!this.packHeldSaid) log("clean-up: closed workers' temp folders are not packed here while the workers' read fence is not on: every run could read the archives (w11561)");
+      this.packHeldSaid = true;
+      return [];
+    }
+    this.packHeldSaid = false;
+    const store = fenced ? closedPackStore(root) : packStore(root);
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     // w11545: stale output on dry-run keeps every worker's folder; `guard` says so of each.
     const act = mode === 'on' && !dryRun && !this.workerTempsKept();
-    const done = await packClosedTemp({
+    const done = await this.closedReads([store], () => packClosedTemp({
       root,
+      store,
       tempRoots: this.agentTempRoots(),
       closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
       low,
       still: (dir) => this.sessionClosed(idOf(dir)),
-      user: (dir) => this.folderUser(dir),
-      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
-      borrowers: this.borrowers,
-      open: (dir) => this.openWhole(dir),
+      user: (dir) => readPlain(() => this.folderUser(dir)),
+      guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
+      borrowers: readsPlain(this.borrowers),
+      // It changes rights on Windows from outside the fence.
+      ...(fenced ? {} : { open: (dir: string) => this.openWhole(dir) }),
       ...(this.unlock ? { unlock: this.unlock } : {}),
       log: (line) => log(`clean-up: ${line} (w11194)`),
       act,
       // A dry run takes no folder's turn.
       ...(dryRun ? {} : { seen: this.packSeen }),
       until: Date.now() + 3 * 60_000,
-    }).catch((e) => (log(`clean-up: closed workers' temp folders could not be packed: ${(e as Error).message} (w11194)`), []));
+    })).catch((e) => (log(`clean-up: closed workers' temp folders could not be packed: ${(e as Error).message} (w11194)`), []));
     return act ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, all of it saved in ${x.archive}` })) : [];
   }
 
@@ -4164,8 +4180,6 @@ export class Daemon {
     dryRun ||= this.workerTempsKept();
     const root = this.cfg.root;
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
-    // w11555: the rescue's git writes a repository in the daemon's own folder, which a light child's fenced git cannot; the clone stays.
-    if (fencesAll(this.cfg)) return [];
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     const token = async () => (await this.machineGhRead()).GH_TOKEN;
@@ -4173,25 +4187,31 @@ export class Daemon {
     const appDir = appDirOfConfig(this.cfg);
     const say = (line: string) => log(`clean-up: ${line} (w11194)`);
     this.closedCloneLedger ??= new CloneLedger(path.join(appDir, 'closed-clone-judged.json'), say);
-    const done = await sweepClosedClones({
+    // w11561: the fenced git makes the rescue's commits where runs write, and they are pushed from the daemon's own folder (ownPush.ts).
+    const fenced = fencesAll(this.cfg);
+    const inFence = path.join(root, 'tmp', 'closed-rescue');
+    const done = await this.closedReads([appDir], async () => sweepClosedClones({
       root,
       tempRoots: this.agentTempRoots(),
       // w11194: a said-DONE worker's folder is erased, so no work of its is judged or pushed first.
       closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
       low,
       still: (dir) => this.sessionClosed(idOf(dir)),
-      user: (dir) => this.folderUser(dir),
-      guard: (dir) => neverDelete(dir, this.cleanupGuard()),
+      user: (dir) => readPlain(() => this.folderUser(dir)),
+      guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
       ...(this.unlock ? { unlock: this.unlock } : {}),
-      size: async (dir) => (await freeableBytes([dir])).together.freed,
+      size: async (dir) => (await readPlain(() => freeableBytes([dir]))).together.freed,
       isPrivate: async (dir) => {
         const url = await new Promise<string>((resolve) => gitExecFile(['-C', dir, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (e, out) => resolve(e ? '' : String(out).trim())));
         return originPrivateAs(await token())(url, 15_000).catch(() => undefined);
       },
       rescue: async (dir, session, commonDir) => {
         const id = idOf(session);
-        const scratch = path.join(appDirOfConfig(this.cfg), RESCUE_SCRATCH, `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`);
-        const bad = scratchProblem(scratch);
+        const name = `closed-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 56)}`;
+        const own = path.join(appDir, RESCUE_SCRATCH, name);
+        const scratch = fenced ? path.join(inFence, `${name}-${randomUUID()}`) : own;
+        if (fenced) sweepScratch(inFence, new Set());
+        const bad = scratchProblem(scratch) ?? (fenced ? scratchProblem(own) : undefined);
         if (bad) return { label: dir, dirty: 0, unpushed: 0, error: bad };
         const gh = await token();
         const deadline = Date.now() + RESCUE_BUDGET_MS;
@@ -4205,6 +4225,7 @@ export class Daemon {
               save: true,
               targets: [],
               scratch,
+              ...(fenced ? { own: { dir: own, git: ownGit(() => time.git(false)) } } : {}),
               deadline,
               stillOurs: () => (this.sessionClosed(id) ? undefined : 'its worker was resumed'),
               git: (args, cwd, env) =>
@@ -4223,20 +4244,23 @@ export class Daemon {
             { dir, label: `closed worker's clone ${path.basename(dir)}`, ...(commonDir ? { commonDir } : {}) },
           );
         } finally {
-          const left = removeScratch(scratch);
-          if (left) log(`clean-up: ${scratch} was not removed (${left}); a later rescue sweeps it (w10337)`);
+          for (const p of new Set([scratch, own])) {
+            const left = removeScratch(p);
+            if (left) log(`clean-up: ${p} was not removed (${left}); a later rescue sweeps it (w10337)`);
+          }
         }
       },
       log: (line) => log(`clean-up: ${line} (w10337)`),
       act: mode === 'on' && !dryRun,
-      borrowers: this.borrowers,
+      borrowers: readsPlain(this.borrowers),
       settle: this.rescueRefusals() === 'on',
       // A dry run takes no clone's turn.
       ledger: dryRun ? undefined : this.closedCloneLedger,
-      clearShut: (dirs) => this.clearShutFolders(dirs),
+      // It changes rights on Windows from outside the fence.
+      ...(fenced ? {} : { clearShut: (dirs: readonly string[]) => this.clearShutFolders(dirs) }),
       passed: (p) => say(passLine(p)),
       until,
-    }).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
+    })).catch((e) => (log(`clean-up: closed workers' unpushed clones could not be judged: ${(e as Error).message}`), []));
     return mode === 'on' && !dryRun ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-clone', why: "a closed worker's clone, its work saved on a rescue branch" })) : [];
   }
 

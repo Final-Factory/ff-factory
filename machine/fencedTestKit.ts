@@ -8,8 +8,8 @@ import type { GitLaunch } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
 import { childGitLaunch, type ChildGitFence } from './childGit.ts';
-import { LowCopies } from './lowIntegrity.ts';
-import { FF_LANDLOCK, LOCK_PYTHON, writeLockArgs } from './writeLock.ts';
+import { LowCopies, NO_READ_UP, labelScript } from './lowIntegrity.ts';
+import { FF_LANDLOCK, LOCK_PYTHON, readLockArgs, writeLockArgs } from './writeLock.ts';
 
 export const base = (over: Partial<ChildGitFence>): ChildGitFence => ({ platform: 'linux', root: path.resolve('/r'), env: { PATH: '/bin' }, ...over });
 export const launchOf = (f: ChildGitFence): GitLaunch => {
@@ -21,17 +21,21 @@ export const F: WorkerFence = { kind: 'seatbelt', root: '/r', home: '/h', darwin
 
 export const ELEVATED = 'this elevated token passes integrity labels';
 export const win = process.platform === 'win32';
-/** A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here. */
-export function fenced(t: { after(fn: () => void): void }): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
+const CLOSED = ['secrets', 'tmp-daemon'];
+/**
+ * A root with a `sandboxes` its fenced processes write, `outside` beside it, and this OS's launcher; or why there is none here.
+ * `closed`: with the read rules too, so that no fenced process reads the root's `secrets` and `tmp-daemon`.
+ */
+export function fenced(t: { after(fn: () => void): void }, closed = false): { skip: string } | { inside: string; outside: string; launch: GitLaunch } {
   const dir = fs.realpathSync.native(win ? tmpDir('w11555-') : tmpDir('w11555-', t));
   const root = path.join(dir, 'root');
   const inside = path.join(root, 'sandboxes');
   const outside = path.join(dir, 'outside');
-  for (const d of [inside, outside, path.join(root, 'tmp'), path.join(root, 'daemon')]) fs.mkdirSync(d, { recursive: true });
+  for (const d of [inside, outside, path.join(root, 'tmp'), path.join(root, 'daemon'), ...(closed ? CLOSED.map((c) => path.join(root, c)) : [])]) fs.mkdirSync(d, { recursive: true });
   const f = base({ platform: process.platform, root, env: process.env });
   if (process.platform === 'linux') {
     if (!(Number(spawnSync(LOCK_PYTHON, [FF_LANDLOCK, '--abi'], { encoding: 'utf8' }).stdout) > 0)) return { skip: 'this kernel has no Landlock' };
-    f.linux = writeLockArgs({ root });
+    f.linux = [...writeLockArgs({ root }), ...(closed ? readLockArgs({ root }) : [])];
   } else if (process.platform === 'darwin') {
     if (spawnSync(SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true']).status !== 0) return { skip: 'already inside a sandbox: sandbox-exec cannot nest' };
     f.mac = { ...F, root, home: os.homedir(), darwinTemp: path.join(root, 'no-t'), darwinCache: path.join(root, 'no-c') };
@@ -42,6 +46,11 @@ export function fenced(t: { after(fn: () => void): void }): { skip: string } | {
     for (const d of [inside, path.join(root, 'tmp')]) {
       const r = spawnSync('icacls', [d, '/setintegritylevel', '(OI)(CI)L'], { encoding: 'utf8' });
       if (r.status !== 0) return { skip: `icacls: ${r.stderr}` };
+    }
+    if (closed) {
+      const script = labelScript(CLOSED.map((c) => ({ path: path.join(root, c), sddl: NO_READ_UP.dir })));
+      const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+      if (r.status !== 0 || /^err /m.test(r.stdout)) return { skip: `labels: ${r.stdout}${r.stderr}` };
     }
   } else return { skip: `${process.platform} has no fence` };
   const launch = launchOf(f);
