@@ -353,7 +353,7 @@ export class SandboxWorkers {
     const before = readNote(p.path, session);
     try {
       this.note(p);
-      if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (this.strange(w) && w !== session && !this.notedRunning(p.path, w)) fs.rmSync(noteFile(p.path, w), { force: true });
+      if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
       writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
       this.unwritten.delete(id);
     } catch (e) {

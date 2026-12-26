@@ -165,8 +165,17 @@ test('w11563: a reinstall says which folders workers of a portal that is gone fr
   make('slot1', ['04aee803'], 'a');
   make('slot2', ['e3fcc507']);
   make('agent-work/agent1', ['04aee803', 'e3fcc507'], 'notes.md');
-  assert.deepEqual(strangersLeft(sandboxes, daemon), ['agent1 (worker e3fcc507)']);
-  assert.deepEqual(strangersLeft(path.join(root, 'none'), daemon), []);
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), [`${path.join(sandboxes, 'agent-work', 'agent1')} (worker e3fcc507)`]);
+  fs.writeFileSync(path.join(daemon, 'cleanup-facts.json'), JSON.stringify({ known: [], lastKnown: { portal: 'p', ids: ['04aee803', 'e3fcc507'] } }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), [], 'a daemon that was not welcomed since its restart still says whose they are');
+  fs.mkdirSync(path.join(root, 'ffu-sandboxes'));
+  const slots = path.join(root, 'ffu-sandboxes', 'slots.json');
+  fs.writeFileSync(slots, JSON.stringify({ slots: [{ id: 'slot1', holder: '04aee803' }, { id: 'slot2', holder: 'b27e1b00' }, { id: 'slot3' }] }));
+  assert.deepEqual(strangersLeft(root, sandboxes, daemon), ['ffu slot2 (worker b27e1b00)']);
+  fs.writeFileSync(slots, '{');
+  assert.match(strangersLeft(root, sandboxes, daemon).join(), /could not be read/);
+  fs.rmSync(slots);
+  assert.deepEqual(strangersLeft(root, path.join(root, 'none'), daemon), []);
 });
 
 test('w11563: the installer needs no npm package: it runs from a clone before any npm ci', () => {

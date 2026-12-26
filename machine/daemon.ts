@@ -4578,6 +4578,7 @@ export class Daemon {
       ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
       // w11545: only once the portal has said who it has; until then no worker is known, so none is judged finished.
       known: this.welcomed ? [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.portalKnows(id)) : [],
+      ...(this.lastKnown() ? { lastKnown: this.lastKnown() } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.sweepCtx()?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -4640,6 +4641,21 @@ export class Daemon {
     } finally {
       this.removeGoneRunning = false;
     }
+  }
+
+  private knownBefore?: { said?: CleanupFacts['lastKnown'] };
+
+  /** The workers this portal has, or, before its welcome, those it had when the facts were last written. */
+  private lastKnown(): CleanupFacts['lastKnown'] {
+    const portal = this.cfg.portalUrl;
+    if (this.welcomed) return { portal, ids: [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.portalKnows(id)) };
+    if (!this.knownBefore) {
+      this.knownBefore = {};
+      try {
+        this.knownBefore.said = (JSON.parse(fs.readFileSync(cleanupFactsFile(appDirOfConfig(this.cfg)), 'utf8')) as CleanupFacts).lastKnown;
+      } catch {}
+    }
+    return this.knownBefore.said?.portal === portal ? this.knownBefore.said : undefined;
   }
 
   private factsWriting: Promise<void> | undefined;

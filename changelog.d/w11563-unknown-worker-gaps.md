@@ -11,5 +11,5 @@
   stopping compile cache servers for a pause, or the slot line. A slot list that cannot be read no longer reads as "all slots free".
   The pool's own work on a sandbox (repair, reset, trimming its caches) waits until no unknown worker is there. `ff-leftovers` keeps an
   unknown worker's slot output and what lies in a kept sandbox. A reinstall or uninstall refuses while another portal's workers run
-  on the install, or while a sandbox or light folder still holds something of a worker this portal does not know, and names them
+  on the install, or while a sandbox, light folder or ffu slot still holds something of a worker this portal does not know, and names them
   (`--force` uninstalls anyway).

@@ -714,3 +714,30 @@ test('w11563: in an empty light folder the note of an unknown worker that starts
   assert.match(i.workersOf.ran('agent1', KNOWN, true) ?? '', /runs there/);
   assert.deepEqual(workersNoted(dir), [OTHER]);
 });
+
+test('w11563: a restarted daemon still says which workers its portal had, and forgets those of another portal', (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const facts = (portal: string) => fs.writeFileSync(path.join(root, 'daemon', 'cleanup-facts.json'), JSON.stringify({ known: [], lastKnown: { portal, ids: [KNOWN] } }));
+  const said = (welcomed: boolean) => {
+    const { i } = daemon(t, root, dir);
+    i.welcomed = welcomed;
+    return i.cleanupFacts();
+  };
+  facts('http://127.0.0.1:1');
+  assert.deepEqual([said(false).known, said(false).lastKnown?.ids], [[], [KNOWN]]);
+  facts('http://elsewhere');
+  assert.equal(said(false).lastKnown, undefined);
+  assert.deepEqual(said(true).lastKnown?.ids, [KNOWN]);
+});
+
+test('w11563: a start in an empty light folder nobody has a record of leaves no note that nobody has a record of it', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  const dir = path.join(root, 'sandboxes', 'agent-work', 'agent1');
+  fs.mkdirSync(dir, { recursive: true });
+  i.light.list = () => [{ id: 'agent1', path: dir }];
+  assert.equal(i.workersOf.ran('agent1', KNOWN, true), undefined);
+  assert.deepEqual(workersNoted(dir), [KNOWN]);
+});

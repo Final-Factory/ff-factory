@@ -20,6 +20,7 @@
 
 import type { ChildRecord } from '../../machine/childDaemons.ts';
 import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
+import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
 import { carrySettings, mediumClaudeDir, movesClaudeHome, SLOT_HOMES_CHILD, slotHomeMode, slotHomesIn, workerClaudeDir } from '../../server/claudeHome.ts';
 import { spawn, spawnSync } from 'node:child_process';
@@ -38,7 +39,7 @@ import { linuxControlScript, linuxReloadLines, parseUnitShow, systemdUnit, unitF
 import * as win from '../../server/machineDeployWin.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT, type SandboxPoolSettings } from '../../shared/types.ts';
 import { slotsPointer } from '../../machine/unitySlots.ts';
-import { FFU_SERVER_GROUP, ffuServerExes } from '../../machine/ffuSlots.ts';
+import { FFU_SERVER_GROUP, ffuServerExes, readSlotsOrNone } from '../../machine/ffuSlots.ts';
 import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
@@ -2087,26 +2088,37 @@ export function otherPortals(daemonDir: string): string[] {
   }
 }
 
-/** w11563: the sandboxes and light folders that hold something and were used by a worker this portal has no record of, its project gone from this computer or not. Exported for tests. */
-export function strangersLeft(sandboxes: string, daemonDir: string): string[] {
+/**
+ * w11563: the sandboxes, light folders and ffu slots that hold something of a worker this portal has no record of, its project gone from
+ * this computer or not. What cannot be read counts. Exported for tests.
+ */
+export function strangersLeft(root: string, sandboxes: string, daemonDir: string): string[] {
   let known: string[] = [];
   try {
-    known = (JSON.parse(fs.readFileSync(path.join(daemonDir, 'cleanup-facts.json'), 'utf8')) as { known?: string[] }).known ?? [];
+    const facts = JSON.parse(fs.readFileSync(path.join(daemonDir, 'cleanup-facts.json'), 'utf8')) as Pick<CleanupFacts, 'known' | 'lastKnown'>;
+    known = [...(facts.known ?? []), ...(facts.lastKnown?.ids ?? [])];
   } catch {}
   const mine = new Set([UNRECORDED, ...known].map((w) => w.toLowerCase()));
+  const strange = (w: string) => !mine.has(w.toLowerCase());
   const inside = (dir: string) => {
     try {
       return fs.readdirSync(dir);
-    } catch {
-      return [];
+    } catch (e) {
+      return ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') ? [] : undefined;
     }
   };
-  return [sandboxes, path.join(sandboxes, 'agent-work')].flatMap((dir) =>
-    inside(dir).flatMap((n) => {
-      const theirs = n.startsWith('.') || !inside(path.join(dir, n)).length ? [] : (workersNoted(path.join(dir, n)) ?? []).filter((w) => !mine.has(w.toLowerCase()));
-      return theirs.length ? [`${n} (worker ${theirs.join(', ')})`] : [];
+  const folders = [sandboxes, path.join(sandboxes, 'agent-work')].flatMap((dir) =>
+    (inside(dir) ?? []).flatMap((n) => {
+      const at = path.join(dir, n);
+      const theirs = n.startsWith('.') || inside(at)?.length === 0 ? [] : (workersNoted(at) ?? []).filter(strange);
+      return theirs.length ? [`${at} (worker ${theirs.join(', ')})`] : [];
     }),
   );
+  try {
+    return [...folders, ...readSlotsOrNone(root).slots.flatMap((s) => (s.holder && strange(s.holder) ? [`ffu ${s.id} (worker ${s.holder})`] : []))];
+  } catch (e) {
+    return [...folders, `the ffu slots (slots.json could not be read: ${(e as Error).message})`];
+  }
 }
 
 /** What stops a reinstall (nothing changes then), and whether the Library seed fits beside the new drive meanwhile. Exported for tests. */
@@ -2120,7 +2132,7 @@ export function reinstallProblems(i: { root: string; windows: boolean; elevated:
   if (!i.agents) problems.push('the portal could not be asked which agents run here: it must say none do');
   else if (i.agents.length) problems.push(`${i.agents.length} agent(s) run here: ${i.agents.map((a) => `${a.id}${a.sandbox ? ` in ${a.sandbox}` : ''}${a.midTurn ? ' (mid-turn)' : ''}`).join(', ')}; let them finish their turns`);
   if (i.others?.length) problems.push(`workers of another portal run on this install (${i.others.join(', ')}), and a reinstall would end them: take the project off this computer first`);
-  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them`);
+  if (i.strangers?.length) problems.push(`these folders were used by workers this portal does not know, and a reinstall would delete them: ${i.strangers.join('; ')}. Move what is worth keeping out of them, then empty them, or run ffu-slot release for a slot. If the workers are this portal's own, let the daemon connect once first; where it cannot, and nothing there is worth keeping, delete the folder's notes in .ff-workers beside it`);
   if (i.processes.length) problems.push(`${i.processes.length} process(es) use the install or its drive (Unity, a player, a build, the nightly lab?): ${i.processes.slice(0, 6).join('; ')}`);
   if (i.underDaemon) problems.push("this runs under the install's own daemon (an agent's shell or the daemon's update link), which the reinstall stops: run it over ssh or from a terminal");
   for (const l of i.leftover ?? []) problems.push(`${l} holds an earlier reinstall's old install, which never finished or went back: look at it (move it back or delete it) first`);
@@ -2141,7 +2153,7 @@ async function reinstallPrepare(o: InstallOptions, l: Layout): Promise<Reinstall
   const seedLib = oldDrive ? path.join(oldDrive.seed, 'Library') : path.join(l.seed, 'Library');
   const seedBytes = fs.existsSync(seedLib) ? bytesUnder(seedLib, SEED_REBUILT) : 0;
   const home = o.driveHome && path.resolve(o.driveHome) !== path.resolve(l.root) ? { path: path.resolve(o.driveHome), entries: fs.existsSync(o.driveHome) ? fs.readdirSync(o.driveHome) : [] } : undefined;
-  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.sandboxes, l.daemon), seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
+  const { problems, keepSeed } = reinstallProblems({ root: l.root, windows: isWin, elevated: elevated(), ...(old ? { manifest: old } : {}), ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes, freeBytes: await volumeFree(l.root), ...(home ? { home } : {}) });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -3986,7 +3998,7 @@ async function reinstallInPlace(l: Layout, m: Manifest, config: Record<string, u
   const procs = processesNaming(ps.stdout, [l.root], process.pid, isDaemon);
   const underDaemon = ancestorsRun(ps.stdout, process.pid, isDaemon);
   const risks = await sandboxRisks(l.sandboxes);
-  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.sandboxes, l.daemon), seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
+  const { problems } = reinstallProblems({ root: l.root, windows: false, elevated: false, manifest: m, ...(view ? { agents: view.agents } : {}), processes: procs, risks, others: otherPortals(l.daemon), strangers: strangersLeft(l.root, l.sandboxes, l.daemon), seedBytes: 0, freeBytes: 0, leftover: leftoverAside(l.root), underDaemon });
   if (problems.length) {
     say(`\nNot reinstalling: ${problems.length} problem(s); nothing was changed:`);
     for (const p of problems) say(`- ${p}`);
@@ -5376,7 +5388,7 @@ export async function uninstall(o: UninstallOptions): Promise<void> {
   const others = otherPortals(l.daemon);
   if (others.length) say(`
 Workers of another portal run on this install (${others.join(', ')}): they would be ended.`);
-  const strangers = strangersLeft(l.sandboxes, l.daemon);
+  const strangers = strangersLeft(l.root, l.sandboxes, l.daemon);
   if (strangers.length) say(`
 These folders were used by workers this portal does not know, and would be deleted: ${strangers.join('; ')}.`);
   if ((busy.length || risks.length || others.length || strangers.length) && !o.force) {
