@@ -229,13 +229,13 @@ test('a judge that fails reads the message again next pass; nothing is filed on 
   assert.equal(forThread(th).length, 1);
 });
 
-test('the coverage check files each unowned thread once for a reviewer, and lists none a request, a PR or an FFBox PR owns', async (t) => {
+test('the coverage check files each unowned crash, hang or desync thread once for a reviewer, and lists none a request, a PR or an FFBox PR owns', async (t) => {
   const { o, discord, watch, prs, convs, forThread, work } = setup(t);
   const owned = discord.thread(-3 * DAY, 'Owned by a request');
   const byPr = discord.thread(-2 * DAY, 'Fixed by a PR', 'x', { archived: true });
   const byFfbox = discord.thread(-DAY, 'FFBox has a PR', 'x', { channel: DEV_BUGS });
-  const swept = discord.thread(-DAY + 5, 'Only in a sweep window');
-  const unowned = discord.thread(-60, 'Upgrade Tools - Mining T2 missing', 'The Mining T2 upgrade is missing.');
+  const swept = discord.thread(-DAY + 5, 'Only in a sweep window', 'The whole game freezes when I open the map and I have to use task manager.');
+  const unowned = discord.thread(-60, 'Mining T2 upgrade', 'The game crashes when I buy the Mining T2 upgrade.');
   const outside = discord.thread(-20 * DAY, 'Old and quiet', 'x', { archived: true });
   // A person's request with the thread as its subject.
   const mine = o.fileIntake({ title: 'Ben: owned', brief: 'b', source: { kind: 'discord-request', untrusted: false, threadId: owned }, requestedBy: BEN, person: true, approved: true, triage: { class: 'person', reason: 'x' }, autoApprove: { enabled: false, maxPerDay: 0 }, kinds: ['discord-request'], lookbackDays: 14 }).item!;
@@ -270,6 +270,43 @@ test('the coverage check files each unowned thread once for a reviewer, and list
   assert.equal(f.length, 1);
   assert.equal(f[0].approval?.state, 'approved');
   assert.equal((f[0].approval?.by as Requester).userId, 'ben');
+});
+
+test('w11574: the coverage check files a crash, a hang and a desync; every other bug is left for lothsahn, read once, until an owner confirms it', async (t) => {
+  const { discord, watch, forThread, work, lines, cfg } = setup(t);
+  const stops = [
+    discord.thread(-60, 'Docking', 'The game crashes to desktop every time I dock.'),
+    discord.thread(-59, 'Game freezes when loading', 'It never recovers, I had to force close it.'),
+    discord.thread(-58, 'Co-op trouble', 'We desynced twice tonight.'),
+  ];
+  const left = [
+    discord.thread(-57, 'Upgrade Tools - Mining T2 missing', 'The Mining T2 upgrade is missing on 0.50.0.69 and the button stopped working.'),
+    discord.thread(-56, 'Freezes on autosave', 'The game freezes for two seconds at every autosave, a stutter.'),
+    discord.thread(-55, 'Something is odd', 'My station acts weird after a while.'),
+  ];
+  await watch.sweep({ coverage: true });
+  for (const th of stops) assert.deepEqual(forThread(th).map((w) => [w.approval?.state, w.triage?.class]), [['pending', 'needs-human']]);
+  for (const th of left) assert.equal(forThread(th).length, 0);
+  assert.equal(work().length, 3, 'no request, so no card, for the others');
+  assert.ok(lines.some((l) => /6 unowned, 3 filed, 3 left for lothsahn/.test(l)));
+  for (const th of left) assert.ok(lines.some((l) => l.includes(th) && l.includes('left for lothsahn')), th);
+
+  // The next pass still lists them, filing nothing.
+  await watch.sweep({ coverage: true });
+  assert.equal(work().length, 3);
+  assert.deepEqual(watch.summary().coverage!.unowned.map((u) => [u.threadId, u.left]).sort(), left.map((th) => [th, true]).sort());
+
+  // An owner's confirming reply still files one, approved.
+  discord.say(left[0], BEN_ID, 'Will fix', -1);
+  await watch.sweep({ coverage: false });
+  assert.deepEqual(forThread(left[0]).map((w) => w.approval?.state), ['approved']);
+
+  // The off switch: a new crash thread is only listed.
+  cfg.intake!.bugThreads = { ...cfg.intake!.bugThreads, coverage: { file: false } };
+  const crash = discord.thread(-10, 'Crash when saving', 'The game crashes when I save.');
+  await watch.sweep({ coverage: true });
+  assert.equal(forThread(crash).length, 0);
+  assert.ok(watch.summary().coverage!.unowned.some((u) => u.threadId === crash));
 });
 
 test("w2844: an owner's \"Will fix\" on a thread a finished sweep only triaged files it; a sweep's merged Discord line still owns its thread", async (t) => {

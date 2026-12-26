@@ -6370,7 +6370,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // ffintake builds every crash or hang diagnosis's title from its kind, version and platform alone ("Crash report
       // (1.0.0.9, WindowsPlayer)"), so for the crash-fix policy a similar title says nothing: only a shared key (the same
       // report, PR or branch) holds it (w1827); crashPeers puts the look-alikes' findings before the dispatcher instead.
-      if (w.triage?.class === 'ffbox-crash' && titleOnly(o)) return false;
+      // A crash Max passed on from a thread (w11574) has a title in words, which does say something.
+      if (w.triage?.class === 'ffbox-crash' && !w.source?.threadId && titleOnly(o)) return false;
       if (o.kind === 'work') {
         const other = this.store.work.get(o.ref);
         const live = other?.status === 'merged' && other.mergedInto ? this.store.work.get(other.mergedInto) : other;
@@ -11762,6 +11763,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const inFlight = this.blockingOverlaps(w)[0];
     // Lothsahn's rule (2026-09-29): what is not an obvious bug, nor a reviewer's own request, waits for a reviewer.
+    // An ordinary bug's rule comes with allowed: false (intakeRules.ts stopsOnly, w11574).
     const why = f.approved
       ? undefined
       : f.triage.class === 'needs-human'

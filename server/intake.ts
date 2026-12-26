@@ -19,7 +19,7 @@ import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
-import { escalationBrief, escalationSource, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
+import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
 import { GAME_REPOS, handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
@@ -52,6 +52,7 @@ import {
   ffboxDesyncSignal,
   ffboxCrashSignal,
   crashTriage,
+  stopsOnly,
   triageOf,
   cleanLine,
   ffboxReviewFrom,
@@ -465,15 +466,16 @@ export class IntakeManager {
   /** A bug report into the ledger, for the system payer. */
   fileBug(r: BugReport): IntakeEntry['action'] {
     const s = this.settings;
+    const triage = classifyBug(r);
     const items = () => this.d.store.work.values();
     const now = this.now();
     const res = this.d.orchestrators.fileIntake({
       title: bugTitle(r),
       brief: bugBrief(r),
       source: bugSource(r),
-      triage: classifyBug(r),
+      triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: { ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs },
+      autoApprove: stopsOnly({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, triage, r),
       kinds: DISCORD_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(items(), DISCORD_KINDS, s.discord.dailyCap, now) ?? reporterProblem(items(), r.reporterKey, s.discord.perReporterPerDay, now),
@@ -538,11 +540,13 @@ export class IntakeManager {
     const route =
       this.desyncRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }) ??
       this.crashRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
+    const words = { title: c.title, text: '' };
+    const triage = route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, words);
     const res = this.d.orchestrators.fileIntake({
       ...draft,
-      triage: route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, { title: c.title, text: '' }),
+      triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? s.autoApprove,
+      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -602,10 +606,10 @@ export class IntakeManager {
    * most intake.ffbox.desync.maxPerDay a day; the daily caps and the duplicate checks still apply. Undefined when it is
    * not one, or the policy is switched off (then the usual triage applies).
    */
-  private desyncRoute(x: Parameters<typeof ffboxDesyncSignal>[0]) {
+  private desyncRoute(x: Parameters<typeof ffboxDesyncSignal>[0], unsolved?: Parameters<typeof desyncTriage>[1]) {
     const d = this.settings.ffbox.desync;
     const why = d.enabled ? ffboxDesyncSignal(x) : undefined;
-    return why ? { triage: desyncTriage(why), autoApprove: { enabled: true, maxPerDay: d.maxPerDay } } : undefined;
+    return why ? { triage: desyncTriage(why, unsolved), autoApprove: { enabled: true, maxPerDay: d.maxPerDay } } : undefined;
   }
 
   /**
@@ -654,16 +658,19 @@ export class IntakeManager {
     // A desync diagnosis's branch or escalation goes under the desync PR policy (w358); an operator's dev work stays theirs.
     // A crash or hang's (w1827) by its board key only: a request's title is never ffintake's.
     const route = m.kind === 'dev' ? undefined : (this.desyncRoute({ key: m.key, title: m.title, opener: m.opener }) ?? this.crashRoute({ key: m.key }, { pr: m.pr, branch: m.branch, verdict: m.verdict }));
+    // An escalation is work FFBox cannot do (a GPU, the rig): a developer decides it. Anything else from a player is
+    // their bug report, triaged by its words (w299).
+    const words = { title: m.title, text: m.brief };
+    const triage = route?.triage ?? triageOf(source, operator ? 'operator' : m.opener, m.kind === 'escalate' ? undefined : words);
     const res = this.d.orchestrators.fileIntake({
       title,
       brief,
       source,
-      // An escalation is work FFBox cannot do (a GPU, the rig): a developer decides it. Anything else from a player is
-      // their bug report, triaged by its words (w299).
-      triage: route?.triage ?? triageOf(source, operator ? 'operator' : m.opener, m.kind === 'escalate' ? undefined : { title: m.title, text: m.brief }),
+      triage,
       requestedBy: operator ?? this.d.identity.systemPayer(),
-      ...(operator ? { person: true } : {}),
-      autoApprove: route?.autoApprove ?? s.autoApprove,
+      // An operator's request is the approval, whatever autoApprove says (w11574): "or when an operator tells you to".
+      ...(operator ? { person: true, approved: true, approvedBy: operator } : {}),
+      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -790,12 +797,11 @@ export class IntakeManager {
     }
     const source = diagnosisSource(d);
     // A desync with a fix pushed or a root cause found is a desync PR (w358); every crash or hang goes under the
-    // crash-fix policy (w1827), a cause or not, NOT-A-BUG included; anything else is a player's report (w299).
+    // crash-fix policy (w1827), a cause or not, NOT-A-BUG included. A desync with neither is investigated under the
+    // desync policy's cap (w11574). With a policy switched off, it is a player's report (w299).
     const route =
       d.report.kind === 'desync'
-        ? d.pr || d.rootCause === 'found'
-          ? this.desyncRoute({ key: source.key, title: d.title, opener: 'system', source: 'intake', agentClass: 'ffdiagnose' })
-          : undefined
+        ? this.desyncRoute({ key: source.key, title: d.title, opener: 'system', source: 'intake', agentClass: 'ffdiagnose' }, d.pr || d.rootCause === 'found' ? undefined : { verdict: d.verdict })
         : this.crashRoute({ reportKind: d.report.kind }, { pr: d.pr?.number, branch: d.pr?.branch, rootCause: d.rootCause, verdict: d.verdict });
     const res = o.fileIntake({
       title,
@@ -914,7 +920,10 @@ export class IntakeManager {
       return { status: 'done', workId: match.id, version: match.version ?? null };
     }
     const source = escalationSource(e);
-    const triage = escalationTriage(e);
+    // A crash, a hang or a desync goes ahead under its policy's own daily cap (w11574); every other bug waits for a reviewer.
+    const stop = escalationStop(e);
+    const policy = stop && s.ffbox[stop.policy].enabled ? stop : undefined;
+    const triage = policy?.triage ?? escalationTriage(e);
     const now = this.now();
     const res = this.d.orchestrators.fileIntake({
       title,
@@ -922,7 +931,7 @@ export class IntakeManager {
       source,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: s.ffbox.autoApprove,
+      autoApprove: policy ? { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } : stopsOnly(s.ffbox.autoApprove, triage, { title: e.title, text: e.report ?? '' }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -933,7 +942,7 @@ export class IntakeManager {
     const w = res.mergedInto ? this.d.store.work.get(res.mergedInto) : res.item;
     if (!w) return { status: 'skipped', why: 'not filed' };
     if (res.repeat || res.mergedInto) return { status: 'in_flight', workId: w.id };
-    return { status: 'filed', workId: w.id, triage: triage.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: w.approval?.state === 'pending' ? 'pending' : 'approved' };
+    return { status: 'filed', workId: w.id, triage: policy || triage.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: w.approval?.state === 'pending' ? 'pending' : 'approved' };
   }
 
   /** FFBox asks the ledger before it works a report; undefined while the check is off. */

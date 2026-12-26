@@ -10,8 +10,10 @@
 //   pending request on the thread is approved in the owner's name instead.
 // - The coverage check, every `coverage.everyMinutes`: every thread created or active in the last `windowDays` that no
 //   request names (its source, a merged thread, its subjects or listed scope; a broad window does not own a thread), no
-//   game-repo PR names in a `Discord:` line (open or merged), and no FFBox conversation's PR answers, is filed through the
-//   intake for a reviewer: one request per thread, waiting on a person's approve or decline.
+//   game-repo PR names in a `Discord:` line (open or merged), and no FFBox conversation's PR answers, is listed in the
+//   log. One whose report says the game crashed, hung or desynced (intakeRules.ts gameStop) is filed through the intake
+//   for a reviewer, one request per thread. Every other one is left for lothsahn, who reads them by hand (lothsahn,
+//   2026-12-26, w11574: "don't auto process bug reports. I review those manually"): no request, no card.
 import fs from 'node:fs';
 import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
@@ -20,7 +22,7 @@ import type { Store } from './store.ts';
 import type { Identity } from './identity.ts';
 import { deliveredThread, type Orchestrators } from './orchestrators.ts';
 import { threadsOf, discordThreadsIn } from './mergedIntake.ts';
-import { bugBrief, bugSource, bugTitle, classifyBug, cleanBlock, intakeSettings, parseBugThread, quoteUntrusted, type DiscordMessage } from './intakeRules.ts';
+import { bugBrief, bugSource, bugTitle, cleanBlock, gameStop, intakeSettings, parseBugThread, quoteUntrusted, type DiscordMessage } from './intakeRules.ts';
 import { isOpen, textKeys } from './work.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { fileWrites } from './writeLane.ts';
@@ -296,6 +298,8 @@ export interface ThreadRow {
   lastAt: string;
   owner?: string;
   filed?: string;
+  /** Its report says no crash, hang or desync: left for lothsahn to read (w11574). */
+  left?: boolean;
 }
 
 export interface CoverageResult {
@@ -323,6 +327,8 @@ interface Persisted {
   cursors: Record<string, string>;
   /** Threads the coverage check filed, with the request and when: never filed twice. */
   covFiled: Record<string, { workId: string; at: number }>;
+  /** Threads read and left for lothsahn, with the title read: not read again each pass (FFBox's reads are counted). */
+  covLeft: Record<string, string>;
   acks: AckEntry[];
   coverage?: CoverageResult;
   coverageAt?: number;
@@ -384,9 +390,9 @@ export class BugThreadWatch {
     try {
       const d = readJsonDurable<Partial<Persisted>>(this.file, { check: checkObject });
       if (!d) throw new Error('none yet');
-      return { cursors: d.cursors ?? {}, covFiled: d.covFiled ?? {}, acks: Array.isArray(d.acks) ? d.acks : [], coverage: d.coverage, coverageAt: d.coverageAt, polledAt: d.polledAt, error: d.error };
+      return { cursors: d.cursors ?? {}, covFiled: d.covFiled ?? {}, covLeft: d.covLeft ?? {}, acks: Array.isArray(d.acks) ? d.acks : [], coverage: d.coverage, coverageAt: d.coverageAt, polledAt: d.polledAt, error: d.error };
     } catch {
-      return { cursors: {}, covFiled: {}, acks: [] };
+      return { cursors: {}, covFiled: {}, covLeft: {}, acks: [] };
     }
   }
 
@@ -625,38 +631,54 @@ export class BugThreadWatch {
     if (prs && s.coverage.file) {
       const now = this.now();
       let today = Object.values(this.data.covFiled).filter((f) => now - f.at < DAY_MS).length;
+      let spent = false;
       for (const row of unowned) {
         if (this.data.covFiled[row.threadId]) continue;
-        if (today >= s.coverage.perDay) {
-          notes.push(`the coverage check's cap: ${s.coverage.perDay} a day (intake.bugThreads.coverage.perDay); the rest next pass`);
-          break;
+        if (this.data.covLeft[row.threadId] === row.title) {
+          row.left = true;
+          continue;
         }
+        if (spent) continue;
         const t = threads.find((x) => x.id === row.threadId)!;
         let starter: DiscordMessage | undefined;
+        let read = true;
         try {
           starter = (await dc.message(t.id, t.id)) as DiscordMessage;
         } catch (e) {
           if (e instanceof QueryBudgetSpent) {
-            notes.push(`${(e as Error).message}: the other unowned threads are filed next pass`);
-            break;
+            notes.push(`${(e as Error).message}: the other unowned threads are read next pass`);
+            spent = true;
+            continue;
           }
           // the title still makes a report
+          read = false;
         }
         const r = parseBugThread(t, starter, { guildId: dc.guildId, channel: `#${t.channel.replace(/_/g, '-')}` });
-        const rules = classifyBug(r);
+        const stop = gameStop(r);
+        if (!stop) {
+          row.left = true;
+          if (read) this.data.covLeft[row.threadId] = row.title;
+          continue;
+        }
+        if (today >= s.coverage.perDay) {
+          notes.push(`the coverage check's cap: ${s.coverage.perDay} a day (intake.bugThreads.coverage.perDay); the rest next pass`);
+          spent = true;
+          continue;
+        }
         const res = this.d.orchestrators.fileIntake({
           title: bugTitle(r),
           brief: coverageBrief(r, row),
           source: bugSource(r),
           requestedBy: this.d.identity.systemPayer(),
-          triage: { class: 'needs-human', reason: `no request, PR or FFBox fix owns this thread (the coverage check, w1783); the rules read it as ${rules.class === 'obvious-bug' ? 'an obvious bug' : rules.reason}: approve it to have it fixed, or decline it with why` },
+          triage: { class: 'needs-human', reason: `no request, PR or FFBox fix owns this thread (the coverage check, w1783); its report says ${stop}: approve it to have it fixed, or decline it with why` },
           autoApprove: { enabled: false, maxPerDay: 0 },
           kinds: DISCORD_KINDS,
           lookbackDays: intakeSettings(this.d.cfg).lookbackDays,
         });
         if (res.skipped) {
           notes.push(`not filed: ${res.skipped}`);
-          break;
+          spent = true;
+          continue;
         }
         const id = res.mergedInto ?? res.item?.id;
         if (id) {
@@ -668,12 +690,12 @@ export class BugThreadWatch {
     }
     // Filed threads drop out of the record once they leave the window (a thread back in it is checked afresh).
     const live = new Set(threads.map((t) => t.id));
-    for (const id of Object.keys(this.data.covFiled)) if (!live.has(id)) delete this.data.covFiled[id];
+    for (const kept of [this.data.covFiled, this.data.covLeft]) for (const id of Object.keys(kept)) if (!live.has(id)) delete kept[id];
     const result: CoverageResult = { at: new Date(this.now()).toISOString(), since: new Date(since).toISOString(), threads: rows.length, owned: rows.length - unowned.length, unowned, notes };
     this.data.coverage = result;
     this.data.coverageAt = this.now();
-    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned${notes.length ? ` (${notes.join('; ')})` : ''}`);
-    for (const u of unowned) this.log(`bug threads: unowned: ${u.channel} ${u.threadId} "${u.title}" (opened ${u.createdAt.slice(0, 10)}, last ${u.lastAt.slice(0, 16)}Z)${u.filed ? `: filed as ${u.filed}` : ''}`);
+    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned, ${unowned.filter((u) => u.filed).length} filed, ${unowned.filter((u) => u.left).length} left for lothsahn${notes.length ? ` (${notes.join('; ')})` : ''}`);
+    for (const u of unowned) this.log(`bug threads: unowned: ${u.channel} ${u.threadId} "${u.title}" (opened ${u.createdAt.slice(0, 10)}, last ${u.lastAt.slice(0, 16)}Z)${u.filed ? `: filed as ${u.filed}` : u.left ? ': no crash, hang or desync in its report, left for lothsahn' : ''}`);
     return result;
   }
 
