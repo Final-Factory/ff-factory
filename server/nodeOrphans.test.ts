@@ -8,7 +8,7 @@ import test from 'node:test';
 import { LeftoverReaper, envFrom, localReaders, macEnvLine, personEnv, readEnvs, winEnvScript, realInspect, slotContext, slotProcList, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
 import { above, hostWatchTestKind, isAgentNodeCmd, macCiMarks, nodeOrphanMode, readCiMarks, scopeSession, testAgentHostOwner, withOwner, withoutDaemonNode, type NodeOrphanMode } from '../machine/nodeOrphans.ts';
 import { scopeUnit } from '../machine/linuxScope.ts';
-import type { Proc, UnityPlatform } from '../machine/unity.ts';
+import { realDeps, type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
 import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
 
@@ -646,6 +646,190 @@ test('w11174: real processes: a planted orphan and its child are ended, one with
       }
     }
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11355: real Windows processes: FF_TEST_OWNER orphan with child and FF_SESSION_ID orphan are ended; CI, live and unreadable stay', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11355-win-')));
+  const daemonNode = path.join(root, 'daemon', 'node-v24.0.0', 'node.exe');
+  const agentNode = path.join(root, 'tools', 'node', 'node.exe');
+  const placeNode = (dst: string) => {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    try {
+      fs.linkSync(process.execPath, dst);
+    } catch {
+      fs.copyFileSync(process.execPath, dst);
+    }
+  };
+  placeNode(daemonNode);
+  placeNode(agentNode);
+
+  // Clean environment (no inherited GITHUB_ACTIONS / RUNNER_TRACKING_ID from CI) with the Windows keys node.exe needs.
+  const baseEnv: NodeJS.ProcessEnv = {
+    SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
+    COMSPEC: process.env.COMSPEC ?? 'C:\\Windows\\System32\\cmd.exe',
+    PATH: process.env.PATH ?? '',
+    TEMP: root,
+    TMP: root,
+    USERPROFILE: root,
+  };
+  const ownerVal = testOwner({ FF_SESSION_ID: 'gone1', FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: root, FF_DAEMON_SCOPE: 'hub' })!;
+  const spawnNode = (exe: string, code: string, extraEnv: NodeJS.ProcessEnv) =>
+    spawn(exe, ['-e', code], { env: { ...baseEnv, ...extraEnv }, stdio: ['ignore', 'pipe', 'ignore'] });
+  const readyLine = (p: ReturnType<typeof spawn>) =>
+    new Promise<string>((resolve, reject) => {
+      let buf = '';
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) {
+          p.stdout!.off('data', onData);
+          resolve(buf.slice(0, nl).trim());
+        }
+      };
+      p.stdout!.on('data', onData);
+      p.once('error', reject);
+      p.once('exit', (code) => reject(new Error(`planted process exited early (${code})`)));
+    });
+
+  // 1. Closed-worker FF_TEST_OWNER orphan (under <root>\tools\node\node.exe) with a child process -> both ended.
+  const ownerParent = spawnNode(
+    agentNode,
+    "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => 0, 180000)'], { stdio: 'ignore' }); console.log(c.pid); setTimeout(() => 0, 180000);",
+    { FF_TEST_OWNER: ownerVal },
+  );
+  // 2. Closed-worker FF_SESSION_ID orphan (under <root>\daemon\node-v24.0.0\node.exe) -> ended.
+  const sessionOrphan = spawnNode(daemonNode, 'console.log(process.pid); setTimeout(() => 0, 180000);', {
+    FF_SESSION_ID: 'gone2',
+    FF_MACHINE_ID: 'biscuit',
+    FF_WORKER_ROOT: root,
+    FF_DAEMON_SCOPE: 'hub',
+  });
+  // 3. CI-marked process (GITHUB_ACTIONS=true) -> kept.
+  const ciMarked = spawnNode(daemonNode, 'console.log(process.pid); setTimeout(() => 0, 180000);', {
+    FF_SESSION_ID: 'gone3',
+    FF_MACHINE_ID: 'biscuit',
+    FF_WORKER_ROOT: root,
+    FF_DAEMON_SCOPE: 'hub',
+    GITHUB_ACTIONS: 'true',
+  });
+  // 4. Live worker's process -> kept.
+  const liveWorker = spawnNode(daemonNode, 'console.log(process.pid); setTimeout(() => 0, 180000);', {
+    FF_SESSION_ID: 'live1',
+    FF_MACHINE_ID: 'biscuit',
+    FF_WORKER_ROOT: root,
+    FF_DAEMON_SCOPE: 'hub',
+  });
+  // 5. Closed-worker process whose environment cannot be read -> kept.
+  const unreadable = spawnNode(daemonNode, 'console.log(process.pid); setTimeout(() => 0, 180000);', {
+    FF_SESSION_ID: 'gone4',
+    FF_MACHINE_ID: 'biscuit',
+    FF_WORKER_ROOT: root,
+    FF_DAEMON_SCOPE: 'hub',
+  });
+
+  const owned = new Set<number>();
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const ownerChildPid = Number(await readyLine(ownerParent));
+    await Promise.all([readyLine(sessionOrphan), readyLine(ciMarked), readyLine(liveWorker), readyLine(unreadable)]);
+    const ownerParentPid = ownerParent.pid!;
+    const sessionOrphanPid = sessionOrphan.pid!;
+    const ciMarkedPid = ciMarked.pid!;
+    const liveWorkerPid = liveWorker.pid!;
+    const unreadablePid = unreadable.pid!;
+    for (const pid of [ownerParentPid, ownerChildPid, sessionOrphanPid, ciMarkedPid, liveWorkerPid, unreadablePid]) {
+      assert.ok(Number.isInteger(pid) && pid > 0, `invalid pid: ${pid}`);
+      owned.add(pid);
+    }
+
+    // Confirm real Windows PEB read sees FF_TEST_OWNER only when owner: true is requested (ordinary sweep ignores it).
+    assert.equal((await readEnvs('win32', [ownerParentPid, ownerChildPid])).size, 0, 'ordinary readEnvs ignores FF_TEST_OWNER');
+    const ownerRead = await readEnvs('win32', [ownerParentPid, ownerChildPid], { owner: true });
+    assert.equal(ownerRead.get(ownerParentPid)?.session, 'gone1', 'strict readEnvs reads FF_TEST_OWNER on parent');
+    assert.equal(ownerRead.get(ownerParentPid)?.by, 'test');
+    assert.equal(ownerRead.get(ownerChildPid)?.session, 'gone1', 'strict readEnvs reads FF_TEST_OWNER on child');
+
+    const m = machine({ ...WIN, root, node: `"${daemonNode}"` }, [], { mode: 'end', live: ['live1'], scope: 'hub', root });
+    // Scope the process list strictly to processes this test spawned so nothing else on the host can ever be seen or touched.
+    const list = async () => (await localReaders('win32').procs()).filter((p) => owned.has(p.pid));
+    const winKill = realDeps('win32').kill;
+    const signalled: string[] = [];
+    const strictRead = (pids: number[], unread: Set<number>) => {
+      if (pids.includes(unreadablePid)) unread.add(unreadablePid);
+      const readable = pids.filter((p) => p !== unreadablePid);
+      return readable.length ? readEnvs('win32', readable, { unread, owner: true }) : Promise.resolve(new Map<number, ProcEnv>());
+    };
+    const ciRead = (pids: number[]) =>
+      readCiMarks('win32', pids, (want, unread) => {
+        if (want.includes(unreadablePid)) unread.add(unreadablePid);
+        const readable = want.filter((p) => p !== unreadablePid);
+        return readable.length ? readEnvs('win32', readable, { ci: true, unread }) : Promise.resolve(new Map<number, ProcEnv>());
+      });
+    m.st.now = Date.now();
+    Object.assign((m.reaper as unknown as { d: LeftoverDeps }).d, {
+      procs: list,
+      freshProcs: list,
+      envOf: (pids: number[]) => readEnvs('win32', pids),
+      strictEnvOf: strictRead,
+      inspect: (pids: number[]) => realInspect('win32')(pids),
+      ciMarks: ciRead,
+      kill: async (pid: number, sig: 'SIGTERM' | 'SIGKILL') => {
+        // Hard guard: this test must NEVER signal any process it did not spawn.
+        assert.ok(owned.has(pid), `refusing to signal non-test pid ${pid}`);
+        signalled.push(`${sig} ${pid}`);
+        return winKill(pid, sig);
+      },
+      sleep: () => new Promise((r) => setTimeout(r, 300)),
+    } satisfies Partial<LeftoverDeps>);
+
+    // Advance by 3 min per look (< LOOK_GAP_MS = 5 min) so 4 looks pass LOOKS (2), CLOSED_GRACE_MS (2 min), and BUSY_HOLD_MS (5 min).
+    for (let i = 0; i < 4; i++) {
+      m.st.now += 3 * MIN;
+      await m.reaper.look();
+    }
+
+    const logs = m.st.logs.join('\n');
+    // Ended: FF_TEST_OWNER child before parent, plus FF_SESSION_ID daemon-node orphan.
+    assert.equal(alive(ownerChildPid), false, `FF_TEST_OWNER child ${ownerChildPid} should be ended\n${logs}`);
+    assert.equal(alive(ownerParentPid), false, `FF_TEST_OWNER parent ${ownerParentPid} should be ended\n${logs}`);
+    assert.equal(alive(sessionOrphanPid), false, `FF_SESSION_ID orphan ${sessionOrphanPid} should be ended\n${logs}`);
+    const childIdx = signalled.findIndex((s) => s.endsWith(` ${ownerChildPid}`));
+    const parentIdx = signalled.findIndex((s) => s.endsWith(` ${ownerParentPid}`));
+    assert.ok(childIdx >= 0 && parentIdx >= 0 && childIdx < parentIdx, `expected child before parent: ${signalled.join(', ')}\n${logs}`);
+
+    // Kept: CI-marked, live worker, and unreadable environment.
+    assert.equal(alive(ciMarkedPid), true, `CI-marked ${ciMarkedPid} should stay alive\n${logs}`);
+    assert.equal(alive(liveWorkerPid), true, `live worker ${liveWorkerPid} should stay alive\n${logs}`);
+    assert.equal(alive(unreadablePid), true, `unreadable ${unreadablePid} should stay alive\n${logs}`);
+    for (const kept of [ciMarkedPid, liveWorkerPid, unreadablePid]) {
+      assert.ok(!signalled.some((s) => s.endsWith(` ${kept}`)), `kept pid ${kept} must never be signalled: ${signalled.join(', ')}\n${logs}`);
+    }
+    assert.ok(m.st.logs.some((x) => x.includes(`kept pid ${ciMarkedPid} `) && x.includes("CI runner's or job's")), `expected CI kept log\n${logs}`);
+    assert.ok(m.st.logs.some((x) => x.includes(`kept pid ${unreadablePid} `) && x.includes('cannot be read')), `expected unreadable kept log\n${logs}`);
+  } finally {
+    for (const pid of owned) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ended already
+      }
+    }
+    for (let i = 0; i < 5; i++) {
+      try {
+        fs.rmSync(root, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
   }
 });
 
