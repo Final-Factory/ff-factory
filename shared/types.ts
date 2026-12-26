@@ -373,7 +373,7 @@ export interface SessionInfo {
    * as Needs you. Kept by the portal, never by the daemon; gone with its next message (a new turn: it declares again if
    * it still waits). `request` limits it to one request when the worker serves several.
    */
-  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string };
+  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string; /** w11569: its card is checked by the project's orchestrator before anyone sees it. */ review?: 'pending' };
   /**
    * A person's own orchestrator (w1868): its ask_person questions still open, each a card on its person's Waiting on input
    * tab with one-click answers (lothsahn: "make sure that all pending questions that you have show up on the intake portal so
@@ -2933,7 +2933,9 @@ export interface WorkItem {
   relatedIds?: string[];
   /** Its people's update_work notes, oldest first (w496: every worker started for it gets them with the brief). */
   /** `for`: w4238, an owner's answer given for the other owners it waited on (w3606); it settles their wait as their own would. */
-  notes?: { at: string; by: string; text: string; for?: string[] }[];
+  /** `own: false`: w11569, added outside that person's own turn (their orchestrator's words): it answers no open question. */
+  /** `verbatim`: w11569, the parts of the note that are that person's very words, found in their messages when it was written. */
+  notes?: { at: string; by: string; text: string; for?: string[]; own?: boolean; verbatim?: string[] }[];
   /** What overlaps are matched on: "spec:098", "pr:412", "branch:098-belts", "session:ab12cd34". */
   keys: string[];
   /**
@@ -3093,6 +3095,12 @@ export interface WorkItem {
    * full with its context, so the page shows it whole and the message goes once per question (server/needsYou.ts).
    */
   needsYou?: WorkNeedsYou;
+  /** w11569: open questions of other workers of this request that the one card slot above has no room for, oldest first. */
+  needsYouMore?: WorkNeedsYou[];
+  /** w11569: the orchestrator's review of this request's newest card (server/cardReview.ts), held or done. */
+  cardReview?: WorkCardReview;
+  /** w11569: the finished reviews, newest last (at most CARD_REVIEWS_KEPT): the round limit, the "answered for you" list and the counts. */
+  cardReviews?: WorkCardReview[];
   /**
    * w2870: the step only an orchestrator can take that a worker of it ended its turn waiting for (its still-open line: "the
    * orchestrator runs the live ffbox_activity demo …"), sent once to its requester's orchestrator as `[orchestrator step]`.
@@ -3500,6 +3508,60 @@ export interface WorkHandedUp {
   droppedItems?: { n: number; at: string; by: string; why: string }[];
 }
 
+/** What became of a card's review (w11569, server/cardReview.ts). */
+export type CardReviewState =
+  /** Waiting for the reviewer. */
+  | 'held'
+  /** Shown to its person as it was, or with corrected wording. */
+  | 'passed'
+  | 'corrected'
+  /** Sent back to who asked, with what is wrong. */
+  | 'returned'
+  /** Answered by the orchestrator, under its person's standing delegation. */
+  | 'answered'
+  /** Closed with a reason: it no longer needs anyone. */
+  | 'moot'
+  /** Shown to its person as "not reviewed": no review came in time, or none could. */
+  | 'timed-out'
+  /** It ended before the review did (a newer card, an answer elsewhere, the request closed). */
+  | 'overtaken'
+  /** An answer or a close its person took back: the question is open again. */
+  | 'undone';
+
+/** One card's review by its project's orchestrator (w11569). Kept on the request, so a restart keeps it. */
+export interface WorkCardReview {
+  /** The card: a needsYou key, `flag:<at>` or `approval:<at>`. */
+  key: string;
+  kind: 'needsYou' | 'flag' | 'approval';
+  /** "log": the card was shown as before, and the outcome is only recorded. */
+  mode: 'on' | 'log';
+  state: CardReviewState;
+  /** When the card was raised, when its review was sent, when it goes on unreviewed, and when it ended (ISO). */
+  at: string;
+  sentAt?: string;
+  due: string;
+  doneAt?: string;
+  urgent?: boolean;
+  /** The person whose orchestrator reviews it. */
+  reviewer: Requester;
+  /** The people the card asks. */
+  to: Requester[];
+  /** The worker that asked. */
+  worker?: string;
+  question: string;
+  /** A flag's or an approval's message, delivered when the review passes it. */
+  message?: string;
+  /** The reviewer's one-line reason, or why it went on without a review. */
+  reason?: string;
+  answer?: string;
+  /** What an answer rests on: the person's own earlier words, checked facts, or a safe and undoable step already asked for. */
+  basis?: 'their_words' | 'facts' | 'safe_undoable';
+  /** With their_words: the person's words it rests on. */
+  quote?: string;
+  /** The card as it was, for undo. */
+  card?: WorkNeedsYou;
+}
+
 /** One pull request linked to a request: where it is, and what it did. */
 /** A wait on a person that reached their orchestrators as `[needs you]` (w1378, server/needsYou.ts). */
 export interface WorkNeedsYou {
@@ -3508,6 +3570,16 @@ export interface WorkNeedsYou {
   kind: 'question' | 'declared' | 'report';
   /** The question in full: the dispatcher's words, or the worker's "what" and its report's line. */
   question: string;
+  /** w11569: the question as it was asked, once its project's orchestrator reworded it: its person and who asked see both. */
+  asWritten?: string;
+  /** w11569: what its project's orchestrator adds under a question only a person decides, whose own words it may not change. */
+  added?: string;
+  /** w11569: its person had this same question before it was asked again: it is not reviewed a second time. */
+  shown?: boolean;
+  /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
+  since?: string;
+  /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
+  stillAsked?: string;
   /** Who it waits on, as the page and the message name them. */
   who: string[];
   /** The people whose orchestrators were sent it (user ids). */
@@ -3539,12 +3611,21 @@ export interface WorkNeedsYou {
   after?: string;
   /** Sent in the one-off digest of waits already open when w1378 shipped, or after a restart. */
   digest?: boolean;
+  /** w11569: its project's orchestrator is reviewing it: no person is shown it yet (also on the requests that share it). */
+  held?: boolean;
+  /** w11569: why its person sees it without a review. */
+  notReviewed?: string;
+  /**
+   * w11569 (lothsahn: "If the card truly needs human input, leave it open even if an operator is slow to answer"): it stays
+   * open until it is answered, withdrawn with a reason, replaced by the same worker's newer card, or its request closes.
+   */
+  standing?: boolean;
   /**
    * A person answered it with a note in their own turn: who and when, and on which request when not this one (w1812).
    * `outcome` (w2433): the request's Latest line when it was answered; while it is still that line, the Latest shows the
    * answer instead (shared/latestLine.ts), since the line is the question.
    */
-  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[] };
+  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[]; /** w11569: its project's orchestrator answered, returned or closed it (WorkItem.cardReviews says which and why), not a person. */ orchestrator?: boolean };
   /**
    * Of several questions, the ones a person's note answered so far, by index into `asks` (w1868, w1821: the frame look was
    * answered and the Station strip question still waited). The record is answered, and its worker resumes, once all are.

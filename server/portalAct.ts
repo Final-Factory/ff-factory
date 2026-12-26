@@ -55,6 +55,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/work/(w[0-9]+)/approve', what: 'Ledger: approve a request waiting for approval', cls: 'act' },
   { method: 'POST', pattern: '/api/work/(w[0-9]+)/priority', what: "Ledger: set a request's priority", cls: 'act' },
   { method: 'POST', pattern: '/api/work/(w[0-9]+)/handups/file', what: "Ledger: file a request's handed-up follow-up", cls: 'act' },
+  { method: 'POST', pattern: '/api/work/(w[0-9]+)/card-review/undo', what: "Ledger: take back an orchestrator's answer to a question and ask it again", cls: 'act' },
   { method: 'POST', pattern: '/api/work/(w[0-9]+)/handups/drop', what: "Ledger: drop a request's handed-up follow-up", cls: 'act' },
   { method: 'POST', pattern: '/api/work/(w[0-9]+)/decline', what: 'Ledger: decline a request', cls: 'act' },
   { method: 'POST', pattern: '/api/github/recheck', what: 'GitHub: check the tokens and apps again', cls: 'act' },

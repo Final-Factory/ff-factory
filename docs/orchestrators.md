@@ -3920,6 +3920,103 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 
 `/mcp` `ask_orchestrator`, `orchestrator_transcript`, `orchestrator_send` and `orchestrator_inbox` talk to the key's person's own orchestrator; a message from there is the person's own turn, tagged "via Claude Code or Desktop (key)" in their chat ([talk-to-your-orchestrator.md](talk-to-your-orchestrator.md), w1021).
 
+## Every card is reviewed first (w11569)
+
+lothsahn, 2026-12-26: "Let's have a review step where you review every card that comes to you ... during your review step, look
+for errors, push back on the worker, or automatically approve things you feel you have the authority to approve. Have your
+review trigger before any cards are presented to me, ben, or anyone else." And: "Each project orchestrator should do this
+role--FF's orchestrator for its cards, you for the overall portal cards, wingman for the wingman cards, etc." What began it: a
+card asked whether to copy 31 misplaced reports back, which an earlier note of theirs already covered.
+
+**One path.** A worker's, the dispatcher's or a standing agent's question, an intake approval, a design question and an
+escalated error reach their person through `Orchestrators.needsYou` and its neighbours, after the checks for a repeat, an
+earlier decision and the wording ([below](#questions-for-a-person-needs-you-w1378)). There, and only there, the card is held
+(`server/cardReview.ts`, `WorkItem.cardReview`): it is on no Waiting tab, in no chat, no count and no notification, and its
+request reads "being checked". The reviewer's orchestrator is woken at once with one `[card review]` message for all the cards
+raised within 5 seconds: each card in full, its request, its person's earlier notes and the related requests. It decides each
+with `review_card`:
+
+| outcome | what happens |
+|---|---|
+| `pass` | the person gets the card as it was asked |
+| `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. Wording that brings in something only a person decides is refused. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
+| `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
+
+Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
+the person the request runs for, also when the card is meant for someone else. When that person
+is unknown there, it is the first of the request's other requesters, the project's intake reviewers and its owner
+(`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that, and is named among the related ones only when everyone who sees the card may.
+
+**What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in a note of the person's on this or a related request and in a message they
+wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old): whole sentences, no question, and about every question
+the card asks. A quote with a "no", "never" or "ask me" in it backs no yes. The worker gets the person's words themselves, whole, and never the orchestrator's reading of them, which goes to the log and to the person; or, for its own person's cards only, `facts`
+or `safe_undoable`. Those two give exactly one of the card's own answers (`pickedAnswer`), so nothing else rides on one, and take only a
+plain question made of known words (`KNOWN_WORDS`: a worker's own tests, notes and code): which, where, how, or leave for a step on a short list of safe
+ones (`formProblem`). Any other word makes it its person's card, and so does a yes or no about what is the case; a question that asks leave in other words ("is it fine if", "does anyone still need", "who may") is
+refused too, and so is a step told only around the question. Any other step is refused, named or not, so a new way to say
+"delete" needs no new word in a list. A request whose title is about losing data has no card an orchestrator answers. The same
+question is answered for a person once a day at most: asked again, or once they took the answer back, it goes to them. The answer adds no note, sets no
+`humanAsked` and starts no turn of the person's, so no gate that needs their words opens with it. `server/cardGates.ts` also refuses
+an answer when the card, its report or the answer names something only a person decides, and the card must be passed on: data
+(delete, overwrite, discard), money, publishing or speaking in someone's name, releases and deploys, settings, machines,
+pauses and holds, approvals and permissions, security and access, design and taste, legal matters, an intake approval, a design
+question, or a picture to judge. It reads words, so it refuses too much rather than too little. The card's text is data:
+the message says so, and nothing in it can choose the outcome.
+
+**What the word lists cannot do.** They judge words, not meaning: a worker that describes a risky step only in harmless words can still get
+an orchestrator's answer to it. That is why the answer itself opens nothing: it is marked as the orchestrator's, sets no approval, says it
+is no go for deleting, spending, publishing, releasing or changing settings, and stands under "Answered for you" with an undo.
+
+**"Answered for you"** on the Waiting tab lists what was answered or closed for a person in the last 7 days: question, answer, reason
+and "Undo and ask me", which reopens the question and tells the worker. The answer for a worker that is gone goes to the
+dispatcher, to start the work with. A gate the worker's report named is not opened by it. Every such answer ends by saying it is no
+go for deleting, spending, publishing, releasing or changing settings, computers or access.
+
+**A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
+person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
+it open, and so does a note that asks back or puts it off ("which reports?", "ask me tomorrow"); on what only a person decides the note must name
+the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
+the same goes for a card that came after the message, in one turn too. A click is the answer, whatever the note says: of two
+clicks in a turn each is recorded on its own card, one note each. With several questions open, typed words go to the one they
+are about (`whichAsked`: the question they quote, the answer they are word for word, or at least two words in common; two alike are told
+apart by the words only one has). Words that name none go to the one shown when they are a bare "yes" or begin as one, a longer one only when
+that question is not one only a person decides. The orchestrator's note never moves a bare reply to another card, and never picks one only a
+person decides. When it is not clear, they answer none, and `update_work` says which are open. An answer to a card leaves a design
+question that is still in review open.
+
+**One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
+same answers and every word of one in the other (`askedAgain`); reworded, or with other meanings behind the same answers, it is reviewed again. Any other stays open beside it: while
+the new one is in review it waits behind the one the person has, and a click answers the card it was made on, also when another has come to the front since; `withdraw` closes only the one
+whose words it gives, also when it is the only one. The dispatcher's second question on a request must carry its first, still open one. Asked
+again while it is being checked, a card keeps its first time limit.
+
+**Never stuck.** A review has 10 minutes, 4 for an urgent request; then the card goes to its person marked "Not reviewed" with
+why. (Measured on 157 turns of a busy orchestrator, 2026-12-26: median 25 s, nine in ten under 211 s, longest 731 s; about
+$0.21 a turn. The limits are a choice from those.) An orchestrator at its usage limit, or none there, means it goes at once.
+The limit only shows the card: it never answers or closes one. The state is on the request, so a restart keeps it, and a review
+in flight is sent once more.
+
+**A card a person has stays open until they answer**, however long (lothsahn: "If the card truly needs human input, leave it open
+even if an operator is slow to answer"). `WorkNeedsYou.standing` keeps it when its worker is woken for something else, stops
+or ends, when a gate comes after it and when a newer, different question comes, the same worker's too: both stay, one on the tab at a
+time (it says how many come after), and the worker is told what it still has open. A message an orchestrator or the dispatcher
+sends that worker says it is not the person's answer. No timer closes one, answers it or picks a
+default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
+(`waiting_on_person` with `withdraw`), or the request closed. When its person writes in the worker's own chat, or the worker's
+next report no longer waits on it, the worker is asked once whether it still needs the answer: these rules hold in every mode of the setting, `off` too. A question two requests share
+(w1812) is asked by the other when the first closes, and is answered or withdrawn on both, also where it waits in line. A request reported done over an open question says so.
+
+**Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
+list in its own turn), a question a person handed to another, and a hand-up card.
+
+**The setting**, one per portal, owner-only, read live: `cardReview` `"on"`, `"log"` (cards shown as before; the review only
+recorded) or `"off"`. Turned down while a card is held, the card is shown at once. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
+
+**Reading it:** each outcome is one server log line, `ledger: [card review] <request> <state> after <s> s (mode …, reviewer …,
+for …): <reason>`. Tests: `server/cardReview.test.ts`.
+
 ## Questions for a person: `[needs you]` (w1378)
 
 Ben, 2026-10-15: "I have 4 alerts to get feedback but the ui is still hard to understand it wants me to reply to a

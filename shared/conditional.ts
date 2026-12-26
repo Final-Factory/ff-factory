@@ -136,8 +136,10 @@ const norm = (s: string) =>
  * FF Factory's own notes in it (NOTE_MARKS, or SENT_MARK on a reply sent straight to another person, w1831), or the message
  * they quoted in a reply (REPLY_MARK, w866). Outer quotes and end punctuation of `words` do not count.
  */
+/** The part of a person's message that they wrote themselves. */
+export const personPart = (m: string) => beforeNote(m).split(SENT_MARK)[0].split(REPLY_MARK)[0];
 export function inPersonWords(words: string, messages: readonly string[]): boolean {
   const w = norm(words).replace(/^["'\s]+|["'\s.,;!]+$/g, '');
   if (w.length < 6) return false;
-  return messages.some((m) => norm(beforeNote(m).split(SENT_MARK)[0].split(REPLY_MARK)[0]).includes(w));
+  return messages.some((m) => norm(personPart(m)).includes(w));
 }

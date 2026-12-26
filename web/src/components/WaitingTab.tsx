@@ -1,4 +1,5 @@
 import { at } from '../base';
+import { notReviewedWhy } from '../../../shared/cardReview';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
@@ -416,6 +417,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
   if (ask === 'approve') return <ApproveCard app={app} w={w} mine={mine} reviewers={reviewers} details={details} testId={`wait-${w.id}`} summary={summary} />;
   if (handUpCardOf(w)) return <HandUpCard w={w} mine={mine} details={details} testId={`wait-${w.id}`} summary={summary} />;
   const r = w.needsYou;
+  const more = (w.needsYouMore ?? []).filter((x) => !x.held).length;
   const cq = cardQuestions(w);
   // A wait with no question of its own (a worker's permission, a report that ends asking): the summary's question.
   const question = cq.asks.length ? '' : cq.text || sum.question || plainQuestion(item.text);
@@ -483,7 +485,32 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
       {...(answerable ? { onAnswer } : {})}
       {...(done ? { done } : {})}
       look={look}
-      extra={permissions}
+      extra={
+        <>
+          {notReviewedWhy(w) && (
+            <p className="small dim" data-testid={`wait-not-reviewed-${w.id}`}>
+              Not reviewed by the project's orchestrator first: {notReviewedWhy(w)}.
+            </p>
+          )}
+          {w.needsYou?.added && !w.needsYou.answered && (
+            <p className="small" data-testid={`wait-added-${w.id}`}>
+              The project's orchestrator adds: {w.needsYou.added}
+            </p>
+          )}
+          {more > 0 && (
+            <p className="small dim" data-testid={`wait-more-${w.id}`}>
+              {more === 1 ? 'One more question' : `${more} more questions`} on this request {more === 1 ? 'comes' : 'come'} after this one.
+            </p>
+          )}
+          {w.needsYou?.asWritten && !w.needsYou.answered && (
+            <details className="small dim" data-testid={`wait-as-written-${w.id}`}>
+              <summary>Reworded by the project's orchestrator</summary>
+              <div style={{ whiteSpace: 'pre-wrap' }}>As asked: {w.needsYou.asWritten}</div>
+            </details>
+          )}
+          {permissions}
+        </>
+      }
       details={details}
       summary={summary}
       holds={!!holds}

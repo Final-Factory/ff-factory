@@ -78,6 +78,9 @@ export const SETTABLE_KEYS = [
   // docs/machines.md): "warn" (unset: journal and report only), "on" (stop or skip them, when a started new worker holds
   // each of their requests) or "off" (no check: the recovery switch); null puts back "warn".
   'movedAwayWorkers',
+  // w11569: the orchestrator's review of each question card before its person sees it (server/cardReview.ts): "on", "log"
+  // (cards shown as before, the review only recorded) or "off" (the recovery switch); null puts back the code default.
+  'cardReview',
   // w6998: the move rescue of a worker whose request moves off its computer (server/moveRescue.ts): { default, machines }
   // of "off" (nothing: the recovery switch), "warn" (read and report only) or "on" (push and publish too), by the machine it
   // moves off; null puts back the default (lothdesktop "warn", the rest "off").
@@ -276,7 +279,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -726,6 +729,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error('movedAwayWorkers is "warn" (journal and report a worker whose work moved to another computer that its daemon still runs or a resume would wake), "on" (stop it after saving its sandbox\'s work to a side branch, or skip its resume, but only when a started new worker holds each of its requests) or "off" (no check: the recovery switch); null puts back "warn"');
+    }
+    case 'cardReview': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'log' || value === 'off') return value;
+      throw new Error('cardReview is "on" (each question card waits for this project\'s orchestrator to review it before its person sees it), "log" (cards are shown as before; what the review would have done is only recorded) or "off" (no review: the recovery switch); null puts back the default');
     }
     case 'lightSweepLeft': {
       if (value === undefined || value === null) return undefined;
@@ -1371,6 +1379,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machineLinkTailnet') cfg.machineLinkTailnet = v as 'off' | 'warn' | 'enforce' | undefined;
   else if (key === 'agentAccount') cfg.agentAccount = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'movedAwayWorkers') cfg.movedAwayWorkers = v as 'off' | 'warn' | 'on' | undefined;
+  else if (key === 'cardReview') cfg.cardReview = v as 'off' | 'log' | 'on' | undefined;
   else if (key === 'moveRescue') cfg.moveRescue = v as MoveRescueConfig | undefined;
   else if (key === 'checkoutPin') cfg.checkoutPin = v as CheckoutPinConfig | undefined;
   // w8245: GET /machine/ssh and the connect-time portal_ssh message read cfg.portalSsh, so "warn" (the way back from an

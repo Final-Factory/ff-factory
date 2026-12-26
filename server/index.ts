@@ -3294,6 +3294,16 @@ route('POST', '/api/work/(w[0-9]+)/handups/file', async (req, [id]) => {
     throw new HttpError(400, (e as Error).message);
   }
 });
+// w11569: a person takes back what the project's orchestrator answered or closed for them ("Answered for you").
+route('POST', '/api/work/(w[0-9]+)/card-review/undo', async (req, [id]) => {
+  const b = await readJson<{ at?: string }>(req);
+  if (typeof b.at !== 'string' || !b.at) throw new HttpError(400, 'at: which one (its doneAt)');
+  try {
+    return { id, text: agents.orchestrators.undoCardReview(id, requesterOf(req), b.at) };
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+});
 route('POST', '/api/work/(w[0-9]+)/handups/drop', async (req, [id]) => {
   const b = await readJson<{ note?: string }>(req);
   try {
@@ -6553,6 +6563,7 @@ const tokenSwitch = new TokenSwitch({
 agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
 // w5921: the ledger says why a request sits undecided when the dispatcher is rate-limited, and does not offer it again then.
 agents.orchestrators.dispatcherLimited = () => tokenSwitch.dispatcherLimited();
+agents.orchestrators.orchestratorLimited = (id) => tokenSwitch.limited(id);
 // w5921: a config change, a vault change or a token that ran out moves an idle dispatcher (and a person's orchestrator whose
 // pool setting changed) at once; one mid-turn moves at the first check after its turn ends. Not in a dry run.
 if (!isDryRun)

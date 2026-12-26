@@ -242,6 +242,7 @@ export class LedgerSweep {
         const live = this.d.store.work.get(w.id);
         if (!live || !(isOpen(live) || live.status === 'stalled')) continue;
         if (live.approval?.state === 'pending') continue;
+        if (full) this.d.orchestrators.standingStep(live);
         // w3708: a pair run's leg that goes on without DONE after the host leg's DONE is asked once, then the run closes.
         if (this.d.orchestrators.pairLegsOverdue(live.id)) continue;
         const workers = live.sessionIds.filter((id) => onRequest(live, id)).map((id) => this.d.store.sessions.get(id)).filter((s): s is SessionInfo => !!s && !replacedLeg(live, s));

@@ -1362,7 +1362,8 @@ test('w1812: no [needs you] when the answer is already logged after the question
   await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
   await sleep(5);
   // Ben answers on w1 before the worker's turn has ended (he read its report in the Live view): his note is in w1's log.
-  chat(BEN).lastFrom = 'human';
+  // In a turn of his: one a notice started that still runs is the harness's, and a note in it answers nothing (w11569).
+  await until('his own turn', () => ((chat(BEN).lastFrom = 'human'), chat(BEN).turnFrom === 'human'));
   await call(ben, 'update_work', { id: 'w1', note: 'Go with B, and use L' });
   sessions.events.emit('turnEnd', sessions.get(id), 'Mocks published.');
   await until('both recorded as answered', () => !!store.work.get('w1')!.needsYou?.answered && !!store.work.get('w2')!.needsYou?.answered);
