@@ -760,8 +760,8 @@ export interface DaemonConfig {
   testReposAsideMode?: 'off' | 'warn' | 'on';
   /**
    * w11194: daemon.json `closedTempPackMode`, every OS: what a clean-up pass does with what is left of a closed worker's temp folder
-   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on: save it as one checked archive in
-   * <root>/backups/closed-temp, kept for good, then remove the folder; warn (the default): only log it; off: neither. Takes effect at the next start.
+   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on (the default): save it as one checked archive in
+   * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
    */
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
@@ -4392,7 +4392,8 @@ export class Daemon {
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
-    const act = mode === 'on' && !dryRun;
+    // w11545: stale output on dry-run keeps every worker's folder; `guard` says so of each.
+    const act = mode === 'on' && !dryRun && !this.workerTempsKept();
     const done = await packClosedTemp({
       root,
       tempRoots: this.agentTempRoots(),
@@ -6762,7 +6763,7 @@ export class Daemon {
 
   /** Every sandbox, whenever one changes (protocol 5). Only when the machine has sandboxes, or had some. */
   private reportSandboxes() {
-    if (!this.pool.configured && !this.pool.list().length) return;
+    if (!this.pool.configured && !this.pool.list().length && !this.children?.sandboxOwner?.()) return;
     // A sandbox where an old agent host's tree still runs is not free (w799): the portal sees it in `lingering`.
     const lingering = this.lingeringHosts();
     const handing = new Set(this.handingOver());
@@ -6779,7 +6780,7 @@ export class Daemon {
       if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
       return here.length ? { ...sb, lingering: here } : sb;
     });
-    this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
+    this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.children?.sandboxOwner?.() ? { handedOver: this.children.sandboxOwner() } : {}), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
   }
 
   /**
@@ -10318,6 +10319,8 @@ export class Daemon {
     // w11548: a run this light child gave a folder of its own, which no pool lists.
     if (fencesAll(this.cfg) && isOwnRun(spec, this.sandboxRoot(), process.platform)) return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
     const sb = this.pool.list().find((s) => s.id === spec.sandbox) ?? (isLightId(spec.sandbox) ? this.light.list().find((s) => s.id === spec.sandbox) : undefined);
+    // w11545: sent before the portal heard of the hand-over: back to the queue, which places it on another computer (handedOver).
+    if (!sb && this.children?.sandboxOwner?.()) return `the game sandboxes of this machine are project ${this.children.sandboxOwner()}'s now ${ADMISSION_TAG}`;
     if (!sb) return `no sandbox "${spec.sandbox}" on this machine`;
     if (sb.status !== 'ready') return `sandbox ${sb.id} is ${sb.status}${sb.statusDetail ? ` (${sb.statusDetail})` : ''}`;
     if (path.resolve(sb.path).toLowerCase() !== path.resolve(spec.cwd).toLowerCase()) return `sandbox ${sb.id} is at ${sb.path}, not ${spec.cwd}`;
@@ -11060,6 +11063,11 @@ export class Daemon {
           else reply(Promise.resolve(`light folder ${msg.sandbox} released (it stays on disk until it is deleted)`));
           return;
         }
+        // w11545: what another project's worker left there is its own (it may wait for its next turn, its files unsaved).
+        if ((msg.op === 'delete' || msg.op === 'release' || msg.op === 'rename') && this.peerHoldsFolder(msg.sandbox)) {
+          reply(Promise.reject(new Error(`sandbox ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
+          return;
+        }
         if (msg.op === 'create') {
           reply(this.pool.create({ id: msg.sandbox, branch: msg.branch, base: msg.base, seedLibrary: msg.seedLibrary, startUnity: msg.startUnity }).then((s) => `Creating sandbox ${s.id} on branch ${s.branch} from ${s.base} at ${s.path}.`));
         } else if (msg.op === 'delete') {
@@ -11078,6 +11086,12 @@ export class Daemon {
           const live = this.liveIn(msg.sandbox);
           if (live) {
             reply(Promise.reject(new Error(`${live} agent(s) still run in sandbox ${msg.sandbox}; stop them first`)));
+            return;
+          }
+          // w11545: who holds one when the wait began is known by its name (handoverHolders): renamed, it would change hands with their files.
+          const waits = this.children?.waitingForSandboxes();
+          if (waits) {
+            reply(Promise.reject(new Error(`the game sandboxes of this machine wait to change hands to project ${waits}: none is renamed until then`)));
             return;
           }
           this.renaming.add(msg.sandbox);

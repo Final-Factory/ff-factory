@@ -466,3 +466,31 @@ test('w11545: the portal remembers whom it removed on a computer and says so at 
   assert.deepEqual(said.removed, ['a04b9811', 'e3fcc507']);
   assert.deepEqual(said.sessions.map((s) => s.id), ['04aee803']);
 });
+
+test("w11194: the packer never packs the folder of a worker this portal does not know, or knows in part, and none on stale-output dry-run, whatever the pass", async (t) => {
+  const w = place(t);
+  const all = ['b27e1b00', 'a04b9811', '238732e7'];
+  const dirs = new Map(all.map((id) => [id, w.folder(id)]));
+  // Past the 48 hours without a write, so also past the 24 of a low disk. A file's own change time cannot be set back.
+  const real = Date.now;
+  t.mock.method(Date, 'now', () => real.call(Date) + 72 * 3600_000);
+  const d = daemon(t, w.root, ['b27e1b00', '238732e7'], 'dry-run') as Inner & { packClosedTemp(low: boolean, dryRun?: boolean): Promise<{ path: string }[]>; folderUser: () => Promise<undefined> };
+  d.partKnown = new Set(['238732e7']);
+  d.folderUser = async () => undefined;
+  const store = path.join(w.root, 'backups', 'closed-temp');
+  const packed = () => (fs.existsSync(store) ? fs.readdirSync(store) : []);
+  // The hourly pass, then a low-space one (a critical, asked-for or make-room pass is one of the two).
+  for (const low of [false, true]) {
+    assert.deepEqual(await d.packClosedTemp(low), [], `dry-run, low ${low}`);
+    assert.deepEqual(packed(), []);
+  }
+  for (const dir of dirs.values()) assert.ok(fs.existsSync(path.join(dir, 'notes.txt')), dir);
+  // The switch on: the control, a known and finished worker's folder, goes; the other two stay.
+  d.cleanupSettings = { ...d.cleanupSettings, staleOutput: { mode: 'on' } };
+  (d as unknown as { packSeen: Map<string, unknown> }).packSeen.clear();
+  assert.deepEqual((await d.packClosedTemp(false)).map((x) => path.basename(x.path)), ['ffa-b27e1b00']);
+  assert.deepEqual(await d.packClosedTemp(true), []);
+  assert.equal(packed().length, 1);
+  assert.match(packed()[0]!, /^ffa-b27e1b00-/);
+  for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'notes.txt')), id);
+});

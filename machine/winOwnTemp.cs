@@ -22,7 +22,9 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 
 static class OwnTemp {
@@ -68,11 +70,31 @@ static class OwnTemp {
     return "S-1-5-21-" + BitConverter.ToUInt32(h, 0) + "-" + BitConverter.ToUInt32(h, 4) + "-" + BitConverter.ToUInt32(h, 8) + "-" + (BitConverter.ToUInt32(h, 12) | 0x80000000u);
   }
 
+  // Windows gives packaged apps a way through a folder by an entry for a capability (S-1-15-3-...), on the worker root's folders
+  // too. Such an entry that only reads or passes through is kept; one that writes is not, and no worker's token holds one.
+  // 16 at most, and none from a list that cannot be read: a worker may write the list of a shared folder, and an error here
+  // would start the next worker without the fence.
+  static string Capabilities(string dir) {
+    StringBuilder kept = new StringBuilder(); int n = 0;
+    AuthorizationRuleCollection rules;
+    try { rules = new DirectoryInfo(dir).GetAccessControl(AccessControlSections.Access).GetAccessRules(true, false, typeof(SecurityIdentifier)); }
+    catch (Exception) { return ""; }
+    foreach (FileSystemAccessRule r in rules) {
+      if (n == 16) break;
+      string who = r.IdentityReference.Value; int may = (int)r.FileSystemRights;
+      if (r.AccessControlType != AccessControlType.Allow || !who.StartsWith("S-1-15-3-", StringComparison.Ordinal) || (may & ~0x1200a9) != 0) continue;
+      string flags = ((r.InheritanceFlags & InheritanceFlags.ObjectInherit) != 0 ? "OI" : "") + ((r.InheritanceFlags & InheritanceFlags.ContainerInherit) != 0 ? "CI" : "")
+        + ((r.PropagationFlags & PropagationFlags.NoPropagateInherit) != 0 ? "NP" : "") + ((r.PropagationFlags & PropagationFlags.InheritOnly) != 0 ? "IO" : "");
+      kept.Append("(A;" + flags + ";0x" + may.ToString("x") + ";;;" + who + ")"); n++;
+    }
+    return kept.ToString();
+  }
+
   // This folder only: SetFileSecurity walks no children, so a temp root of a million files costs one call. What is made in
   // it from now on inherits. OW (owner rights) at read: the owner, which every worker is, could else rewrite the list.
   static void Guard(string dir, string more) {
     IntPtr sd;
-    string s = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)(A;OICI;0x1200a9;;;OW)" + more;
+    string s = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)(A;OICI;0x1200a9;;;OW)" + more + Capabilities(dir);
     Ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(s, 1, out sd, IntPtr.Zero), "the access list of " + dir);
     try { Ok(SetFileSecurityW(dir, unchecked((int)0x80000004), sd), "SetFileSecurity " + dir); } finally { LocalFree(sd); }
   }
@@ -104,13 +126,15 @@ static class OwnTemp {
       if (!string.Equals(Path.GetDirectoryName(own), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw new Exception(own + " is not a folder of " + root);
       if ((File.GetAttributes(own) & FileAttributes.ReparsePoint) != 0) throw new Exception(own + " is a link");
       string sid = SidOf(own), box = a[3] == "-" ? null : SidOf(a[3]);
+      // A worker writes and deletes these folders but never rewrites their own lists (0x1301ff: all but WRITE_DAC and WRITE_OWNER):
+      // a list this launcher may not replace would start the next worker without the fence. What is inside stays theirs.
       Guard(root, "");
       if (a[2] != "-") foreach (string n in a[2].Split(',')) {
         string d = Path.Combine(root, n);
         if (!Directory.Exists(d)) Directory.CreateDirectory(d);
-        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;OICI;FA;;;AU)");
+        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) Guard(d, "(A;;0x1301ff;;;AU)(A;OICIIO;FA;;;AU)");
       }
-      Guard(own, "(A;OICI;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")") + "(A;OICIIO;SD;;;AU)");
+      Guard(own, "(A;;0x1301ff;;;" + sid + ")(A;OICIIO;FA;;;" + sid + ")" + (box == null ? "" : "(A;OICIIO;FA;;;" + box + ")") + "(A;OICIIO;SD;;;AU)");
 
       IntPtr tok, rtok;
       Ok(OpenProcessToken(GetCurrentProcess(), 0x2 | 0x8 | 0x1 | 0x80, out tok), "OpenProcessToken");

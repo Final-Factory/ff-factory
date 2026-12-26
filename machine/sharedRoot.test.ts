@@ -211,3 +211,56 @@ test('w11545: while the game sandboxes wait to change hands, no new worker is pl
   d.fence.startGate = () => ({});
   assert.match(d.localStartRefusal({}, 'dddddddd')!, AGENT_CAP_REFUSAL);
 });
+
+test("w11545: a game sandbox that another project's worker has, or may have, is not deleted, released or renamed; none is renamed while they wait to change hands", async (t) => {
+  const { parent, child } = pair(t);
+  const rig = (d: Inner) => {
+    const did: string[] = [];
+    const said: { type: string; id?: string; ok?: boolean; text?: string; handedOver?: string }[] = [];
+    const x = d as unknown as { pool: Record<string, unknown>; send(m: unknown): void; onMessage(m: unknown): void };
+    x.pool.remove = async () => (did.push('delete'), '');
+    x.pool.release = () => (did.push('release'), '');
+    x.pool.rename = async () => (did.push('rename'), Promise.reject(new Error('made up')));
+    x.send = (m) => void said.push(m as never);
+    let n = 0;
+    return {
+      did,
+      said,
+      ask: async (op: string, sandbox: string) => {
+        const id = `q${++n}`;
+        x.onMessage({ type: 'sandbox', id, op, sandbox, ...(op === 'rename' ? { to: 'gamma' } : {}) });
+        await new Promise((r) => setTimeout(r, 5));
+        return said.find((m) => m.type === 'sandbox_result' && m.id === id)!;
+      },
+    };
+  };
+  parent.owners = { aaaaaaaa: { requests: [{ id: 'w1' }], sandbox: 'alpha' } };
+  parent.writeSharedRootFacts();
+  await later();
+  const c = rig(child);
+  for (const op of ['delete', 'release', 'rename']) assert.match((await c.ask(op, 'alpha')).text!, /another project's worker/, op);
+  assert.deepEqual(c.did, []);
+  await c.ask('delete', 'beta');
+  assert.deepEqual(c.did, ['delete']);
+
+  const p = rig(parent);
+  parent.sharedRootPeers = () => [];
+  await later();
+  const d = parent as unknown as { children: object; reportSandboxes(): void; localStartRefusal(spec: object, id: string): string | undefined; fence: { startGate(x: boolean): unknown } };
+  d.children = { ...d.children, waitingForSandboxes: () => 'final-factory', sandboxOwner: () => undefined, handoverHolders: () => undefined, hasFullProfile: () => true, active: () => false, stopAll: async () => {} };
+  assert.match((await p.ask('rename', 'alpha')).text!, /wait to change hands to project final-factory/);
+  assert.deepEqual(p.did, []);
+
+  // Handed over: the portal is told whose they are, and a start already on its way goes back to the queue.
+  d.children = { ...d.children, waitingForSandboxes: () => undefined, sandboxOwner: () => 'final-factory' };
+  d.reportSandboxes();
+  assert.equal(p.said.findLast((m) => m.type === 'sandboxes')!.handedOver, 'final-factory');
+  d.fence.startGate = () => ({});
+  assert.match(d.localStartRefusal({ sandbox: 'alpha', cwd: '/x/alpha' }, 'aaaaaaaa')!, AGENT_CAP_REFUSAL);
+});
+
+test("w11545: a light folder where a disconnected project's worker was is taken by nobody", (t) => {
+  const file = path.join(tmpDir('w11545-light-', t), 'x.json');
+  fs.writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), project: 'final-factory', pid: 1, connected: true, live: [], sessions: ['bbbbbbbb'], folders: [], resumable: [], wakes: [], owners: { bbbbbbbb: { requests: [], sandbox: 'agent7' }, cccccccc: { requests: [], sandbox: 'slot1' } } }));
+  assert.deepEqual([...peerView([{ file, retired: true }]).folders], ['agent7'], 'a game sandbox is the main daemon\'s again');
+});

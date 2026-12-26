@@ -639,6 +639,9 @@ the project archived at the hub.
   stopped. It gives it the cap `memory-for` works out (or the one asked for, within what the VM can spare), clears systemd's
   failed state and the watchdog's count, starts it and waits for `/api/health`. Port, name, config, key and data stay; nothing
   is repaired. A start request older than 15 minutes is refused.
+  An owner can also click **Start** on the stopped project's page (`POST /api/projects/<id>/start`): the hub writes the same
+  request, with the computed cap. It takes only the owner's own signed-in click (`auth.ownClickRefusal`; `portal_action` is
+  refused), only for a cell on this server that does not answer, and never replaces a request root has not finished.
 - **Its agents (no fallback).** `create` makes the cell's agents' account `fff-<id>-agent` (nologin, its own group,
   never sharing a uid or group with `fff`, `fff-<id>` or `fff-agent`), its folder `/srv/fff-cell-agents/<id>` (the
   agents' working folder and home, 0700) and three units in `/etc/systemd/system`: `fff-<id>-agent.socket`
@@ -829,6 +832,9 @@ the page used to show a login form for it, a second sign-in that could not work.
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
   output goes to `<child root>/logs/daemon.log`. Past 50 MB, the log is moved aside at the child's next start. Its stdin is a pipe, and the child quits when
   the pipe closes, so it cannot outlive its parent.
+  - `children.json` is saved before anything acts on it, with a copy beside it (`children.json.last`) read when the first cannot be.
+    With neither readable the computer does not guess who owns its folders: it cleans up nothing, refuses to assign and unassign,
+    and reads again until one is.
   - A child that exits is restarted with backoff. A new credential restarts it at once.
   - The parent's own start (after an update, say) starts its children again on the new code.
   - No hello on the parent's version within 10 minutes sends `project_rollout {ok:false}`. The hub tells the admin

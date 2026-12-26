@@ -72,7 +72,39 @@ test('a login with one project sees no tab bar', async ({ page }) => {
   await expect(down.getByTestId('project-down-settings')).toHaveCount(0);
   await expect(down.getByTestId('project-down-why')).toHaveText("The portal's admin can start it.");
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-start')).toHaveCount(0);
+  expect((await page.request.post('/api/projects/wingman/start', { data: {} })).status()).toBe(403);
   await still(page, 'member-one');
+});
+
+// The server's answers are played here: nothing in e2e takes a start request, and one left waiting would show in other tests.
+test('an owner starts a stopped project from its page, and reads why when it fails (w11544)', async ({ page }) => {
+  await signIn(page, ADMIN, ADMIN_PASSWORD);
+  // The real route first: Wingman has no portal on this server, so there is nothing to start.
+  const real = await page.request.post('/api/projects/wingman/start', { data: {} });
+  expect(real.status()).toBe(409);
+  expect((await real.json()).error).toBe('its portal does not run on this server');
+  let view: object = { canStart: true };
+  let asked = 0;
+  await page.route('**/api/projects/wingman/start', async (route) => {
+    if (route.request().method() === 'POST') {
+      asked++;
+      view = { canStart: false, starting: true };
+    }
+    await route.fulfill({ json: view });
+  });
+  await page.goto('/p/wingman/');
+  const start = page.getByTestId('project-down-start');
+  await expect(start).toHaveText('Start');
+  await still(page, 'admin-start');
+  await start.click();
+  await expect(start).toHaveText('Starting…');
+  await expect(start).toBeDisabled();
+  expect(asked).toBe(1);
+  view = { canStart: true, failed: 'it did not answer within 2 minutes' };
+  await expect(page.getByTestId('project-down-failed')).toHaveText('It did not start: it did not answer within 2 minutes', { timeout: 15_000 });
+  await expect(start).toBeEnabled();
+  await still(page, 'admin-start-failed');
 });
 
 // Until the hub proxies a cell (S2, the cell stage), every project but Final Factory answers "not running" (server/index.ts).
@@ -116,7 +148,7 @@ test("a project's tab opens its own page, which says when the project is not run
   // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
   // and where it runs; Sign out stays, quieter.
   await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
-  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, restart it on the computer that runs it');
+  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, Portal settings, under Projects, names the computer that runs it');
   await down.getByTestId('project-down-settings').click();
   await expect(page.getByTestId('portal-settings')).toBeVisible();
   await page.keyboard.press('Escape');
