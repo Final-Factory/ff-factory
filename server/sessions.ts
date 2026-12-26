@@ -494,7 +494,7 @@ export interface SessionHandle {
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;
   /** Called when the session is removed for good. */
-  dispose?(): void;
+  dispose?(by?: string): void;
   /** What a restart needs to know (server/restart.ts); without it, snapshotOf() works from info alone. */
   snapshot?(): SessionSnapshot;
 }
@@ -3027,10 +3027,11 @@ export class SessionManager {
     return t;
   }
 
-  remove(id: string) {
+  /** `by`: who asked, in words, for its machine's log of what is deleted with it (w11600). */
+  remove(id: string, by?: string) {
     const s = this.get(id);
     s.stop();
-    s.dispose?.();
+    s.dispose?.(by);
     this.sessions.delete(id);
     this.store.removeSession(id);
     // The transcript outlives its session while its request's spend is being looked at (w859): the data guard deletes it then.
