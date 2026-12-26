@@ -347,6 +347,13 @@ Kept working through the daemon's own writes (lockout review of #1193):
   directory entry fsynced before the write starts) heals it at the next `readJsonDurable`, and the daemon reads both files
   only at start. When the `.1` copy cannot be made, the file is still written in place, without a previous version that
   time, and a warning says so: falling back to a rename would take the file's give-back away until the next start.
+- A given-back file first made after the labels were set inherits the daemon folder's No-Read-Up (Windows only). On a project
+  daemon's first start the portal sends `person-play.json` and `cleanup.json` within seconds of the label pass, so on's
+  probe found them refused and took the fence off (LothDesktop, 2026-12-26, w11582). Now `labelMadeLater`
+  (machine/lowIntegrity.ts) labels such files right before on's probe and once a minute while the mode is `on`; it touches
+  only files the pass itself gives back. macOS rules go by path, so a later file is covered. Linux's probe and each new run
+  grant what is there when they start, so its fence stays on; a run already going cannot read a file first made after it
+  started. `machine/projectReadFence.test.ts` runs a project daemon's first start and restart on all three.
 - The person-play hold (`<root>/daemon/bench.queue/person.json`, machine/personPlay.ts) and the bench queue's tickets sit in
   `<root>/daemon`, which is closed. Since w5957 (N6) the folder `<root>/daemon/bench.queue` is given back on all three fences
   (`fenceRootReadBack`, server/daemonReads.ts: a Landlock `--read`, a Seatbelt subpath allow, a Windows read-back label) and
