@@ -311,40 +311,9 @@ test("w11175: a light folder's player slot goes by the slots' own rule: listed u
   assert.deepEqual(fs.readdirSync(slots).sort(), ['agent1-0', 'agentx']);
 });
 
-test('w11175, w11366: smallLeavingsMode defaults to on everywhere except m5 (warn); daemon.json overrides, mistyped warns, and the start line says so', () => {
-  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'on');
-  assert.equal(runnerFirstSettings({ id: 'lothdesktop' }).smallLeavingsMode, 'on');
-  assert.equal(runnerFirstSettings({ id: 'biscuit' }).smallLeavingsMode, 'on');
-  assert.equal(runnerFirstSettings({ id: 'm5' }).smallLeavingsMode, 'warn');
-  assert.equal(runnerFirstSettings({ id: 'M5' }).smallLeavingsMode, 'warn');
-  assert.equal(runnerFirstSettings({ id: 'm5', smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
-  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'warn' }).smallLeavingsMode, 'warn');
+test('w11175: smallLeavingsMode warns until daemon.json says on; a mistyped value warns, and the start line says so', () => {
+  assert.equal(runnerFirstSettings({}).smallLeavingsMode, 'warn');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'on' }).smallLeavingsMode, 'on');
   assert.equal(runnerFirstSettings({ smallLeavingsMode: 'off' }).smallLeavingsMode, 'off');
-  assert.equal(runnerFirstSettings({ smallLeavingsMode: 'yes' }).smallLeavingsMode, 'warn');
-  assert.match(smallLeavingsModeLine({}), /: on \(the default\)/);
-  assert.match(smallLeavingsModeLine({ id: 'm5' }), /: warn \(the default on m5: Ben's hold\)/);
   assert.match(smallLeavingsModeLine({ smallLeavingsMode: 'yes' }), /: warn \(daemon\.json smallLeavingsMode "yes" is not/);
-});
-
-test('w11366: smallLeavingsMode skips timing/runs while a full-profile child daemon shares this root (childSlots)', async (t) => {
-  const root = made(t);
-  const runDir = path.join(root, 'timing', 'runs', 'tr_child1');
-  put(path.join(runDir, 'out.json'), '{}');
-  age(runDir, 10 * 24 * HOUR);
-  const base = {
-    root,
-    sandboxes: [] as string[],
-    tempRoots: [] as string[],
-    guard: guardOf(root),
-    procs: [{ pid: 1, ppid: 0, cmd: 'node other.js' }],
-    now: NOW,
-    timedBusy: () => undefined,
-    timedSent: new Set(['tr_child1']),
-    settings: { ...INSTALL_LEFTOVER_DEFAULTS, smallLeavingsMode: 'on' as const },
-  };
-  const withChild = await planInstallLeftovers({ ...base, childSlots: true });
-  assert.deepEqual(withChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')), []);
-  const withoutChild = await planInstallLeftovers(base);
-  assert.deepEqual(withoutChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')).map((i) => path.basename(i.path)), ['tr_child1']);
 });

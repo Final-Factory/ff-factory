@@ -276,7 +276,7 @@ export interface InstallLeftoverSettings {
    * would take. 'off': those two alone (daemon.json `playerCacheMode`).
    */
   playerCacheMode: 'off' | 'warn' | 'on';
-  /** w11175, w11366: the small leavings (smallLeavings.ts). 'on' (the daemon default everywhere except m5): they go; 'warn' (the default for callers that say nothing and on m5 under Ben's hold): listed, nothing goes; 'off': not looked at (daemon.json `smallLeavingsMode`). */
+  /** w11175: the small leavings (smallLeavings.ts). 'warn' (the default): listed, nothing goes; 'on': they go; 'off': not looked at (daemon.json `smallLeavingsMode`). */
   smallLeavingsMode: 'off' | 'warn' | 'on';
 }
 
@@ -353,8 +353,8 @@ export function runnerFirstSettings(cfg: { id?: string; runnerFirstMode?: unknow
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
     // w11176, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
     playerCacheMode: defaultOnExceptM5(cfg.playerCacheMode),
-    // w11175, w11366: the same.
-    smallLeavingsMode: defaultOnExceptM5(cfg.smallLeavingsMode),
+    // w11175: warn until switched on; a mistyped value warns.
+    smallLeavingsMode: cfg.smallLeavingsMode === 'off' || cfg.smallLeavingsMode === 'warn' || cfg.smallLeavingsMode === 'on' ? cfg.smallLeavingsMode : 'warn',
   });
 }
 
@@ -378,12 +378,11 @@ export function playerCacheModeLine(cfg: { id?: string; playerCacheMode?: unknow
   return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
 }
 
-/** The daemon's start line for smallLeavingsMode (w11175, w11366), so a person sees a daemon.json switch took. */
-export function smallLeavingsModeLine(cfg: { id?: string; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+/** The daemon's start line for smallLeavingsMode (w11175), so a person sees a daemon.json switch took. */
+export function smallLeavingsModeLine(cfg: { smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
   const v = cfg.smallLeavingsMode;
   const mode = runnerFirstSettings(cfg, platform).smallLeavingsMode;
-  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
-  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `small leavings of gone sandboxes, tools and runs: ${mode}${said} (w11175)`;
 }
 
@@ -3269,7 +3268,7 @@ export async function planInstallLeftovers(o: {
 
   // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
   if (s.smallLeavingsMode !== 'off') {
-    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.childSlots ? undefined : o.timedBusy, timedSent: o.timedSent };
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy, timedSent: o.timedSent };
     for (const l of await smallLeavings(ask)) {
       if (items.has(l.path)) continue;
       // A link has nothing of its own to judge; what it leads to is not looked at.
