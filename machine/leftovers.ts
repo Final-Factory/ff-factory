@@ -1734,6 +1734,29 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
   return out;
 }
 
+/** Windows (w11487): RUNNER_TEMP of those of `pids` whose environment holds one: a CI job's process, and which runner's. */
+export function winRunnerTempsScript(pids: number[]): string {
+  const list = pids.filter((p) => Number.isInteger(p) && p > 4).join(',');
+  return [
+    `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
+    `foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b) { foreach ($kv in $b.Split([char]0)) { if ($kv -match '^RUNNER_TEMP=(.+)$') { "$id $($matches[1])"; break } } } }`,
+    `'read'`,
+  ].join('\n');
+}
+
+/** What winRunnerTempsScript printed; it throws when the script did not get to its end. */
+export function parseRunnerTemps(stdout: string): Map<number, string> {
+  if (!/^read\s*$/m.test(stdout)) throw new Error('the reading of the environments did not finish');
+  return new Map([...stdout.matchAll(/^(\d+) (.+?)\s*$/gm)].map((m) => [Number(m[1]), m[2]]));
+}
+
+export async function readRunnerTemps(pids: number[]): Promise<Map<number, string>> {
+  if (!pids.length) return new Map();
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winRunnerTempsScript(pids)], { timeoutMs: 120_000 });
+  if (r.code !== 0) throw new Error(`exit ${r.code}: ${r.stderr.trim().slice(0, 200)}`);
+  return parseRunnerTemps(r.stdout);
+}
+
 /** Every lease file under the slot roots. */
 export function readLeases(roots: string[]): PlayerLease[] {
   const out: PlayerLease[] = [];
