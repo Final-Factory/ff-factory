@@ -26,7 +26,7 @@ export const MACHINE = 'mx';
 export const PROJECT = 'game';
 const DAEMON = path.join(import.meta.dirname, 'twoPortalsDaemon.ts');
 /** A safety net only, for a hang: no test waits for time to pass, and none measures any. */
-const HANG_MS = 30_000;
+const HANG_MS = 60_000;
 
 export async function until<T>(what: string, cond: () => T | Promise<T>, detail: () => string = () => ''): Promise<NonNullable<T>> {
   const end = Date.now() + HANG_MS;
@@ -191,8 +191,9 @@ export class Rig {
   /** The computer's own daemon, up and (unless the portals are down) welcomed by the hub. */
   async startParent(): Promise<void> {
     const env: Record<string, string> = {};
+    // Without PowerShell's module cache every read of the programs takes 12-22 s on a GitHub Windows runner, not 0.3 s (scripts/testEnv.ts, w6895).
     // Only what a process needs to run: a worker's own environment names this computer's live caches (UV_CACHE_DIR, CARGO_HOME).
-    const NEEDED = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMDATA|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|USER|USERNAME|LOGNAME|SHELL|LANG)$/i;
+    const NEEDED = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMDATA|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|PSMODULEPATH|PSMODULEANALYSISCACHEPATH|USER|USERNAME|LOGNAME|SHELL|LANG)$/i;
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined && NEEDED.test(k)) env[k] = v;
     const live = process.env.FF_WORKER_ROOT;
     if (live) for (const k of Object.keys(env)) if (/^path$/i.test(k)) env[k] = env[k].split(path.delimiter).filter((d) => path.relative(live, d).startsWith('..')).join(path.delimiter);
