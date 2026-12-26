@@ -11,6 +11,7 @@ import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
+import { comparedBefore, comparedEver, inputsIn, rememberCompared, type InputsOf } from './comparedWithTrunk.ts';
 import { cameFromGithub, GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import { NO_GIT_REWRITES } from '../server/safeGit.ts';
@@ -221,21 +222,55 @@ const SAME_REQUEST = 6;
 /** And with at most this many pull requests a scan read a commit from. */
 const SCANNED_TIPS = 3;
 
+/** `<ref> <its upstream>` of each branch, remote-tracking ref and scanned pull request that holds a commit, in git's own order. */
+type RefsWith = (sha: string) => Promise<string[]>;
+
+/**
+ * Tells which refs of `repo` hold a commit, from one list of its commits, read when it is first asked. `git for-each-ref --contains` took
+ * 3 s for each commit in a clone with 3,000 branches, and a check with 100 of them got no further than that in its 5 minutes (w11527).
+ * It only leads to what GitHub is asked about and proves nothing, so when git cannot say, no ref is named.
+ */
+function refsHolding(repo: string, git: GitRun): RefsWith {
+  const read = async (): Promise<{ rows: { tip: string; row: string }[]; children: Map<string, string[]> }> => {
+    const kinds = ['refs/heads', 'refs/remotes', SCANNED];
+    const refs = await git(repo, ['for-each-ref', '--format=%(objectname) %(refname) %(upstream)', ...kinds]);
+    const all = await git(repo, ['rev-list', '--ignore-missing', '--parents', '--branches', '--remotes', `--glob=${SCANNED}*`], { GIT_NO_LAZY_FETCH: '1' });
+    const children = new Map<string, string[]>();
+    if (refs.code !== 0 || all.code !== 0) return { rows: [], children };
+    for (const l of lines(all.stdout)) {
+      const [sha, ...up] = l.split(' ');
+      for (const p of up) {
+        const of = children.get(p);
+        if (of) of.push(sha!);
+        else children.set(p, [sha!]);
+      }
+    }
+    return { rows: lines(refs.stdout).map((l) => ({ tip: l.slice(0, l.indexOf(' ')), row: l.slice(l.indexOf(' ') + 1) })), children };
+  };
+  let was: ReturnType<typeof read> | undefined;
+  return async (sha) => {
+    const { rows, children } = await (was ??= read());
+    const above = new Set([sha]);
+    // A Set goes on to what is added while it is walked.
+    for (const s of above) for (const c of children.get(s) ?? []) above.add(c);
+    return rows.filter((r) => above.has(r.tip)).map((r) => r.row);
+  };
+}
+
 /** The branches of `remote` a commit most likely went to: those the clone's own branches that hold it are named as or follow, those named for the same request, and the default branch. The pull request a scan read it from comes first. */
-async function likelyRefs(repo: string, git: GitRun, sha: string, remote: Listed): Promise<string[]> {
-  const r = await git(repo, ['for-each-ref', '--contains', sha, '--format=%(refname) %(upstream)', 'refs/heads', 'refs/remotes', SCANNED], { GIT_NO_LAZY_FETCH: '1' });
+async function likelyRefs(refsWith: RefsWith, sha: string, remote: Listed): Promise<string[]> {
+  const rows = await refsWith(sha);
   const tracking = `refs/remotes/${remote.name}/`;
   const out = new Set<string>();
   const requests = new Set<string>();
   // GitHub names no pull request for a commit of a closed one, but still lists its head (w11492: ffu 9fe14517 of #3204).
-  if (r.code === 0) for (const m of r.stdout.matchAll(/^refs\/ffu-numbers\/pr\/(\d+) /gm)) if (out.size < SCANNED_TIPS) out.add(`refs/pull/${m[1]}/head`);
-  if (r.code === 0)
-    for (const ref of lines(r.stdout).flatMap((l) => l.split(' ')).filter(Boolean)) {
-      const branch = ref.startsWith(tracking) ? ref.slice(tracking.length) : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
-      if (!branch || branch === 'HEAD') continue;
-      out.add(`refs/heads/${branch}`);
-      for (const w of branch.match(/(?<![a-z0-9])w\d{3,}(?!\d)/gi) ?? []) requests.add(w.toLowerCase());
-    }
+  for (const m of rows.join('\n').matchAll(/^refs\/ffu-numbers\/pr\/(\d+)(?: |$)/gm)) if (out.size < SCANNED_TIPS) out.add(`refs/pull/${m[1]}/head`);
+  for (const ref of rows.flatMap((l) => l.split(' ')).filter(Boolean)) {
+    const branch = ref.startsWith(tracking) ? ref.slice(tracking.length) : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
+    if (!branch || branch === 'HEAD') continue;
+    out.add(`refs/heads/${branch}`);
+    for (const w of branch.match(/(?<![a-z0-9])w\d{3,}(?!\d)/gi) ?? []) requests.add(w.toLowerCase());
+  }
   let same = 0;
   for (const ref of requests.size ? remote.refs.keys() : [])
     if (same < SAME_REQUEST && ref.startsWith('refs/heads/') && !out.has(ref) && ref.match(/(?<![a-z0-9])w\d{3,}(?!\d)/gi)?.some((w) => requests.has(w.toLowerCase()))) {
@@ -359,6 +394,7 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
   let held = await heldBy(repo, git, shas, known);
   let heldFor = 0;
   const scanned = scannedOnly(repo, git, known);
+  const refsWith = refsHolding(repo, git);
   for (const [i, sha] of shas.entries()) {
     if (held && heldFor < saved.length) {
       held = await heldBy(repo, git, shas.slice(i), [...saved, ...known]);
@@ -376,7 +412,7 @@ async function savedOnGithub(repo: string, git: GitRun, shas: string[], known: s
     let has = false;
     for (const r of on) {
       const start = calls;
-      const a = await onGithub(ask, r.slug!, sha, r.refs, await likelyRefs(repo, git, sha, r));
+      const a = await onGithub(ask, r.slug!, sha, r.refs, () => likelyRefs(refsWith, sha, r));
       // What stops one question stops the next.
       if (a.why) return { saved, why: `GitHub could not be asked: ${a.why}` };
       if (!a.saved) continue;
@@ -740,13 +776,20 @@ async function commitsNotOnRemotes(repo: string, git: GitRun, texts: string[], r
       const left: string[] = [];
       const seen = await heldBy(repo, g, mine, known);
       const held = seen?.size && (await allHeldBy(repo, g, [...seen], known)) ? seen : undefined;
+      const inputs = inputsIn(repo, g);
+      let further = false;
       for (const sha of mine) {
         // A saved one needs no comparison, which downloads files: a folder with many outlasted the portal's wait at every sweep.
         if (held ? held.has(sha) : !outOfTime(git) && seen?.size !== 0 && (await allHeldBy(repo, g, [sha], known))) continue;
         if (outOfTime(git)) {
-          doubt ??= NO_TIME;
+          // As with what GitHub said: the next check gets further. One that only compared again what moved would not end by itself.
+          doubt ??= further ? `${NO_TIME}; ${GITHUB_LATER}` : NO_TIME;
           left.push(sha);
-        } else if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+          continue;
+        }
+        const before = comparedEver(sha);
+        if (!(await addsNothing(repo, g, sha, trunk?.has ?? [], inputs, () => (doubt ??= 'its changes could not be compared with its default branch')))) left.push(sha);
+        further ||= !before && comparedEver(sha);
       }
       mine = left;
     }
@@ -862,17 +905,29 @@ const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 /**
  * Whether merging `sha` into one of `trunks` would change no file there: its work is in the trunk, as after a squash merge
  * whose branch was deleted. A conflict, or a change the trunk later took back, is not that, nor is a branch whose own later
- * commit took a file's change out again: the change is then in no trunk.
+ * commit took a file's change out again: the change is then in no trunk. What an earlier check found for the same `inputs` is
+ * not worked out again (machine/comparedWithTrunk.ts); what git could not tell is never kept.
  */
-async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], failed: () => void): Promise<boolean> {
+async function addsNothing(repo: string, git: GitRun, sha: string, trunks: string[], inputs: InputsOf, failed: () => void): Promise<boolean> {
   for (const trunk of trunks) {
+    const from = await inputs(sha, trunk);
+    const before = from && comparedBefore(sha, from.digest);
+    if (before) return true;
+    if (before === false) continue;
+    let told = true;
+    const untold = (): void => {
+      told = false;
+      failed();
+    };
     const tree = await git(repo, ['rev-parse', '--verify', '--quiet', `${trunk}^{tree}`]);
     if ((await git(repo, ['merge-base', trunk, sha])).code === 1) continue;
     // No attributes: a merge driver of the machine's own could drop a change.
     const merged = await git(repo, [`--attr-source=${EMPTY_TREE}`, 'merge-tree', '--write-tree', trunk, sha]);
     // 1 is a conflict; 129 a git too old for it (before 2.41), where the commit counts.
-    if (tree.code !== 0 || ![0, 1, 129].includes(merged.code)) failed();
-    if (tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim() && (await keptAllItChanged(repo, git, sha, trunk, failed))) return true;
+    if (tree.code !== 0 || ![0, 1, 129].includes(merged.code)) untold();
+    const inTrunk = tree.code === 0 && merged.code === 0 && merged.stdout.trim() === tree.stdout.trim() && (await keptAllItChanged(repo, git, sha, trunk, untold));
+    if (from && told && merged.code !== 129 && (!inTrunk || from.mayBeIn)) rememberCompared(sha, from.digest, inTrunk);
+    if (inTrunk) return true;
   }
   return false;
 }
