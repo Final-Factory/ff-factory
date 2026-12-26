@@ -1923,6 +1923,38 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
   return failed.size === 0;
 }
 
+/** One file as it is now, so one made anew at the same path is told apart; undefined when it is not there. */
+const fileMark = (p: string): string | undefined => {
+  try {
+    const s = fs.statSync(p);
+    return s.isFile() ? `${s.ino}:${s.birthtimeMs}` : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * w11582: gives back the files of noReadUpTargets that were made after the label pass. A pass labels only what is there, and a
+ * file made later in the daemon's folder inherits that folder's No-Read-Up, so a project daemon's first start, whose portal
+ * sends person-play.json and cleanup.json seconds after the labels, had them refused and its read fence taken off. Only
+ * given-back files are looked at: this opens what the pass itself would have opened, and closes nothing. `seen` holds the files
+ * already found labelled (path to fileMark), so a repeated look starts no icacls. False when one could not be labelled.
+ */
+export async function labelMadeLater(t: readonly LabelTarget[], seen: Map<string, string>, exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; mark?: (p: string) => string | undefined } = {}): Promise<boolean> {
+  const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
+  const mark = o.mark ?? fileMark;
+  const fresh: { x: LabelTarget; m: string }[] = [];
+  for (const x of t) {
+    if (x.sddl !== READ_BACK.file) continue;
+    const m = mark(x.path);
+    if (m && seen.get(x.path) !== m && !sys(x.path)) fresh.push({ x, m });
+  }
+  if (!fresh.length) return true;
+  if (!(await labelNoReadUp(fresh.map((f) => f.x), exec, say, { systemDrive: sys, what: 'given-back files made after the label pass, w11582' }))) return false;
+  for (const { x, m } of fresh) seen.set(x.path, m);
+  return true;
+}
+
 /**
  * Takes the No-Read-Up labels off again (w5546 lockout review B1: the read fence off or warn, or a reverted build): each
  * closed path that still carries an explicit NR label gets the plain No-Write-Up one. A path without one is not touched

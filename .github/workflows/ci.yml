@@ -285,6 +285,14 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectFence.test.ts 2>&1 | tee project-fence.txt
           grep -E '^ℹ skipped 0$' project-fence.txt >/dev/null || { echo '::error::a live fence case was skipped'; exit 1; }
+      # Linux runs it with the whole suite, Windows in windows.yml.
+      - name: A project daemon's read fence stays on in a fresh folder (w11582)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectReadFence.test.ts 2>&1 | tee read-fence.txt
+          grep -F "✔ a project daemon's read fence stays on" read-fence.txt >/dev/null || { echo '::error::the live read fence case did not run'; exit 1; }
       - name: The clean-up gaps two portals on one computer had (w11576)
         if: ${{ !cancelled() }}
         shell: bash

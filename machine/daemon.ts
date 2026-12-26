@@ -27,7 +27,7 @@ import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { ShellGroupTracker, installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
-import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
+import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelMadeLater, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { AGY_PATH_ENV, isAgyEnv } from '../server/agyQuery.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir } from '../server/agentGit.ts';
@@ -9852,6 +9852,28 @@ export class Daemon {
     this.loginRelabel.unref();
   }
 
+  /** w11582: the given-back files already found labelled (lowIntegrity.ts labelMadeLater). */
+  private readonly readBackSeen = new Map<string, string>();
+  private readBackWatch?: NodeJS.Timeout;
+  private readBackLooking = false;
+  /**
+   * w11582: a given-back file first made while the fence is on (disk-usage.json after the first scan, say) inherits the
+   * daemon folder's No-Read-Up, so each minute the new ones get their read-back label. It only opens what the pass opens.
+   */
+  private watchReadBack(exec: Exec, say: (line: string) => void): void {
+    if (this.readBackWatch) return;
+    this.readBackWatch = setInterval(this.timerFn('readBackWatch', () => {
+      const appDir = appDirOfConfig(this.cfg);
+      if (this.readBackLooking || readFenceMode(appDir) !== 'on') return;
+      this.readBackLooking = true;
+      void labelMadeLater(this.readLabelTargets(appDir), this.readBackSeen, exec, say, { systemDrive: this.labelSystemDrive })
+        .catch((e) => say(`worker integrity: read-back labels: ${(e as Error).message}`))
+        .finally(() => void (this.readBackLooking = false));
+    }), 60_000);
+    this.readBackWatch.unref();
+    this.timers.push(this.readBackWatch);
+  }
+
   /** w5546: the Linux lock's read half (the daemon's folder, secrets, root.json closed; what workers read there given back). */
   private get readLock(): string[] {
     return this.cfg.root ? readLockArgs({ root: this.cfg.root, appDir: appDirOfConfig(this.cfg), codeAppDir: this.fenceCodeDir, noRead: this.secretsDirs }) : [];
@@ -9922,7 +9944,13 @@ export class Daemon {
         // path workers need found refused takes the labels off again by itself). readFenceWin.ts says how.
         const exec = (cmd: string, args: string[], o?: { timeoutMs?: number; cwd?: string }) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000, cwd: o?.cwd });
         const say = (l: string) => log(l);
+        // After `t`, so whatever the probe opens is among these.
         const labels = this.readLabelTargets(appDir);
+        // w11582: a file the portal's first words made since the label pass is given back before the probe judges it.
+        if (mode === 'on') {
+          await labelMadeLater(labels, this.readBackSeen, exec, say, { systemDrive: this.labelSystemDrive });
+          this.watchReadBack(exec, say);
+        }
         const w = await probeReadFenceWin({
           mode,
           labels,
