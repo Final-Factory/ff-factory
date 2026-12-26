@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { ATTACHMENT_ID, playerAttachmentOf } from '../shared/attachments.ts';
 import { IMPORT_DIR, IMPORT_LIST, SHA256, sourceSession, type AttachmentImport, type AttachmentRecord } from './attachments.ts';
@@ -94,6 +95,8 @@ export interface H4FilesOptions {
   /** Runs a write as the account that owns the cell's data. */
   asOwner?: AsOwner;
   now?: Date;
+  /** Tests: called after each step of a copy, with its number. */
+  onStep?: (n: number) => void;
 }
 
 interface Todo {
@@ -118,8 +121,34 @@ function entries(dir: string, want: 'dirs' | 'files'): string[] {
 // ---------------------------------------------------------------- what Final Factory's data names
 
 const LINE = 10;
-/** Text is looked at in pieces of whole lines, so a long transcript never makes one string too long for V8. */
-const PIECE = 64 * 1024 * 1024;
+/** Files are read as streams, a piece at a time: a check runs beside the portals and must stay small. */
+const PIECE = 1024 * 1024;
+
+/** Hands `each` the file's text, unpacked when it is a .gz: pieces of whole lines, or (`lines` false) cut inside no name. */
+async function pieces(file: string, lines: boolean, each: (text: string) => void) {
+  const endOf = (b: Buffer) => {
+    if (lines) return b.lastIndexOf(LINE) + 1;
+    let i = b.length;
+    while (i > 0 && /[\w/-]/.test(String.fromCharCode(b[i - 1]))) i--;
+    return i;
+  };
+  let held: Buffer[] = [];
+  const take = async (source: AsyncIterable<Buffer>) => {
+    for await (const b of source) {
+      const end = endOf(b);
+      if (end) each(Buffer.concat([...held, b.subarray(0, end)]).toString('latin1'));
+      if (end) held = [];
+      if (end < b.length) held.push(Buffer.from(b.subarray(end)));
+    }
+  };
+  const raw = fs.createReadStream(file, { highWaterMark: PIECE });
+  if (file.endsWith('.gz')) await pipeline(raw, zlib.createGunzip({ chunkSize: PIECE }), take);
+  else await pipeline(raw, take);
+  if (held.length) each(Buffer.concat(held).toString('latin1'));
+}
+
+/** A match is a view into the text it was found in, and would keep all of that text in memory. */
+const ownCopy = (s: string) => Buffer.from(s, 'latin1').toString('latin1');
 
 interface Named {
   pictures: Set<string>;
@@ -128,72 +157,63 @@ interface Named {
 }
 
 /** `since`: a transcript's events from then on (`"t"`, their time) name recent files. */
-function scan(buf: Buffer, sid: string | undefined, named: Named, since: string) {
-  for (let at = 0; at < buf.length; ) {
-    let end = Math.min(buf.length, at + PIECE);
-    if (end < buf.length) {
-      const nl = buf.indexOf(LINE, end);
-      end = nl < 0 ? buf.length : nl + 1;
+function scan(text: string, sid: string | undefined, named: Named, since: string) {
+  const add = (to: Set<string>, found: string, i: number) => {
+    const ref = ownCopy(found);
+    to.add(ref);
+    if (!sid || named.recent.has(ref)) return;
+    const line = text.lastIndexOf('\n', i) + 1;
+    const t = /^\{"seq":\d+,"t":"([^"]+)"/.exec(text.slice(line, line + 80))?.[1];
+    if (t && t >= since) named.recent.add(ref);
+  };
+  for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) add(named.attachments, m[0], m.index);
+  for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) add(named.pictures, `${m[1]}/${m[2]}`, m.index);
+  if (!sid) return;
+  // A transcript event's pictures: "images":[{ id, mediaType }]. Inside a text it would be written \"images\".
+  for (let i = text.indexOf('"images":['); i >= 0; ) {
+    const from = text.lastIndexOf('\n', i) + 1;
+    const nl = text.indexOf('\n', i);
+    const to = nl < 0 ? text.length : nl;
+    try {
+      const ev = JSON.parse(text.slice(from, to)) as { images?: { id?: unknown }[] };
+      for (const img of Array.isArray(ev.images) ? ev.images : []) if (typeof img?.id === 'string' && /^[\w-]+$/.test(img.id)) add(named.pictures, `${sid}/${img.id}`, i);
+    } catch {
+      // A line cut off while the portal writes it.
     }
-    const text = buf.toString('latin1', at, end);
-    at = end;
-    const add = (to: Set<string>, ref: string, i: number) => {
-      to.add(ref);
-      if (!sid || named.recent.has(ref)) return;
-      const line = text.lastIndexOf('\n', i) + 1;
-      const t = /^\{"seq":\d+,"t":"([^"]+)"/.exec(text.slice(line, line + 80))?.[1];
-      if (t && t >= since) named.recent.add(ref);
-    };
-    for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) add(named.attachments, m[0], m.index);
-    for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) add(named.pictures, `${m[1]}/${m[2]}`, m.index);
-    if (!sid) continue;
-    // A transcript event's pictures: "images":[{ id, mediaType }]. Inside a text it would be written \"images\".
-    for (let i = text.indexOf('"images":['); i >= 0; ) {
-      const from = text.lastIndexOf('\n', i) + 1;
-      const nl = text.indexOf('\n', i);
-      const to = nl < 0 ? text.length : nl;
-      try {
-        const ev = JSON.parse(text.slice(from, to)) as { images?: { id?: unknown }[] };
-        for (const img of Array.isArray(ev.images) ? ev.images : []) if (typeof img?.id === 'string' && /^[\w-]+$/.test(img.id)) add(named.pictures, `${sid}/${img.id}`, i);
-      } catch {
-        // A line cut off while the portal writes it.
-      }
-      i = text.indexOf('"images":[', to);
-    }
+    i = text.indexOf('"images":[', to);
   }
 }
 
 const CLOSED: readonly WorkStatus[] = ['merged', 'done', 'rejected', 'cancelled'];
 
 /** Every picture (`<session>/<id>`) and attachment id the cell's chats, requests and reports name. */
-function references(cellData: string, now: Date) {
+async function references(cellData: string, now: Date) {
   const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
   const since = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString();
   let unreadable = 0;
-  const read = (file: string, sid?: string) => {
+  const read = async (file: string, sid?: string) => {
     if (plainSize(file) === undefined) return;
-    let raw = fs.readFileSync(file);
     try {
-      if (file.endsWith('.gz')) raw = zlib.gunzipSync(raw);
-    } catch {
+      await pieces(file, sid !== undefined, (text) => scan(text, sid, named, since));
+    } catch (e) {
+      // A damaged .gz; what came before the damage counts.
+      if (!(e as NodeJS.ErrnoException).code?.startsWith('Z_')) throw e;
       unreadable++;
-      return;
     }
-    scan(raw, sid, named, since);
   };
   const transcripts = path.join(cellData, 'transcripts');
   for (const f of entries(transcripts, 'files')) {
     const sid = /^(.+?)\.jsonl(\.gz(\.tail)?)?$/.exec(f)?.[1];
-    if (sid) read(path.join(transcripts, f), sid);
+    if (sid) await read(path.join(transcripts, f), sid);
   }
-  for (const f of entries(cellData, 'files')) if (f.endsWith('.json') && f !== COPIED_FILE) read(path.join(cellData, f));
+  for (const f of entries(cellData, 'files')) if (f.endsWith('.json') && f !== COPIED_FILE) await read(path.join(cellData, f));
   const reports = path.join(cellData, 'reports');
-  for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) read(path.join(reports, r, f));
+  for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) await read(path.join(reports, r, f));
   // Open requests and waiting cards name recent files, however old the name is.
   const json = (f: string) => (lstat(path.join(cellData, f)) ? JSON.parse(fs.readFileSync(path.join(cellData, f), 'utf8')) : {}) as { items?: WorkItem[]; sessions?: SessionInfo[] };
   const live = [(json('work.json').items ?? []).filter((w) => !CLOSED.includes(w.status)), (json('state.json').sessions ?? []).map((s) => s.waitingOn)];
   const open: Named = { pictures: new Set(), attachments: new Set(), recent: new Set() };
-  scan(Buffer.from(JSON.stringify(live)), undefined, open, since);
+  scan(JSON.stringify(live), undefined, open, since);
   for (const ref of [...open.pictures, ...open.attachments]) named.recent.add(ref);
   return { ...named, unreadable };
 }
@@ -234,13 +254,13 @@ function waitingIds(cellData: string): Set<string> {
   return ids;
 }
 
-function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing } {
+async function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): Promise<{ todo: Todo; counts: H4FilesCounts; missing: H4FilesMissing }> {
   const hubData = path.join(hubRoot, 'data');
   const cellData = path.join(cellRoot, 'data');
   if (!lstat(cellData)?.isDirectory()) throw new Error('the cell has no data folder');
   const recovered = path.join(hubData, RECOVERED_DIR);
   const sources = [hubData, recovered];
-  const named = references(cellData, o.now ?? new Date());
+  const named = await references(cellData, o.now ?? new Date());
   const namedSessions = new Set([...named.pictures].map((p) => p.split('/')[0]));
   // A session no side knows any more is Final Factory's when Final Factory's data shows its pictures.
   const sideOf = (sid: string): FileSide => {
@@ -369,8 +389,8 @@ function plan(hubRoot: string, cellRoot: string, o: H4FilesOptions): { todo: Tod
 }
 
 /** Counts what Final Factory's data names, who has it and what a copy would do; writes nothing. */
-export function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): { counts: H4FilesCounts; missing: H4FilesMissing } {
-  const { counts, missing } = plan(hubRoot, cellRoot, o);
+export async function planH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): Promise<{ counts: H4FilesCounts; missing: H4FilesMissing }> {
+  const { counts, missing } = await plan(hubRoot, cellRoot, o);
   return { counts, missing };
 }
 
@@ -459,26 +479,32 @@ function writeWhole(file: string, v: unknown) {
 const importName = (iso: string) => `${iso.replace(/[^0-9TZ]/g, '')}-${process.pid}`;
 
 /** Copies what planH4Files counted. Run again, after a cut-off run too, it does what is left. */
-export function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): H4FilesCounts {
-  const { todo, counts } = plan(hubRoot, cellRoot, o);
-  if (!todo.pictures.length && !todo.attachments.length) return counts;
-  if (counts.freeBytes < counts.bytes + KEEP_FREE_BYTES) throw new Error(`the files take ${counts.bytes} bytes and the disk has ${counts.freeBytes} free: ${KEEP_FREE_BYTES} must stay free`);
+export async function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions): Promise<H4FilesCounts> {
+  const { todo, counts } = await plan(hubRoot, cellRoot, o);
   const asOwner: AsOwner = o.asOwner ?? ((fn) => fn());
   const cellData = path.join(cellRoot, 'data');
-  const uploads = path.join(cellData, 'uploads');
-  const imports = path.join(cellData, 'attachments', IMPORT_DIR);
-  const now = (o.now ?? new Date()).toISOString();
-  const stage = path.join(cellData, `${STAGE_PREFIX}${process.pid}`);
+  // What a run cut off half way was still working on.
   asOwner(() => {
     for (const d of entries(cellData, 'dirs')) {
       const pid = d.startsWith(STAGE_PREFIX) ? Number(d.slice(STAGE_PREFIX.length)) : 0;
       if (pid && (pid === process.pid || !alive(pid))) fs.rmSync(path.join(cellData, d), { recursive: true, force: true });
     }
+  });
+  if (!todo.pictures.length && !todo.attachments.length) return counts;
+  if (counts.freeBytes < counts.bytes + KEEP_FREE_BYTES) throw new Error(`the files take ${counts.bytes} bytes and the disk has ${counts.freeBytes} free: ${KEEP_FREE_BYTES} must stay free`);
+  let steps = 0;
+  const step = () => o.onStep?.(++steps);
+  const uploads = path.join(cellData, 'uploads');
+  const imports = path.join(cellData, 'attachments', IMPORT_DIR);
+  const now = (o.now ?? new Date()).toISOString();
+  const stage = path.join(cellData, `${STAGE_PREFIX}${process.pid}`);
+  asOwner(() => {
     fs.mkdirSync(path.join(stage, 'import'), { recursive: true, mode: 0o700 });
     // Written before any takes its place: a run cut off half way can be undone too.
     const run: CopiedRun = { at: now, pictures: Object.fromEntries(todo.pictures.map((p) => [p.rel, p.size])), attachments: todo.attachments.map((a) => a.rec.id) };
     writeWhole(path.join(cellData, COPIED_FILE), { runs: [...readRuns(cellData), run] });
   });
+  step();
   /** False when this one file is damaged. */
   const copied = (src: string, dst: string, sha256?: string) => {
     try {
@@ -497,12 +523,14 @@ export function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions
         counts.damaged++;
         continue;
       }
+      step();
       asOwner(() => {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         try {
           // A link, unlike a rename, never takes the place of a file the cell wrote just now.
           fs.linkSync(tmp, dst);
           counts.copied.pictures++;
+          step();
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
         }
@@ -513,6 +541,7 @@ export function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions
     const taken: AttachmentRecord[] = [];
     for (const { rec, src } of todo.attachments) {
       if (!staged.has(rec.sha256)) staged.set(rec.sha256, copied(src, path.join(stage, 'import', rec.sha256), rec.sha256));
+      step();
       // Used now, so that the cell's retention counts its days from the copy.
       if (staged.get(rec.sha256)) taken.push({ ...rec, lastUsedAt: now });
       else counts.damaged++;
@@ -520,9 +549,11 @@ export function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesOptions
     if (taken.length) {
       asOwner(() => {
         writeWhole(path.join(stage, 'import', IMPORT_LIST), { records: taken } satisfies AttachmentImport);
+        step();
         fs.mkdirSync(imports, { recursive: true });
         // The cell sees the folder whole, by this one rename.
         fs.renameSync(path.join(stage, 'import'), path.join(imports, importName(now)));
+        step();
       });
       counts.copied.attachments = taken.length;
     }

@@ -171,6 +171,7 @@ case "${1:-}" in
     printf 'split\n' >"$hub/data/h4-final-factory-cell.md"
     ;;
   server/h4Reports.ts | server/h4CopyFiles.ts)
+    [ -z "${FAKE_NODE_KILLED:-}" ] || kill -9 $$
     [[ $2 == */srv/fff ]] && [ "$3" = "$2/projects/final-factory" ] || { echo "unexpected roots: $*" >&2; exit 2; }
     echo '{"toRestore": 3}'
     ;;
@@ -294,7 +295,8 @@ rm -f "$W/sr.log"
 cp "$W/fff.conf" "$W/fff.conf.before-cap"
 echo H4_COPY_WRITE_MBPS=0 >>"$W/fff.conf"
 out=$(h4 dry-run --agy-owner hub) || fail "dry-run with the cap off failed: $out"
-[ ! -e "$W/sr.log" ] || fail "H4_COPY_WRITE_MBPS=0 still capped: $(cat "$W/sr.log")"
+! matches -F -- IOWriteBandwidthMax "$W/sr.log" || fail "H4_COPY_WRITE_MBPS=0 still caps the writes: $(cat "$W/sr.log")"
+[ "$(grep -c -F -- "-p MemoryMax=3G -- " "$W/sr.log")" = 3 ] || fail "the memory cap went with the write cap: $(cat "$W/sr.log")"
 echo H4_COPY_WRITE_MBPS=25 >>"$W/fff.conf"
 out=$(h4 dry-run --agy-owner hub) || fail "dry-run at 25 MB/s failed: $out"
 mv "$W/fff.conf.before-cap" "$W/fff.conf"
@@ -407,12 +409,20 @@ if out=$(FAKE_JOIN_FAIL=copy h4 rehearse-rollback); then fail "rehearse-rollback
 printf '%s\n' "$out" | matches -F "work.json cannot be read" || fail "rehearse-rollback does not say why: $out"
 echo "ok: rehearse-rollback joins copies, stops nothing, leaves nothing and says why when the join refuses"
 
+# in_scope COMMAND...: the last command ran in its own scope, memory and writes capped, not in the caller's (the ops worker's).
+in_scope() {
+  matches -F -- "-p MemoryMax=1G -p IOWriteBandwidthMax=$W/srv/fff 40M -- node $*" "$W/sr.log" || fail "not in a capped scope: $* ($(cat "$W/sr.log"))"
+  : >"$W/sr.log"
+}
+
 # check-reports and restore-reports (w11551): beside the running portals.
+: >"$W/sr.log"
 : >"$W/sc.log"
 : >"$W/node.log"
 out=$(h4 check-reports) || fail "check-reports failed: $out"
 printf '%s\n' "$out" | matches -F '"toRestore": 3' || fail "check-reports prints no counts: $out"
 ! matches -F -- --apply "$W/node.log" || fail "check-reports restored"
+in_scope "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory"
 for bad in 'check-reports x' 'restore-reports' 'restore-reports --by' 'restore-reports --by ben x'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
@@ -425,6 +435,7 @@ done
 ! matches -F -- --apply "$W/node.log" || fail "a refused restore-reports restored"
 out=$(h4 restore-reports --by lothsahn) || fail "restore-reports failed: $out"
 matches -F -- "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply" "$W/node.log" || fail "restore-reports did not restore: $(cat "$W/node.log")"
+in_scope "server/h4Reports.ts $W/srv/fff $W/srv/fff/projects/final-factory --apply"
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "restore-reports does not say who asked: $out"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the reports commands touched a service: $(cat "$W/sc.log")"
 echo "ok: check-reports only counts; restore-reports needs a name, waits for no migration to be pending, and stops nothing"
@@ -436,6 +447,7 @@ files_js="server/h4CopyFiles.ts $W/srv/fff $W/srv/fff/projects/final-factory"
 out=$(h4 check-files) || fail "check-files failed: $out"
 h4 check-files --missing >/dev/null || fail "check-files --missing failed"
 matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
+in_scope "$files_js --missing"
 for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
@@ -449,11 +461,17 @@ done
 ! matches -E -- '--(apply|undo)' "$W/node.log" || fail "a check or a refused command copied: $(cat "$W/node.log")"
 out=$(h4 copy-files --by lothsahn) || fail "copy-files failed: $out"
 matches -F -- "$files_js --apply" "$W/node.log" || fail "copy-files did not copy: $(cat "$W/node.log")"
+in_scope "$files_js --apply"
 printf '%s\n' "$out" | matches -F "by lothsahn" || fail "copy-files does not say who asked: $out"
 h4 undo-copy-files --by lothsahn >/dev/null || fail "undo-copy-files failed"
 matches -F -- "$files_js --undo" "$W/node.log" || fail "undo-copy-files did not undo: $(cat "$W/node.log")"
+in_scope "$files_js --undo"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
 echo "ok: check-files only counts; copy-files and undo-copy-files need a name, wait for no migration to be pending, and stop nothing"
+
+if out=$(FAKE_NODE_KILLED=1 h4 check-files 2>&1); then fail "a killed check-files passed"; fi
+printf '%s\n' "$out" | matches -F "node was killed: most likely it needed more than its 1G of memory" || fail "a killed check-files does not say why: $out"
+echo "ok: a check over its memory cap ends alone and says so"
 
 # A rollback whose join refuses on the copies stops nothing.
 h4 rollback --no-wait --by ben >/dev/null || fail "refused rollback: request failed"
