@@ -1,3 +1,4 @@
+import { movedChatBrief } from '../shared/movedChat.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
@@ -13349,7 +13350,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const c = chat();
           const owner = c && o.ownerOf(c.info);
           if (!c || !owner) throw new Error("only a person's own orchestrator asks their orchestrator in another project");
-          if (!this.askProject) throw new Error("ask_project runs at the hub (Final Factory) only: ask from there, or answer from this project's own records");
+          if (!this.askProject) throw new Error("ask_project runs at the hub (the All projects chat) only: ask from there, or answer from this project's own records");
           return this.askProject({ username: owner.userId, displayName: owner.displayName, askerSession: c.info.id, project: a.project, question: a.question });
         }),
       ),
@@ -14513,7 +14514,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       ...agentProcessOptions(),
       systemPrompt: { type: 'preset', preset: 'claude_code', append: branded(`${owner ? this.personalBrief(owner) : this.dispatcherBrief()}${info.portal && owner ? `
 
-${portalChatBrief(owner.displayName)}` : ''}${orchestratorDeployment(this.cfg)}\n\n${memoryBrief(memory, owner?.displayName)}${opsAllowedOrchestrator(info) ? `\n\n${dataBrief(this.cfg.dataDir)}` : ''}${mayReadConfig(info) ? `\n\n${configBrief(configPath(), owner?.displayName)}` : ''}${agy ? agyMemoryIndex(memory) : ''}`, this.cfg) },
+${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalOnlyHub(this.cfg) ? `\n\n${movedChatBrief(projectOf(this.cfg).name)}` : ''}${orchestratorDeployment(this.cfg)}\n\n${memoryBrief(memory, owner?.displayName)}${opsAllowedOrchestrator(info) ? `\n\n${dataBrief(this.cfg.dataDir)}` : ''}${mayReadConfig(info) ? `\n\n${configBrief(configPath(), owner?.displayName)}` : ''}${agy ? agyMemoryIndex(memory) : ''}`, this.cfg) },
       ...(this.cfg.claudeExecutable ? { pathToClaudeCodeExecutable: this.cfg.claudeExecutable } : {}),
     };
   };

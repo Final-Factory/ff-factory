@@ -16,6 +16,8 @@ import { accountOf, sessionAccountName } from './SystemMeters';
 import { TimersButton } from './Timers';
 import { homeSuggestions } from '../../../shared/projectHome';
 import { pageProject } from '../brand';
+import { BASE } from '../base';
+import { MOVED_PROJECT, movedChatNotice, projectPath } from '../../../shared/movedChat';
 
 const HEARTBEATS = [10, 15, 30, 60];
 
@@ -33,6 +35,24 @@ function HeartbeatSelect() {
         </option>
       ))}
     </select>
+  );
+}
+
+/** w11553: on a hub with no project of its own, a project chat is the one from before that project moved: it says so, and where. */
+function MovedNotice({ session }: { session: SessionInfo }) {
+  const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
+  const tab = useStore((s) => s.tabs?.find((t) => t.id === MOVED_PROJECT));
+  if (!portalOnly || !chatOwner(session)) return null;
+  const name = tab?.name ?? 'Final Factory';
+  return (
+    <div className="banner banner-warn orch-moved" role="note" data-testid="moved-notice">
+      {movedChatNotice(name)}{' '}
+      {tab && (
+        <a href={projectPath(tab.id)} data-testid="moved-link">
+          Open {name}
+        </a>
+      )}
+    </div>
   );
 }
 
@@ -88,6 +108,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           {ctxChip}
           {!compact && <AttentionButton />}
         </header>
+        <MovedNotice session={session} />
         <IdLinksOn.Provider value>
           <Transcript
             session={session}
@@ -206,6 +227,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           )}
         </Menu>
       </header>
+      <MovedNotice session={session} />
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
         {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}

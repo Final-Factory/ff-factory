@@ -4277,6 +4277,7 @@ button.react-chip:hover {
   border-radius: var(--radius-sm);
 }
 
+.orch > .orch-moved,
 .sb-panel > .banner,
 .session-view > .banner-error {
   border-radius: 0;

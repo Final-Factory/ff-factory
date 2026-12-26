@@ -196,6 +196,7 @@ import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { checkRouteBody, routeFollowUpTo, routeLine, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
@@ -5945,6 +5946,7 @@ agents.portalActConsts = { PROJECT_PATH, DEVICE_DECISION_PATH };
 if (cellProxy) {
   const proxy = cellProxy;
   const asks = new ProjectAsks({
+    dataDir: cfg.dataDir,
     tabs: (u) => projects.tabsFor(auth, u),
     call: async (project, p, body) => {
       const cell = projects.cellOf(project);
@@ -6079,8 +6081,10 @@ if (cellProxy) {
     log: (line) => console.log(line),
   });
   proxy.onMasterMessage = (cellId, projectName, msg) => masterInbox.receiveFromCell(cellId, projectName, msg);
-  agents.messageMaster = (a) =>
-    masterInbox.sendLocalToMaster({
+  agents.messageMaster = (a) => {
+    // w11553: on a hub with no project of its own, a project chat left here speaks for no project.
+    if (isPortalOnlyHub(cfg)) return `refused: ${movedChatNotice(projectOf(cfg).name)}`;
+    return masterInbox.sendLocalToMaster({
       projectId: HUB_PROJECT,
       projectName: projectOf(cfg).name,
       username: a.username,
@@ -6091,6 +6095,7 @@ if (cellProxy) {
       verifiedPersonWords: a.verifiedPersonWords,
       humanTurn: a.humanTurn,
     });
+  };
   agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
   // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
   agents.orchestrators.remotePersonAsks = async (userId) => {
