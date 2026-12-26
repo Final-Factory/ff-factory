@@ -78,6 +78,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
 
   // ---- Skip once paused and drained (0 live agents and 0 running sandbox editors) ----
   'pool.tick': 'skip-when-paused-quiet',
+  sandboxWorkers: 'skip-when-paused-quiet',
   'ticketLook.refresh': 'skip-when-paused-quiet',
   slotTick: 'skip-when-paused-quiet',
   'benchTurn.tick': 'skip-when-paused-quiet',

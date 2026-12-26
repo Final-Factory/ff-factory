@@ -86,7 +86,7 @@ export const stopLanesForTests = async (): Promise<void> => void (await Promise.
 const stops = new Set<() => Promise<void>>();
 
 /** A lane running `file` (a module that calls serveChecks). `name` and `tag` word its errors. */
-export function checkLane<T extends Table>(file: URL, name: string, tag: string): CheckLane<T> {
+export function checkLane<T extends Table>(file: URL, name: string, tag: string, startMs = START_MS): CheckLane<T> {
   let worker: { w: Worker; port: MessagePort; state: Int32Array; since: number; lost: (why: string) => void } | undefined;
   let nextId = 1;
   const pending = new Map<number, Waiting>();
@@ -167,9 +167,9 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string)
         // (Node's own answer, undocumented: writeLane.test.ts holds it).
         const ended = runs === ENDED || (runs === SERVING && (port.postMessage(null) as unknown) !== true);
         // One that begins to serve in this moment is not given up: it may have a step under way.
-        if (ended || (runs === 0 && now - since >= START_MS && Atomics.compareExchange(state, RUNS, 0, GIVEN_UP) === 0)) {
+        if (ended || (runs === 0 && now - since >= startMs && Atomics.compareExchange(state, RUNS, 0, GIVEN_UP) === 0)) {
           void w.terminate(); // one still starting must not run later what its asker now does itself
-          lost(ended ? 'stopped' : `did not start in ${START_MS / 1000} s`);
+          lost(ended ? 'stopped' : `did not start in ${startMs / 1000} s`);
           return true;
         }
         if (now >= until) return false;

@@ -156,3 +156,10 @@ test('holdsOwnTicket: granted, not revoked, a worker\'s own; a harness ticket ne
   assert.equal(isHarnessTicket({ session: '', what: 'running editor x' }), true);
   assert.equal(sessionMatches('', SESSION), false);
 });
+
+test('w11563: a ticket of a worker this portal does not know is not taken back, and its helper runs on', () => {
+  const { root, name } = setup();
+  const f = fakes();
+  assert.match(revokeTicket(root, msg(name), f.deps, () => 'not known here'), /refused: not known here/);
+  assert.equal(revokeTicket(root, msg(name), f.deps, () => undefined), `revoked ${name}`, 'the control');
+});

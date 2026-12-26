@@ -601,10 +601,10 @@ export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[]
   return out;
 }
 
-/** w11545: why a worktree in a worker's temp folder stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
+/** w11545: why a worktree in a worker's temp folder or sandbox stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
 function workerWhy(p: string, rp: string, g: CleanupGuard): string | undefined {
-  const { resumable, workerTemps } = g;
-  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}) };
+  const { resumable, workerTemps, keptSandboxes } = g;
+  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}), ...(keptSandboxes ? { keptSandboxes } : {}) };
   return neverDelete(p, own, { claudeWorktrees: true }) ?? neverDelete(rp, own, { claudeWorktrees: true });
 }
 

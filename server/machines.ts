@@ -648,7 +648,7 @@ export class RemoteSession implements SessionHandle {
 
   dispose() {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -729,6 +729,7 @@ export class MachineManager {
       Object.assign(m, { status: 'error', statusDetail: `a portal restart interrupted its deploy${m.statusDetail ? ` (at: ${m.statusDetail})` : ''}` });
       store.putMachine(m);
     }
+    for (const m of store.machines.values()) this.forgetRestored(m);
     // max_agents went with main-clone workers (w536): an old record's is dropped, and said once, after index.ts has
     // wired report.
     const dropped: string[] = [];
@@ -3627,6 +3628,11 @@ export class MachineManager {
     this.store.putSession(s.info);
   }
 
+  /** w11563: some of the worker's requests are in another portal. */
+  isSplit(info: SessionInfo): boolean {
+    return !!this.store.split?.(info);
+  }
+
   forget(s: RemoteSession) {
     this.liveRemoteIds.delete(s.info.id);
     const m = this.store.machines.get(s.info.machineId ?? '');
@@ -3842,6 +3848,13 @@ export class MachineManager {
     return m.id;
   }
 
+  /** w11563: a removed session the store has again was restored: forgotten as removed, so it is not stopped once it moves to another portal. */
+  private forgetRestored(m: Machine) {
+    if (!m.removedSessions?.some((id) => this.store.sessions.has(id))) return;
+    m.removedSessions = m.removedSessions.filter((id) => !this.store.sessions.has(id));
+    this.store.putMachine(m);
+  }
+
   /** The welcome a daemon gets on connecting, and again when its hello moved its pool (w513). */
   private welcomeOf(m: Machine, sessions = m.sessionIds.filter((sid) => this.store.sessions.has(sid)).map((sid) => ({ id: sid, lastSeq: this.store.lastSeq(sid) }))) {
     // w2313: every session the machine has NOW. The daemon stops each one the welcome does not name, and attach's list is
@@ -3859,7 +3872,8 @@ export class MachineManager {
     const split = this.store.split;
     const partKnown = split ? [...this.store.sessions.values()].filter((s) => split(s)).map((s) => s.id) : [];
     const named = new Set(sessions.map((s) => s.id));
-    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id));
+    this.forgetRestored(this.store.machines.get(m.id) ?? m);
+    const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id) && !split?.({ id }));
     return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 

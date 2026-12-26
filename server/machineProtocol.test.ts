@@ -350,11 +350,13 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older daemon ignores it; an older portal never sends it, and only the portal's own agents are then held, as before.
 // w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
 // drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
+// w11563 (no bump): `split?` on `remove` (portal to daemon, optional): the worker has requests in another portal too, so what it left stays.
+// An older daemon ignores it and removes as before; an older portal omits it, and `partKnown` of the welcome still names such a worker.
 // w11545 (no bump): `handedOver?` on `sandboxes` (daemon to portal, optional): the project whose child daemon has these folders now. An
 // older portal ignores it and keeps its list; an older daemon never sends it, and nothing is then marked for another computer.
 // w11555 (no bump): `gitLaunch`, optional, in LaunchSpec (daemon to its own agent host only). A daemon refuses one a cell sends
 // (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a daemon that fences its runs adopts no such host.
-const DECIDED = { protocol: 9, fingerprint: '2aaf94fbadcde9ad' };
+const DECIDED = { protocol: 9, fingerprint: '63dcc47f584a5e8d' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

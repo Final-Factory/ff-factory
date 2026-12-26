@@ -25,6 +25,7 @@ import { agentPath, macReloadLines, nodeSupport, plist } from './machineDeploy.t
 import type { Config } from './config.ts';
 import type { HostStats, ImageInput, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
+import { startCheck } from './startChecks.ts';
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
@@ -154,6 +155,8 @@ async function setup() {
     // The link closed after the last session/machine update it carried; their saves land before the folder goes.
     store.flush();
     await store.saved();
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
     // A daemon that just shut down may still finish a write there (ENOTEMPTY, seen on CI).
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };

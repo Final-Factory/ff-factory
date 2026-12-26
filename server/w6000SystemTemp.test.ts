@@ -163,6 +163,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
   'server/machineLink.ts': [1, "mkdtemp in the portal's data folder (<dataDir>/update-bundles): the scratch repository a rollback bundle is made in (w11146), removed after it"],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],
+  'machine/sandboxWorkers.ts': [1, 'mkdtemp in the sandbox\'s own notes folder .ff-workers (inside the sandboxes root): a note is written there whole, then moved into place (w11563)'],
   'machine/testReposAside.ts': [1, 'mkdtemp in <root>/backups/closed-test-repos/<session> (inside the root): the folder a throwaway test repository is moved to (w11265)'],
   'machine/tempAudit.ts': [1, 'reads only (w11505): the system temp folders the hourly temp audit lists'],
   'machine/runnerAdopt.ts': [1, 'mkdtemp in <root>/tmp-daemon (inside the root): a fresh stage for each ffu_runner_adopt run (w7725), removed after it'],
