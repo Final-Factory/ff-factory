@@ -15,7 +15,6 @@
 // (the master view's "FF Factory (the portal)" choice), and its device is approved by the command before the sign-in, so
 // owner device approval (w7474) neither holds it nor notifies the owners. It is deleted the same way, devices and all. With device approval for members on, the probe's own browser is
 // approved by the command itself (it waits like any member's first sign-in), and goes with the login.
-import { HUB_PROJECT } from './auth.ts';
 
 export interface ProbeProject {
   id: string;
@@ -110,7 +109,7 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
 
   for (const p of active) {
     const has = granted.includes(p.id);
-    if (p.builtIn ?? p.id === HUB_PROJECT) {
+    if (p.builtIn) {
       const r = await call('/api/intake', {}, cookie);
       out.push({ what: `${p.id}'s pages (/api/intake)`, want: has ? '200' : '403', got: String(r.status), ok: r.status === (has ? 200 : 403) });
     } else {
