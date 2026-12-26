@@ -248,6 +248,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   machineConfigSent: 'state',
   portalUrl: 'install',
   sessionIds: 'state',
+  removedSessions: 'state',
   info: 'state',
   gh: 'state',
   steam: 'state',

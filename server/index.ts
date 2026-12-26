@@ -5389,11 +5389,12 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  if (!m.sandboxes?.length) return { ...m, sessionIds: agentsAtWork(m).machine };
+  const { removedSessions: _, ...shown } = m;
+  if (!m.sandboxes?.length) return { ...shown, sessionIds: agentsAtWork(m).machine };
   // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
   const free = agents.sandboxesFree(m.id, m.sandboxes);
   const at = agentsAtWork(m);
-  return { ...m, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
+  return { ...shown, sandboxes: m.sandboxes.map((sb, i) => ({ ...sb, free: free[i], sessionIds: at.sandboxes[i] })), sessionIds: at.machine };
 }
 /**
  * w6993 (lothsahn: "Isn't this a bunch of data the portal tracks and sends that can slow things down?"): a machine and each

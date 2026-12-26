@@ -15,6 +15,8 @@ import { closedWorkWhy, neverDelete, runCleanup, type CleanupGuard, type Cleanup
 import { judgeSession, judgeWithGit, type CleanupFacts } from './cleanupFolders.ts';
 import { at, own, world as slotWorld, NOW } from './ffuSlotsTestKit.ts';
 import { HostWatch, type HostWatchDeps } from '../machine/hostWatch.ts';
+import { MachineManager } from './machines.ts';
+import type { Machine } from '../shared/types.ts';
 import { planWorktrees } from './ownLeftovers.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
@@ -121,7 +123,7 @@ test('w11545: before the welcome no worker is known, and the facts say so', (t) 
   const d = daemon(t, w.root, ['b27e1b00'], 'on');
   assert.ok(d.cleanupFacts().known?.includes('b27e1b00'));
   d.welcomed = false;
-  assert.equal(d.cleanupFacts().known, undefined);
+  assert.deepEqual(d.cleanupFacts().known, []);
   assert.deepEqual(d.closedSessionDirs(), []);
   d.portalSessions = new Set();
   assert.match(neverDelete(path.join(w.temp, 'ffa-b27e1b00'), d.cleanupGuard()) ?? '', /./);
@@ -389,4 +391,53 @@ test('w11545: the time of the split is its report\'s; a portal never split has n
   assert.equal(splitTime(w.root), undefined);
   fs.writeFileSync(path.join(w.root, H4_REPORT), 'x');
   assert.equal(splitTime(w.root), fs.statSync(path.join(w.root, H4_REPORT)).mtimeMs);
+});
+
+test('w11545: an agent its portal removed while this computer was offline is stopped at the next welcome, also after a restart here', (t) => {
+  const w = place(t);
+  w.folder('e3fcc507');
+  const d = daemon(t, w.root, [], 'on');
+  const gone = agent(d, 'e3fcc507', true);
+  const moved = agent(d, 'a04b9811', true);
+  (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'welcome', machineId: 'w11545-box', maxSessions: 4, sessions: [], resumable: [], owners: {}, removed: ['e3fcc507'] });
+  assert.deepEqual([gone.stopped, moved.stopped], [1, 0], 'only the one the portal says it removed');
+  assert.equal((d as unknown as { hostStranger(id: string): string | undefined }).hostStranger('e3fcc507'), undefined, 'a host that hangs is ended too');
+  assert.deepEqual(d.cleanupFacts().known, [], 'and what it left is still not judged finished');
+});
+
+test("w11545: removing a worker whose requests are partly in another portal keeps its temp folder; a known one's goes", async (t) => {
+  const w = place(t);
+  const part = w.folder('e3fcc507');
+  const mine = w.folder('04aee803');
+  const d = daemon(t, w.root, ['e3fcc507', '04aee803'], 'on');
+  d.partKnown = new Set(['e3fcc507']);
+  (d as unknown as { ensureBashTmp(): Promise<void> }).ensureBashTmp = async () => undefined;
+  for (const sessionId of ['e3fcc507', '04aee803']) (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'remove', sessionId });
+  for (let i = 0; i < 100 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual([fs.existsSync(part), fs.existsSync(mine)], [true, false]);
+});
+
+test('w11545: a host of an unknown worker that this daemon could not take over holds its sandbox', (t) => {
+  const w = place(t);
+  const d = daemon(t, w.root, ['04aee803'], 'on') as unknown as { hostsRoot: string; lingeringHosts(): { sessionId: string; sandbox?: string }[] };
+  for (const [id, pid] of [['e3fcc507', process.pid], ['04aee803', process.pid], ['a04b9811', 2 ** 30]] as const) {
+    const dir = path.join(d.hostsRoot, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({ hostProtocol: 0, pid, startedAt: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dir, 'place.json'), JSON.stringify({ sandbox: 'agent3' }));
+  }
+  assert.deepEqual(d.lingeringHosts().map((h) => [h.sessionId, h.sandbox]), [['e3fcc507', 'agent3']], 'not a known one (the watch ends it), nor one that is gone');
+});
+
+test('w11545: the portal remembers whom it removed on a computer and says so at each welcome', () => {
+  const m = { id: 'box', sessionIds: ['04aee803', 'e3fcc507'], sandboxes: [], removedSessions: ['a04b9811'] } as unknown as Machine;
+  const store = { machines: new Map([['box', m]]), sessions: new Map([['04aee803', { id: '04aee803' }]]), putMachine: () => undefined, lastSeq: () => 0, work: new Map() };
+  const mgr = Object.assign(Object.create(MachineManager.prototype) as object, {
+    store, liveRemoteIds: new Set(), sentResumable: new Map(), resumableNow: () => ({ ids: [], wakes: {}, owners: {}, mayReturn: [], saidDone: [], ffuQueued: [], key: '' }),
+  }) as unknown as { forget(s: unknown): void; welcomeOf(m: Machine): { removed?: string[]; sessions: { id: string }[] } };
+  mgr.forget({ info: { id: 'e3fcc507', machineId: 'box' } });
+  assert.deepEqual(m.sessionIds, ['04aee803']);
+  const said = mgr.welcomeOf(m);
+  assert.deepEqual(said.removed, ['a04b9811', 'e3fcc507']);
+  assert.deepEqual(said.sessions.map((s) => s.id), ['04aee803']);
 });

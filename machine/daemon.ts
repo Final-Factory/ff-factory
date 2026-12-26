@@ -4395,7 +4395,7 @@ export class Daemon {
       ...(this.owners ? { owners: this.owners, ...(this.ownersAt ? { ownersAt: this.ownersAt } : {}) } : {}),
       ...(this.ffuQueued.length ? { ffuQueued: this.ffuQueued } : {}),
       // w11545: only once the portal has said who it has; until then no worker is known, so none is judged finished.
-      ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.portalKnows(id)) } : {}),
+      known: this.welcomed ? [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.portalKnows(id)) : [],
       open: this.staleCtx?.open ?? [],
       closed: this.staleCtx?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -6482,6 +6482,12 @@ export class Daemon {
       if (out.has(id) || !s.followed || (this.entries.get(id)?.s === s && !this.strangers.has(id))) continue;
       const sandbox = hostPlace(s.dir)?.sandbox;
       out.set(id, { sessionId: id, pid: s.hostPid ?? 0, ...(sandbox ? { sandbox } : {}), since: new Date().toISOString() });
+    }
+    // w11545: a host this daemon could not take over, of a worker its portal does not know: left running, so its sandbox is not free.
+    for (const h of hostFolders(this.hostsRoot)) {
+      if (out.has(h.sessionId) || this.hostSessions.get(h.sessionId)?.followed || this.entries.has(h.sessionId) || !h.record || !pidAlive(h.record.pid) || !this.hostStranger(h.sessionId)) continue;
+      const sandbox = hostPlace(h.dir)?.sandbox;
+      if (sandbox) out.set(h.sessionId, { sessionId: h.sessionId, pid: h.record.pid, sandbox, since: h.record.startedAt });
     }
     return [...out.values()];
   }
@@ -10234,9 +10240,10 @@ export class Daemon {
         this.partKnown = new Set(msg.partKnown);
         // w11545: before anything below writes who this portal knows. One it does not name that still runs may belong to a project's own
         // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
+        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id)) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
         const wereStrange = new Set(this.strangers);
         this.strangers.clear();
-        for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);
+        for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && !this.removedHere.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);
         for (const id of this.strangers) if (!wereStrange.has(id)) log(`agent ${id} runs here, but this computer's portal does not list it (w11545): left running, and its folder and sandbox stay its own`);
         this.welcomed = true;
         this.welcomedLink = this.ws;
@@ -10583,6 +10590,7 @@ export class Daemon {
         return;
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
+        const known = this.portalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         this.strangers.delete(msg.sessionId);
         this.removedHere.add(msg.sessionId);
         e?.s.stop();
@@ -10592,6 +10600,7 @@ export class Daemon {
         // Its own GitHub App tokens file goes too (w5547).
         const own = sessionTokensDir(ghAppPaths(appDirOfConfig(this.cfg)).sessions, msg.sessionId);
         if (own) fs.rmSync(own, { recursive: true, force: true });
+        if (!known) return;
         // Its own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene"), unless it became Git Bash's /tmp (w603).
         // /tmp is looked up again first: it moves to the first bash's TMP whenever the user's MSYS processes all ended, and a
         // value up to 5 minutes old removed a folder that had just become /tmp (w3559: every bash on LothDesktop, ffu's CI

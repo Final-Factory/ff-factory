@@ -54,7 +54,7 @@ export interface CleanupFacts {
   live: string[];
   /** Sessions a request still waits for (server/resumable.ts resumableSessions). */
   resumable: string[];
-  /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; absent (an older daemon, before the welcome): none is known, so none is judged finished. */
+  /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; empty before the welcome, absent from an older daemon: none is known, so none is judged finished. */
   known?: string[];
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
   owners?: Record<string, SessionOwner>;

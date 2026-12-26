@@ -342,7 +342,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
 // w11545 (no bump): `partKnown?` on `welcome` (portal to daemon, optional): workers whose requests are partly in another portal. An
 // older daemon ignores it and judges them as before; an older portal omits it, and this daemon then takes each worker it names as known.
-const DECIDED = { protocol: 9, fingerprint: '7704c2f4d5ea02fb' };
+// w11545 (no bump): `removed?` on `welcome` (portal to daemon, optional). An older daemon ignores it and stops every agent the welcome
+// does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
+const DECIDED = { protocol: 9, fingerprint: '36798f9066ca65aa' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

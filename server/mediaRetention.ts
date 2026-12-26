@@ -220,7 +220,8 @@ export async function runMediaRetention(o: {
     if (!d.isDirectory()) continue;
     const dir = path.join(o.uploadDir, d.name);
     const s = sessions.get(d.name);
-    // w11545: after a split, a session this portal does not have (or has only in part) may be at work in the other portal.
+    // w11545: after a split, a session this portal does not have (or has only in part) may be at work in the other portal; and a
+    // request that moved may name a picture of any session from before the split, which this portal's ledger no longer shows.
     const whole = holds.sessions.has(d.name) || (!!o.split && (!s || o.split.part(s)));
     // A worker's transcript is idle from its last activity; a chat that never goes idle counts each picture from its own time.
     const idleFrom = s && s.kind === 'worker' ? Date.parse(s.lastActivityAt) || 0 : 0;
@@ -231,7 +232,7 @@ export async function runMediaRetention(o: {
       if (!st?.isFile()) continue;
       add(summary.inventory.uploads, st.size);
       if (Math.max(st.mtimeMs, idleFrom) > cutoff) add(summary.keptYoung, st.size);
-      else if (whole || named(f.name.slice(0, f.name.lastIndexOf('.')))) add(summary.keptReferenced, st.size);
+      else if (whole || (!!o.split && st.mtimeMs <= o.split.at) || named(f.name.slice(0, f.name.lastIndexOf('.')))) add(summary.keptReferenced, st.size);
       else picked.push({ file: path.join(dir, f.name), bytes: st.size, with: [] });
     }
     await take(dir, `uploads of session ${d.name}`, picked);
