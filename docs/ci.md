@@ -160,7 +160,8 @@ Known causes, so a future failure can be named at once:
   hit the watchdog twice on shard 3 with no test failing.
   **The unit-test shards** (w11543): `scripts/test-shards.ts` deals the files out by the times recorded in
   `.github/unit-test-times.json`. Node's `--test-shard` dealt them in turn: in run 51883625217 (six shards) one shard got
-  708 s of file time and another 1097 s, and they took 278-398 s (measured). A new file needs no entry; the coverage job
+  708 s of file time and another 1097 s, and the jobs took 278-398 s (measured). One file's time differs by up to half from run to run (measured), so take the
+  times from three runs or more. A new file needs no entry; the coverage job
   fails on a test file no shard ran and warns when the shards have grown uneven. Then record the times again from a few
   green runs: each shard's times are its `unit-times-<shard>` artifact, one folder per run.
 

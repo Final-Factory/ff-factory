@@ -1,6 +1,6 @@
 /**
- * w5679: one coverage table from the unit-test shards. CI's Linux unit run is split across runners (`node --test
- * --test-shard=i/n`), each writing node's lcov report of the files its tests loaded; a file loaded by tests in two shards
+ * w5679: one coverage table from the unit-test shards. CI's Linux unit run is split across runners (`scripts/test-shards.ts`
+ * deals the files), each writing node's lcov report of the files its tests loaded; a file loaded by tests in two shards
  * shows up in both. This adds them up (a line's, a function's and a branch's hits summed) and prints the table node's
  * own `--experimental-test-coverage` prints for one run: the coverage of the whole suite, none lost to the split.
  *
