@@ -598,14 +598,15 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
     inside.pool.list = () => [{ id: 'slot1', path: sbPath }];
     inside.pool.switch = async (id, branch) => (switched.push(`${id}:${branch}`), { from: 'nightly/x', to: branch, notes: [] });
     inside.slots.holds = async () => ({ reqs, unity: [] });
-    const sent: { type: string; ok?: boolean; error?: string }[] = [];
-    inside.send = (m) => sent.push(m as (typeof sent)[number]);
-    const ask = async (id: string) => {
-      inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
-      const answer = () => sent.find((m) => (m as { id?: string }).id === id);
-      for (let i = 0; i < 100 && !answer(); i++) await new Promise((r) => setTimeout(r, 50));
-      return answer()!;
-    };
+    type Answer = { type: string; id?: string; ok?: boolean; error?: string };
+    const waiting = new Map<string, (m: Answer) => void>();
+    inside.send = (m) => waiting.get((m as Answer).id ?? '')?.(m as Answer);
+    // The answer itself is awaited: a fixed 50 ms was too short on a busy CI computer (w11565).
+    const ask = (id: string) =>
+      new Promise<Answer>((answered) => {
+        waiting.set(id, answered);
+        inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
+      });
     // The night (w3598's attempt 2) runs in slot1: its shell is this test's own process, so it is alive.
     fs.mkdirSync(path.join(dir, 'nightly-history', 'state'), { recursive: true });
     const state = path.join(dir, 'nightly-history', 'state', '2026-11-08.json');
