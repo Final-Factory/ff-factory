@@ -3420,7 +3420,7 @@ LothDesktop and Beast, not just when BEAST is full").
     - **The lift always brings them back, with nobody at the machine.** The portal sends `why: null` at once (a config change,
       `hold_machine` lift), and at every connect, so a hold lifted while the link was down lifts when it comes back. Each
       suspended listener is resumed. If the portal is gone for good, the daemon lets a hold it has not heard repeated for 12 h
-      lapse (`HOLD_LAPSE_MS`). A Dev Drive grow while held (it ends every process on the drive, w3721) leaves its runners in
+      lapse (`HOLD_LAPSE_MS`). A Dev Drive grow while held (it stops the runners on the drive, w3721, w11541) leaves its runners in
       `startOnLift`; the lift starts them (`runnerRestartScript`), and one that fails is tried again at each look.
     - **A hold of weeks costs no registration.** GitHub removes a non-ephemeral runner it has not seen connect for 14 days
       ([changelog 2022-08-03](https://github.blog/changelog/2022-08-03-github-actions-remove-offline-self-hosted-runners)), so a

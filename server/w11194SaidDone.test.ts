@@ -17,7 +17,8 @@ const MIN = 60_000;
 /** The daemon's question, answered: nobody uses it and its worker is not back. */
 const free = async () => undefined;
 const who = { GIT_AUTHOR_NAME: 'Dev', GIT_AUTHOR_EMAIL: '1+dev@users.noreply.github.com', GIT_COMMITTER_NAME: 'Dev', GIT_COMMITTER_EMAIL: '1+dev@users.noreply.github.com' };
-const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env: { ...process.env, ...who, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// No background maintenance: its .git/objects/maintenance.lock went away under age()'s walk in CI (ENOENT, w11541).
+const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...a], { cwd, env: { ...process.env, ...who, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 function world(t: TestContext) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-saiddone-'));

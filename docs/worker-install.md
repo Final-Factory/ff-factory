@@ -2025,11 +2025,16 @@ machine, and it does not move to another computer), tries it again every minute 
 resumes on it once the drive is back. `server/w7656GrowCheckIn.test.ts` and `server/machineGuard.test.ts` show both halves. While it grows, new agents and editors wait (`blockReason`), and
 the guard does not look at the drive, which is detached on purpose.
 
-The detach ends every process run from the drive, GitHub Actions runners included (w3721: LothDesktop's ffu-lothdesktop-1 and
--2 live in `V:\ffw\ffu-runners`, and the 2026-11-08 20:33 UTC grow left both offline). So the grow also waits while a runner
-whose folder is on the drive runs a job, and afterwards starts again each such listener that was up before and is gone: the
-scheduled task whose action names the runner folder, else its `run.cmd` (`runnerRestartScript`). The portal hears "Dev Drive:
-CI runners started again", or "... still down" with the reason.
+The detach ends no process by itself: a GitHub Actions runner run from the drive either dies with it (w3721: LothDesktop's
+ffu-lothdesktop-1 and -2 live in `V:\ffw\ffu-runners`, and the 2026-11-08 20:33 UTC grow left both offline) or lives on over
+a mapping that is gone and crashes later (w11541: after the 2026-12-25 23:12 UTC grow both did, `Runner.Listener.exe`
+c0000006, underlying status 0xC000026E `STATUS_VOLUME_DISMOUNTED`, 10 and 34 minutes on; the guard had taken them for up and
+started neither again). So the grow waits while a runner whose folder is on the drive runs a job, then stops every idle one
+(`winStopScript`, which refuses while the runner has a job) and sees each gone before the drive is taken away. One that took a
+job at the last moment, or cannot be stopped, puts the grow off (2 or 30 minutes) and those already stopped start again. After
+the grow, done or failed, each is started afresh (`runnerRestartScript`); a held machine's wait for the lift, and LothLaptop's
+for its own look (w8413). Until then nothing else in the daemon starts one (`runnerTaken`). The portal hears "Dev Drive: CI
+runners started again", or "... still down" with the reason.
 
 The grow is the SYSTEM task `ffsb-helper-grow` (`scripts/privileged/ffsb-helper.ps1` `grow`), with fixed arguments like the
 other helpers. It reads only `wantGB` from the state file and refuses a size that is smaller (ReFS cannot shrink), larger than
