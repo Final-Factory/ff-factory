@@ -21,6 +21,12 @@ import { readGitStatus } from './gitStatus.ts';
 import { bus } from './store.ts';
 import type { GitStatus, Machine, MachineSandbox, SandboxPoolSettings } from '../shared/types.ts';
 import type { TrimPolicy } from './cacheTrim.ts';
+import { useSpawnThread } from './spawnThread.ts';
+
+// w11543: on Linux a program started from this process is a fork() of it, and a test file with its machines is 300-500 MB:
+// 19 ms a program against 3 ms from a small process (measured), for about 70 programs a test machine. So they start from the
+// helper process the portal starts its own from there (w10867). The other systems do not copy the process.
+if (process.platform === 'linux') useSpawnThread('process');
 
 export const GB = 1024 ** 3;
 
