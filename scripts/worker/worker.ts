@@ -2120,7 +2120,7 @@ export function strangersLeft(root: string, sandboxes: string, daemonDir: string
     return [
       ...folders,
       ...slots.flatMap((s) => [s.holder ?? s.freedFrom].flatMap((w) => (w && strange(w) ? [`ffu ${s.id} (worker ${w})`] : []))),
-      ...rescues.flatMap((r) => (!r.pushed && strange(r.holder) ? [`branch ${r.branch} in ${path.join(root, FFU_SLOTS_DIR, 'repo')}, on no remote (worker ${r.holder})`] : [])),
+      ...rescues.flatMap((r) => ((!r.pushed || r.leftOut?.some((f) => !f.build)) && strange(r.holder) ? [`branch ${r.branch} in ${path.join(root, FFU_SLOTS_DIR, 'repo')}, not all of it on a remote (worker ${r.holder})`] : [])),
     ];
   } catch (e) {
     return [...folders, `the ffu slots (slots.json could not be read: ${(e as Error).message})`];
