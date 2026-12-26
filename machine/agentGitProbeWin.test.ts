@@ -91,8 +91,9 @@ test('a Low worker cannot lead cmd and bin to a Medium folder', { skip }, (t) =>
 
 test('a junction to a Low folder that holds a Medium program is refused', { skip }, (t) => {
   const r = rig(t);
-  const { made } = swapped(t, r, 'a Low folder with a Medium program', r.decoy('mixed', true, 'medium'));
+  const { made, level } = swapped(t, r, 'a Low folder with a Medium program', r.decoy('mixed', true, 'medium'));
   assert.equal(made, true);
+  assert.equal(level, 'medium', 'what the check is for');
   assert.match(agentGitProblem(r.git) ?? '', /through a link/);
 });
 
