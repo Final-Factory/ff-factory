@@ -11,12 +11,18 @@
  * launcher, are untouched. A worker thread has an `fs` of its own: the check threads (checkLane.ts) are handed the fence with each
  * ask and wrap theirs too (fenceThread); any other thread, and any other program, is not covered here.
  *
+ * Reads are not passed on by themselves: they are many, and most only decide something. Work whose reads end up somewhere (an
+ * archive, a push) runs in readFenced(): there each read by path outside the folders it names is made inside the fence too, and
+ * the ways to read that have no such form are refused (w11561).
+ *
  * One node serves the calls of a minute and more; a worker thread holds its pipes, so that a *Sync call can wait for the answer.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from 'node:worker_threads';
 import { laneFence } from './checkLane.ts';
@@ -35,7 +41,9 @@ const IDLE_MS = 60_000;
 const SYNC_MS = 120_000;
 /** A call nothing waits on in place: long enough for a big tree, and still an end to one that hangs. */
 const ASYNC_MS = 30 * 60_000;
-const LINE_MAX = 1024 * 1024;
+const LINE_MAX = 8 * 1024 * 1024;
+/** What one answer about a folder's names or a whole file may be, before JSON and base64 (w11561). */
+const ANSWER_MAX = 5 * 1024 * 1024;
 /** What one read of an open file brings at most (base64 in one answer line), and one write takes. */
 const READ_MAX = 512 * 1024;
 const WRITE_MAX = 4 * 1024 * 1024;
@@ -51,11 +59,36 @@ const AT = {
   stat: async (h) => JSON.stringify(await h.stat()),
   close: (h, id) => (held.delete(id), h.close()),
 };
+const F = fs.constants, KINDS = ['isFile', 'isDirectory', 'isSymbolicLink', 'isFIFO', 'isSocket', 'isCharacterDevice', 'isBlockDevice'];
+const much = (what) => Object.assign(new Error('EFBIG: ' + what + ' is too big to be read through the worker fence'), { code: 'EFBIG' });
+const look = (fn) => async (p, sure) => { const st = sure ? await fs.promises[fn](p, { bigint: true }) : fs[fn + 'Sync'](p, { bigint: true, throwIfNoEntry: false }); return st ? Object.fromEntries(Object.entries(st).filter(([, v]) => typeof v === 'bigint').map(([k, v]) => [k, String(v)])) : null; };
+const READ = {
+  stat: look('stat'), lstat: look('lstat'),
+  access: async (p, mode) => { await fs.promises.access(p, mode); return 0; },
+  exists: async (p) => fs.existsSync(p),
+  readlink: (p) => fs.promises.readlink(p),
+  realpath: (p) => fs.promises.realpath(p),
+  realpathJs: async (p) => fs.realpathSync(p),
+  readdir: async (p, recursive) => (await fs.promises.readdir(p, { withFileTypes: true, recursive: !!recursive })).map((d) => [d.name, KINDS.findIndex((k) => d[k]()) + 1, require('node:path').relative(p, d.parentPath)]),
+  // Never waits for a pipe's writer: what a run put at the name may be anything.
+  readFile: async (p) => {
+    const h = await fs.promises.open(p, F.O_RDONLY | (F.O_NONBLOCK || 0));
+    try {
+      const st = await h.stat();
+      if (st.isDirectory()) throw Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' });
+      if (!st.isFile()) throw Object.assign(new Error('EINVAL: ' + p + ' is no regular file'), { code: 'EINVAL' });
+      const all = [];
+      for (let n = 0; ; ) { const b = Buffer.alloc(65536), { bytesRead } = await h.read(b, 0, b.length, null); if (!bytesRead) break; if ((n += bytesRead) > ${ANSWER_MAX}) throw much(p); all.push(b.subarray(0, bytesRead)); }
+      return Buffer.concat(all).toString('base64');
+    } finally { await h.close(); }
+  },
+};
 const run = (line) => {
   const { i, s, f, a } = JSON.parse(line);
   const args = a.map(own);
   try {
-    if (f === '$open') fs.promises.open(...args).then((h) => (held.set(i, h), say(i, String(i))), (e) => say(i, undefined, e));
+    if (f === '$read') READ[args[0]](args[1], args[2]).then((v) => { const said = JSON.stringify(v); if (JSON.stringify(said).length > ${ANSWER_MAX} * 1.4) throw much(args[1]); say(i, said); }).catch((e) => say(i, undefined, e));
+    else if (f === '$open') fs.promises.open(...args).then((h) => (held.set(i, h), say(i, String(i))), (e) => say(i, undefined, e));
     else if (f === '$at') { const [id, what, ...of] = args, h = held.get(id); (what === 'close' ? AT.close(h, id) : AT[what] ? AT[what](h, ...of) : h[what](...of)).then((v) => say(i, v), (e) => say(i, undefined, e)); }
     else if (s) say(i, fs[f + 'Sync'](...args));
     else fs.promises[f](...args).then((v) => say(i, v), (e) => say(i, undefined, e));
@@ -189,11 +222,12 @@ function pathOf(v: unknown): string | undefined {
   return p === undefined || path.isAbsolute(p) ? p : path.join(process.cwd(), p);
 }
 
+const realNow = fs.realpathSync.native;
 /** The folder `p` is in as the disk has it now: a path from elsewhere can lead into a run's folder through a link of the person's own. */
 function realPlace(p: string): string {
   for (let d = path.dirname(p); ; d = path.dirname(d)) {
     try {
-      return path.join(fs.realpathSync.native(d), path.relative(d, p));
+      return path.join(realNow(d), path.relative(d, p));
     } catch {
       if (path.dirname(d) === d) return p;
     }
@@ -221,6 +255,7 @@ function settle(fn: string, at: string, a: Answer): unknown {
     const { message, ...rest } = a.e;
     throw Object.assign(new Error(message ?? `${fn} failed inside the worker fence`), rest);
   }
+  if (fn === '$read') return a.v;
   if (typeof a.v !== 'string') {
     if (fn === 'mkdtemp') throw eperm(fn, at, 'the worker fence gave no folder');
     return undefined;
@@ -231,6 +266,125 @@ function settle(fn: string, at: string, a: Answer): unknown {
     return path.resolve(at) === path.resolve(first) || path.resolve(at).startsWith(path.resolve(first) + path.sep) ? first : undefined;
   }
   throw eperm(fn, at, 'the worker fence answered with another path');
+}
+
+/** The folders whose files the work under way reads itself; undefined outside readFenced(). */
+const reading = new AsyncLocalStorage<readonly string[] | undefined>();
+
+/**
+ * w11561: `work` with every read by path made inside the fence, but for those in `own`: folders of the daemon's that no run can
+ * write. What a run swaps for a link is then followed with the run's rights, never with this account's. It holds for all that
+ * `work` awaits on this thread; the check threads (startChecks.ts) and other programs read as before. With no launcher: plain.
+ */
+export function readFenced<T>(own: readonly string[], work: () => T): T {
+  if (!gitLauncherNow()) return work();
+  if (!undo) throw new Error('the file calls of this process are not wrapped, so its reads cannot be fenced (w11561)');
+  const reach = own.find((d) => reached(path.join(d, 'x')));
+  if (reach !== undefined) throw new Error(`runs can write in ${reach}, so what is there is not read outside the fence (w11561)`);
+  return reading.run(own.map((d) => path.resolve(d)), work);
+}
+
+/** `work` reading as the daemon does everywhere else: for a look that only decides something and needs this account's rights. */
+export const readPlain = <T>(work: () => T): T => reading.run(undefined, work);
+
+/** `o` with each of its methods run in readPlain(). */
+export const readsPlain = <T extends object>(o: T): T =>
+  new Proxy(o, {
+    get(t, k) {
+      const v = Reflect.get(t, k, t) as unknown;
+      return typeof v === 'function' ? (...args: unknown[]) => readPlain(() => (v as (...a: unknown[]) => unknown).apply(t, args)) : v;
+    },
+  });
+
+/** The path of a read that is to be made inside the fence; undefined: a plain one. */
+function fencedPath(v: unknown): string | undefined {
+  const own = reading.getStore();
+  if (!own) return undefined;
+  const p = pathOf(v);
+  if (p === undefined) return undefined;
+  const at = path.resolve(p);
+  return own.some((d) => at === d || at.startsWith(d + path.sep)) ? undefined : p;
+}
+
+const BIG_STATS = Object.getPrototypeOf(fs.lstatSync(path.parse(process.execPath).root, { bigint: true })) as object;
+const NS = ['atime', 'mtime', 'ctime', 'birthtime'] as const;
+function statsOf(at: string, v: unknown, bigint: boolean): fs.Stats | fs.BigIntStats {
+  const all = Object.entries(v && typeof v === 'object' ? v : {});
+  if (!all.length || !all.every(([, x]) => typeof x === 'string' && /^-?\d{1,24}$/.test(x))) throw eperm('stat', at, 'the worker fence answered no file times');
+  const big = Object.fromEntries(all.map(([k, x]) => [k, BigInt(x as string)]));
+  if (bigint) return Object.assign(Object.create(BIG_STATS) as fs.BigIntStats, big);
+  const plain: Record<string, number> = {};
+  for (const [k, x] of Object.entries(big)) if (!k.endsWith('Ns')) plain[k] = Number(x);
+  // As node counts them: whole seconds and the rest apart.
+  for (const k of NS) plain[`${k}Ms`] = Number(big[`${k}Ns`]! / 1_000_000_000n) * 1000 + Number(big[`${k}Ns`]! % 1_000_000_000n) / 1e6;
+  return Object.assign(Object.create(fs.Stats.prototype) as fs.Stats, plain);
+}
+
+type DirentOf = new (name: string, type: number, parentPath: string) => fs.Dirent;
+function namesOf(at: string, v: unknown, types: boolean): (string | fs.Dirent)[] {
+  const odd = (s: string) => s.split(/[\\/]/).includes('..') || path.isAbsolute(s);
+  const { UV_DIRENT_FILE: f, UV_DIRENT_DIR: d, UV_DIRENT_LINK: l, UV_DIRENT_FIFO: p, UV_DIRENT_SOCKET: s, UV_DIRENT_CHAR: c, UV_DIRENT_BLOCK: b, UV_DIRENT_UNKNOWN: u } = fs.constants as unknown as Record<string, number>;
+  const kinds = [u, f, d, l, p, s, c, b] as number[];
+  return (Array.isArray(v) ? v : [undefined]).map((x) => {
+    const [name, kind, below] = (Array.isArray(x) ? x : []) as unknown[];
+    if (typeof name !== 'string' || !name || name === '.' || name === '..' || name.includes('/') || (path.sep === '\\' && name.includes('\\')) || typeof below !== 'string' || odd(below) || kinds[kind as number] === undefined) throw eperm('readdir', at, 'the worker fence answered with no name');
+    return types ? new (fs.Dirent as unknown as DirentOf)(name, kinds[kind as number]!, below ? path.join(at, below) : at) : below ? path.join(below, name) : name;
+  });
+}
+
+interface Read {
+  c: Passed;
+  got: (v: unknown) => unknown;
+}
+
+/** One read as the helper is asked it, and what its answer becomes; undefined: a plain one. */
+function readOf(fn: string, args: unknown[]): Read | undefined {
+  const at = fencedPath(args[0]);
+  if (at === undefined) return undefined;
+  const o = (isOptions(args[1]) ? args[1] : { encoding: args[1] }) as { bigint?: boolean; throwIfNoEntry?: boolean; withFileTypes?: boolean; recursive?: boolean; encoding?: string | null; flag?: string };
+  const ask = (what: string, more?: unknown): Passed => ({ fn: '$read', at, args: [what, at, more ?? null] });
+  const text = (v: unknown) => {
+    if (typeof v !== 'string') throw eperm(fn, at, 'the worker fence answered with no path');
+    return v;
+  };
+  if (o.encoding && ['readdir', 'readlink', 'realpath', 'realpathJs'].includes(fn) && !/^utf-?8$/i.test(o.encoding)) throw eperm(fn, at, 'names are read through the worker fence as UTF-8 only');
+  if (fn === 'stat' || fn === 'lstat') return { c: ask(fn, o.throwIfNoEntry !== false), got: (v) => (v === null && o.throwIfNoEntry === false ? undefined : statsOf(at, v, !!o.bigint)) };
+  if (fn === 'access') return { c: ask(fn, typeof args[1] === 'number' ? args[1] : 0), got: () => undefined };
+  if (fn === 'exists') return { c: ask(fn), got: (v) => v === true };
+  if (fn === 'readdir') return { c: ask(fn, !!o.recursive), got: (v) => namesOf(at, v, !!o.withFileTypes) };
+  if (fn !== 'readFile') return { c: ask(fn), got: text };
+  if (o.flag !== undefined && o.flag !== 'r') throw eperm(fn, at, 'a file is read through the worker fence with no flag');
+  return {
+    c: ask(fn),
+    got: (v) => {
+      const b = Buffer.from(text(v), 'base64');
+      return o.encoding ? b.toString(o.encoding as BufferEncoding) : b;
+    },
+  };
+}
+
+const answered = (r: Read, a: unknown): unknown => {
+  try {
+    return r.got(JSON.parse(String(a)));
+  } catch (e) {
+    throw e instanceof SyntaxError ? eperm('read', r.c.at, 'the worker fence answered no JSON') : e;
+  }
+};
+
+/** A file of a run's as a stream, read inside the fence. */
+async function* bytesOf(at: string, o: { start?: number; end?: number; highWaterMark?: number }): AsyncGenerator<Buffer> {
+  const h = await openThere(at, READ_FLAGS, undefined);
+  try {
+    for (let pos = o.start ?? 0; pos <= (o.end ?? Infinity); ) {
+      const b = Buffer.allocUnsafe(Math.min(READ_MAX, (o.end ?? Infinity) - pos + 1));
+      const { bytesRead } = await h.read(b, 0, b.length, pos);
+      if (!bytesRead) return;
+      pos += bytesRead;
+      yield b.subarray(0, bytesRead);
+    }
+  } finally {
+    await h.close().catch(() => undefined);
+  }
 }
 
 interface Passed {
@@ -244,6 +398,8 @@ interface Passed {
 /** The call to pass on, or undefined when it changes nothing a run reaches. Throws when it may not be made at all. */
 function passed(fn: string, args: unknown[]): Passed | undefined {
   const spots = CHANGES[fn];
+  // What a run may have put at the source would be read with this account's rights, into a place of the daemon's own.
+  if ((fn === 'copyFile' || fn === 'cp') && fencedPath(args[0]) !== undefined && !reached(pathOf(args[1]) ?? '')) throw eperm(fn, String(args[0]), 'a copy out of the worker fence is not made here (w11561)');
   const at = spots.map((i) => pathOf(args[i])).find((p) => p !== undefined && reached(p));
   if (at === undefined) return undefined;
   // Made already: most mkdirs are, and looking changes nothing.
@@ -468,6 +624,8 @@ async function openThere(at: string, flags: unknown, mode: unknown): Promise<Fen
 }
 
 const { O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND } = fs.constants;
+/** Never waits for a pipe's writer (Windows has no such flag). */
+const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
 const writes = (flags: unknown): boolean => (typeof flags === 'number' ? (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) !== 0 : typeof flags === 'string' && !/^(?:r|rs|sr)$/.test(flags));
 
 type Fn = (...args: any[]) => any;
@@ -534,6 +692,50 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
       return p ? await p : plain(...args);
     });
   }
+  // The reads of work in readFenced(), and only those.
+  const readSync = (fn: string, args: unknown[]): { v: unknown } | undefined => {
+    const r = readOf(fn, args);
+    return r && { v: answered(r, passSync(r.c)) };
+  };
+  const readLater = (fn: string, args: unknown[]): Promise<unknown> | undefined => {
+    const r = readOf(fn, args);
+    return r && pass(r.c).then((a) => answered(r, a));
+  };
+  for (const fn of ['stat', 'lstat', 'access', 'readdir', 'readFile', 'readlink', 'realpath']) {
+    // node's own realpath and the system's answer alike but for a drive made with `subst` and the like: each is asked as itself.
+    const here = fn === 'realpath' ? 'realpathJs' : fn;
+    wrap(sync, `${fn}Sync`, (plain) => (...args) => {
+      const r = readSync(here, args);
+      return r ? r.v : plain(...args);
+    });
+    wrap(sync, fn, (plain) => callback(plain, (args) => readLater(here, args)));
+    wrap(later, fn, (plain) => async (...args) => {
+      const p = readLater(fn, args);
+      return p ? await p : plain(...args);
+    });
+  }
+  const native = [sync.realpathSync, sync.realpath] as unknown as { native: Fn }[];
+  native[0]!.native = ((plain: Fn): Fn => (...args) => {
+    const r = readSync('realpath', args);
+    return r ? r.v : plain(...args);
+  })(native[0]!.native);
+  native[1]!.native = callback(native[1]!.native, (args) => readLater('realpath', args));
+  wrap(sync, 'existsSync', (plain) => (...args) => {
+    const r = readSync('exists', args);
+    return r ? r.v : plain(...args);
+  });
+  wrap(sync, 'createReadStream', (plain) => (...args) => {
+    const o = (typeof args[1] === 'string' ? { encoding: args[1] } : (args[1] ?? {})) as { fd?: unknown; encoding?: BufferEncoding; start?: number; end?: number };
+    const p = o.fd == null ? fencedPath(args[0]) : undefined;
+    if (p === undefined) return plain(...args);
+    const from = Readable.from(bytesOf(p, o), { objectMode: false });
+    return o.encoding ? from.setEncoding(o.encoding) : from;
+  });
+  const noRead = (what: string, v: unknown) => {
+    const p = fencedPath(v);
+    if (p !== undefined) throw eperm(what, p, 'it has no form that reads inside the worker fence (w11561)');
+  };
+  for (const [on, name] of [[sync, 'opendirSync'], [sync, 'opendir'], [later, 'opendir'], [sync, 'openAsBlob']] as const) wrap(on, name, (plain) => (...args) => (noRead(name, args[0]), plain(...args)));
   const refuse = (what: string, v: unknown) => {
     const p = pathOf(v);
     if (p !== undefined && reached(p)) checked(what, () => { throw eperm(what, p, "a project's daemon opens no file for writing where its runs can write"); });
@@ -542,15 +744,19 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     wrap(on, name, (plain) => on === later
       ? async (...args) => {
           const p = writes(args[1]) ? pathOf(args[0]) : undefined;
-          return p !== undefined && reached(p) ? openThere(p, args[1], args[2]) : plain(...args);
+          if (p !== undefined && reached(p)) return openThere(p, args[1], args[2]);
+          const from = writes(args[1]) ? undefined : fencedPath(args[0]);
+          return from !== undefined ? openThere(from, READ_FLAGS, undefined) : plain(...args);
         }
       : name === 'open'
         ? callback(plain, (args) => {
             if (writes(args[1])) refuse('open', args[0]);
+            else noRead('open', args[0]);
             return undefined;
           })
         : (...args) => {
             if (writes(args[1])) refuse('open', args[0]);
+            else noRead('openSync', args[0]);
             return plain(...args);
           });
   }

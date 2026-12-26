@@ -1391,6 +1391,53 @@ export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess 
 }
 
 /**
+ * w11561: what git prints in a repository a worker may have written, handed to a git in a repository of the daemon's own that no
+ * worker can write. `from` starts as every git here does (inside the worker fence, with no credentials); `into` starts outside it,
+ * as gitOffThread's `daemonOnly` calls do, and sees of the other only its bytes. Answers the first of the two that failed.
+ */
+export async function gitPipe(from: { args: string[]; cwd?: string; env?: Env; input: string }, into: { args: string[]; cwd: string; env?: Env }, timeoutMs: number): Promise<RunResult> {
+  const f = await gitFence(from.args, { cwd: from.cwd, env: from.env });
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  const o = unscanned(into.args, callEnv(into.env));
+  const g = gitStart(f);
+  const reader = spawn(g.cmd, g.args, { cwd: from.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const writer = spawn('git', o.args, { cwd: into.cwd, env: o.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let late = false;
+  const stop = () => {
+    for (const c of [reader, writer]) {
+      c.kill('SIGKILL');
+      // A child of theirs that lives on would hold the pipes open, and 'close' would never come.
+      for (const s of [c.stdin, c.stdout, c.stderr]) s.destroy();
+    }
+  };
+  const ended = (c: ChildProcessWithoutNullStreams): Promise<RunResult> =>
+    new Promise((resolve) => {
+      let stderr = '';
+      c.stderr.on('data', (b: Buffer) => (stderr = (stderr + b.toString('utf8')).slice(-4000)));
+      c.stdin.on('error', () => undefined);
+      c.stdout.on('error', () => undefined);
+      c.stderr.on('error', () => undefined);
+      c.once('error', (e) => resolve({ code: -1, stdout: '', stderr: e.message }));
+      c.once('close', (code) => resolve({ code: code ?? -1, stdout: '', stderr }));
+    });
+  const read = ended(reader);
+  const wrote = ended(writer);
+  const timer = setTimeout(() => ((late = true), stop()), timeoutMs);
+  let out = '';
+  writer.stdout.on('data', (b: Buffer) => (out = (out + b.toString('utf8')).slice(-4000)));
+  reader.stdout.pipe(writer.stdin);
+  reader.stdin.end(from.input);
+  const w = await wrote;
+  // Nothing takes its output any more.
+  if (w.code !== 0) reader.kill('SIGKILL'), reader.stdout.destroy();
+  const r = await read;
+  clearTimeout(timer);
+  if (late) return { code: -1, stdout: '', stderr: `not done in ${Math.round(timeoutMs / 1000)} s` };
+  if (r.code !== 0 && (r.stderr || w.code === 0)) return { ...r, stderr: r.stderr || `exit ${r.code}` };
+  return { ...w, stdout: out };
+}
+
+/**
  * execFile('git', ...) with the fence, string output. w6554: both spawns (the fence's scan and git) start from the daemon's
  * spawn thread (server/spawnThread.ts; elsewhere it is execFile itself): on 2026-11-27 BEAST's loop was held 19-49 s in one
  * git start here (the clean-up's unpushedWorkWhy). The options are the ones that cross to that thread.

@@ -232,7 +232,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts 2>&1 | tee fence-tests.txt
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts machine/closedFenced.test.ts 2>&1 | tee fence-tests.txt
           # green only when every live test ran (a skipped one passes unseen otherwise)
           grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
 
@@ -278,6 +278,13 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/twoPortals.test.ts 2>&1 | tee two-portals.txt
           grep -E '✔ two portals on one computer' two-portals.txt >/dev/null || { echo '::error::the cases did not run'; exit 1; }
+      - name: The clean-up gaps two portals on one computer had (w11576)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11576TwoPortalGaps.test.ts 2>&1 | tee two-portal-gaps.txt
+          grep -E '^ℹ skipped 0' two-portal-gaps.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.
