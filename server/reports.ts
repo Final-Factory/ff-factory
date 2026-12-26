@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { onDisk } from './reviewMedia.ts';
 import { readJsonDurable, writeFileDurable, writeJsonDurable, isObject } from './durable.ts';
 import { redactValue } from './secrets.ts';
 import { localPath, MD_IMAGE } from '../shared/imagePaths.ts';
@@ -447,7 +448,10 @@ export class ReportStore {
     let copied = 0;
     const keep = (p: string): string | undefined => {
       if (p.startsWith(`/api/reports/${f.id}/media/`)) return p;
-      const file = path.resolve(p);
+      const asWritten = path.resolve(p).toLowerCase();
+      if (f.media[asWritten]) return `/api/reports/${f.id}/media/${f.media[asWritten]}`;
+      // w11564: a review path under the main portal's name for the folder is this portal's own file.
+      const file = this.mediaRoots().map((r) => onDisk(p, r)).find((x) => x) ?? path.resolve(p);
       const key = file.toLowerCase();
       if (f.media[key]) return `/api/reports/${f.id}/media/${f.media[key]}`;
       if (!under(file) || copied >= MAX_MEDIA_FILES) return undefined;

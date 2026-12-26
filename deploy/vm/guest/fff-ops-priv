@@ -69,10 +69,12 @@
 #   fffctl user admin ben --by ben     make Ben's login the portal's admin (w8913: "this is my portal, Ben"): Settings >
 #                                      People and every project. Only ben, only --by ben; --off and any other login are a
 #                                      person's (sudo fffctl user admin)
-#   fffctl user probe --projects IDS|none [--owner] [--browser NAME] --by LOGIN
+#   fffctl user probe --projects IDS|none [--owner] [--open REFS] [--browser NAME] --by LOGIN
 #                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
 #                                      projects signs in at the running portal, its tabs and each project's gate are
 #                                      checked, and it is deleted; prints PASS or FAIL per check, never a password.
+#                                      --open REFS (w11564): it opens these files in the one project IDS names, as the
+#                                      page does (uploads/<session>/<id>, att_<id>, /srv/fff/review/<topic>/<file>)
 #                                      --browser NAME (w8927): while signed in, the release's e2e/probe/NAME.spec.ts drives
 #                                      the portal in headless Chromium over loopback; its stills become attachments.
 #                                      --owner (w8939): the probe owns final-factory (IDS must name it), for the hub's
@@ -603,6 +605,13 @@ case "${1:-help}" in
           owner=(--owner)
           set -- "$1" "$2" "$3" "$4" "${@:6}"
         fi
+        # w11564: --open REFS, right after --projects ID: files that login opens in that project (parseProbeOpens checks each).
+        open=()
+        if [ "$how" = --projects ] && [ "${5:-}" = --open ]; then
+          [[ ${6:-} =~ ^[A-Za-z0-9_/.,-]{1,2000}$ ]] || refuse "--open is uploads/<session>/<id>, att_<id> or /srv/fff/review/<topic>/<file>, separated by commas"
+          open=(--open "$6")
+          set -- "$1" "$2" "$3" "$4" "${@:7}"
+        fi
         if [ $# -eq 8 ] && [ "$5" = --browser ] && [ "$7" = --by ]; then
           [[ $6 =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || refuse "--browser is a script's name: letters, digits and dashes (not '${6:0:40}')"
           browser=(--browser "$6")
@@ -615,7 +624,7 @@ case "${1:-help}" in
           --projects) [[ $what =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${what:0:60}')" ;;
           *) refuse "user probe --projects IDS|none [--browser NAME] --by LOGIN, or user probe --like LOGIN [--browser NAME] --by LOGIN" ;;
         esac
-        exec "$FFFCTL" user probe "$how" "$what" "${owner[@]}" "${browser[@]}" --by "$6"
+        exec "$FFFCTL" user probe "$how" "$what" "${owner[@]}" "${open[@]}" "${browser[@]}" --by "$6"
         ;;
       add)
         # w8913: a new member login of some projects, for Ben, the portal's admin, as Settings > Projects & People adds one

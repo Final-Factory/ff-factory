@@ -105,7 +105,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -948,6 +948,8 @@ export class BlockerWatch {
       await breathe();
       const swept = this.d.orchestrators.sweepResumes?.((sid) => this.d.queued?.(sid) ?? false);
       if (swept) for (const [id, what] of swept) did.set(id, `sweep: ${what}`);
+      // w11607: a check-in kept while its worker's computer was away or held goes when that computer takes it, or is dropped.
+      for (const [id, what] of this.d.orchestrators.sweepKeptCheckIns?.() ?? []) did.set(id, `kept check-in: ${what}`);
       // w1841: a worker whose report waits on a machine's bench lock, with nothing else to bring it back, is told it is free.
       await breathe();
       for (const [id, what] of this.d.benchResume?.() ?? []) did.set(id, `bench: ${what}`);

@@ -2096,6 +2096,27 @@ test('w10894: a worker holding a bench ticket waits at the agent limit too, and 
   assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id]);
 });
 
+test('w11604: a freed place goes to the waiting worker whose work ranks highest, the oldest message first within one priority', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b', 'c', 'd'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [busy, low, first, second] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  m.agentLimit = 1;
+  sessions.ranks = () => (s) => (s.info.id === low.info.id ? 1 : 2);
+  sessions.send(busy.info.id, 'long build', 'system');
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, 60_000);
+  for (const s of [low, first, second]) sessions.send(s.info.id, 'long task', 'system');
+  busy.stop();
+  await until('the first of the higher ones runs', () => first.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id, second.info.id]);
+  first.stop();
+  await until('then the second', () => second.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id]);
+});
+
 test('w10894: a message that wakes a live, idle agent waits when the computer itself counts its limit reached', async (t) => {
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);

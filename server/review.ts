@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fmtBytes } from '../shared/attachments.ts';
+import { onDisk } from './reviewMedia.ts';
 
 /**
  * Review media (docs/review.md): the stills, clips and notes workers publish for people to look at, in one folder on
@@ -118,6 +119,15 @@ export class ReviewStore {
 
   private get partialDir(): string {
     return path.join(this.root, '.uploads');
+  }
+
+  /**
+   * A written path as the file on this computer (w11564): a review path under the portal's own name for the folder
+   * (`/srv/fff/review/...`, what chats, requests and reports written before a project moved to its own portal say) is the
+   * file of the same name in this portal's review folder. Any other path is itself.
+   */
+  here(file: string): string {
+    return onDisk(file, this.root) ?? file;
   }
 
   /** Whether `file` is inside the review folder (the page may show it to anyone who may see review media). */

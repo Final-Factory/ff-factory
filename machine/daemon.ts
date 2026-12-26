@@ -202,7 +202,7 @@ import { installEvalShim } from './evalCli.ts';
 import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
-import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
+import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
@@ -236,7 +236,8 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, writeUnitHeals } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHeals } from './runnerUnits.ts';
+import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
@@ -553,6 +554,8 @@ export interface DaemonConfig {
   ciHookInstall?: 'off' | 'warn' | 'enforce';
   /** w7320: restart an idle macOS/Linux listener once after its .env names the ci-park hook (machine/hookRestart.ts); unset: enforce. */
   ciHookRestart?: 'off' | 'warn' | 'enforce';
+  /** w11602: Linux CI runners at the same CPU share as worker builds (machine/runnerCpu.ts); unset: enforce; "off" gives the units' own values back. */
+  runnerCpuEqual?: 'off' | 'warn' | 'enforce';
   /**
    * w6902: a Unity licensing client whose /tmp socket a clean-up removed (machine/licenseHeal.ts) is ended so Unity Hub or
    * the next editor starts a fresh one; Linux only (macOS only says it, Windows has nothing to look at). Unset or "enforce"
@@ -826,7 +829,8 @@ export interface DaemonConfig {
    * w9062: daemon.json `slotCacheLinks`, Linux only: "off" makes every slot cache clone a full copy again where the disk has
    * no block clone (ext4). Unset or anything else: the seeds' content-addressed entries (uv archive-v0, npm content-v2,
    * Playwright revisions) are hard-linked into each clone there, never under sharedLock "on" (machine/slotCaches.ts
-   * linkedCopy). Takes effect at the daemon's next start.
+   * linkedCopy). w11605: under "on" symlinks into the read-only seeds take their place (npm content-v2, Playwright revisions,
+   * cargo's .crate files). Takes effect at the daemon's next start.
    */
   slotCacheLinks?: 'off' | 'on';
   /**
@@ -3024,6 +3028,12 @@ export class Daemon {
       hookRestartMode: () => ciHookRestartMode(cfg, machineReal),
       hookEnv: (root) => offLoop('readHookEnv', root),
       startedAt: (pid) => linuxStartedAt(pid),
+      cpu: {
+        mode: () => runnerCpuModeOf(cfg, machineReal),
+        ownWeight: (unit) => unitCpuWeight(fs.readFileSync(path.join(userUnits, unit), 'utf8')),
+        removeDropin: (unit, name) => fs.rmSync(path.join(userUnits, `${unit}.d`, name), { force: true }),
+        cgroupWeight: linuxReads.cgroupWeight,
+      },
       ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
@@ -9292,6 +9302,8 @@ export class Daemon {
               // while the disk is short of space (the clean-up's soft threshold, or the pool's disk at warn or worse)
               // w11579: a linked clone would hold the shared lock at "warn" at the next start too, where "on" is asked for
               hardLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off' && sharedLockSetting(this.cfg.sharedLock) !== 'on',
+              // w11605: used only while the lock is on in this run (SlotCaches.setting): then the seeds refuse a write through a link
+              symLinks: process.platform === 'linux' && this.cfg.slotCacheLinks !== 'off',
               ...(this.uvPruner ? { pruneSeedUv: (ms: number) => this.uvPruner!.fresh(ms), seedReady: () => this.uvSeedReady() } : {}),
               lowDisk: () => {
                 const level = this.pool?.diskState().level ?? 'ok';
@@ -11175,8 +11187,34 @@ export class Daemon {
   /** w11545: another daemon on this root has a worker in light folder or sandbox `id`, or cannot be asked. */
   private peerWorksIn(id: string): boolean {
     const v = this.rootPeers.view();
+    return !!v && (!!v.silent || v.folders.has(id.toLowerCase()) || this.peerWorkerLeft(id));
+  }
+
+  /**
+   * w11545: whether a stopped worker of another portal may have files in `id`, by the folder its portal last recorded it in. A
+   * light folder's number is used again: a record of one that is gone, or of one made anew since (its notes name every worker
+   * it ever had, and not this one), holds nothing. Final Factory's workers kept their numbers from before it moved to its own
+   * portal, and on biscuit the main portal could neither resume a worker in its folder nor make a new one.
+   */
+  private peerWorkerLeft(id: string): boolean {
     const lower = id.toLowerCase();
-    return !!v && (!!v.silent || v.folders.has(lower) || Object.values(v.owners).some((o) => o.sandbox?.toLowerCase() === lower));
+    const theirs = Object.entries(this.rootPeers.view()?.owners ?? {}).flatMap(([sid, o]) => (o.sandbox?.toLowerCase() === lower ? [sid] : []));
+    if (!theirs.length || !isLightId(id)) return theirs.length > 0;
+    if (this.light.onDisk(id) === false) return false;
+    const dir = this.light.pathOf(id);
+    const all = dir && everyWorkerNoted(dir);
+    return !all || theirs.some((sid) => all.includes(sid));
+  }
+
+  /**
+   * w11545: `sessionId` worked in light folder `id` before, and all that another portal has there is a stopped worker's record:
+   * it goes on beside those files, as both did in one portal. That worker itself starts only in a folder its own daemon made.
+   */
+  private resumesBeside(id: string, sessionId: string): boolean {
+    const v = this.rootPeers.view();
+    if (!v || v.silent || !isLightId(id) || v.folders.has(id.toLowerCase()) || this.peerOwnsLight(id)) return false;
+    const dir = this.light.pathOf(id);
+    return !!dir && !!workersNoted(dir)?.includes(sessionId);
   }
 
   /** peerWorksIn, or the light folder is another portal's own (w11587). */
@@ -11366,7 +11404,7 @@ export class Daemon {
     // w11587: for good, unlike a daemon that is silent for now: the portal places the worker in another folder (PEER_FOLDER_REFUSAL).
     const unsure = this.rootPeers.view()?.silent ?? (isLightId(sandbox) ? this.rootPeers.view()?.madeUnknown : undefined);
     if (this.peerSaysItsLight(sandbox)) return `light folder ${sandbox} ${PEER_OWNS} ${ADMISSION_TAG}`;
-    if (this.peerHoldsFolder(sandbox)) return `${sandbox} is in use by another project's worker on this machine${unsure ? ` or may be: ${unsure}` : ''} ${ADMISSION_TAG}`;
+    if (this.peerHoldsFolder(sandbox) && !this.resumesBeside(sandbox, sessionId)) return `${sandbox} is in use by another project's worker on this machine${unsure ? ` or may be: ${unsure}` : ''} ${ADMISSION_TAG}`;
     if (isLightId(sandbox)) return undefined;
     const waiting = this.children?.waitingForSandboxes();
     // A worker whose request already keeps this sandbox goes on, so that it can finish and give it up.
@@ -12836,6 +12874,12 @@ function procEnvValue(pid: number, key: string): string | null | undefined {
 function ciHookRestartMode(cfg: DaemonConfig, real: boolean): ReturnType<typeof hookRestartMode> {
   const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
   return hookRestartMode(real, file ? file.ciHookRestart : cfg.configFile ? 'warn' : cfg.ciHookRestart);
+}
+
+/** w11602: daemon.json runnerCpuEqual, read at each look; unset: enforce; unreadable or broken: warn. */
+function runnerCpuModeOf(cfg: DaemonConfig, real: boolean): ReturnType<typeof runnerCpuMode> {
+  const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+  return runnerCpuMode(real, file ? file.runnerCpuEqual : cfg.configFile ? 'warn' : cfg.runnerCpuEqual);
 }
 
 /** w7013: daemon.json runnerEnvHeal read now; daemon.json unreadable or broken: warn, never an enforce it may since have dropped. */

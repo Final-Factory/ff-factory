@@ -169,8 +169,10 @@ export interface WorkerCopyDeps {
 /**
  * `hardLink` (w9062, Linux only): every file is a hard link to the source's (GNU `cp -al`), folders made anew; for the slot
  * caches' content-addressed entries on a disk with no block clone (slotCaches.ts linkedCopy). Elsewhere it throws.
+ * `symLink` (w11605, Linux only): every file is a symlink to the source's own path (GNU `cp -Rs`), folders made anew. Not
+ * `-a`: nothing about a link's target is ever set through it.
  */
-export type WorkerCopy = (src: string, dst: string, o: { links: 'keep' | 'refuse'; hardLink?: boolean }) => Promise<void>;
+export type WorkerCopy = (src: string, dst: string, o: { links: 'keep' | 'refuse'; hardLink?: boolean; symLink?: boolean }) => Promise<void>;
 
 /** The copy with a worker's rights (see the top of this file). `dst` must not exist; its folder must. */
 export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
@@ -185,12 +187,13 @@ export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
     let cmd: string;
     let argv: string[];
     if (o.hardLink && platform !== 'linux') throw new Error(`hard-linked copies are made on Linux only, not ${platform} (w9062)`);
+    if (o.symLink && platform !== 'linux') throw new Error(`symlinked copies are made on Linux only, not ${platform} (w11605)`);
     if (platform === 'win32') {
       const node = await d.lowNode?.();
       if (!node) throw new Error("no Low node copy to copy with; a worker's files are never copied with the daemon's rights");
       [cmd, argv] = [node, ['-e', LOW_COPY_SCRIPT, s, dst, o.links]];
     } else {
-      const cp = platform === 'darwin' ? ['/bin/cp', '-cR', s, dst] : o.hardLink ? ['cp', '-al', s, dst] : ['cp', '-a', '--reflink=auto', s, dst];
+      const cp = platform === 'darwin' ? ['/bin/cp', '-cR', s, dst] : o.symLink ? ['cp', '-Rs', s, dst] : o.hardLink ? ['cp', '-al', s, dst] : ['cp', '-a', '--reflink=auto', s, dst];
       const fence = platform === 'darwin' ? d.macFence?.() : undefined;
       const lock = platform === 'linux' ? d.linuxLock?.() : undefined;
       if (fence) {
