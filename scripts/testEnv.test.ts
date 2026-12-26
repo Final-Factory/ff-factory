@@ -65,8 +65,10 @@ test("w11577: Linux CI's unit-test step runs npm run test:coverage's command, th
   const files = /files=\$\(node scripts\/test-shards\.ts --shard .*\}\} (.+)\)/.exec(yml)?.[1];
   const step = / -- (node .*--experimental-test-coverage .*\$files) 2>&1/.exec(yml)?.[1];
   assert.ok(files && step, 'the unit-test step of ci.yml reads differently: update this check with it');
-  // What CI adds on purpose: its reporters and the timeout (TEST_FLAGS), and the coverage as lcov for the coverage job.
+  // What CI adds on purpose: the types stripped once a shard (w11543), its reporters and the timeout (TEST_FLAGS), and
+  // the coverage as lcov for the coverage job.
   const command = step
+    .replace(' --import ./scripts/stripCache.ts', '')
     .replace(' $TEST_FLAGS', '')
     .replace(' --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov"', '')
     .replace('$files', files)
