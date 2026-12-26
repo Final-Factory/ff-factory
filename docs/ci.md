@@ -156,6 +156,8 @@ Known causes, so a future failure can be named at once:
   hour (measured), and shard 2 of run 51704080924 hit the watchdog with no test failing. Its in-flight list named a
   `procsBroker.test.ts` test as running for 317 s, but that file's process had already ended: the test after it
   replaces `process.stdout.write`, which node also reports through, so the end of the one before was lost.
+  It went to six in w11484: on 2026-12-26 the five jobs took 335-601 s each over 7 runs (measured), and run 51878726880
+  hit the watchdog twice on shard 3 with no test failing.
   A file that alone takes most of a shard is split by topic, since node shards whole files (w5826): orchestrators.test.ts
   (481.7 s on Windows) became nine `server/orchestrators*.test.ts` of 44-110 s and machineSandboxes.test.ts (199.2 s) three
   of 75-91 s (measured, Windows run 45700790046). The helpers go to an exported `*TestKit.ts`, which, as a non-test file,

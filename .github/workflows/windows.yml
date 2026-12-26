@@ -79,6 +79,7 @@ on:
       - 'server/installLeftovers.ts'
       - 'scripts/cleanupTurnsTestKit.ts'
       - 'server/w11484TerminalWindows.test.ts'
+      - 'server/w11484HiddenRunnerStart.test.ts'
       - 'server/w11194KnownFolders.test.ts'
       - 'server/w11194Worktrees.test.ts'
       - 'server/w11194WorktreesKept.test.ts'

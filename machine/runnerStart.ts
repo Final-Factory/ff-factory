@@ -64,6 +64,14 @@ export function startFileOf(host: string, platform: PlacePlatform): string {
   return path.posix.join(host, 'runner-start', 'start-runner.sh');
 }
 
+/**
+ * w11484: PowerShell that is true when the scheduled task in `$t` starts its program with no window (`conhost --headless`, as
+ * ffu's installer registers it now). LothDesktop's two older tasks run cmd itself, so every start of one by the daemon left a
+ * visible Windows Terminal window for as long as the runner ran (measured 2026-12-25: 23:24Z and 23:49Z). Such a task is left
+ * as it is and the runner's run.cmd is started hidden instead.
+ */
+export const TASK_IS_HEADLESS = `((($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ') -match '(?i)^\\s*"?([^"]*\\\\)?conhost(\\.exe)?"?\\s+--headless\\s')`;
+
 /** 120 tries of 5 s: the wait for the runner's start script, and the pointer's wait for the start file. */
 const TRIES = 120;
 

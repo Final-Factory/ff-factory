@@ -14,6 +14,7 @@ import { HostHealthMonitor } from '../server/hostHealth.ts';
 import type { HelperAction, HelperResult } from '../server/privileged.ts';
 import { DISK_CRITICAL_GB_DEFAULT, type HostHealth, type MachineGuardSettings, type Sandbox, type SessionInfo } from '../shared/types.ts';
 import { runnerCensus } from './benchRunners.ts';
+import { TASK_IS_HEADLESS } from './runnerStart.ts';
 import type { Proc } from './unity.ts';
 
 export type { MachineGuardSettings };
@@ -139,8 +140,7 @@ export const startedText = (how: string, verb = 'started') => (/^not started\b/.
 
 /**
  * Start a runner's listener again, as a PowerShell script (w3721): the scheduled task whose action names the runner's
- * folder (LothDesktop starts ffu-lothdesktop-1 and -2 through tasks of those names, run in the person's own session), else
- * its run.cmd, hidden and detached. Prints how.
+ * folder, when that task opens no window (w11484, TASK_IS_HEADLESS), else its run.cmd, hidden and detached. Prints how.
  */
 export function runnerRestartScript(root: string): string {
   const win = root.replace(/\//g, '\\').replace(/\\+$/, '');
@@ -154,8 +154,10 @@ export function runnerRestartScript(root: string): string {
     `if ($busy.Count) { [Console]::Out.Write("${RUNNER_ALREADY_RUNS} (pid $(($busy | ForEach-Object { $_.Id }) -join ', ')), not started again (w7269)"); exit 0 }`,
     `$re = [regex]::Escape($root) + '(?![\\w.-])'`,
     `$t = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)" }) -join ' ') -match $re } | Select-Object -First 1`,
-    `if ($t) { Start-ScheduledTask -InputObject $t; [Console]::Out.Write("scheduled task $($t.TaskName)") }`,
-    `elseif (Test-Path -LiteralPath (Join-Path $root 'run.cmd')) { Start-Process -FilePath 'conhost.exe' -ArgumentList ('--headless cmd.exe /c "' + (Join-Path $root 'run.cmd') + '"') -WorkingDirectory $root; [Console]::Out.Write('run.cmd') }`,
+    // w11484: a task that opens a console window is not used while run.cmd is there to start hidden
+    `$run = Test-Path -LiteralPath (Join-Path $root 'run.cmd')`,
+    `if ($t -and (${TASK_IS_HEADLESS} -or -not $run)) { Start-ScheduledTask -InputObject $t; [Console]::Out.Write("scheduled task $($t.TaskName)") }`,
+    `elseif ($run) { Start-Process -FilePath 'conhost.exe' -ArgumentList ('--headless cmd.exe /c "' + (Join-Path $root 'run.cmd') + '"') -WorkingDirectory $root; [Console]::Out.Write('run.cmd') }`,
     `else { [Console]::Error.Write("no scheduled task and no run.cmd for $root"); exit 3 }`,
   ].join('\n');
 }

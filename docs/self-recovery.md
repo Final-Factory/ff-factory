@@ -376,7 +376,8 @@ value is named and counts as `warn`), beside `runner ownership:`. The heal still
 
 **A dead runner is started again on Windows (w8040).** The same setting also covers a runner registered in
 `<root>/ffu-runners/<dir>` (its `.runner` there) that has no listener for two looks in a row (a minute apart): the daemon
-starts it with its scheduled task, else its `run.cmd` (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
+starts it with its scheduled task when that task opens no window (its program is `conhost --headless`, w11484), else its
+`run.cmd`, hidden (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
 job already runs from it), at most every 10 minutes and 4 times in 24 hours (kept as `revived` in
 `<root>/tmp-daemon/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
 load-gate hold, while a runner move names the folder, while a job still runs from it, for a Windows service, for one whose
