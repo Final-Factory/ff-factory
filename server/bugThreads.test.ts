@@ -34,6 +34,7 @@ const BUGS = '1069745561672106099';
 const DEV_BUGS = '1069745561672106100';
 const BEN_ID = '111111111111111111';
 const LOTH_ID = '222222222222222222';
+const BUG_BOT_ID = '888888888888888888';
 const PLAYER = '333333333333333333';
 /** A snowflake `min` minutes from now. */
 const flake = (min: number, n = 0) => (((BigInt(Date.now() + min * 60_000) - 1420070400000n) << 22n) + BigInt(n)).toString();
@@ -71,6 +72,14 @@ class FakeDiscord implements BugThreadReader {
     if (o.archived) (this.archived[t.parent_id!] ??= []).push(t);
     else this.active.push(t);
     this.msgs[id] = [{ id, author: { id: PLAYER, username: 'p', global_name: 'A Player' }, content: report }];
+    return id;
+  }
+  /** A report sent from the game: Bug Bot's webhook opens the thread, its embed folded into text as FFBox stores it. */
+  fromGame(min: number, title: string, report: string, files = 'Player.log'): string {
+    const id = this.thread(min, title);
+    this.active.find((x) => x.id === id)!.owner_id = BUG_BOT_ID;
+    const content = `🐛 ${title}\n${report}\n\n_Submitted on 2026-12-25 12:00:00 UTC_\nGame Version: 0.50.0.70\nPlatform: WindowsPlayer\nUnity Version: 6000.3.19f1\nEmail (encrypted): AAAA\nAttached Files: • ${files}`;
+    this.msgs[id] = [{ id, author: { id: BUG_BOT_ID, username: 'Bug Bot', bot: true }, content }];
     return id;
   }
   /** A message in a thread `min` minutes from now; the thread's last message moves on. */
@@ -476,7 +485,7 @@ class FakeFfbox implements QueryAsker {
           title: t.name,
           link: `https://discord.com/channels/${GUILD}/${t.id}`,
           opener: t.owner_id,
-          opener_bot: t.owner_id === d.botId,
+          opener_bot: !!d.msgs[t.id]?.[0]?.author?.bot,
           messages: d.msgs[t.id]?.length ?? 0,
           last_message: t.last_message_id,
         }));
@@ -492,13 +501,11 @@ class FakeFfbox implements QueryAsker {
   }
 }
 
-test("through FFBox (the portal has no Discord token): an owner's \"Will fix\" files one request, a second reply none, a bot's thread is no one's to own", async (t) => {
+test("through FFBox (the portal has no Discord token): an owner's \"Will fix\" files one request, a second reply none", async (t) => {
   let ffbox!: FakeFfbox;
   const { discord, watch, forThread, work, lines } = setup(t, {}, (d) => new FfboxBugThreads((ffbox = new FakeFfbox(d))));
   const th = discord.thread(-60, 'Upgrade Tools - Mining T2 missing', 'The Mining T2 upgrade is not in the upgrade tools list after I researched it.');
   discord.say(th, BEN_ID, 'Will fix', -30);
-  const bots = discord.thread(-50, "Bug Bot's crash report", 'runtime log attached');
-  discord.active.find((x) => x.id === bots)!.owner_id = discord.botId;
   await watch.sweep({ coverage: false });
   const filed = forThread(th);
   assert.equal(filed.length, 1, 'one request for the thread');
@@ -512,10 +519,52 @@ test("through FFBox (the portal has no Discord token): an owner's \"Will fix\" f
   assert.equal(forThread(th).length, 1, 'no duplicate');
 
   const cov = await watch.coverage(await watch.threads(Date.now() - 7 * 24 * 3_600_000), Date.now() - 7 * 24 * 3_600_000);
-  assert.deepEqual(cov.unowned.map((r) => r.threadId), [], "the owned thread is owned and the bot's thread is left out");
+  assert.deepEqual(cov.unowned.map((r) => r.threadId), [], 'the owned thread is owned');
   assert.equal(work().length, 1);
   assert.ok(ffbox.asked.every((q) => q === 'bug_threads' || q === 'thread_messages'), 'only the two read-only queries');
   assert.ok(!lines.some((l) => /no reader|no bot token/.test(l)), lines.join(' | '));
+});
+
+test('through FFBox: a report sent from the game (Bug Bot opens its thread) is counted: a crash, hang or desync is filed, the rest left for lothsahn', async (t) => {
+  const { discord, watch, forThread, work, lines } = setup(t, {}, (d) => new FfboxBugThreads(new FakeFfbox(d)));
+  const stops = [
+    discord.fromGame(-90, 'Mining T2 upgrade', 'The game crashes when I buy the Mining T2 upgrade.'),
+    discord.fromGame(-80, 'Star map', 'The whole game freezes when I open the map and I have to use task manager.'),
+    discord.fromGame(-70, 'Joining a friend', 'We desync a minute after I join their station.'),
+  ];
+  const ordinary = [
+    discord.fromGame(-60, 'Belt speed label', 'The belt speed label shows the wrong number.', 'crash-2026.log'),
+    discord.fromGame(-50, 'Zooming out', 'The game freezes for a second when I zoom out.'),
+  ];
+  await watch.sweep({ coverage: true });
+  for (const th of stops) {
+    const [w, ...more] = forThread(th);
+    assert.equal(more.length, 0);
+    assert.equal(w?.approval?.state, 'approved');
+    assert.deepEqual([w.source?.version, w.source?.platform, w.source?.reporterKey], ['0.50.0.70', 'WindowsPlayer', undefined]);
+    assert.ok(!w.brief.includes('AAAA'), 'the encrypted email is not copied');
+  }
+  for (const th of ordinary) assert.equal(forThread(th).length, 0, 'an ordinary bug files nothing, whatever its attached files are called');
+  assert.equal(work().length, 3);
+  assert.ok(lines.some((l) => /: 5 thread\(s\), 0 owned, 5 unowned, 3 filed, 2 left for lothsahn$/.test(l)), lines.join(' | '));
+});
+
+test('the coverage line says when threads of our own bot are left out, and when an opening post could not be read', async (t) => {
+  const { discord, watch, work, lines } = setup(t);
+  const own = discord.thread(-50, 'The game crashes', 'The game crashes.');
+  discord.active.find((x) => x.id === own)!.owner_id = discord.botId;
+  const unread = discord.thread(-40, 'Belt label', 'The game crashes.');
+  const message = discord.message.bind(discord);
+  discord.message = async (c: string, id: string) => {
+    if (c === unread) throw new Error('FFBox holds no message');
+    return message(c, id);
+  };
+  await watch.sweep({ coverage: true });
+  assert.equal(work().length, 0);
+  assert.ok(lines.some((l) => /: 1 thread\(s\), 0 owned, 1 unowned, 0 filed, 1 left for lothsahn, 1 more opened by our own bot and left out \(1 opening post\(s\) could not be read/.test(l)), lines.join(' | '));
+  discord.message = message;
+  await watch.sweep({ coverage: true });
+  assert.equal(work().length, 1, 'read again next pass, and filed once it can be');
 });
 
 test('through FFBox: a pass sends at most FFBOX_QUERIES_PER_PASS queries and reads the rest next pass; FFBox down files nothing', async (t) => {

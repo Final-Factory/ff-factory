@@ -3,12 +3,13 @@
  * the fence the main daemon set up, in a game sandbox and in a light folder, write their own caches and are refused the rest.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { stopLanesForTests } from '../server/checkLane.ts';
 import type { LaunchSpec } from '../server/launch.ts';
+import { testsAsDaemon } from '../server/lowRunTest.ts';
 import { removeTmp, tmpDir } from '../server/testTmp.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { fenceSpawner, SANDBOX_EXEC } from '../server/workerFence.ts';
@@ -56,7 +57,7 @@ async function tryWrites(launch: LaunchSpec, files: string[]): Promise<Record<st
   const command = process.platform === 'win32' ? launch.claudeExecutable! : process.execPath;
   const env = { ...process.env, ...launch.env } as Record<string, string>;
   const o = { command, args: ['-e', TRY, JSON.stringify(files)], cwd: launch.cwd, env, signal: new AbortController().signal };
-  const spawner = process.platform === 'darwin' ? fenceSpawner(launch.fence!) : process.platform === 'linux' ? writeLockSpawner(launch.writeLock!, {}) : ownTempSpawner(launch.ownTemp!);
+  const spawner = process.platform === 'darwin' ? fenceSpawner(launch.fence!) : process.platform === 'linux' ? writeLockSpawner(launch.writeLock!, {}) : launch.ownTemp ? ownTempSpawner(launch.ownTemp) : spawnPlain;
   const child = spawner(o as never) as unknown as import('node:child_process').ChildProcess;
   let text = '';
   child.stdout!.on('data', (c) => (text += c));
@@ -65,6 +66,8 @@ async function tryWrites(launch: LaunchSpec, files: string[]): Promise<Record<st
   assert.equal(code, 0, text);
   return JSON.parse(text);
 }
+
+const spawnPlain = (o: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv }) => spawn(o.command, o.args, { cwd: o.cwd, env: o.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
 type Extra = Record<string, unknown>;
 
@@ -79,7 +82,7 @@ async function computer(t: TestContext, extra: Extra) {
   const dir = fs.realpathSync.native(made);
   const root = path.join(dir, 'ffw');
   const childDir = path.join(dir, 'ff-final-factory');
-  const folders = ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/players', 'ffw/seed', 'ffw/tools', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets'];
+  const folders = ['home', 'ffw/daemon/logs', 'ffw/secrets', 'ffw/sandboxes/slot1', 'ffw/sandboxes/slot2', 'ffw/players', 'ffw/seed', 'ffw/tools/gitleaks', 'ffw/cache/uv', 'ff-final-factory/daemon/logs', 'ff-final-factory/secrets'];
   for (const d of folders) fs.mkdirSync(path.join(dir, d), { recursive: true });
   assert.equal(spawnSync('git', ['init', '-q', path.join(root, 'repo')]).status, 0);
   if (process.platform === 'win32') {
@@ -125,6 +128,9 @@ async function computer(t: TestContext, extra: Extra) {
 
 const FENCE: Extra = process.platform === 'darwin' ? { workerFence: 'seatbelt' } : process.platform === 'win32' ? { workerIntegrity: 'low' } : { writeLock: true, transcriptLock: 'on' };
 
+/** No fence of its own, and on Windows the Low copies a clone of the seed is made with. */
+const UNFENCED: Extra = { projectsWithoutWorkerFence: true, ...(process.platform === 'win32' ? { workerIntegrity: 'low' } : {}) };
+
 /** Starts a worker in each folder as the portal would, and lists what it could not write of its own, or could of anything else's. */
 async function wrongWrites(d: Internals, who: string, dir: string, root: string, ids: string[]): Promise<string[]> {
   const problems: string[] = [];
@@ -138,7 +144,7 @@ async function wrongWrites(d: Internals, who: string, dir: string, root: string,
       const uv = launch.env!.UV_CACHE_DIR;
       if (!uv) problems.push(`${id}: no uv cache of its own`);
       const may = [cwd, ...(uv ? [uv] : []), launch.env!.TMPDIR ?? launch.env!.TMP!].map((p) => path.join(p, 'made.txt'));
-      const mayNot = ['ffw/repo/x', 'ffw/repo/.git/objects/x', 'ffw/players/x', 'ffw/seed/x', 'ffw/tools/x', 'ffw/cache/uv/x', 'ffw/secrets/x', 'ffw/daemon/x', 'ff-final-factory/daemon/x', 'ff-final-factory/secrets/x', 'home/x'].map((p) => path.join(dir, p));
+      const mayNot = ['ffw/repo/x', 'ffw/repo/.git/objects/x', 'ffw/players/x', 'ffw/seed/x', 'ffw/tools/gitleaks/x', 'ffw/cache/uv/x', 'ffw/secrets/x', 'ffw/daemon/x', 'ff-final-factory/daemon/x', 'ff-final-factory/secrets/x', 'home/x'].map((p) => path.join(dir, p));
       const did = await tryWrites(launch, [...may, ...mayNot]);
       for (const p of may) if (did[p] !== 'wrote') problems.push(`${id}: may write ${p}: ${did[p]}`);
       for (const p of mayNot) if (did[p] === 'wrote') problems.push(`${id}: wrote ${p}`);
@@ -149,9 +155,19 @@ async function wrongWrites(d: Internals, who: string, dir: string, root: string,
   return problems;
 }
 
-test('a project daemon on a shared root starts its workers inside the main fence', async (t) => {
+const AS_DAEMON = 'W11579_AS_DAEMON';
+const LIVE = 'a project daemon on a shared root starts its workers inside the main fence';
+
+test(LIVE, { timeout: 290_000 }, async (t) => {
   const none = noFence();
   if (none) return t.skip(none);
+  if (process.platform === 'win32' && !process.env[AS_DAEMON]) {
+    // A GitHub runner's elevated token passes every integrity label.
+    const { status, out, err } = testsAsDaemon(tmpDir('w11579-win-', t), [import.meta.filename], [`"--test-name-pattern=${LIVE}"`], { [AS_DAEMON]: '1' });
+    assert.equal(status, 0, `${err}\n${out.slice(-12_000)}`);
+    assert.match(out, /^\S+ pass 1\r?$/m, out);
+    return;
+  }
   const c = await computer(t, { ...FENCE, sharedLock: 'on', storeLock: 'on', ...(process.platform === 'win32' ? {} : { slotFence: 'on' }) });
   if (process.platform === 'win32') Object.assign(c.main, { unityEditorRoot: path.join(c.dir, 'editors') });
   const parent = c.parent();
@@ -215,7 +231,7 @@ test('no word, a failed fence or none of the main daemon: the project starts no 
 });
 
 test('a project worker\'s light folder gets its caches from the main daemon before it starts', async (t) => {
-  const c = await computer(t, { sharedLock: 'on', projectsWithoutWorkerFence: true });
+  const c = await computer(t, { ...UNFENCED, sharedLock: 'on' });
   const parent = c.parent();
   assert.equal(parent.sharedLock, 'on');
   const child = c.child();
@@ -270,7 +286,7 @@ test('an agent host that outlived the project\'s daemon goes on only in the fenc
 });
 
 test('a busy project sandbox without caches gets them, and does not loosen the main daemon\'s shared lock at its next start', async (t) => {
-  const c = await computer(t, { sharedLock: 'on', projectsWithoutWorkerFence: true });
+  const c = await computer(t, { ...UNFENCED, sharedLock: 'on' });
   const parent = c.parent();
   assert.equal(parent.sharedLock, 'on');
   const child = c.child();

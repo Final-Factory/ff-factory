@@ -285,6 +285,13 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectFence.test.ts 2>&1 | tee project-fence.txt
           grep -E '^ℹ skipped 0$' project-fence.txt >/dev/null || { echo '::error::a live fence case was skipped'; exit 1; }
+      - name: The clean-up gaps two portals on one computer had (w11576)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11576TwoPortalGaps.test.ts 2>&1 | tee two-portal-gaps.txt
+          grep -E '^ℹ skipped 0' two-portal-gaps.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

@@ -602,8 +602,9 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
     inside.send = (m) => sent.push(m as (typeof sent)[number]);
     const ask = async (id: string) => {
       inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
-      await new Promise((r) => setTimeout(r, 50));
-      return sent.find((m) => (m as { id?: string }).id === id)!;
+      const answer = () => sent.find((m) => (m as { id?: string }).id === id);
+      for (let i = 0; i < 100 && !answer(); i++) await new Promise((r) => setTimeout(r, 50));
+      return answer()!;
     };
     // The night (w3598's attempt 2) runs in slot1: its shell is this test's own process, so it is alive.
     fs.mkdirSync(path.join(dir, 'nightly-history', 'state'), { recursive: true });

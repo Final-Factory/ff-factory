@@ -4,6 +4,7 @@
  * launcher (its third argument, optional, the folder the command starts in), and lowRunner, which runs one cmd.exe line
  * through it. Not a test file: imported by them.
  */
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,6 +63,22 @@ public static class LowRun {
 "@
 exit [LowRun]::Run([IO.File]::ReadAllText($CmdFile), $OutFile, $Dir)
 `;
+
+/** LOWRUN at Medium: as a signed-in person's daemon runs, where a GitHub runner's own token passes every integrity label. */
+const DAEMON_RUN = LOWRUN.replace('S-1-16-4096', 'S-1-16-8192').replace('120000', '270000');
+
+/** Runs test files with that token, scripts and output in `dir`. */
+export function testsAsDaemon(dir: string, files: string[], flags: string[] = [], more: NodeJS.ProcessEnv = {}): { status: number | null; out: string; err: string } {
+  assert.ok(DAEMON_RUN.includes('S-1-16-8192') && DAEMON_RUN.includes('270000') && !DAEMON_RUN.includes('S-1-16-4096'));
+  const at = (n: string) => path.join(dir, n);
+  fs.writeFileSync(at('run.ps1'), DAEMON_RUN);
+  const args = ['--import', './scripts/testEnv.ts', '--test', '--test-reporter=spec', '--test-timeout=240000', ...flags, ...files.map((f) => `"${f}"`)];
+  fs.writeFileSync(at('cmd.txt'), `"${process.execPath}" ${args.join(' ')}`);
+  const env = { ...process.env, ...more };
+  delete env.NODE_TEST_CONTEXT; // else the inner runner reports to this one and prints nothing
+  const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', at('run.ps1'), at('cmd.txt'), at('out.txt'), path.join(import.meta.dirname, '..')], { env, encoding: 'utf8', windowsHide: true, timeout: 280_000 });
+  return { status: r.status, out: fs.existsSync(at('out.txt')) ? fs.readFileSync(at('out.txt'), 'utf8') : '', err: `${r.error ?? ''}${r.stderr}${r.stdout}` };
+}
 
 /**
  * Runs cmd.exe lines with a worker's token (LOWRUN), its scripts and output in `dir`. `status` is cmd's exit code; `launch`

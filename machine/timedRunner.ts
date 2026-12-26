@@ -46,8 +46,21 @@ export function releaseLeases(leases: string[], slots: string[], daemonWrites?: 
   }
 }
 
+/**
+ * Where a daemon keeps its timed runs' pieces, laid-out builds and results (w11576). Two daemons can share one worker root, and
+ * each lays its builds out as b0 and b1 and keeps only its own newest runs: in one folder either would write over the build the
+ * other is playing, and trim its results. So a project's daemon has a folder of its own; the computer's main one keeps
+ * `<root>/timing`, whose clean-up (server/installLeftovers.ts, smallLeavings.ts) never looks into the projects' folders.
+ */
+export function timingDirOf(cfg: { root: string; sharedRoot?: boolean; project?: string }): string {
+  const own = path.join(cfg.root, 'timing');
+  return cfg.sharedRoot ? path.join(own, 'projects', (cfg.project ?? 'shared').replace(/[^\w-]/g, '_')) : own;
+}
+
 export interface TimedRunnerDeps {
   root: string;
+  /** This daemon's own timing folder (timingDirOf); default `<root>/timing`, the computer's main daemon's. */
+  timingDir?: string;
   portalUrl: string;
   token: string;
   send: (m: TimedRunReport) => void;
@@ -799,8 +812,10 @@ export class TimedRunner {
       if (why) throw new Error(`refused: ${why}`);
     }
     const root = this.d.root;
-    const cache = path.join(root, 'timing', 'cache');
-    const runDir = path.join(root, 'timing', 'runs', o.id);
+    const main = path.join(root, 'timing');
+    const timing = this.d.timingDir ?? main;
+    const cache = path.join(timing, 'cache');
+    const runDir = path.join(timing, 'runs', o.id);
     fs.mkdirSync(cache, { recursive: true });
     fs.mkdirSync(runDir, { recursive: true });
     // w3662: what the run has so far, kept for its logs whatever the outcome
@@ -837,16 +852,18 @@ export class TimedRunner {
         i = builds.size;
         if (i >= TIMED_SLOTS.length) throw new Error(`more than ${TIMED_SLOTS.length} different builds; a timed run times at most ${TIMED_SLOTS.length} (one build may carry several names with their own args)`);
         builds.set(key, i);
-        const dir = worker ? path.join(root, 'timing', 'builds', `b${i}`) : path.join(root, 'players', TIMED_SLOTS[i], 'player');
+        // w11576: a project's daemon with no sandbox of its own plays from its own folder: slot1's player slots are the main daemon's.
+        const beside = !!worker || timing !== main;
+        const dir = beside ? path.join(timing, 'builds', `b${i}`) : path.join(root, 'players', TIMED_SLOTS[i], 'player');
         buildDirs.push(dir);
-        const end = worker ? undefined : this.d.daemonWrites?.([path.dirname(dir)]);
+        const end = beside ? undefined : this.d.daemonWrites?.([path.dirname(dir)]);
         let how: Awaited<ReturnType<typeof layOut>>;
         try {
           how = await layOut(v, dir, cache);
         } finally {
           end?.();
         }
-        this.status(o.id, 'fetching', `${v.name}: ${how === 'kept' ? 'already' : 'laid out'} in ${worker ? `timing/builds/b${i}` : TIMED_SLOTS[i]}`);
+        this.status(o.id, 'fetching', `${v.name}: ${how === 'kept' ? 'already' : 'laid out'} in ${beside ? path.relative(root, dir).replaceAll('\\', '/') : TIMED_SLOTS[i]}`);
       }
       buildOf.set(v.name, i);
     }
@@ -931,7 +948,7 @@ export class TimedRunner {
       await this.sendLogs(o.id, { type: 'timed_run_done', id: o.id, ok, ...(ok ? {} : { error: 'no leg produced numbers (see each leg\'s note)' }), summary: packed.summary, legs, result: packed.result }, packed.tar);
     } finally {
       trimCache(cache, this.d.cacheMaxBytes ?? 8 * 1024 ** 3, new Set(want.keys()));
-      trimRuns(path.join(root, 'timing', 'runs'), 10);
+      trimRuns(path.join(timing, 'runs'), 10);
     }
   }
 

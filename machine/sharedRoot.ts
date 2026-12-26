@@ -148,6 +148,9 @@ export interface PeerView {
   /** The light folders one of them waits for caches for (w11579). */
   clones: Set<string>;
   pool: PeerSandbox[];
+  /** w11576: where every sandbox one of them ever listed last was, a retired one's too, and why one may be missing here. */
+  places: string[];
+  poolUnknown?: string;
   /** Lower case: known whole to one of them; known in part to one of them, which wins. */
   known: Set<string>;
   partKnown: Set<string>;
@@ -166,6 +169,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     mayReturn: new Set(),
     pool: [],
     clones: new Set(),
+    places: [],
     known: new Set(),
     partKnown: new Set(),
     open: new Set(),
@@ -177,8 +181,11 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
       v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
       // Of one unassigned nothing runs any more: it uses no folder now, whatever is finished.
       if (!p.retired) v.silent ??= v.unknown;
+      v.poolUnknown ??= v.unknown;
       continue;
     }
+    v.places.push(...(f.pool ?? []).map((s) => s.path));
+    if (!f.pool) v.poolUnknown ??= `project ${f.project}'s daemon has not said which sandboxes it has`;
     // A light folder it made is its own to delete, used or not, connected or not.
     for (const id of f.made ?? []) v.folders.add(id.toLowerCase());
     if (p.retired) {
@@ -211,6 +218,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     const age = now - Date.parse(f.at);
     if (age > SHARED_ROOT.MAX_AGE_MS || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
     if (age <= SHARED_ROOT.MAX_AGE_MS) for (const id of f.clones ?? []) v.clones.add(id.toLowerCase());
+    if (age > SHARED_ROOT.MAX_AGE_MS) v.poolUnknown ??= `project ${f.project}'s daemon has not said lately which sandboxes it has`;
     if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
     else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
     else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;

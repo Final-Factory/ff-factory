@@ -115,7 +115,6 @@ export class FfboxBugThreads implements BugThreadReader {
           ...(str(t.opener) && ID.test(str(t.opener)!) ? { owner_id: str(t.opener) } : {}),
           ...(typeof t.messages === 'number' ? { message_count: t.messages } : {}),
           last_message_id: last && ID.test(last) ? last : null,
-          by_bot: t.opener_bot === true,
         });
       }
       if (typeof d.next_offset !== 'number' || d.next_offset <= offset) break;

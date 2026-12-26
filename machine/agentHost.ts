@@ -470,6 +470,8 @@ export interface HostDeps {
   longRun?: () => string | undefined;
   /** How long a stale host may stay silent before it is stopped (HOST_WATCH.HUNG_MS); tests shorten it. */
   hungMs?: number;
+  /** w11576: why this session is not this portal's to clean up after (Daemon.hostStranger): its host folder, with its logs, then stays. */
+  stranger?: () => string | undefined;
   /** The worker caps' mode for a host about to start (daemon.json `workerCaps`, w5554); unset: warn. */
   capsMode?: () => CapsMode;
   /** Why a host's systemd scope ended (machine/linuxScope.ts scopeEndCause, w2884); tests stand in for journalctl. */
@@ -1594,6 +1596,12 @@ export class HostedSession implements SessionHandle {
       await this.flushed();
       // Its caps' mode, peaks and hits outlast the folder, in daemon.log (w5768).
       keepCapsLines(this.files.dir, (line) => this.deps.log(line));
+      // w11576: an unknown worker's logs may be all its own portal has left of it. The host watch removes them once it is known.
+      const stranger = this.deps.stranger?.();
+      if (stranger) {
+        this.deps.log(`agent host ${id}: its folder ${this.files.dir} stays: ${stranger}`);
+        return;
+      }
       const err = await removeHostDir(this.files.dir);
       if (err) this.deps.log(`agent host ${id}: could not remove ${this.files.dir}: ${err}`);
     };
