@@ -326,3 +326,25 @@ test('w11175, w11366: smallLeavingsMode defaults to on everywhere except m5 (war
   assert.match(smallLeavingsModeLine({ id: 'm5' }), /: warn \(the default on m5: Ben's hold\)/);
   assert.match(smallLeavingsModeLine({ smallLeavingsMode: 'yes' }), /: warn \(daemon\.json smallLeavingsMode "yes" is not/);
 });
+
+test('w11366: smallLeavingsMode skips timing/runs while a full-profile child daemon shares this root (childSlots)', async (t) => {
+  const root = made(t);
+  const runDir = path.join(root, 'timing', 'runs', 'tr_child1');
+  put(path.join(runDir, 'out.json'), '{}');
+  age(runDir, 10 * 24 * HOUR);
+  const base = {
+    root,
+    sandboxes: [] as string[],
+    tempRoots: [] as string[],
+    guard: guardOf(root),
+    procs: [{ pid: 1, ppid: 0, cmd: 'node other.js' }],
+    now: NOW,
+    timedBusy: () => undefined,
+    timedSent: new Set(['tr_child1']),
+    settings: { ...INSTALL_LEFTOVER_DEFAULTS, smallLeavingsMode: 'on' as const },
+  };
+  const withChild = await planInstallLeftovers({ ...base, childSlots: true });
+  assert.deepEqual(withChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')), []);
+  const withoutChild = await planInstallLeftovers(base);
+  assert.deepEqual(withoutChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')).map((i) => path.basename(i.path)), ['tr_child1']);
+});

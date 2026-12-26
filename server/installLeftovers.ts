@@ -3170,7 +3170,9 @@ export async function planInstallLeftovers(o: {
   const sharedWould = new Map<string, string>();
   if (s.playerCacheMode !== 'off') {
     const playerCache = path.join(root, 'player-cache');
-    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
+    // w11366: when a full-profile child daemon shares this root (childSlots), o.sessions only holds the parent portal's sessions,
+    // so leave sessions undefined (daemonPlayerCacheAsk returns undefined and no cached player is deleted).
+    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.childSlots ? undefined : o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
     for (const v of ask ? await judgePlayerCache(ask) : []) {
       if (v.verdict !== 'delete') continue;
       const why = `cached player ${v.key}: ${v.why} (w11176)`;
@@ -3269,7 +3271,7 @@ export async function planInstallLeftovers(o: {
 
   // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
   if (s.smallLeavingsMode !== 'off') {
-    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy, timedSent: o.timedSent };
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.childSlots ? undefined : o.timedBusy, timedSent: o.timedSent };
     for (const l of await smallLeavings(ask)) {
       if (items.has(l.path)) continue;
       // A link has nothing of its own to judge; what it leads to is not looked at.

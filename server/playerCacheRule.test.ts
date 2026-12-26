@@ -270,3 +270,27 @@ test('w11176: a slot that cannot be moved names the program that holds it, else 
   for (const p of ['linux', 'darwin'] as const) assert.doesNotMatch(slotFenceWhy('EACCES', p), /Windows|integrity/, p);
   for (const s of [slotMoveWhy('EPERM', slot, { fence: 'EPERM' }), slotMoveWhy('EPERM', slot, {})]) assert.doesNotMatch(s, /may hold its files/);
 });
+
+test('w11366: playerCacheMode deletes nothing while a full-profile child daemon shares this root (childSlots)', async (t) => {
+  const w = world(t);
+  const key = `${sha('f')}-win`;
+  w.player(key, 80);
+  put(w.root, 'player-cache/cache.log', 1, `2026-12-25T00:00:00Z hit ${key} ff_session_id=child-session-1\n`);
+  const base = {
+    root: w.root,
+    sandboxes: [] as string[],
+    tempRoots: [] as string[],
+    guard: { home: w.root, keep: [], inUse: [] },
+    procs: [{ pid: 1, ppid: 0, cmd: 'node other.js' }],
+    places: [],
+    now: NOW,
+    low: true,
+    sessions: () => [] as string[],
+    alive: () => false,
+    settings: { ...INSTALL_LEFTOVER_DEFAULTS, playerCacheMode: 'on' as const },
+  };
+  const withChild = await planInstallLeftovers({ ...base, childSlots: true });
+  assert.deepEqual(withChild.items.filter((i) => i.rule === PLAYER_CACHE_RULE_NAME), []);
+  const withoutChild = await planInstallLeftovers(base);
+  assert.deepEqual(withoutChild.items.filter((i) => i.rule === PLAYER_CACHE_RULE_NAME).map((i) => path.basename(i.path)), [key]);
+});

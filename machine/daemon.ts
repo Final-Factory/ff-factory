@@ -3318,7 +3318,7 @@ export class Daemon {
         // The plan judged the wait by its own pass's low; here only what came since matters, so the short wait is asked.
         low: true,
         cmds: await cmds().catch(() => undefined),
-        sessions: this.openSessions(),
+        sessions: this.children?.hasFullProfile() ? undefined : this.openSessions(),
         places: () => procPlaces(),
         host: os.hostname().toLowerCase(),
         alive: pidAlive,
@@ -3337,7 +3337,7 @@ export class Daemon {
         procs,
         places: async () => seen,
         timedSent: this.timedSent,
-        timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+        timedBusy: this.children?.hasFullProfile() ? undefined : () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
       };
     });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
@@ -4428,9 +4428,9 @@ export class Daemon {
       seedTrim: true,
       // w11176: a DELETE row this daemon's pass would keep for a clone that borrows from it is KEEP there too.
       ...(this.borrowers.said ? { borrowed: this.borrowers.said } : {}),
-      // w11176: a cached player is a DELETE row only where this daemon's own pass takes it too: the stale step, so its mode counts.
+      // w11176, w11366: a cached player is a DELETE row only where this daemon's own pass takes it too (never while a full-profile child shares this root).
       smallLeavingsMode: playerCacheModeSaid(runnerFirstSettings(c).smallLeavingsMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
-      playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, staleOutputSettings(this.cleanupSettings.staleOutput).mode),
+      playerCacheMode: playerCacheModeSaid(runnerFirstSettings(c).playerCacheMode, this.children?.hasFullProfile() ? 'dry-run' : staleOutputSettings(this.cleanupSettings.staleOutput).mode),
       // w8594: the dead slot caches (slotCaches.ts pruneDead), KEEP rows in ff-leftovers that say so; the daemon removes them under on
       ...(this.cfg.root && deadSlotCacheMode(this.cfg.deadSlotCacheMode) !== 'off' && this.slotCachesMemo
         ? { deadSlotCaches: this.slotCachesMemo.deadCaches(), deadSlotCacheMode: deadSlotCacheMode(this.cfg.deadSlotCacheMode) as 'warn' | 'on' }
