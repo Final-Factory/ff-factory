@@ -84,7 +84,15 @@ export const HOST_READ_ALLOW = ['devdrive.json', 'moved.json'];
  * on every agent's PATH (FF_PINNED_RUST_BIN), and rustc loads librustc_driver from its lib folder, so without it `rustc -V`
  * aborted in every fenced agent on m5 (dyld: file system sandbox blocked open()). Code only, no secret; read and run only.
  */
-export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_GITLEAKS_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+export const PINNED_TOOL_FOLDERS: readonly string[] = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_GITLEAKS_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', ...PINNED_TOOL_FOLDERS];
+
+/**
+ * What a project's daemon's workers read and run in the main install's daemon folder (`codeAppDir`): its code (`app`, w8946,
+ * and the Linux folder it links to) and exactly the pinned tools' folders (w11595), which the project's daemon runs from
+ * there instead of a copy of its own. Read only: nothing there is writable, and the rest of that folder stays closed.
+ */
+export const codeReadBack = (codeAppDir: string, join: (...p: string[]) => string = path.join): string[] => ['app', 'code', ...PINNED_TOOL_FOLDERS].map((f) => join(codeAppDir, f));
 
 /**
  * w5957 (N5): the files in FENCE_READ_ALLOW must keep their give-back when the daemon rewrites them. A Landlock grant is by
