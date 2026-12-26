@@ -1225,6 +1225,53 @@ test('w11569: a message answers one question: a second note on it leaves the oth
   assert.deepEqual(open(), ['saves']);
 });
 
+test('w11569: a second sentence, a mistaken note and a card of two questions answer only what the words name', async (t) => {
+  const TUTORIAL = card('Should the tutorial start on the flat map?', 'Yes', 'No');
+  const TWO = { ...SAVES, what: 'Two questions on the belt fix', questions: [card('Which lane goes first where two belts merge?', 'The left lane first', 'Both lanes in turn').questions[0]!, SAVES.questions[0]!] };
+  const say2 = (s: string) => ({ words: s });
+  {
+    const { x, note, open } = await both(t, false, SAVES, TUTORIAL);
+    await sayer(x)('Yes, start on the flat map. And delete the old branch when you are done.');
+    await note('Yes, start on the flat map.', say2('Yes, start on the flat map.'));
+    assert.equal(open().length, 1);
+    await note('And delete the old branch when you are done.', say2('And delete the old branch when you are done.'));
+    assert.equal(open().length, 1, 'the saves are not the old branch');
+  }
+  {
+    const { x, note, open } = await both(t, false, TUTORIAL, SAVES);
+    await sayer(x)('Yes, that screenshot looks great.');
+    await note('Ben: yes, delete the 40 old player saves on the Mac');
+    assert.equal(open().length, 2);
+  }
+  for (const order of [[TWO, TUTORIAL], [TUTORIAL, TWO]] as const) {
+    const { x, note } = await both(t, false, order[0], order[1]);
+    const left = () => openCards(x.w()).flatMap((c) => (c.asks ?? []).filter((_, i) => !c.answered && !c.answeredAsks?.includes(i)).map((a) => a.question));
+    await sayer(x)('The left lane first. And yes, start the tutorial on the flat map.');
+    await note('The left lane first', say2('The left lane first.'));
+    assert.deepEqual(left().sort(), [SAVES.questions[0]!.question, TUTORIAL.questions[0]!.question].sort());
+    await note('Ben wants the belt fix this week if possible.');
+    assert.equal(left().length, 2, 'a remark answers nothing');
+    await note('Yes, start the tutorial on the flat map', say2('And yes, start the tutorial on the flat map.'));
+    assert.deepEqual(left(), [SAVES.questions[0]!.question]);
+  }
+});
+
+test('w11569: an answer to a shared card is no answer to another card on the other request', async (t) => {
+  const x = await asked(t);
+  await x.ask(MAP);
+  await decide(x, { outcome: 'pass' });
+  await until('its chat is idle', () => x.session(x.ben.id)!.status === 'idle');
+  const mine = x.w().needsYou!;
+  mine.also = ['w2'];
+  const copy = structuredClone(mine);
+  x.store.putWork({ ...structuredClone(x.w()), id: 'w2', title: 'The other', cardReview: undefined, cardReviews: undefined, needsYou: { ...copy, also: undefined, sharedWith: 'w1' }, needsYouMore: [{ ...copy, also: undefined, key: 'declared:zz:2', question: SAVES.questions[0]!.question, asks: structuredClone(SAVES.questions) }] } as WorkItem);
+  await sayer(x)('Yes, cover the asteroid map too.');
+  await x.call(x.ben, 'update_work', { id: 'w1', note: 'Yes, cover the asteroid map too.' });
+  assert.equal(openCards(x.w()).length, 0);
+  await x.call(x.ben, 'update_work', { id: 'w2', note: 'Yes, cover the asteroid map too.' });
+  assert.deepEqual(openCards(x.store.work.get('w2')!).map((c) => c.question), [SAVES.questions[0]!.question]);
+});
+
 test('w11569: words cut out of a sentence count as the whole of it', async (t) => {
   const { x, note, open } = await both(t, false, MAP, SAVES);
   await sayer(x)('Go ahead and cover the asteroid map too.');
