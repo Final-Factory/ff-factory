@@ -138,6 +138,43 @@ OPSSSH
     if FFF_OPS_SSH_WRAPPER=$tmp/ops-ssh bash $G/fff-ops-scp-ssh $bad >/dev/null 2>&1; then fail "fff-ops-scp-ssh: '$bad' was taken"; fi
   done
   echo "ok: scp's ssh options, another port, a bad host and a command that is not a copy are refused before ssh"
+  # ---- a read-only diagnosis job (w11622): the same wrappers, with the portal's file saying so. The real runner, which
+  # needs a node that runs TypeScript.
+  ro_node=$(command -v node || true)
+  if [ -z "$ro_node" ] || ! "$ro_node" --no-warnings -e 'process.exit(process.features.typescript ? 0 : 1)'; then
+    [ -z "${CI:-}" ] || fail "read-only: no node that runs TypeScript on this runner"
+    echo "SKIP: read-only diagnosis jobs (no node that runs TypeScript here)"
+  else
+    ro=$tmp/ops-readonly.json
+    export FFF_OPS_READONLY_STATE=$ro FFF_OPS_NODE=$ro_node FFF_OPS_READONLY_RUN=$here/server/opsReadOnlyRun.ts
+    printf '{"readOnly":true,"machines":[{"id":"m5","target":"m5","platform":"linux"}]}\n' >"$ro"
+    : >"$tmp/machine.log"
+    echo keep >"$remote/keep.txt"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>"$tmp/err"; then fail "read-only: rm was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal does not name the line: $(cat "$tmp/err")"
+    if printf 'cd .\nrm keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' >/dev/null 2>"$tmp/err"; then fail "read-only: rm in a script on stdin was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal of a script does not name the line: $(cat "$tmp/err")"
+    [ ! -s "$tmp/machine.log" ] || fail "read-only: a refused command reached ssh: $(cat "$tmp/machine.log")"
+    [ -e "$remote/keep.txt" ] || fail "read-only: a refused command deleted the file"
+    [ "$("$tmp/ops-ssh" m5 'cat keep.txt' 2>"$tmp/err")" = keep ] || fail "read-only: a read did not come back: $(cat "$tmp/err")"
+    [ "$(printf 'cat keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' 2>"$tmp/err")" = keep ] || fail "read-only: a script that reads did not come back: $(cat "$tmp/err")"
+    rm -f "$local_/down.txt"
+    ops scp m5:down.txt ./ 2>"$tmp/err" || fail "read-only: a copy from the machine failed: $(cat "$tmp/err")"
+    [ "$(cat "$local_/down.txt" 2>/dev/null)" = down ] || fail "read-only: the file did not come back from the machine"
+    if ops scp up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp said it copied to the machine"; fi
+    if ops scp -O up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp -O said it copied to the machine"; fi
+    [ ! -e "$remote/ro-up.txt" ] || fail "read-only: a copy to the machine arrived"
+    # A file that cannot be read, or says neither, runs nothing it would not run in a read-only job.
+    echo 'not json' >"$ro"
+    if "$tmp/ops-ssh" m5 'cat keep.txt' >/dev/null 2>&1; then fail "read-only: a broken file was taken as a job that may change things"; fi
+    echo '{}' >"$ro"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>&1; then fail "read-only: a file without readOnly was taken as a job that may change things"; fi
+    printf '{"readOnly":false,"machines":[]}\n' >"$ro"
+    "$tmp/ops-ssh" m5 'rm keep.txt' 2>"$tmp/err" || fail "read-only: an ordinary job's command did not run: $(cat "$tmp/err")"
+    [ ! -e "$remote/keep.txt" ] || fail "read-only: an ordinary job's rm did nothing"
+    unset FFF_OPS_READONLY_STATE FFF_OPS_NODE FFF_OPS_READONLY_RUN
+    echo "ok: a read-only job reads and copies down; deletes, scripts that delete and copies up are refused; an ordinary job works as before"
+  fi
 fi
 
 # ---- fff-ops-priv refuses what is not its own (before anything else: it needs root for the rest)

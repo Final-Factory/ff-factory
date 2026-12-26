@@ -2224,7 +2224,8 @@ audit w5451, items 22 and 23.
 
 ## Setuid programs: ps, top (w5397)
 
-macOS refuses to exec a setuid program inside the sandbox, whatever the profile says: on m5 (2026-11-24, w5393) a
+macOS refuses to exec a setuid program inside the sandbox, unless the profile lets that one program out of it
+(`(allow process-exec* (with no-sandbox) (literal "/bin/ps"))`, measured on macOS 26 in w11622; the worker fence does not): on m5 (2026-11-24, w5393) a
 fenced agent's `ps -x -o pid=` gave "operation not permitted: ps", and `ff-leftovers list` and `end` died on
 "spawn EPERM". `/bin/ps` and `top` are setuid root; `pgrep`, `lsof` and `kill` are not and work. KERN_PROCARGS2
 (sysctl) works too, but hides the environment of Apple's own binaries (`/bin/zsh`, `/bin/sleep`: 0 entries, measured),

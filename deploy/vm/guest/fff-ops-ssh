@@ -42,9 +42,20 @@ if [ "$sftp" = 1 ]; then
 else
   logger -t fff-ops-ssh -- "ssh $target: ${cmdline:0:400}" 2>/dev/null || true
 fi
-exec "${FFF_OPS_SSH_BIN:-/usr/bin/ssh}" -T -e none \
-  -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
-  -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no \
-  -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none \
-  -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
-  ${subsystem[@]+"${subsystem[@]}"} -- "$target" "$@"
+ssh=("${FFF_OPS_SSH_BIN:-/usr/bin/ssh}" -T -e none
+  -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no
+  -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no
+  -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none
+  -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
+# A read-only diagnosis job (w11622): the portal writes this file before every command of the worker
+# (server/opsWorker.ts). While it says so, the release's opsReadOnlyRun.ts checks the command and its stdin and runs it
+# inside a limit of the machine's own system. A file that cannot be read, or a check that cannot start, runs nothing.
+state=${FFF_OPS_READONLY_STATE:-/srv/fff/data/ops-readonly.json}
+if [ -e "$state" ]; then
+  mode=$(jq -r .readOnly "$state") || die "cannot read $state, so whether this job is read-only is unknown: nothing was run"
+  if [ "$mode" != false ]; then
+    exec "${FFF_OPS_NODE:-/usr/bin/node}" --no-warnings "${FFF_OPS_READONLY_RUN:-/srv/fff/app/current/server/opsReadOnlyRun.ts}" \
+      "$state" "$sftp" "$target" "$cmdline" -- "${ssh[@]}"
+  fi
+fi
+exec "${ssh[@]}" ${subsystem[@]+"${subsystem[@]}"} -- "$target" "$@"

@@ -317,7 +317,8 @@ export function opsSecretRules(): SecretRules {
 /**
  * Why a shell command is refused, or undefined. A seatbelt with reasons: the account's own fences (no sudo but the two
  * wrappers, no network but Anthropic's API and the tailnet, a 2 GiB noexec scratch) hold without it. Commands sent to a
- * machine over ssh are that machine's business and are not looked into: the reinstall work happens there.
+ * machine over ssh are that machine's business and are not looked into here: the reinstall work happens there. In a read-only
+ * diagnosis job they are, where they leave the VM, script on stdin included (fff-ops-ssh, opsReadOnlyRun.ts, w11622).
  */
 export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules(), depth = 0): string | undefined {
   if (/\/proc\/[^\s'"]*\/environ/.test(cmd)) return "a process's environment is not read (it may hold a credential)";
@@ -480,6 +481,19 @@ export function noSshTargetProblem(cmd: string, script: (abs: string) => string 
   return undefined;
 }
 
+/** Why a command of the VM's own wrappers may not run in a read-only diagnosis job (w11622): it changes the portal or a machine's record. */
+export function vmChangeProblem(cmd: string): string | undefined {
+  for (const words of scanShell(cmd).commands) {
+    const i = words.findIndex((w) => /^(fffctl|fff-machine-ssh)$/.test(path.posix.basename(w)));
+    if (i < 0) continue;
+    const [sub = 'status', form = ''] = words.slice(i + 1);
+    const forms = path.posix.basename(words[i]) === 'fffctl' ? FFFCTL_FORMS[sub] : undefined;
+    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.includes(form) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
+    if (changes) return `this is a read-only diagnosis job, and ${words.slice(i, i + 3).join(' ')} changes something: report what is needed; it waits for a job the person asks for`;
+  }
+  return undefined;
+}
+
 /**
  * Its PreToolUse hook: every tool call is logged (redacted) to the portal's journal, which is the audit beside its
  * transcript; Write and Edit only in its scratch; reads never of FF Factory's own files; the shell through checkOpsShell,
@@ -491,6 +505,8 @@ export function opsGuard(
   script: (abs: string) => string | undefined = scratchScript,
   /** Why the portal's ssh must not reach this target (server/machines.ts sshTargetProblem, w4674); unset: none is refused. */
   sshProblem?: (target: string) => string | undefined,
+  /** Whether the open job is a read-only diagnosis (OpsWorker.readOnlyGate, w11622): asked before every shell command. Unset: never. */
+  readOnlyGate?: () => { readOnly: boolean; problem?: string },
 ): HookCallback {
   const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } });
   const rules = opsSecretRules();
@@ -516,6 +532,9 @@ export function opsGuard(
       const cmd = String(args.command ?? '');
       const why = checkOpsShell(cmd, read, rules) ?? pollProblem(cmd, args.run_in_background === true, script) ?? (sshProblem ? noSshTargetProblem(cmd, script, sshProblem) : undefined);
       if (why) return refuse(why);
+      const gate = readOnlyGate?.();
+      const changes = gate?.problem ?? (gate?.readOnly ? vmChangeProblem(cmd) : undefined);
+      if (changes) return refuse(changes);
     }
     log(`ops-worker: ${tool}: ${redactSecrets(shown).replace(/\s+/g, ' ').slice(0, 600)}`);
     return {};
@@ -780,8 +799,8 @@ What you have:
 - New machine setup (docs/ops-worker.md): after a person adds the machine record, grants tailnet access, installs the portal key and gives the fingerprint: pin it, verify \`ssh <user>@<host> whoami\`, issue credential, run installer non-interactively with all flags (\`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\`), delete credential file, verify online in \`list_machines\`.
 - \`list_machines\`, \`list_sandboxes\`, \`system_status\`, \`wake_me\`: read-only portal state and one-off wake.
 - \`set_timer\`, \`list_timers\`, \`update_timer\`, \`cancel_timer\` (lothsahn: polls use timers so they survive portal updates): use timers for every poll/wait, with standalone notes (exact command, condition, approved action, report), and cancel when done. Never background shell/sleep loops (\`&\`, \`nohup\`): refused by guard. Foreground loops of a few minutes are fine.
-- Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
-- C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing. Never write, modify or delete on C: yourself.
+- Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); name helper functions Verb-Noun (Read-Part), never like an alias (rd, rm, del, ri, sc, mv, ps...): the alias wins, and a function rd deleted 32 files (w11622); try a script on one file before a folder; run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
+- C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing, and are held to it: a refusal names the line and how to read instead. Never write, modify or delete on C: yourself.
 - Git and GitHub jobs (w1869: delete a remote branch, read PRs/refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never held machines or never a Windows PC (beast, lothdesktop) — Credential Manager is unavailable over ssh. On a Mac: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\`. A branch delete needs no clone: \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then verify \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` is empty. If a clone is needed, use \`mktemp -d\`.
 - Scratch folder: ${OPS_PATHS.scratch} (2 GiB; your only writable area).
 
@@ -822,6 +841,10 @@ export interface OpsDeps {
   workProblem?: (ids: readonly string[]) => string | undefined;
   /** A machine's record as the installer rerun needs it (w855), or undefined for an unknown id. Unset: no machine is known. */
   machine?: (id: string) => { id: string; root?: string; platform?: string; target: string; local?: boolean } | undefined;
+  /** The machines a read-only job may reach, for the check in the VM's ssh wrapper: it judges by the machine's system (w11622). */
+  machines?: () => { id: string; target?: string; platform?: string }[];
+  /** Config opsReadOnlyGuard: false switches off the enforcement of a read-only job (w11622). Unset: on. */
+  readOnlyGuard?: () => boolean;
   /** Why a request is not one of this person's own open ones (w855), or undefined when it is. Unset: none is. */
   ownRequestProblem?: (id: string, personId: string) => string | undefined;
   /**
@@ -890,7 +913,7 @@ interface OpsJob {
   what: string;
   /** The ledger requests whose step this job is (ops_worker work_ids, w631): its DONE lines for them close them. */
   workIds?: string[];
-  /** w7289: a read-only diagnosis job opened without the person's own words (ops_worker send diagnose): it reads and changes nothing. */
+  /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
@@ -903,7 +926,7 @@ interface OpsJob {
  * person's words. The job only reads; anything that would change a machine waits for a job the person asks for.
  */
 export const opsDiagnoseHeader = (who: string) =>
-  `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, without ${who}'s own words, which is allowed for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
+  `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. A check refuses a clear change with its line, and each machine runs your command where deletes and writes fail (w11622): on a refusal, read another way, never around it. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
 
 /** What the worker is told about the requests a job is for (w631). */
 export const opsWorkRule = (ids: readonly string[]) =>
@@ -1568,7 +1591,6 @@ export class OpsWorker {
     }
     // w7289: a read-only diagnosis job (diagnose) opens in any turn, a harness turn included: reading needs nobody's approval.
     const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
-    const readOnly = diagnose && !theirTurn;
     if (opening && !theirTurn && !diagnose) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
     if (opening && !fresh && jobOpen && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with your open job (${this.job!.what}), and a new job starts a fresh conversation, which would cut that turn off. Wait for its [ops worker] report, send follow_up: true to add to that job, ops_worker interrupt to end its turn, or fresh: true to cut it off and start over`);
@@ -1588,7 +1610,7 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}), callerSessionId: caller.id };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(diagnose ? { readOnly: true } : {}), callerSessionId: caller.id };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
     } else if (this.job) {
@@ -1597,8 +1619,8 @@ export class OpsWorker {
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
       this.job.callerSessionId = caller.id;
     }
-    // w7289: a read-only job says so on every message the person's own words did not send.
-    const header = !theirTurn && this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
+    // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
+    const header = this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
     this.inFlight = {
       id: randomUUID(),
@@ -1613,6 +1635,24 @@ export class OpsWorker {
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
     this.d.sessions.send(OPS_ID, fullText, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
+  }
+
+  /**
+   * Whether the open job is a read-only diagnosis, told to the VM's ssh wrapper too (w11622): it writes ops-readonly.json beside
+   * the job record, which deploy/vm/guest/fff-ops-ssh reads on every ssh, scp and sftp of the worker. The guard calls it before
+   * every shell command. A read-only job whose file cannot be written runs nothing.
+   */
+  readOnlyGate(): { readOnly: boolean; problem?: string } {
+    const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
+    const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
+    try {
+      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [] })}\n`, { mode: 0o600 });
+      fs.renameSync(`${file}.new`, file);
+      return { readOnly };
+    } catch (e) {
+      console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
+      return { readOnly, ...(readOnly ? { problem: 'this is a read-only diagnosis job, and the file that tells the ssh wrapper so could not be written: nothing was run' } : {}) };
+    }
   }
 
   /**
