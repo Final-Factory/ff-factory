@@ -155,7 +155,7 @@ class FakePort implements SessionPort {
 }
 
 /** One online machine, m1, with room for `port.max` agents; its sessions are the port's (w510: standing agents run on machines). */
-const M1 = { id: 'm1', platform: 'linux', appDir: '/home/u/.fff', repoPath: '/home/u/game', status: 'ready', purpose: 'm1 work', sessionIds: [] } as unknown as Machine;
+const M1 = { id: 'm1', platform: 'linux', home: '/home/u', appDir: '/home/u/.fff', repoPath: '/home/u/game', status: 'ready', purpose: 'm1 work', sessionIds: [] } as unknown as Machine;
 function fakeMachines(port: FakePort): NonNullable<ConstructorParameters<typeof StandingAgents>[0]['machines']> {
   return {
     list: () => [M1],
@@ -470,4 +470,17 @@ test("w1126: a standing agent's run that its person's Claude pool holds waits fo
   assert.equal(agent().state, 'running');
   assert.equal(agent().pending, undefined);
   assert.match(s.sent[0], /^\[run \w+\]/);
+});
+
+test('w11566: a standing agent follows its machine\'s daemon folder when that moved, and keeps the home one it had before', (t) => {
+  const { st, store, cleanup } = setup();
+  t.after(cleanup);
+  const a = st.create(def);
+  store.putStanding({ ...st.require(a.id), folder: 'D:\\old\\daemon/agents/pr-watcher' });
+  st.runNow(a.id);
+  assert.equal(st.require(a.id).folder, '/home/u/.fff/agents/pr-watcher', 'the daemon there runs it nowhere else');
+  const b = st.create({ ...def, name: 'Older' });
+  store.putStanding({ ...st.require(b.id), folder: '/home/u/.ff-factory/agents/older' });
+  st.runNow(b.id);
+  assert.equal(st.require(b.id).folder, '/home/u/.ff-factory/agents/older', 'its notes are there, and the daemon takes it');
 });
