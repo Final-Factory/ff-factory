@@ -237,6 +237,11 @@ export class SharedRootPeers {
     this.now = now;
   }
 
+  /** w11580: the next view reads the files, however young the last one is. */
+  reread(): void {
+    this.memo = undefined;
+  }
+
   /** Undefined: this daemon has its root to itself. */
   view(): PeerView | undefined {
     const peers = this.peers();
