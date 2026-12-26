@@ -1,4 +1,5 @@
 import type { WorkItem } from '../shared/types.ts';
+import { unwrapOutsideText } from '../shared/outsideText.ts';
 import type { NeedKind } from './placement.ts';
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
@@ -41,6 +42,10 @@ export type NoticeClassification =
 export function classifyDispatcherNotice(text: string): NoticeClassification {
   const s = text.trim();
   if (!s) return { action: 'wake_model', reason: 'empty' };
+  // w10946: notices from computers carry their daemon text in a marked `from computer <id>` block; match both that
+  // and legacy single-line notices cleanly.
+  const unwrapped = unwrapOutsideText(s);
+  const flat = unwrapped.body !== undefined ? `${unwrapped.head} ${unwrapped.body}` : s;
 
   // 1. Routine daemon update available (auto-updates after verified deploy; w605)
   if (/^\[machines\] \S+'s daemon has an update available /.test(s)) {
@@ -76,12 +81,12 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   }
 
   // 6. Routine Unity slot freed housekeeping (capacityMayHaveFreed handles queued work)
-  if (/^\[sandboxes\] \S+: Unity slots: freed /.test(s)) {
+  if (/^\[sandboxes\] \S+: Unity slots: freed /.test(flat)) {
     return { action: 'suppress', rule: 'unity_slot_freed' };
   }
 
   // 7. Routine queued Unity editor start succeeded
-  if (/^\[unity\] machine \S+: sandbox \S+: its queued editor start ran /.test(s)) {
+  if (/^\[unity\] machine \S+: sandbox \S+: its queued editor start ran /.test(flat)) {
     return { action: 'suppress', rule: 'unity_queued_start_ok' };
   }
 
@@ -117,12 +122,12 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   }
 
   // 12. Routine Library cache trim outcome (sandbox handed back as-is or trimmed cleanly)
-  if (/^\[sandboxes\] \S+: sandbox \S+: Library cache trim /.test(s) && !/\b(?:error|failed)\b/i.test(s)) {
+  if (/^\[sandboxes\] \S+: sandbox \S+: Library cache trim /.test(flat) && !/\b(?:error|failed)\b/i.test(flat)) {
     return { action: 'suppress', rule: 'library_cache_trim' };
   }
 
   // 13. Routine Unity editor close for a timed run (reopens automatically when the run ends; w1829)
-  if (/^\[sandboxes\] \S+: Editor closed for a timed run /.test(s) && s.includes('it reopens when that run ends')) {
+  if (/^\[sandboxes\] \S+: Editor closed for a timed run /.test(flat) && flat.includes('it reopens when that run ends')) {
     return { action: 'suppress', rule: 'editor_closed_for_timed' };
   }
 

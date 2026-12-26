@@ -99,6 +99,7 @@ import { withDismissed } from '../shared/dismissals.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { voiceText } from '../shared/replies.ts';
 import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
+import { withOutsideText } from '../shared/outsideText.ts';
 import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
 import { NO_COMPUTERS_FILE, NoComputersAlert } from './noComputersAlert.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
@@ -221,7 +222,8 @@ import { backfillSpend, repairSpend } from './spendJobs.ts';
 import type { SpendSummaryReply } from '../shared/spend.ts';
 import { warmSearchIndex } from './search.ts';
 import { configureAgentAccount } from './agentAccount.ts';
-import { dataGuardSettings, footprint, gzipRatioCached, runDataGuard } from './dataGuard.ts';
+import { dataGuardSettings, footprint, guardLine, guardPause, gzipRatioCached, runDataGuard } from './dataGuard.ts';
+import { MoveHolds } from './moveHold.ts';
 import { cleanMediaTrouble, mediaTroubleLine } from '../shared/mediaTrouble.ts';
 import { LoopWatch, PageBeat } from './loopWatch.ts';
 import { PAGE_BACKLOG_BYTES, guardSocket } from './socketGuard.ts';
@@ -378,6 +380,8 @@ if (isPortalOnlyHub(cfg)) store.split = splitWorkers(cfg.dataDir, (id) => store.
 const peerSplit = cfg.cellMode?.project === 'final-factory' ? new PeerSplit(cfg.dataDir) : undefined;
 if (peerSplit) store.split = peerSplit.part;
 const splitAtNow = () => (peerSplit ? peerSplit.at() : splitTime(cfg.dataDir));
+// w11603: while a project's move is not finished the data guard deletes nothing.
+const moveHolds = new MoveHolds(cfg.dataDir, peerSplit?.at);
 // w9226: quota history and calibration across Claude and Gemini plans (read-only on quotas, persisted to quota-history.json).
 const quotaCalibration = new QuotaCalibrationStore(cfg.dataDir);
 let defaultAgySignIn: ((role: import('../shared/spend.ts').SpendRole, person?: string) => string | undefined) | undefined;
@@ -587,8 +591,10 @@ sessions.keepTranscript = (id) => {
   // A removed chat (an orchestrator's or the ops worker's) goes with its session; a worker's stays while its request's numbers are looked at.
   const role = spend.session(id)?.role;
   if (role === 'dispatcher' || role === 'personal' || role === 'ops') return false;
-  const until = spend.protectedUntil(id, dataGuardSettings(cfg).retainDays);
-  return until !== undefined && until > Date.now();
+  // The guard deletes it at its first pass past the retention (w11603: only it knows a move's pause, records what went and keeps
+  // the pictures still named). One the spend record does not know goes now, unless nothing may be deleted.
+  const guard = dataGuardSettings(cfg);
+  return spend.protectedUntil(id, guard.retainDays) !== undefined || !!guardPause(guard, moveHolds.now(guard.movePauseDays));
 };
 const machines = new MachineManager(cfg, store, sessions);
 // GitHub App tokens go to the machines whose runs use vault GitHub tokens (machines.githubFromVault), granted by the app's entry.
@@ -638,10 +644,9 @@ let sendDispatcherNotice = (line: string) => {
   }
 };
 machines.unityEvent = (machineId, text, restarted, sandbox) => {
-  const line = `[unity] machine ${machineId}: ${text}`;
-  console.log(line);
+  console.log(`[unity] machine ${machineId}: ${text}`);
   notifier.host(`Unity on ${machineId}${sandbox ? `/${sandbox}` : ''}${restarted ? ' restarted' : ''}`, text);
-  sendDispatcherNotice(line);
+  sendDispatcherNotice(withOutsideText(`[unity] machine ${machineId}:`, { kind: 'computer', id: machineId }, text));
   if (!restarted) return;
   const recent = Date.now() - 30 * 60_000;
   for (const s of store.sessions.values()) {
@@ -649,20 +654,31 @@ machines.unityEvent = (machineId, text, restarted, sandbox) => {
     if (s.machineId !== machineId || s.kind === 'standing' || s.machineSandbox !== sandbox || s.stoppedOnPurpose) continue;
     if (!['running', 'starting', 'waiting_permission'].includes(s.status) && Date.parse(s.lastActivityAt) < recent) continue;
     try {
-      sessions.send(s.id, `Unity ${sandbox ? `of your sandbox (${sandbox})` : 'on this machine'} was restarted automatically at ${new Date().toLocaleTimeString()} (${text.split(';')[0]}). Re-pin it (mcpforunity://instances, then set_active_instance) once its bridge is up, and continue where you left off.`, 'system');
+      sessions.send(
+        s.id,
+        withOutsideText(
+          `Unity ${sandbox ? `of your sandbox (${sandbox})` : 'on this machine'} was restarted automatically at ${new Date().toLocaleTimeString()}. Re-pin it (mcpforunity://instances, then set_active_instance) once its bridge is up, and continue where you left off.`,
+          { kind: 'computer', id: machineId },
+          text.split(';')[0] ?? text,
+          500,
+        ),
+        'system',
+      );
     } catch {
       // offline or at its limit: it sees the editor state on its next Unity call
     }
   }
 };
 machines.sandboxEvent = (machineId, text, e) => {
-  const line = `[sandboxes] ${machineId}: ${text}`;
-  console.log(line);
+  console.log(`[sandboxes] ${machineId}: ${text}`);
   if (e.checkpoint) notifier.host(`Disk critical on ${machineId}`, text);
-  sendDispatcherNotice(line);
+  sendDispatcherNotice(withOutsideText(`[sandboxes] ${machineId}:`, { kind: 'computer', id: machineId }, text));
   if (!e.checkpoint) return;
   // The machine's disk guard: its sandbox agents mid-turn commit, push and stop (as the host's guard asks its own).
-  const notice = diskCriticalNotice(new Date(), /^disk space critical: ([^;]*)/.exec(text)?.[1]);
+  const reading = /^disk space critical: ([^;]*)/.exec(text)?.[1]?.trim();
+  const notice = reading
+    ? withOutsideText(diskCriticalNotice(new Date()), { kind: 'computer', id: machineId }, reading, 500)
+    : diskCriticalNotice(new Date());
   for (const s of store.sessions.values()) {
     if (s.machineId !== machineId || !s.machineSandbox || !['running', 'starting', 'waiting_permission'].includes(s.status)) continue;
     try {
@@ -809,7 +825,7 @@ machines.usageSample = (machineId, sample) => {
 setInterval(() => machines.pushCleanupContext(), 10 * 60_000).unref();
 machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
-  machines.report?.(`[machine ${machineId}] Clean-up cannot free enough disk space. ${text}`);
+  machines.report?.(withOutsideText(`[machine ${machineId}] Clean-up cannot free enough disk space.`, { kind: 'computer', id: machineId }, text));
 };
 // The outside watchdog (docs/self-recovery.md): a Mac watches this host and alerts the user's phone through ntfy.
 const outside = loadOutsideWatchState(cfg.dataDir);
@@ -1669,8 +1685,13 @@ const guardData = async () => {
   if (isDryRun) return;
   try {
     spend.syncWork();
-    const run = await runDataGuard({ dir: store.transcriptsDir, spend, store, config: dataGuardSettings(cfg) });
-    if (run.gzipped || run.pruned) console.log(`data guard: ${run.level} at ${run.usedPercent?.toFixed(0)}% used; compressed ${run.gzipped} transcript(s) (${(run.gzippedFrom / 1048576).toFixed(0)} MB to ${(run.gzippedTo / 1048576).toFixed(0)} MB), deleted ${run.pruned} past their retention (${(run.prunedBytes / 1048576).toFixed(0)} MB)`);
+    const guard = dataGuardSettings(cfg);
+    const move = moveHolds.now(guard.movePauseDays);
+    const run = await runDataGuard({ dir: store.transcriptsDir, uploads: store.uploadsDir, spend, store, config: guard, move });
+    // Every pass says what it did, so that a pause or a switched-off guard is never silent (w11603).
+    console.log(guardLine(run));
+    if (move && guard.deleteChats && moveHolds.tell(move))
+      notifier.host('Old chats are kept while a project moves', `The data guard deletes no chats until ${new Date(move.until).toISOString().slice(0, 10)}, then goes on by itself. dataGuard.movePauseDays 0 ends the pause now.`);
     if (run.error) console.warn(`data guard: ${run.error}`);
     if (run.alert && Date.now() - lastGuardAlert > 24 * 3_600_000) {
       lastGuardAlert = Date.now();
@@ -1823,7 +1844,11 @@ machines.hostReport = (id, title, body) => {
   const orch = store.orchestratorId;
   if (orch) {
     try {
-      sessions.send(orch, `[host ${id}] ${title}. ${body}`, 'system');
+      sessions.send(
+        orch,
+        withOutsideText(`[host ${id}] Host guard report.`, { kind: 'computer', id }, [title, body].filter(Boolean).join('\n')),
+        'system',
+      );
     } catch {
       // the orchestrator is not there; the notification still went out
     }
@@ -4187,7 +4212,7 @@ route('DELETE', '/api/sessions/([\\w-]+)', async (req, [id]) => {
   if (s.info.kind === 'standing') throw new HttpError(400, "this is a standing agent's conversation; delete the agent instead");
   if (s.info.kind === 'ops') throw new HttpError(400, 'the orchestration worker is fixed: stop it instead (its conversation stays)');
   mayAct(req, s.info);
-  sessions.remove(id);
+  sessions.remove(id, `${requesterOf(req).displayName}, from the dashboard`);
   return {};
 });
 

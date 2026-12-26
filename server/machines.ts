@@ -1,4 +1,5 @@
 import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
+import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type PlayerSeen } from './crashHolds.ts';
@@ -672,9 +673,9 @@ export class RemoteSession implements SessionHandle {
     return true;
   }
 
-  dispose() {
+  dispose(by?: string) {
     this.liveFlag = false;
-    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
+    this.link.post(this.info.machineId!, { type: 'remove', sessionId: this.info.id, ...(by ? { by } : {}), ...(this.link.isSplit(this.info) ? { split: true } : {}) }, false);
     this.link.forget(this);
   }
 }
@@ -1328,7 +1329,15 @@ export class MachineManager {
     const name = m.name ?? id;
     if (f.state === 'failed' && was !== 'failed') {
       console.log(`machine ${id}: worker fence FAILED (${f.why ?? 'no reason given'}): its sandbox workers are held`);
-      this.fenceAlert?.(id, `${name}: worker fence failed`, `[machine ${id}] The worker fence on ${name} failed: ${f.why ?? 'no reason given'}. Its daemon holds every sandbox worker so none starts unfenced, and placement sends work to other machines. Fix the fence (its daemon log says why; a daemon restart probes again) or switch it off on purpose with ops_worker machine_update worker_fence off (docs/worker-root.md, "When the fence fails").`);
+      this.fenceAlert?.(
+        id,
+        `${name}: worker fence failed`,
+        withOutsideText(
+          `[machine ${id}] The worker fence on ${name} failed. Its daemon holds every sandbox worker so none starts unfenced, and placement sends work to other machines. Fix the fence (its daemon log says why; a daemon restart probes again) or switch it off on purpose with ops_worker machine_update worker_fence off (docs/worker-root.md, "When the fence fails").`,
+          { kind: 'computer', id },
+          f.why ?? 'no reason given',
+        ),
+      );
     } else if (was === 'failed' && (f.state === 'on' || f.state === 'off')) {
       console.log(`machine ${id}: worker fence ${f.state} again: its sandbox workers start`);
       this.fenceAlert?.(id, `${name}: worker fence ${f.state}`, `[machine ${id}] The worker fence on ${name} is ${f.state === 'on' ? 'on again' : 'switched off'}: its sandbox workers start again.`);
@@ -2228,17 +2237,25 @@ export class MachineManager {
       this.stuckAlert?.(
         id,
         `${name}: a daemon process would not end (pid ${a.pid})`,
-        `[machine ${id}] Its supervisor could not end daemon pid ${a.pid} (${a.why}); left behind at ${a.since}, it still runs, and a fresh daemon was started beside it. ` +
-          `Nothing in FF Factory ends it: its supervisor does not try again, and no reboot follows while a daemon works (w8513). ` +
-          `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
+        withOutsideText(
+          `[machine ${id}] Its supervisor could not end daemon pid ${a.pid}; left behind at ${a.since}, it still runs, and a fresh daemon was started beside it. ` +
+            `Nothing in FF Factory ends it: its supervisor does not try again, and no reboot follows while a daemon works (w8513). ` +
+            `A person at ${id} needs to end pid ${a.pid} (Task Manager or taskkill /F /PID ${a.pid}, as an administrator) or restart the machine.`,
+          { kind: 'computer', id },
+          a.why,
+        ),
       );
     }
     if (now.skip && now.stuckSince && !(was?.skip && was.stuckSince === now.stuckSince)) {
       this.stuckAlert?.(
         id,
         `${name}: its daemon was stuck, and its supervisor held back a reboot`,
-        `[machine ${id}] Its daemon has been stuck since ${now.stuckSince}, and its supervisor held back a reboot: ${now.skip.why}. ` +
-          `A daemon has linked again since (it sent this); a daemon process its supervisor could not end is told on its own, with its pid.`,
+        withOutsideText(
+          `[machine ${id}] Its daemon has been stuck since ${now.stuckSince}, and its supervisor held back a reboot. ` +
+            `A daemon has linked again since (it sent this); a daemon process its supervisor could not end is told on its own, with its pid.`,
+          { kind: 'computer', id },
+          now.skip.why,
+        ),
       );
     }
   }
@@ -5222,11 +5239,14 @@ export class MachineManager {
     return text;
   }
 
-  /** Delete a machine sandbox (its editor, Library, worktree; the branch stays unless deleteBranch). Returns when it is gone. */
-  async deleteSandbox(machineId: string, sandbox: string, deleteBranch = false): Promise<string> {
+  /**
+   * Delete a machine sandbox (its editor, Library, worktree; the branch stays unless deleteBranch). Returns when it is gone. Its daemon
+   * saves unsaved work in it first, or refuses (w11600); `lose`: a person said to delete it with what it holds.
+   */
+  async deleteSandbox(machineId: string, sandbox: string, deleteBranch = false, o: { lose?: boolean; by?: string; githubToken?: string; holdPush?: string } = {}): Promise<string> {
     const m = this.requireSandboxDaemon(machineId);
     const sb = this.requireSandbox(m.id, sandbox);
-    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, deleteBranch }, 60 * 60_000);
+    const text = await this.sandboxCall(m.id, { op: 'delete', sandbox: sb.id, deleteBranch, ...o, ...(o.lose && sb.kind === 'light' ? { force: true } : {}) }, 60 * 60_000);
     m.sandboxes = (m.sandboxes ?? []).filter((s) => s.id !== sb.id);
     this.store.putMachine(m);
     return text;
