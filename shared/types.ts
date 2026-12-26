@@ -2740,6 +2740,9 @@ export interface PoolPerson {
  * (docs/orchestrators.md, "Ledger cleanup") moved it out of the active list because nothing is working on it; only its
  * person closes or reopens it.
  */
+/** w11545: `lingering`'s sessionId for no process at all (pid 0): another project's daemon on the computer has the folder, or is about to. */
+export const ANOTHER_PROJECT = 'another-project';
+
 export type WorkStatus = 'new' | 'question' | 'queued' | 'blocked' | 'active' | 'stalled' | 'merged' | 'done' | 'rejected' | 'cancelled';
 export const WORK_OPEN: readonly WorkStatus[] = ['new', 'question', 'queued', 'blocked', 'active'];
 

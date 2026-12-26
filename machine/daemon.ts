@@ -307,7 +307,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
@@ -1222,6 +1222,8 @@ const LEAVINGS_FIRST_MS = 2 * 60_000;
 const LIGHT_CLONE_WAIT_MS = 45_000;
 /** w10379: how long a sandbox whose worker is starting counts as in use, whether or not the worker comes up. */
 const STARTING_MS = 5 * 60_000;
+/** w11545: how old a look at a stalled worker's game sandbox may be when the sandboxes change hands. */
+const STALLED_LOOK_MS = 60_000;
 /** w10379: what one light folder's clones take where they are full copies (biscuit's largest: 8.5 GB, 2026-12-23), rounded up. */
 const CLONE_COPY_GB = 10;
 /** How often the status reads the ffu slots again (w5912): a git status and a few stats per held slot, in a child process. */
@@ -1731,11 +1733,48 @@ export class Daemon {
   private handoverHeld(): Map<string, string> {
     const game = new Set(this.pool.list().map((s) => s.id.toLowerCase()));
     const held = new Map<string, string>();
-    for (const [id, o] of Object.entries(this.ownersOwn ?? {})) if (o.sandbox && game.has(o.sandbox.toLowerCase()) && this.keepsSandbox(id, o.sandbox)) held.set(o.sandbox.toLowerCase(), `${o.sandbox} (${o.requests.map((r) => r.id).join(', ') || `worker ${id.slice(0, 8)}`})`);
+    for (const [id, o] of Object.entries(this.ownersOwn ?? {})) {
+      if (!o.sandbox || !game.has(o.sandbox.toLowerCase()) || !this.keepsSandbox(id, o.sandbox)) continue;
+      const stalled = this.stalledHolder(id, o);
+      // A look from before its worker ran again says nothing about what it left since.
+      if (!stalled) this.stalledLooks.delete(o.sandbox.toLowerCase());
+      const why = stalled && this.stalledKeeps(o.sandbox);
+      if (stalled && !why) continue;
+      held.set(o.sandbox.toLowerCase(), `${o.sandbox} (${o.requests.map((r) => r.id).join(', ') || `worker ${id.slice(0, 8)}`}${why ? `, stalled: ${why}` : ''})`);
+    }
     for (const [id, e] of this.entries) if (e.spec?.sandbox && game.has(e.spec.sandbox.toLowerCase()) && this.sessionLiveOwn(id) && !held.has(e.spec.sandbox.toLowerCase())) held.set(e.spec.sandbox.toLowerCase(), `${e.spec.sandbox} (worker ${id.slice(0, 8)})`);
     for (const l of this.lingeringHosts()) if (l.sandbox && game.has(l.sandbox.toLowerCase()) && !held.has(l.sandbox.toLowerCase())) held.set(l.sandbox.toLowerCase(), `${l.sandbox} (an agent host still closing)`);
     for (const [id, until] of this.startingIn) if (until > Date.now() && game.has(id) && !held.has(id)) held.set(id, `${id} (a worker starting)`);
     return held;
+  }
+
+  /**
+   * w11545: a worker of which only the ledger is left here: its open requests have all stalled, nothing of it runs or starts, and
+   * no check-in brings it back. w3732 stalled on 2026-11-08 and held biscuit's hand-over on 2026-12-26.
+   */
+  private stalledHolder(id: string, o: SessionOwner): boolean {
+    const over = ['stalled', 'done', 'merged', 'rejected', 'cancelled'];
+    return o.requests.some((r) => r.status === 'stalled') && o.requests.every((r) => over.includes(r.status)) && !this.sessionLiveOwn(id) && !this.wakesOwn.has(id) && !this.lingeringHosts().some((l) => l.sessionId === id);
+  }
+
+  /** w11545: the last look at what a stalled worker left in its game sandbox. */
+  private readonly stalledLooks = new Map<string, { at: number; busy: boolean; left?: string }>();
+  /** Why a sandbox only a stalled worker holds stays: what the last look found there, or that it is still being looked at. */
+  private stalledKeeps(sandbox: string): string | undefined {
+    const key = sandbox.toLowerCase();
+    const look = this.stalledLooks.get(key);
+    const age = look ? Date.now() - look.at : Infinity;
+    // Asked every few seconds while the wait lasts; git status on the game's checkout is not free.
+    if (!look?.busy && age > STALLED_LOOK_MS) {
+      const next = { at: look?.at ?? 0, busy: true, left: look?.left ?? 'its files are being looked at' };
+      this.stalledLooks.set(key, next);
+      void this.workersOf
+        .left(sandbox)
+        .catch((e: Error) => [`it could not be read (${e.message})`])
+        .then((l) => this.stalledLooks.get(key) === next && this.stalledLooks.set(key, { at: Date.now(), busy: false, ...(l.length ? { left: `unsaved there: ${l.slice(0, 3).join(', ')}${l.length > 3 ? `, and ${l.length - 3} more` : ''}` } : {}) }));
+      return next.left;
+    }
+    return look!.left;
   }
 
   /** w11545: "<session> <sandbox>" of every worker that a request keeps a game sandbox for, for the wait that begins now. */
@@ -7307,14 +7346,14 @@ export class Daemon {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
       const kept = this.workersOf.kept(sb.id);
       // w11545: nor is one that is about to be another project's
-      if (handing.has(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
+      if (handing.has(sb.id)) here.push({ sessionId: ANOTHER_PROJECT, pid: 0, since: sb.createdAt });
       return { ...sb, ...(here.length ? { lingering: here } : {}), ...(kept ? { kept } : {}) };
     });
     // w5924: the light agent folders ride along, `kind: "light"`; a portal that predates them never asks for one, so finds none.
     const light = this.light.list().map((sb) => {
       const here = lingering.filter((l) => l.sandbox === sb.id).map(({ sessionId, pid, since }) => ({ sessionId, pid, since }));
       // w11545: nor is a light folder where the other project's worker is
-      if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: 'another-project', pid: 0, since: sb.createdAt });
+      if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: ANOTHER_PROJECT, pid: 0, since: sb.createdAt });
       // w11587: kept out of the portal's counts and clean-up, and named as the other portal's
       const other = this.peerOwnsLight(sb.id) ? { otherPortal: true as const } : {};
       return here.length ? { ...sb, lingering: here, ...other } : sb;

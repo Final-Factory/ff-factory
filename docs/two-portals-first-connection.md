@@ -57,7 +57,7 @@ Look at once, then at about 2, 5 and 10 minutes:
 |---|---|
 | LothDesktop in both portals | online in both; the main portal's daemon was not restarted |
 | The main portal's workers there | the same ones, still running; CI jobs too |
-| The connection | connected, or waiting for the game sandboxes the main portal's workers still hold. Waiting is right |
+| The connection | connected, or waiting for the game sandboxes the main portal's workers still hold. Waiting is right. A stalled request holds none once its worker is gone, with no check-in due, and a look finds no program and nothing unsaved there; else the wait names what was found |
 | The game sandboxes, once connected | all of them listed in the second portal with their branches, none in the main one |
 | Limits, runner counts, holds, pause | as written down. The FFU slot count above all: a project's daemon could set it back to 4 |
 | FFU slots and sandboxes in each portal | the ones the other portal's workers hold show as in use |

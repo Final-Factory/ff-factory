@@ -24,7 +24,7 @@ import { MachineManager } from './machines.ts';
 import { lingeringLine } from './agents.ts';
 import { readSlotsOrNone } from '../machine/ffuSlots.ts';
 import { removeTree } from './renameAway.ts';
-import type { Machine } from '../shared/types.ts';
+import { ANOTHER_PROJECT, type Machine } from '../shared/types.ts';
 
 const KNOWN = '04aee803';
 const OTHER = 'e3fcc507';
@@ -96,7 +96,7 @@ interface Inner {
   removedHere: Set<string>;
   hostsRoot: string;
   hosted: boolean;
-  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined; made(dir: string): void };
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined; made(dir: string): void; left(id: string): Promise<string[]> };
   hostStranger(id: string): string | undefined;
   cloneStranger(clone: string): string | undefined;
   partKnown: Set<string>;
@@ -298,6 +298,7 @@ test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it
     const kept = sent.filter((s) => s.type === 'sandboxes').at(-1)!.list!.find((s) => s.id === 'slot1')!.kept;
     assert.match(kept ?? '', names, what);
     assert.match(lingeringLine({ kept }), /not free/);
+    assert.match((await i.workersOf.left('slot1')).join(', '), names, what);
     git(dir, 'checkout', '-q', '-f', 'master');
     git(dir, 'update-index', '--no-skip-worktree', '.gitignore');
     git(dir, 'checkout', '-q', '--', '.');
@@ -935,4 +936,13 @@ test('w11147: what git left in a light folder\'s clone is only this portal\'s to
   d.workersOf.ran('agent7', KNOWN);
   fs.mkdirSync(path.join(old, 'r'));
   assert.equal(d.cloneStranger(path.join(old, 'r')), undefined);
+});
+
+test("w11545: a sandbox that another project's daemon has is named as that, never as an agent host with pid 0", () => {
+  const since = '2026-12-26T00:00:00Z';
+  const mark = { sessionId: ANOTHER_PROJECT, pid: 0, since };
+  assert.equal(lingeringLine({ lingering: [mark] }), ' (not free: another project on this computer uses it, or is about to get it)');
+  assert.equal(lingeringLine({ lingering: [mark], kept: 'may hold unsaved work' }), ' (not free: another project on this computer uses it, or is about to get it; may hold unsaved work)');
+  assert.equal(lingeringLine({ lingering: [{ sessionId: 'aaaaaaaa', pid: 12, since }] }), ' (not free: the old agent host of aaaaaaaa, pid 12 still runs while its daemon stops it)');
+  assert.equal(lingeringLine({}), '');
 });
