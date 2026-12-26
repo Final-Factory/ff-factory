@@ -53,6 +53,16 @@ value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
 
+**The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
+Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
+`ffu-slot take ...`. The guard does not run `ffu-slot`. It judges the command once for each slot the line may name (`where`:
+the slots this session holds; `take`: every slot on the machine) and once for a line that failed, which leaves the shell in
+its old folder; a refusal in any of them refuses the command. `${FFU_DIR:?}` ends the command when it is empty, so what
+follows it is not judged in the old folder. That is why `eval "$(ffu-slot where)" && git push` without the `cd` is refused
+from a folder that is not a repository. A command that changes FFU_DIR, PATH or an `FF_*` variable, sources a file, or puts
+the line in a subshell, a pipeline, a function or an `if`, is judged as written, which refuses it. `${NAME:?text}` of any other
+variable is read as `${NAME}`.
+
 **A `gh api` path with a variable** passes for a read when the owner and the repository are written out and only a later part
 is a variable: `gh api "repos/Final-Factory/ffu/contents/$f?ref=<sha>"`. In Bash the path must be in double quotes (an
 unquoted value can split into more arguments, such as `-X PUT`). A variable or `$(...)` in the owner or repository, or a

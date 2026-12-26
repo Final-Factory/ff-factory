@@ -49,6 +49,7 @@ import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
+import { CARD_PENDING_MS, cardHeld } from './cardReview.ts';
 
 export type WorkLiveState = 'working' | 'sleeping' | 'waiting' | 'queued' | 'blocked' | 'paused' | 'followup' | 'stalled';
 export const WORK_LIVE_STATES: readonly WorkLiveState[] = ['working', 'sleeping', 'waiting', 'queued', 'blocked', 'paused', 'followup', 'stalled'];
@@ -99,6 +100,8 @@ export interface WorkLive {
   backlog?: boolean;
   /** w5577: the hand-up's card: its person files or drops the follow-ups with one click (WorkHandedUp.card). */
   handUpCard?: boolean;
+  /** w11569: Working: its question is being checked by the project's orchestrator before a person sees it. */
+  inReview?: boolean;
 }
 
 /**
@@ -796,10 +799,11 @@ export function answerAfter(items: readonly Pick<WorkItem, 'id' | 'notes' | 'nee
     if (!best || Date.parse(c.at) > Date.parse(best.at)) best = c;
   };
   for (const x of items) {
-    const note = [...(x.notes ?? [])].reverse().find((n) => after(n.at) && people.has(personKey(n.by)));
+    const note = [...(x.notes ?? [])].reverse().find((n) => n.own !== false && after(n.at) && people.has(personKey(n.by)));
     if (note) take({ on: x.id, by: note.by, at: note.at, note: note.text });
     const a = x.needsYou?.answered;
-    if (a && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
+    // w11569: never what their orchestrator answered for them, whose name begins with theirs.
+    if (a && !a.orchestrator && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
       // Its words: the note it was answered with, on the request it was answered on (kept a moment before the answer).
       const on = items.find((i) => i.id === (a.on ?? x.id));
       const words = [...(on?.notes ?? [])].reverse().find((n) => after(n.at) && Date.parse(n.at) <= Date.parse(a.at) && people.has(personKey(n.by)));
@@ -831,10 +835,12 @@ export function personWaitSettled(w: Pick<WorkItem, 'notes' | 'needsYou' | 'prs'
   // w4238: an owner's answer for the owner it waited on (w3606) settles it as theirs would (`for`): before, w4196, w4216
   // and w4125 kept showing "Waiting on input on Ben" after lothsahn answered, until the worker reported again.
   const answers = (x: { by: string; for?: string[] }) => people.has(personKey(x.by)) || (x.for ?? []).some((p) => people.has(personKey(p)));
-  const note = partial ? undefined : [...(w.notes ?? [])].reverse().find((n) => after(n.at) && answers(n) && !by?.elsewhere(Date.parse(n.at) || 0));
+  const note = partial ? undefined : [...(w.notes ?? [])].reverse().find((n) => n.own !== false && after(n.at) && answers(n) && !by?.elsewhere(Date.parse(n.at) || 0));
   if (note) return `${note.by} answered it with a note at ${minute(note.at)}`;
   const a = w.needsYou?.answered;
   const theirs = !by || !w.needsYou?.worker || w.needsYou.worker === by.id;
+  // w11569: its project's orchestrator answered it, sent it back or closed it in the review: it waits on nobody.
+  if (a?.orchestrator && theirs && after(a.at)) return `${a.by} settled it in the card review at ${minute(a.at)}`;
   if (a && theirs && after(a.at) && answers(a)) return `${a.by} answered it at ${minute(a.at)}`;
   const named = prsNamedIn(line);
   const pr = (w.prs ?? []).find((p) => p.state === 'merged' && named.has(p.number) && after(p.at));
@@ -1227,8 +1233,21 @@ export function canonicalPerson(name: string, people: readonly { userId: string;
   return /^[a-z]/.test(shown) ? shown[0].toUpperCase() + shown.slice(1) : shown;
 }
 
+/** w11569: a request whose question its project's orchestrator still checks waits on no person yet: Working, on that orchestrator. */
+function inReviewLive(w: WorkItem, f: WorkLiveFacts, l: WorkLive | undefined): WorkLive | undefined {
+  if (l?.state !== 'waiting' || l.outside || l.orchestrator || l.handUpCard) return l;
+  const s = l.worker ? f.session(l.worker) : undefined;
+  if (s?.status === 'waiting_permission') return l;
+  const d = s?.waitingOn;
+  // Declared, and its card not made yet (the turn's end makes it): a minute at most, so a lost one still shows.
+  const coming = !!d && d.review === 'pending' && f.now - (Date.parse(d.at) || 0) < CARD_PENDING_MS + Math.max(0, (Date.parse(s!.lastActivityAt) || 0) - (Date.parse(d.at) || 0)) && w.needsYou?.key !== `declared:${s!.id}:${d.at}`;
+  if (!cardHeld(w) && !coming) return l;
+  const by = w.cardReview?.state === 'held' ? `${w.cardReview.reviewer.displayName}'s orchestrator` : "the project's orchestrator";
+  return { state: 'working', inReview: true, why: `its question is being checked by ${by} before anyone sees it` };
+}
+
 function workLiveRaw(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
-  const l = workLiveOf(w, f, holdsFor);
+  const l = inReviewLive(w, f, workLiveOf(w, f, holdsFor));
   const m = w.awayMove;
   if (!l || !m || f.now - Date.parse(m.at) > AWAY_MOVE_SHOWN_MS) return l;
   return { ...l, why: `${l.why}; ${m.line} at ${m.at.slice(11, 16)} UTC (w2544)` };

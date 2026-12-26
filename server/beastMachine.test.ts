@@ -333,7 +333,6 @@ test('beast machine: add_machine local takes its settings from the config, deplo
       diskWarnGB: 80,
       diskCriticalGB: 40,
       protectedPaths: ['C:\\Users\\rydin\\nevergames\\FinalFactory', 'C:\\ff-sandboxes', dir],
-      unityBelowNormal: true,
     },
   );
   store = new Store(dir);
@@ -356,7 +355,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   assert.equal(o.local, true);
   assert.equal(o.portalUrl, 'http://127.0.0.1:8790', "this server's loopback address: no Funnel round trip");
   assert.equal(o.repoPath, 'C:\\ffsb\\_base');
-  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', belowNormal: true, protectedPaths: localMachineDefaults(cfg).protectedPaths });
+  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', protectedPaths: localMachineDefaults(cfg).protectedPaths });
   assert.deepEqual(o.extra, { unityMcpServer: { command: 'uvx.exe', args: ['mcp-for-unity'] }, maxEventsFile: null, sandboxIdleStopMinutes: 120, cleanup: { everyMinutes: 0, softFreeGB: 0 } });
   assert.equal(mm.local()?.id, 'beast');
   // A redeploy (an outdated daemon) keeps the base clone as the main clone rather than re-probing for one.

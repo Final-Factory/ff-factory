@@ -180,7 +180,9 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   // The w7745 brief's end state: an update heals a machine to its config, and every sandbox is a slot repo.
   machineConfig: '"enforce"',
   'portal.slotRepos': 'all',
-  'portal.belowNormal': { win32: 'on' },
+  // w10397 (lothsahn, 2026-12-26: "run unity at normal priority.  These are build machines--if we want to use them we'll pause
+  // the worker."): editors and builds run at Normal on every computer.
+  'portal.belowNormal': 'off',
   // w8630 (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per slot."): each ffu slot builds with its own
   // cargo home, so a slot taken by a worker of another sandbox keeps its dependencies built (docs/ffu-sandboxes.md "The lease").
   ffuSlotLease: '"on"',
@@ -276,6 +278,7 @@ export function standardLine(gaps: StandardGap[]): string | undefined {
 // - "Yes, turn hostRestage on everywhere through the installer." (hostRestage)
 // - "Yes, turn both on everywhere through the installer." (workerTranscriptLabels, and portal.belowNormal through the
 //   machine config file's portal section: PORTAL_HEAL, which the portal takes from the file under enforce)
+//   w10397 (his answer of 2026-12-26) turned portal.belowNormal's standard around: off on every machine.
 // portal.slotRepos (the brief's own end state, no go needed: NO_GO) is raised the same way, through the file's portal
 // section; the daemon then converts each sandbox only while it is idle or at a placement (machines.md "Slot repos (w5614)"),
 // and storeLock and runnerPlace follow once no worktree is left.
@@ -327,12 +330,14 @@ export const HEAL: Readonly<Record<string, Heal>> = {
 /**
  * The portal settings the heal raises (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): written
  * into the machine config file's portal section by the install's or update's final write (machineConfigWrite), where the
- * portal takes a value that differs from its own (portalConfigSync). Only from unset: a value the portal wrote there (a
- * person's add_machine unity_below_normal false) is theirs and stays. The key as the file holds it, and the list_machines
+ * portal takes a value that differs from its own (portalConfigSync). A value the portal itself holds (a person's
+ * add_machine slot_repos off) is theirs: it wins over a healed one and goes back into the file. The key as the file holds it, and the list_machines
  * standard key it answers.
  */
 export const PORTAL_HEAL: Readonly<Record<string, Heal & { standard: string }>> = {
-  unityBelowNormal: { to: true, from: [undefined], os: ['win32'], standard: 'portal.belowNormal' },
+  // w10397: false everywhere (true before, w7745). A file still holding the old standard's true is healed too; the portal's own
+  // value wins over a healed one, so a person's add_machine unity_below_normal true stands (portalConfigSync).
+  unityBelowNormal: { to: false, from: [undefined, true], standard: 'portal.belowNormal' },
   // w7745's brief: "slot repos everywhere". Only from unset: a person's 'new' or 'off' stays.
   slotRepos: { to: 'all', from: [undefined], standard: 'portal.slotRepos' },
 };

@@ -821,6 +821,16 @@ gone when its pid is missing from the listing (Windows keeps a dead parent's pid
 wrapper (the daemon's `unitySlots.ts run` or the game repo's `unity_slot.py run`), the owner is the wrapper's own parent
 (w1874): a wrapper left under init with nobody makes its build an orphan.
 
+**Only time with free CPU counts** (w10397). On 2026-12-26 a healthy build on LothDesktop (pid 487108, a computer at 100%
+CPU) was ended after "no log or CPU progress for 30 min": it was starved, not hung. So every "no progress" and "log silent"
+time below adds up only the spans between two looks in which the computer had CPU to spare: at least one whole core and 10%
+of all cores idle (`FREE_CPU_SHARE`, a guess; `os.cpus()`, the same on Windows, macOS and Linux), when any process that wants
+a core gets one whatever its priority. A span whose reading is missing (the computer's, or that of any process of the build)
+counts nothing. Spans add up over busy times between them, and progress starts the count again, so a hung build still ends
+once the computer has been free for that long in all. On a computer that is never free a build whose owner is alive is not
+ended; every 10 min the log says `unity reaper: … used N core(s) with all it started over … while the computer had N of N
+cores free`, which is also the measure of what a build gets under load. The 90 min for an orphan is by the clock.
+
 | The build | Ended when |
 |---|---|
 | owner gone (seen by two looks in a row) | no progress for 10 min, or running 90 min whatever it does |
@@ -860,8 +870,8 @@ and temp folders that ended in success), the longest silence was 592 s, Bee's `G
 of the player) printing nothing between `[497/500 10s]` and `[498/500 602s]`; next 469 s (the same step) and 266 s
 (`BuildPlayerDataGenerator`). Unity's log has no clock, so Bee's own clock in its progress lines bounds each silence. 10 min
 of silent log with an idle tree is past that, and a Burst step keeps its CPU busy; 20 min (2x) covers a slower machine's Burst
-and a hang that spins. The log rule reads the log's write time, so a daemon restart does not delay it; the 10 min rule counts
-from the daemon's first sight. Windows and Mac build logs were not measured (none on biscuit).
+and a hang that spins. Both rules count from the daemon's
+first sight (w10397: what CPU the build could get before is not known). Windows and Mac build logs were not measured (none on biscuit).
 Daemons of protocol 9 and later (`BATCH_CLEAR_PROTOCOL`); the portal refuses it for an older one, which would take an unknown
 action for a start of the editor. Tests: `server/unityReaper.test.ts` (the two cases of 2026-10-09 end; an interactive editor,
 a non-sandbox project, an alive and progressing owner, a busy-but-silent build, a young build and a progressing orphan stay;

@@ -53,6 +53,13 @@ export interface ProjectRecord {
    * An assignment made anew has none of these.
    */
   machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; pendingAssign?: boolean; lapsed?: boolean; renew?: boolean; leaving?: boolean }>;
+  /**
+   * w10946: directly-enrolled worker machines approved by the hub for Claude sign-in lending (in addition to
+   * `cell.machine` and `machines`). Omitted on projects created before w10946: the first `{ probe: true }` from that
+   * cell auto-approves its reported machines once so today's computers keep working, then locks the list. New remote
+   * projects start with `[]`. Any other reported name is ignored and logged until an owner approves or assigns it.
+   */
+  approvedMachines?: string[];
   /** w10805: optional admin pool restriction (default omitted = portal pool ON for this project). */
   pool?: ProjectPoolPolicy;
   /** w11590: the numbers its requests get (server/requestNumbers.ts); kept while it is archived. */
@@ -157,6 +164,11 @@ export function checkProject(p: unknown, opts?: { allowFinalFactory?: boolean })
       if (m.profile !== undefined && m.profile !== 'light' && m.profile !== 'full') return `machines.${id.slice(0, 40)}.profile must be "light" or "full"`;
       if (m.pendingAssign !== undefined && typeof m.pendingAssign !== 'boolean') return `machines.${id.slice(0, 40)}.pendingAssign must be true or false`;
       for (const k of ['lapsed', 'renew', 'leaving'] as const) if (m[k] !== undefined && typeof m[k] !== 'boolean') return `machines.${id.slice(0, 40)}.${k} must be true or false`;
+    }
+  }
+  if (p.approvedMachines !== undefined && p.approvedMachines !== null) {
+    if (!Array.isArray(p.approvedMachines) || p.approvedMachines.length > 64 || !p.approvedMachines.every((s) => typeof s === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(s))) {
+      return 'approvedMachines must be a list of up to 64 machine ids';
     }
   }
   if (p.pool !== undefined && p.pool !== null) {
@@ -267,7 +279,7 @@ export class Projects {
       const url = p.url.trim().replace(/\/+$/, '');
       const taken = records.find((r) => isObj(r) && isObj(r.cell) && typeof r.cell.url === 'string' && r.cell.url.replace(/\/+$/, '') === url);
       if (taken) throw new Error(`that address is the cell of "${String((taken as Record<string, unknown>).id)}" already`);
-      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, importLogins: true, ...this.newNumbers(records), createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
+      const rec: ProjectRecord = { id: p.id, name, cell: { url, machine: p.machine }, approvedMachines: [], importLogins: true, ...this.newNumbers(records), createdBy: p.by, createdAt: (p.now ?? new Date()).toISOString() };
       const why = checkProject(rec, { allowFinalFactory: allowFF });
       if (why) throw new Error(why);
       this.write([...records, rec]);
@@ -324,8 +336,8 @@ export class Projects {
     return true;
   }
 
-  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back; w10805: optionally set pool restriction. */
-  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean; pool?: ProjectPoolPolicy | null }): ProjectRecord {
+  /** S2c: archive a project (no tab, its cell stopped, its folder and grants kept) or bring it back; w10805: optionally set pool restriction; w10946: optionally set approvedMachines. */
+  update(id: string, patch: { name?: string; archived?: boolean; importLogins?: boolean; pool?: ProjectPoolPolicy | null; approvedMachines?: string[] }): ProjectRecord {
     const records = this.raw();
     const allowFF = this.ffIsCell(records);
     if (id === HUB_PROJECT && !allowFF) throw new Error(`${HUB_PROJECT} is the hub's own project`);
@@ -343,11 +355,60 @@ export class Projects {
     else if (patch.importLogins === false) delete rec.importLogins;
     if (patch.pool === null) delete rec.pool;
     else if (patch.pool !== undefined) rec.pool = patch.pool;
+    if (patch.approvedMachines !== undefined) {
+      const seen = new Set<string>();
+      const clean: string[] = [];
+      for (const m of patch.approvedMachines) {
+        if (typeof m !== 'string') throw new Error('approvedMachines must be a list of up to 64 machine ids');
+        const low = m.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
+        clean.push(m);
+      }
+      rec.approvedMachines = clean;
+    }
     const why = checkProject(rec, { allowFinalFactory: allowFF });
     if (why) throw new Error(why);
     records[i] = rec;
     this.write(records);
     return rec as unknown as ProjectRecord;
+  }
+
+  /**
+   * w10946: one-time bootstrap for projects created before w10946 (whose `approvedMachines` is omitted).
+   * Records any directly-enrolled machines reported on the first probe (excluding `cell.machine` and hub-assigned
+   * `machines`) into `approvedMachines` and persists it so future probes cannot add unapproved names.
+   * Returns the newly approved list (possibly `[]`) when bootstrapped, or `undefined` if already locked or not found.
+   */
+  approveReportedMachinesOnce(id: string, reported: readonly string[]): string[] | undefined {
+    const records = this.raw();
+    const allowFF = this.ffIsCell(records);
+    const i = records.findIndex((r) => isObj(r) && r.id === id);
+    if (i < 0) return undefined;
+    const rec = { ...(records[i] as Record<string, unknown>) };
+    if (rec.approvedMachines !== undefined) return undefined;
+    const known = new Set<string>();
+    if (isObj(rec.cell) && typeof rec.cell.machine === 'string') known.add(rec.cell.machine.toLowerCase());
+    if (isObj(rec.machines)) {
+      for (const [mid, share] of Object.entries(rec.machines)) {
+        if (!isObj(share) || !share.lapsed) known.add(mid.toLowerCase());
+      }
+    }
+    const approved: string[] = [];
+    for (const m of reported) {
+      if (typeof m !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(m)) continue;
+      const low = m.toLowerCase();
+      if (known.has(low)) continue;
+      known.add(low);
+      approved.push(m);
+      if (approved.length >= 64) break;
+    }
+    rec.approvedMachines = approved;
+    const why = checkProject(rec, { allowFinalFactory: allowFF });
+    if (why) return undefined;
+    records[i] = rec;
+    this.write(records);
+    return approved;
   }
 
   /**

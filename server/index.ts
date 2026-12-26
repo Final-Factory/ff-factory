@@ -180,7 +180,7 @@ import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { checkCellProvider } from './cellProvider.ts';
 import { H4Forward } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
-import { ClaudeLending, checkLentBody, lentFor } from './claudeLending.ts';
+import { ClaudeLending, checkCellMachines, checkLentBody, lentFor } from './claudeLending.ts';
 import {
   ACCOUNT_LEASE_TTL_MS,
   CellAccountBroker,
@@ -202,7 +202,7 @@ import { PeerLedger } from './peerLedger.ts';
 import type { OnYou } from '../shared/waiting.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
-import { checkRouteBody, routeFollowUpTo, routeReplySeq, routeReplyTo } from '../shared/projectRoute.ts';
+import { checkRouteBody, routeFollowUpTo, routeReplyRead } from '../shared/projectRoute.ts';
 import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
@@ -923,20 +923,20 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
       // S2c (§4.9): a cell's notice goes to the phones of the people who hold a grant to it, checked as it is sent. The
       // polls that call this start below, once the notifier exists.
       relay: (id, n, users) => notifier.relay(n, users, (u) => !!auth.roleIn(u, id)),
-      // w8926, w10803, w10805: default-ON portal pool accounts (respecting project pool restrictions & personal privacy).
+      // w8926, w10803, w10805, w10946: default-ON portal pool accounts (respecting project pool restrictions, hub-verified machine lists & personal privacy).
       claude: (cell) => {
         const proj = projects.list().find((p) => p.id === cell.id);
-        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        const cellMachines = checkCellMachines(proj, []).allowed;
         return lentFor({ id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines, pool: proj?.pool }, auth, claudeLending, (owner) => vault.lendable(owner));
       },
-      // w10805: hub-authoritative account state filtered to only the entries allowed for this cell (zero secrets, zero leaked personal/restricted metadata).
+      // w10805, w10946: hub-authoritative account state filtered to only the entries allowed for this cell (zero secrets, zero leaked personal/restricted metadata).
       accountState: (cell): HubAccountStatePayload | undefined => {
         const now = Date.now();
         const proj = projects.list().find((p) => p.id === cell.id);
         if (proj?.pool?.mode === 'off') {
           return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude: [], agy: [] };
         }
-        const cellMachines = [...new Set([...Object.keys(proj?.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(cell.id) ?? [])])];
+        const cellMachines = checkCellMachines(proj, []).allowed;
         const allowedEntries = lentFor(
           { id: cell.id, remote: cell.remote, machine: proj?.cell?.machine, machines: cellMachines, pool: proj?.pool },
           auth,
@@ -2808,6 +2808,8 @@ route('POST', '/api/admin/projects', async (req) => {
 // once its cell answers (every minute while the project is marked importLogins), or at once on the admin's ask.
 const loginImports = new Set<string>();
 const loginImportSaid = new Map<string, string>();
+/** w11599: routed messages no longer in the part of a chat that is searched for them (routeReplyRead). */
+const routesGone = new Set<string>();
 async function importCellLoginsOf(id: string): Promise<LoginImport | string> {
   const cell = projects.cellOf(id);
   if (!cell || !cellProxy) return 'its cell is not reachable from here';
@@ -2915,7 +2917,8 @@ route('PUT', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})', async (req, [id]) 
   }
   try {
     const pool = body.pool === null ? null : body.pool !== undefined ? (body.pool as ProjectPoolPolicy) : undefined;
-    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined, ...(pool !== undefined ? { pool } : {}) });
+    const approvedMachines = Array.isArray(body.approvedMachines) ? (body.approvedMachines as string[]) : undefined;
+    p = projects.update(id, { name: typeof body.name === 'string' ? body.name : undefined, archived: typeof body.archived === 'boolean' ? body.archived : undefined, ...(pool !== undefined ? { pool } : {}), ...(approvedMachines !== undefined ? { approvedMachines } : {}) });
     if (!!p.archived !== !!before.archived) askCell(p.archived ? 'archive' : 'create', p, by);
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
@@ -3306,6 +3309,16 @@ route('POST', '/api/work/(w[0-9]+)/handups/file', async (req, [id]) => {
     throw new HttpError(400, (e as Error).message);
   }
 });
+// w11569: a person takes back what the project's orchestrator answered or closed for them ("Answered for you").
+route('POST', '/api/work/(w[0-9]+)/card-review/undo', async (req, [id]) => {
+  const b = await readJson<{ at?: string }>(req);
+  if (typeof b.at !== 'string' || !b.at) throw new HttpError(400, 'at: which one (its doneAt)');
+  try {
+    return { id, text: agents.orchestrators.undoCardReview(id, requesterOf(req), b.at) };
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+});
 route('POST', '/api/work/(w[0-9]+)/handups/drop', async (req, [id]) => {
   const b = await readJson<{ note?: string }>(req);
   try {
@@ -3486,7 +3499,7 @@ const lendingView = (me: string) =>
     .flatMap((p) => {
       const cell = projects.cells().find((c) => c.id === p.id);
       if (!cell) return [];
-      const cellMachines = [...new Set([...Object.keys(p.machines ?? {}), ...(cellProxy?.enrolledMachinesOf(p.id) ?? [])])];
+      const cellMachines = checkCellMachines(p, []).allowed;
       const lent = lentFor({ id: p.id, remote: cell.remote, machine: p.cell?.machine, machines: cellMachines, pool: p.pool }, { accounts: () => [{ userId: me }], roleIn: (u, id) => auth.roleIn(u, id) }, claudeLending, (o) => vault.lendable(o)) ?? [];
       const choice = claudeLending.choice(me, p.id);
       return { project: p.id, name: p.name, on: claudeLending.lends(me, p.id), chosen: choice !== undefined, entries: lent.map((e) => e.name) };
@@ -4809,13 +4822,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           const mine = me && agents.orchestrators.personalOf(me.userId, false);
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
-          const events = store.readTranscript(mine.info.id, CHAT_TAIL);
-          if (b.afterSeq !== undefined) {
-            return { status: 200, body: routeFollowUpTo(events, b.id, b.afterSeq) };
-          }
-          const reply = routeReplyTo(events, b.id);
-          const seq = reply.done ? routeReplySeq(events, b.id) : undefined;
-          return { status: 200, body: seq !== undefined ? { ...reply, seq } : reply };
+          return { status: 200, body: routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, b, routesGone) };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
         personAsks: (body) => {
@@ -6126,13 +6133,13 @@ if (cellProxy) {
       const me = auth.userInfo(a.person);
       const mine = me && agents.orchestrators.personalOf(me.userId, false);
       if (!mine) return { done: false, text: '', missing: true };
-      return routeReplyTo(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+      return routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, { id: a.id }, routesGone);
     },
     localReplySeq: (a) => {
       const me = auth.userInfo(a.person);
       const mine = me && agents.orchestrators.personalOf(me.userId, false);
       if (!mine) return undefined;
-      return routeReplySeq(store.readTranscript(mine.info.id, CHAT_TAIL), a.id);
+      return routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, { id: a.id }, routesGone).seq;
     },
     localFollowUp: (a) => {
       const me = auth.userInfo(a.person);
@@ -6544,6 +6551,7 @@ const tokenSwitch = new TokenSwitch({
 agents.accountMoving = (info, why) => tokenSwitch.moving(info, why);
 // w5921: the ledger says why a request sits undecided when the dispatcher is rate-limited, and does not offer it again then.
 agents.orchestrators.dispatcherLimited = () => tokenSwitch.dispatcherLimited();
+agents.orchestrators.orchestratorLimited = (id) => tokenSwitch.limited(id);
 // w5921: a config change, a vault change or a token that ran out moves an idle dispatcher (and a person's orchestrator whose
 // pool setting changed) at once; one mid-turn moves at the first check after its turn ends. Not in a dry run.
 if (!isDryRun)

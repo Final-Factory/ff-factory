@@ -19,6 +19,8 @@ import { PermissionCard } from './Transcript';
 import { AskWaitCard, WaitCard } from './WaitingTab';
 import { Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
+import { AnsweredForYou } from './AnsweredForYou';
+import { notReviewedWhy } from '../../../shared/cardReview';
 
 type Card = Exclude<OnYouItem, { kind: 'permission' }>;
 type Answered = Record<string, AnsweredCard>;
@@ -94,7 +96,7 @@ function rowWords(app: AppState, it: Card): { question: string; chips: string[];
         : asks?.findIndex((_, i) => !(w.needsYou?.answeredAsks ?? []).includes(i));
       const one = openIdx !== undefined && openIdx >= 0 ? asks?.[openIdx] : undefined;
       const q = one ? splitMedia(one.question).text : w.needsYou && !w.needsYou.answered ? w.needsYou.question : w.question?.text ?? w.flag?.text ?? it.item.text;
-      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : ''].filter(Boolean);
+      const chips = [ask === 'approve' ? 'Approve or decline' : '', it.part ? `Question ${it.part.index + 1} of ${it.part.of}` : '', it.holds ? 'A worker waits on this' : '', notReviewedWhy(w) ? 'Not reviewed' : ''].filter(Boolean);
       return { question: ask === 'approve' ? `${w.title}` : q, chips, about: `${w.id} · ${clip(w.title, 60)}` };
     }
     case 'ask': {
@@ -301,6 +303,7 @@ export const WaitingPanel = memo(function WaitingPanel({ app, page }: { app: App
             {total > 0 && list.others.length > 3 && <p className="dim small wp-more">and {list.others.length - 3} more</p>}
           </section>
         )}
+        <AnsweredForYou app={app} now={now} />
         <button className="link-btn small wp-everyone" data-testid="wp-everyone" onClick={() => navigate({ view: 'dispatcher', tab: 'waiting' })}>
           Everyone's waits, in the Dispatcher <Icon name="chevron" size={11} />
         </button>

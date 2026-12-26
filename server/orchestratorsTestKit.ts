@@ -116,7 +116,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean; cardReview?: 'off' | 'log' | 'on' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -134,6 +134,8 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    // w11569: production reviews cards; the tests about something else see them as they are raised.
+    cardReview: opts.cardReview ?? 'off',
     ...(opts.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
   } as unknown as Config;
   if (opts.legacy) {
@@ -151,6 +153,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
   agents.boot();
   // Notices to the dispatcher gather 1.5 s in production; 100 ms here, unless a test is about the gathering.
   (agents.orchestrators as unknown as { d: { gatherMs: number } }).d.gatherMs = opts.gatherMs ?? 100;
+  (agents.orchestrators as unknown as { d: { cardReviewGatherMs: number } }).d.cardReviewGatherMs = 30;
   /** Run first at the end (a machine's daemon goes before the portal's folder). */
   const closers: (() => Promise<void>)[] = [];
   t.after(async () => {

@@ -6,11 +6,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ClaudeLending, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
+import { ClaudeLending, checkCellMachines, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
 import { CellProxy } from './cellProxy.ts';
 import { Vault, newKeyText, type LentClaude } from './vault.ts';
 import type { Auth } from './auth.ts';
-import type { Projects } from './projects.ts';
+import { Projects } from './projects.ts';
 
 /** Fake tokens built at run time, so no scanner mistakes them for real ones. */
 const tok = (c: string) => `sk-ant-oat01-${c.repeat(44)}`;
@@ -372,7 +372,7 @@ test('w10803: transient probe failure (status 0 / 5xx) uses bounded short backof
 
   const proxy = new CellProxy({
     auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
-    projects: { cells: () => cells, list: () => [] } as unknown as Projects,
+    projects: { cells: () => cells, list: () => [{ id: 'lens', name: 'Lens', cell: { url: `http://127.0.0.1:${port}`, machine: 'beast' }, approvedMachines: ['cassidy-pc'] }] } as unknown as Projects,
     secretsDir: secrets,
     machineLinkMode: () => 'tailnet' as never,
     publicUrl: () => undefined,
@@ -425,4 +425,171 @@ test('w10803: transient probe failure (status 0 / 5xx) uses bounded short backof
   assert.equal(received.length, 6, 'probe succeeded at bounded 60s cap and immediately pushed entries');
   const pushed = JSON.parse(received[5]) as { entries: LentClaude[] };
   assert.deepEqual(pushed.entries.map((e) => e.name), ['vault-ben-cassidy'], 'entry granted to discovered enrolled worker machine was delivered');
+});
+
+test('w10946: checkCellMachines allows hub-known machines (active assigned, cell.machine, approvedMachines) and ignores unapproved reported names', () => {
+  const res = checkCellMachines(
+    {
+      cell: { machine: 'beast' },
+      machines: { m3: { lapsed: false }, oldbox: { lapsed: true } },
+      approvedMachines: ['cassidy-pc'],
+    },
+    ['BEAST', 'm3', 'cassidy-pc', 'm5', 'oldbox', 'M5'],
+  );
+  assert.deepEqual(res.allowed, ['m3', 'cassidy-pc']);
+  assert.deepEqual(res.ignored, ['m5', 'oldbox']);
+});
+
+test('w10946: pre-existing remote project auto-approves today machines once on first probe, then ignores and logs new unapproved names', { timeout: 30_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-legacy-'));
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-sec-'));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(secrets, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'lens'), `${randomBytes(32).toString('hex')}\n`);
+
+  let reportedMachines = ['cassidy-pc'];
+  const pushedEntries: string[][] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      const parsed = JSON.parse(body) as { probe?: boolean; entries?: LentClaude[] };
+      if (parsed.probe) {
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: reportedMachines }));
+      }
+      pushedEntries.push((parsed.entries ?? []).map((e) => e.name));
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+
+  // Write a pre-w10946 projects.json record (approvedMachines omitted).
+  fs.writeFileSync(
+    path.join(dir, 'projects.json'),
+    JSON.stringify({ projects: [{ id: 'lens', name: 'Lens', cell: { url: `http://127.0.0.1:${port}`, machine: 'beast' } }] }, null, 2),
+  );
+  const projects = new Projects(dir, () => 'Final Factory');
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'lens', true);
+  const entries = [
+    lent('b1', 'vault-ben-cassidy', A, { machines: ['cassidy-pc'] }),
+    lent('b2', 'vault-ben-m5', B, { machines: ['m5'] }),
+  ];
+
+  const logs: string[] = [];
+  let clockMs = 1_000_000;
+  const makeProxy = () =>
+    new CellProxy({
+      auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+      projects,
+      secretsDir: secrets,
+      machineLinkMode: () => 'tailnet' as never,
+      publicUrl: () => undefined,
+      send: () => undefined,
+      log: (line) => logs.push(line),
+      now: () => clockMs,
+      claude: (cell) => {
+        const proj = projects.list().find((pr) => pr.id === cell.id);
+        return lentFor({ id: cell.id, remote: true, machine: proj?.cell?.machine, machines: checkCellMachines(proj, []).allowed, pool: proj?.pool }, p, lending, () => entries);
+      },
+    });
+
+  // First probe: auto-approves cassidy-pc and delivers its entry.
+  const proxy1 = makeProxy();
+  await proxy1.pushAll();
+  assert.deepEqual(projects.list().find((pr) => pr.id === 'lens')?.approvedMachines, ['cassidy-pc']);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy']);
+  assert.ok(logs.some((l) => l.includes("approved today's directly-enrolled machine(s)") && l.includes('cassidy-pc')));
+
+  // Simulate compromised cell later claiming m5 too (fresh proxy forces re-probe).
+  reportedMachines = ['cassidy-pc', 'm5'];
+  clockMs += 1_000;
+  const proxy2 = makeProxy();
+  await proxy2.pushAll();
+  assert.deepEqual(projects.list().find((pr) => pr.id === 'lens')?.approvedMachines, ['cassidy-pc'], 'approvedMachines stays locked after bootstrap');
+  assert.deepEqual(proxy2.unapprovedMachinesOf('lens'), ['m5']);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy'], 'unapproved m5 entry is NOT lent');
+  assert.ok(logs.some((l) => l.includes('ignored unapproved reported machine(s)') && l.includes('m5')));
+
+  // Owner explicitly approves m5 -> now m5 entry is lent.
+  projects.update('lens', { approvedMachines: ['cassidy-pc', 'm5'] });
+  clockMs += 1_000;
+  const proxy3 = makeProxy();
+  await proxy3.pushAll();
+  assert.deepEqual(proxy3.unapprovedMachinesOf('lens'), []);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy', 'vault-ben-m5']);
+});
+
+test('w10946: newly added remote project starts locked (approvedMachines: []) and ignores unapproved reported machines', { timeout: 30_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-new-'));
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-new-sec-'));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(secrets, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'wingman'), `${randomBytes(32).toString('hex')}\n`);
+
+  const pushedEntries: string[][] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      const parsed = JSON.parse(body) as { probe?: boolean; entries?: LentClaude[] };
+      if (parsed.probe) {
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: ['m5'] }));
+      }
+      pushedEntries.push((parsed.entries ?? []).map((e) => e.name));
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+
+  const projects = new Projects(dir, () => 'Final Factory');
+  const added = projects.add({ id: 'wingman', name: 'Wingman', by: 'ben', url: `http://127.0.0.1:${port}`, machine: 'beast' });
+  assert.deepEqual(added.approvedMachines, []);
+
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'wingman', true);
+  const entries = [lent('b1', 'vault-ben-m5', B, { machines: ['m5'] })];
+  const logs: string[] = [];
+
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+    projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: (line) => logs.push(line),
+    claude: (cell) => {
+      const proj = projects.list().find((pr) => pr.id === cell.id);
+      return lentFor({ id: cell.id, remote: true, machine: proj?.cell?.machine, machines: checkCellMachines(proj, []).allowed, pool: proj?.pool }, p, lending, () => entries);
+    },
+  });
+  await proxy.pushAll();
+  assert.deepEqual(pushedEntries.at(-1), [], 'newly added project gets NO machine-restricted entries for unapproved reported machine');
+  assert.deepEqual(proxy.unapprovedMachinesOf('wingman'), ['m5']);
+  assert.ok(logs.some((l) => l.includes('ignored unapproved reported machine(s)') && l.includes('m5')));
 });

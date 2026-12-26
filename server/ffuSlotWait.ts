@@ -7,7 +7,7 @@
  * (SessionOwner.slotWait), so the place is kept and a worker behind it does not take the slot first (machine/ffuSlots.ts
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
-import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredFor, heavyBarredOn } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredFor, heavyBarredOn, heavyPausedFor } from '../shared/capacity.ts';
 import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { priorityRank, WORK_OPEN, type FfuSlotsReport, type WorkItem } from '../shared/types.ts';
@@ -24,6 +24,8 @@ export interface SlotWait {
   granted?: true;
   /** With `granted`: when it was resumed (ISO). */
   grantedAt?: string;
+  /** w11596: no slot goes to it for now (noNewHeavyWork with an end): it keeps its place, and holds back nobody who may have one. */
+  paused?: true;
 }
 
 const isOpenOrStalled = (w: WorkItem): boolean => WORK_OPEN.includes(w.status) || w.status === 'stalled';
@@ -92,17 +94,18 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
     }
     if (Date.parse(x.since) < Date.parse(had.since)) had.since = x.since;
     if (x.rank > had.rank) had.rank = x.rank;
+    if (!x.paused) delete had.paused;
     if (x.grantedAt && Date.parse(x.grantedAt) > (Date.parse(had.grantedAt ?? '') || 0)) had.grantedAt = x.grantedAt;
   };
   const open: WorkItem[] = [];
   for (const w of items) if (WORK_OPEN.includes(w.status)) open.push(w);
   let index = bySession;
   // the open requests of the session: a yes for any of them lets it take a slot (heavyBarredFor)
-  const barred = (session: string, w: WorkItem, machine: string) => {
-    if (!heavyBarredOn(w, machine)) return false;
+  const barOf = (session: string, w: WorkItem, machine: string): 'off' | 'paused' | undefined => {
+    if (!heavyBarredOn(w, machine)) return undefined;
     if (!index) index = openWorkBySession(open);
     const mine = (index.get(session) ?? []).filter((x) => WORK_OPEN.includes(x.status) && isWith(x, session));
-    return !!heavyBarredFor(mine, machine);
+    return !heavyBarredFor(mine, machine) ? undefined : heavyPausedFor(mine, machine, now) ? 'paused' : 'off';
   };
   for (const w of open) {
     const rank = priorityRank(w.priority ?? 'normal');
@@ -110,14 +113,16 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;
         // w11267: no slot there is coming to work the computer takes no more of: it holds no place before work that may have one
-        if (session && g.ref && !barred(session, w, g.ref)) put({ session, machine: g.ref.toLowerCase(), since: g.at, rank });
+        // w11596: unless the setting has an end (heavyPausedFor): its place is kept
+        const bar = session && g.ref ? barOf(session, w, g.ref) : undefined;
+        if (session && g.ref && bar !== 'off') put({ session, machine: g.ref.toLowerCase(), since: g.at, rank, ...(bar ? { paused: true as const } : {}) });
       }
     }
     // w11362: a slot grant only holds while the request is still active and the worker has not moved off it (blocked on
     // CI/request, waiting on a person, done, or moved off releases the 10-min reservation immediately).
     if (w.status === 'active') {
       for (const g of w.slotGrants ?? []) {
-        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS) put({ session: g.session, machine: g.machine.toLowerCase(), since: g.since, rank, granted: true, grantedAt: g.at });
+        if (!w.movedOff?.[g.session] && now - (Date.parse(g.at) || 0) < SLOT_GRANT_MS) put({ session: g.session, machine: g.machine.toLowerCase(), since: g.since, rank, granted: true, grantedAt: g.at, ...(barOf(g.session, w, g.machine) === 'paused' ? { paused: true as const } : {}) });
       }
     }
   }
@@ -133,9 +138,16 @@ export const slotsSetAsideElsewhere = (r: FfuSlotsReport | undefined, machine: s
     .filter((x) => !known(x.session) && now - (Date.parse(x.at) || 0) < SLOT_GRANT_MS)
     .map((x) => ({ session: x.session, machine: machine.toLowerCase(), since: x.at, rank: Infinity, granted: true, grantedAt: x.at }));
 
-/** Those of `waits` on `machine` that hold no slot in its report: each will take one before a new FFU worker there does. */
+/** Those of `waits` on `machine` that hold no slot in its report: each will take one before a new FFU worker there does. Not one that gets none for now (w11596). */
 export const slotSleepers = (waits: readonly SlotWait[], machine: string, r: FfuSlotsReport | undefined): string[] =>
-  [...new Set(waits.filter((w) => w.machine === machine.toLowerCase() && !r?.slots.some((s) => s.holder === w.session)).map((w) => w.session))];
+  [...new Set(waits.filter((w) => w.machine === machine.toLowerCase() && !w.paused && !r?.slots.some((s) => s.holder === w.session)).map((w) => w.session))];
+
+/** What a look at a worker's place in a slot line says. `paused` (w11596): no slot goes to it for now, and when that ends; its place is kept. */
+export interface SlotTurn {
+  ready: boolean;
+  why: string;
+  paused?: string;
+}
 
 /** How a worker is told that its computer gives it none (w11267). */
 export const NO_SLOT_COMING = 'no slot is coming';
@@ -147,7 +159,7 @@ export const slotPromise = (machine: string): string =>
 export const promisesSlot = (note: string, machine: string): boolean => note.includes(slotPromise(machine));
 
 /** The same resume, for a worker that could not start before its slot went to another: what else it says still holds. */
-export const withoutSlotPromise = (note: string, machine: string): string => note.replaceAll(slotPromise(machine), 'that slot went to another worker before you could start');
+export const withoutSlotPromise = (note: string, machine: string, lost = 'went to another worker'): string => note.replaceAll(slotPromise(machine), `that slot ${lost} before you could start`);
 
 /** w11593: how long a resume waits for its computer to confirm the set-aside; its report comes seconds after it hears of one. */
 export const SLOT_CONFIRM_MS = 3 * 60_000;
@@ -165,7 +177,7 @@ export const slotUnconfirmed = (r: FfuSlotsReport | undefined, session: string, 
  * `rankOf`: the priority rank of a session that asks. A report from before the wait says nothing of it: the worker had just
  * been refused. `standing` (w11593): also for one resumed for a slot already: whether that slot is still its to take.
  */
-export function slotTurn(o: { machine: string; session: string; standing?: boolean; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): { ready: boolean; why: string } {
+export function slotTurn(o: { machine: string; session: string; standing?: boolean; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): SlotTurn {
   const { report: r, session } = o;
   const m = o.machine.toLowerCase();
   if (!r) return { ready: false, why: `${m} has not reported its ffu build slots yet` };
@@ -184,7 +196,7 @@ export function slotTurn(o: { machine: string; session: string; standing?: boole
   const nth = (s: string) => r.setAside?.findIndex((x) => x.session === s) ?? -1;
   const placed = (s: string) => (nth(s) < 0 ? Number.MAX_SAFE_INTEGER : nth(s));
   const line = [
-    ...here.filter((w) => !holds.has(w.session) && (w.granted || !granted.has(w.session))).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
+    ...here.filter((w) => !holds.has(w.session) && (!w.paused || w.session === session) && (w.granted || !granted.has(w.session))).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
     ...(r.waiters ?? []).filter((w) => !w.disk && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
   ].sort((a, b) => (a.rank === b.rank ? (a.rank === Infinity ? placed(a.session) - placed(b.session) : 0) : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
   const ahead = line.findIndex((x) => x.session === session);

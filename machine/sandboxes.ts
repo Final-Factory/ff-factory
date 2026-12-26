@@ -4,6 +4,7 @@
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
 import { slotCacheEnv, type SharedLockSetting } from './slotCaches.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLock } from '../server/sandboxes.ts';
 import { switchBranch } from '../server/switchBranch.ts';
@@ -37,7 +38,7 @@ import type { GitRun } from './lightFolders.ts';
 import { ignoredIn, unsavedIn } from './sandboxWorkers.ts';
 import type { BenchTicket } from './benchQueue.ts';
 import type { IdleCloseResult } from './liveIdle.ts';
-import { isPersonTicket } from './personPlay.ts';
+import { isPersonTicket, priorityOf, setPriorityOf, treeOf } from './personPlay.ts';
 import type { DiskLevel, GitStatus, MachineSandboxIdleClosed, MachineSandboxUnity, SandboxPoolSettings, SandboxStatus } from '../shared/types.ts';
 import { describeCounted, type CensusAgent } from '../server/agentCensus.ts';
 import { liveRunWarning, type LiveRunAction } from './liveRunGuard.ts';
@@ -150,6 +151,8 @@ export interface PoolDeps {
   now(): number;
   /** Below-normal priority for an editor (pool setting belowNormal: a game the user plays on this computer wins). */
   lowerPriority?(pid: number): void;
+  /** w10397: an editor an earlier setting left BelowNormal goes back to Normal, with what it started (Windows; a process may not raise itself elsewhere). */
+  restorePriority?(pid: number): Promise<void>;
 }
 
 export interface PoolOptions {
@@ -515,7 +518,22 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     gitStatus: readGitStatus,
     now: () => Date.now(),
     lowerPriority,
+    restorePriority: platform === 'win32' ? async (pid) => void raiseEditorTree(pid, await procs()) : undefined,
   };
+}
+
+/**
+ * w10397: raises an editor at BelowNormal, and what it started at BelowNormal, to Normal; the pids raised. One at another
+ * priority is left alone with its children: Normal needs nothing, and Idle is a person's turn's (machine/personPlay.ts).
+ */
+export function raiseEditorTree(
+  pid: number,
+  procs: { pid: number; ppid: number }[],
+  d: { priorityOf: (pid: number) => number | undefined; setPriorityOf: (pid: number, priority: number) => boolean } = { priorityOf, setPriorityOf },
+): number[] {
+  const { PRIORITY_BELOW_NORMAL, PRIORITY_NORMAL } = os.constants.priority;
+  if (d.priorityOf(pid) !== PRIORITY_BELOW_NORMAL) return [];
+  return treeOf(pid, procs).filter((p) => d.priorityOf(p) === PRIORITY_BELOW_NORMAL && d.setPriorityOf(p, PRIORITY_NORMAL));
 }
 
 /** How long an aborted slot-repo conversion gets to end its git call before the pool tidies up (w5614). */
@@ -2414,7 +2432,10 @@ export class SandboxPool {
         dirty = true;
       }
       // A new editor process (started here, restarted by its watch, or already running when adopted).
-      if (pid && pid !== prev.pid && s?.belowNormal) this.d.lowerPriority?.(pid);
+      if (pid && pid !== prev.pid) {
+        if (s?.belowNormal) this.d.lowerPriority?.(pid);
+        else await this.d.restorePriority?.(pid).catch((e: Error) => this.o.log?.(`sandbox ${r.id}: could not read its editor's priority: ${e.message}`));
+      }
       // The watch restarts a hung or crashed editor (within its budget) and reports through onEvent.
       const verdict = this.o.keptFor?.(r.id) ? undefined : await ed.watch?.tick();
       if (verdict === 'gave-up') {
