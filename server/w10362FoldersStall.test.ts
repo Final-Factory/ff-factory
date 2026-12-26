@@ -16,7 +16,7 @@ function world(t: TestContext, plain: string[], repos: string[]) {
   const tempRoot = path.join(root, 'tmp');
   for (const sid of [...plain, ...repos]) fs.mkdirSync(path.join(tempRoot, `ffa-${sid}`), { recursive: true });
   for (const sid of repos) fs.mkdirSync(path.join(tempRoot, `ffa-${sid}`, 'ff', '.git'), { recursive: true });
-  const facts: CleanupFacts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root, tempRoot, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date().toISOString() };
+  const facts: CleanupFacts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root, tempRoot, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], known: [...plain, ...repos], contextAt: new Date().toISOString() };
   return { root, facts };
 }
 

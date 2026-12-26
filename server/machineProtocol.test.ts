@@ -340,11 +340,15 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
 // w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
+// w11545 (no bump): `partKnown?` on `welcome` (portal to daemon, optional): workers whose requests are partly in another portal. An
+// older daemon ignores it and judges them as before; an older portal omits it, and this daemon then takes each worker it names as known.
+// w11545 (no bump): `removed?` on `welcome` (portal to daemon, optional). An older daemon ignores it and stops every agent the welcome
+// does not name, as before; an older portal omits it, and this daemon then leaves such an agent running.
 // w11548 (no bump): `childFenced`, optional, in LaunchSpec: a project's light child daemon sets it for its own agent host, and
 // drops one that came from a portal. No portal sends it; an older daemon or host ignores it.
 // w11555 (no bump): `gitLaunch`, optional, in LaunchSpec (daemon to its own agent host only). A daemon refuses one a cell sends
 // (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a daemon that fences its runs adopts no such host.
-const DECIDED = { protocol: 9, fingerprint: '3115bb27ae99d02c' };
+const DECIDED = { protocol: 9, fingerprint: '941959d03ef45a52' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

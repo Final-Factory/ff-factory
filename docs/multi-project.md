@@ -1209,7 +1209,9 @@ just one of the projects that we can work on."
 - **The ledger.** The hub keeps one `work.json`; a request in the portal's ledger carries `ledger: "portal"`
   (`WorkItem.ledger`, `shared/types.ts`). Ids stay one sequence, so a request keeps its id wherever it lives. The
   dispatcher and placement read every request as before; what changes is who hears about one and which chat lists it.
-  H4 moves the rest (Final Factory's) out into its cell and leaves the portal's here.
+  H4 moves the rest (Final Factory's) out into its cell and leaves the portal's here. From then on every request at the hub
+  (`isPortalOnlyHub`) is the portal's: its `Store` marks each one as it is saved and as `work.json` loads (w11560), so one
+  FF Factory files itself (a pair run, a folder save) is listed too.
 - **What goes there.** Portal work (`isPortalWork`, `shared/portalWork.ts`: FF Factory's repo, or a title or brief that
   names FF Factory) filed by a portal owner, and anything filed from a portal chat (whose filing of another project's
   repo is refused: file it from that project's chat). Only a portal owner files portal work, and only at the hub

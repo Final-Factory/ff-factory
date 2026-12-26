@@ -177,3 +177,19 @@ test('withMedia folds the pass into the clean-up run; the log line and the setti
   assert.throws(() => normalizeSetting('hostGuard.cleanup.mediaDays', 1.5), /0 \(never\) or a whole number of days/);
   assert.throws(() => normalizeSetting('hostGuard.cleanup.mediaDays', -1), /0 \(never\)/);
 });
+
+test('w11545: after a split, what the other portal may still use stays: unknown and shared sessions, topics of requests not here, nameless ones from before', async (t) => {
+  const x = tree(t);
+  const kept = [
+    x.put('data/uploads/moved/a.png', 90),
+    x.put('data/uploads/shared/a.png', 90),
+    x.put('review/w900-moved/a.png', 90),
+    x.put('review/topic/before.png', 90),
+    x.put('data/uploads/ours/before.png', 90), // a request that moved may name it
+  ];
+  const gone = [x.put('data/uploads/ours/after.png', 20), x.put('review/w100-ours/a.png', 90), x.put('review/topic/after.png', 20)];
+  const o = { uploadDir: x.uploads, reviewRoot: x.review, days: 14, sessions: [session('ours'), session('shared')], work: [{ id: 'w100', status: 'merged', sessionIds: [] }] as unknown as WorkItem[], now: NOW };
+  await runMediaRetention({ ...o, split: { at: NOW - 40 * DAY, part: (s) => s.id === 'shared' } });
+  assert.deepEqual(kept.filter((f) => !fs.existsSync(f)), []);
+  assert.deepEqual(gone.filter((f) => fs.existsSync(f)), []);
+});
