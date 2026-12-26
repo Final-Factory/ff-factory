@@ -9,12 +9,12 @@ import { test, type TestContext } from 'node:test';
 import { lightClones, FETCH_DIR, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_SUMMARY_MS, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
-import { childConfig } from '../machine/childDaemons.ts';
+import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
 import type { DaemonConfig } from '../machine/daemon.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import type { Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
-import { abandonedGitMode, DAEMON_GIT_ENV, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
+import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, gitMark, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
 import { isWindows, run, sleep } from './proc.ts';
 
 const ROOT = 'F:\\ffw';
@@ -87,12 +87,13 @@ test('w11147: which git programs only read', () => {
 });
 
 function finder(mode: AbandonedGitMode) {
-  const s = { procs: LEFT as P[], now: T + 60_000, mode, ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
+  const s = { procs: LEFT as P[], now: T + 60_000, mode, files: 'log' as 'log' | 'delete', ended: Array<number>(), lines: Array<string>(), fail: false, blind: undefined as string | undefined, blindRead: true, answer: 'ended', reads: 0, clones: Array<string>(), onEnvs: undefined as (() => void) | undefined };
   const f = new AbandonedGitFinder({
     platform: 'win32',
     root: ROOT,
     self: 1000,
     mode: () => s.mode,
+    filesMode: () => s.files,
     procs: async () => {
       s.reads++;
       if (s.fail) throw new Error('WMI did not answer');
@@ -110,8 +111,28 @@ function finder(mode: AbandonedGitMode) {
   return { s, f };
 }
 
-test('w11147: log (the default) names each once after the grace, and ends nothing', async () => {
-  assert.equal(abandonedGitMode(undefined), 'log');
+test('w11147: end is the default, a value nobody knows ends nothing, and files are deleted only by a setting of their own', () => {
+  assert.equal(abandonedGitMode(undefined), 'end');
+  assert.equal(abandonedGitMode(''), 'end');
+  assert.equal(abandonedGitMode('off'), 'off');
+  assert.equal(abandonedGitMode('log'), 'log');
+  assert.equal(abandonedGitFilesMode(undefined), 'log');
+  assert.equal(abandonedGitFilesMode('end'), 'log');
+  assert.equal(abandonedGitFilesMode('delete'), 'delete');
+});
+
+test('w11147: two daemons in one install folder have a mark each, and a mark has no space in it', () => {
+  const parent = { portalUrl: 'https://x', id: 'beast', token: 't', root: ROOT, appDir: `${ROOT}\\daemon`, repoPath: `${ROOT}\\repo` } as DaemonConfig;
+  const child = gitMark(fullChildConfig(parent, 'demo', 2, `${ROOT}\\children\\demo`));
+  assert.equal(gitMark(parent), ROOT);
+  assert.ok(child && child !== ROOT);
+  assert.deepEqual(pick(LEFT, 'win32', child), []);
+  assert.deepEqual(pick(LEFT.map((p) => (p.env ? { ...p, env: { git: child } } : p))), []);
+  assert.equal(gitMark({ root: '/Users/a b/100%' }), '/Users/a%20b/100%25');
+  assert.equal(gitMark({ sharedRoot: true, root: ROOT }), undefined, 'never the shared folder');
+});
+
+test('w11147: log names each once after the grace, and ends nothing', async () => {
   assert.equal(abandonedGitMode('nonsense'), 'log');
   const { s, f } = finder('log');
   await f.tick();
@@ -139,7 +160,7 @@ test('w11147: the first summary comes soon after a start, none found included, a
   assert.deepEqual(s.lines, []);
   s.now += 1;
   await f.tick();
-  assert.deepEqual(s.lines, [`abandoned git: 3 look(s), 0 found since the last such line; 0 left-over file(s) in 0 clone(s) at ${new Date(s.now - 1).toISOString()} (log, w11147)`]);
+  assert.deepEqual(s.lines, [`abandoned git: 3 look(s), 0 found since the last such line; 0 left-over file(s) in 0 clone(s) at ${new Date(s.now - 1).toISOString()} (log, files log, w11147)`]);
   s.now += SUMMARY_EVERY_MS - 1;
   await f.tick();
   assert.equal(s.lines.length, 1);
@@ -321,9 +342,10 @@ test('w11147: files: nothing behind a link is looked at', async (t) => {
   assert.deepEqual(await c.found(), [`${FETCH_DIR}abc123`]);
 });
 
-test('w11147: files: log deletes nothing, end deletes them, and neither looks while a git reads from a remote', async (t) => {
+test('w11147: files: log deletes nothing, ending processes included, delete deletes them, and neither looks while a git reads from a remote', async (t) => {
   const c = cutOff(t);
-  const { s, f } = finder('end');
+  const { s, f } = finder('log');
+  s.files = 'delete';
   s.clones = [c.clone];
   s.now = c.o.now;
   // Somebody's own fetch, anywhere on the computer.
@@ -332,7 +354,7 @@ test('w11147: files: log deletes nothing, end deletes them, and neither looks wh
   assert.deepEqual(await c.found(), c.LEFT_FILES);
   assert.deepEqual(s.lines, []);
   s.procs = [LEFT[0]!];
-  const log = finder('log');
+  const log = finder('end');
   Object.assign(log.s, { clones: s.clones, now: s.now, procs: s.procs });
   await log.f.tick();
   assert.equal(log.s.lines.filter((l) => /would be deleted: /.test(l)).length, 3);
@@ -394,13 +416,27 @@ test('w11147: with real git, Windows: a git that ran out of time answers at once
   assert.deepEqual(alive(), []);
 });
 
+test('w11147: with real git, Windows: a call whose git something else ended has failed, whether or not its helpers are ended', { skip: !isWindows }, async (t) => {
+  const { dir, url, alive } = await silent(t);
+  const call = run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 60_000 });
+  for (let i = 0; i < 40 && alive().length < 3; i++) await sleep(250);
+  const top = execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='git.exe' AND ParentProcessId=${process.pid}" | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' }).trim();
+  assert.match(top, /^\d+$/);
+  process.kill(Number(top));
+  await sleep(1_000);
+  for (const pid of alive()) process.kill(pid);
+  const r = await call;
+  assert.notEqual(r.code, 0);
+  assert.notEqual(r.timedOut, true);
+});
+
 test('w11147: run() marks the git it starts, and no other program, with the daemon\'s folder', async (t) => {
   t.after(() => markDaemonGit(undefined));
-  markDaemonGit('/w root');
+  markDaemonGit(gitMark({ root: '/w root' }));
   const node = await run(process.execPath, ['-p', `String(process.env.${DAEMON_GIT_ENV})`]);
   assert.equal(node.stdout.trim(), 'undefined');
   const git = await run('git', ['-c', `alias.w=!echo "$${DAEMON_GIT_ENV}"`, 'w']);
-  if (git.code === 0) assert.equal(git.stdout.trim(), '/w root');
+  if (git.code === 0) assert.equal(git.stdout.trim(), '/w%20root');
   else assert.match(git.stderr, /refused/);
 });
 

@@ -50,7 +50,7 @@ import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
-import { abandonedGitMode, markDaemonGit } from '../server/gitTree.ts';
+import { abandonedGitFilesMode, abandonedGitMode, gitMark, markDaemonGit } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
@@ -1943,12 +1943,14 @@ export class Daemon {
         log: (line) => log(line),
       });
     }
-    if (real && cfg.root && !abandonedGitNotLooked(cfg)) {
+    const mark = gitMark(cfg);
+    if (real && mark) {
       this.abandonedGit = new AbandonedGitFinder({
         platform,
-        root: cfg.root,
+        root: mark,
         self: process.pid,
         mode: () => abandonedGitMode(),
+        filesMode: () => abandonedGitFilesMode(),
         procs: () => pd.procs(),
         partial: () => cmdlinePartialViewAsync(platform as NodeJS.Platform),
         inspect: realInspect(platform),
@@ -10918,10 +10920,10 @@ if (isMainModule(import.meta.filename)) {
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
   log(`node orphans: ${nodeOrphanMode(process.env.FF_NODE_ORPHANS)} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
-  // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end (server/gitTree.ts).
-  markDaemonGit(cfg.root);
+  // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
+  markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
-  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : abandonedGitMode()} (w11147)`);
+  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}, files ${abandonedGitFilesMode()}`} (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

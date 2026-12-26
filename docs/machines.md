@@ -346,15 +346,15 @@ daemon.json `"env"`.
 
 **Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
-what a daemon does with the ones its own git left: `log` (the default) writes `abandoned git: ... would be ended` to its log, `end` ends them,
-`off` does neither. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
+what a daemon does with the ones its own git left: `end` (the default) ends them and logs each, `log` only writes `abandoned git: ... would be ended` to its log,
+`off` does neither; a value it does not know counts as `log`. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
 header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
 commits nothing fetched before accounts for: first the remote's commits alone (no files), then the files only when that does not
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
 ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
-nothing and says so. A project's own daemon looks for its own git too, with the leftover reaper off (`leftovers: false`) as well, and one that the computer's own daemon starts follows that daemon's `FF_ABANDONED_GIT`. Every 6 hours, by the same setting, the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them); `log` says `would be deleted`.
+nothing and says so. A project's own daemon looks for its own git too, with the leftover reaper off (`leftovers: false`) as well, and one that the computer's own daemon starts follows that daemon's settings. Two daemons that share an install folder have a mark each, so neither takes the other's git. Every 6 hours (not with `off`) the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them). `FF_ABANDONED_GIT_FILES=log` (the default) says `would be deleted`, `delete` deletes them.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.

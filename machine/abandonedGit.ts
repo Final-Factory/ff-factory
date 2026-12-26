@@ -5,19 +5,20 @@
  * What proves one abandoned, all of it, at two looks at least GRACE_MS apart and once more right before it is ended:
  * - it is a git that only reads from a remote (READS; never a push, gc, maintenance or fsmonitor, some of which outlive their
  *   starter on purpose);
- * - this daemon started it: its own environment holds FF_DAEMON_GIT with this daemon's install folder, which run() sets on the
+ * - this daemon started it: its own environment holds FF_DAEMON_GIT with this daemon's mark (gitMark), which run() sets on the
  *   git it starts and nothing else has, and it holds no worker's session (a worker's git is machine/leftovers.ts's, once that
  *   worker is gone: its shell may still wait for one whose parent ended);
  * - its starter is gone: no process has its parent's pid, or the one that has it started later than it did (a pid used
  *   again); a parent that is itself such a git counts as gone with it. The daemon reads only the output of the git it started
- *   itself, whose parent it is, so nothing waits on one without it.
+ *   itself, whose parent it is, so nothing waits on one without it. Had something else ended that git first, a call may still wait
+ *   for the helpers to let go of its output: that call has failed already, and ending them only lets it answer.
  * Anything that could not be read (command line, start time, environment, the parent's start time) keeps the process.
  * The end checks the start time on the open handle on Windows, so a pid used again is never hit; elsewhere it reads the
  * command line again right before the signal.
  */
 import os from 'node:os';
 import { run } from '../server/proc.ts';
-import { LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
+import { gitMark, LIST_ARGS, type AbandonedGitMode } from '../server/gitTree.ts';
 import { leftFiles, removeLeft } from './gitLeftFiles.ts';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
@@ -89,17 +90,19 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
 /**
  * Why a daemon does not look at all, or undefined when it does. `leftovers: false` is no reason: the daemons of other projects run
  * with it (machine/childDaemons.ts, worker.ts --no-cleanup) because the leftover reaper acts on the whole computer. This finder takes only git
- * marked with its own daemon's install folder. Daemons that share one folder (fullChildConfig) both look; each keeps what the other still runs.
+ * that carries its own daemon's mark. Daemons that share one install folder have a mark each (gitMark).
  */
-export function abandonedGitNotLooked(cfg: { root?: string }): string | undefined {
-  return cfg.root ? undefined : 'this daemon has no install folder, so its git carries no mark';
+export function abandonedGitNotLooked(cfg: Parameters<typeof gitMark>[0]): string | undefined {
+  return gitMark(cfg) ? undefined : 'this daemon has no install folder, so its git carries no mark';
 }
 
 export interface AbandonedGitDeps {
   platform: UnityPlatform;
+  /** This daemon's mark (gitMark). */
   root: string;
   self: number;
   mode(): AbandonedGitMode;
+  filesMode(): 'log' | 'delete';
   procs(): Promise<Proc[]>;
   /** Why this process cannot see every process (machine/procView.ts): a parent it cannot see would read as gone. `read`: false when it could not be told now. */
   partial(): Promise<{ why?: string; read: boolean }>;
@@ -171,10 +174,10 @@ export class AbandonedGitFinder {
       for (const g of all) if (!this.first.has(key(g))) this.first.set(key(g), now);
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
-      if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(mode, now);
+      if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
-        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}, w11147)`);
+        this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}, files ${this.d.filesMode()}, w11147)`);
         this.looks = this.found = 0;
         this.summaryAt = now;
       }
@@ -186,7 +189,7 @@ export class AbandonedGitFinder {
   }
 
   /** What cut-off fetches left in the clones. Not while any git reads from a remote: the look is tried again at the next tick. */
-  private async files(mode: AbandonedGitMode, now: number): Promise<void> {
+  private async files(now: number): Promise<void> {
     const procs = await this.d.procs();
     if (!procs.length || procs.some((p) => readingGit(p) || (/^git/i.test(p.name ?? '') && (!p.cmd || p.cmd === p.name)))) return;
     this.filesAt = now;
@@ -199,7 +202,7 @@ export class AbandonedGitFinder {
       try {
         const left = await leftFiles(clone, o);
         files += left.length;
-        const did = left.length && mode === 'end' ? await removeLeft(clone, left, o) : undefined;
+        const did = left.length && this.d.filesMode() === 'delete' ? await removeLeft(clone, left, o) : undefined;
         for (const f of left) this.d.log(`abandoned git: ${did ? did.get(f.path) : 'would be deleted'}: ${f.path}, ${Math.round(f.bytes / 1024 ** 2)} MB, untouched since ${new Date(f.at).toISOString()} (w11147)`);
       } catch (e) {
         unread++;

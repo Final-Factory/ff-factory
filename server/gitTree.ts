@@ -7,22 +7,33 @@
  * be the launcher alone. Nothing is ended at the timeout itself: a caller gets its answer at once, as ever, and
  * machine/abandonedGit.ts finds what is left within 15 minutes, by proof a moment after a kill cannot give.
  *
- * FF_ABANDONED_GIT (daemon.json "env"): log (the default) only writes to the log what would be ended; end ends it; off neither
- * looks nor ends.
+ * FF_ABANDONED_GIT (daemon.json "env"): end (the default) ends it; log only writes to the log what would be ended; off neither
+ * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log (the
+ * default) only names it, delete deletes it.
  */
 export type AbandonedGitMode = 'off' | 'log' | 'end';
 
-export const ABANDONED_GIT_DEFAULT: AbandonedGitMode = 'log';
+export const ABANDONED_GIT_DEFAULT: AbandonedGitMode = 'end';
 
-export const abandonedGitMode = (v: string | undefined = process.env.FF_ABANDONED_GIT): AbandonedGitMode => (v === 'off' || v === 'log' || v === 'end' ? v : ABANDONED_GIT_DEFAULT);
+export const abandonedGitMode = (v: string | undefined = process.env.FF_ABANDONED_GIT): AbandonedGitMode => (v === undefined || v === '' ? ABANDONED_GIT_DEFAULT : v === 'off' || v === 'end' ? v : 'log');
 
-/** In the environment of every git a daemon starts itself: that daemon's install folder. What git starts inherits it. */
+/** Apart from the setting that ends processes: a yes to ending them is none to deleting files. */
+export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABANDONED_GIT_FILES): 'log' | 'delete' => (v === 'delete' ? 'delete' : 'log');
+
+/**
+ * The mark of one daemon: its install folder, or the daemon's own folder where two daemons share an install (fullChildConfig), so that
+ * neither takes the other's git. No space in it: ps on macOS prints an environment with nothing between its values but spaces.
+ */
+export const gitMark = (cfg: { root?: string; sharedRoot?: boolean; appDir?: string }): string | undefined =>
+  (cfg.sharedRoot ? cfg.appDir : cfg.root)?.replace(/[%\s]/g, encodeURIComponent);
+
+/** In the environment of every git a daemon starts itself: that daemon's gitMark. What git starts inherits it. */
 export const DAEMON_GIT_ENV = 'FF_DAEMON_GIT';
 
 let owner: string | undefined;
-/** The daemon, at start: mark the git programs run() starts as its own (its install folder). undefined: no mark. */
-export function markDaemonGit(root: string | undefined) {
-  owner = root;
+/** The daemon, at start: mark the git programs run() starts as its own (gitMark). undefined: no mark. */
+export function markDaemonGit(mark: string | undefined) {
+  owner = mark;
 }
 export const daemonGitOwner = (): string | undefined => owner;
 
