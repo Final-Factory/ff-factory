@@ -232,7 +232,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts 2>&1 | tee fence-tests.txt
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts machine/closedFenced.test.ts 2>&1 | tee fence-tests.txt
           # green only when every live test ran (a skipped one passes unseen otherwise)
           grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
 

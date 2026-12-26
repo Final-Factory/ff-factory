@@ -1,5 +1,5 @@
 /**
- * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts; w11555) as a signed-in person's daemon runs them on
+ * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts; w11555; closedFenced.test.ts, w11561) as a signed-in person's daemon runs them on
  * Windows: a Medium token with Administrators deny-only and no privilege but SeChangeNotify. A GitHub runner's own token
  * passes every integrity label, so there they skip, and this is their only run.
  */
@@ -19,7 +19,7 @@ test('the live fence tests hold for an unelevated daemon', { skip: !win && 'need
   const dir = tmpDir('w11555-win-', t);
   const at = (n: string) => path.join(dir, n);
   fs.writeFileSync(at('run.ps1'), DAEMON_RUN);
-  const files = ['childGit', 'fenceGuard', 'childFenceStart'].map((n) => `"${path.join(import.meta.dirname, `${n}.test.ts`)}"`);
+  const files = ['childGit', 'fenceGuard', 'childFenceStart', 'closedFenced'].map((n) => `"${path.join(import.meta.dirname, `${n}.test.ts`)}"`);
   fs.writeFileSync(at('cmd.txt'), `"${process.execPath}" --import ./scripts/testEnv.ts --test --test-reporter=spec --test-timeout=240000 ${files.join(' ')}`);
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT; // else the inner runner reports to this one and prints nothing

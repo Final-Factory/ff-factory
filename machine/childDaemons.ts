@@ -115,7 +115,7 @@ export function readChildFence(appDir: string): ChildFence | undefined {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['projectsWithoutSocketFence', 'childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /**
  * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main

@@ -70,7 +70,7 @@ export const realSessionGitFs: SessionGitFs = {
 };
 
 /** Mirror `src` at `dest` as above: links in LINKED folders, junctions for the rest. `rel` is the path below the Git. */
-function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
+export function mirror(src: string, dest: string, rel: string, f: SessionGitFs): void {
   f.mkdir(dest);
   const linked = LINKED.has(rel.toLowerCase());
   for (const e of f.readdir(src)) {
