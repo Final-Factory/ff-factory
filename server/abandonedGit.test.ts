@@ -14,7 +14,7 @@ import type { DaemonConfig } from '../machine/daemon.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import type { Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
-import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, gitMark, markDaemonGit, type AbandonedGitMode } from './gitTree.ts';
+import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys, type AbandonedGitMode } from './gitTree.ts';
 import { isWindows, run, sleep } from './proc.ts';
 
 const ROOT = 'F:\\ffw';
@@ -45,6 +45,9 @@ test('w11147: what a timed-out git of this daemon left is found, whole', () => {
 
 const KEPT: [string, P[], number[]][] = [
   ['one whose git still runs (the daemon waits on it)', [...LEFT, { pid: 10, ppid: 1000, cmd: 'git fetch', name: 'git.exe', at: T - 100, env: { git: ROOT } }], []],
+  ['one whose living git the clock, set back, made younger than it', [...LEFT, { pid: 10, ppid: 1000, cmd: 'git fetch', name: 'git.exe', at: T + 50_000, env: { git: ROOT } }], []],
+  ['one whose living starter, a marked sh, the clock made younger', [...LEFT, { pid: 10, ppid: 1000, cmd: 'sh -c x', name: 'sh.exe', at: T + 50_000, env: { git: ROOT } }], []],
+  ['one whose younger parent\'s environment could not be read', [...LEFT, { pid: 10, ppid: 4, cmd: 'x.exe', name: 'x.exe', at: T + 50_000, unread: true }], []],
   ['one started by something that is not git and still runs', [...LEFT, { pid: 10, ppid: 4, cmd: 'bash -c x', name: 'bash.exe', at: T - 100 }], []],
   ['one whose parent\'s start could not be read', [...LEFT, { pid: 10, ppid: 4, cmd: '', name: 'x.exe' }], []],
   ['a person\'s own git (no mark)', but(11, { env: undefined }), []],
@@ -100,7 +103,7 @@ function finder(mode: AbandonedGitMode) {
       return s.procs.map(({ pid, ppid, cmd, name }) => ({ pid, ppid, cmd, name }));
     },
     inspect: async (pids) => s.procs.filter((p) => pids.includes(p.pid)).map((p) => ({ pid: p.pid, startedAt: p.at })),
-    envs: async () => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env).map((p) => [p.pid, p.env!]))),
+    envs: async (pids) => (s.onEnvs?.(), new Map(s.procs.filter((p) => p.env && pids.includes(p.pid)).map((p) => [p.pid, p.env!]))),
     partial: async () => ({ why: s.blind, read: s.blindRead }),
     memory: async (pids) => new Map(pids.map((p) => [p, '3900 MB in RAM'])),
     end: async (gits: AbandonedGit[]) => (s.ended.push(...gits.map((g) => g.pid)), new Map(gits.map((g) => [g.pid, s.answer]))),
@@ -121,6 +124,24 @@ test('w11147: end is the default, a value nobody knows ends nothing, and files a
   assert.equal(abandonedGitFilesMode('delete'), 'delete');
 });
 
+test('w11147: a setting that is not text ends nothing, and a misspelt one is named', () => {
+  for (const v of [false, 0, null, true]) {
+    const got = Object.fromEntries(daemonJsonEnv({ FF_ABANDONED_GIT: v, OTHER: v, A: 'b' }));
+    assert.deepEqual(got, { FF_ABANDONED_GIT: String(v), A: 'b' });
+    assert.equal(abandonedGitMode(got.FF_ABANDONED_GIT), 'log');
+  }
+  assert.deepEqual(strayAbandonedGitKeys({ FF_ABANDONED_GITS: 'off', FF_ABANDON_GIT: 'off', FF_ABANDONED_GIT: 'off', FF_ABANDONED_GIT_FILES: 'log' }), ['FF_ABANDONED_GITS', 'FF_ABANDON_GIT']);
+});
+
+test('w11147: the finder reads the parents\' environment too, so a clock set back ends no living git\'s helper', async () => {
+  const { s, f } = finder('end');
+  s.procs = [...LEFT, { pid: 10, ppid: 1000, cmd: 'sh -c x', name: 'sh.exe', at: T + 50_000, env: { git: ROOT } }];
+  await f.tick();
+  s.now += GRACE_MS;
+  await f.tick();
+  assert.deepEqual(s.ended, []);
+});
+
 test('w11147: two daemons in one install folder have a mark each, and a mark has no space in it', () => {
   const parent = { portalUrl: 'https://x', id: 'beast', token: 't', root: ROOT, appDir: `${ROOT}\\daemon`, repoPath: `${ROOT}\\repo` } as DaemonConfig;
   const child = gitMark(fullChildConfig(parent, 'demo', 2, `${ROOT}\\children\\demo`));
@@ -129,6 +150,7 @@ test('w11147: two daemons in one install folder have a mark each, and a mark has
   assert.deepEqual(pick(LEFT, 'win32', child), []);
   assert.deepEqual(pick(LEFT.map((p) => (p.env ? { ...p, env: { git: child } } : p))), []);
   assert.equal(gitMark({ root: '/Users/a b/100%' }), '/Users/a%20b/100%25');
+  assert.equal(gitMark({ root: '/home/zoë' }), '/home/zo%C3%AB');
   assert.equal(gitMark({ sharedRoot: true, root: ROOT }), undefined, 'never the shared folder');
 });
 

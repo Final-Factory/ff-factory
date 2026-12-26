@@ -50,7 +50,7 @@ import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
-import { abandonedGitFilesMode, abandonedGitMode, gitMark, markDaemonGit } from '../server/gitTree.ts';
+import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, LOOK_EVERY_MS as GIT_LOOK_EVERY_MS, endGits, memoryOf } from './abandonedGit.ts';
@@ -10903,7 +10903,7 @@ if (isMainModule(import.meta.filename)) {
   // configFile: where a relocate keeps the portal's new URL (w466). A BOM (an editor's) is not JSON.
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
-  for (const [k, v] of Object.entries(cfg.env ?? {})) if (typeof v === 'string') process.env[k] = v;
+  for (const [k, v] of daemonJsonEnv(cfg.env)) process.env[k] = v;
   // w11548: a project's child reads and lends no GitHub login of this computer, in its own git and gh either.
   useChildLogins(cfg);
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
@@ -10924,6 +10924,7 @@ if (isMainModule(import.meta.filename)) {
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
   log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}, files ${abandonedGitFilesMode()}`} (w11147)`);
+  for (const k of strayAbandonedGitKeys(process.env)) log(`abandoned git: ${k} is no setting and changes nothing; FF_ABANDONED_GIT and FF_ABANDONED_GIT_FILES are (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

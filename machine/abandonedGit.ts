@@ -80,8 +80,9 @@ export function pickAbandoned(procs: Proc[], facts: Map<number, ProcFacts>, env:
     if (!parent || (o.platform !== 'win32' && (p.ppid === 1 || USER_SYSTEMD.test(parent.cmd)))) return true;
     const born = facts.get(parent.pid)?.startedAt;
     if (typeof born !== 'number') return false;
-    // ps counts whole seconds, so only Windows' times can tell a parent's pid used again.
-    if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return true;
+    // ps counts whole seconds, so only Windows' times can tell a parent's pid used again. A clock set back makes a living git younger
+    // than its helper as well: one that carries a daemon's mark, or whose environment could not be read, may still be the parent.
+    if (o.platform === 'win32' && born > facts.get(p.pid)!.startedAt!) return !unread.has(parent.pid) && !env.get(parent.pid)?.git;
     return own(parent) && starterGone(parent, seen);
   };
   return procs.filter((p) => own(p) && starterGone(p, new Set())).map((p) => ({ pid: p.pid, startedAt: facts.get(p.pid)!.startedAt!, sub: readingGit(p)!, cmd: p.cmd }));
@@ -147,8 +148,10 @@ export class AbandonedGitFinder {
     const gits = procs.filter((p) => readingGit(p));
     if (!gits.length) return [];
     const unread = new Set<number>();
-    const env = await this.d.envs(gits.map((p) => p.pid), unread);
-    const facts = new Map((await this.d.inspect([...new Set(gits.flatMap((p) => [p.pid, p.ppid]))].filter((p) => p > 0))).map((f) => [f.pid, f]));
+    const pids = [...new Set(gits.flatMap((p) => [p.pid, p.ppid]))].filter((p) => p > 0);
+    // The parents' too: pickAbandoned tells by it a pid used again from a parent the clock made look younger.
+    const env = await this.d.envs(pids, unread);
+    const facts = new Map((await this.d.inspect(pids)).map((f) => [f.pid, f]));
     return pickAbandoned(procs, facts, env, unread, { root, platform, self });
   }
 
@@ -221,7 +224,7 @@ export class AbandonedGitFinder {
     const mb = await this.d.memory(due.map((g) => g.pid)).catch(() => new Map<number, string>());
     let did: Map<number, string> | undefined;
     if (mode === 'end') {
-      // Once more, right before: what is no longer proved abandoned stays.
+      // Once more, right before: what is no longer proved abandoned stays. The process list may be a few seconds old; starts and environments are read anew.
       const still = new Set((await this.pick()).map((g) => this.keyOf(g)));
       const sure = due.filter((g) => still.has(this.keyOf(g)));
       did = sure.length ? await this.d.end(sure) : new Map();

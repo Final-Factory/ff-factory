@@ -5,7 +5,7 @@
  * git gets no chance to end its own helpers, so `git remote-https`, `fetch-pack` and `index-pack` downloaded on with nobody
  * waiting: six of them held 23.5 GB. Git for Windows' git.exe is itself a launcher of the real one, so what a timeout ends may
  * be the launcher alone. Nothing is ended at the timeout itself: a caller gets its answer at once, as ever, and
- * machine/abandonedGit.ts finds what is left within 15 minutes, by proof a moment after a kill cannot give.
+ * machine/abandonedGit.ts finds what is left within about 15 minutes, by proof a moment after a kill cannot give.
  *
  * FF_ABANDONED_GIT (daemon.json "env"): end (the default) ends it; log only writes to the log what would be ended; off neither
  * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log (the
@@ -20,12 +20,20 @@ export const abandonedGitMode = (v: string | undefined = process.env.FF_ABANDONE
 /** Apart from the setting that ends processes: a yes to ending them is none to deleting files. */
 export const abandonedGitFilesMode = (v: string | undefined = process.env.FF_ABANDONED_GIT_FILES): 'log' | 'delete' => (v === 'delete' ? 'delete' : 'log');
 
+/** daemon.json's `env` as it reaches the process: text only, but `FF_ABANDONED_GIT: false` must not be dropped, since unset means end. */
+export const daemonJsonEnv = (env: Record<string, unknown> | undefined): [string, string][] =>
+  Object.entries(env ?? {}).flatMap(([k, v]): [string, string][] => (typeof v === 'string' ? [[k, v]] : /^FF_ABANDONED_GIT/i.test(k) ? [[k, String(v)]] : []));
+
+/** Names that look like these settings and are none: a misspelt off switch leaves the default on. */
+export const strayAbandonedGitKeys = (env: NodeJS.ProcessEnv): string[] => Object.keys(env).filter((k) => /^FF_ABANDON/i.test(k) && !/^FF_ABANDONED_GIT(_FILES)?$/i.test(k));
+
 /**
  * The mark of one daemon: its install folder, or the daemon's own folder where two daemons share an install (fullChildConfig), so that
- * neither takes the other's git. No space in it: ps on macOS prints an environment with nothing between its values but spaces.
+ * neither takes the other's git. Plain ASCII with no space in it: ps on macOS prints an environment with nothing between its values
+ * but spaces, and Linux's is read byte by byte.
  */
 export const gitMark = (cfg: { root?: string; sharedRoot?: boolean; appDir?: string }): string | undefined =>
-  (cfg.sharedRoot ? cfg.appDir : cfg.root)?.replace(/[%\s]/g, encodeURIComponent);
+  (cfg.sharedRoot ? cfg.appDir : cfg.root)?.replace(/[^\x21-\x24\x26-\x7e]/gu, encodeURIComponent);
 
 /** In the environment of every git a daemon starts itself: that daemon's gitMark. What git starts inherits it. */
 export const DAEMON_GIT_ENV = 'FF_DAEMON_GIT';
