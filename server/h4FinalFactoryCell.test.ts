@@ -7,7 +7,8 @@ import path from 'node:path';
 import { checkState } from './store.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { Vault } from './vault.ts';
-import { H4_REPORT, applyH4Split, h4CountsProblem, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
+import { H4_REPORT, applyH4Split, h4CountsProblem, planH4Split } from './h4FinalFactoryCell.ts';
+import { joinH4Cell } from './h4Join.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
 function tmpDir(prefix: string): string {

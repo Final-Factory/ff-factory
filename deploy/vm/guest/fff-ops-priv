@@ -377,7 +377,7 @@ case "${1:-help}" in
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)
-    # w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via
+    # w8946 H4: dry-run, status, help and rehearse-rollback (w11547, the rollback's join on copies) change nothing live; apply and rollback (--join) run asynchronously via
     # fff-migrate-h4.service (--no-wait, outside fff-ops@.service's sandbox so it survives portal stop/start),
     # for Ben only (--by ben).
     case "${2:-}" in
@@ -412,7 +412,7 @@ case "${1:-help}" in
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help)
+      status | help | rehearse-rollback)
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -453,7 +453,7 @@ case "${1:-help}" in
         [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
         exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
