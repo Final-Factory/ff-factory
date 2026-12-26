@@ -1134,6 +1134,13 @@ just one of the projects that we can work on."
   only, and the project chat's shows everything else (`server/agents.ts`). News of a request (any `toPeople` line whose
   first request id is a portal one) goes to the portal chat of a portal owner and to the project chat of anyone else;
   closing a card looks in both chats (`chatsOf`). Its brief is `portalChatBrief`.
+- **On a portal-only hub, the portal chat is the main one (w11559).** Once Final Factory runs in its own cell
+  (`isPortalOnlyHub`), the project chat a portal owner still has on the hub is from before the move. Every notice, timer,
+  wake, heartbeat, alert, FFBox line and remote client call goes to `homeFor(r)` (`homeOf(userId)` only finds it): the All
+  projects chat there, the project chat on a legacy hub and in a cell. News of a hub request goes there with or without its
+  `ledger` mark, since a portal-only hub's ledger holds portal requests only; a Final Factory request lives in its cell,
+  which tells its people in their chat there. **Without the portal grant** a person has no All projects chat: they keep the
+  one chat they have on the hub, no notice is dropped or sent to someone else, and none is refused.
 - **Its memory.** `orchestrator-memory/portal-person-<id>/`, seeded once from the person's own `person-<id>/`
   (`seedPortalMemory`, `server/orchestratorMemory.ts`), then its own. Deleting a login removes the portal chat and its
   memory too (`server/loginDelete.ts`).
