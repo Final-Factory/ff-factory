@@ -912,6 +912,11 @@ export interface FfuSlotsReport {
    * with a free slot (shared/capacity.ts ffuMoveOffers).
    */
   waiters?: { session: string; since: string; seen: string; branch?: string; disk?: boolean }[];
+  /**
+   * w11593: the resumed workers a slot is set aside for and that have not taken it, whichever portal of the computer resumed
+   * them, in the order they get theirs. Absent from an older daemon.
+   */
+  setAside?: { session: string; at: string }[];
 }
 
 /**
@@ -3218,7 +3223,9 @@ export interface WorkItem {
    */
   gateResumes?: GateResume[];
   /** w10898: the workers resumed for an ffu build slot: it stays set aside for each for SLOT_GRANT_MS (server/ffuSlotWait.ts). `since`: when its wait began. */
-  slotGrants?: { session: string; machine: string; since: string; at: string }[];
+  slotGrants?: SlotGrant[];
+  /** w11593: the resumes its workers took (one per worker, its last): the same one is not delivered again. */
+  resumesTaken?: { session: string; mark: string; seq: number }[];
   /**
    * w5328: the computers a gate resume must run on, set when a worker's blocked_on deploys:[<machine>] cleared and none of the
    * named machines is the worker's own (w5319 waited on m5's update from lothdesktop, and its check after it is m5's). The
@@ -3631,6 +3638,16 @@ export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deplo
 /** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
 export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
 
+export interface SlotGrant {
+  session: string;
+  machine: string;
+  since: string;
+  /** When its SLOT_GRANT_MS began: as its resume last went out (w11593), so a worker the agent limit held up still has all of it. */
+  at: string;
+  /** When its gate cleared, once `at` is later: what `at` goes back to when the computer refuses the start. */
+  first?: string;
+}
+
 /** A worker a gate's clearing resumed (w1094, WorkItem.gateResumes). */
 export interface GateResume {
   session: string;
@@ -3642,6 +3659,8 @@ export interface GateResume {
   /** Its transcript's last sequence number when it was resumed: the message comes after it. */
   seq: number;
   tries: number;
+  /** w11593: the ffu build slot it was resumed for: judged again as the message goes out (Orchestrators.resumeNow). */
+  slot?: { machine: string; since: string };
 }
 
 export interface WorkBlocker {

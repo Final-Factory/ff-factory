@@ -2184,6 +2184,10 @@ export class SessionManager {
    * closed while the resume waited. Set by Agents (Orchestrators.staleResume, which keeps it for the new gates).
    */
   staleResume?: (work: string, sessionId: string, note: string) => string | undefined;
+  /** w11593: judged as a gate's resume is handed to its computer: undefined, it goes (Orchestrators.resumeNow). */
+  resumeNow?: (workId: string, sessionId: string, note: string) => { hold: string } | { drop: string } | undefined;
+  /** w11593: the computer did not take a resume resumeNow let go (Orchestrators.resumeRefused). */
+  resumeRefused?: (workId: string, sessionId: string) => void;
   /**
    * A worker's process could not start because its person's Claude pool is held (w2231): block the requests it holds on that
    * pool's usage limit (a usage gate, Orchestrators.poolHoldBlocked), so they show Blocked, not Queued, its sandbox is
@@ -2473,6 +2477,9 @@ export class SessionManager {
   }
 
   private enqueue(q: QueuedSend) {
+    // w11593: a resume waiting already is not queued twice.
+    const had = q.resumeOf && this.queue.find((x) => x.id === q.id && x.text === q.text && x.resumeOf?.work === q.resumeOf!.work && x.resumeOf.note === q.resumeOf!.note);
+    if (had) return had.uuid;
     this.queue.push(q);
     this.saveQueue();
     this.store.append(q.id, { kind: 'system', text: q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
@@ -2498,6 +2505,7 @@ export class SessionManager {
   requeueRefused(id: string, m: Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>, why: string, now = Date.now(), on: 'capacity' | 'machine' = 'capacity') {
     if (this.queue.some((q) => q.uuid === m.uuid)) return m.uuid;
     const resumeOf = this.lastResumeOf.get(id);
+    if (resumeOf) this.resumeRefused?.(resumeOf.work, id);
     const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString() };
     for (const k of ['images', 'requestedBy', 'attachments'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
     // Ahead of any later message to it, so its messages keep their order.
@@ -2550,6 +2558,15 @@ export class SessionManager {
     this.store.append(q.id, { kind: 'system', text: `A message did not reach it: ${why}. FF Factory sends it again (w10691; nothing to resend).` });
     console.log(`sessions: sending a message to ${q.id} again: ${why} (w10691)`);
     this.drainSoon();
+    return true;
+  }
+
+  /** w11593: resumeNow's word on a resume about to go (`resumeOf`): dropped (true), held (why), or undefined: it goes. */
+  private resumeWaits(id: string, resumeOf: QueuedSend['resumeOf']): true | string | undefined {
+    const r = resumeOf && this.resumeNow?.(resumeOf.work, id, resumeOf.note);
+    if (!r) return undefined;
+    if ('hold' in r) return r.hold;
+    this.notDelivered(id, r.drop);
     return true;
   }
 
@@ -2835,6 +2852,19 @@ export class SessionManager {
   /** One queued message nothing holds goes to its session's process (drainOnce): true once sent, else kept or given up. */
   private deliver(s: SessionHandle, q: QueuedSend, now: number, held: Set<string>, drop: () => void): boolean {
     this.deliverError = undefined;
+    const waits = this.resumeWaits(q.id, q.resumeOf);
+    if (waits === true) {
+      drop();
+      return false;
+    }
+    if (waits) {
+      held.add(q.id);
+      if (q.why !== waits) {
+        q.why = waits;
+        this.saveQueue();
+      }
+      return false;
+    }
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
       s.send(q.text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay);
@@ -2845,6 +2875,7 @@ export class SessionManager {
       // tried again on the next pass, given up only after QUEUE_HOLD_MS, or POOL_HOLD_MS while only its pool holds it (w1129).
       const why = (e as Error).message;
       this.deliverError = why;
+      if (q.resumeOf) this.resumeRefused?.(q.resumeOf.work, q.id);
       // w5921: the dispatcher waits for its pool's reset like a worker (a weekly reset can be days away), but parks nothing.
       const pool = (s.info.kind === 'worker' || (s.info.kind === 'orchestrator' && s.info.orchestratorRole === 'dispatcher')) && poolHeld(e);
       if (pool !== (q.on === 'pool')) {
@@ -2939,10 +2970,14 @@ export class SessionManager {
     } else this.checkStart(id, opts.bypassGate, from);
     // w2043: a pilot worker whose pull request merged goes on in a fresh session; the message goes there.
     if (this.freshStart?.(s, { text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}) })) return '';
+    const waits = this.resumeWaits(id, opts.resumeOf);
+    if (waits === true) return '';
+    if (waits) return queue(waits, 'machine');
     try {
       this.lastResumeOf.set(id, opts.resumeOf);
       return s.send(text, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins);
     } catch (e) {
+      if (opts.resumeOf) this.resumeRefused?.(opts.resumeOf.work, id);
       if (pooled(e)) {
         const uuid = queue((e as Error).message, 'pool');
         this.parkOnPool(s, e);

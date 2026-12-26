@@ -68,6 +68,7 @@ export const PAGE_OMITTED_WORK_FIELDS = [
   'ciHoldTold',
   'keptMergeReport',
   'gateResumes',
+  'resumesTaken',
   'slotGrants',
   'resumeOn',
   'waitRecorded',
