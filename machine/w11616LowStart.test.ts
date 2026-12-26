@@ -91,9 +91,13 @@ test("the agents' level and unity-slot status start through the Low node, and ar
   const log = path.join(root, 'ran');
   const node = path.join(root, 'low-node');
   fs.writeFileSync(node, `#!/bin/sh\necho "$4 \${GH_TOKEN:-bare}" >> '${log}'\necho 'Mandatory Label\\Low Mandatory Level'\n`, { mode: 0o755 });
-  const kept = process.env.GH_TOKEN;
-  t.after(() => void (kept === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = kept)));
-  process.env.GH_TOKEN = 'secret';
+  // FF_MEASURE_INTEGRITY: scripts/testEnv.ts turns this check off for every other test.
+  for (const [k, v] of [['GH_TOKEN', 'secret'], ['FF_MEASURE_INTEGRITY', undefined]] as const) {
+    const kept = process.env[k];
+    t.after(() => void (kept === undefined ? delete process.env[k] : (process.env[k] = kept)));
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   const d = daemon(t, root, node);
   const got: Record<string, string>[] = [];
   Object.defineProperty(d, 'fence', { value: { state: { state: 'on' }, measured: (m: Record<string, string>) => void got.push(m) } });
