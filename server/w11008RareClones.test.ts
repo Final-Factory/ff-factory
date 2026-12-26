@@ -156,7 +156,7 @@ test('w11008: a closed worker\'s temp folder keeps what holds such a repository,
   const gone = (f: string) => p.items.some((i) => path.join(s, f) === i.path || path.join(s, f).startsWith(i.path + path.sep));
   assert.deepEqual(['out', 'done', 'only.git', 'done.git', path.relative(s, deep)].map(gone), [true, true, false, false, false]);
   const why = (f: string) => p.listed.find((l) => l.path === path.join(s, f))?.why ?? '';
-  assert.match(why('only.git'), /commits on no remote or a stash/);
+  assert.match(why('only.git'), /holds a git repo with work that may be nowhere else \(.+: /);
   assert.ok(p.listed.some((l) => l.why.includes(deep)), 'the deep one is named');
 });
 

@@ -441,6 +441,25 @@ const persistSession = (s: SessionSpend): SessionSpend => ({ ...s, total: roundT
 const SAVE = { delayMs: 2000, intervalMs: 10_000, label: 'spend' };
 const roleOf = (i: SessionInfo | undefined): SpendRole => (!i ? 'worker' : i.kind === 'orchestrator' ? (i.orchestratorRole === 'dispatcher' ? 'dispatcher' : 'personal') : i.kind);
 
+/** How many characters of a prompt the attribution rules read. */
+const PROMPT_CHARS = 1500;
+
+/** The characters an event stands for in the token estimates: as counted when it was cut (slimForSpend), else its own. */
+const charsOf = (e: TranscriptEvent & { chars?: number }): number =>
+  e.chars ?? (e.kind === 'tool_use' ? Math.min(20_000, JSON.stringify(e.input ?? {}).length) : 'text' in e && e.text ? e.text.length : 0);
+
+/**
+ * A transcript event with only what backfillSession, correctHistory and rebuildCoordination read of it (w11540): a prompt's first
+ * characters, a result's numbers, and of everything else its length, so a job holds a transcript's list and not its text.
+ */
+export function slimForSpend(e: TranscriptEvent): TranscriptEvent {
+  const { seq, t, kind } = e;
+  // copied: a slice of a string keeps the whole string in memory
+  if (kind === 'user') return { seq, t, kind, from: e.from, uuid: e.uuid, text: Buffer.from(e.text.slice(0, PROMPT_CHARS), 'utf16le').toString('utf16le'), chars: e.text.length } as TranscriptEvent;
+  if (kind === 'result') return { ...e, text: '' };
+  return { seq, t, kind, text: '', chars: charsOf(e) } as unknown as TranscriptEvent;
+}
+
 export class SpendStore {
   readonly requests = new Map<string, RequestSpend>();
   readonly sessions = new Map<string, SessionSpend>();
@@ -567,7 +586,7 @@ export class SpendStore {
   observe(sessionId: string, e: TranscriptEvent) {
     if (e.kind === 'user') {
       const list = this.texts.get(sessionId) ?? [];
-      list.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
+      list.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
       this.texts.set(sessionId, list.slice(-12));
     } else if (e.kind === 'result') {
       this.record(sessionId, e.t, e.usage, e.costUsd, e.durationMs, e.seq, e.answers);
@@ -1071,11 +1090,11 @@ export class SpendStore {
     for (const e of events) {
       if (e.seq >= limit) break;
       if (e.kind === 'user') {
-        texts.push(e.text.slice(0, 1500));
-        freshChars += e.text.length;
-      } else if (e.kind === 'assistant' || e.kind === 'thinking') outChars += e.text.length;
-      else if (e.kind === 'tool_use') outChars += Math.min(20_000, JSON.stringify(e.input ?? {}).length);
-      else if (e.kind === 'tool_result') freshChars += e.text.length;
+        texts.push(e.text.slice(0, PROMPT_CHARS));
+        freshChars += charsOf(e);
+      } else if (e.kind === 'assistant' || e.kind === 'thinking') outChars += charsOf(e);
+      else if (e.kind === 'tool_use') outChars += charsOf(e);
+      else if (e.kind === 'tool_result') freshChars += charsOf(e);
       else if (e.kind === 'result') {
         s ??= this.sessionRec(sessionId, info, e.t);
         let d = backfillTurnUsd(e.costUsd, prevCost);
@@ -1141,12 +1160,12 @@ export class SpendStore {
     let freshChars = 0;
     const model = info?.model ?? 'unknown';
     for (const e of events) {
-      if (e.kind === 'assistant' || e.kind === 'thinking') outChars += e.text.length;
-      else if (e.kind === 'tool_use') outChars += Math.min(20_000, JSON.stringify(e.input ?? {}).length);
-      else if (e.kind === 'tool_result') freshChars += e.text.length;
+      if (e.kind === 'assistant' || e.kind === 'thinking') outChars += charsOf(e);
+      else if (e.kind === 'tool_use') outChars += charsOf(e);
+      else if (e.kind === 'tool_result') freshChars += charsOf(e);
       if (e.kind === 'user') {
-        pending.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
-        freshChars += e.text.length;
+        pending.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
+        freshChars += charsOf(e);
       } else if (e.kind === 'result' && e.seq < liveFrom) {
         // A turn backfilled from the cost totals. Before w1161 the portal's own total doubled at a restart (it added the CLI's whole running
         // total to its own), so the turn after a restart read as the running total again: a turn that costs as much as the session had cost
@@ -1242,7 +1261,7 @@ export class SpendStore {
     let prevCost: number | undefined;
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         continue;
       }
       if (e.kind !== 'result') continue;
@@ -1343,7 +1362,7 @@ export class SpendStore {
     let ms = 0;
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         lastKind = 'user';
         continue;
       }
@@ -1472,7 +1491,7 @@ export class SpendStore {
     let pending: { uuid?: string; text: string }[] = [];
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         continue;
       }
       if (e.kind !== 'result') continue;
@@ -1634,7 +1653,7 @@ export class SpendStore {
     const replay = new Map<string, Map<string, Tok>>();
     let pending: { uuid?: string; text: string }[] = [];
     for (const e of events ?? []) {
-      if (e.kind === 'user') pending.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
+      if (e.kind === 'user') pending.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
       else if (e.kind === 'result') {
         // before the rules changed, a turn was read by the old ones unless correctHistory has already put the current reading in the record
         const legacy = !s.fixApplied && (Date.parse(e.t) || 0) < RULES_FROM_MS;

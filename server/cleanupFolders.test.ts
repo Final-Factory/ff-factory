@@ -490,11 +490,11 @@ test('w1387: a folder the ledger frees stays KEEP while a git repo in it holds w
   // The daemon writes its facts after the folders were last written (w3217 keeps a folder written after them).
   facts.at = new Date(Date.now() + 1000).toISOString();
 
-  // w3656: its request closed, so an uncommitted change no longer keeps the folder (lothsahn: "once a request closes, why
-  // doesn't its temp directory get cleaned up?").
+  // w11545: an uncommitted change keeps the folder of a closed request too (w3656 let it go, and edits nobody had saved went with it).
   const rows = await planFolders(facts, { now: Date.now() + 1000 });
   const row = (p: string) => rows.find((r) => norm(r.path) === norm(p))!;
-  assert.equal(row(closed).verdict, 'delete', 'a closed request\'s uncommitted change does not keep it (w3656)');
+  assert.equal(row(closed).verdict, 'keep', 'a closed request\'s uncommitted change keeps it');
+  assert.match(row(closed).why, /1 uncommitted change/);
   assert.equal(row(orphan).verdict, 'delete', 'a pushed, clean clone loses nothing');
 
   // Unpushed commits, a stash, and a clone nested deeper than the portal's one level each keep it.

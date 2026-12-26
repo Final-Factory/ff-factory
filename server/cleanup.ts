@@ -11,7 +11,7 @@ import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from 
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
-import { namedGitDir, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
+import { PACK_MARK, namedGitDir, packUnchecked, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
@@ -736,7 +736,16 @@ export async function closedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, 
   const unpushed = await unpushedWorkWhy(dir, timeoutMs, depth, gone);
   if (unpushed) return unpushed;
   if ((await isTestFixtureRepo(dir)) && (await isTestsOwnClone(dir, askGit(dir, timeoutMs), timeoutMs, gone).catch(() => false))) return undefined;
-  return localWorkWhy(dir, timeoutMs, depth, gone);
+  const work = await localWorkWhy(dir, timeoutMs, depth, gone);
+  // Commits of a branch whose pull request was squash-merged are on no remote by name, but nothing of them is lost (w9684). Only
+  // when that is all, and GitHub says it once more: a question that fails keeps the clone.
+  if (!work || !/^\d+ commits? on no remote$/.test(work)) return work;
+  try {
+    const git = askGit(dir, timeoutMs);
+    return (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs, await remoteProof(dir, git, timeoutMs, gone ?? dir))) ? undefined : work;
+  } catch {
+    return work;
+  }
 }
 
 /**
@@ -1346,6 +1355,16 @@ export const JUDGED_BY = (() => {
     return `start-${process.pid}-${Date.now()}`; // unknown rules: nothing an earlier start remembered counts
   }
 })();
+/** w11194: the same for the files that remove a folder: a leftover that failed under other ones is tried again at once. */
+const REMOVED_BY = (() => {
+  try {
+    const h = createHash('sha256').update(JUDGED_BY);
+    for (const f of ['./renameAway.ts', '../machine/shutFolders.ts', '../machine/winShutFolder.cs']) h.update(fs.readFileSync(new URL(f, import.meta.url)));
+    return h.digest('hex').slice(0, 12);
+  } catch {
+    return `start-${process.pid}-${Date.now()}`;
+  }
+})();
 /** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
 export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
 
@@ -1494,10 +1513,13 @@ export class FailedLeftoverCache {
   private dirty = false;
   private readonly file?: string;
   private readonly ttlMs: number;
+  private readonly rules: string;
 
-  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS) {
+  /** `rules`: the code the removals failed under. Other code tries them all again: it may be the fix (w11194). */
+  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS, rules = REMOVED_BY) {
     this.file = file;
     this.ttlMs = ttlMs;
+    this.rules = rules;
   }
 
   private load(): void {
@@ -1505,14 +1527,19 @@ export class FailedLeftoverCache {
     this.loaded = true;
     if (!this.file) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown }>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown; rules?: unknown }>;
       if (!raw || typeof raw !== 'object') return;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
+        if (v && v.rules === this.rules && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
       }
     } catch {
       // missing or unreadable: start fresh
     }
+  }
+
+  /** When a leftover that shouldSkip passes over is tried again. */
+  retryAt(p: string): number {
+    return (this.entries.get(norm(p))?.at ?? 0) + this.ttlMs;
   }
 
   /** `short`: disk space is short, so one that may only have been in use is tried again (w11194). */
@@ -1551,7 +1578,7 @@ export class FailedLeftoverCache {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.entries].map(([k, v]) => [k, { ...v, rules: this.rules }]))));
       fs.renameSync(tmp, this.file);
       this.dirty = false;
     } catch {
@@ -2671,6 +2698,17 @@ async function idlestProject(dirs: string[], rule: CleanupRule): Promise<string[
   return best ? [best.dir] : [];
 }
 
+/** The rules for a temp folder's old entries: one with a locked folder in it may be opened to be judged (CleanupGuard.openWhole). */
+const OLD_TEMP = new Set(['temp-old', 'temp-clones', 'temp-scratch']);
+const said = new Set<string>();
+/** One line for each reason, not one for each pass. */
+const sayOnce = (log: (line: string) => void, key: string, line: string) => {
+  if (said.has(key)) return;
+  if (said.size > 5000) said.clear();
+  said.add(key);
+  log(line);
+};
+
 /**
  * What a pass would remove now. Reads only, so it can be shown before anything goes. `low`: free space is
  * below the soft threshold, so the 'low' rules count too.
@@ -2766,7 +2804,11 @@ export async function planCleanup(opts: {
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
         // One whose worker's folder may not go (leftoverOf) is planned too: the run puts it back.
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical))) {
+        if (neverDelete(p, guard)) continue;
+        if (await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical)) {
+          const at = opts.failedLeftovers!.retryAt(p);
+          if (opts.log) sayOnce(opts.log, `${p} ${at}`, `clean-up: the half removed folder ${p} stays for now: its removal failed and nothing in it changed since; tried again after ${new Date(at).toISOString()} (w11194)`);
+        } else {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
@@ -2777,7 +2819,13 @@ export async function planCleanup(opts: {
       if (neverDelete(p, guard)) continue;
       if (fs.existsSync(path.join(p, 'Editor', 'Unity.exe')) || fs.existsSync(path.join(p, 'Unity.app'))) continue;
       if (rule.overBytes !== undefined && togetherBytes === undefined && (await sizeOf(p)) <= rule.overBytes) continue;
-      if (await touchedSince(p, cutoff)) continue;
+      let touched = await touchedWhy(p, cutoff);
+      // w11194: one locked folder kept the whole entry for good, with no word (LothDesktop's tmp/p5, for three weeks).
+      if (touched === 'unreadable' && OLD_TEMP.has(rule.id)) {
+        if (await guard.openWhole?.(p)) touched = await touchedWhy(p, cutoff);
+        if (touched === 'unreadable' && opts.log) sayOnce(opts.log, `${p} unreadable`, `clean-up: kept ${p}: a folder in it could not be read, so its age is unknown (w11194)`);
+      }
+      if (touched) continue;
       if (rule.repos !== 'any') {
         const { repos, unread } = await reposUnder(p);
         if (unread) {
@@ -2866,6 +2914,12 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       out.failed.push({ path: it.path, why: `refused: ${no}${await putBack()}` });
       return;
     }
+    // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
+    if (was && packUnchecked(it.path)) {
+      const back = await putBackInto(was, it.path);
+      out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
+      return;
+    }
     // w11194: such a folder goes unchecked, so nothing is taken on trust when nobody can be asked whether its worker is back.
     if (it.saidDone && !busyNow) {
       out.failed.push({ path: it.path, why: 'kept: it cannot be asked whether its worker is back' });
@@ -2945,18 +2999,27 @@ const PUT_BACK_MS = 300;
 /**
  * w11194: `doomed` back under its name `p`. When its worker's start made that folder again, each entry goes back to its old place,
  * where the worker and the clones that borrow from it look for it; one whose place is taken goes into `before-clean-up-<n>` beside
- * it. What was done, or undefined when something is still under the renamed copy's name.
+ * it. What was done, or undefined when something is still under the renamed copy's name; PACK_MARK then stays with it, for nothing else
+ * keeps that copy from its delete.
  */
-async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
+export async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
   const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
   const move = (from: string, to: string) => fs.promises.rename(from, to).then(() => true, () => false);
   await fs.promises.rmdir(p).catch(() => {});
-  if (!(await there(p))) return (await move(doomed, p)) ? 'put back after its rename' : undefined;
-  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (!(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  const unmark = (dir: string) => fs.promises.rm(path.join(dir, PACK_MARK), { force: true }).catch(() => {});
+  if (!(await there(p))) {
+    if (!(await move(doomed, p))) return undefined;
+    await unmark(p);
+    return 'put back after its rename';
+  }
+  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (n !== PACK_MARK && !(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  if ((await fs.promises.readdir(doomed).catch(() => [''])).every((n) => n === PACK_MARK)) await unmark(doomed);
   await fs.promises.rmdir(doomed).catch(() => {});
   if (!(await there(doomed))) return 'its folder was made again, and what was in it is put back there';
   const into = path.join(p, `before-clean-up-${Date.now()}`);
-  return (await move(doomed, into)) ? `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken` : undefined;
+  if (!(await move(doomed, into))) return undefined;
+  await unmark(into);
+  return `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken`;
 }
 
 /**

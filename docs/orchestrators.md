@@ -2891,8 +2891,8 @@ after only its hardware read, closed the request while the placement work it was
 records that worker's part (`WorkItem.done`: session id, when, the report's first line), and the request closes only
 once no other worker is still on it (`stillOn`, `server/orchestrators.ts`): every worker linked to it has said DONE,
 ended (stopped, errored or gone), or moved on to newer work (it no longer serves the request, `servedBy`). Until then
-the worker is told its part is recorded and who is still on it, and the log says so, once per change of who that is
-(`done[<session>].told`, w2041): each notice resumed w1976's host leg f09cb847, whose answer said DONE again and drew the
+the log says who is still on it, once per change of who that is (`done[<session>].told`, w2041), and the worker is not told: the turn
+such a notice started, an "understood" with no DONE, took back its word that its temp folder may go (w11194), and before that each notice resumed w1976's host leg f09cb847, whose answer said DONE again and drew the
 same notice, about 8 rounds at 12:50Z on 2026-10-24. A DONE again while the same workers are on it is recorded and not
 answered. When the last worker still on it
 ends without a DONE (`workerEnded`, called as its process stops), the request closes on the latest DONE's report, unless
