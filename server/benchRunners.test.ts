@@ -27,7 +27,7 @@ const NOW = Date.parse('2026-11-04T15:35:00Z');
 /** A listener that finished its last job long before the turn and has listened since. */
 const IDLE_LOG = '[2026-11-04 14:00:00Z INFO Terminal] WRITE LINE: 2026-11-04 14:00:00Z: Job check completed with result: Succeeded\n';
 
-function harness(o: { flag?: (ticket: string, mark: CiStartedMark) => string | void; platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean; freshProcs?: () => Promise<Proc[]>; hook?: (root: string) => string | undefined; signalErr?: (pid: number, sig: string) => string | undefined } = {}) {
+function harness(o: { flag?: (ticket: string, mark: CiStartedMark) => string | void; platform?: NodeJS.Platform; state?: RunnersState; opsRunner?: (root: string) => boolean; freshProcs?: () => Promise<Proc[]>; hook?: (root: string) => string | undefined | Promise<string | undefined>; signalErr?: (pid: number, sig: string) => string | undefined } = {}) {
   const s = {
     holder: undefined as { ticket: string; ownerPid?: number } | undefined,
     procs: [...LISTENERS, ...JOB, LEFTOVER, ...OTHER] as Proc[],
@@ -625,4 +625,16 @@ test('w9960: writeCiStarted appends one JSON line in an existing ticket folder o
   assert.equal(writeCiStarted(root, 't00000647', { ...mark, pid: 1 }), undefined);
   const lines = fs.readFileSync(path.join(dir, CI_STARTED_FILE), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(lines.map((l) => l.pid), [3652590, 1]);
+});
+
+test('w10397: a hook read that never answers holds up no pause', async () => {
+  const run = async (hook?: () => Promise<string | undefined>) => {
+    const { s, r } = harness({ hook });
+    s.holder = { ticket: 't1' };
+    await r.tick();
+    return s.signals;
+  };
+  const without = await run();
+  assert.ok(without.some((x) => x.startsWith('SIGSTOP')));
+  assert.deepEqual(await run(() => new Promise(() => undefined)), without);
 });

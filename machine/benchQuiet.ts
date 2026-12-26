@@ -46,6 +46,7 @@ import { runnerCensus } from './benchRunners.ts';
 import type { ProcEnv } from './leftovers.ts';
 import type { QuietResult, QuietSignal } from './quietSignal.ts';
 import type { Proc } from './unity.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { throttleProcs, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 
 export type BenchQuietMode = 'off' | 'warn' | 'enforce';
@@ -350,6 +351,8 @@ export interface QuietOrphans {
   /** False when it could not be written. */
   put(q: QuietPaused): boolean;
   list(): QuietPaused[];
+  /** list(), read off the event loop (w10397: it held LothDesktop's daemon for 11.7 s); release() uses list(). */
+  listSoon?(): Promise<QuietPaused[]>;
   remove(q: QuietPaused): void;
 }
 
@@ -387,6 +390,7 @@ export function fileQuietOrphans(root: string, log: (t: string) => void = () => 
       }
       return out;
     },
+    listSoon: () => startCheck('notes', 'quietOrphansOf', root),
     remove(q) {
       try {
         fs.unlinkSync(fileOf(q));
@@ -396,6 +400,9 @@ export function fileQuietOrphans(root: string, log: (t: string) => void = () => 
     },
   };
 }
+
+/** The orphans on disk, for the thread (server/startChecksThread.ts). */
+export const quietOrphansOf = (root: string): QuietPaused[] => fileQuietOrphans(root).list();
 
 /** Resolves once `released` does, or after capMs: a daemon that cannot resume leaves the rest in quiet.json. */
 export function quietResumedOrCap(released: Promise<void>, capMs = 60_000): Promise<void> {
@@ -830,6 +837,17 @@ export class BenchQuiet {
     }
   }
 
+  /** The keys resumed while a read of quiet.orphans is under way: that read may still name them. */
+  private orphansGone = new Set<string>();
+  private async orphansOnDisk(): Promise<QuietPaused[]> {
+    const o = this.d.orphans;
+    // a stopping daemon has only the exit wait: it reads them itself, never behind another step on the thread
+    if (!o?.listSoon || this.stopped) return o?.list() ?? [];
+    this.orphansGone.clear();
+    const list = await o.listSoon().catch(() => []); // read again next tick
+    return list.filter((q) => !this.orphansGone.has(keyOf(q)));
+  }
+
   /**
    * w8129 finding I: resume what was suspended after its daemon lost the lock; what fails is tried again next tick.
    * w8140 finding K: each is written to quiet.orphans first, and leaves it only on a confirmed resume, so a daemon that exits
@@ -849,7 +867,7 @@ export class BenchQuiet {
     } else {
       this.unwritten.clear();
     }
-    for (const q of this.d.orphans?.list() ?? []) if (!this.orphans.has(keyOf(q))) this.orphans.set(keyOf(q), q);
+    for (const q of await this.orphansOnDisk()) if (!this.orphans.has(keyOf(q))) this.orphans.set(keyOf(q), q);
     if (!this.orphans.size) return;
     const list = [...this.orphans.values()];
     const res = await this.signal(list, true);
@@ -860,6 +878,7 @@ export class BenchQuiet {
         this.orphans.delete(keyOf(q));
         this.unwritten.delete(keyOf(q));
         this.d.orphans?.remove(q);
+        this.orphansGone.add(keyOf(q));
         if (r.status === 'done') back.push(q);
       }
     }

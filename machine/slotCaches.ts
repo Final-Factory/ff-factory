@@ -222,6 +222,24 @@ export function slotCacheNames(root: string): string[] | undefined {
   return look === "link" ? undefined : look === "none" ? [] : fs.readdirSync(top).sort();
 }
 
+/**
+ * What pruneGone and pruneDead ask of cache/slots, in one step on a thread (w10397): on LothDesktop (2026-12-25) the realpaths and
+ * the two-level walks of one pass held the daemon for 62.9 s. `plain`: a folder, and no link.
+ */
+export function slotFoldersLook(root: string): { look: "none" | "link" | "plain"; entries: { name: string; plain: boolean }[] } {
+  const top = slotCachesRoot(root);
+  const look = plainFolderLook(top, root);
+  if (look !== "plain") return { look, entries: [] };
+  return { look, entries: fs.readdirSync(top, { withFileTypes: true }).map((e) => ({ name: e.name, plain: e.isDirectory() && !isLink(path.join(top, e.name)) })) };
+}
+
+/** The entries of a seed that a merge rule names, each with its bytes and mtime; undefined when it is missing or no plain folder. */
+export function seedEntriesLook(seedRoot: string, dir: string, rule: MergeRule): { rel: string; dir: boolean; bytes: number; mtime: number }[] | undefined {
+  const seed = path.join(seedRoot, dir);
+  if (!fs.existsSync(seed) || !plainDirAt(seed, seedRoot, dir)) return undefined;
+  return mergeEntries(seed, rule, Number.MAX_SAFE_INTEGER, 0).map((e) => ({ ...e, ...entrySize(path.join(seed, e.rel)) }));
+}
+
 export const hasSlotMarker = (dir: string): boolean => !!readMarker(dir);
 
 export function readMarker(dir: string): SlotMarker | undefined {
@@ -1240,8 +1258,8 @@ export class SlotCaches {
     for (const t of this.seeds()) {
       if (!t.merge || !t.bound || t.bound === "uv") continue;
       const seed = path.join(seedRoot, t.dir);
-      if (!fs.existsSync(seed) || !plainDirAt(seed, seedRoot, t.dir)) continue;
-      const entries = mergeEntries(seed, t.merge, Number.MAX_SAFE_INTEGER, 0).map((e) => ({ ...e, ...entrySize(path.join(seed, e.rel)) }));
+      const entries = await startCheck("sweep", "seedEntriesLook", seedRoot, t.dir, t.merge);
+      if (!entries) continue;
       let total = entries.reduce((a, e) => a + e.bytes, 0);
       if (total <= cap) continue;
       if (t.bound === "warn") {
@@ -1446,8 +1464,9 @@ export class SlotCaches {
     if (known.size === 0) return undefined;
     const root = this.d.root;
     const slots = slotCachesRoot(root);
-    if (!fs.existsSync(slots)) return undefined;
-    if (!plainDirAt(slots, root, path.relative(root, slots))) {
+    const seen = await startCheck("sweep", "slotFoldersLook", root).catch(() => undefined);
+    if (!seen || seen.look === "none") return undefined;
+    if (seen.look === "link") {
       const l = `slot caches: ${slots} is a link or junction, or lies below one; gone sandboxes' folders are left alone (w8088)`;
       if ((this.goneRetryAt.get("") ?? -Infinity) <= this.now()) {
         this.goneRetryAt.set("", this.now() + RETRY_MS);
@@ -1460,25 +1479,22 @@ export class SlotCaches {
     const over = () => this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS);
     const removed: string[] = [];
     const failed: string[] = [];
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(slots, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
     let waiting = 0;
-    for (const e of entries) {
+    for (const e of seen.entries) {
       const id = e.name;
       if (!okSandboxId(id) || id.startsWith(".") || lower.has(id.toLowerCase())) continue;
       if ((this.goneRetryAt.get(id) ?? -Infinity) > this.now()) continue;
       if (over()) break;
       const dir = path.join(slots, id);
-      if (isLink(dir) || !e.isDirectory()) continue;
+      if (!e.plain) continue;
       if (this.stillThere(id) || this.pruningUv(id)) continue;
-      if (this.now() - lastTouched(dir) < (this.d.goneMs ?? GONE_MS)) {
+      // Infinity for a link, so one put there since the list was read waits too
+      if (this.now() - (await startCheck("sweep", "lastTouched", dir)) < (this.d.goneMs ?? GONE_MS)) {
         waiting++;
         continue;
       }
+      // w10397: asked again after that look, with no await between here and removeAway's rename
+      if (this.stillThere(id) || this.pruningUv(id)) continue;
       // review w8126 2: renamed away at once after the checks above, so a sandbox of this id made later gets a folder of
       // its own (ensure, pass) and never this one; the merge-back reads the renamed folder.
       const r = await this.removeAway(id, dir);
@@ -1488,12 +1504,12 @@ export class SlotCaches {
     // A remove the daemon did not finish (it stopped, the remove failed or ran out of time): the folder is no sandbox's any
     // more. After the gone sandboxes, and each one that fails waits RETRY_MS and is named (review w8184 1): one leftover
     // whose remove always runs out of time would otherwise spend every tick's budget first and stop the rest, unlogged.
-    for (const e of entries) {
+    for (const e of seen.entries) {
       if (!e.name.startsWith(GONE_PREFIX)) continue;
       if ((this.goneRetryAt.get(e.name) ?? -Infinity) > this.now()) continue;
       if (over()) break;
       const p = path.join(slots, e.name);
-      if (isLink(p) || !e.isDirectory()) continue;
+      if (!e.plain || (await startCheck("sweep", "isLink", p))) continue;
       try {
         await this.d.removeTree(p);
         if (fs.existsSync(p)) throw new Error(`still there after removing it`);
@@ -1577,26 +1593,24 @@ export class SlotCaches {
    */
   async pruneDead(all: { id: string; idle: boolean }[]): Promise<string | undefined> {
     const mode = this.d.deadMode ?? "off";
-    this.deadIds = [];
-    if (mode === "off" || all.length === 0) return undefined;
+    if (mode === "off" || all.length === 0) {
+      this.deadIds = [];
+      return undefined;
+    }
     const root = this.d.root;
     const slots = slotCachesRoot(root);
-    if (!fs.existsSync(slots) || !plainDirAt(slots, root, path.relative(root, slots))) return undefined;
+    const seen = await startCheck("sweep", "slotFoldersLook", root).catch(() => undefined);
+    if (seen?.look !== "plain") this.deadIds = [];
+    if (seen?.look !== "plain") return undefined;
     const listed = new Map(all.map((s) => [s.id.toLowerCase(), s]));
     const deadMs = this.d.deadMs ?? DEAD_MS;
     const goneMs = this.d.goneMs ?? GONE_MS;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(slots, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
     const found: { id: string; dir: string; touched: number; why: string }[] = [];
-    for (const e of entries) {
+    for (const e of seen.entries) {
       const id = e.name;
       if (!okSandboxId(id) || id.startsWith(".")) continue;
       const dir = path.join(slots, id);
-      if (isLink(dir) || !e.isDirectory()) continue;
+      if (!e.plain) continue;
       // review w8594 6: light folders only, listed or not; a game sandbox's (slotN) cache is never this rule's
       if (!LIGHT_SANDBOX.test(id)) continue;
       const s = listed.get(id.toLowerCase());
@@ -1609,7 +1623,7 @@ export class SlotCaches {
         why = "the pool no longer lists its light folder";
       }
       if (this.busyWith(id)) continue;
-      const touched = lastTouched(dir);
+      const touched = await startCheck("sweep", "lastTouched", dir);
       const age = this.now() - touched;
       if (age < deadMs || (!s && age >= goneMs)) continue;
       found.push({ id, dir, touched, why });
@@ -1662,7 +1676,9 @@ export class SlotCaches {
       if (this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
       // checked again right before the rename: a worker may have started there since the list was read, or (review 1 of the
       // second look) a light folder of that id was made again meanwhile (the portal reuses the first free id)
-      if (this.busyWith(f.id) || lastTouched(f.dir) !== f.touched || (!listed.has(f.id.toLowerCase()) && this.stillThere(f.id))) continue;
+      // w10397: the folder is looked at off the loop first; no await between the other checks and removeAway's rename
+      if ((await startCheck("sweep", "lastTouched", f.dir)) !== f.touched) continue;
+      if (this.busyWith(f.id) || (!listed.has(f.id.toLowerCase()) && this.stillThere(f.id))) continue;
       const r = await this.removeAway(f.id, f.dir);
       if ("removed" in r) removed.push(`${r.removed} (untouched ${hours(f.touched)}, ${f.why})`);
       else failed.push(r.failed);
@@ -1692,13 +1708,15 @@ export class SlotCaches {
       if (start === undefined || start >= o.floorBytes) return undefined;
       const root = this.d.root;
       const slots = slotCachesRoot(root);
-      if (!fs.existsSync(slots) || !plainDirAt(slots, root, path.relative(root, slots))) return undefined;
+      if ((await startCheck("sweep", "plainFolderLook", slots, root)) !== "plain") return undefined;
       if ((this.d.blockClone ?? sharesBlocks)(slots)) return undefined;
-      const found = ((await this.readSandboxes()) ?? [])
+      const idle = ((await this.readSandboxes()) ?? [])
         .filter((s) => s.idle && LIGHT_SANDBOX.test(s.id) && !this.busyWith(s.id))
-        .map((s) => ({ id: s.id, dir: slotCacheDir(root, s.id) }))
-        .filter((f) => fs.existsSync(f.dir) && !isLink(f.dir))
-        .map((f) => ({ ...f, touched: lastTouched(f.dir) }))
+        .map((s) => ({ id: s.id, dir: slotCacheDir(root, s.id) }));
+      // Infinity for a link or no folder, which the age below leaves out
+      const touches = await Promise.all(idle.map((f) => startCheck("sweep", "lastTouched", f.dir)));
+      const found = idle
+        .map((f, i) => ({ ...f, touched: touches[i]! }))
         .filter((f) => this.now() - f.touched >= (this.d.deadMs ?? DEAD_MS))
         .sort((a, b) => a.touched - b.touched);
       const gb = (b: number) => `${(b / 2 ** 30).toFixed(1)} GB`;
@@ -1721,8 +1739,9 @@ export class SlotCaches {
       for (const f of found) {
         if (free >= o.floorBytes || this.now() - t0 > (this.d.pruneBudgetMs ?? PRUNE_BUDGET_MS)) break;
         if ((this.goneRetryAt.get(f.id) ?? -Infinity) > this.now()) continue;
+        if ((await startCheck("sweep", "lastTouched", f.dir)) !== f.touched) continue;
         // no await between this look and removeAway's rename: a worker that starts there meanwhile is seen, or finds no folder
-        if (this.busyWith(f.id) || !fs.existsSync(f.dir) || isLink(f.dir) || lastTouched(f.dir) !== f.touched) continue;
+        if (this.busyWith(f.id)) continue;
         const r = await this.removeAway(f.id, f.dir, false);
         await new Promise((res) => setTimeout(res, this.d.settleMs ?? TRIM_SETTLE_MS));
         const now = await o.free();

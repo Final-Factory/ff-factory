@@ -35,10 +35,10 @@ export interface CiRunnerScaleDeps {
   /** The listeners a timed run paused (machine/benchRunners.ts). */
   timedPaused(): Set<number>;
   /** The runner folders installed: each folder of <root>/ffu-runners. */
-  folders(): string[];
+  folders(): string[] | Promise<string[]>;
   /** A folder's GitHub name: its .runner's agentName (or its set-aside one's). */
-  agentName(dir: string): string | undefined;
-  exists(file: string): boolean;
+  agentName(dir: string): string | undefined | Promise<string | undefined>;
+  exists(file: string): boolean | Promise<boolean>;
   /** Start a stopped runner (Windows); absent: none is started here (Linux and macOS units restart by themselves). */
   start?(root: string): Promise<string>;
   /** Why no runner is started now (a hold, a timed run, a machine that runs none and starts its own: w8413), or undefined. */
@@ -121,8 +121,8 @@ export class CiRunnerScale {
     this.offRoots = new Set(this.known.filter((r) => off.has(r.name.toLowerCase())).map((r) => key(r.root)));
   }
 
-  private nameOf(root: string): string {
-    return this.d.agentName(root) ?? path.basename(flat(root));
+  private async nameOf(root: string): Promise<string> {
+    return (await this.d.agentName(root)) ?? path.basename(flat(root));
   }
 
   /** Find the runners, refresh what is scaled off, start what the plan turns on and finds stopped; answers the report. */
@@ -133,8 +133,8 @@ export class CiRunnerScale {
       const census = await this.d.census();
       const roots = new Map<string, string>();
       for (const l of [...census.listeners, ...census.workers]) roots.set(key(l.root), flat(l.root));
-      for (const f of this.d.folders()) if (!roots.has(key(f))) roots.set(key(f), flat(f));
-      this.known = [...roots.values()].map((root) => ({ root, name: this.nameOf(root) })).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+      for (const f of await this.d.folders()) if (!roots.has(key(f))) roots.set(key(f), flat(f));
+      this.known = (await Promise.all([...roots.values()].map(async (root) => ({ root, name: await this.nameOf(root) })))).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
       this.refreshOff();
       const plan = this.kept?.plan;
       const on = new Set((plan?.on ?? []).map((n) => n.toLowerCase()));
@@ -145,7 +145,7 @@ export class CiRunnerScale {
       for (const r of this.known) {
         const l = census.listeners.find((x) => key(x.root) === key(r.root));
         const s = l && gate.suspended.find((p) => p.pid === l.pid);
-        const setAside = !this.d.exists(path.join(r.root, '.runner')) && this.d.exists(path.join(r.root, `.runner${SET_ASIDE}`));
+        const setAside = !(await this.d.exists(path.join(r.root, '.runner'))) && (await this.d.exists(path.join(r.root, `.runner${SET_ASIDE}`)));
         const state: CiRunnerLocal['state'] = l ? (l.busy || census.workers.some((w) => key(w.root) === key(r.root)) ? 'busy' : s || timed.has(l.pid) ? 'suspended' : 'running') : setAside ? 'set-aside' : 'stopped';
         // w11510: a hold and a pause are told apart, and a runner the setting keeps off after a hold let go of it is scaled down
         const stopper = gate.hold && (gate.hold.pause ? 'pause' : 'hold');
@@ -167,9 +167,10 @@ export class CiRunnerScale {
     const now = this.d.now();
     const last = this.started.get(key(r.root));
     if (last !== undefined && now - last < START_EVERY_MS) return;
+    if (!(await this.d.exists(path.join(r.root, '.runner')))) return; // never one whose registration is not in place
+    // asked last, with no await before the start: a hold may have come on during the look above
     const no = this.d.noStart();
     if (no) return;
-    if (!this.d.exists(path.join(r.root, '.runner'))) return; // never one whose registration is not in place
     this.started.set(key(r.root), now);
     try {
       const said = await this.d.start!(r.root);

@@ -91,7 +91,10 @@ background, `lfs` for a sandbox's LFS objects, `tools` for where the pinned tool
 read and write (an agent host's heartbeat, the checkout pin, the bench queue's priorities, the clean-up's marker, turn and log), and `fence` for the Low labelling's link
 checks and for hashing, copying and removing the Low copies (one link check there took 57.6 s, 2026-12-24 18:20Z). The daemon's log is written
 by a thread of its own too (`machine/logThread.ts`; one line held the loop 6.0 s, 2026-12-25 00:01Z; `FF_LOG_THREAD=off` in daemon.json `env` turns it off). A link
-check that could not be made fails the labelling, as a failed `icacls` does. The sweeps of stopped and closed workers' clones
+check that could not be made fails the labelling, as a failed `icacls` does. The looks at `cache/slots` before a slot
+cache is removed (the check right before the rename asks who uses the folder again, with nothing awaited in between), the CI runners'
+folders, names, hook copies and start files, and the bench quiet's list of suspended processes ask there as well (w10397: up to 62.9 s
+on LothDesktop, 2026-12-25). The sweeps of stopped and closed workers' clones
 ask there too, and the poll of an agent's output asks its file's size without waiting. Starting an agent host writes its
 folder and initial files (`place.json`, `creds.sha`, `lockenv.sha`, `daemon.offset`, `daemon.key`, `in.jsonl`, and on Linux
 its scope and caps warning) on the spawn thread right before spawning the host (w11342; one write in `agentHost.start()` held

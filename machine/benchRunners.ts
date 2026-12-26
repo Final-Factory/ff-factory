@@ -224,7 +224,7 @@ export interface BenchRunnersDeps {
    */
   freshProcs?(): Promise<Proc[]>;
   /** w6837: the runner's ci-park hook copy of bench_queue.py (<root>/bench-hook/bench_queue.py), undefined when absent. */
-  hook?(root: string): string | undefined;
+  hook?(root: string): string | undefined | Promise<string | undefined>;
   /** Send a signal (on Windows SIGSTOP and SIGCONT suspend and resume); answers why it could not be sent, nothing when sent. */
   signal(pid: number, sig: 'SIGSTOP' | 'SIGCONT' | 'SIGTERM'): string | void | Promise<string | void>;
   /** The tail of a runner's listener log (readListenerLog), undefined when it cannot be read. */
@@ -308,6 +308,23 @@ export class BenchRunners {
     this.d.write(this.st);
   }
 
+  /** Say once a ticket that a runner has no ci-park hook, or one too old to park a job (warn-only). */
+  private async warnHook(root: string, ticket: string): Promise<void> {
+    let text: string | undefined;
+    try {
+      text = await this.d.hook?.(root);
+    } catch {
+      return;
+    }
+    if (text === undefined) {
+      // w6840 (LothDesktop, 2026-11-29): a runner busy when the ticket opened is never paused; with no hook it took
+      // the next queued job 1 s after its own ended, inside the hold. Only the hook parks a job that starts then.
+      this.d.log(`bench runners: warn: runner ${root} has no ci-park hook (${HOOK_COPY} and ACTIONS_RUNNER_HOOK_JOB_STARTED in its .env): a job it takes during ${ticket} (one starting as a busy runner's job ends) is not parked: the daemon's ci hook install gives it one under daemon.json ciHookInstall enforce (w7315), else install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+    } else if (staleHook(text)) {
+      this.d.log(`bench runners: warn: runner ${root}'s ci-park hook copy (${HOOK_COPY}) predates the moved bench queue (w5545) and parks no job during ${ticket}: reinstall it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
+    }
+  }
+
   private async step() {
     const h = this.d.holder();
     if (!h) {
@@ -378,19 +395,8 @@ export class BenchRunners {
       for (const l of c.listeners) {
         if (this.hookSaid.has(l.root) || this.d.opsRunner?.(l.root)) continue;
         this.hookSaid.add(l.root);
-        let text: string | undefined;
-        try {
-          text = this.d.hook(l.root);
-        } catch {
-          continue;
-        }
-        if (text === undefined) {
-          // w6840 (LothDesktop, 2026-11-29): a runner busy when the ticket opened is never paused; with no hook it took
-          // the next queued job 1 s after its own ended, inside the hold. Only the hook parks a job that starts then.
-          this.d.log(`bench runners: warn: runner ${l.root} has no ci-park hook (${HOOK_COPY} and ACTIONS_RUNNER_HOOK_JOB_STARTED in its .env): a job it takes during ${h.ticket} (one starting as a busy runner's job ends) is not parked: the daemon's ci hook install gives it one under daemon.json ciHookInstall enforce (w7315), else install it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
-        } else if (staleHook(text)) {
-          this.d.log(`bench runners: warn: runner ${l.root}'s ci-park hook copy (${HOOK_COPY}) predates the moved bench queue (w5545) and parks no job during ${h.ticket}: reinstall it with the game repo's scripts/bench/install_ci_runner_hook.sh (w6837)`);
-        }
+        // w10397: not waited for: the read held LothDesktop's daemon for 18.2 s, and the pauses below go by the listing read above
+        void this.warnHook(l.root, h.ticket);
       }
     }
     const live = new Set(c.listeners.map((l) => l.pid));

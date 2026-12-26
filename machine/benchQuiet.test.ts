@@ -1083,7 +1083,8 @@ test('a suspend that lands after another daemon took the lock is resumed, by it 
       const oldLines: string[] = [];
       const old = daemon('old', oldLines);
       void old.tick();
-      await new Promise((r) => setTimeout(r, 20));
+      // the orphans are read on a thread first (w10397)
+      for (let i = 0; i < 1_000 && file?.paused.length !== 8; i++) await new Promise((r) => setTimeout(r, 10));
       assert.equal(file?.paused.length, 8, 'listed before the suspend');
       // the lock goes stale and the new daemon takes it; the turn has ended: it resumes what quiet.json lists and drops it
       lockOwner = 'new';

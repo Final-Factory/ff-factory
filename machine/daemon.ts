@@ -215,7 +215,7 @@ import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemo
 import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, nightlyQuietHolder, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
-import { BenchRunners, isOpsRunner, readActiveHook, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
+import { BenchRunners, isOpsRunner, readListenerLog, readRunnersFile, runnerCensus, runningCensus, runningJobs, sendSignal, writeCiStarted, writeRunnersFile } from './benchRunners.ts';
 import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
@@ -226,7 +226,7 @@ import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
-import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode, startupEntryText } from './runnerStart.ts';
+import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
 import { type HealMark, runnerEnvHealLine, runnerHealMode, runnerListenerHealLine } from './runnerHeal.ts';
 import {
   RunnerListenerHeal,
@@ -277,7 +277,7 @@ import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type Gh
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
-import { CiRunnerScale, readPlanFile, runnerAgentName, runnerFolders, writePlanFile } from './ciRunnerScale.ts';
+import { CiRunnerScale, readPlanFile, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
@@ -2142,7 +2142,7 @@ export class Daemon {
       // w6837: the check right after a pause reads an uncached listing (pd.procs() is cached up to 5 s); a listener it shows busy is continued (w6846)
       freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       // w6837: a stale ci-park hook copy is warned about once a ticket (warn-only)
-      hook: (root) => (machineReal ? readActiveHook(root) : undefined),
+      hook: (root) => (machineReal ? startCheck('notes', 'readActiveHook', root) : undefined),
       // w3454: Windows has no SIGSTOP: a listener is suspended and resumed there (NtSuspendProcess), as the load gate does
       signal: (pid, sig) => (!machineReal ? 'not a real daemon' : process.platform === 'win32' && sig !== 'SIGTERM' ? winSuspend(pid, sig === 'SIGCONT') : sendSignal(pid, sig)),
       diag: (root) => (machineReal ? readListenerLog(root) : undefined),
@@ -2226,9 +2226,9 @@ export class Daemon {
         census: async () => runnerCensus(await pd.procs()),
         gate: () => ({ suspended: this.loadGate.state().suspended, hold: this.loadGate.hold() }),
         timedPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
-        folders: () => runnerFolders(root),
-        agentName: (dir) => runnerAgentName(dir),
-        exists: (file) => fs.existsSync(file),
+        folders: () => startCheck('notes', 'runnerFolders', root),
+        agentName: (dir) => startCheck('notes', 'runnerAgentName', dir),
+        exists: (file) => startCheck('notes', 'exists', file),
         ...(winStart ? { start: winStart } : {}),
         noStart: () => {
           const noCi = noCiRunnersWhy(cfg.id);
@@ -2695,10 +2695,7 @@ export class Daemon {
         if (process.platform === 'win32') {
           const dir = await startupFolder();
           if (!dir) return undefined;
-          return startupEntryText(r.root, dir, {
-            list: (d) => (fs.existsSync(d) ? fs.readdirSync(d) : []),
-            read: (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined),
-          });
+          return startCheck('notes', 'startupEntryOf', r.root, dir);
         }
         return r.unitFile && fs.existsSync(r.unitFile) ? { file: r.unitFile, text: fs.readFileSync(r.unitFile, 'utf8') } : undefined;
       },
@@ -2719,7 +2716,7 @@ export class Daemon {
               ),
           }
         : {}),
-      io: fsStartIo,
+      io: { ...fsStartIo, readIn: (...a) => startCheck('notes', 'readStartIn', ...a) },
       log: (line) => log(line),
       mode: () => {
         // w8413: a machine that runs no CI runner writes no runner logon entry
