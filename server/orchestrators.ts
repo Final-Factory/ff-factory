@@ -1330,7 +1330,7 @@ export class Orchestrators {
       for (const chat of this.chatsOf(p.userId)) this.closeAsks(chat.info.id, (a) => a.request === w.id && asksWhatItAsks(a.ask, r), { outcome: 'closed', answer: why });
     }
     if (w.needsYou === r) {
-      r.answered = { by, at, ...(w.outcome ? { outcome: w.outcome } : {}) };
+      r.answered = { by, at };
       for (const id of r.also ?? []) {
         const x = this.store.work.get(id);
         if (x?.needsYou?.sharedWith !== w.id || x.needsYou.answered) continue;
@@ -2076,6 +2076,11 @@ It answers what you waited on: "${clip(wait.what, 300)}". Carry on with it.`
 
 It is for your part of the work, not an answer to another worker's question.`;
     if (!this.wakeNow(sid, text, w.id)) return `worker ${sid} could not be resumed: pass it on with message_agent`;
+    // w11569: its question kept behind another's is answered by this.
+    if (wait && w.needsYouMore?.some((r) => r.worker === sid)) {
+      w.needsYouMore = w.needsYouMore.filter((r) => r.worker !== sid);
+      if (!w.needsYouMore.length) w.needsYouMore = undefined;
+    }
     return `sent to worker ${sid}${wait ? ' as the answer to its own wait' : ' as a note'}, which resumes with it (nothing for you to pass on)`;
   }
 
@@ -4400,7 +4405,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (note) {
       what.push(`note: ${note}`);
       // Kept whole for the workers' briefs (w496); the log line is clipped.
-      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), ...(w.humanAsked ? {} : { own: false }), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
+      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
       if (keeps) what.push(`the question stays with ${names(keeps.for!)} (handed by ${keeps.by ?? 'the dispatcher'}): it waits on their answer, nothing to decide meanwhile`);
       // w3161: only the person's own words answer the question (ACTING above). A note outside their turn (their orchestrator's
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
@@ -4467,6 +4472,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
     }
     this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${this.ownWords(chat, note)})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
+    // w11569: with one question answered, the one kept behind it is before its people again.
+    this.promoteCard(w);
     this.store.putWork(w);
     if (forOwner) this.tellOwnersOfAct(w, owner, answering ? `answered the question on it: ${clip(firstLine(note ?? ''), 200)}` : `changed its ${what.join('; ')}`, this.ownWords(chat, note));
     // The others it is for hear that it closed.
@@ -6064,7 +6071,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // w11193: a note that leaves an open question open says so, and what would have answered it: the orchestrator told
     // lothsahn "Your yes is recorded" of one that answered nothing.
     const left = this.asksSomething(w);
-    w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: by.displayName, text: note.slice(0, 2000), ...(own ? {} : { own: false }) }].slice(-20);
+    w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: by.displayName, text: note.slice(0, 2000), own }].slice(-20);
     this.stamp(w, `note by ${by.displayName} (an owner, on ${whose} request)${own ? '' : ' (not in a turn of theirs)'}${left ? ' (its open question is not answered by it)' : ''}: ${note}`);
     if (own) this.takeOver(w, by, `${by.displayName} added a note`);
     this.store.putWork(w);
@@ -10983,10 +10990,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (noRunPair) w.pair = { ...w.pair!, didNotRun: true };
     const said = Object.keys(doneOf(w));
     const parts = said.length > 1 ? ` (its workers ${said.join(', ')} each said DONE)` : '';
-    this.stamp(w, `closed as done${noRunPair ? ' without running (nothing was compared; does not count as a pair-run result, w11350)' : ''}: ${how}${parts}. Its report: ${report}`);
+    // w11569: a question still open goes with the request, and the log and its people read that it did.
+    const unanswered = [...(w.needsYou && !w.needsYou.answered && !w.needsYou.sharedWith ? [w.needsYou] : []), ...(w.needsYouMore ?? [])];
+    const closedWith = unanswered.length ? ` It closed with ${unanswered.length === 1 ? 'a question' : `${unanswered.length} questions`} nobody answered: ${unanswered.map((r) => `"${clip(r.question.replace(/\s+/g, ' '), 160)}" (for ${r.who.join(', ')})`).join('; ')}.` : '';
+    this.stamp(w, `closed as done${noRunPair ? ' without running (nothing was compared; does not count as a pair-run result, w11350)' : ''}: ${how}${parts}.${closedWith} Its report: ${report}`);
     this.store.putWork(w);
     const audience = [...w.requesters, ...also.filter((r) => !isFor(w, r.userId))];
-    this.toPeople(audience, `[ledger] ${w.id} "${clip(w.title, 100)}" (${names(w.requesters)}'s) closed as done: ${how}. Its report: "${clip(report, 200)}"`);
+    this.toPeople(audience, `[ledger] ${w.id} "${clip(w.title, 100)}" (${names(w.requesters)}'s) closed as done: ${how}.${closedWith} Its report: "${clip(report, 200)}"`);
     this.designClosed(w);
     if (w.pair) this.pairFinished(w);
   }

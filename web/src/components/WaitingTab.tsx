@@ -1,4 +1,5 @@
 import { at } from '../base';
+import { notReviewedWhy } from '../../../shared/cardReview';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { Ask } from '../../../shared/ask';
 import { answerMessage, answersText, cardMedia, cardParts, ownerAnswerMessage, cardQuestions, legacySteps, namesForPaths, partCardId, partTestId, plainQuestion, type CardPart } from '../../../shared/questionCard';
@@ -483,7 +484,16 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
       {...(answerable ? { onAnswer } : {})}
       {...(done ? { done } : {})}
       look={look}
-      extra={permissions}
+      extra={
+        <>
+          {notReviewedWhy(w) && (
+            <p className="small dim" data-testid={`wait-not-reviewed-${w.id}`}>
+              Not reviewed by the project's orchestrator first: {notReviewedWhy(w)}.
+            </p>
+          )}
+          {permissions}
+        </>
+      }
       details={details}
       summary={summary}
       holds={!!holds}

@@ -64,6 +64,14 @@ export function cardHeld(w: Carded): boolean {
 export const standingCard = (w: Pick<WorkItem, 'needsYou'>): WorkNeedsYou | undefined =>
   w.needsYou?.standing && !w.needsYou.answered && !w.needsYou.sharedWith && !w.needsYou.held ? w.needsYou : undefined;
 
+/** Why the card a request shows came to its person without the review, for the card to say; undefined when it was reviewed. */
+export function notReviewedWhy(w: Carded): string | undefined {
+  if (w.needsYou && !w.needsYou.answered) return w.needsYou.notReviewed;
+  const r = w.cardReview;
+  const key = w.approval?.state === 'pending' ? approvalKey(w) : w.flag ? flagKey(w.flag) : undefined;
+  return r?.mode === 'on' && r.state === 'timed-out' && r.key === key ? r.reason : undefined;
+}
+
 export interface AnsweredForYou {
   w: Pick<WorkItem, 'id' | 'title'>;
   r: WorkCardReview;

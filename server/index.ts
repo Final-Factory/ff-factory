@@ -3188,6 +3188,16 @@ route('POST', '/api/work/(w[0-9]+)/handups/file', async (req, [id]) => {
     throw new HttpError(400, (e as Error).message);
   }
 });
+// w11569: a person takes back what the project's orchestrator answered or closed for them ("Answered for you").
+route('POST', '/api/work/(w[0-9]+)/card-review/undo', async (req, [id]) => {
+  const b = await readJson<{ at?: string }>(req);
+  if (typeof b.at !== 'string' || !b.at) throw new HttpError(400, 'at: which one (its doneAt)');
+  try {
+    return { id, text: agents.orchestrators.undoCardReview(id, requesterOf(req), b.at) };
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
+});
 route('POST', '/api/work/(w[0-9]+)/handups/drop', async (req, [id]) => {
   const b = await readJson<{ note?: string }>(req);
   try {
