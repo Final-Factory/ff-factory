@@ -138,7 +138,7 @@ import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
-import { PINNED_TOOLS, type MachineBaseline } from '../shared/machineBaseline.ts';
+import { PINNED_TOOLS, PROJECT_TOOLS_FLAG, PROJECT_TOOLS_READY, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -197,8 +197,8 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { keepSetAsides } from './ffuSlotPlaces.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -314,7 +314,9 @@ import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
-import { ChildDaemons, readChildFence } from './childDaemons.ts';
+import { ChildDaemons } from './childDaemons.ts';
+import { readChildFence } from './childFence.ts';
+import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
 import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
 import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
@@ -2044,6 +2046,23 @@ export class Daemon {
     } catch (e) {
       log(`ffu slots: could not keep the slots set aside on file: ${(e as Error).message}`);
     }
+    this.writeSleepers(this.cfg.root, this.ownersOwn);
+  }
+
+  /** w10397: its portal's workers asleep in the slot line, on file too (machine/ffuSlotPlaces.ts SLEEPERS_DIR), only while it is linked: a word it last heard before that ages. */
+  private writeSleepers(root: string, owners: Record<string, SessionOwner>): void {
+    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
+    try {
+      let st: FfuSlotState | undefined;
+      const served = (session: string, since: number) => {
+        st ??= readSlotState(root);
+        const after = (iso?: string) => (Date.parse(iso ?? '') || 0) >= since;
+        return st.slots.some((s) => s.holder === session && after(s.takenAt)) || !!st.released?.some((r) => r.session === session && after(r.at));
+      };
+      keepSleepers(slotsBase(root), this.cfg.project ?? 'hub', owners, Date.now(), { rank: (id) => sessionPriority({ owners } as CleanupFacts, id), served });
+    } catch (e) {
+      log(`ffu slots: could not keep the sleeping workers' places on file: ${(e as Error).message}`);
+    }
   }
 
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
@@ -2925,7 +2944,8 @@ export class Daemon {
       }
       const env = (name: string) => compileEnv().find(([k]) => k === name)?.[1] || undefined;
       // w8105: FF_SCCACHE (the tools/ copy) only says the cache is on; the program run is the daemon's own, fenced
-      const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line));
+      // w11595: a project's daemon has no copy and needs none: the main install's breaker watches every slot of the shared root
+      const own = daemonOwnSccache(appDirOfConfig(cfg), (line) => log(line), undefined, cfg.parentAdmission ? () => `compile cache breaker: not run by a project's daemon; the main install's daemon watches the slots' servers here (w11595)` : undefined);
       let breakerFence: PlayerFence | undefined;
       // w8242: `portOf` is the registry's port() for the breaker (which asks only with the cache on) and its peek() for a pause,
       // which runs whether or not the cache is on and must never give a slot a port as a side effect
@@ -3437,7 +3457,6 @@ export class Daemon {
       // w6217: the env of orphaned trees (a tool whose shell exited) names the session that started it
       envOf: real ? (pids) => readEnvs('win32', pids, { ci: true }) : undefined,
       root: cfg.root,
-      sandboxRoot: () => this.sandboxRoot(),
       self: process.pid,
       mode: cfg.winCiFirst,
       held: () => !!(this.timedHolderHere() ?? this.personHolder()),
@@ -5624,6 +5643,7 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
     // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
     this.timers.push(setInterval(this.timerFn('resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
+    if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('recheckProjectTools', () => void this.recheckProjectTools()), 5 * 60_000));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -6488,7 +6508,8 @@ export class Daemon {
     this.baselineRereading = true;
     try {
       await this.lookAtPinnedTools();
-      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
+      this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -6739,7 +6760,8 @@ export class Daemon {
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
       const probing = this.lookAtPinnedTools()
-        .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .then(() => probeBaseline({ run, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .then((b) => this.addProjectTools(b))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
@@ -7302,7 +7324,7 @@ export class Daemon {
     // w7462: and the pinned claude's folder (pinnedClaudeDir), so a plain `claude` in their shells (plugin scripts, `claude
     // -p`) is the one they run, not the profile's self-updating copy that PATH's npm or ~/.local/bin folder holds. With none,
     // or a folder that holds anything else, PATH stays as it was and the daemon's log says why (warn-only: nothing removed).
-    const first = [this.slotBin, agentNodePathDir(this.cfg.root) ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), shellcheckExe && path.dirname(shellcheckExe), gitleaksExe && path.dirname(gitleaksExe), this.agentPythonDir(), rustBin, this.pinnedClaudeDir()].filter((d): d is string => !!d);
+    const first = [this.slotBin, this.agentNodeDir() ?? (posixNode && path.dirname(posixNode)), uvDir, ghExe && path.dirname(ghExe), agyExe && path.dirname(agyExe), shellcheckExe && path.dirname(shellcheckExe), gitleaksExe && path.dirname(gitleaksExe), this.agentPythonDir(), rustBin, this.mainLfsDir(), this.pinnedClaudeDir()].filter((d): d is string => !!d);
     if (first.length) {
       // Windows keeps it as "Path": the same key, or the agent would get two.
       const key = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -8865,7 +8887,8 @@ export class Daemon {
   private pinnedRustWhy = 'not looked for yet';
   private pinnedNodeMemo?: string | null;
   private pinnedNodeMissAt = 0;
-  /** w10802: parent tool locations for light child daemons so pinned tools resolve the machine's single shared cache. */
+  private pinnedNodeWhy = 'not looked for yet';
+  /** The main install's tool locations, for a project's daemon (light w10802, full w11595), which places none of its own; empty for a main daemon. */
   private pinnedToolParents(): { parentRoot?: string; parentAppDir?: string } {
     const parentRoot = this.cfg.parentRoot;
     const parentAppDir = this.cfg.parentAppDir ?? (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined);
@@ -8876,7 +8899,7 @@ export class Daemon {
    * <root>/daemon/node-<version>), which goes first on the agents' PATH and which the drift check reads; undefined (Windows,
    * or none placed yet) keeps the computer's node, as before. A miss is looked at again a minute later (an update restarts the
    * daemon before its tools step places it); one that did not answer in time, 30 minutes later, so a hung node does not hold
-   * the event loop 10 s every minute (w7193). Only where the daemon's configured folder is `<root>/daemon` (pinnedPosixNode).
+   * the event loop 10 s every minute (w7193). Only where the daemon's configured folder is `<root>/daemon`, or a project's daemon's main install (pinnedPosixNode).
    */
   private pinnedNodeDecision(): string | undefined {
     if (process.platform === 'win32') return undefined;
@@ -8884,8 +8907,9 @@ export class Daemon {
       let why = 'not found';
       let hung = false;
       const before = this.pinnedNodeMemo;
-      const found = pinnedPosixNode(this.cfg.root, { appDir: appDirOfConfig(this.cfg), why: (w, t) => ((why = w), (hung = !!t)) });
+      const found = pinnedPosixNode(this.cfg.root, { appDir: appDirOfConfig(this.cfg), parentAppDir: this.pinnedToolParents().parentAppDir, why: (w, t) => ((why = w), (hung = !!t)) });
       this.pinnedNodeMemo = found ?? null;
+      this.pinnedNodeWhy = found ? '' : why;
       // A hung node: the next look is 30 minutes away, not one.
       this.pinnedNodeMissAt = performance.now() + (hung ? 29 * 60_000 : 0);
       if (found) log(`node: the agents' pinned node at ${found} (w7004)`);
@@ -8902,7 +8926,7 @@ export class Daemon {
    * at again a minute later: an update restarts the daemon before its tools step places the python (BEAST, 23:09 then
    * 23:13), and a miss kept for the daemon's life left agents on the PATH's python until the next update (w7004 step 6d).
    */
-  private readonly agentPythonDir = agentPythonLookup((why) => pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why }), {
+  private readonly agentPythonDir = agentPythonLookup((why) => pinnedAgentPython(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why }), {
     log,
     // The Mac and Linux python shim was written from the miss, with the computer's python3: point it at the pinned one,
     // in every folder it was written in (one that fails is logged and the rest still are).
@@ -9017,6 +9041,56 @@ export class Daemon {
     await look<{ rustc: string; cargo: string }>('rust', { due: () => this.pinnedRustDue(), keep: (found, why) => void (this.pinnedRustDue() && this.keepPinnedRust(found, why)) });
   }
 
+  /** The agents' node folder on Windows: the root's, else the main install's for a light project daemon (w11595). */
+  private agentNodeDir(): string | undefined {
+    return agentNodePathDir(this.cfg.root, process.platform, fs.existsSync, this.pinnedToolParents().parentRoot);
+  }
+
+  /** w11595: on Mac and Linux, the main install's git-lfs folder for a project's workers; a main daemon has it on its own PATH (unixTools.ts pinnedLfsDir). */
+  private mainLfsDir(): string | undefined {
+    const main = this.pinnedToolParents().parentAppDir;
+    return main && process.platform !== 'win32' ? stampedLfsDir(main) : undefined;
+  }
+
+  /** w11595: each tool this project's workers are given, from the kept decisions; undefined for a main daemon. */
+  private projectToolLooks(): ProjectToolLooks | undefined {
+    if (!this.cfg.parentAdmission) return undefined;
+    const win = process.platform === 'win32';
+    const looks: ProjectToolLooks = {
+      rust: { found: this.pinnedRustDecision()?.rustc, why: this.pinnedRustWhy },
+      node: win ? { found: this.agentNodeDir(), why: 'no agent node under the worker root' } : { found: this.pinnedNodeDecision(), why: this.pinnedNodeWhy },
+      python: { found: this.agentPythonDir() },
+      uv: { found: this.pinnedUvDecision()?.uv },
+      gh: { found: this.pinnedGhDecision() },
+      agy: { found: this.pinnedAgyDecision() },
+      shellcheck: { found: this.pinnedShellcheckDecision() },
+      gitleaks: { found: this.pinnedGitleaksDecision() },
+    };
+    if (!win) looks['git-lfs'] = { found: this.mainLfsDir() };
+    if (this.cfg.sharedRoot && !this.cfg.compileCache?.off) looks.sccache = { found: this.compileEnv().find(([k]) => k === 'FF_SCCACHE')?.[1], why: 'the compile cache is on and its sccache is not ready under the worker root' };
+    return looks;
+  }
+
+  private projectToolsSaid?: string;
+  /** Puts the project's tools state in the baseline the portal reads, and logs it when it changed (w11595). */
+  private addProjectTools(baseline: MachineBaseline): MachineBaseline {
+    const looks = this.projectToolLooks();
+    if (!looks) return baseline;
+    const flag = projectToolsFlag(looks);
+    baseline.flags[PROJECT_TOOLS_FLAG] = flag;
+    if (flag !== this.projectToolsSaid) log(projectToolsLogLine(looks));
+    this.projectToolsSaid = flag;
+    return baseline;
+  }
+
+  /** While a tool is missing: looked at again, and the baseline sent again once that changed (an update of the main install placed it). */
+  private async recheckProjectTools(): Promise<void> {
+    if (!this.projectToolsSaid || this.projectToolsSaid === PROJECT_TOOLS_READY) return;
+    await this.lookAtPinnedTools();
+    const looks = this.projectToolLooks();
+    if (looks && projectToolsFlag(looks) !== this.projectToolsSaid) await this.resendBaseline();
+  }
+
   private pinnedRustDue(): boolean {
     return this.pinnedRustMemo === undefined || (this.pinnedRustMemo === null && performance.now() - this.pinnedRustMissAt >= 60_000);
   }
@@ -9039,7 +9113,7 @@ export class Daemon {
   private pinnedRustDecision(): { rustc: string; cargo: string } | undefined {
     if (this.pinnedRustDue()) {
       let why = 'not found';
-      const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { why: (w) => (why = w) });
+      const found = pinnedRust(this.cfg.root, appDirOfConfig(this.cfg), process.platform, { ...this.pinnedToolParents(), why: (w) => (why = w) });
       this.keepPinnedRust(found, why);
     }
     return this.pinnedRustMemo ?? undefined;

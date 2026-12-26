@@ -392,6 +392,7 @@ export const api = {
   setWorkPriority: (id: string, priority: WorkPriority) => request<{ id: string; priority: WorkPriority }>('POST', at(`/api/work/${encodeURIComponent(id)}/priority`), { priority }),
   /** w5577: a hand-up's card: file its follow-ups (through the viewer's own orchestrator) or drop them. */
   fileHandUps: (id: string) => request<{ id: string; text: string; left: number }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/file`), {}),
+  undoCardReview: (id: string, doneAt: string) => request<{ id: string; text: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/card-review/undo`), { at: doneAt }),
   dropHandUps: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/drop`), { note }),
   declineWork: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/decline`), { note }),
   /** A sandbox on this host's own daemon (docs/beast-machine.md), which is making it; the portal holds none itself (w510). */

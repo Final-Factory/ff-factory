@@ -6,6 +6,7 @@ import { asksWhatItAsks } from './waitSummary.ts';
 import { handUpCardOf, type WorkLive } from './workState.ts';
 import { onRequest } from './blockers.ts';
 import { cardParts, type CardPart } from './questionCard.ts';
+import { cardHeld, standingCard } from './cardReview.ts';
 
 const OPEN = new Set<string>(WORK_OPEN);
 
@@ -56,6 +57,16 @@ export function intakeRecommendation(w: WorkItem): string | undefined {
   return undefined;
 }
 
+/**
+ * The open question a request keeps while its live state shows something else (w11569): its worker went on, a gate came
+ * after it, or another worker waits. It stays before its person until they answer.
+ */
+function keptCard(w: WorkItem, live: WorkLive) {
+  const r = standingCard(w);
+  if (!r || live.handUpCard) return undefined;
+  return live.state !== 'waiting' || live.outside || (live.worker && r.worker && live.worker !== r.worker) ? r : undefined;
+}
+
 export function describe(w: WorkItem, live: WorkLive): { ask: WaitingAsk; text: string; since: string; recommendation?: string } {
   if (w.approval?.state === 'pending') {
     return {
@@ -67,6 +78,8 @@ export function describe(w: WorkItem, live: WorkLive): { ask: WaitingAsk; text: 
   }
   if (w.question) return { ask: 'answer', text: `${w.question.by ? `${w.question.by} handed this question to ${questionFor(w).map((r) => r.displayName).join(', ')}` : 'The dispatcher asks'}: ${w.question.text}`, since: w.question.at };
   if (w.flag) return { ask: 'answer', text: `${FLAG_LABEL[w.flag.kind]}: ${w.flag.text}`, since: w.flag.at };
+  const kept = keptCard(w, live);
+  if (kept) return { ask: 'answer', text: kept.question, since: kept.at };
   return { ask: 'check', text: live.why, since: w.updatedAt };
 }
 
@@ -75,7 +88,7 @@ export function isMyMove(w: WorkItem, live: WorkLive, ask: WaitingAsk, me: Waiti
   if (ask === 'approve') return me.reviewer;
   if (w.question) return questionFor(w).some((r) => same(r.userId, me.userId));
   if (w.flag) return w.flag.for.some((r) => same(r.userId, me.userId));
-  const on = (live.waitsOn ?? []).map((n) => n.toLowerCase());
+  const on = (keptCard(w, live)?.who ?? live.waitsOn ?? []).map((n) => n.toLowerCase());
   if (on.length) return on.includes(me.displayName.toLowerCase());
   return w.requesters.some((r) => same(r.userId, me.userId));
 }
@@ -90,9 +103,10 @@ export function waitingItems(work: readonly WorkItem[], live: ReadonlyMap<string
     const l = live.get(w.id);
     // A decision is listed whatever the request is doing meanwhile (w1356): a worker mid-turn on it makes its live state Working,
     // which workLive checks first, but the sidebar's Needs you counts the question, and its click has to find it here.
-    if (!l || (l.state !== 'waiting' && !isDecision(w))) continue;
+    // w11569: one its project's orchestrator still checks is before nobody yet.
+    if (!l || cardHeld(w) || (l.state !== 'waiting' && !isDecision(w))) continue;
     const d = describe(w, l);
-    out.push({ w, live: l, ...d, mine: isMyMove(w, l, d.ask, me), on: l.waitsOn ?? [] });
+    out.push({ w, live: l, ...d, mine: isMyMove(w, l, d.ask, me), on: keptCard(w, l)?.who ?? l.waitsOn ?? [] });
   }
   return out.sort((a, b) => Number(b.mine) - Number(a.mine) || a.since.localeCompare(b.since));
 }
@@ -100,7 +114,7 @@ export function waitingItems(work: readonly WorkItem[], live: ReadonlyMap<string
 /** A request's place on the tab with no viewer (list_work, the [needs you] message): what is asked, on whom, since when. */
 export function waitingItemOf(w: WorkItem, live: WorkLive): Omit<WaitingItem, 'mine'> {
   const d = describe(w, live);
-  return { w, live, ...d, on: d.ask === 'approve' ? ['a reviewer'] : (live.waitsOn ?? []) };
+  return { w, live, ...d, on: d.ask === 'approve' ? ['a reviewer'] : (keptCard(w, live)?.who ?? live.waitsOn ?? []) };
 }
 
 /** An open ask_person question of the viewer's own orchestrator, as a card of its own (w1868). */
@@ -148,7 +162,7 @@ export function orchestratorAsks(
 
 /** Whether request `w`'s own card asks what open question `a` asks: its unanswered [needs you] holds the same question (w1812). */
 export function askedByItsCard(a: Pick<OpenAsk, 'ask'>, w: Pick<WorkItem, 'needsYou'>): boolean {
-  const r = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
+  const r = w.needsYou && !w.needsYou.answered && !w.needsYou.held ? w.needsYou : undefined;
   return !!r && asksWhatItAsks(a.ask, r);
 }
 
@@ -185,7 +199,7 @@ export function waitAge(since: string, now: number): 'fresh' | 'old' | 'stale' {
 }
 
 /** An approval, a question or a design question: something a person decides, whatever else the request is doing. */
-export const isDecision = (w: WorkItem) => w.approval?.state === 'pending' || !!w.question || !!w.flag || handUpCardOf(w);
+export const isDecision = (w: WorkItem) => w.approval?.state === 'pending' || !!w.question || !!w.flag || handUpCardOf(w) || !!standingCard(w);
 
 export interface Decision {
   w: WorkItem;
@@ -207,6 +221,8 @@ export interface Decision {
 export function decisionsOn(work: readonly WorkItem[], me: WaitingViewer): Decision[] {
   const out: Decision[] = [];
   for (const w of work) {
+    if (cardHeld(w)) continue;
+    const kept = standingCard(w);
     if (w.approval?.state === 'pending') {
       if (me.reviewer) out.push({ w, ask: 'approve', at: w.createdAt, text: `Approve or decline ${w.id}` });
     } else if (w.question) {
@@ -216,6 +232,8 @@ export function decisionsOn(work: readonly WorkItem[], me: WaitingViewer): Decis
     }
     // w5577: a hand-up left unfiled 12 h is its person's card: file or drop the follow-ups.
     else if (handUpCardOf(w) && (w.handedUp?.to ?? []).some((u) => same(u, me.userId))) out.push({ w, ask: 'answer', at: w.handedUp!.card!, text: `File or drop ${w.id}'s handed-up follow-ups` });
+    // w11569: a question stays before its person until they answer it, whatever its request does meanwhile.
+    else if (kept?.to.some((u) => same(u, me.userId))) out.push({ w, ask: 'answer', at: kept.at, text: `Answer ${w.id}: ${clip(kept.question, 90)}` });
   }
   return out.sort((a, b) => a.at.localeCompare(b.at));
 }
@@ -275,7 +293,7 @@ export function ownerAnswersFor(
   if (!isOwner(me.userId) || w.approval?.state === 'pending') return undefined;
   if (!w.requesters.length || !w.requesters.every((r) => isOwner(r.userId)) || !isOwner(w.requestedBy.userId)) return undefined;
   const open = !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered);
-  if (!open) return undefined;
+  if (!open || cardHeld(w)) return undefined;
   // The server's gate reads questionFor; a design question's own people must be owners too (w3606: never a non-owner's).
   const asked = [...questionFor(w), ...(w.flag?.for ?? [])].filter((r, i, all) => all.findIndex((x) => same(x.userId, r.userId)) === i);
   if (!asked.length || !asked.every((r) => isOwner(r.userId)) || asked.some((r) => same(r.userId, me.userId))) return undefined;

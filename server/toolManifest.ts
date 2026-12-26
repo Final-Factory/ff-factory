@@ -54,6 +54,7 @@ export const TOOL_MANIFEST = {
   ask_person: { group: 'core', kinds: [P], always: [P] },
   other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
+  review_card: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
   list_work: { group: 'ledger', kinds: [D, P, R], always: [D, P] },

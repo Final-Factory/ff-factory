@@ -25,6 +25,7 @@ Under the worker install folder (`FF_WORKER_ROOT`: `F:\ffw` on BEAST, `V:\ffw` o
 | `ffu-sandboxes/.look-lock`, `.look-line` | the same pair for a take's look: its fetch and its judging of the slots, outside `.lock` (w10397) |
 | `ffu-sandboxes/.line-seen` | one small file per waiting session (`since=<ms> seen=<ms>`), stamped before and while its take waits for the lock, so a held lock costs nobody their place (w10397) |
 | `ffu-sandboxes/.set-aside` | one small file per worker a slot is set aside for (`since=<ms> at=<ms> by=<project>`), whichever portal on the computer resumed it (w11593) |
+| `ffu-sandboxes/.asleep` | one small file per worker asleep in the slot line (its place's time, its priority, when its portal last said so), written by its portal's daemon while linked, so its place outlives a restart, a move and the other portal's silence (w10397) |
 
 The cargo registry, its index and git dependencies are one `CARGO_HOME` per machine, inside the install folder (w5501),
 shared by every slot and every worker's cargo:
@@ -212,7 +213,9 @@ and end its turn, or end it with a wake_me check-in (its place is kept meanwhile
 
 **No new slot: `noNewHeavyWork`** (w11267). On a computer whose `machine_settings` `noNewHeavyWork` is on, `ffu-slot take` hands a
 worker no new slot and says how to go on without one (exit 3, not 4: there is no line to wait in); the slot it holds stays its
-own ([machines.md](machines.md), "A computer's work settings").
+own ([machines.md](machines.md), "A computer's work settings"). While the setting has an end that comes within a day of when it was
+set (w11596), the line is kept instead: the take is refused with exit 4 and the time it ends, the worker waits asleep with
+`blocked_on` `ffu_slot`, nobody asleep is woken, and slots go out in the same order when it ends.
 
 **Waiting asleep: `blocked_on` with `ffu_slot: true`** (w10898, lothsahn). On 2026-12-24 two m3 workers that found both slots held
 opened ffu #3412 and #3413 with code nothing had compiled, so CI was the first compile: a plain error there costs a CI run and
@@ -265,6 +268,13 @@ failed: four other workers had held every slot since 14:50 to 14:53Z.
   the slot list read them all. Before, a daemon that could not hear the other one dropped both portals' set-asides. A file counts for
   `SLOT_GRANT_MS` from its time, whatever else is down. The slot report lists them (`setAside`), so a portal gives no worker of its
   own a slot the other one set aside (`slotsSetAsideElsewhere`).
+- **A sleeping worker's place is on file too** (w10397): each daemon writes its own portal's sleeping workers to
+  `ffu-sandboxes/.asleep`, and every take, list and sweep reads them all. A daemon that does not know a worker (another portal's, or
+  one on the move) no longer drops its place. A place waits up to 30 min after its worker last slept (`SLEEPER_KEEP_MS`) to be
+  started or known to its new portal, and ends when the worker gets a slot.
+- **`take` and `list` answer in bounded time** (w10397): `list` judges the slots for 20 s at most (`LIST_JUDGE_MS`; 35 s in the
+  daemon's report), and a slot not judged by then is shown as not free, with the reason. A take's waits for its two locks share one
+  limit, `LOCK_WAIT_MS`; each had its own. While a take waits for the daemon's answer it says so after 10 s, then every 2 min.
 - **Judged again as the message goes out** (`Orchestrators.resumeNow`): the 10 minutes begin then. If they ran out on the way and a
   slot is still the worker's to take, it gets a new set-aside. If not, the worker is not started: its request is Blocked on a slot
   again with its place in line, and the rest of the message is kept for the next resume.

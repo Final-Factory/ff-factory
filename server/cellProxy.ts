@@ -23,6 +23,7 @@ import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
 import type { LentClaude } from './vault.ts';
+import { checkCellMachines } from './claudeLending.ts';
 import type { UserRole } from '../shared/types.ts';
 import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
 
@@ -258,8 +259,12 @@ export class CellProxy {
   private readonly claudeReady = new Set<string>();
   /** w10803: per-cell bounded backoff after a transient `{ probe: true }` failure (status 0 or 5xx). */
   private readonly claudeProbeBackoff = new Map<string, { fails: number; retryAt: number }>();
-  /** w10803: worker machines each cell reported as enrolled when answering `{ probe: true }`. */
+  /** w10803, w10946: hub-verified worker machines for each cell after checking `{ probe: true }` against the hub's record. */
   private readonly claudeCellMachines = new Map<string, string[]>();
+  /** w10946: unapproved machine names a cell reported on `{ probe: true }` (ignored for lending). */
+  private readonly claudeUnapprovedMachines = new Map<string, string[]>();
+  /** w10946: last logged ignored-machine key per cell so repeated probes do not spam the log. */
+  private readonly ignoredMachinesLogged = new Map<string, string>();
   /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
   private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
@@ -649,9 +654,14 @@ export class CellProxy {
     void this.pushAll(true);
   }
 
-  /** w10803: worker machines a cell reported as enrolled on `{ probe: true }`. */
+  /** w10803, w10946: hub-verified worker machines for a cell (never unapproved self-reported names). */
   enrolledMachinesOf(id: string): string[] {
     return this.claudeCellMachines.get(id) ?? [];
+  }
+
+  /** w10946: unapproved machine names a cell reported on `{ probe: true }` (ignored for lending). */
+  unapprovedMachinesOf(id: string): string[] {
+    return this.claudeUnapprovedMachines.get(id) ?? [];
   }
 
   /**
@@ -871,22 +881,41 @@ export class CellProxy {
         this.claudeProbeBackoff.delete(cell.id);
         this.noClaudeRoute.delete(cell.id);
         this.claudeReady.add(cell.id);
-        // w10803: a cell may report its directly-enrolled worker machines in its probe answer; recompute lent entries if so.
+        // w10803, w10946: check any worker machines a cell reports in its probe answer against the hub's own record.
+        // Pre-w10946 projects (approvedMachines omitted) auto-approve today's reported machines once, then lock.
+        let reported: string[] = [];
         try {
           const parsed = JSON.parse(q.body) as { machines?: unknown };
           if (Array.isArray(parsed.machines)) {
-            const list = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
-            this.claudeCellMachines.set(cell.id, list);
-            if (list.length && this.d.claude) {
-              const refreshed = this.d.claude(cell);
-              if (refreshed) {
-                body = { entries: refreshed };
-                text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-              }
-            }
+            reported = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
           }
         } catch {
           // older cell or non-JSON probe answer
+        }
+        const bootstrapped = typeof this.d.projects.approveReportedMachinesOnce === 'function' ? this.d.projects.approveReportedMachinesOnce(cell.id, reported) : undefined;
+        if (bootstrapped && bootstrapped.length) {
+          this.log(`cell ${cell.id}: approved today's directly-enrolled machine(s) for Claude lending: ${bootstrapped.join(', ')} (w10946; future new names need an owner's approval)`);
+        }
+        const proj = this.d.projects.list().find((pr) => pr.id === cell.id);
+        const { allowed, ignored } = checkCellMachines(proj, reported);
+        this.claudeCellMachines.set(cell.id, allowed);
+        if (ignored.length) {
+          this.claudeUnapprovedMachines.set(cell.id, ignored);
+          const key = [...ignored].map((s) => s.toLowerCase()).sort().join(',');
+          if (this.ignoredMachinesLogged.get(cell.id) !== key) {
+            this.ignoredMachinesLogged.set(cell.id, key);
+            this.log(`cell ${cell.id}: ignored unapproved reported machine(s) for Claude lending: ${ignored.join(', ')} (w10946; assign or approve on the project's page to allow)`);
+          }
+        } else {
+          this.claudeUnapprovedMachines.delete(cell.id);
+          this.ignoredMachinesLogged.delete(cell.id);
+        }
+        if ((allowed.length || bootstrapped?.length) && this.d.claude) {
+          const refreshed = this.d.claude(cell);
+          if (refreshed) {
+            body = { entries: refreshed };
+            text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+          }
         }
       }
       const r = await this.call(cell, 'PUT', p, body);

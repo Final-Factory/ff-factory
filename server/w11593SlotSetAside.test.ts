@@ -155,7 +155,7 @@ async function resumed(t: TestContext) {
   const go = () => sessions.send(id, `[wake_me] Time is up. Your note: ${note}`, 'system', undefined, { ops: 'wake', resumeOf: { work: 'w1', note } });
   const cleared = clock;
   const queued = () => (sessions as unknown as { queue: { id: string; why: string }[] }).queue.filter((q) => q.id === id);
-  return { w, id, m, o, sessions, state, sent, go, queued, handOver, watch, note, cleared, tick: (min: number) => (clock += min * MIN), at: () => new Date(clock).toISOString() };
+  return { store, w, id, m, o, sessions, state, sent, go, queued, handOver, watch, note, cleared, tick: (min: number) => (clock += min * MIN), at: () => new Date(clock).toISOString() };
 }
 
 test('w11593: a worker held up on its way has its whole 10 minutes from when its message goes out, and gets it once', async (t) => {
@@ -187,6 +187,22 @@ test('w11593: a worker whose slot went to another before it could start is not s
   const next = r.w.gateResumes![0].note;
   assert.equal(next.split(slotPromise(r.m)).length, 2, 'the promise once, for the new slot');
   assert.match(next, /that slot went to another worker before you could start/);
+});
+
+test('w11596: a pause that begins while a worker is on its way puts it back in its place, asleep until it ends', async (t) => {
+  const r = await resumed(t);
+  const pc = r.store.machines.get(r.m)!;
+  pc.workSettings = { noNewHeavyWork: { on: true, why: 'test: lagging', by: 'ben', at: r.at(), until: new Date(Date.parse(r.at()) + 60 * MIN).toISOString() } };
+  r.state.setAside = [];
+  r.go();
+  assert.deepEqual([r.sent.length, r.queued().length, r.w.status, r.w.blocked?.kind, r.w.slotGrants], [0, 0, 'blocked', 'ffuslot', undefined]);
+  assert.ok(Date.parse(r.w.blocked!.at) < r.cleared, 'its place in line kept');
+  r.tick(1);
+  assert.equal(r.watch.slotLook().has('w1'), false);
+  assert.match(r.w.blocked!.what, /; paused: no new slot is handed out on pc until /);
+  pc.workSettings = undefined;
+  assert.ok(r.watch.slotLook().has('w1'), 'over: resumed for the free slot');
+  assert.match(r.w.gateResumes![0].note, /that slot was taken back \(noNewHeavyWork.*before you could start/);
 });
 
 test('w11593: a set-aside that ran out on the way is given again when the slot is still free', async (t) => {

@@ -243,6 +243,7 @@ test("w5616: a brokered take writes the daemon's slot with the worker's own line
       },
       () => assert.fail('not run here'),
       async (ms) => void (at += ms),
+      undefined,
       () => true,
     );
     return { code, asked, said: d.said.join(''), waited: at - NOW };

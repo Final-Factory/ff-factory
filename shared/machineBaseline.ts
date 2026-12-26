@@ -210,8 +210,8 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
       // A heal's declined date (w6913) is a machine's own history, not a setting: never compared across machines.
       // w7745: a key is compared by the value the daemon runs by (unset counts as its default), never on an OS it does
       // not act on or where it follows the machine's role, and a helper not read yet is no value.
-      // w8275: a machine's Windows-prompt rules are its own list, never a setting to compare.
-      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined' && k !== 'install.promptRules' && comparedOn(os, k, v)) add(`flag.${k}`, effectiveFlag(os, k, v), m.id);
+      // w8275: a machine's Windows-prompt rules are its own list, never a setting to compare. w11595: nor is a project's tools state.
+      for (const [k, v] of Object.entries(m.baseline?.flags ?? {})) if (k !== 'install.healDeclined' && k !== 'install.promptRules' && k !== PROJECT_TOOLS_FLAG && comparedOn(os, k, v)) add(`flag.${k}`, effectiveFlag(os, k, v), m.id);
       for (const [k, v] of Object.entries(m.portal ?? {})) add(`portal.${k}`, v, m.id);
     }
     const drifts: Drift[] = [];
@@ -324,6 +324,17 @@ export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline:
     if (v && belowMin(v, mins[k]!)) parts.push(`${k} ${v}, below the minimum ${mins[k]}`);
   }
   return parts.length ? `off the pins: ${parts.join('; ')}` : undefined;
+}
+
+/** w11595: the flag a project's daemon on a shared computer reports on the main install's tools its workers run. */
+export const PROJECT_TOOLS_FLAG = 'install.projectTools';
+export const PROJECT_TOOLS_READY = 'ok';
+
+/** w11595: "NOT READY for this project's work: ..." when a project's daemon reports a tool its workers need as missing, else undefined. */
+export function projectToolsLine(flags: Record<string, string> | undefined): string | undefined {
+  const v = flags?.[PROJECT_TOOLS_FLAG];
+  if (!v || v === PROJECT_TOOLS_READY) return undefined;
+  return `NOT READY for this project's work: its workers' tools are ${v} (w11595: they run the main install's; an update of the main install places them, and its daemon.log line "project tools" says why)`;
 }
 
 /** One machine's drift in a line ("tool.python 3.10.11 (beast: 3.12.10 lothdesktop)"), or undefined when none. */

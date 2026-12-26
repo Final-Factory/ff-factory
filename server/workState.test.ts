@@ -556,6 +556,9 @@ test('w1812: questionShareKey: one declaration is one key; report lines are one 
   const [a, b] = circuits({ notes: [BEN_ANSWER] }, { notes: [{ ...BEN_ANSWER, at: ago(0.5), text: 'and L on the keyboard' }] });
   assert.deepEqual(answerAfter([a, b], Date.parse(ago(6)), ['Ben']), { on: 'w1768', by: 'Ben', at: ago(0.5), note: 'and L on the keyboard' });
   assert.equal(answerAfter([a, b], Date.parse(ago(0.2)), ['Ben']), undefined);
+  // w11569: what the orchestrator answered for them is not their answer, though its name begins with theirs.
+  const [c] = circuits({ needsYou: { key: 'k', kind: 'report', at: ago(5), who: ['Ben Ryding'], to: ['ben'], question: 'Which?', previews: [], prs: [], answered: { at: ago(1), by: "Ben Ryding's orchestrator", orchestrator: true } } }, {});
+  assert.equal(answerAfter([c], Date.parse(ago(6)), ['Ben Ryding']), undefined);
 });
 
 // ---------------------------------------------------------------- w1841: Stalled is only what nothing will move

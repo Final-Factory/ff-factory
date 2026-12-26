@@ -238,6 +238,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   librarySeedCopy: 'config',
   librarySeedGB: 'config',
   unityBelowNormal: 'config',
+  unityPriorityChosen: 'state',
   playerMaxFps: 'config',
   playerRefusedArgs: 'config',
   slotRepos: 'config',

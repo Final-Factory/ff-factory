@@ -11,6 +11,7 @@ import readline from 'node:readline';
 import { AGENT_NODE, DAEMON_NODE_FOLDER } from '../../server/agentNodePin.ts';
 import { DAEMON_PYTHON_FOLDER } from '../../server/daemonPythonPin.ts';
 import { DAEMON_GIT_LFS_FOLDER } from '../../server/gitLfsPin.ts';
+import { stampedLfsDir } from '../../machine/projectTools.ts';
 import { DAEMON_RUST_FOLDER } from '../../server/rustPin.ts';
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER } from '../../server/uvGhPin.ts';
 
@@ -139,8 +140,7 @@ export function placePinnedTools(src: string, root: string, say: (s: string) => 
 
 /** w6924: the root's pinned git-lfs folder (tools.sh ff_lfs_dir), for the daemon's PATH when it is there and stamped. */
 export function pinnedLfsDir(root: string): string | undefined {
-  const dir = path.join(root, 'daemon', DAEMON_GIT_LFS_FOLDER);
-  return fs.existsSync(path.join(dir, 'git-lfs')) && fs.existsSync(path.join(dir, '.ff-pinned')) ? dir : undefined;
+  return stampedLfsDir(path.join(root, 'daemon'));
 }
 
 /** A PATH value with `dir` first and nowhere else (w6924: the pinned git-lfs wins over the computer's own). */

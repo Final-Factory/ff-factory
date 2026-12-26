@@ -356,7 +356,7 @@ export function pinnedToolLookup<T>(
   return Object.assign(lookup, { due, keep });
 }
 
-/** Optional parent tool locations for light child daemons (w10802): resolves the machine's single shared pinned tool cache. */
+/** Optional parent tool locations for a project's (child) daemon, light (w10802) or full (w11595): resolves the machine's single shared pinned tool cache. */
 export type PinnedToolParents = {
   /** Parent daemon's worker root (Windows `<parentRoot>\tools\<name>`). */
   parentRoot?: string;
@@ -503,7 +503,7 @@ export function pinnedRust(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void; arch?: string } = {},
+  d: PinnedBinDeps & { arch?: string } = {},
 ): { rustc: string; cargo: string } | undefined {
   const no = (why: string) => {
     d.why?.(why);
@@ -511,11 +511,19 @@ export function pinnedRust(
   };
   const arch = d.arch ?? process.arch;
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedRustReady(x, arch)))(root);
-    if (!r.ok) return no(r.why);
-    const bin = agentRustToolchainBin(root, arch);
-    return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedRustReady(x, arch));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) {
+        const bin = agentRustToolchainBin(rRoot, arch);
+        return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+      }
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned Rust ${PINNED_RUST.toolchain} for ${platform}`);
   const target = `${platform}-${arch}` as RustTarget;
@@ -527,11 +535,17 @@ export function pinnedRust(
       return false;
     }
   });
-  const bin = path.join(appDir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
-  const rustc = path.join(bin, 'rustc');
-  const cargo = path.join(bin, 'cargo');
-  const missing = [rustc, cargo].filter((p) => !isFile(p));
-  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { rustc, cargo };
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastMissing: string[] = [];
+  for (const dir of dirs) {
+    const bin = path.join(dir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+    const rustc = path.join(bin, 'rustc');
+    const cargo = path.join(bin, 'cargo');
+    const missing = [rustc, cargo].filter((p) => !isFile(p));
+    if (!missing.length) return { rustc, cargo };
+    lastMissing = missing;
+  }
+  return no(`no file at ${lastMissing.join(' or ')}`);
 }
 
 /** The bytes `uv cache prune` says it removed ("Removed 67 files (527.2KiB)"), 0 when it removed nothing. */

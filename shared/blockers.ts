@@ -448,7 +448,7 @@ export interface BlockerFacts {
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (disk_warn_gb); undefined when unknown. */
   disk?: (machineId: string) => { freeBytes: number; warnGB: number } | undefined;
   /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
-  ffuSlot?: (machineId: string, session: string) => { ready: boolean; why: string };
+  ffuSlot?: (machineId: string, session: string) => { ready: boolean; why: string; paused?: string };
 }
 
 /**
@@ -606,7 +606,10 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const setter = gateSetter(b);
       const turn = b.ref && setter ? f.ffuSlot?.(b.ref, setter) : undefined;
       if (!turn) return late(`whether an ffu build slot on ${b.ref ?? 'its machine'} is free is not known yet`);
-      return turn.ready ? { state: 'clear', why: turn.why } : late(turn.why);
+      if (turn.ready) return { state: 'clear', why: turn.why };
+      // w11596: time in a line that was kept and handed out nothing (heldUntil) is not the slot's lateness; two days in all is.
+      const waited = f.now - Math.max(at, Date.parse(b.heldUntil ?? '') || 0);
+      return waited < DAY && age < 2 * DAY ? { state: 'open', why: turn.why } : late(turn.why);
     }
     case 'usage': {
       // w1126: whichever comes first, the pool having room again (each usage poll moves it) or the hold's own end (`until`,

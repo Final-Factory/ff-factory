@@ -851,10 +851,11 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
   }
 }
 
-/** The folder to put first on an agent's PATH: the root's agent node, once it is there (Windows). */
-export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
-  if (!root || platform !== 'win32') return undefined;
-  return exists(agentNodeExe(root)) ? agentNodeDir(root) : undefined;
+/** The folder to put first on an agent's PATH: the root's agent node, once it is there (Windows), else the main install's (`parentRoot`: a light project daemon, w11595). */
+export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, parentRoot?: string): string | undefined {
+  if (platform !== 'win32') return undefined;
+  const at = [root, parentRoot].find((r) => r && exists(agentNodeExe(r)));
+  return at ? agentNodeDir(at) : undefined;
 }
 
 /** w7004: the pinned node the Mac and Linux installer places (scripts/worker/tools.sh ff_node_dir): `<root>/daemon/node-<version>/bin/node`. */
@@ -876,15 +877,17 @@ const runNodeVersion = (exe: string): NodeVersionAnswer => {
  * places it in: the worker fences give back reads under the configured folder only, and `<root>/daemon` is otherwise
  * closed to them (READ_DENIED_IN_ROOT), so a node there on their PATH would not run. `why`'s second argument is true when
  * the node did not answer in time (the daemon then waits longer before it asks again).
+ * w11595: a project's daemon has its own folder and runs the main install's node: `parentAppDir`'s, whose tool folders its
+ * workers' fence gives back (daemonReads.ts codeReadBack).
  */
-export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
+export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; parentAppDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
   const platform = d.platform ?? process.platform;
   const why = d.why ?? (() => {});
   if (platform === 'win32') return void why('Windows has its own (tools\\node)');
   if (!root) return void why('no worker root');
-  const exe = posixDaemonNodeExe(root);
   const placedIn = path.posix.join(root, 'daemon');
-  if (d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
+  const exe = d.parentAppDir ? path.posix.join(d.parentAppDir, DAEMON_NODE_FOLDER, 'bin', 'node') : posixDaemonNodeExe(root);
+  if (!d.parentAppDir && d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
     return void why(`the daemon's folder is ${d.appDir}, not ${placedIn} where tools.sh places it, so fenced workers could not read ${exe}`);
   }
   if (!(d.exists ?? fs.existsSync)(exe)) return void why(`no file at ${exe}`);

@@ -712,6 +712,12 @@ once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
 
 ### CI jobs go first on biscuit (w5322)
 
+**Since w10397 nothing is lowered here** (lothsahn, 2026-12-26: "Shouldn't all builds be normal priority?" and "run unity at
+normal priority"). `BISCUIT_CI_FIRST` is nice 0 and weights of 100: the tick gives the weights back to scopes an earlier
+version lowered, and logs CI jobs as before. A thread already at nice 19 stays there until it ends (an unprivileged process
+cannot lower a nice). The runner units still have `Nice=10` and `CPUWeight=50`, so a CI job now gets the smaller share beside
+builds; changing them is lothsahn's call. macOS has no such rule. What follows is the rule as it was, whose code remains.
+
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
 runner units were written in w2896 with `Nice=10` and `CPUWeight=50` so agents and editors got the CPU first, the opposite
 of what is wanted now. The runner units stay untouched (changing them is lothsahn's call). The daemon lowers its own work
@@ -730,6 +736,15 @@ there, so nice decides). GPU and memory are not shared out by either. Tests: `se
 
 ### CI jobs go first on LothDesktop (w6110)
 
+**Worker builds run at Normal beside CI too** (w10397, same words of lothsahn's). Windows' classes are strict and inherited:
+a build below Normal gets almost nothing beside CI's compilers (a Unity at BelowNormal used about 0.3 s of CPU in just under
+2 min, 1.5 s in 98 s at Normal, measured on LothDesktop at 100% CPU, Unity's own process only). So `enforce` lowers only what
+starts no build (`startsNoBuild`): `ffu-server`, `ffu-bots`, and `ffu`/`ffu-headless` without a window, plus live clients over
+`liveCores`. Everything else keeps its priority, whatever it is called: shells, scripts, cargo, compilers, Unity and all a
+build starts. The I/O priority is not touched. What an earlier version lowered is raised at the first tick, a CI job running
+or not. Sandbox editors run at Normal as well (`unity_below_normal` is off on every machine). The one thing that still lowers
+a build is a person's turn on that computer (`lowerBuild`, to Idle until the turn ends).
+
 On 2026-11-26 from 12:54 to 14:53 UTC a worker's planted CPU hogs (64 to 96 busy loops for w6066's failover test) ran at
 Normal priority on LothDesktop's 16 threads beside its two ffu runners, and their steps ran 10 to 25 times slower: a
 crosscheck of 1 to 4 min took 56 min and was cancelled at its timeout, clippy's build of 6.5 min took 50 min. Neither
@@ -738,9 +753,7 @@ Linux only. Windows has no scopes or nice; it has priority classes, which a chil
 
 `machine/ciFirstWin.ts` (every Windows machine via `winCiFirstSettings`, ticked once a minute from `machine/daemon.ts`,
 controlled by daemon.json `winCiFirst`: `off`, `warn` or `enforce`, w11403) finds, while a
-CI job runs, each agent host's processes by walking down from the host's own process, plus daemon-managed sandbox Unity
-editors (`-projectPath` under `sandboxRoot`) and their Burst/build children (`bcl.exe`, `bee_backend.exe`,
-`UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`). The walk never enters the host
+CI job runs, each agent host's processes by walking down from the host's own process. The walk never enters the host
 (its heartbeat), another host, the daemon, a runner's tree, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, or an owner's
 own Unity editor or game process outside agent trees/sandboxes, and keeps a child only when its parent started before it
 (Windows reuses pids and does not reparent orphans). With daemon.json `winCiFirst` unset or `warn` it sets nothing. It logs a `ci first:` line when a job
@@ -749,20 +762,13 @@ each agent and the rest (editors, orphans, processes that ended) used over the l
 tools' processes run above the target priority.
 
 With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
-start; unset stays `warn`) the same tick lowers general agent tools (`bash`, `python`, `node`, `cargo`, worker
-`ffu-server.exe` / `ffu-bots.exe`, etc.) and daemon-managed sandbox `Unity.exe` to `BelowNormal` CPU (keeping `Normal`
-I/O so shared locks such as cargo's cache lock and Unity's sandbox lock do not stall), and lowers heavy worker compilers,
-linkers and Burst (`rustc`, `clippy-driver`, `tsc`, `MSBuild`, linkers, `bcl.exe`, `bee_backend.exe`,
-`UnityShaderCompiler.exe`, `Unity.ILPP.Runner.exe`, `il2cpp.exe`) to `BelowNormal` CPU + `Low` I/O priority
-(`ffprocs ioprio`, `NtSetInformationProcess(ProcessIoPriority)`), restoring both CPU and I/O priority when the CI job
-ends or a timed bench / person turn starts (w9269, w11403). `BelowNormal` CPU (not `Idle`) is used so worker builds
-still make progress beside all-day CI (at `Idle`, w9252 measured 0.1 s CPU in 150 s), while `Low` I/O stops disk
-saturation. Shared cache servers (`sccache.exe`) and `Unity.Licensing.Client.exe` / `Unity Hub.exe` stay at `Normal`. Lower/raise events (and `bench quiet`
+start; unset stays `warn`) the same tick lowers the agents' tools that start no build (above) to `BelowNormal` CPU, not
+`Idle` (at `Idle`, w9252 measured 0.1 s CPU in 150 s), and restores them when the CI job ends or a timed bench or a person's
+turn starts (w9269, w11403). Lower/raise events (and `bench quiet`
 suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
 and recorded in `portal_logs` under `source: "process_throttle"`. A notice counts every process, names at most 12 with
 game servers first, and a raise or resume says how long the longest was lowered or stopped (w10355):
-- **What is lowered**: an agent's tools (what its claude starts: shells, cargo, rustc, python, worker `ffu-server.exe` and
-  `ffu-bots.exe`), plus daemon-managed sandbox `Unity.exe` editors and their Burst/build children (`bcl.exe`, etc.).
+- **What is lowered**: FFU servers, bot fleets and windowless FFU runs among an agent's tools (what its claude starts).
   The host and its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved.
   Owners' own Unity editors and game processes, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, the daemon, other hosts
   and runners' trees are never lowered. Windows reuses pids, so each tick reads every candidate's start time: a process started after

@@ -12,17 +12,21 @@
 // by walking down from the host's own process: the walk never enters the host itself (its heartbeat keeps its priority),
 // another host, the daemon or a runner's tree, and it keeps a child only when its parent started before it (Windows reuses
 // pids and never reparents an orphan, so a parent pid alone can name an unrelated process; leftovers.ts does the same).
-// Editors the daemon starts are not under a host (Start-Process) and count as the rest (the pool's belowNormal setting,
-// machine/sandboxes.ts, runs them BelowNormal where it is on); batch builds go to Idle (lowerBuild).
+// Editors the daemon starts are not under a host (Start-Process) and count as the rest.
+//
+// w10397 (lothsahn, 2026-12-26: "Shouldn't all builds be normal priority?", "run unity at normal priority.  These are build
+// machines"): worker builds run at Normal at all times, beside a CI job too: Unity, its compilers, cargo and rustc. A
+// process starts at its starter's class, so a shell, a script or cargo at BelowNormal makes every build below it a slow
+// one: beside CI's compilers at Normal it gets almost nothing (Windows' classes are strict). So this rule lowers only what
+// starts no build (startsNoBuild): FFU servers, bots and runs without a window, and live clients over `liveCores`. A build
+// an earlier version lowered is raised back at the first tick, a CI job running or not.
 //
 // daemon.json `winCiFirst` picks what it does (read at the daemon's start; `ops_worker machine_update win_ci_first`):
 // - "warn" (unset): nothing is set. While a CI job runs the tick logs how many cores the machine, the jobs and each
 //   agent's processes used over the last tick, and how many of the agents' tools' processes run above `priority`.
-// - "enforce": while a CI job runs, those processes go to `priority` (Idle), and what they start inherits it. Only
-//   an agent's tools are lowered (what its claude starts: shells, cargo, python): the host and its direct children
-//   (claude) keep their priority, so the agent's loop, its heartbeat and the hang watch's CPU reading are not starved
-//   (and Windows' balance-set manager still boosts a starved thread now and then). No Unity editor, or what one started,
-//   is lowered. Nothing is lowered while a bench or a person's turn holds the machine, and what was lowered is raised
+// - "enforce": while a CI job runs, those of the agents' tools that start no build (above) go to `priority`. The host and
+//   its direct children (claude) keep their priority, and so does every shell, script, compiler and Unity. Nothing is
+//   lowered while a bench or a person's turn holds the machine, and what was lowered is raised
 //   back then, so a timed run measures what it always did; it is raised back too once no CI job runs. Each lowered
 //   process is kept with its old priority in <root>/tmp-daemon/ci-first-lowered.json (w8348), so a daemon started with "warn" or "off"
 //   raises what is still running (and what it started since, still at the lowered priority) back: that is the recovery,
@@ -43,10 +47,8 @@ export const IO_PRIORITY_NORMAL = 2;
 export interface WinCiFirstSettings {
   /** The os.setPriority value general agents' tools go to (os.constants.priority: BELOW_NORMAL 10, LOW 19 is the idle class). */
   priority: number;
-  /** w11403: CPU priority for heavy worker build/compiler/Burst processes beside a CI job (Idle = PRIORITY_LOW). */
-  buildPriority?: number;
-  /** w11403: Windows I/O priority (0 very low, 1 low, 2 normal) for heavy builds and sandbox Unity/Burst beside a CI job. */
-  buildIoPriority?: number;
+  /** w10397: whether a tool may be lowered at all (startsNoBuild; the tests of the mechanism lower any). */
+  lowers: (p: WinProc | undefined) => boolean;
   /** While a CI job runs, the CPU is logged when the agents' processes used at least this many cores over a tick. */
   warnCores: number;
   /** ...at most once per this many ms (a job start or end is always logged). */
@@ -58,15 +60,12 @@ export interface WinCiFirstSettings {
   liveCores: number;
 }
 
-// BelowNormal CPU for both general tools and heavy builds (w9269, w11403): at Idle beside a Normal busy loop,
-// w9252 measured 0.1 s CPU in 150 s (starvation when CI runs all day, hurting total dev time). Pairing BelowNormal CPU
-// with Low Windows I/O priority (IoPriorityLow = 1) on heavy compilers/linkers/Burst stops 100% disk V: saturation
-// without starving worker builds. One rule for every Windows computer, controlled by daemon.json `winCiFirst` (off/warn/enforce;
-// unset defaults to "warn", so no computer is switched from warn to enforce by code).
+// BelowNormal, not Idle (w9269): at Idle beside a Normal busy loop, w9252 measured 0.1 s CPU in 150 s. One rule for every
+// Windows computer, controlled by daemon.json `winCiFirst` (off/warn/enforce; unset defaults to "warn", so no computer is
+// switched from warn to enforce by code).
 export const WIN_CI_FIRST_DEFAULT: WinCiFirstSettings = {
   priority: os.constants.priority.PRIORITY_BELOW_NORMAL,
-  buildPriority: os.constants.priority.PRIORITY_BELOW_NORMAL,
-  buildIoPriority: IO_PRIORITY_LOW,
+  lowers: (p) => startsNoBuild(p),
   warnCores: 4,
   warnEveryMs: 5 * 60_000,
   liveCores: 6,
@@ -123,8 +122,6 @@ export interface WinCiFirstDeps {
   setPriority?: (pid: number, priority: number) => boolean;
   /** w11403: set Windows ProcessIoPriority (0 very low, 1 low, 2 normal) on these pids; returns the pids set. */
   setIoPriority?: (pids: number[], ioPriority: number) => Promise<number[]>;
-  /** w11403: FF Factory's sandbox root folder; sandbox Unity.exe editors under it (and their Burst compilers) yield to CI. */
-  sandboxRoot?: string | (() => string | undefined);
   /** The record of what was lowered (<root>/tmp-daemon/ci-first-lowered.json, w8348). */
   record?: { read: () => Lowered; write: (l: Lowered) => void | Promise<void> };
   /**
@@ -320,33 +317,12 @@ const isUnityAux = (p: WinProc) => isUnityProtected(p) || /\\editor\\data\\/i.te
 export const isSharedService = (p: WinProc | undefined): boolean => !!p && /^sccache(\.exe)?$/i.test(imageOf(p));
 
 /**
- * w11403: heavy worker build, compiler, linker and Unity Burst processes that saturate disk I/O at Normal I/O priority.
- * Lowered to BelowNormal CPU + Low I/O beside a CI job so CI builds and test suites are not starved while worker builds
- * still make progress. Excludes shared-lock holders (cargo, cargo-clippy, sccache, Unity.exe, git, ffu-slot) so no
- * priority inversion stalls another worker or CI job.
+ * w10397: the agents' tools that start no build, by their image: FFU's servers, bots and its client without a window (a
+ * live client is kept apart, isLiveFfu). Everything else may start one, or is one, and keeps its priority: what a lowered
+ * shell or script starts is born lowered.
  */
-const HEAVY_BUILD_RE =
-  /^(rustc|clippy-driver|rustdoc|rust-lld|lld-link|link|lld|cl|clang|clang\+\+|msbuild|tsc|esbuild|bcl|bee_backend|unityshadercompiler|unity\.ilpp\.runner|il2cpp|cmake|ninja|dotnet|build-script-[\w-]+)(\.exe)?$/i;
-export const isHeavyBuild = (p: WinProc | undefined): boolean => !!p && HEAVY_BUILD_RE.test(imageOf(p));
+export const startsNoBuild = (p: WinProc | undefined): boolean => isFfuServer(p) || isFfuBots(p) || (!!p && /^ffu(-headless)?(\.exe)?$/i.test(imageOf(p)));
 
-/** Normalize a Windows path for prefix comparison (case-insensitive, backslashes, no trailing slash). */
-const normWinPath = (s: string) => s.trim().replace(/^"|"$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-
-/** Extract the -projectPath argument from a Unity command line, if present. */
-function unityProjectPath(cmd: string): string | undefined {
-  const m = /(?:^|\s)-projectpath\s+(?:"([^"]+)"|(\S+))/i.exec(cmd);
-  return m?.[1] ?? m?.[2];
-}
-
-/** w11403: true when `p` is a Unity.exe whose -projectPath lies inside FF Factory's sandboxRoot (never an owner's own editor). */
-export function isSandboxUnity(p: WinProc | undefined, sandboxRoot: string | undefined): boolean {
-  if (!p || !sandboxRoot || !isUnity(p)) return false;
-  const proj = unityProjectPath(p.cmd);
-  if (!proj) return false;
-  const root = normWinPath(sandboxRoot);
-  const target = normWinPath(proj);
-  return !!root && (target === root || target.startsWith(`${root}\\`));
-}
 const isRunnerShell = (p: WinProc, runnerRoots: string[]) => {
   if (!/^(cmd|conhost)(\.exe)?$/i.test(imageOf(p))) return false;
   const c = p.cmd.replace(/\//g, '\\').toLowerCase();
@@ -501,6 +477,16 @@ export class WinCiFirst {
     } finally {
       this.ticking = false;
     }
+  }
+
+  /** w10397: whether the record names a process this rule no longer lowers (an earlier version did): it is raised, a job running or not. */
+  private buildsRecorded(procs: WinProc[], s: WinCiFirstSettings): boolean {
+    const procOf = new Map(procs.map((p) => [p.pid, p]));
+    return Object.entries(this.lowered).some(([k, l]) => {
+      const pid = Number(k.split('@')[0]);
+      const p = procOf.get(pid) ?? { pid, ppid: 0, cmd: l.image ?? '' };
+      return !s.lowers(p) && !isLiveFfu(p) && !isGamePlayer(p);
+    });
   }
 
   /**
@@ -735,9 +721,9 @@ export class WinCiFirst {
       for (const c of [...firsts, ...firsts.flatMap((x) => below.get(x) ?? [])]) {
         const f = byPid.get(c);
         if (done.has(c) || !f || recorded.has(keyOf(f)) || (f.startedAt ?? Infinity) > cutoff) continue;
-        // An unrecorded Unity batch run below a tool is never ours (benchTurn's lowerBuild may hold it at Idle);
-        // recorded sandbox Unity/Burst entries are raised directly in the outer loop above.
-        if (underUnity(c, r.pid)) continue;
+        // An unrecorded Unity batch run below a tool, at Idle, is benchTurn's lowerBuild's. At BelowNormal it was born so,
+        // below a tool lowered here, and goes back up (w10397).
+        if (underUnity(c, r.pid) && this.d.priorityOf(c) !== os.constants.priority.PRIORITY_BELOW_NORMAL) continue;
         if (r.io) ioRestore.add(c);
         up(c, r.prev, sess);
       }
@@ -904,6 +890,7 @@ export class WinCiFirst {
     if (!enforcing) raised = await raiseIf(`winCiFirst is ${this.mode}`);
     else if (held) raised = await raiseIf("a bench or a person's turn holds this machine");
     else if (!census.workers.length) raised = await raiseIf('no CI job runs now');
+    else if (this.buildsRecorded(procs, s)) raised = await raiseIf('worker builds, and what may start one, run at Normal beside CI too, w10397');
     // nothing lowered now beside a job (kept as it was while a read is slow or fails: the hang watch reads it meanwhile)
     if (!enforcing || held || !census.workers.length) this.lowHosts = new Set();
     if (this.mode === 'off') return { jobs: 0, above: 0, raised };
@@ -933,9 +920,6 @@ export class WinCiFirst {
       new Set([this.d.self, ...listeners, ...workers]),
       new Map(procs.map((p) => [p.pid, 0])),
     );
-    const sbRoot = typeof this.d.sandboxRoot === 'function' ? this.d.sandboxRoot() : this.d.sandboxRoot;
-    const sbUnityPids = sbRoot ? procs.filter((p) => isSandboxUnity(p, sbRoot)).map((p) => p.pid) : [];
-    const looseSbUnity = sbUnityPids.length ? agentTrees(sbUnityPids, procs, new Set([this.d.self, ...listeners, ...workers]), new Map(procs.map((p) => [p.pid, 0]))) : new Map<number, number[]>();
     const recordedPids = Object.keys(this.lowered).map((k) => Number(k.split('@')[0]));
     // w6217: with an environment reader, every listed process (an orphan is found by its start; above 64 pids the facts
     // read is one unfiltered query either way, machine/unityReaper.ts inspectProcs)
@@ -943,8 +927,7 @@ export class WinCiFirst {
       ...new Set([
         ...hosts.map((h) => h.pid),
         ...workers,
-        ...sbUnityPids,
-        ...[...looseJob.values(), ...looseAgents.values(), ...looseSbUnity.values()].flat(),
+        ...[...looseJob.values(), ...looseAgents.values()].flat(),
         ...recordedPids,
         ...(this.d.envOf ? procs.map((p) => p.pid) : []),
       ]),
@@ -980,33 +963,16 @@ export class WinCiFirst {
     const stop = new Set<number>([...hosts.map((h) => h.pid), this.d.self, ...jobPids, ...listeners]);
     const trees = agentTrees(roots, procs, stop, started);
     const procOf = new Map(procs.map((p) => [p.pid, p]));
-    // What enforcing lowers: an agent's tools (what its claude starts), not the host or its own direct children (claude
-    // keeps its priority, so its loop and heartbeat are not starved). Unity editors under an agent host stay at their
-    // own priority (batch builds may be lowered by benchTurn's lowerBuild), while sandbox Unity editors under sandboxRoot
-    // and their Burst/build children (bcl.exe, etc.) yield beside CI jobs (w11403); Unity.Licensing.Client and Unity Hub
-    // are never lowered.
-    const tools = new Map<number, number | undefined>(); // pid -> its host (undefined for daemon-managed sandbox Unity)
+    // What enforcing may lower: an agent's tools (what its claude starts), not the host or its own direct children (claude
+    // keeps its priority, so its loop and heartbeat are not starved), and no Unity or what one started. Of these, only what
+    // starts no build (s.lowers, w10397).
+    const tools = new Map<number, number>(); // pid -> its host
     for (const [root, pids] of trees) {
       const unity = new Set<number>();
       for (const pid of pids) {
         const p = procOf.get(pid);
         if (unity.has(p?.ppid ?? -1) || (p && isUnity(p))) unity.add(pid);
         else if (p && p.ppid !== root && !isSharedService(p)) tools.set(pid, root);
-      }
-    }
-    // w11403: daemon-managed sandbox Unity editors (-projectPath under sandboxRoot) and their heavy build/Burst children
-    // (bcl.exe, bee_backend.exe, UnityShaderCompiler.exe, Unity.ILPP.Runner.exe, il2cpp.exe) yield beside CI jobs;
-    // owners' own Unity editors (outside sandboxRoot) and Unity.Licensing.Client / Unity Hub are never touched.
-    const sbLiveUnity = sbUnityPids.filter((pid) => !stop.has(pid));
-    if (sbLiveUnity.length) {
-      const sbTrees = agentTrees(sbLiveUnity, procs, stop, started);
-      for (const upid of sbLiveUnity) {
-        const up = procOf.get(upid);
-        if (up && !isUnityProtected(up)) tools.set(upid, undefined);
-        for (const cpid of sbTrees.get(upid) ?? []) {
-          const cp = procOf.get(cpid);
-          if (cp && !isUnityProtected(cp) && isHeavyBuild(cp)) tools.set(cpid, undefined);
-        }
       }
     }
     // w6217: orphaned tools (their starter gone) are found by their session's environment and go with the rest
@@ -1058,37 +1024,30 @@ export class WinCiFirst {
       }
     const orphanAbove = [...orphaned.keys()].filter((pid) => {
       const p = this.d.priorityOf(pid);
-      return p !== undefined && p < s.priority;
+      return p !== undefined && p < s.priority && s.lowers(procOf.get(pid));
     });
     for (const [pid, host] of orphaned) if (!isSharedService(procOf.get(pid))) tools.set(pid, host);
+    const over = new Set(liveFfu.filter((l) => this.overLive.has(l.k)).map((l) => l.pid));
+    for (const pid of [...tools.keys()]) if (!over.has(pid) && !s.lowers(procOf.get(pid))) tools.delete(pid);
     const playerTools = [...kept.keys()].filter((pid) => {
       const p = this.d.priorityOf(pid);
       return p !== undefined && p < s.priority;
     });
     const sessionOf = new Map(real.map((h) => [h.pid, h.session]));
     let above = 0;
-    const targetPrioOf = (p: WinProc | undefined) => (isHeavyBuild(p) ? (s.buildPriority ?? s.priority) : s.priority);
-    // Only pure compute/disk-heavy compilers & Burst (isHeavyBuild) get Low I/O; Unity.exe, cargo and sccache keep Normal I/O
-    // so they never stall shared locks (sandbox Temp/UnityLockfile, cargo cache locks, sccache server) (w11403).
-    const wantIoOf = (p: WinProc | undefined) => isHeavyBuild(p) && s.buildIoPriority !== undefined && !!this.d.setIoPriority;
-    const loweredNow: { k: string; pid: number; prev: number; target: number; host?: number; io?: boolean }[] = [];
+    const loweredNow: { k: string; pid: number; prev: number; host: number }[] = [];
     let lowerFailed = 0;
     const low = new Set<number>(); // hosts with a tool at the lowered priority now
     const lowering = enforcing && !held && !isHeld(); // a turn that began during the read is honoured now
-    const cands: { k: string; pid: number; prev: number; target: number; host?: number; needCpu: boolean; needIo: boolean }[] = [];
+    const cands: { k: string; pid: number; prev: number; host: number }[] = [];
     for (const [pid, host] of tools) {
-      const proc = procOf.get(pid);
-      const target = targetPrioOf(proc);
       const p = this.d.priorityOf(pid);
-      if (p !== undefined && p >= s.priority && lowering && host !== undefined) low.add(host);
+      if (p !== undefined && p >= s.priority && lowering) low.add(host);
+      if (p === undefined || p >= s.priority) continue;
+      above++;
       const f = byPid.get(pid);
-      const k = f ? keyOf(f) : undefined;
-      const needCpu = p !== undefined && p < target;
-      const needIo = wantIoOf(proc) && (!k || !this.lowered[k]?.io);
-      if (needCpu) above++;
-      if (!needCpu && !needIo) continue;
-      if (!lowering || f?.startedAt === undefined || f.startedAt > cutoff || p === undefined) continue;
-      cands.push({ k: k!, pid, prev: p, target, host, needCpu, needIo });
+      if (!lowering || f?.startedAt === undefined || f.startedAt > cutoff) continue;
+      cands.push({ k: keyOf(f), pid, prev: p, host });
     }
     // No record, no undo after a restart: what is to be lowered is written first, and nothing is lowered if it cannot be.
     let unwritten = false;
@@ -1100,15 +1059,15 @@ export class WinCiFirst {
         const was = before[c.k];
         // w8348: an entry of the old <root>/tmp record is not taken as this daemon's: the priority seen now is kept instead
         const mine = was && !was.old ? was : undefined;
-        const sess = c.host !== undefined ? sessionOf.get(c.host) : undefined;
+        const sess = sessionOf.get(c.host);
         const img = imageOf(procOf.get(c.pid));
         this.lowered[c.k] = {
           prev: mine?.prev ?? c.prev,
           at: mine?.at ?? now,
-          ...(c.host !== undefined ? { host: c.host } : {}),
+          host: c.host,
           ...(sess ? { session: sess } : {}),
           ...(img ? { image: img } : {}),
-          ...(mine?.io || c.needIo ? { io: true as const } : {}),
+          ...(mine?.io ? { io: true as const } : {}),
         };
       }
       if (!(await this.save())) {
@@ -1119,35 +1078,17 @@ export class WinCiFirst {
         this.lowered = before;
         await this.save();
       } else {
-        const ioWant = cands.filter((c) => c.needIo).map((c) => c.pid);
-        const ioDone = ioWant.length && this.d.setIoPriority ? new Set(await this.d.setIoPriority(ioWant, s.buildIoPriority!).catch(() => [])) : new Set<number>();
         let recDirty = false;
         for (const c of cands) {
-          const cpuOk = !c.needCpu || this.d.setPriority!(c.pid, c.target);
-          const ioOk = c.needIo && ioDone.has(c.pid);
-          if (c.needCpu && !cpuOk) {
-            lowerFailed++;
-            if (!ioOk) {
-              if (!before[c.k]) delete this.lowered[c.k];
-              else this.lowered[c.k] = before[c.k];
-              recDirty = true;
-            } else if (!before[c.k]?.io) {
-              this.lowered[c.k] = { ...this.lowered[c.k], prev: c.prev };
-              recDirty = true;
-            }
-          } else if (c.needCpu || ioOk) {
-            loweredNow.push({ k: c.k, pid: c.pid, prev: c.prev, target: c.target, host: c.host, io: ioOk });
-            if (c.host !== undefined) low.add(c.host);
-            if (c.needIo && !ioOk && !before[c.k]?.io) {
-              delete this.lowered[c.k].io;
-              recDirty = true;
-            }
-          } else {
-            // I/O-only candidate that failed: drop record entry if it wasn't there before
-            if (!before[c.k]) delete this.lowered[c.k];
-            else this.lowered[c.k] = before[c.k];
-            recDirty = true;
+          if (this.d.setPriority!(c.pid, s.priority)) {
+            loweredNow.push(c);
+            low.add(c.host);
+            continue;
           }
+          lowerFailed++;
+          if (!before[c.k]) delete this.lowered[c.k];
+          else this.lowered[c.k] = before[c.k];
+          recDirty = true;
         }
         if (recDirty) await this.save();
       }
@@ -1199,7 +1140,7 @@ export class WinCiFirst {
           if (l.host === undefined) continue;
           const session = sessionOf.get(l.host);
           if (!session) continue;
-          const prio = `${priorityName(l.target)}${l.io ? '+LowIO' : ''}`;
+          const prio = `${priorityName(s.priority)}`;
           const key = `${session} ${prio} ${why(l)}`;
           const g = groups.get(key) ?? { session, prio, why: why(l), list: [] };
           g.list.push({ pid: l.pid, image: imageOf(procOf.get(l.pid)) });

@@ -89,7 +89,7 @@ test('the message: tagged, the question in full with files and PRs, and how to a
   assert.match(text, /Pull requests: Final-Factory\/FinalFactory#1799/);
   assert.match(text, /The end of its last report:\n\nStills published\./);
   assert.match(text, /record it with update_work on w1360, their answer as the note: FF Factory resumes worker 14fac04c with their words/);
-  assert.match(text, /Never answer it for them/);
+  assert.match(text, /never answer it for them/);
   // A dispatcher question with no worker: the dispatcher carries on.
   const q = needsYouRecord(w, { kind: 'question', key: 'q', question: 'Single-player or co-op?', names: ['Ben'] }, [{ userId: 'ben', displayName: 'Ben' }], '2026-10-15T16:14:20Z');
   assert.match(needsYouText(w, q, 'Ben'), /Question \(the dispatcher asks Ben\):\n\nSingle-player or co-op\?[\s\S]*the question clears and the dispatcher carries on/);

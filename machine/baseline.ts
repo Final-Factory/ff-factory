@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { agentGitDir, agentGitPathDir } from '../server/agentGit.ts';
-import { agentNodeExe, agentNodePathDir } from '../server/agentNode.ts';
-import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv } from './sharedCaches.ts';
+import { agentNodePathDir } from '../server/agentNode.ts';
+import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from './sharedCaches.ts';
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
@@ -175,34 +175,35 @@ export const STORE_ALIAS_ONLY = 'missing (only the Microsoft Store alias)';
  * trustedPython: its own pinned copy, else a python on a PATH with no worker-writable folder), and when there is none the
  * command is empty and its value says why: 'missing', or STORE_ALIAS_ONLY (w6899: LothLaptop's daemon had only that).
  */
-export function toolCommands(o: { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
+export function toolCommands(o: PinnedToolParents & { root?: string; appDir?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean }): Record<string, [string, string[]]> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? fs.existsSync;
-  const nodeDir = agentNodePathDir(o.root, platform, exists);
-  const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+  const parents = parentsOf(o);
+  const nodeDir = agentNodePathDir(o.root, platform, exists, o.parentRoot);
+  const rust = o.rust !== undefined ? (o.rust ?? undefined) : o.root || o.appDir ? pinnedRust(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined;
   const gitDir = agentGitPathDir(o.root, platform, exists);
   return {
     // w7004: on Mac and Linux, the installer's pinned node once the daemon found it (o.node, its decision: the file, or null
     // for none; pinnedPosixNode), the one it puts first on the agents' PATH; else PATH's, as before.
-    agentNode: [nodeDir && o.root ? agentNodeExe(o.root) : (platform !== 'win32' && o.node) || 'node', ['--version']],
+    agentNode: [nodeDir ? path.join(nodeDir, 'node.exe') : (platform !== 'win32' && o.node) || 'node', ['--version']],
     claude: [agentClaude(o.claude, platform), ['--version']],
     git: [gitDir && o.root ? path.join(agentGitDir(o.root), 'cmd', 'git.exe') : 'git', ['--version']],
     bash: [gitDir && o.root ? path.join(agentGitDir(o.root), 'bin', 'bash.exe') : 'bash', ['--version']],
     // w7004 step 4: the pinned gh agents and the daemon run, once it is placed (sharedCaches.ts pinnedGh), else PATH's.
-    gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
+    gh: [(o.root || o.appDir ? pinnedGh(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined) ?? 'gh', ['--version']],
     // w8014: the pinned Antigravity CLI agents run, once it is placed (sharedCaches.ts pinnedAgy), else PATH's.
-    agy: [(o.root || o.appDir ? pinnedAgy(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'agy', ['--version']],
+    agy: [(o.root || o.appDir ? pinnedAgy(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined) ?? 'agy', ['--version']],
     // w8987: the pinned ShellCheck and gitleaks agents run (`npm run prepush`), once placed (sharedCaches.ts pinnedShellcheck, pinnedGitleaks), else PATH's.
-    shellcheck: [(o.root || o.appDir ? pinnedShellcheck(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'shellcheck', ['--version']],
-    gitleaks: [(o.root || o.appDir ? pinnedGitleaks(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined) ?? 'gitleaks', ['--version']],
+    shellcheck: [(o.root || o.appDir ? pinnedShellcheck(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined) ?? 'shellcheck', ['--version']],
+    gitleaks: [(o.root || o.appDir ? pinnedGitleaks(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined) ?? 'gitleaks', ['--version']],
     python: o.appDir ? daemonPythonCommand(o.appDir, o.root, platform, o.env ?? process.env, o.exists) : [pythonExe(o.env ?? process.env, platform), ['--version']],
     // w7004 step 6: the python agents run, the pinned one once it is placed (server/agentPython.ts pinnedAgentPython), else
     // PATH's by its absolute path; a Microsoft Store alias is never run (it opens the Store), and its value says so.
     // The daemon passes its once-per-start decision (agentPython: its folder, or null for none), so a probe never hashes
     // the Windows copy's whole tree on the event loop again (w7110 review); without it, the stamp is checked here.
-    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists, o.agentPython),
+    agentPython: agentPythonCommand(o.root, o.appDir, platform, o.env ?? process.env, exists, o.agentPython, parents),
     // w7004 step 3b: the pinned uv agents and the daemon run, once its stamp checks (sharedCaches.ts pinnedUv), else PATH's.
-    uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
+    uv: [(o.root || o.appDir ? pinnedUv(o.root, o.appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) })?.uv : undefined) ?? 'uv', ['--version']],
     // w7004: the rustc and cargo of the pinned Rust toolchain once it is placed (sharedCaches.ts pinnedRust), else PATH's.
     // The daemon passes its decision (rust: the two files, or null for none), so a probe never hashes the Windows copy's
     // whole tree (about 600 MB) on the event loop; without it, the stamp is checked here.
@@ -211,6 +212,9 @@ export function toolCommands(o: { root?: string; appDir?: string; claude?: strin
   };
 }
 
+/** Only the main install's folders of what was asked (w11595): a project's daemon names them, any other has none. */
+const parentsOf = (o: PinnedToolParents): PinnedToolParents => ({ ...(o.parentRoot ? { parentRoot: o.parentRoot } : {}), ...(o.parentAppDir ? { parentAppDir: o.parentAppDir } : {}) });
+
 type ToolsAsked = Parameters<typeof toolCommands>[0];
 /** toolCommands, and the file each command runs. */
 export function probeTools(o: ToolsAsked): { cmds: Record<string, [string, string[]]>; files: Record<string, string | undefined> } {
@@ -218,8 +222,8 @@ export function probeTools(o: ToolsAsked): { cmds: Record<string, [string, strin
   return { cmds, files: Object.fromEntries(Object.entries(cmds).map(([name, [cmd]]) => [name, resolveTool(cmd, o.env ?? process.env, o.platform, o.exists)])) };
 }
 
-function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null): [string, string[]] {
-  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { isFile: (p) => exists(p) }) : undefined;
+function agentPythonCommand(root: string | undefined, appDir: string | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exists: (p: string) => boolean, decided?: string | null, parents: PinnedToolParents = {}): [string, string[]] {
+  const dir = decided !== undefined ? (decided ?? undefined) : root || appDir ? pinnedAgentPython(root, appDir ?? '', platform, { ...parents, isFile: (p) => exists(p) }) : undefined;
   if (dir) return [platform === 'win32' ? path.win32.join(dir, 'python.exe') : path.posix.join(dir, 'python3'), ['--version']];
   const found = resolveTool(pythonExe(env, platform), env, platform, exists);
   if (!found) return ['', ['missing']];
@@ -252,10 +256,10 @@ export function resolveTool(cmd: string, env: NodeJS.ProcessEnv, platform: NodeJ
 }
 
 /**
- * Where a tool's file is (w7004): 'ffw' under the root or the daemon's folder, 'profile' under the user's home (the root
+ * Where a tool's file is (w7004): 'ffw' under the root or the daemon's folder (or the main install's, for a project's daemon, w11595), 'profile' under the user's home (the root
  * is looked at first: a Mac's root is inside the home), else 'system'.
  */
-export function toolSource(file: string, o: { root?: string; appDir?: string; home?: string; platform?: NodeJS.Platform }): ToolSource {
+export function toolSource(file: string, o: PinnedToolParents & { root?: string; appDir?: string; home?: string; platform?: NodeJS.Platform }): ToolSource {
   const win = (o.platform ?? process.platform) === 'win32';
   const p = win ? path.win32 : path.posix;
   const norm = (x: string) => {
@@ -264,7 +268,7 @@ export function toolSource(file: string, o: { root?: string; appDir?: string; ho
   };
   const f = norm(file);
   const under = (dir: string | undefined) => !!dir && (f === norm(dir) || f.startsWith(norm(dir) + p.sep));
-  if (under(o.root) || under(o.appDir)) return 'ffw';
+  if (under(o.root) || under(o.appDir) || under(o.parentRoot) || under(o.parentAppDir)) return 'ffw';
   if (under(o.home)) return 'profile';
   return 'system';
 }
@@ -344,10 +348,10 @@ function cfgUnity(cfg: Record<string, unknown>): EditorWhere {
 }
 
 /** Runs each tool's --version (in parallel, 15 s each) and reads the daemon's feature keys and the install's helpers. */
-export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
+export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; cfg: Record<string, unknown>; root?: string; appDir?: string; home?: string; claude?: string; agentPython?: string | null; rust?: { rustc: string; cargo: string } | null; node?: string | null; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; ps?: (script: string) => Promise<string>; helperWaitMs?: number; daemonExe?: string; helpers?: Record<string, string> }): Promise<MachineBaseline> {
   // w11127: the stamp and link checks of the pinned tools run on a thread; a test's `exists` cannot go there.
   const { root, appDir, claude, agentPython, rust, node, env } = o;
-  const { cmds, files } = o.exists ? probeTools(o) : await startCheck('soon', 'probeTools', { root, appDir, claude, agentPython, rust, node, env: env && { ...env }, platform: o.platform });
+  const { cmds, files } = o.exists ? probeTools(o) : await startCheck('soon', 'probeTools', { root, appDir, ...parentsOf(o), claude, agentPython, rust, node, env: env && { ...env }, platform: o.platform });
   // w7093 review: `helpers`, a helper read already finished (the late one a hello went without), is taken as it is, not read again.
   const helpers = o.helpers ? Promise.resolve(o.helpers) : helperFlagsFor(() => installFlags(o.root, o.platform ?? process.platform, o.ps ?? localPs, o.env, cfgUnity(o.cfg)), o.helperWaitMs ?? 15_000);
   const entries = await Promise.all(
@@ -364,7 +368,7 @@ export async function probeBaseline(o: { run: ProbeRun; cfg: Record<string, unkn
   );
   // w7004: where each tool that ran is, as `<tool>.from` (shared/machineBaseline.ts pinnedToolsLine).
   const platform = o.platform ?? process.platform;
-  const where = (file: string | undefined) => (file ? toolSource(file, { root: o.root, appDir: o.appDir, home: o.home, platform }) : undefined);
+  const where = (file: string | undefined) => (file ? toolSource(file, { root: o.root, appDir: o.appDir, ...parentsOf(o), home: o.home, platform }) : undefined);
   const froms = Object.entries(files).flatMap(([name, file]) => {
     const from = where(file);
     return from ? [[`${name}.from`, from] as const] : [];
