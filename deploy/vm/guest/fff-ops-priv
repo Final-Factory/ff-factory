@@ -168,7 +168,7 @@ credential_issue() {
   # adding it is a person's. Without this, the credential would be issued for nothing.
   jq -e --arg id "${id,,}" 'any((.machines // [])[]; .id == $id)' "$DATA/state.json" >/dev/null 2>&1 ||
     refuse "the portal has no machine record '${id,,}': adding one is a person's. Ask your person to have the dispatcher run add_machine ${id,,} with worker_install (docs/ops-worker.md, \"A new machine\"); list_machines shows it once it is there"
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # $tmp is local: a single-quoted trap would expand it at exit, after this function returned, and `set -u` would end
   # the script with "tmp: unbound variable" (exit 1) after the credential was already stored (w734).
   # shellcheck disable=SC2064 # expanded now, on purpose
@@ -225,7 +225,7 @@ apikey_issue() {
     posix:[A-Za-z]:/*) refuse "$target is not Windows: --path <path in its home folder> or /<path>" ;;
     windows:/*) refuse "$target is Windows: --path <path in its profile folder> or C:/<path>" ;;
   esac
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # shellcheck disable=SC2064 # expanded now, on purpose (a local, like credential_issue's: w734)
   trap "rm -rf -- '$tmp'" EXIT
   # fffctl apikey runs as the portal's account and writes the key in a folder of fff's inside this root one (w5531): root

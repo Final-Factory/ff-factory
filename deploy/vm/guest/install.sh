@@ -76,7 +76,7 @@ key() { # URL DEST dearmor|raw FINGERPRINT...
   shift 3
   if [ -s "$dest" ]; then verify_key_fprs "$dest" "$@"; return 0; fi
   if [ "$DRY_RUN" = 1 ]; then log "DRY-RUN would fetch the key $url, check it against $*, and write it to $dest"; return 0; fi
-  tmp=$(mktemp)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/fff-install.XXXXXX")
   curl -fsSL -o "$tmp" "$url" || { rm -f "$tmp"; die "could not download the apt key $url"; }
   (verify_key_fprs "$tmp" "$@") || { rm -f "$tmp"; exit 1; }
   install -d -m 0755 "$(dirname "$dest")"
@@ -300,7 +300,7 @@ resolvers=$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf 2>/dev/null | p
 c+=$(render_unit "$here/units/fff-ops@.service.in" OPS_USER FFF_LIB OPS_ROOT FFF_ROOT OPS_ALLOW_NETS "RESOLVERS=$resolvers" OPS_MEMORY_MAX OPS_RUNTIME_MAX | write_file /etc/systemd/system/fff-ops@.service 0644)
 c+=$(write_file /etc/systemd/system/fff-ops.socket 0644 <"$here/units/fff-ops.socket")
 # sudo: the two wrappers, and nothing else. Checked with visudo before it is put in place.
-sudoers=$(mktemp)
+sudoers=$(mktemp "${TMPDIR:-/tmp}/fff-install.XXXXXX")
 cat >"$sudoers" <<EOF
 # /etc/sudoers.d/fff-ops (deploy/vm/guest/install.sh, w597, docs/ops-worker.md): the orchestration worker's only rights.
 # Its fffctl and fff-machine-ssh: status, state, logs, machine-ssh, credential list and issue (fff-ops-priv decides).
