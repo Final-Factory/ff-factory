@@ -195,6 +195,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   sshPending: 'state',
   status: 'state',
   statusDetail: 'state',
+  projectLink: 'state',
   online: 'state',
   lastSeen: 'state',
   platform: 'install',

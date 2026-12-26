@@ -12,6 +12,7 @@ import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
 import type { LostCheckIn } from './lostCheckIn.ts';
+import type { ProjectLink } from './projectLink.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -1383,6 +1384,8 @@ export type AgentIntegrity = 'untrusted' | 'low' | 'medium' | 'high' | 'system';
 import type { RunnerHoldReport } from './runnerHold.ts';
 
 export interface Machine {
+  /** w11545: in a project's own portal, where the computer stands with it (shared/projectLink.ts), as the main portal last said. */
+  projectLink?: ProjectLink;
   /** Short name, e.g. "m5"; also the MCP/label id. Lower-case (MACHINE_ID). */
   id: string;
   /** The id as it was typed when it has capitals, e.g. "LothDesktop" for lothdesktop: shown in its place. */

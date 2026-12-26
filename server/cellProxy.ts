@@ -11,7 +11,8 @@ import https from 'node:https';
 import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
-import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
+import { HUB_USER, NO_SUCH_CALL, signHeaders, type CellSettings, type Reach } from './cellIdentity.ts';
+import { linkOf } from '../shared/projectLink.ts';
 import { clientAddress } from './clientAddress.ts';
 import type { OwnLedger, PeerLedger } from './peerLedger.ts';
 import type { SplitWord } from './splitWorkers.ts';
@@ -694,10 +695,14 @@ export class CellProxy {
   }
 
   /** The settings the hub owns for the cell `id` (§3.3, §4.5 PUT /internal/project). */
-  settingsOf(id: string): { basePath: string; publicUrl?: string; github: { login: string; token?: string } | null } {
+  settingsOf(id: string): CellSettings {
     const p = this.d.projects.list().find((x) => x.id === id);
     const base = this.d.publicUrl()?.replace(/\/+$/, '');
-    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null };
+    const machines = Object.fromEntries(Object.entries(p?.machines ?? {}).flatMap(([mid, m]) => {
+      const link = linkOf(m);
+      return link === 'none' ? [] : [[mid, link] as const];
+    }));
+    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null, machines };
   }
 
   /**

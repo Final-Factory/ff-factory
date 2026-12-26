@@ -529,7 +529,7 @@ run different releases for a while (§4.7).
 | Call | Purpose |
 |---|---|
 | `PUT /internal/people` | the people with a grant here, with their roles |
-| `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode` |
+| `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode`, and `machines`, where each computer stands with the project (`connected`, `queued` or `leaving`; w11545) |
 | `PUT /internal/claude` | the Claude entries its owners lend it from the hub's vault, by their choice (w8926, [vault.md §17](vault.md#17-claude-sign-ins-lent-from-the-main-portal-to-project-cells-w8926)) |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
@@ -694,6 +694,12 @@ the project archived at the hub.
   or on another computer, has not answered for 3 minutes, with the project's name and the cause, and once when it is back; what
   it told is in `data/cell-down.json`, so a deploy does not repeat it. On another computer the cell's own supervisor
   (`scripts/supervise.ps1`) starts it again.
+- **A cell with no computers (w11545).** A cell keeps a record of every computer it ever knew, so one the hub has not
+  connected to the project used to show there only as offline. The settings push now carries `machines`; the cell notes it on
+  each record (`Machine.projectLink`, `shared/projectLink.ts`), and its list_machines, its refusals and the computer's page say
+  "not connected to this project yet", "waiting to be connected" or "being disconnected". The hub
+  (`server/noComputersAlert.ts`) tells the project's owners and the admins once when a project has had no connected computer for
+  15 minutes, and once when it has one again; what it told is in `data/no-computers.json`.
 - **An owner starts a stopped cell (w11544).** The down message says so in plain words: "Start the <id> project's portal." The
   owner's orchestrator calls `ops_worker` `cell_start` ([ops-worker.md](ops-worker.md#starting-a-projects-stopped-portal-w11544)),
   which ends in a `start` request here. `fff-cell start <id>` takes only a cell that exists, is recorded active and is failed or
