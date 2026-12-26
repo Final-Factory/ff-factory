@@ -381,7 +381,7 @@ test('w5924: through a real daemon: its hello offers light folders; the portal m
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(r.root, 'app', 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0, staleOutput: { nightlyRoots: [] } });
   mm.lightLimit = () => 7;
   const server = http.createServer();

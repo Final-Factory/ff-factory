@@ -209,7 +209,7 @@ test("a daemon with the guard says so in its hello; its reports and state reach 
   const store = new Store(tmp);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: tmp, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: tmp, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(tmp, 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: tmp, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   const reports: string[] = [];
   mm.hostReport = (id, title) => reports.push(`${id}: ${title}`);
   const server = http.createServer();

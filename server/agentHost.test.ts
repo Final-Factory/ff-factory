@@ -37,7 +37,7 @@ async function setup(o: { env?: Record<string, string>; secretEnv?: string[]; da
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  const agentDir = path.join(tmp, 'sb');
+  const agentDir = path.join(tmp, 'app', 'agents', 'sb');
   // The worker is in sandbox "sb" on the portal's side; this daemon has no pool, so its spec names no sandbox (as in
   // machines.test.ts) and it runs under the machine's agent cap.
   mm.hooks = {
@@ -275,7 +275,7 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>
-    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'sb', 'Builds', 'cache') }));
+    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'app', 'agents', 'sb', 'Builds', 'cache') }));
   state('running');
   const reported = () => /^night 2026-12-05 \(w8398\), attempt 1, step BAL-early-economy-gatling, pid \d+$/.test(mm.longRunOf('mx', id) ?? '');
   await until('its daemon reports the night under it', reported, 40_000, logs);
