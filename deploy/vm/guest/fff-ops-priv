@@ -103,6 +103,14 @@
 #                                      machines.keepAgentsOnRestart true (the machines' workers then keep running). No build,
 #                                      so no rollback: fff-health still checks the portal answers.
 #
+#   fffctl cell start ID               start a project's own portal that is stopped (w11544), only with the grant the portal
+#                                      leaves when Lothsahn or Ben asks for that project's start in a turn of their own
+#                                      (ops_worker cell_start): good for 15 minutes, once, for that cell alone, removed here
+#                                      before anything runs. Its memory cap, if one was asked for, is in the grant. Only an
+#                                      existing, stopped cell, as it is recorded: nothing is made, wiped, moved or rolled back,
+#                                      and a running one is refused. root's fff-cell-apply.service does it. `cell list`,
+#                                      `cell status ID` and `cell help` are read only.
+#
 # Everything else fffctl does (rollback, configure, the vault, tokens, migrate, backups, shutdown) is a
 # person's and is not here. Every call is logged to the journal (tag fff-ops-priv); sudo logs it too.
 set -o errexit -o nounset -o pipefail

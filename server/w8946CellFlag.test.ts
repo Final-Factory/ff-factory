@@ -64,6 +64,24 @@ describe('w8946 PR 3: final-factory cell enablement behind flag', () => {
     }
   });
 
+  it("CellRequests takes root's answer to a start the ops worker asked for, and shows one still waiting (w11544)", () => {
+    const dir = tmpDir('ff-w11544-cellreq-');
+    try {
+      const cr = new CellRequests(dir);
+      fs.mkdirSync(path.join(dir, 'cell-requests'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'cell-results'), { recursive: true });
+      const req = path.join(dir, 'cell-requests', 'shop.json');
+      fs.writeFileSync(req, JSON.stringify({ v: 1, action: 'start', id: 'shop', by: 'lothsahn', at: new Date().toISOString() }));
+      assert.equal(cr.states().shop.pending, 'start');
+      fs.rmSync(req);
+      fs.writeFileSync(path.join(dir, 'cell-results', 'shop.json'), JSON.stringify({ v: 1, action: 'start', id: 'shop', ok: false, error: 'it did not answer', at: '2026-12-25T20:00:00Z' }));
+      assert.deepEqual(cr.collect(), [{ v: 1, action: 'start', id: 'shop', ok: false, at: '2026-12-25T20:00:00Z', error: 'it did not answer' }]);
+      assert.equal(cr.states().shop.last?.action, 'start');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('CellRequests accepts final-factory with memoryMax and copyVaultKey, and validates memoryMax', () => {
     const dir = tmpDir('ff-w8946-cellreq-');
     try {

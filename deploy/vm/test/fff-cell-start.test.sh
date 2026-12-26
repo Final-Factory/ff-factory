@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# the fakes written below are single-quoted on purpose: they read their variables when they run
+# shellcheck disable=SC2016
+# Starting a project's stopped portal (w11544, `fff-cell start` and the hub's "start" request), against a fake systemctl, ss
+# and curl: no root, no VM, run by lint.sh. What it checks:
+#   a failed cell starts with the cap its data needs, its failed state and the watchdog's count cleared, its port, name,
+#   config, key and data byte for byte as they were; a cap asked for is applied when the server can spare it and refused
+#   when not; --check changes nothing; a running, unknown, archived, damaged or held cell is refused, and so is a taken
+#   port; `apply` takes a start request once, refuses an old one, and leaves root's own record for `status`.
+set -o errexit -o nounset -o pipefail
+cd "$(dirname "$0")/../../.."
+G=$PWD/deploy/vm/guest
+fail() { echo "FAIL: $*"; exit 1; }
+matches() { grep "$@" >/dev/null; }
+command -v jq >/dev/null || fail "jq is needed"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+export FAKE=$tmp/fake
+mkdir -p "$FAKE" "$tmp/bin"
+# One unit's state is a file's text; `starts` says what a start makes of it.
+cat >"$tmp/bin/systemctl" <<'SH'
+#!/bin/bash
+echo "$*" >>"$FAKE/calls"
+state() { cat "$FAKE/state" 2>/dev/null || echo inactive; }
+case $1 in
+  show)
+    case $3 in
+      ActiveState) state ;;
+      ActiveEnterTimestamp) echo "Fri 2026-12-25 10:00:00 UTC" ;;
+      NRestarts) echo 0 ;;
+      ControlGroup) echo /cell ;;
+      *) echo ;;
+    esac ;;
+  is-active) [ "$(state)" = active ] ;;
+  is-failed) [ "$(state)" = failed ] ;;
+  is-enabled) echo enabled ;;
+  enable) cat "$FAKE/starts" >"$FAKE/state" ;;
+  start | reset-failed | daemon-reload) ;;
+  *) echo "fake systemctl: $1" >&2; exit 1 ;;
+esac
+SH
+printf '#!/bin/sh\ncat "$FAKE/ss" 2>/dev/null || true\n' >"$tmp/bin/ss"
+printf '#!/bin/sh\n[ "$(cat "$FAKE/state")" = active ]\n' >"$tmp/bin/curl"
+printf '#!/bin/sh\nshift 3\nexec "$@"\n' >"$tmp/bin/runuser"
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/journalctl"
+# install without the owners, which only root can give.
+cat >"$tmp/bin/install" <<'SH'
+#!/bin/bash
+dir=0 mode=0755 args=()
+while [ $# -gt 0 ]; do
+  case $1 in -d) dir=1 ;; -D) ;; -m) mode=$2; shift ;; -o | -g) shift ;; *) args+=("$1") ;; esac
+  shift
+done
+if [ "$dir" = 1 ]; then mkdir -p "${args[@]}"; else mkdir -p "$(dirname "${args[1]}")" && cp "${args[0]}" "${args[1]}" && chmod "$mode" "${args[1]}"; fi
+SH
+chmod +x "$tmp/bin/"*
+
+cat >"$tmp/fff.conf.in" <<CONF
+FFF_ROOT=@W@/srv
+FFF_USER=$(id -un)
+CONF
+FFF_PATH_PREFIX=$tmp/bin:$(dirname "$(command -v jq)")
+export FFF_PATH_PREFIX FFF_SYSTEMCTL=$tmp/bin/systemctl FFF_LIB=$G FFF_TEST_NOROOT=1 FFF_CELL_LOCKED=1 CELL_HEALTH_WAIT_SEC=3
+export FFF_RUN_DIR FFF_CELLS_ETC FFF_CONF FFF_UNITS_DIR FFF_MEMINFO FFF_CGROUP_ROOT
+
+U=fff-cell@shop.service
+n=0
+memory() { printf 'MemTotal: %d kB\nMemAvailable: %d kB\n' $(($1 * 1024)) $(($2 * 1024)) >"$FFF_MEMINFO"; }
+# fresh: a new server of 7934 MB with a cell that failed: 10000 chats (1024 + 960 MB wanted), recorded at 1536M, given up by
+# the watchdog.
+fresh() {
+  n=$((n + 1))
+  W=$tmp/w$n ROOT=$tmp/w$n/srv
+  FFF_RUN_DIR=$W/run FFF_CELLS_ETC=$W/cells FFF_CONF=$W/fff.conf FFF_UNITS_DIR=$W/units FFF_MEMINFO=$W/meminfo FFF_CGROUP_ROOT=$W/cgroup
+  ETC=$FFF_CELLS_ETC WD=$W/run/watchdog/$U.json CAP=$W/units/$U.d/memory.conf REQ=$ROOT/data/cell-requests RES=$ROOT/data/cell-results
+  mkdir -p "$REQ" "$ROOT/config" "$ROOT/projects/shop/config" "$ROOT/projects/shop/data" "$ETC/shop" "$ETC/legal" "$W/run/watchdog" "$W/units" "$W/cgroup/cell"
+  sed "s|@W@|$W|" "$tmp/fff.conf.in" >"$FFF_CONF"
+  echo '{"id":"shop","port":7412,"name":"The Shop","state":"active","memoryMax":"1536M"}' >"$ETC/shop/cell.json"
+  echo '{"id":"legal","port":7411,"name":"Legal","state":"active"}' >"$ETC/legal/cell.json"
+  echo '{"a":1}' >"$ROOT/projects/shop/config/config.json"
+  echo key >"$ETC/shop/vault.key"
+  jq -cn '{sessions: [range(10000)]}' >"$ROOT/projects/shop/data/state.json"
+  echo '{"state":"gave-up"}' >"$WD"
+  echo 1048576000 >"$W/cgroup/cell/memory.current"
+  echo 1572864000 >"$W/cgroup/cell/memory.peak"
+  echo failed >"$FAKE/state"
+  echo active >"$FAKE/starts"
+  : >"$FAKE/ss"
+  : >"$FAKE/calls"
+  memory 7934 6129
+}
+cell() { bash "$G/fff-cell" "$@" 2>&1; }
+kept() {
+  cat "$ROOT/projects/shop/config/config.json" "$ETC/shop/vault.key" "$ROOT/projects/shop/data/state.json" "$ETC/legal/cell.json" | cksum
+  jq -c '[.id, .port, .name, .state]' "$ETC/shop/cell.json"
+}
+started() { matches "^enable --now" "$FAKE/calls"; }
+# refused WORDS ARGS...: a start that must be refused, saying WORDS, with nothing changed.
+refused() {
+  local words=$1 out before after
+  shift
+  before=$(cat "$ETC/shop/cell.json" "$WD" | cksum)
+  if out=$(cell start "$@"); then fail "start $* was not refused: $out"; fi
+  printf '%s' "$out" | matches -- "$words" || fail "start $*: not '$words': $out"
+  after=$(cat "$ETC/shop/cell.json" "$WD" | cksum)
+  [ "$before" = "$after" ] || fail "start $*: a refusal changed the record or the watchdog's count"
+  if started; then fail "start $*: a refused start started the unit"; fi
+  [ ! -e "$CAP" ] || fail "start $*: a refused start wrote a memory cap"
+}
+
+fresh
+before=$(kept)
+out=$(cell start shop --check) || fail "--check: $out"
+printf '%s' "$out" | matches 'can be started, with a memory cap of 1984 MB' || fail "--check: $out"
+if started; then fail "--check started the unit"; fi
+if [ ! -e "$WD" ] || [ -e "$CAP" ]; then fail "--check changed something"; fi
+out=$(cell start shop) || fail "start: $out"
+printf '%s' "$out" | matches 'answers on 127.0.0.1:7412' || fail "start: $out"
+matches -x 'MemoryMax=1984M' "$CAP" || fail "start kept the old cap: $(cat "$CAP")"
+[ "$(jq -r .memoryMax "$ETC/shop/cell.json")" = 1984M ] || fail "the new cap was not recorded"
+[ ! -e "$WD" ] || fail "the watchdog's count was kept"
+matches -x "reset-failed $U" "$FAKE/calls" || fail "the failed state was not cleared"
+[ "$(kept)" = "$before" ] || fail "start changed the cell's port, name, config, key, data or another cell"
+echo "ok: a failed cell starts with the cap its data needs, and only its cap changes"
+
+fresh
+out=$(cell start shop --memory-max 2G) || fail "start --memory-max 2G: $out"
+matches -x 'MemoryMax=2G' "$CAP" || fail "the cap asked for was not applied"
+fresh
+refused 'more than this VM can give shop' shop --memory-max 3G
+refused 'out of range' shop --memory-max 4G
+refused 'out of range' shop --memory-max 100M
+refused 'must match' shop --memory-max 'lots'
+memory 7934 1500
+refused '1500 MB free' shop
+echo "ok: a cap asked for is applied, or refused when it is out of range or more than the server can spare"
+
+fresh
+echo active >"$FAKE/state"
+refused 'is not stopped' shop
+echo activating >"$FAKE/state"
+refused 'is not stopped' shop
+echo failed >"$FAKE/state"
+refused 'there is no cell nosuch' nosuch
+refused 'the id is' '../shop'
+refused 'fff-cell start ID' shop --wipe
+echo LISTEN >"$FAKE/ss"
+refused 'port 7412 is in use' shop
+fresh
+touch "$FFF_RUN_DIR/portal.hold"
+refused 'the server is held' shop
+fresh
+mv "$ETC/shop/vault.key" "$W/key"
+refused 'vault.key is missing' shop
+fresh
+echo '{"id":"shop","port":7412,"name":"The Shop","state":"archived"}' >"$ETC/shop/cell.json"
+refused 'recorded as archived' shop
+echo "ok: a running, unknown, archived, damaged or held cell is refused, and so is a taken port"
+
+# request AT [MEM]: the request fff-ops-priv leaves for shop.
+request() {
+  jq -cn --arg at "$1" --arg mem "${2:-}" '{v: 1, action: "start", id: "shop", by: "lothsahn", at: $at} + (if $mem == "" then {} else {memoryMax: $mem} end)' >"$REQ/shop.json"
+}
+fresh
+request "$(date -u +%FT%TZ)" 2G
+out=$(cell apply) || fail "apply: $out"
+[ "$(jq -c '[.action, .id, .ok]' "$RES/shop.json")" = '["start","shop",true]' ] || fail "apply's answer: $(cat "$RES/shop.json"); $out"
+[ ! -e "$REQ/shop.json" ] || fail "apply kept the request"
+matches -x 'MemoryMax=2G' "$CAP" || fail "apply left the request's cap out"
+out=$(cell status shop)
+printf '%s' "$out" | matches 'memory:  cap 2048 MB; now 1000 MB, peak since it started 1500 MB' || fail "status: memory: $out"
+printf '%s' "$out" | matches 'by lothsahn: it answered' || fail "status: the last start: $out"
+fresh
+echo failed >"$FAKE/starts"
+request "$(date -u +%FT%TZ)"
+cell apply >/dev/null
+[ "$(jq -c '.ok' "$RES/shop.json")" = false ] || fail "a start that failed was answered as ok"
+out=$(cell status shop)
+printf '%s' "$out" | matches 'by lothsahn: failed: .*failed before it answered' || fail "status: a failed start: $out"
+for at in 2020-01-01T00:00:00Z 2099-01-01T00:00:00Z yesterday ''; do
+  fresh
+  request "$at"
+  cell apply >/dev/null
+  jq -r .error "$RES/shop.json" | matches 'good for 15 minutes' || fail "a start from '$at': $(cat "$RES/shop.json")"
+  if started; then fail "a start from '$at' was acted on"; fi
+  [ ! -e "$REQ/shop.json" ] || fail "a start from '$at' was kept"
+done
+echo "ok: apply acts on a start request once, refuses an old one, and status shows how the start went"

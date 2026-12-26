@@ -399,6 +399,53 @@ EOF
   rc=0; out=$(upriv restart) || rc=$?
   if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'no restart was asked for'; then fail "priv: a restart grant worked twice (exit $rc): $out"; fi
   echo "ok: fff-ops-priv restart needs the restart grant (not a deploy's), uses it up once, takes no option, and runs fffctl restart --no-wait"
+  # cell start (w11544): only with a cell-start grant, once, for the cell it names; it leaves root's fff-cell-apply a request.
+  cg=$tmp/fffroot/data/ops-cell-start.grant
+  creq=$tmp/fffroot/data/cell-requests/shop.json
+  mkdir -p "${creq%/*}"
+  chown "$(stat -c %U:%G "$tmp/fffroot/data")" "${creq%/*}"
+  # cell_grant CELL EXPIRES [MEM]
+  cell_grant() { printf '{"by":"lothsahn","expires":"%s","cell":"%s","memoryMax":"%s"}\n' "$2" "$1" "${3:-}" >"$cg"; }
+  # no_start WORDS ARGS...: a cell start that must be refused, saying WORDS, before anything is asked of root.
+  no_start() {
+    local words=$1
+    shift
+    rc=0; out=$(upriv cell start "$@") || rc=$?
+    if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches -- "$words"; then fail "priv: cell start $*: not refused with '$words' (exit $rc): $out"; fi
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: a refused cell start $* reached fffctl: $out"; fi
+    [ ! -e "$creq" ] || fail "priv: a refused cell start $* left a request"
+  }
+  printf '{"by":"lothsahn","expires":"%s"}\n' "$later" >"$rg"
+  no_start 'no cell start was asked for' shop
+  [ -e "$rg" ] || fail "priv: a cell start used up the restart grant"
+  rm -f "$rg"
+  cell_grant shop 2020-01-01T00:00:00Z
+  no_start 'ran out' shop
+  [ ! -e "$cg" ] || fail "priv: an expired cell-start grant was kept"
+  cell_grant shop "$later"
+  no_start 'nothing more' shop --memory-max 3G
+  no_start 'nothing more' '../shop'
+  no_start 'nothing more'
+  [ -e "$cg" ] || fail "priv: a refused form used up the cell-start grant"
+  no_start 'the grant is for cell shop' legal
+  [ ! -e "$cg" ] || fail "priv: a grant for another cell was kept"
+  cell_grant shop "$later" '2G --wipe'
+  no_start 'not a size' shop
+  cell_grant shop "$later" 2G
+  echo '{}' >"$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'still acting on another request'; then fail "priv: a cell start over a waiting request (exit $rc): $out"; fi
+  [ "$(cat "$creq")" = '{}' ] || fail "priv: a cell start replaced a waiting request"
+  [ -e "$cg" ] || fail "priv: a cell start that had to wait used up its grant"
+  rm -f "$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  [ "$rc" -eq 0 ] || fail "priv: cell start with a fresh grant exited $rc: $out"
+  printf '%s' "$out" | matches -F 'FFFCTL [cell] [start] [shop] [--check] [--memory-max] [2G]' || fail "priv: cell start did not check first: $out"
+  [ "$(jq -c '[.v, .action, .id, .by, .memoryMax]' "$creq")" = '[1,"start","shop","lothsahn","2G"]' ] || fail "priv: cell start's request: $(cat "$creq")"
+  [ ! -e "$cg" ] || fail "priv: the cell-start grant was not used up"
+  rm -f "$creq"
+  no_start 'no cell start was asked for' shop
+  echo "ok: fff-ops-priv cell start needs a grant that names that cell, uses it up once, and only leaves root a checked request"
   echo "ok: fff-ops-priv passes vault list [--names], vault help, machine-credential list and migrate --help to fffctl, and refuses every other vault, machine-credential and migrate form"
   # ---- apikey (w1415): a member login's API key. fffctl (a fake that logs its words and writes a key to --out) mints it;
   # the machine (a fake ssh that runs the command in a home of its own) stores it. The key reaches that file and no output.
