@@ -102,6 +102,14 @@ export function takingProblem(room: Room, machine: string, want: Share, was?: Sh
   return undefined;
 }
 
+/**
+ * Why an owner may not connect a computer to this project at all, or undefined. A connected computer runs what the project's
+ * cell tells it to, as its own user there. A cell on the hub runs the hub's release; one elsewhere runs whatever its host has.
+ */
+export function cellProblem(cell: { hubRelease?: true }): string | undefined {
+  return cell.hubRelease ? undefined : "this project's server runs on a computer of its own, outside the main portal, so only the admin connects computers to it";
+}
+
 /** The kind of assignment a project needs: Final Factory's work needs the whole computer (its game sandboxes and editors). */
 export const profileNeeded = (project: string): 'light' | 'full' => (project === HUB_PROJECT ? 'full' : 'light');
 

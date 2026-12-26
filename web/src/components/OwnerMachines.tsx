@@ -172,7 +172,9 @@ export function OwnerMachinesAdmin({ view, reload }: { view: PeopleView; reload:
     }
   };
   const setMode = (mode: OwnerMachinesMode) => {
-    if (s.mode === 'off' && !confirm(`Let project owners connect ${mode === 'all' ? 'any computer' : 'their own computers'} to their own projects? They never take a computer or its reserved agents from another project.`)) return;
+    const what = `Let project owners connect ${mode === 'all' ? 'any computer' : 'their own computers'} to their own projects? They never take a computer or its reserved agents from another project.`;
+    const trust = `A connected computer runs that project's workers as its own user there${mode === 'all' ? ', so every project owner could run code on every computer' : ''}.`;
+    if (mode !== 'off' && (s.mode === 'off' || mode === 'all') && !confirm(`${what} ${trust}`)) return;
     void change({ mode });
   };
   return (

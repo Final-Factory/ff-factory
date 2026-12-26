@@ -14,7 +14,7 @@ import { SETTABLE_KEYS } from './appConfig.ts';
 import { Auth } from './auth.ts';
 import { changeOwnerMachines, inScope, profileProblem, readOwnerMachines, roomFor, takingProblem } from './ownerMachines.ts';
 import { matchAction } from './portalAct.ts';
-import type { ProjectRecord } from './projects.ts';
+import { Projects, type ProjectRecord } from './projects.ts';
 import { Store } from './store.ts';
 import type { Machine } from '../shared/types.ts';
 
@@ -85,6 +85,25 @@ test('w11546: an owner gets the kind of assignment their project needs, and neve
   assert.match(profileProblem('wingman', 'light', { cap: 1, reserve: 0, profile: 'full' })!, /full/);
 });
 
+test('w11546: a deleted login or computer leaves no ownership, and a gone computer\'s shares are no claim', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11546-forget-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'projects.json');
+  fs.writeFileSync(file, JSON.stringify({ projects: [{ id: 'wingman', name: 'W', cell: { port: 7411 }, machines: { pc: { cap: 2, reserve: 1 }, mac: { cap: 1, reserve: 0 } } }] }));
+  const p = new Projects(dir, () => 'Hub');
+  p.setOwnerMachines({ mode: 'own', owners: { pc: 'sam', mac: 'sam', nas: 'kim' } });
+  const was = fs.readFileSync(file, 'utf8');
+  assert.deepEqual(p.forget({ login: 'nobody' }), []);
+  assert.deepEqual(p.forget({ machine: 'other' }), []);
+  assert.equal(fs.readFileSync(file, 'utf8'), was, 'nothing to forget writes nothing');
+  assert.deepEqual(p.forget({ machine: 'pc' }), ['pc']);
+  assert.deepEqual({ ...p.ownerMachines().owners }, { mac: 'sam', nas: 'kim' });
+  assert.deepEqual(p.list().find((x) => x.id === 'wingman')!.machines, { pc: { cap: 2, reserve: 1, lapsed: true }, mac: { cap: 1, reserve: 0 } });
+  assert.deepEqual(p.forget({ login: 'sam' }), ['mac']);
+  assert.deepEqual(p.ownerMachines().mode, 'own');
+  assert.deepEqual({ ...p.ownerMachines().owners }, { nas: 'kim' });
+});
+
 test('w11546: no set_app_config key reaches the setting, and portal_action runs its route only on the person\'s own turn', () => {
   assert.deepEqual(SETTABLE_KEYS.filter((k) => /ownerMachine|owner-machine/i.test(k)), []);
   const hit = matchAction('PUT', '/api/admin/owner-machines');
@@ -113,9 +132,9 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
       orchestrator: { notifyOnWorkerEvents: false },
     }),
   );
-  // A fake cell for both projects: it issues and revokes credentials. `hold` runs before an answer to an issue.
+  // A fake cell for both projects: it issues and revokes credentials. `hold` runs before an answer.
   const calls: { action: string; machine: string }[] = [];
-  let hold: (() => Promise<void>) | undefined;
+  let hold: ((action: string) => Promise<unknown>) | undefined;
   const cell = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -124,7 +143,7 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
       if (req.url !== '/internal/machine-credential') return void res.writeHead(404).end('{}');
       const b = JSON.parse(body) as { action: string; machine: string };
       calls.push({ action: b.action, machine: b.machine });
-      if (b.action === 'issue') await hold?.();
+      await hold?.(b.action);
       res.writeHead(200).end(JSON.stringify(b.action === 'issue' ? { token: `tok-${calls.length}` } : {}));
     });
   });
@@ -133,11 +152,11 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   const cellPort = (cell.address() as AddressInfo).port;
   const file = path.join(data, 'projects.json');
   const record = (id: string, name: string) => ({ id, name, cell: { port: cellPort } });
-  fs.writeFileSync(file, JSON.stringify({ projects: [record('final-factory', 'Final Factory'), { ...record('wingman', 'Wingman'), machines: { shared: { cap: 2, reserve: 1 } } }, { ...record('secretproj', 'Hidden Name'), machines: { shared: { cap: 4, reserve: 3 } } }] }));
+  fs.writeFileSync(file, JSON.stringify({ projects: [record('final-factory', 'Final Factory'), { ...record('wingman', 'Wingman'), machines: { shared: { cap: 2, reserve: 1 } } }, { ...record('secretproj', 'Hidden Name'), machines: { shared: { cap: 4, reserve: 3 } } }, { id: 'faraway', name: 'Faraway', cell: { url: `http://127.0.0.1:${cellPort}`, machine: 'mac' } }] }));
   const auth = new Auth(data, { trustProxy: false });
   await auth.setUser('ada', PW, { role: 'owner' });
   await auth.setUser('sam', PW, { displayName: 'Sam' }, { projects: { wingman: 'owner' } });
-  await auth.setUser('kim', PW, { displayName: 'Kim' }, { projects: { secretproj: 'owner', wingman: 'member' } });
+  await auth.setUser('kim', PW, { displayName: 'Kim' }, { projects: { secretproj: 'owner', faraway: 'owner', wingman: 'member' } });
   await auth.setUser('max', PW, { displayName: 'Max' }, { projects: { wingman: 'member' } });
   await auth.setUser('pat', PW, { displayName: 'Pat' }, { portal: true, projects: { 'final-factory': 'owner' } });
   auth.setGrants('ada', { admin: true });
@@ -148,17 +167,22 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   // and what the hub sends one is a line of its output.
   // While `fullSafe` exists, their daemons also say a full assignment is safe there (w11545).
   const fullSafe = path.join(base, 'full-safe');
+  // A computer named in `offline` has no link; one named in `hello` says hello again (and the file goes).
+  const offline = path.join(base, 'offline');
+  const hello = path.join(base, 'hello');
   const preload = path.join(base, 'links.mjs');
   fs.writeFileSync(
     preload,
-    `import { existsSync } from 'node:fs';
+    `import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { MachineManager as M } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'machines.ts')).href)};
-M.prototype.isOnline = function (id) { if (id === 'away') return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
-M.prototype.post = function (id, msg) { console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
+const named = (f) => existsSync(f) ? readFileSync(f, 'utf8') : '';
+setInterval(() => { const id = named(process.env.TEST_HELLO); if (!id || !globalThis.mm) return; rmSync(process.env.TEST_HELLO); globalThis.mm.onChildDaemonsHello(id); globalThis.mm.onFullProfileHello(id); }, 20).unref();
+M.prototype.isOnline = function (id) { globalThis.mm = this; if (id === 'away' || id === named(process.env.TEST_OFFLINE)) return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
+M.prototype.post = function (id, msg, must = true) { if (id === named(process.env.TEST_OFFLINE)) { if (must) throw new Error('machine ' + id + ' is offline'); return; } console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
 `,
   );
 
-  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -261,7 +285,7 @@ M.prototype.post = function (id, msg) { console.log('TEST-POST ' + JSON.stringif
   assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 200);
   assert.equal(machinesOf('wingman').pc, undefined);
   assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 404);
-  hold = async () => void (await ask('ada', 'PUT', SETTING, { mode: 'off' }));
+  hold = async (a) => a === 'issue' && ask('ada', 'PUT', SETTING, { mode: 'off' });
   const n = assigns().length;
   const late = await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 });
   assert.equal(late.status, 403, late.text);
@@ -306,6 +330,100 @@ M.prototype.post = function (id, msg) { console.log('TEST-POST ' + JSON.stringif
   assert.deepEqual(machinesOf('final-factory'), {});
   // The admin is not held to the owners' limits.
   assert.equal((await ask('ada', 'PUT', M('shared'), { cap: 6, reserve: 6 })).status, 200);
+
+  const posts = () => [...log.matchAll(/^TEST-POST (.*)$/gm)].map((m) => JSON.parse(m[1]) as { machine: string; msg: { type: string; project?: string; cap?: number } });
+  const lastTo = (machine: string) => posts().filter((p) => p.machine === machine && /^project_(un)?assign$/.test(p.msg.type)).at(-1)?.msg;
+  const settle = () => new Promise((r) => setTimeout(r, 300));
+  const archive = (archived: boolean) => ask('ada', 'PUT', '/api/admin/projects/wingman', { archived });
+
+  // A share from before the project was archived is no claim over what others took since.
+  assert.equal((await archive(true)).status, 200);
+  assert.equal((await ask('kim', 'PUT', M('shared', 'secretproj'), { cap: 5, reserve: 5 })).status, 200);
+  assert.equal((await archive(false)).status, 200);
+  assert.match((await ask('sam', 'PUT', M('shared'), { cap: 6, reserve: 6 })).json.error, /at most 1/);
+  assert.equal((await ask('sam', 'PUT', M('shared'), { cap: 1, reserve: 0 })).status, 200);
+  assert.deepEqual(machinesOf('wingman').shared, { cap: 1, reserve: 0 });
+  assert.deepEqual(machinesOf('secretproj').shared, { cap: 5, reserve: 5 });
+
+  // A disconnect asked for while a connect waits for the cell comes after it, and the other way round.
+  let other: Promise<{ status: number }> | undefined;
+  hold = async (a) => {
+    if (a !== 'issue' || other) return;
+    other = ask('sam', 'DELETE', M('pc'));
+    await settle();
+  };
+  assert.equal((await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 })).status, 200);
+  assert.equal((await other!).status, 200);
+  assert.equal(machinesOf('wingman').pc, undefined);
+  assert.equal(lastTo('pc')?.type, 'project_unassign');
+  assert.equal(calls.at(-1)?.action, 'revoke');
+  hold = undefined;
+  assert.equal((await ask('sam', 'PUT', M('pc'), { cap: 1, reserve: 0 })).status, 200);
+  other = undefined;
+  hold = async (a) => {
+    if (a !== 'revoke' || other) return;
+    other = ask('sam', 'PUT', M('pc'), { cap: 2, reserve: 0 });
+    await settle();
+  };
+  assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 200);
+  assert.equal((await other!).status, 200);
+  assert.deepEqual(machinesOf('wingman').pc, { cap: 2, reserve: 0 });
+  assert.equal(lastTo('pc')?.type, 'project_assign');
+  assert.equal(calls.at(-1)?.action, 'issue');
+  hold = undefined;
+  assert.equal((await ask('sam', 'DELETE', M('pc'))).status, 200);
+
+  // The project is archived while the cell answers: nothing is assigned, for the admin either.
+  for (const who of ['sam', 'ada']) {
+    hold = async (a) => a === 'issue' && archive(true);
+    const gone = await ask(who, 'PUT', M('pc'), { cap: 1, reserve: 0 });
+    hold = undefined;
+    assert.equal(gone.status, 400, gone.text);
+    assert.match(gone.json.error, /is archived; the credential is revoked again/);
+    assert.equal(machinesOf('wingman').pc, undefined);
+    assert.equal(lastTo('pc')?.type, 'project_unassign');
+    assert.equal((await archive(false)).status, 200);
+  }
+
+  // The computer drops off while the cell answers: the share it had stays, and its next hello brings it a new credential.
+  assert.equal((await ask('ada', 'PUT', M('mac'), { cap: 1, reserve: 0 })).status, 200);
+  hold = async (a) => a === 'issue' && fs.writeFileSync(offline, 'mac');
+  assert.match((await ask('sam', 'PUT', M('mac'), { cap: 2, reserve: 0 })).json.error, /mac is offline; the credential is revoked again/);
+  hold = undefined;
+  assert.deepEqual(machinesOf('wingman').mac, { cap: 1, reserve: 0, renew: true });
+  fs.rmSync(offline);
+  const issued = calls.length;
+  fs.writeFileSync(hello, 'mac');
+  await until('new credential', () => !(machinesOf('wingman').mac as { renew?: boolean }).renew);
+  assert.deepEqual(machinesOf('wingman').mac, { cap: 1, reserve: 0 });
+  assert.deepEqual(calls.slice(issued), [{ action: 'issue', machine: 'mac' }]);
+  await until('assign', () => lastTo('mac')?.type === 'project_assign' && lastTo('mac')?.cap === 1);
+
+  // A queued full assignment let go while its credential is made stays let go.
+  const disk = onDisk();
+  disk.projects.find((p) => p.id === 'final-factory')!.machines = { pc: { ...full, pendingAssign: true } };
+  fs.writeFileSync(file, JSON.stringify(disk));
+  other = undefined;
+  hold = async (a) => {
+    if (a !== 'issue' || other) return;
+    other = ask('ada', 'DELETE', M('pc', 'final-factory'));
+    await settle();
+  };
+  fs.writeFileSync(hello, 'pc');
+  await until('disconnect', () => !!other);
+  assert.equal((await other!).status, 200);
+  hold = undefined;
+  assert.deepEqual(machinesOf('final-factory'), {});
+  assert.equal(lastTo('pc')?.type, 'project_unassign');
+  assert.equal(calls.at(-1)?.action, 'revoke');
+
+  // A project whose cell is not on the hub: the admin connects its computers; its owner may then change that share.
+  assert.match((await ask('kim', 'PUT', M('pc', 'faraway'), { cap: 1, reserve: 0 })).json.error, /only the admin connects computers to it/);
+  const far = (await ask('kim', 'GET', '/api/admin/projects/faraway/machines')).json.machines as { id: string; refusal?: string }[];
+  assert.match(far.find((m) => m.id === 'pc')!.refusal!, /only the admin connects/);
+  assert.equal((await ask('ada', 'PUT', M('pc', 'faraway'), { cap: 1, reserve: 0 })).status, 200);
+  assert.equal((await ask('kim', 'PUT', M('pc', 'faraway'), { cap: 2, reserve: 0 })).status, 200);
+  assert.equal((await ask('kim', 'DELETE', M('pc', 'faraway'))).status, 200);
 
   assert.match(log, /w11546: ada changed owners connecting computers/);
   assert.match(log, /sam \(an owner of the project, not the admin; w11546\) assigned machine pc to the project "wingman"/);

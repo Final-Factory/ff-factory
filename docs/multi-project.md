@@ -176,11 +176,12 @@ S1 (PR #2070; server/auth.ts, [identity.md](identity.md) "Projects and grants") 
 turns on a setting that lets a project's owner do it for their own project. It lives in the hub's `projects.json`
 (`ownerMachines: {mode, owners}`, server/ownerMachines.ts), is read on every request, and anything unreadable is off.
 
-- **`mode`:** `off` (the default: every answer to a login that is not the admin is as before), `own` (an owner uses only
+- **`mode`:** `off` (the default: a login that is not the admin is refused as before; a project's owner who asks for its
+  computer list gets `on: false` and nothing else), `own` (an owner uses only
   the computers recorded as theirs) or `all` (any enrolled computer).
 - **`owners`:** whose each computer is, `{<computer>: <login>}`. The portal recorded that nowhere before. A join code
   keeps who made it, but any owner may make one for a computer that is already enrolled, so it proves nothing and is not
-  used. The admin fills this in; a computer not listed is nobody's.
+  used. The admin fills this in; a computer not listed is nobody's. Deleting the login or the computer clears its entry.
 - **Who changes it:** the admin only, by `PUT /api/admin/owner-machines` with `mode`, `owners` or both (`owners` merges;
   null clears one). `set_app_config` has no key for it. `portal_action` runs that route as its person, so it answers
   anyone else 403 there too.
@@ -194,7 +195,16 @@ turns on a setting that lets a project's owner do it for their own project. It l
 - **No taking.** An owner's cap fits in the slots the others have not reserved. An owner's reserve never pushes what
   another project can reach under that project's cap; while the hub itself runs Final Factory (before H4) that project
   reaches every slot, so an owner can reserve none. A computer another project holds whole (`full`) is refused as
-  `full`. Keeping or lowering the share the project has always passes. Every check runs again after the cell answers.
+  `full`. Keeping or lowering the share the project has takes nothing, so these limits never refuse it (the full-assignment
+  check below still can). A share from before the project was archived (`lapsed`) is no such claim. Every check runs again
+  after the cell answers.
+- **A connected computer trusts the project.** Its workers run there as the computer's own user, and the project's cell
+  decides what they run and whether they are fenced; a project with no GitHub login of its own may use the computer's. So
+  a cell that is not on the hub (`cell.url`) gets its first share of a computer from the admin only. In mode `all` each
+  project owner can run code on every enrolled computer: choose it only if every owner is trusted with that.
+- **One change at a time** for a project on a computer, on the hub and in its daemon, in the order asked. A change that
+  fails after the cell made a new credential keeps the old share; `renew` marks one whose credential ended, and it gets a
+  new one at the computer's next hello.
 - **Not covered:** agents of the hub itself (All projects) hold no recorded share, so nothing here keeps slots for them.
   The admin's own assignments are not held to these limits.
 - **Full assignments** (Final Factory's) pass the same readiness check as the admin's (`assignRefusal`, w11545): refused,

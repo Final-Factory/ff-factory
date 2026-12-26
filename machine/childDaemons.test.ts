@@ -537,6 +537,33 @@ test('assign refuses what it cannot take, and says so to the hub: Final Factory,
   assert.equal(new Admission().ids().length, 0);
 });
 
+test('w11546: an unassign or a sync without the project, come while its assign still makes its folders, is not lost; a later assign stands', async (t) => {
+  const tmp = tmpDir('w11546-turns-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const made: Parameters<typeof fakeSpawn>[0] = [];
+  let go = () => undefined as void;
+  let wait = new Promise<void>((r) => (go = r));
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => { fs.mkdirSync(d, { recursive: true }); await wait; } });
+  t.after(() => { for (const m of made) m.exit(0); return kids.stopAll(); });
+  for (const end of [() => kids.unassign('wingman'), () => kids.sync([])]) {
+    wait = new Promise<void>((r) => (go = r));
+    const n = made.length;
+    const a = kids.assign('wingman', 2, 1, 'tok-1');
+    const u = end();
+    go();
+    await a;
+    await until('its child to be asked to stop', () => made.slice(n).every((m) => m.stdinEnded));
+    for (const m of made.slice(n)) m.exit(0);
+    await u;
+    assert.equal(kids.active(), false);
+    assert.deepEqual(readChildren(childrenFile(path.join(root, 'daemon'))), []);
+  }
+  const s = kids.sync([]);
+  await Promise.all([s, kids.assign('wingman', 2, 1, 'tok-2')]);
+  assert.equal(kids.active(), true, 'assigned after the sync');
+});
+
 test("lockSecrets: the secrets folder is its owner's alone, and its owner can still write and remove it", async (t) => {
   const dir = path.join(tmpDir('w8913-secrets-', t), 'secrets');
   await lockSecrets(dir);
