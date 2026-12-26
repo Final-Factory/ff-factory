@@ -970,7 +970,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   - **One left behind (w11614, `machine/childRunning.ts`).** The parent exits long before its own forced stop of a child, so a
     hung child, which never sees its stdin close, outlived it. Each child started is written to `children-running.json` in the
     parent's `appDir` (pid, start time, command line; on Linux the boot id and start tick too) and taken out when it is seen to
-    exit. Before a start, a recorded one still running gets 10 s to stop by itself, then SIGTERM, then SIGKILL (Windows:
+    exit. (On Windows a child is in libuv's kill-on-close job, so Windows ends a hung one with its parent; the record is
+    the same there, for one that outlives it all the same.) Before a start, a recorded one still running gets 10 s to stop by itself, then SIGTERM, then SIGKILL (Windows:
     ended at once). Its identity is read again before each signal. Only its own pid is ended, never its tree: the workers'
     agent hosts run on and the new child adopts them.
     - *Another start time and another command line:* the pid was reused; it is left alone and the new child starts.
@@ -1619,7 +1620,7 @@ cell until that repo has a home the VM reaches.
   child's root is a sibling and its `appDir` its own; the parent's and child's host watches leave each other's agents
   alone; three children asking at once never pass the machine's total; a paused parent refuses a child's start;
   unassign stops the child; the parent's sweeps and the leftover reaper leave the child's root alone.
-  A child left hanging by a restart is ended before the next one starts, and its worker mid-turn runs on, is adopted
+  A child left hanging by a restart is ended before the next one starts (by Windows itself there), and its worker mid-turn runs on, is adopted
   and ends its turn once (`server/twoPortals.test.ts`, "a project daemon left hanging by a restart", real processes on all
   three; `machine/childRunning.test.ts` for a reused pid and one that cannot be ended).
 - **On the deployed portal,** after S2 and after each S5 step: log in as a test login for each role, check what each

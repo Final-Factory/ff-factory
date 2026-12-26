@@ -582,16 +582,21 @@ computer('a project daemon left hanging by a restart', { config: { agentHosts: t
       await r.op('cell', 'freeze');
       await new Promise((x) => setTimeout(x, 500));
       await r.stopParent(true);
-      assert.ok(pidAlive(old), 'it hangs on past the main daemon, as on m5');
+      // Windows ends it with the main daemon: libuv puts a child in a job that dies with its parent. Its worker's host is detached.
+      const left = process.platform !== 'win32';
+      if (left) assert.ok(pidAlive(old), 'it hangs on past the main daemon, as on m5');
+      else await until('Windows to end it with the main daemon', () => !pidAlive(old));
       await r.startParent();
       await r.cellUp();
       const now = await r.look('cell');
       assert.notEqual(now.pid, old);
       assert.ok(!pidAlive(old), 'the old one is gone');
       const log = r.logOf('hub');
-      const ended = log.indexOf(`(pid ${old}, started`);
-      assert.ok(ended >= 0 && log.indexOf(': it did not stop by itself: ended (', ended) > ended, r.tail('hub'));
-      assert.ok(log.indexOf(`daemon (pid ${now.pid})`) > log.indexOf(': it did not stop by itself: ended (', ended), `ended first, then started${r.tail('hub')}`);
+      if (left) {
+        const ended = log.indexOf(`(pid ${old}, started`);
+        assert.ok(ended >= 0 && log.indexOf(': it did not stop by itself: ended (', ended) > ended, r.tail('hub'));
+        assert.ok(log.indexOf(`daemon (pid ${now.pid})`) > log.indexOf(': it did not stop by itself: ended (', ended), `ended first, then started${r.tail('hub')}`);
+      }
       assert.ok(pidAlive(host), "the worker's host was not touched");
       assert.ok(now.live.includes(w.id), `the new one took the worker back${r.tail('cell')}`);
     });
