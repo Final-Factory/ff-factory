@@ -13,3 +13,5 @@
   unknown worker's slot output and what lies in a kept sandbox. A reinstall or uninstall refuses while another portal's workers run
   on the install, or while a sandbox, light folder or ffu slot still holds something of a worker this portal does not know, and names them
   (`--force` uninstalls anyway).
+  On such a computer, scratch that names no request stays too, also after the other project is taken off it. A sandbox only the other
+  daemon lists is cleaned only when every worker noted there is known, and a daemon names only its own portal's workers to the other one.

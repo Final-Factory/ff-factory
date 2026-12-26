@@ -1771,6 +1771,8 @@ export async function planInstallLeftovers(o: {
   tempRoots: string[];
   guard: CleanupGuard;
   ctx?: StaleContext;
+  /** w11563: another portal's workers use this folder too, so scratch with no request's name may be theirs, and is listed, not taken. */
+  shared?: boolean;
   procs?: ProcLite[];
   /**
    * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
@@ -3295,6 +3297,10 @@ export async function planInstallLeftovers(o: {
     const unsure = ids.filter((id) => !closedHere.has(id));
     if (unsure.length) {
       if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    if (o.shared && !ids.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, "scratch that names no request, kept: it may be the work of another portal's worker on this computer (w11563)");
       continue;
     }
     await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);

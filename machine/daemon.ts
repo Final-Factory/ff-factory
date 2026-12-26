@@ -1869,7 +1869,7 @@ export class Daemon {
         wakes: [...this.wakesOwn],
         // A portal too old to say who may come back leaves this out, and the others then judge nothing finished.
         ...(this.mayReturnOwn ? { mayReturn: [...this.mayReturnOwn] } : {}),
-        ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])], partKnown: [...this.partKnown] } : {}),
+        ...(this.welcomed ? { known: [...new Set([...this.portalSessions, ...this.entries.keys()])].filter((id) => this.ownPortalKnows(id)), partKnown: [...this.partKnown] } : {}),
         ...(this.staleCtxOwn ? { context: this.staleCtxOwn } : {}),
       };
       writeSharedRootFacts(file, withLastWord(own, this.lastWord(file)));
@@ -3465,6 +3465,7 @@ export class Daemon {
                 tempRoots: this.agentTempRoots(),
                 guard,
                 ctx: this.sweepCtx(),
+                shared: this.rootShared(),
                 procs: await this.procs().catch(() => undefined),
                 self: [process.pid, process.ppid],
                 mask: redactSecrets,
@@ -4291,9 +4292,9 @@ export class Daemon {
     return `it is another project's sandbox, and may hold work of ${strange?.length ? `worker ${strange.join(', ')}` : 'a worker nobody has a record of'} (w11563)`;
   }
 
-  /** w11563: another daemon on this computer uses the same sandboxes, with workers this portal does not know. */
+  /** w11563: another daemon on this computer uses the same folders, with workers this portal does not know, or one did: what they left is still there after an unassign. */
   private rootShared(): boolean {
-    return !!this.cfg.sharedRoot || !!this.children?.hasFullProfile();
+    return !!this.cfg.sharedRoot || !!this.children?.hasFullProfile() || !!this.rootPeers.view();
   }
 
   /** w11563: the ledger's facts for the clean-up. A request number names one request per portal, so where another portal's workers use the same folders, no number says that work is finished. */

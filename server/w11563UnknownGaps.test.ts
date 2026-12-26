@@ -12,7 +12,8 @@ import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
-import { peerView, type PeerView } from '../machine/sharedRoot.ts';
+import { planInstallLeftovers } from './installLeftovers.ts';
+import { peerView, readSharedRootFacts, sharedRootFactsFile, type PeerView } from '../machine/sharedRoot.ts';
 import { SandboxWorkers, onlyIn, unsavedIn, workersNoted, writeWorkers } from '../machine/sandboxWorkers.ts';
 import { fenced } from '../machine/fencedTestKit.ts';
 import { guardFiles } from './fenceGuard.ts';
@@ -67,6 +68,10 @@ interface Sent {
 }
 interface Inner {
   rootPeers: { view: () => PeerView | undefined };
+  rootShared(): boolean;
+  sweepCtx(): { closed: string[] } | undefined;
+  strangers: Set<string>;
+  writeSharedRootFacts(): void;
   onMessage(m: unknown): void;
   send(m: Sent): void;
   out(m: Sent): void;
@@ -805,4 +810,38 @@ test("w11563: a game sandbox only the other daemon on this computer lists is cle
   assert.equal(judgeSandbox('slot1', i.cleanupFacts()).verdict, 'keep');
   fs.rmSync(path.join(root, 'sandboxes', '.ff-workers'), { recursive: true });
   assert.match(why() ?? '', /nobody has a record of/);
+});
+
+test("w11563: scratch that may be another portal's worker's stays, while its project is on this computer and after it left", async (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  i.staleCtx = { at: new Date().toISOString(), open: [], closed: ['w123'] };
+  const old = new Date(Date.now() - 10 * 86_400_000);
+  for (const name of ['w123-notes', 'notes']) {
+    const dir = path.join(root, 'scratch', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
+    for (const p of [path.join(dir, 'a.txt'), dir]) fs.utimesSync(p, old, old);
+  }
+  const taken = async () => {
+    const plan = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: { ...i.cleanupGuard(), keep: [] }, ctx: i.sweepCtx() as never, shared: i.rootShared(), procs: [] });
+    return plan.items.filter((x) => x.rule === 'stale-scratch').map((x) => path.basename(x.path)).sort();
+  };
+  assert.deepEqual(await taken(), ['notes', 'w123-notes'], 'the control: one portal alone');
+  i.rootPeers.view = () => peerView([]);
+  assert.deepEqual(await taken(), [], 'the other project left, its files did not');
+  i.rootPeers.view = () => undefined;
+  i.cfg.sharedRoot = true;
+  assert.deepEqual(await taken(), []);
+});
+
+test('w11563: a daemon tells the other one on its computer only of workers its own portal knows', (t) => {
+  const root = folder(t);
+  const { i } = daemon(t, root, checkout(root));
+  i.cfg.sharedRoot = true;
+  (i.cfg as { parentAdmission?: object }).parentAdmission = {};
+  i.entries.set(OTHER, { s: { live: false, stop() {}, dispose() {} }, spec: {} });
+  i.strangers.add(OTHER);
+  i.writeSharedRootFacts();
+  assert.deepEqual(readSharedRootFacts(sharedRootFactsFile(path.join(root, 'daemon')))?.known, [KNOWN]);
 });
