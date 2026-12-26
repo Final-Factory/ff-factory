@@ -35,10 +35,16 @@
 #   fff-cell start ID [--memory-max SIZE] [--check]
 #                           start a cell that exists and is stopped or failed (w11544), as it is recorded: its port, name,
 #                           config, data and key are not touched, and nothing is made, repaired or rolled back. Only its
-#                           memory cap may change: SIZE, or without it the recorded one raised to memory-for's. Clears
+#                           memory cap may change: SIZE, or without it the recorded one raised to memory-for's, never more
+#                           than the VM can spare. A start that fails puts the cap and the unit's enabling back. Clears
 #                           systemd's failed state and the watchdog's count for it, then waits for its /api/health. A
 #                           running cell is refused, never restarted. --check: only says whether it could start, and at
 #                           which cap; changes nothing.
+#   fff-cell logs ID [--since T] [--until T] [-n N] [--oom]
+#                           read-only (w11542): the last N (200; at most 2000) lines of the cell's journal, then the
+#                           kernel's out-of-memory kills in its cgroup and no other kernel line (the 7 days before
+#                           --until without --since); --oom: the kills alone. T is UTC, 2026-12-25T22:40Z. Redacted with
+#                           the cell's and the hub's vault values; nothing is printed when the release has no redactor.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
 #                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
 #   fff-cell restart-running
@@ -760,6 +766,15 @@ request_problem() {
     else "" end' 2>/dev/null || echo "not JSON"
 }
 
+# record_start ID REQUEST ERROR: root's own copy of how a start went (ERROR empty: it answered), which `status` shows whoever
+# watches it: the hub takes its answer away within 5 s.
+record_start() {
+  [ -f "$FFF_CELLS_ETC/$1/cell.json" ] || return 0
+  printf '%s' "$2" | jq --arg error "$3" --arg at "$(date -u +%FT%TZ)" \
+    '{at: $at, by: ((.by | strings) // "?" | gsub("[^A-Za-z0-9._@-]"; "") | .[0:64]), ok: ($error == "")} + (if $error == "" then {} else {error: $error} end)' |
+    write_file "$FFF_CELLS_ETC/$1/last-start.json" 0600 >/dev/null || warn "could not record the start of $1"
+}
+
 # apply_one FILE: one request, answered, then removed (unless the hub replaced it meanwhile: the next run takes that one).
 apply_one() {
   local f=$1 base id raw now p action="" port name url mem="" errf rc err="" extra=()
@@ -776,10 +791,9 @@ apply_one() {
   else
     p=$(printf '%s' "$raw" | request_problem "$id")
   fi
-  if [ -z "$p" ]; then
-    action=$(printf '%s' "$raw" | jq -r .action)
-    p=$(id_problem "$id")
-  fi
+  # Read before the checks, so a refused request's answer still says what it was for.
+  action=$(printf '%s' "$raw" | jq -r '.action | select(. == "create" or . == "archive" or . == "start")' 2>/dev/null) || action=""
+  [ -n "$p" ] || p=$(id_problem "$id")
   if [ -z "$p" ] && [ "$action" = create ]; then
     port=$(printf '%s' "$raw" | jq -r .port)
     url=$(printf '%s' "$raw" | jq -r .publicUrl)
@@ -798,6 +812,7 @@ apply_one() {
   if [ -n "$p" ]; then
     log "cell request $base: refused: $p"
     answer "$id" "$action" no "malformed request: $p"
+    [ "$action" != start ] || record_start "$id" "$raw" "$p"
   else
     log "cell request $base: $action $id"
     errf=$(mktemp)
@@ -816,11 +831,9 @@ apply_one() {
       err=$(sed -n 's/.* fff: ERROR: //p' "$errf" | tail -n 1 | tr -cd '[:print:]' | cut -c1-300)
       answer "$id" "$action" no "${err:-fff-cell $action exited $rc}"
     fi
-    # The hub takes its answer away within 5 s; root's own copy is what `status` shows whoever watches the start.
-    if [ "$action" = start ] && [ -f "$FFF_CELLS_ETC/$id/cell.json" ]; then
-      printf '%s' "$raw" | jq --argjson rc "$rc" --arg error "${err:-fff-cell start exited $rc}" --arg at "$(date -u +%FT%TZ)" \
-        '{at: $at, by: ((.by // "?") | gsub("[^A-Za-z0-9._@-]"; "") | .[0:64]), ok: ($rc == 0)} + (if $rc == 0 then {} else {error: $error} end)' |
-        write_file "$FFF_CELLS_ETC/$id/last-start.json" 0600 >/dev/null || warn "could not record the start of $id"
+    if [ "$action" = start ]; then
+      [ "$rc" = 0 ] || err=${err:-fff-cell start exited $rc}
+      record_start "$id" "$raw" "$err"
     fi
     rm -f "$errf"
   fi
@@ -858,6 +871,30 @@ cell_memory_lines() {
   fi
 }
 
+# start_cap ID: the cap a start gives ID when none is asked for: memory_raise's, cut to what the VM can spare (a cap recorded
+# before another cell was made may be more). Nothing while the unit's own 1G is enough and nothing is recorded.
+start_cap() {
+  local mem room
+  mem=$(memory_raise "$1")
+  room=$(memory_room "$1")
+  if [ -n "$mem" ] && [ "$(size_mb "$mem")" -gt "$CELL_MEM_BASE_MB" ] && [ "$(size_mb "$mem")" -gt "$room" ]; then
+    [ "$room" -ge "$CELL_MEM_BASE_MB" ] || room=$CELL_MEM_BASE_MB
+    mem=${room}M
+  fi
+  echo "$mem"
+}
+
+# start_undo ID RECORD DROPIN ENABLED: after a start that failed, the cap and the unit's enabling as they were. A process that
+# still runs (slow to answer) keeps its cap: lowering it now could kill it.
+start_undo() {
+  local id=$1 u=fff-cell@$1.service f=$UNITS_DIR/fff-cell@$1.service.d/memory.conf
+  if sc is-active --quiet "$u"; then warn "cell $id still runs without answering: its new memory cap stays"; return 0; fi
+  printf '%s\n' "$2" | write_file "$FFF_CELLS_ETC/$id/cell.json" 0600 >/dev/null || warn "cell $id: its record was not put back"
+  if [ -n "$3" ]; then printf '%s\n' "$3" | write_file "$f" 0644 >/dev/null; else rm -f "$f"; fi || warn "cell $id: its memory cap was not put back"
+  sc daemon-reload || warn "systemctl daemon-reload failed"
+  [ "$4" = enabled ] || sc disable "$u" >/dev/null 2>&1 || warn "$u was not disabled again"
+}
+
 # start_problem ID [SIZE]: why the cell cannot be started as it is recorded, or nothing. Reads only.
 start_problem() {
   local id=$1 mem=${2:-} p port active cap free
@@ -883,7 +920,7 @@ start_problem() {
     [ -z "$p" ] || { echo "$p"; return; }
     cap=$(size_mb "$mem")
   else
-    mem=$(memory_raise "$id")
+    mem=$(start_cap "$id")
     cap=$(size_mb "${mem:-1G}")
   fi
   # The watchdog's rule too: a start never takes memory the hub is using.
@@ -892,7 +929,7 @@ start_problem() {
 }
 
 cmd_start() {
-  local id=${1:-} mem="" check=0 p u port out
+  local id=${1:-} mem="" check=0 p u port out rec had on
   [ $# -ge 1 ] || die "fff-cell start ID [--memory-max SIZE] [--check]"
   shift
   while [ $# -gt 0 ]; do
@@ -906,10 +943,15 @@ cmd_start() {
   [ "$check" = 1 ] || take_lock
   p=$(start_problem "$id" "$mem")
   [ -z "$p" ] || die "$p"
-  [ -n "$mem" ] || mem=$(memory_raise "$id")
+  [ -n "$mem" ] || mem=$(start_cap "$id")
+  p=$(memory_for "$id")
+  [ "$(size_mb "${mem:-1G}")" -ge "$(size_mb "$p")" ] || warn "cell $id: a memory cap of $mem is less than its data needs ($p): it may run out of memory again"
   if [ "$check" = 1 ]; then echo "cell $id can be started, with a memory cap of $(size_mb "${mem:-1G}") MB"; return 0; fi
   u=fff-cell@$id.service
   port=$(rec_get "$id" port)
+  rec=$(cat "$FFF_CELLS_ETC/$id/cell.json")
+  had=$(cat "$UNITS_DIR/$u.d/memory.conf" 2>/dev/null || true)
+  on=$(sc is-enabled "$u" 2>/dev/null || true)
   if [ -n "$mem" ]; then
     memory_dropin "$id" "$mem" >/dev/null || exit 1
     [ "$mem" = "$(rec_get "$id" memoryMax)" ] || record "$id" "$port" "$(rec_get "$id" name)" active "$mem"
@@ -919,8 +961,15 @@ cmd_start() {
   rm -f "${FFF_RUN_DIR:-/run/fff}/watchdog/$u.json"
   sc reset-failed "$u" >/dev/null 2>&1 || true
   log "cell $id: starting it with a memory cap of $(size_mb "${mem:-1G}") MB"
-  out=$(sc enable --now "$u" 2>&1) || die "$u did not start: ${out##*$'\n'}"
-  wait_health "$id" "$port" || die "$(health_problem "$id" "$port")"
+  if ! out=$(sc enable --now "$u" 2>&1); then
+    start_undo "$id" "$rec" "$had" "$on"
+    die "$u did not start: ${out##*$'\n'}"
+  fi
+  if ! wait_health "$id" "$port"; then
+    p=$(health_problem "$id" "$port")
+    start_undo "$id" "$rec" "$had" "$on"
+    die "$p"
+  fi
   log "cell $id answers on 127.0.0.1:$port"
 }
 
@@ -955,6 +1004,63 @@ cmd_restart_running() {
   return 0
 }
 
+# log_time WORD: a --since or --until as journalctl reads it, built from the digits alone, or nothing when WORD is no UTC time.
+log_time() {
+  [[ $1 =~ ^(20[0-9]{2}-[01][0-9]-[0-3][0-9])[T\ ]([0-2][0-9]:[0-5][0-9])(:[0-5][0-9])?Z$ ]] || return 0
+  date -u -d "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}${BASH_REMATCH[3]:-:00} UTC" '+%F %T UTC' 2>/dev/null || true
+}
+
+# redact_with CONFIG KEY: stdin through the release's redactor, as `fffctl logs` does it (fff-ops-priv redact).
+redact_with() { (cd "$CURRENT" && FFSB_CONFIG=$1 FFF_VAULT_KEY_FILE=$2 node server/redactLogsCli.ts); }
+
+cmd_logs() {
+  local id=${1:-} n=200 oom=0 v p tmp cfg range=() ksince=(--since "7 days ago")
+  local use="fff-cell logs ID [--since 2026-12-25T22:40Z] [--until 2026-12-25T23:10Z] [-n 1-2000] [--oom]"
+  [ $# -ge 1 ] || die "$use"
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --oom) oom=1 ;;
+      --since | --until)
+        v=$(log_time "${2:-}")
+        [ -n "$v" ] || die "$1 takes a UTC time like 2026-12-25T22:40Z"
+        range+=("$1" "$v")
+        [ "$1" != --since ] || ksince=()
+        shift
+        ;;
+      -n)
+        if ! [[ ${2:-} =~ ^[1-9][0-9]{0,3}$ ]] || [ "$2" -gt 2000 ]; then die "-n takes 1 to 2000"; fi
+        n=$2
+        shift
+        ;;
+      *) die "$use" ;;
+    esac
+    shift
+  done
+  for p in redactLogsCli.ts cellOomCli.ts; do
+    [ -f "$CURRENT/server/$p" ] || die "the portal's release has no server/$p, so nothing is printed"
+  done
+  # The cell's own vault, from copies its account read: root follows no link the cell put in its folder.
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # expanded now, on purpose: tmp is local
+  trap "rm -rf -- '$tmp'" EXIT
+  cfg=$tmp/config.json
+  as_cell "$id" cat "$PROJECTS/$id/config/config.json" 2>/dev/null | jq --arg d "$tmp" '.dataDir = $d' >"$cfg" 2>/dev/null || true
+  as_cell "$id" cat "$PROJECTS/$id/data/vault.json" >"$tmp/vault.json" 2>/dev/null || rm -f "$tmp/vault.json"
+  cell_redact() { redact_with "$cfg" "$FFF_CELLS_ETC/$id/vault.key" | redact_with "$FFF_ROOT/config/config.json" "$FFF_VAULT_KEY"; }
+  if [ "$oom" = 0 ]; then
+    echo "== journal of fff-cell@$id.service (UTC)"
+    journalctl -u "fff-cell@$id.service" -n "$n" --no-pager -o short-iso --utc "${range[@]}" | cell_redact
+  fi
+  if [ ${#ksince[@]} -gt 0 ] && [ ${#range[@]} -gt 0 ]; then ksince=(--since "$(date -u -d "${range[1]} 7 days ago" '+%F %T UTC')"); fi
+  # _TRANSPORT=kernel, not -k: -k reads the current boot alone.
+  echo "== the kernel's out-of-memory kills in fff-cell@$id.service (UTC)"
+  journalctl _TRANSPORT=kernel --no-pager -o short-iso --utc "${ksince[@]}" "${range[@]}" | (cd "$CURRENT" && node server/cellOomCli.ts "$id") | cell_redact
+}
+
 case "${1:-help}" in
   create) shift; cmd_create "$@" ;;
   check-port) shift; cmd_check_port "$@" ;;
@@ -974,6 +1080,7 @@ case "${1:-help}" in
     ;;
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
+  logs) shift; cmd_logs "$@" ;;
   apply) cmd_apply ;;
   start) shift; cmd_start "$@" ;;
   restart-running) cmd_restart_running ;;

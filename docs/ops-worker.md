@@ -63,6 +63,7 @@ scp m5:/tmp/install.log ./                      # a log back into its scratch
 sftp -b cmds m5                                 # sftp with a batch of put/get lines (no terminal)
 fffctl status                                   # the portal: release, health, Tailscale, backups
 fffctl logs 300                                 # the portal's journal, redacted as read (server/redactLogsCli.ts, w5525)
+fffctl cell logs ID --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500  # a project cell's journal, redacted, then the kernel's OOM kills in it; --oom: those alone (w11542)
 fffctl config --check                           # config.json and its saved versions hold no secret; FFBox's hash file (w1078)
 fffctl fence-check                              # as fff: the vault key and the portal's environ, mem, fd refused (w5506)
 fffctl disk-usage            # where the VM's disk went: sizes, counts, dates and paths only (w2267)
@@ -896,16 +897,21 @@ Checked by:
 ## Starting a project's stopped portal (w11544)
 
 `ops_worker` `cell_start` (`cell`: the project's id; `memory_max` optional; `text`: the person's words) starts a project's own
-portal that is down, for example one the watchdog leaves alone. It is gated like the restart above, and narrower:
+portal that is down, for example one the watchdog leaves alone. It is gated like the restart above, but narrower:
 
-1. The portal checks that the caller is Lothsahn's or Ben's own orchestrator in a turn they started (or their reaction to a
-   message about starting that project), that this server runs the project, and that a cap is 256M to 3G. Then it leaves
+1. The portal checks that the caller is Lothsahn's or Ben's own orchestrator in a turn they started. A quote of an
+   earlier message does not pass, unlike for a deploy or a restart; a 👍 passes only on a sentence that offers to start that
+   project's portal now. It also checks that this server runs the project, and that a cap is 256M to 3G. Then it leaves
    `data/ops-cell-start.grant`: who, until when (15 minutes), which cell, and the cap if one was named.
 2. The worker runs `fffctl cell start <id>`, with no option. `fff-ops-priv` removes the grant before anything runs, refuses one
    for another cell, and asks `fff-cell start <id> --check` whether the cell can start. The worker's unit cannot write `/etc`,
    so it leaves a `start` request in `data/cell-requests`, and root's `fff-cell-apply.service` checks again and starts it.
 3. The worker reads `fffctl cell status <id>` every 2 minutes for 12 minutes (cap, memory now and peak, since when it runs,
    restarts, how the last start went) and reports.
+
+The cap is the one asked for (refused when the server cannot spare it, warned about when the data needs more), else the
+recorded one raised to what the data needs and cut to what the server can spare. A start that fails puts the cap and the
+unit's enabling back. `ops_worker` `interrupt` or `stop` removes a grant that was not used yet.
 
 It never makes, repairs, wipes, moves or rolls back a cell, and never restarts a running one. There is no new sudoers entry or
 unit. The request folder is the portal account's own, as it is for `create` and `archive`: the grant binds the ops worker, not

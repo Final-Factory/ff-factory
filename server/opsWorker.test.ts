@@ -54,6 +54,11 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl logs 300',
     'fffctl logs migrate-h4',
     'fffctl logs migrate-h4 100',
+    // w11542: a cell's journal and OOM kills, and the help forms people type
+    'fffctl cell logs final-factory',
+    'fffctl cell logs final-factory --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500 --oom',
+    'fffctl --help',
+    'fffctl cell --help',
     // w743: the critical units, read only (fff-ops-priv takes only these two forms)
     'fffctl units',
     'fffctl units --check',
@@ -889,7 +894,7 @@ test('w11544: a cell start: only in a person\'s own turn, for a project this ser
   let reaction: unknown;
   const now = Date.parse('2026-12-25T20:00:00Z');
   const ops = new OpsWorker({
-    sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: () => personTurn, file: path.join(dir, 'ops-worker.json'), now: () => now, workProblem: () => undefined,
+    sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: (_id, _words, o) => (assert.deepEqual(o, { thisTurn: true }, 'no quote of an earlier turn'), personTurn), file: path.join(dir, 'ops-worker.json'), now: () => now, workProblem: () => undefined,
     startableCells: () => [{ id: 'final-factory', name: 'Final Factory' }, { id: 'legal', name: 'Legal' }],
     reactionCovers: (_id: string, need: unknown) => ((reaction = need), false),
   });
@@ -929,6 +934,8 @@ test('w11544: a cell start: only in a person\'s own turn, for a project this ser
   const g = JSON.parse(fs.readFileSync(grant, 'utf8'));
   assert.equal(g.cell, 'legal');
   assert.ok(!('memoryMax' in g), 'no cap asked for: fff-cell works it out');
+  await ops.control(loth, 'interrupt');
+  assert.ok(!fs.existsSync(grant), 'an interrupt calls off a start not run yet');
   ops.close();
   // A portal that has no project cells starts none.
   const bare = new OpsWorker({ sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: () => true, file: path.join(dir, 'bare.json'), workProblem: () => undefined });

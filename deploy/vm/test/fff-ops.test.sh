@@ -163,7 +163,7 @@ if [ "$(id -u)" -ne 0 ]; then
 else
   plib=$tmp/plib
   mkdir -p "$plib" "$tmp/fffroot/data"
-  printf 'load_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
+  printf '. %s/lib.sh\nload_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$PWD/$G" "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
   printf '#!/bin/sh\nprintf "MSSH HOME=%%s:" "$HOME"; printf " [%%s]" "$@"; echo\n' >"$plib/fff-machine-ssh"
   printf '#!/bin/sh\necho Linux\n' >"$plib/fff-ops-ssh"
   chmod +x "$plib/fff-machine-ssh" "$plib/fff-ops-ssh"
@@ -261,6 +261,19 @@ EOF
   rc=0; out=$(upriv units '') || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: units with an empty word was not refused (exit $rc): $out"
   echo "ok: fff-ops-priv units and units --check reach fffctl (and its exit status comes back); every other word, the watchdog included, is refused"
+  # cell logs (w11542): a cell's id, UTC times, a count and --oom reach fffctl; no other word does.
+  [ "$(upriv cell logs final-factory)" = "FFFCTL [cell] [logs] [final-factory]" ] || fail "priv: cell logs: $(upriv cell logs final-factory)"
+  [ "$(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)" = "FFFCTL [cell] [logs] [tree] [--since] [2026-12-25T22:40Z] [-n] [50] [--oom]" ] || fail "priv: cell logs with options: $(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)"
+  [ "$(upriv cell --help)" = "FFFCTL [cell] [--help]" ] || fail "priv: cell --help: $(upriv cell --help)"
+  for bad in 'cell logs' 'cell logs ../etc' 'cell logs -u' 'cell logs tree -u fff-portal' 'cell logs tree --since yesterday' 'cell logs tree _TRANSPORT=kernel' 'cell logs tree -k' \
+    'cell logs tree --file=/etc/shadow' 'cell logs tree;id' 'cell logs tree -n 99999' 'cell --help extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv cell logs takes an id, UTC times, a count and --oom only"
   # disk-usage (w2267): sizes and paths, read only, and no option at all.
   [ "$(upriv disk-usage)" = "FFFCTL [disk-usage]" ] || fail "priv: disk-usage: $(upriv disk-usage)"
   for bad in 'disk-usage /srv/fff/data' 'disk-usage --path /etc' 'disk-usage -- /' 'disk-usage extra' 'disk-usage;id' 'diskusage'; do
@@ -443,6 +456,7 @@ EOF
   printf '%s' "$out" | matches -F 'FFFCTL [cell] [start] [shop] [--check] [--memory-max] [2G]' || fail "priv: cell start did not check first: $out"
   [ "$(jq -c '[.v, .action, .id, .by, .memoryMax]' "$creq")" = '[1,"start","shop","lothsahn","2G"]' ] || fail "priv: cell start's request: $(cat "$creq")"
   [ ! -e "$cg" ] || fail "priv: the cell-start grant was not used up"
+  [ "$(find "${creq%/*}" -type f | wc -l)" -eq 1 ] || fail "priv: cell start left more than its request: $(ls -A "${creq%/*}")"
   rm -f "$creq"
   no_start 'no cell start was asked for' shop
   echo "ok: fff-ops-priv cell start needs a grant that names that cell, uses it up once, and only leaves root a checked request"

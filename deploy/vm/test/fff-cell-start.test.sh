@@ -34,8 +34,9 @@ case $1 in
     esac ;;
   is-active) [ "$(state)" = active ] ;;
   is-failed) [ "$(state)" = failed ] ;;
-  is-enabled) echo enabled ;;
-  enable) cat "$FAKE/starts" >"$FAKE/state" ;;
+  is-enabled) cat "$FAKE/enabled" ;;
+  disable) echo disabled >"$FAKE/enabled" ;;
+  enable) echo enabled >"$FAKE/enabled"; cat "$FAKE/starts" >"$FAKE/state"; [ ! -e "$FAKE/enable-fails" ] || { echo "Job failed" >&2; exit 1; } ;;
   start | reset-failed | daemon-reload) ;;
   *) echo "fake systemctl: $1" >&2; exit 1 ;;
 esac
@@ -81,11 +82,13 @@ fresh() {
   echo '{"a":1}' >"$ROOT/projects/shop/config/config.json"
   echo key >"$ETC/shop/vault.key"
   jq -cn '{sessions: [range(10000)]}' >"$ROOT/projects/shop/data/state.json"
-  echo '{"state":"gave-up"}' >"$WD"
+  echo '{"attempts":3,"nextAt":1766700000,"healthySince":0,"downSince":1766690000,"missSince":0}' >"$WD"
   echo 1048576000 >"$W/cgroup/cell/memory.current"
   echo 1572864000 >"$W/cgroup/cell/memory.peak"
   echo failed >"$FAKE/state"
   echo active >"$FAKE/starts"
+  echo enabled >"$FAKE/enabled"
+  rm -f "$FAKE/enable-fails"
   : >"$FAKE/ss"
   : >"$FAKE/calls"
   memory 7934 6129
@@ -137,6 +140,35 @@ refused '1500 MB free' shop
 echo "ok: a cap asked for is applied, or refused when it is out of range or more than the server can spare"
 
 fresh
+out=$(cell start shop --memory-max 1G --check) || fail "a low cap: $out"
+printf '%s' "$out" | matches 'less than its data needs (1984M)' || fail "a cap below what the data needs was not warned about: $out"
+fresh
+echo '{"id":"shop","port":7412,"name":"The Shop","state":"active","memoryMax":"3G"}' >"$ETC/shop/cell.json"
+out=$(cell start shop) || fail "a recorded cap over the room: $out"
+matches -x 'MemoryMax=2558M' "$CAP" || fail "a recorded cap of 3G was not cut to the 2558M the server can spare: $(cat "$CAP")"
+echo "ok: a low cap is warned about, and a recorded cap is never more than the server can spare"
+
+for how in dies enable-fails; do
+  fresh
+  echo failed >"$FAKE/starts"
+  [ "$how" = dies ] || touch "$FAKE/enable-fails"
+  echo disabled >"$FAKE/enabled"
+  mkdir -p "${CAP%/*}"
+  printf '[Service]\nMemoryMax=1536M\n' >"$CAP"
+  before=$(cat "$CAP" "$ETC/shop/cell.json")
+  if out=$(cell start shop --memory-max 2G); then fail "$how: a failed start passed: $out"; fi
+  started || fail "$how: the start was not tried: $out"
+  [ "$(cat "$CAP" "$ETC/shop/cell.json")" = "$before" ] || fail "$how: a failed start left the new cap: $(cat "$CAP" "$ETC/shop/cell.json")"
+  [ "$(cat "$FAKE/enabled")" = disabled ] || fail "$how: a failed start left the unit enabled"
+done
+fresh
+echo failed >"$FAKE/starts"
+if out=$(cell start shop); then fail "a failed start passed: $out"; fi
+[ ! -e "$CAP" ] || fail "a failed start left a cap file where there was none"
+[ "$(cat "$FAKE/enabled")" = enabled ] || fail "a failed start disabled a unit that was enabled"
+echo "ok: a start that fails puts the cap, the record and the unit's enabling back"
+
+fresh
 echo active >"$FAKE/state"
 refused 'is not stopped' shop
 echo activating >"$FAKE/state"
@@ -184,6 +216,9 @@ for at in 2020-01-01T00:00:00Z 2099-01-01T00:00:00Z yesterday ''; do
   cell apply >/dev/null
   jq -r .error "$RES/shop.json" | matches 'good for 15 minutes' || fail "a start from '$at': $(cat "$RES/shop.json")"
   if started; then fail "a start from '$at' was acted on"; fi
+  [ "$(jq -r .action "$RES/shop.json")" = start ] || fail "a refused start's answer does not say it was a start: $(cat "$RES/shop.json")"
+  out=$(cell status shop)
+  printf '%s' "$out" | matches 'by lothsahn: failed: a start is good for 15 minutes' || fail "status does not show the refused start: $out"
   [ ! -e "$REQ/shop.json" ] || fail "a start from '$at' was kept"
 done
 echo "ok: apply acts on a start request once, refuses an old one, and status shows how the start went"

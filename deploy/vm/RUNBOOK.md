@@ -506,6 +506,7 @@ A project other than Final Factory runs as a cell: its own portal, account (`fff
 ```bash
 sudo fffctl cell list                                   # id, port, recorded state, the unit's state, name
 sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health
+sudo fffctl cell logs ID --since 2026-12-25T22:40Z -n 500  # its journal, redacted, then the kernel's OOM kills in it (--oom: those alone)
 sudo fffctl cell create ID --port 7411 --name 'Light Tree' --public-url https://fff.tailedfcad.ts.net/p/ID
 sudo fffctl cell start ID [--memory-max 2G] [--check]   # start a stopped or failed cell as recorded; --check changes nothing
 sudo fffctl cell archive ID                             # stop and disable; the folder, account, key and port stay

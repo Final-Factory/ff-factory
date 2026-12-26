@@ -873,7 +873,10 @@ cgrant e2e-cell
 if out=$(cell_start e2e-cell); then fail "a running cell was started: $out"; fi
 printf '%s' "$out" | matches 'is not stopped' || fail "a start of a running cell: $out"
 g 'sudo test ! -e /srv/fff/data/ops-cell-start.grant' || fail "a refused cell start kept its grant"
-g 'sudo systemctl kill -s KILL fff-cell@e2e-cell.service; sudo systemctl stop fff-cell@e2e-cell.service'
+# Dead as a crash leaves it: systemd's failed state, with no restart of its own.
+g 'd=/run/systemd/system/fff-cell@e2e-cell.service.d; sudo mkdir -p $d; printf "[Service]\nRestart=no\n" | sudo tee $d/e2e.conf >/dev/null; sudo systemctl daemon-reload; sudo systemctl kill -s KILL fff-cell@e2e-cell.service'
+wait_for 30 "the killed cell is failed" g 'systemctl is-failed --quiet fff-cell@e2e-cell.service'
+g 'sudo rm -f /run/systemd/system/fff-cell@e2e-cell.service.d/e2e.conf; sudo systemctl daemon-reload'
 cgrant e2e-cell
 seen=$(cell_answers e2e-cell | wc -l)
 out=$(cell_start e2e-cell) || fail "the cell start was refused: $out"

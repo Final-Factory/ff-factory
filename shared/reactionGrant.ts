@@ -44,9 +44,28 @@ export const PROPOSAL_CHARS = 6000;
 const DONE_WORDS = /\bdone\b|\bhandled\b|\bresolv|\bfinished\b|\bcomplete|\bshipped\b|\bfixed\b/i;
 const CANCEL_WORDS = /\bcancel|\bdrop|\bwithdraw|\babandon|\bduplicate|\bwon'?t (do|fix)\b|\bnot needed\b|\bobsolete\b/i;
 const CLOSE = /\bclos(e|es|ing)\b/i;
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Whether a sentence proposes starting the portal of project `refs[0]` now (w11544): "start the legal project's portal",
+ * "start the stopped portal of legal". Not a start of something else that names the project ("start a worker on the legal
+ * page"), nor a sentence that says no, tells what was done, or waits for something. It says no when in doubt: the person
+ * can still ask in words.
+ */
+function startsPortalOf(s: string, refs: readonly string[]): boolean {
+  if (/\b(not|never|without|leave|instead|rather|once|after|until|unless|when|if|started|stop)\b|n['’]t\b/i.test(s)) return false;
+  if (refs.length !== 1) return false;
+  const id = `["'\u201c\u2018\`(]*(?<![\\w-])${esc(refs[0])}(?![\\w-])["'\u201d\u2019\`)]*`;
+  const lead = '(?:(?:up|the|its|this|project|stopped|failed|own|cell)\\s+)*';
+  const noun = '(?:portal|cell|server)';
+  const end = '(?=\\s*(?:$|[?.!,;:)]|(?:again|now|back|with|and|from)\\b))';
+  const named = `${id}(?:['\u2019]?s)?\\s+(?:project(?:['\u2019]?s)?\\s+)?(?:stopped\\s+|own\\s+)*${noun}`;
+  const of = `${noun}\\s+(?:(?:of|for)\\s+)?(?:the\\s+)?(?:project\\s+|cell\\s+)?${id}(?:\\s+project)?`;
+  return new RegExp(`\\b(?:re-?)?start(?:ing)?\\s+${lead}(?:${named}|${of})${end}`, 'i').test(s);
+}
 
 /** Whether a sentence proposes the action: a bare "close" means done unless it says cancel, and cancel unless it says done. */
-const VERBS: Record<GateVerb, (sentence: string) => boolean> = {
+const VERBS: Record<GateVerb, (sentence: string, refs: readonly string[]) => boolean> = {
   approve: (s) => /\bapprov|\baccept|\bgreen-?light|\bgo ahead|\blet (it|them) (run|through|in)\b/i.test(s),
   decline: (s) => /\bdeclin|\breject|\bturn(ing)? (it |them )?down\b|\brefus/i.test(s),
   close_done: (s) => DONE_WORDS.test(s) || (CLOSE.test(s) && !CANCEL_WORDS.test(s)),
@@ -54,7 +73,7 @@ const VERBS: Record<GateVerb, (sentence: string) => boolean> = {
   main_clone: (s) => /main[\s_-]?clone/i.test(s),
   deploy: (s) => /\bdeploy/i.test(s),
   restart: (s) => /\brestart/i.test(s),
-  cell_start: (s) => /\b(re-?)?start/i.test(s),
+  cell_start: startsPortalOf,
   job: () => true,
   approve_delegation: (s) => /\bapprov|\baccept|\bgo ahead/i.test(s),
 };
@@ -73,8 +92,6 @@ export function sentencesOf(text: string): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
 }
-
-const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Whether `ref` is named in `text`: "w983" and not "w9830"; a pull request "owner/repo#123" by that or by "#123" alone. */
 export function mentions(text: string, ref: string): boolean {
@@ -98,12 +115,12 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
   if (!proposes(g.text)) return undefined;
   const refs = need.refs ?? [];
   if (need.verb === 'job' && !refs.length) return undefined;
-  let verb: (sentence: string) => boolean;
+  let verb: (sentence: string, refs: readonly string[]) => boolean;
   if (g.yes) verb = VERBS[need.verb];
   else if (need.verb === 'decline') verb = VERBS.approve;
   else return undefined;
   if ((need.also ?? []).some((a) => !mentions(g.text, a))) return undefined;
-  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s));
+  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s, refs));
   return hit ? hit : undefined;
 }
 
